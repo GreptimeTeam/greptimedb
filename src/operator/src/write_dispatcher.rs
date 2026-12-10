@@ -22,7 +22,10 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
 use api::region::RegionResponse;
-use api::v1::region::{DeleteRequests, InsertRequests, RegionRequest, region_request::Body};
+use api::v1::region::{
+    BulkInsertRequest, DeleteRequests, InsertRequests, RegionRequest, bulk_insert_request,
+    region_request::Body,
+};
 use backon::{BackoffBuilder, ExponentialBuilder};
 use catalog::CatalogManagerRef;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
@@ -34,6 +37,7 @@ use common_meta::instruction::CacheIdent;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::{Peer, PeerRef};
 use common_meta::rpc::router;
+use datatypes::arrow::ipc;
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::future;
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
@@ -354,7 +358,7 @@ impl WriteDispatcher {
                 owners: None,
                 notification,
             };
-            let attempt = if let Some(retry) = &self.retry {
+            let mut attempt = if let Some(retry) = &self.retry {
                 retry.send(write, histogram).await
             } else {
                 let _timer = histogram.map(Histogram::start_timer);
@@ -374,6 +378,18 @@ impl WriteDispatcher {
                     },
                 }
             };
+            match &mut attempt {
+                WriteAttempt::Success(response) => {
+                    if let Some(progress) = progress {
+                        progress.add_written(response.affected_rows);
+                    }
+                }
+                WriteAttempt::Failed {
+                    request: Some(write),
+                    ..
+                } => write.attribution = direct_attribution(&write.request, progress.cloned()),
+                WriteAttempt::Failed { request: None, .. } => {}
+            }
             return vec![(owners.into_iter().flatten().collect(), attempt)];
         }
         // Upgrade datanodes first and roll back frontends first: old datanodes
@@ -1002,6 +1018,13 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
             .filter_map(|request| request.rows.as_ref())
             .map(|rows| rows.rows.len())
             .sum(),
+        Some(Body::BulkInsert(BulkInsertRequest {
+            body: Some(bulk_insert_request::Body::ArrowIpc(data)),
+            ..
+        })) => ipc::root_as_message(&data.data_header)
+            .ok()
+            .and_then(|message| message.header_as_record_batch())
+            .map_or(0, |batch| batch.length() as usize),
         _ => 0,
     }
 }
