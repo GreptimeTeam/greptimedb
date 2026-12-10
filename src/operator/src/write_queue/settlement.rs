@@ -16,14 +16,11 @@
 ///
 /// A record has exactly one settlement, and every waiter observes it. The
 /// variants are listed in precedence order: when several facts hold at once,
-/// the earliest variant is the settlement. The full model, including what each
-/// fact means and how [`SettlementEvidence`] derives a settlement, is
-/// documented once in the [`write_queue`](crate::write_queue) module
-/// documentation.
+/// the earliest variant is the settlement. The full model and the evidence
+/// rules are documented once in the [`write_queue`](crate::write_queue)
+/// module documentation.
 ///
 /// A settlement describes the replay stage, not the original first-round RPC.
-/// The queue derives [`Self::ReplayNotSent`] on its own; the other variants are
-/// published by an explicit owner settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
@@ -31,50 +28,35 @@
 )]
 pub(crate) enum FinalSettlement {
     /// A replay attempt was confirmed applied by the server.
-    ///
-    /// This is evidence that the write was applied, not proof of exactly-once:
-    /// an earlier attempt may also have reached the server.
     Applied,
     /// At least one replay attempt may have reached the server without a
     /// resolved outcome, so whether the write was applied is unknown.
-    ///
-    /// This does not mean the write definitely failed.
     IssueUnknown,
     /// Replay was refused because the retained planning state no longer
-    /// matches the current write target.
-    ///
-    /// Examples include a changed table identity, a changed partition
-    /// expression version, or a region that is no longer writable. It records
-    /// why replay stopped, not what an earlier attempt wrote.
+    /// matches the current write target, for example after a table identity
+    /// or partition expression change or because a region is no longer
+    /// writable.
     StaleTarget,
     /// A replay attempt was observed to fail, and no replay attempt has an
     /// unresolved outcome.
-    ///
-    /// This records the failure the queue saw; it does not prove that an
-    /// earlier attempt left no side effects.
     ObservedFailure,
-    /// No replay was submitted and no unresolved replay-submission evidence
-    /// exists.
+    /// No replay was submitted and no submission uncertainty remains
+    /// unresolved.
     ///
-    /// This describes only the replay stage: it does not mean the original
-    /// first-round attempt was unsubmitted or not applied. It is valid only
-    /// when the queue can prove that no replay was submitted and that no
-    /// submission uncertainty remains unresolved; see the module documentation
-    /// for the proof conditions and how authorization relates to them.
+    /// It is valid only when the queue can prove both conditions; see the
+    /// module documentation for the proof conditions and how authorization
+    /// relates to them.
     ReplayNotSent,
 }
 
 /// Typed facts about the replay stage used to derive a settlement.
 ///
-/// Fields are declared in precedence order:
-/// [`FinalSettlement::from_evidence`] returns the settlement of the first
-/// field that is set, and no set field derives
-/// [`FinalSettlement::ReplayNotSent`]. An evidence value with every fact unset
-/// is not a representation of "no evidence recorded yet"; there is
-/// deliberately no default value, so a caller must construct the fields it
-/// actually means. See the [`write_queue`](crate::write_queue) module
-/// documentation for when each fact must be recorded. None of these facts is
-/// first-round evidence.
+/// Fields are declared in precedence order: [`FinalSettlement::from_evidence`]
+/// returns the settlement of the first set field, and no set field derives
+/// [`FinalSettlement::ReplayNotSent`]. There is deliberately no default value:
+/// all-unset evidence asserts `ReplayNotSent`. See the
+/// [`write_queue`](crate::write_queue) module documentation for when each fact
+/// must be recorded. None of these facts is first-round evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
@@ -94,11 +76,10 @@ pub(crate) struct SettlementEvidence {
 }
 
 impl FinalSettlement {
-    /// Derives the settlement from the evidence in precedence order: applied,
-    /// then issue unknown, then stale target, then observed failure. When no
-    /// field is set, it returns replay-not-sent; the proof conditions for that
-    /// result are described in the [`write_queue`](crate::write_queue) module
-    /// documentation.
+    /// Derives the settlement by precedence; all-unset evidence returns
+    /// [`Self::ReplayNotSent`]. The precedence order and the proof conditions
+    /// for that result are described in the
+    /// [`write_queue`](crate::write_queue) module documentation.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "write-queue consumer lands in a later PR")

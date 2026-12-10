@@ -48,12 +48,11 @@ pub(crate) enum RejectReason {
 /// Tracks the retained byte and record-slot budget of the process-local write
 /// queue.
 ///
-/// The budget bounds conservative estimates, not process RSS. Callers compute
-/// the byte amounts themselves and pass them to [`Self::reserve`] or
-/// [`Self::reserve_components`]; the budget adds no hidden overhead and does
-/// not know which higher-level object owns a charge. Each [`ChargeGuard`]
-/// represents one independent ownership charge and releases exactly its
-/// amount when dropped. Clones share one accounting state.
+/// Callers compute the byte amounts themselves and pass them to
+/// [`Self::reserve`] or [`Self::reserve_components`]; the budget does not
+/// inspect what a charge covers. Each [`ChargeGuard`] represents one
+/// independent charge and releases exactly its amount when dropped. Clones
+/// share one accounting state.
 ///
 /// A multi-component reservation checks the whole reservation before mutating
 /// either counter, so a rejected reservation leaves both counters unchanged.
@@ -85,6 +84,7 @@ pub(crate) struct MemoryBudget {
 /// paths, so a release that exceeds the retained amount can only follow an
 /// already broken invariant.
 #[derive(Debug)]
+#[must_use = "dropping this guard immediately releases its charge"]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
@@ -100,6 +100,7 @@ pub(crate) struct ChargeGuard {
 /// guard releases only that charge; the other guards remain active until
 /// dropped.
 #[derive(Debug)]
+#[must_use = "dropping this value immediately releases all reservations"]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
@@ -133,7 +134,7 @@ struct BudgetState {
 )]
 enum Charge {
     Bytes(u64),
-    Record,
+    RecordSlot,
 }
 
 #[cfg_attr(
@@ -228,7 +229,7 @@ impl MemoryBudget {
             request: self.charge(Charge::Bytes(request_bytes)),
             record: self.charge(Charge::Bytes(record_bytes)),
             completion: self.charge(Charge::Bytes(completion_bytes)),
-            record_slot: self.charge(Charge::Record),
+            record_slot: self.charge(Charge::RecordSlot),
         })
     }
 
@@ -269,7 +270,7 @@ impl Drop for ChargeGuard {
                 debug_assert!(state.retained_bytes >= bytes);
                 state.retained_bytes -= bytes;
             }
-            Charge::Record => {
+            Charge::RecordSlot => {
                 debug_assert!(state.retained_records > 0);
                 state.retained_records -= 1;
             }
@@ -359,6 +360,11 @@ mod tests {
         assert_eq!(budget.retained_bytes(), 15);
         assert_eq!(budget.retained_records(), 1);
 
+        // The record slot is released independently of the byte charges.
+        drop(reserved.record_slot);
+        assert_eq!(budget.retained_records(), 0);
+        assert_eq!(budget.retained_bytes(), 15);
+
         // Each named guard releases only its own component.
         drop(reserved.request);
         assert_eq!(budget.retained_bytes(), 12);
@@ -366,8 +372,6 @@ mod tests {
         assert_eq!(budget.retained_bytes(), 7);
         drop(reserved.completion);
         assert_eq!(budget.retained_bytes(), 0);
-        assert_eq!(budget.retained_records(), 1);
-        drop(reserved.record_slot);
         assert_eq!(budget.retained_records(), 0);
     }
 
@@ -495,9 +499,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        // Keep every successful reservation's guards alive past the assertions
-        // below; dropping them as they arrive would release the slots the test
-        // is asserting on.
+        // Successful reservations are retained until after the assertions
+        // below; dropping them as they arrive would release the slots being
+        // asserted on.
         let mut reserved = Vec::new();
         let mut rejections = Vec::new();
         for handle in handles {
