@@ -34,8 +34,8 @@ const MAX_DEFAULT_BYTES: ReadableSize = ReadableSize::gb(8);
 /// Controls the frontend-local cache of PromQL range-query results.
 ///
 /// The cache is disabled by default. When enabled, a range query whose expression is
-/// in the window allowlist stores the span of output points it read, and a resident span
-/// a later request overlaps is reused until it reaches `ttl`.
+/// in the window allowlist stores the span of output points it read, and a later request
+/// whose first point lies in a resident span is served from it until the span reaches `ttl`.
 ///
 /// The defaults are the transitional, VM-style bounds of that opt-in cache: output
 /// points within 5 minutes (`tail`) of wall-clock now bypass the cache, and a cached

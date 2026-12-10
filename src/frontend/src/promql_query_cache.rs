@@ -30,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 use common_error::ext::BoxedError;
 use common_recordbatch::recordbatch::merge_record_batches;
 use common_recordbatch::{RecordBatch, RecordBatches};
+use common_telemetry::warn;
 use common_time::timestamp::TimeUnit;
 use datatypes::arrow::array::{Array, BooleanArray, BooleanBuilder, TimestampMillisecondArray};
 use datatypes::arrow::buffer::BooleanBuffer;
@@ -625,12 +626,23 @@ fn join(left: &Fill, right: &Fill) -> Option<Fill> {
         .chain(right.rows.iter())
         .cloned()
         .collect::<Vec<_>>();
-    let rows = RecordBatches::try_new(left.rows.schema(), batches).ok()?;
-    let joined = one_batch(&rows).ok()?;
-    Some(Fill::new(
-        TimeChunk::new(left.span.start_ms(), right.end_ms()),
-        joined,
-    ))
+    let rows = match RecordBatches::try_new(left.rows.schema(), batches) {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(error; "the rollup cache cannot join two adjacent fills");
+            return None;
+        }
+    };
+    match one_batch(&rows) {
+        Ok(joined) => Some(Fill::new(
+            TimeChunk::new(left.span.start_ms(), right.end_ms()),
+            joined,
+        )),
+        Err(error) => {
+            warn!(error; "the rollup cache cannot pack two joined fills");
+            None
+        }
+    }
 }
 
 /// The fill of `span` holding the rows of `fill` that fall inside it.

@@ -26,6 +26,7 @@ use common_base::cancellation::{CancellableFuture, CancellationHandle};
 use common_error::ext::BoxedError;
 use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotation_collector};
 use common_recordbatch::{RecordBatch, RecordBatches};
+use common_telemetry::warn;
 use datafusion::logical_expr::LogicalPlan;
 use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
@@ -459,14 +460,19 @@ where
             slice_span(&window.rows, stored)?
         };
         let fill = Fill::new(stored, rows);
-        // The read is done and its answer is the request's: a payload the budget cannot hold,
-        // or a pack that fails, costs the entry rather than the query.
-        if cache.payload_fits(&identity, &fill) {
-            one_batch(&fill.rows)
-                .ok()
-                .map(|packed| Fill::new(stored, packed))
-        } else {
+        // The read is done and its answer is the request's: a payload the budget cannot hold
+        // costs the entry, not the query. So does a pack that fails, which is logged: a shape
+        // whose fills never pack would otherwise stop caching with nothing to show for it.
+        if !cache.payload_fits(&identity, &fill) {
             None
+        } else {
+            match one_batch(&fill.rows) {
+                Ok(packed) => Some(Fill::new(stored, packed)),
+                Err(error) => {
+                    warn!(error; "the rollup cache drops a fill of {stored:?} it cannot pack");
+                    None
+                }
+            }
         }
     };
     if !merged.push(window.rows) {
