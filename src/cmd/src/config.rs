@@ -31,11 +31,11 @@ use crate::options::GreptimeOptions;
 
 /// Loads server options. Keys that the TOML file places where the server does not
 /// accept them either fail the load or are logged once logging is initialized,
-/// depending on `strict_config`.
+/// depending on `--strict`.
 pub(crate) fn load_server_options<T: ServerConfig>(
     config_file: Option<&str>,
     env_prefix: &str,
-    strict_config: bool,
+    strict: bool,
 ) -> Result<GreptimeOptions<T>> {
     let Some(path) = config_file else {
         return GreptimeOptions::<T>::load_layered_options(None, env_prefix)
@@ -43,16 +43,16 @@ pub(crate) fn load_server_options<T: ServerConfig>(
     };
     let (opts, file) = GreptimeOptions::<T>::load_layered_options_with_file(path, env_prefix)
         .context(LoadLayeredConfigSnafu)?;
-    report_unknown_file_keys(&file, &opts, strict_config)?;
+    report_unknown_file_keys(&file, &opts, strict)?;
     Ok(opts)
 }
 
-/// Fails on unknown keys when `strict_config` is set, and otherwise defers an error
+/// Fails on unknown keys with `--strict`, and otherwise defers an error
 /// log: the keys are ignored and the affected options keep their default values.
 fn report_unknown_file_keys<T: ServerConfig>(
     file: &ConfigFile,
     opts: &GreptimeOptions<T>,
-    strict_config: bool,
+    strict: bool,
 ) -> Result<()> {
     let path = file.path();
     let shape = file_key_shape(opts).map_err(|_| {
@@ -66,7 +66,7 @@ fn report_unknown_file_keys<T: ServerConfig>(
         return Ok(());
     }
     let keys = keys.join(", ");
-    if strict_config {
+    if strict {
         return IllegalConfigSnafu {
             msg: format!("{path:?}: unknown configuration keys: {keys}"),
         }

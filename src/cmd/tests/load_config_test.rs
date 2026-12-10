@@ -64,7 +64,7 @@ fn start_args<'a>(component: &'a str, path: &'a Path) -> [&'a str; 6] {
 /// Global options of a startup that must fail on unknown configuration keys.
 fn strict_options() -> GlobalOptions {
     GlobalOptions {
-        strict_config: true,
+        strict: true,
         ..Default::default()
     }
 }

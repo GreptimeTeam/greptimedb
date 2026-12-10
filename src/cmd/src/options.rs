@@ -40,9 +40,9 @@ pub struct GlobalOptions {
 
     /// Reject unknown configuration keys in the TOML file instead of logging them and
     /// keeping the default values.
-    #[clap(long = "strict")]
+    #[clap(long)]
     #[arg(global = true)]
-    pub strict_config: bool,
+    pub strict: bool,
 }
 
 /// Errors about unknown server configuration keys, buffered for the same reason

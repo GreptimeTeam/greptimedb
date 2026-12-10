@@ -210,7 +210,7 @@ impl StartCommand {
         let mut opts = load_server_options(
             self.config_file.as_deref(),
             &self.env_prefix,
-            global_options.strict_config,
+            global_options.strict,
         )?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
@@ -506,7 +506,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
-                strict_config: false,
+                strict: false,
             })
             .unwrap()
             .component;
