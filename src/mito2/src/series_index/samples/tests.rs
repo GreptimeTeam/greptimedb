@@ -3407,7 +3407,7 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
     assert_eq!(&values, &decoded);
 
     let mut stored = manifest(&store, &handle).await;
-    stored.fields[0].data_type = FLOAT64_TYPE.to_string();
+    stored.schema.fields[0].data_type = FLOAT64_TYPE.to_string();
     let bytes = store
         .read(&sample_part_path(&handle, 0))
         .await
