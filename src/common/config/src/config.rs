@@ -813,4 +813,112 @@ mod tests {
         assert!(text.contains("region_engine.mito"), "{text}");
         assert!(text.contains("top-level"), "{text}");
     }
+
+    /// The expected `unknown_keys` result for `keys`.
+    fn expected(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_string()).collect()
+    }
+
+    /// Reports the unknown keys of `toml` against `shape`.
+    fn unknown_keys(toml: &str, shape: serde_json::Value) -> Vec<String> {
+        let mut file = create_named_temp_file();
+        file.write_all(toml.as_bytes()).unwrap();
+        ConfigFile::read(file.path().to_str().unwrap())
+            .unwrap()
+            .unknown_keys(&shape)
+    }
+
+    #[test]
+    fn test_root_key_is_read_as_a_path_only_at_the_root() {
+        let shape = serde_json::json!({"logging": {"level": null}});
+        // A root key with a dot is a path, so it names the nested field.
+        assert_eq!(
+            unknown_keys(r#""logging.level" = "warn""#, shape.clone()),
+            expected(&[])
+        );
+
+        // Nested keys stay literal, so a quoted dotted key is one key, not a path.
+        let nested = serde_json::json!({"logging": {"level": {"dot": null}}});
+        assert_eq!(
+            unknown_keys("[logging]\n\"level.dot\" = 1", nested),
+            expected(&["logging.\"level.dot\""])
+        );
+    }
+
+    #[test]
+    fn test_root_path_with_unknown_field_is_reported() {
+        let shape = serde_json::json!({"logging": {"level": null}});
+        assert_eq!(
+            unknown_keys(r#""logging.level_override" = "warn""#, shape),
+            expected(&["\"logging.level_override\""])
+        );
+    }
+
+    #[test]
+    fn test_root_key_that_is_not_a_path_is_reported() {
+        // `+1` is not a path config-rs can parse, so the key stays literal.
+        let shape = serde_json::json!({"items": [{"name": null}]});
+        assert_eq!(
+            unknown_keys(r#""items[+1].name" = 1"#, shape),
+            expected(&["\"items[+1].name\""])
+        );
+    }
+
+    #[test]
+    fn test_path_index_is_resolved_against_the_sequence() {
+        let shape = serde_json::json!({"items": [{"name": null}, {"name": null}]});
+        assert_eq!(
+            unknown_keys(r#""items[-1].name" = 1"#, shape.clone()),
+            expected(&[])
+        );
+        assert_eq!(
+            unknown_keys(r#""items[1].name" = 1"#, shape.clone()),
+            expected(&[])
+        );
+        // Out of range.
+        assert_eq!(
+            unknown_keys(r#""items[2].name" = 1"#, shape.clone()),
+            expected(&["\"items[2].name\""])
+        );
+        // Known index, unknown field.
+        assert_eq!(
+            unknown_keys(r#""items[0].label" = 1"#, shape),
+            expected(&["\"items[0].label\""])
+        );
+    }
+
+    #[test]
+    fn test_single_key_table_is_an_enum_variant() {
+        let shape = serde_json::json!({"mysql": {"tls": {"mode": "disable"}}});
+        assert_eq!(
+            unknown_keys("[mysql.tls]\nmode = { require = {} }", shape.clone()),
+            expected(&[])
+        );
+        assert_eq!(
+            unknown_keys(r#""mysql.tls.mode.require" = {}"#, shape),
+            expected(&[])
+        );
+    }
+
+    #[test]
+    fn test_positional_struct_is_reported_in_both_spellings() {
+        let shape = serde_json::json!({"runtime": {"global_rt_size": 4}});
+        assert_eq!(
+            unknown_keys("runtime = [4]", shape.clone()),
+            expected(&["runtime (as a sequence; use a named table instead)"])
+        );
+        assert_eq!(
+            unknown_keys(r#""runtime[0]" = 4"#, shape),
+            expected(&["\"runtime[0]\""])
+        );
+    }
+
+    #[test]
+    fn test_unknown_keys_are_sorted_and_quoted() {
+        let shape = serde_json::json!({"logging": {}});
+        assert_eq!(
+            unknown_keys("[logging]\nzeta = 1\nalpha_key = 2", shape),
+            expected(&["logging.alpha_key", "logging.zeta"])
+        );
+    }
 }
