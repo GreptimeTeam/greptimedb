@@ -14,6 +14,7 @@
 
 //! Predicate recognition, execution, and lazily compiled regular expressions.
 
+use std::collections::HashSet;
 use std::fmt;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,9 +28,13 @@ use datafusion_common::arrow::compute::kernels::cmp;
 use datafusion_common::cast::as_string_array;
 use datatypes::arrow::array::{
     Array, ArrayAccessor, ArrayData, BooleanArray, BooleanBufferBuilder, DictionaryArray,
-    StringArrayType,
+    LargeStringArray, PrimitiveArray, StringArray, StringArrayType, StringViewArray,
 };
-use datatypes::arrow::datatypes::{DataType, UInt32Type};
+use datatypes::arrow::datatypes::{
+    DataType, Date32Type, Date64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use datatypes::arrow::error::ArrowError;
 use datatypes::compute::or_kleene;
 use regex_automata::Input;
@@ -228,14 +233,7 @@ impl SimplePredicate {
                 }
             }
             .context(ArrowComputeSnafu),
-            Self::OrEqChain { literals } => {
-                let mut result = BooleanArray::from(vec![false; len]);
-                for literal in literals {
-                    let rhs = cmp::eq(input, literal).context(ArrowComputeSnafu)?;
-                    result = or_kleene(&result, &rhs).context(ArrowComputeSnafu)?;
-                }
-                Ok(result)
-            }
+            Self::OrEqChain { literals } => Self::evaluate_eq_chain(input, len, literals),
             Self::IsNull { negated } => {
                 let values = match input.get().0.logical_nulls() {
                     Some(nulls) if *negated => nulls.inner().clone(),
@@ -256,6 +254,34 @@ impl SimplePredicate {
                     .context(ArrowComputeSnafu)
             }
         }
+    }
+
+    /// Evaluates an equality chain as one set probe per row where the column type allows it.
+    ///
+    /// A one-row evaluation costs no more than building the set, so the scalar path used by
+    /// metadata pruning keeps the per-literal comparison.
+    fn evaluate_eq_chain(
+        input: &impl Datum,
+        len: usize,
+        literals: &[Scalar<ArrayRef>],
+    ) -> Result<BooleanArray> {
+        debug_assert!(!literals.is_empty(), "an equality chain is never empty");
+        let array = input.get().0;
+        if len > 1
+            && let Some(matched) = EqMembership::try_new(literals, array.data_type())
+                .and_then(|members| members.probe(array))
+        {
+            return Ok(matched);
+        }
+
+        // The reference semantics: `NULL` propagates through every comparison and stays `NULL`
+        // for rows no literal matches.
+        let mut result = BooleanArray::from(vec![false; len]);
+        for literal in literals {
+            let rhs = cmp::eq(input, literal).context(ArrowComputeSnafu)?;
+            result = or_kleene(&result, &rhs).context(ArrowComputeSnafu)?;
+        }
+        Ok(result)
     }
 
     /// Builds a regex pattern from a scalar value and operator.
@@ -327,6 +353,168 @@ impl SimplePredicate {
             array.data_type()
         )))
     }
+}
+
+/// Membership structure for an equality chain over a type whose equality is exact set membership.
+///
+/// Floats are absent on purpose: Arrow compares them by bit pattern, so `NaN` matches a `NaN`
+/// literal and `-0.0` differs from `0.0`; a set of values does not reproduce that, and float chains
+/// keep the per-literal comparison.
+struct EqMembership {
+    data_type: DataType,
+    values: EqValues,
+}
+
+enum EqValues {
+    Str(HashSet<String>),
+    Int(HashSet<i128>),
+    Bool(HashSet<bool>),
+}
+
+impl EqMembership {
+    /// Builds the set, or `None` to keep the per-literal comparison path.
+    ///
+    /// Every literal must be a non-`NULL` scalar of exactly `data_type`. A `NULL` literal leaves the
+    /// rows no other literal matches `NULL` rather than `false`, and a literal of a different type
+    /// reaches the rows through Arrow's coercion; both keep the per-literal comparison.
+    fn try_new(literals: &[Scalar<ArrayRef>], data_type: &DataType) -> Option<Self> {
+        let values = match data_type {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                let mut set = HashSet::with_capacity(literals.len());
+                for literal in literals {
+                    set.insert(literal_str(literal_array(literal, data_type)?)?);
+                }
+                EqValues::Str(set)
+            }
+            DataType::Boolean => {
+                let mut set = HashSet::with_capacity(literals.len());
+                for literal in literals {
+                    set.insert(literal_bool(literal_array(literal, data_type)?)?);
+                }
+                EqValues::Bool(set)
+            }
+            _ => {
+                let mut set = HashSet::with_capacity(literals.len());
+                for literal in literals {
+                    set.insert(literal_int(literal_array(literal, data_type)?)?);
+                }
+                EqValues::Int(set)
+            }
+        };
+        Some(Self {
+            data_type: data_type.clone(),
+            values,
+        })
+    }
+
+    /// Probes every row, or `None` when `array` is not exactly the literals' type.
+    fn probe(&self, array: &dyn Array) -> Option<BooleanArray> {
+        if array.data_type() != &self.data_type {
+            return None;
+        }
+        let nulls = array.logical_nulls();
+        let mut matched = BooleanBufferBuilder::new(array.len());
+        match &self.values {
+            EqValues::Str(set) => for_each_str_value(array, |value| {
+                matched.append(value.is_some_and(|value| set.contains(value)));
+            })?,
+            EqValues::Int(set) => for_each_int_value(array, |value| {
+                matched.append(value.is_some_and(|value| set.contains(&value)));
+            })?,
+            EqValues::Bool(set) => for_each_bool_value(array, |value| {
+                matched.append(value.is_some_and(|value| set.contains(&value)));
+            })?,
+        }
+        Some(BooleanArray::new(matched.finish(), nulls))
+    }
+}
+
+/// Returns the literal's one-element array, which must be a non-`NULL` scalar of `data_type`.
+fn literal_array<'a>(literal: &'a Scalar<ArrayRef>, data_type: &DataType) -> Option<&'a dyn Array> {
+    let array = literal.get().0;
+    (array.len() == 1 && array.data_type() == data_type && !array.is_null(0)).then_some(array)
+}
+
+fn literal_str(array: &dyn Array) -> Option<String> {
+    let mut value = None;
+    for_each_str_value(array, |visited| value = visited.map(str::to_string))?;
+    value
+}
+
+fn literal_int(array: &dyn Array) -> Option<i128> {
+    let mut value = None;
+    for_each_int_value(array, |visited| value = visited)?;
+    value
+}
+
+fn literal_bool(array: &dyn Array) -> Option<bool> {
+    let mut value = None;
+    for_each_bool_value(array, |visited| value = visited)?;
+    value
+}
+
+/// Visits each string value, with `None` for a `NULL` row.
+fn for_each_str_value<'a>(
+    array: &'a dyn Array,
+    mut visit: impl FnMut(Option<&'a str>),
+) -> Option<()> {
+    macro_rules! visit_all {
+        ($($array_type:ty),+ $(,)?) => {
+            $(
+                if let Some(values) = array.as_any().downcast_ref::<$array_type>() {
+                    for index in 0..values.len() {
+                        visit(values.is_valid(index).then(|| values.value(index)));
+                    }
+                    return Some(());
+                }
+            )+
+        };
+    }
+    visit_all!(StringArray, LargeStringArray, StringViewArray);
+    None
+}
+
+/// Visits each value of an integer-like column widened to `i128`, with `None` for a `NULL` row.
+///
+/// Every listed Arrow type compares by integer value, so a widened key preserves equality.
+fn for_each_int_value(array: &dyn Array, mut visit: impl FnMut(Option<i128>)) -> Option<()> {
+    macro_rules! visit_all {
+        ($($array_type:ty),+ $(,)?) => {
+            $(
+                if let Some(values) = array.as_any().downcast_ref::<PrimitiveArray<$array_type>>() {
+                    for index in 0..values.len() {
+                        visit(values.is_valid(index).then(|| values.value(index).into()));
+                    }
+                    return Some(());
+                }
+            )+
+        };
+    }
+    visit_all!(
+        Int8Type,
+        Int16Type,
+        Int32Type,
+        Int64Type,
+        UInt8Type,
+        UInt16Type,
+        UInt32Type,
+        UInt64Type,
+        Date32Type,
+        Date64Type,
+        TimestampSecondType,
+        TimestampMillisecondType,
+        TimestampMicrosecondType,
+        TimestampNanosecondType,
+    );
+    None
+}
+
+fn for_each_bool_value(array: &dyn Array, mut visit: impl FnMut(Option<bool>)) -> Option<()> {
+    let values = array.as_any().downcast_ref::<BooleanArray>()?;
+    for index in 0..values.len() {
+        visit(values.is_valid(index).then(|| values.value(index)));
+    }
+    Some(())
 }
 
 /// A regular expression compiled on first use with a pool of per-array scratch spaces.
@@ -544,19 +732,21 @@ mod tests {
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::logical_expr::{BinaryExpr, Expr, Literal, Operator, col, lit};
     use datafusion::physical_expr::create_physical_expr;
-    use datafusion_common::arrow::array::{ArrayRef, Datum};
+    use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
     use datafusion_common::arrow::buffer::BooleanBuffer;
     use datafusion_common::{Column, DFSchema, ScalarValue};
     use datatypes::arrow::array::{
-        Array, BooleanArray, DictionaryArray, LargeStringArray, RecordBatch, StringArray,
-        StringArrayType, StringViewArray, UInt32Array,
+        Array, BooleanArray, Date32Array, Date64Array, DictionaryArray, Float64Array, Int32Array,
+        LargeStringArray, RecordBatch, StringArray, StringArrayType, StringViewArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
     };
     use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt32Type};
     use datatypes::value::Value;
     use regex::Regex;
 
     use crate::filter::predicate::{
-        CompiledRegex, SimplePredicate, regexp_is_match_dictionary, regexp_is_match_scalar,
+        CompiledRegex, EqMembership, SimplePredicate, regexp_is_match_dictionary,
+        regexp_is_match_scalar,
     };
     use crate::filter::{SimpleFilterEvaluator, batch_filter};
 
@@ -733,27 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn in_list_of_non_float_columns_becomes_equality_chain() {
-        let string_list = col("label").in_list(vec![lit("a"), lit("b"), lit("c")], false);
-        assert!(
-            matches!(
-                SimplePredicate::try_new(&string_list, Some(&DataType::Utf8)),
-                Some(SimplePredicate::OrEqChain { .. })
-            ),
-            "{string_list}"
-        );
-
-        let int_list = col("i").in_list(vec![lit(1_i64), lit(2_i64), lit(3_i64)], false);
-        assert!(
-            matches!(
-                SimplePredicate::try_new(&int_list, Some(&DataType::Int64)),
-                Some(SimplePredicate::OrEqChain { .. })
-            ),
-            "{int_list}"
-        );
-    }
-
-    #[test]
     fn in_list_rejects_nested_literals() {
         let column_type = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
         let list = |value: i32| {
@@ -816,6 +985,194 @@ mod tests {
             SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
                 .is_some(),
             "{expr}"
+        );
+    }
+
+    /// The per-literal comparison the membership path replaces, kept as the reference mask.
+    fn linear_equality_chain(literals: &[Scalar<ArrayRef>], input: &ArrayRef) -> BooleanArray {
+        use datafusion_common::arrow::compute::kernels::cmp;
+        use datatypes::compute::or_kleene;
+
+        let mut result = BooleanArray::from(vec![false; input.len()]);
+        for literal in literals {
+            let rhs = cmp::eq(input, literal).unwrap();
+            result = or_kleene(&result, &rhs).unwrap();
+        }
+        result
+    }
+
+    fn assert_chain_equivalence(name: &str, input: ArrayRef, literals: Vec<ScalarValue>) {
+        let literals = literals
+            .iter()
+            .map(|literal| literal.to_scalar().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            EqMembership::try_new(&literals, input.data_type()).is_some(),
+            "{name}: the membership path must apply"
+        );
+        let chain = SimplePredicate::OrEqChain {
+            literals: literals.clone(),
+        };
+        assert_eq!(
+            linear_equality_chain(&literals, &input),
+            chain.evaluate(&input, input.len()).unwrap(),
+            "{name}: membership must match the per-literal comparison"
+        );
+    }
+
+    #[test]
+    fn equality_chain_membership_matches_per_literal_comparison() {
+        let strings = vec![Some("lo"), Some("eth0"), None, Some(""), Some("lo")];
+        let utf8 = |value: &str| ScalarValue::Utf8(Some(value.to_string()));
+        let large_utf8 = |value: &str| ScalarValue::LargeUtf8(Some(value.to_string()));
+        let utf8_view = |value: &str| ScalarValue::Utf8View(Some(value.to_string()));
+        // A duplicate literal, a literal no row carries, and the empty string.
+        let members = |literal: &dyn Fn(&str) -> ScalarValue| {
+            ["eth0", "eth0", "absent", ""].map(literal).to_vec()
+        };
+        for (name, input, literal) in [
+            (
+                "utf8",
+                Arc::new(StringArray::from(strings.clone())) as ArrayRef,
+                &utf8 as &dyn Fn(&str) -> ScalarValue,
+            ),
+            (
+                "large_utf8",
+                Arc::new(LargeStringArray::from(strings.clone())) as ArrayRef,
+                &large_utf8,
+            ),
+            (
+                "utf8_view",
+                Arc::new(StringViewArray::from(strings.clone())) as ArrayRef,
+                &utf8_view,
+            ),
+        ] {
+            assert_chain_equivalence(name, input, members(literal));
+        }
+        assert_chain_equivalence(
+            "int32",
+            Arc::new(Int32Array::from(vec![Some(1), Some(-2), None, Some(7)])),
+            vec![
+                ScalarValue::Int32(Some(-2)),
+                ScalarValue::Int32(Some(7)),
+                ScalarValue::Int32(Some(7)),
+            ],
+        );
+        assert_chain_equivalence(
+            "uint64 above i64::MAX",
+            Arc::new(UInt64Array::from(vec![
+                Some(u64::MAX),
+                Some(0),
+                None,
+                Some(42),
+            ])),
+            vec![
+                ScalarValue::UInt64(Some(u64::MAX)),
+                ScalarValue::UInt64(Some(42)),
+            ],
+        );
+        assert_chain_equivalence(
+            "boolean",
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            vec![ScalarValue::Boolean(Some(true))],
+        );
+        assert_chain_equivalence(
+            "date32",
+            Arc::new(Date32Array::from(vec![Some(1), Some(2), None, Some(3)])),
+            vec![ScalarValue::Date32(Some(2)), ScalarValue::Date32(Some(9))],
+        );
+        assert_chain_equivalence(
+            "date64",
+            Arc::new(Date64Array::from(vec![Some(1), Some(2), None, Some(3)])),
+            vec![ScalarValue::Date64(Some(3))],
+        );
+        assert_chain_equivalence(
+            "timestamp millisecond",
+            Arc::new(TimestampMillisecondArray::from(vec![
+                Some(1_000),
+                Some(2_000),
+                None,
+                Some(1_000),
+            ])),
+            vec![
+                ScalarValue::TimestampMillisecond(Some(2_000), None),
+                ScalarValue::TimestampMillisecond(Some(2_000), None),
+            ],
+        );
+        assert_chain_equivalence(
+            "timestamp nanosecond",
+            Arc::new(TimestampNanosecondArray::from(vec![
+                Some(5),
+                Some(6),
+                None,
+                Some(5),
+            ])),
+            vec![ScalarValue::TimestampNanosecond(Some(6), None)],
+        );
+    }
+
+    #[test]
+    fn equality_chain_membership_declines_types_without_exact_membership() {
+        let literal = |value: ScalarValue| value.to_scalar().unwrap();
+        let dictionary = Arc::new(DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![Some(0), Some(1)]),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
+        )) as ArrayRef;
+        for data_type in [
+            dictionary.data_type().clone(),
+            DataType::Binary,
+            DataType::Float32,
+            DataType::Float64,
+        ] {
+            assert!(
+                EqMembership::try_new(
+                    &[literal(ScalarValue::Utf8(Some("a".to_string())))],
+                    &data_type
+                )
+                .is_none(),
+                "{data_type:?}"
+            );
+        }
+
+        // A `NULL` literal keeps the comparison path: it makes non-matching rows `NULL`, not
+        // `false`.
+        assert!(
+            EqMembership::try_new(&[literal(ScalarValue::Utf8(None))], &DataType::Utf8).is_none()
+        );
+        // A literal of another type compares through Arrow's coercion, not by set membership.
+        assert!(
+            EqMembership::try_new(&[literal(ScalarValue::Int64(Some(1)))], &DataType::Utf8)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn float_equality_chain_keeps_per_literal_comparison() {
+        let nan = || lit(ScalarValue::Float64(Some(f64::NAN)));
+        let zero = || lit(ScalarValue::Float64(Some(0.0)));
+        // An `OR` of equality comparisons is a chain even for floats.
+        let chain = col("f").eq(zero()).or(col("f").eq(nan()));
+        assert!(matches!(
+            SimplePredicate::try_new(&chain, Some(&DataType::Float64)),
+            Some(SimplePredicate::OrEqChain { .. })
+        ));
+        let input: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::NAN),
+            Some(1.0),
+            None,
+        ]));
+        let literals = vec![
+            ScalarValue::Float64(Some(0.0)).to_scalar().unwrap(),
+            ScalarValue::Float64(Some(f64::NAN)).to_scalar().unwrap(),
+        ];
+        assert!(EqMembership::try_new(&literals, &DataType::Float64).is_none());
+        assert_eq!(
+            linear_equality_chain(&literals, &input),
+            SimplePredicate::OrEqChain { literals }
+                .evaluate(&input, input.len())
+                .unwrap()
         );
     }
 

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
@@ -131,7 +132,8 @@ enum CompiledFastPath {
     LtEq(Vec<u8>),
     Gt(Vec<u8>),
     GtEq(Vec<u8>),
-    InList(Vec<Vec<u8>>),
+    /// Encoded literals of `col IN (...)`, keyed for one lookup per distinct primary key.
+    InList(HashSet<Vec<u8>>),
 }
 
 impl CompiledFastPath {
@@ -172,14 +174,14 @@ impl CompiledFastPath {
             Some(Self::GtEq(encoded(&value)?))
         } else if filter.is_or_eq_chain() {
             let values = filter.literal_list_values()?;
-            let mut list = Vec::with_capacity(values.len());
+            let mut list = HashSet::with_capacity(values.len());
             for value in values {
                 let bytes = encoded(&value)?;
                 // `NULL` never matches in equality comparisons (`NULL = x` is NULL).
                 if bytes.first() == Some(&0) {
                     continue;
                 }
-                list.push(bytes);
+                list.insert(bytes);
             }
             Some(Self::InList(list))
         } else {
@@ -216,9 +218,7 @@ impl CompiledFastPath {
             CompiledFastPath::GtEq(encoded_literal) => {
                 encoded_literal.first() != Some(&0) && encoded_value >= &encoded_literal[..]
             }
-            CompiledFastPath::InList(encoded_literals) => {
-                encoded_literals.iter().any(|lit| encoded_value == &lit[..])
-            }
+            CompiledFastPath::InList(encoded_literals) => encoded_literals.contains(encoded_value),
         }
     }
 }
@@ -641,6 +641,68 @@ mod tests {
         let filters = Arc::new(vec![SimpleFilterEvaluator::try_new(&non_matching).unwrap()]);
         let mut filter = DensePrimaryKeyFilter::new(metadata, filters, codec);
         assert!(!filter.matches(&pk).unwrap());
+    }
+
+    #[test]
+    fn test_dense_primary_key_filter_long_in_list_keeps_verdicts() {
+        let metadata = setup_metadata();
+        let codec = DensePrimaryKeyCodec::new(&metadata);
+        let name = |index: usize| format!("greptime-frontend-6989d9899-{index:05}");
+
+        let present = name(255);
+        let mut literals = (0..255).map(name).collect::<Vec<_>>();
+        literals.push(present.clone());
+        let expr = Expr::Column(Column::from_name("pod")).in_list(
+            literals
+                .iter()
+                .map(|literal| literal.as_str().lit())
+                .collect::<Vec<_>>(),
+            false,
+        );
+        let evaluator = SimpleFilterEvaluator::try_new(&expr).unwrap();
+        let fast_path =
+            CompiledFastPath::try_new(&evaluator, &ConcreteDataType::string_datatype()).unwrap();
+        let CompiledFastPath::InList(encoded) = &fast_path else {
+            panic!("an IN list must compile to the encoded-key fast path");
+        };
+        assert_eq!(256, encoded.len());
+
+        let encode = |value: &str| {
+            let mut pk = Vec::new();
+            codec
+                .encode_to_vec(
+                    [
+                        ValueRef::String(value),
+                        ValueRef::String("greptime-cluster"),
+                        ValueRef::String(value),
+                    ]
+                    .into_iter(),
+                    &mut pk,
+                )
+                .unwrap();
+            let mut offsets = Vec::new();
+            let key = codec
+                .encoded_value_at(&pk, 0, &mut offsets)
+                .unwrap()
+                .to_vec();
+            (pk, key)
+        };
+        let linear = literals
+            .iter()
+            .map(|literal| encode(literal).1)
+            .collect::<Vec<_>>();
+        assert!(linear.contains(&encode(&present).1));
+
+        for probe in [present.as_str(), literals[0].as_str(), "absent"] {
+            let (pk, key) = encode(probe);
+            let per_literal = linear.iter().any(|literal| literal == &key);
+            let mut filter = DensePrimaryKeyFilter::new(
+                metadata.clone(),
+                Arc::new(vec![evaluator.clone()]),
+                DensePrimaryKeyCodec::new(&metadata),
+            );
+            assert_eq!(per_literal, filter.matches(&pk).unwrap(), "{probe}");
+        }
     }
 
     #[test]
