@@ -570,8 +570,10 @@ impl FulltextIndexApplier {
     /// Converts terms, `LIKE` patterns and `OR` groups to predicates.
     ///
     /// Each term token or `LIKE` token becomes its own predicate, so those are conjoined.
-    /// Each `OR` group becomes one predicate whose list holds one probe per branch,
-    /// which the bloom filter applier reads as a disjunction.
+    ///
+    /// An `OR` group is distributed into CNF. A branch of several probes needs all of
+    /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
+    /// probe of every branch, which the bloom filter applier reads as a disjunction.
     fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
@@ -593,10 +595,19 @@ impl FulltextIndexApplier {
             .likes
             .iter()
             .flat_map(|like| probes(like.col_lowered, extract_like_probes(&like.pattern)));
-        let or_predicates = request.or_groups.iter().filter_map(|group| {
-            let mut list = BTreeSet::new();
+
+        // Predicates are conjoined, so a probe set repeated across them is redundant.
+        let mut lists = HashSet::new();
+        for probe in term_probes.chain(like_probes) {
+            lists.insert(iter::once(probe).collect::<BTreeSet<_>>());
+        }
+        'groups: for group in &request.or_groups {
+            if group.is_empty() {
+                continue;
+            }
+            let mut branches = Vec::with_capacity(group.len());
             for branch in group {
-                let branch_probes = match branch {
+                let mut branch_probes = match branch {
                     OrBranch::Term(term) => {
                         probes(term.col_lowered, extract_term_probes(&term.term))
                     }
@@ -604,24 +615,61 @@ impl FulltextIndexApplier {
                         probes(like.col_lowered, extract_like_probes(&like.pattern))
                     }
                 };
+                branch_probes.sort();
+                branch_probes.dedup();
                 // A branch without a probe could still match a row group this
                 // disjunction must keep, so the group prunes nothing instead.
-                list.insert(branch_probes.into_iter().next()?);
+                if branch_probes.is_empty() {
+                    continue 'groups;
+                }
+                branches.push(branch_probes);
             }
-            Some(InListPredicate { list })
-        });
 
-        term_probes
-            .chain(like_probes)
-            .collect::<HashSet<_>>()
+            let exact_clauses = branches
+                .iter()
+                .try_fold(1usize, |clauses, branch| clauses.checked_mul(branch.len()));
+            if !matches!(exact_clauses, Some(clauses) if clauses <= MAX_OR_GROUP_CLAUSES) {
+                // One clause holding each branch's longest probe is one of the clauses
+                // the exact product holds, so keeping only it prunes a subset of the
+                // row groups the exact form prunes, never more.
+                let mut clause = BTreeSet::new();
+                for branch in &branches {
+                    // Safety: branches hold no empty probe list.
+                    let longest = branch.iter().max_by_key(|probe| probe.len()).unwrap();
+                    clause.insert(longest.clone());
+                }
+                lists.insert(clause);
+                continue;
+            }
+
+            let mut clauses = vec![BTreeSet::new()];
+            for branch in &branches {
+                clauses = clauses
+                    .into_iter()
+                    .flat_map(|clause| {
+                        branch.iter().map(move |probe| {
+                            let mut clause = clause.clone();
+                            clause.insert(probe.clone());
+                            clause
+                        })
+                    })
+                    .collect();
+            }
+            lists.extend(clauses);
+        }
+
+        lists
             .into_iter()
-            .map(|p| InListPredicate {
-                list: iter::once(p).collect(),
-            })
-            .chain(or_predicates)
-            .collect::<Vec<_>>()
+            .map(|list| InListPredicate { list })
+            .collect()
     }
 }
+
+/// Upper bound on the clauses one `OR` group may contribute to the CNF form.
+///
+/// A group with more combinations falls back to a single clause, which weakens
+/// pruning but stays sound.
+const MAX_OR_GROUP_CLAUSES: usize = 64;
 
 /// The source of the index.
 #[derive(Clone)]
@@ -1255,6 +1303,77 @@ mod tests {
         })
     }
 
+    /// Returns the probe lists of the predicates for `request`, sorted.
+    fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
+        let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
+            .into_iter()
+            .map(|predicate| predicate.list)
+            .collect::<Vec<_>>();
+        lists.sort();
+        lists
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_distributes_branches() {
+        // `matches_term(col, 'connection refused') OR matches_term(col, 'timeout')`
+        // needs both tokens of the phrase, so it keeps the row groups of exactly
+        // `(connection OR timeout) AND (refused OR timeout)`.
+        let request = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("connection refused", false),
+                term_branch("timeout", false),
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_lists(&request, &test_config(false)),
+            vec![
+                BTreeSet::from([b"connection".to_vec(), b"timeout".to_vec()]),
+                BTreeSet::from([b"refused".to_vec(), b"timeout".to_vec()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_clause_cap() {
+        // Nine probes times eight probes exceeds the cap, so the group contributes one
+        // clause holding each branch's longest probe.
+        let long = "a1 a2 a3 a4 a5 a6 a7 a8 alongside";
+        let other = "b1 b2 b3 b4 b5 b6 b7 blongest";
+        let combinations = extract_term_probes(long).len() * extract_term_probes(other).len();
+        assert!(combinations > MAX_OR_GROUP_CLAUSES, "{combinations}");
+        let request = FulltextRequest {
+            or_groups: vec![vec![term_branch(long, false), term_branch(other, false)]],
+            ..Default::default()
+        };
+        let lists = predicate_lists(&request, &test_config(false));
+        assert_eq!(
+            lists,
+            vec![BTreeSet::from([
+                b"alongside".to_vec(),
+                b"blongest".to_vec()
+            ])],
+            "the exact path would keep 72 clauses"
+        );
+
+        let eight = "c1 c2 c3 c4 c5 c6 c7 c8";
+        let eight_other = "d1 d2 d3 d4 d5 d6 d7 d8";
+        let combinations =
+            extract_term_probes(eight).len() * extract_term_probes(eight_other).len();
+        assert_eq!(combinations, MAX_OR_GROUP_CLAUSES);
+        let request = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch(eight, false),
+                term_branch(eight_other, false),
+            ]],
+            ..Default::default()
+        };
+        let lists = predicate_lists(&request, &test_config(false));
+        assert_eq!(lists.len(), MAX_OR_GROUP_CLAUSES);
+        assert!(lists.iter().all(|list| list.len() == 2));
+        assert!(lists.contains(&BTreeSet::from([b"c3".to_vec(), b"d7".to_vec()])));
+    }
+
     #[test]
     fn test_request_to_predicates_or_group() {
         // `matches_term(col, 'gamma') AND (matches_term(col, 'alpha') OR matches_term(col, 'beta'))`
@@ -1334,6 +1453,19 @@ mod tests {
         assert_eq!(
             FulltextIndexApplier::request_to_predicates(&lowered, &test_config(false)).len(),
             1
+        );
+
+        // A multi-token branch does not help: the probe-less branch still drops the group.
+        let lowered_with_phrase = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("connection refused", false),
+                term_branch("alpha", true),
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&lowered_with_phrase, &test_config(true))
+                .is_empty()
         );
 
         // The same holds for a longer chain: one probe-less branch drops all three.

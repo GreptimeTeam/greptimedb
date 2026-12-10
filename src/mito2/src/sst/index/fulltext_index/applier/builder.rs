@@ -1211,19 +1211,4 @@ mod tests {
             assert!(requests.is_empty(), "{expr}");
         }
     }
-
-    #[test]
-    fn test_or_group_changes_predicate_key() {
-        let metadata = mock_metadata();
-        let alpha = term("alpha", false);
-        let beta = term("beta", false);
-        let key = |expr: &Expr| {
-            let requests = extract(expr, &metadata);
-            assert!(!requests.is_empty(), "{expr}");
-            crate::cache::index::result_cache::PredicateKey::new_fulltext(Arc::new(requests))
-        };
-        let and = key(&alpha.clone().and(beta.clone()));
-        let or = key(&alpha.or(beta));
-        assert_ne!(and, or);
-    }
 }

@@ -4083,12 +4083,21 @@ mod tests {
         let metadata = Arc::new(fulltext_region_metadata());
         let row_group_size = 50;
 
-        // Each row group repeats one text: only rg0 has "alpha", only rg2 has "beta".
+        // Each row group repeats one text: only rg0 has "alpha", only rg2 has "beta",
+        // only rg4 has "connection", and only rg5 has "timeout".
         let flat_batches = vec![
             new_fulltext_record_batch_by_range("a", "alpha zero", "quick brown fox", 0, 50),
             new_fulltext_record_batch_by_range("b", "gamma zero", "quick brown fox", 50, 100),
             new_fulltext_record_batch_by_range("c", "beta zero", "lazy dog", 100, 150),
             new_fulltext_record_batch_by_range("d", "delta zero", "lazy dog", 150, 200),
+            new_fulltext_record_batch_by_range("e", "connection reset", "lazy dog", 200, 250),
+            new_fulltext_record_batch_by_range(
+                "f",
+                "timeout while connecting",
+                "lazy dog",
+                250,
+                300,
+            ),
         ];
         let flat_source = new_flat_source_from_record_batches(flat_batches);
         let write_opts = WriteOptions {
@@ -4144,10 +4153,10 @@ mod tests {
         assert_eq!(selection.row_group_count(), 2);
         assert_eq!(50, selection.get(0).unwrap().row_count());
         assert_eq!(50, selection.get(2).unwrap().row_count());
-        assert_eq!(metrics.filter_metrics.rg_total, 4);
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
         assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
-        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
-        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 4);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 200);
 
         // Under `AND` no row group holds both terms, so every row group is pruned.
         let mut metrics = ReaderMetrics::default();
@@ -4164,8 +4173,30 @@ mod tests {
             .await
             .is_none()
         );
-        assert_eq!(metrics.filter_metrics.rg_total, 4);
-        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 4);
-        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 200);
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 6);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 300);
+
+        // A branch of two probes needs both of them, so
+        // `matches_term(text_bloom, 'connection refused') OR
+        // matches_term(text_bloom, 'timeout')` prunes rg4, which holds only
+        // "connection", while rg5 holds "timeout".
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![term("connection refused").or(term("timeout"))],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 1);
+        assert_eq!(50, selection.get(5).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 5);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 250);
     }
 }
