@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
@@ -145,6 +145,84 @@ impl FulltextIndexApplyMetrics {
     }
 }
 
+/// The probes of every pattern in the requests, extracted once when the applier is
+/// built.
+///
+/// `request_to_predicates` resolves every pattern through this map, so it looks up
+/// nothing that `FulltextIndexApplier::new` did not see.
+#[derive(Default)]
+struct PatternProbes {
+    terms: HashMap<String, Vec<String>>,
+    likes: HashMap<String, Vec<String>>,
+    regexes: HashMap<String, Vec<String>>,
+}
+
+impl PatternProbes {
+    fn new<'a>(requests: impl IntoIterator<Item = &'a FulltextRequest>) -> Self {
+        let mut probes = Self::default();
+        for request in requests {
+            for term in &request.terms {
+                probes.insert_term(&term.term);
+            }
+            for like in &request.likes {
+                probes.insert_like(&like.pattern);
+            }
+            for regex in &request.regexes {
+                probes.insert_regex(&regex.pattern);
+            }
+            for leaf in request
+                .or_groups
+                .iter()
+                .flatten()
+                .flat_map(|branch| &branch.leaves)
+            {
+                match leaf {
+                    OrBranchLeaf::Term(term) => probes.insert_term(&term.term),
+                    OrBranchLeaf::Like(like) => probes.insert_like(&like.pattern),
+                    OrBranchLeaf::Regex(regex) => probes.insert_regex(&regex.pattern),
+                }
+            }
+        }
+        probes
+    }
+
+    fn insert_term(&mut self, term: &str) {
+        self.terms
+            .entry(term.to_owned())
+            .or_insert_with(|| extract_term_probes(term));
+    }
+
+    fn insert_like(&mut self, pattern: &str) {
+        self.likes
+            .entry(pattern.to_owned())
+            .or_insert_with(|| extract_like_probes(pattern));
+    }
+
+    fn insert_regex(&mut self, pattern: &str) {
+        self.regexes
+            .entry(pattern.to_owned())
+            .or_insert_with(|| extract_regex_probes(pattern));
+    }
+
+    fn term(&self, term: &str) -> &[String] {
+        self.terms.get(term).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn like(&self, pattern: &str) -> &[String] {
+        self.likes
+            .get(pattern)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn regex(&self, pattern: &str) -> &[String] {
+        self.regexes
+            .get(pattern)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
 /// `FulltextIndexApplier` is responsible for applying fulltext index to the provided SST files
 pub struct FulltextIndexApplier {
     /// Requests to be applied.
@@ -152,6 +230,9 @@ pub struct FulltextIndexApplier {
 
     /// Expected fulltext settings from the current schema.
     expected_options: BTreeMap<IndexTarget, FulltextOptions>,
+
+    /// Probes of every pattern in `requests`.
+    probes: PatternProbes,
 
     /// The source of the index.
     index_source: IndexSource,
@@ -182,12 +263,14 @@ impl FulltextIndexApplier {
                     .map(|options| (target.clone(), options))
             })
             .collect();
+        let probes = PatternProbes::new(requests.values());
         let requests = Arc::new(requests);
         let index_source = IndexSource::new(table_dir, path_type, puffin_manager_factory, store);
 
         Self {
             requests,
             expected_options,
+            probes,
             index_source,
             bloom_filter_index_cache: None,
         }
@@ -492,7 +575,7 @@ impl FulltextIndexApplier {
         let config =
             Config::from_blob_metadata(reader.metadata()).context(ApplyFulltextIndexSnafu)?;
 
-        let predicates = Self::request_to_predicates(request, &config);
+        let predicates = Self::request_to_predicates(request, &config, &self.probes);
         if predicates.is_empty() {
             // Nothing to prune with, so skip the bloom filter read of this column.
             return Ok(false);
@@ -589,31 +672,38 @@ impl FulltextIndexApplier {
     /// An `OR` group is distributed into CNF. A branch of several probes needs all of
     /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
     /// probe of every branch, which the bloom filter applier reads as a disjunction.
-    fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
+    ///
+    /// `probes` holds the extraction of every pattern the request uses, done once when
+    /// the applier was built.
+    fn request_to_predicates(
+        request: &FulltextRequest,
+        config: &Config,
+        probes: &PatternProbes,
+    ) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
-        let probes = |col_lowered: bool, probes: Vec<String>| -> Vec<Vec<u8>> {
+        let to_bytes = |col_lowered: bool, probes: &[String]| -> Vec<Vec<u8>> {
             match (col_lowered, config.case_sensitive) {
                 (true, true) => vec![],
                 (false, false) => probes
                     .iter()
                     .map(|p| p.to_lowercase().into_bytes())
                     .collect(),
-                _ => probes.into_iter().map(String::into_bytes).collect(),
+                _ => probes.iter().map(|p| p.as_bytes().to_vec()).collect(),
             }
         };
         let term_probes = request
             .terms
             .iter()
-            .flat_map(|term| probes(term.col_lowered, extract_term_probes(&term.term)));
+            .flat_map(|term| to_bytes(term.col_lowered, probes.term(&term.term)));
         let like_probes = request
             .likes
             .iter()
-            .flat_map(|like| probes(like.col_lowered, extract_like_probes(&like.pattern)));
+            .flat_map(|like| to_bytes(like.col_lowered, probes.like(&like.pattern)));
         let regex_probes = request
             .regexes
             .iter()
-            .flat_map(|regex| probes(regex.col_lowered, extract_regex_probes(&regex.pattern)));
+            .flat_map(|regex| to_bytes(regex.col_lowered, probes.regex(&regex.pattern)));
 
         // Predicates are conjoined, so a probe set repeated across them is redundant.
         let mut lists = HashSet::new();
@@ -631,13 +721,13 @@ impl FulltextIndexApplier {
                     .iter()
                     .flat_map(|leaf| match leaf {
                         OrBranchLeaf::Term(term) => {
-                            probes(term.col_lowered, extract_term_probes(&term.term))
+                            to_bytes(term.col_lowered, probes.term(&term.term))
                         }
                         OrBranchLeaf::Like(like) => {
-                            probes(like.col_lowered, extract_like_probes(&like.pattern))
+                            to_bytes(like.col_lowered, probes.like(&like.pattern))
                         }
                         OrBranchLeaf::Regex(regex) => {
-                            probes(regex.col_lowered, extract_regex_probes(&regex.pattern))
+                            to_bytes(regex.col_lowered, probes.regex(&regex.pattern))
                         }
                     })
                     .collect::<Vec<_>>();
@@ -1164,8 +1254,8 @@ mod tests {
                     .unwrap()
                     .into_iter()
                     .collect::<HashSet<_>>();
-                let predicates =
-                    FulltextIndexApplier::request_to_predicates(&self.request(), &config);
+                let request = self.request();
+                let predicates = predicates(&request, &config);
                 for predicate in &predicates {
                     assert!(
                         predicate.list.iter().any(|probe| tokens.contains(probe)),
@@ -1599,9 +1689,28 @@ mod tests {
         }
     }
 
+    /// Returns the predicates for `request` under `config`.
+    fn predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
+        FulltextIndexApplier::request_to_predicates(request, config, &PatternProbes::new([request]))
+    }
+
     /// Returns the probe lists of the predicates for `request`, sorted.
     fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
-        let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
+        let mut lists = predicates(request, config)
+            .into_iter()
+            .map(|predicate| predicate.list)
+            .collect::<Vec<_>>();
+        lists.sort();
+        lists
+    }
+
+    /// Returns the probe lists assembled through `probes`, sorted.
+    fn predicate_lists_with(
+        request: &FulltextRequest,
+        config: &Config,
+        probes: &PatternProbes,
+    ) -> Vec<BTreeSet<Vec<u8>>> {
+        let mut lists = FulltextIndexApplier::request_to_predicates(request, config, probes)
             .into_iter()
             .map(|predicate| predicate.list)
             .collect::<Vec<_>>();
@@ -1739,8 +1848,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let and_predicates =
-            FulltextIndexApplier::request_to_predicates(&and_request, &test_config(false));
+        let and_predicates = predicates(&and_request, &test_config(false));
         let mut and_lists = and_predicates
             .iter()
             .map(|p| p.list.clone())
@@ -1767,12 +1875,8 @@ mod tests {
             ]],
             ..Default::default()
         };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(true))
-                .is_empty()
-        );
-        let case_insensitive =
-            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(false));
+        assert!(predicates(&lowered_chain, &test_config(true)).is_empty());
+        let case_insensitive = predicates(&lowered_chain, &test_config(false));
         assert_eq!(case_insensitive.len(), 1);
         assert_eq!(
             case_insensitive[0].list,
@@ -1788,10 +1892,7 @@ mod tests {
             ]],
             ..Default::default()
         };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false))
-                .is_empty()
-        );
+        assert!(predicates(&empty_branch, &test_config(false)).is_empty());
 
         // A group whose branches all have probes keeps one probe per branch.
         let usable = FulltextRequest {
@@ -1806,10 +1907,10 @@ mod tests {
             ]],
             ..Default::default()
         };
-        let predicates = FulltextIndexApplier::request_to_predicates(&usable, &test_config(false));
-        assert_eq!(predicates.len(), 1);
+        let usable_predicates = predicates(&usable, &test_config(false));
+        assert_eq!(usable_predicates.len(), 1);
         assert_eq!(
-            predicates[0].list,
+            usable_predicates[0].list,
             BTreeSet::from([b"flow".to_vec(), b"disk".to_vec()])
         );
     }
@@ -1852,9 +1953,7 @@ mod tests {
             ]],
             ..Default::default()
         };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&no_probe, &test_config(false)).is_empty()
-        );
+        assert!(predicates(&no_probe, &test_config(false)).is_empty());
 
         // `lower(text) ~ pattern` gets what `LIKE` gets: no probes on a case-sensitive
         // index, the pattern's own case on a case-insensitive one.
@@ -1865,9 +1964,7 @@ mod tests {
             ]],
             ..Default::default()
         };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&lowered, &test_config(true)).is_empty()
-        );
+        assert!(predicates(&lowered, &test_config(true)).is_empty());
         assert_eq!(
             predicate_lists(&lowered, &test_config(false)),
             vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
@@ -1886,6 +1983,91 @@ mod tests {
             vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
         );
     }
+
+    #[test]
+    fn test_request_to_predicates_reuses_extraction() {
+        let request = FulltextRequest {
+            terms: vec![FulltextTerm {
+                col_lowered: false,
+                term: "connection refused".into(),
+            }],
+            likes: vec![FulltextLike {
+                col_lowered: false,
+                pattern: "%disk full%".into(),
+            }],
+            regexes: vec![
+                FulltextRegex {
+                    col_lowered: false,
+                    pattern: "^error: memory".into(),
+                },
+                FulltextRegex {
+                    col_lowered: false,
+                    pattern: "^error: memory".into(),
+                },
+                FulltextRegex {
+                    col_lowered: false,
+                    pattern: "^warn: cpu".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // One map stands for the applier of a scan, so both calls stand for two files.
+        let probes = PatternProbes::new([&request]);
+        let first = predicate_lists_with(&request, &test_config(false), &probes);
+        let second = predicate_lists_with(&request, &test_config(false), &probes);
+        assert_eq!(first, second);
+        assert!(first.contains(&BTreeSet::from([b"connection".to_vec()])));
+        // One extraction per distinct pattern, however many leaves repeat it.
+        assert_eq!(probes.terms.len(), 1);
+        assert_eq!(probes.likes.len(), 1);
+        assert_eq!(probes.regexes.len(), 2);
+    }
+
+    #[test]
+    fn test_request_to_predicates_case_sensitivity_is_per_config() {
+        let request = FulltextRequest {
+            terms: vec![FulltextTerm {
+                col_lowered: false,
+                term: "Disk Full".into(),
+            }],
+            regexes: vec![FulltextRegex {
+                col_lowered: false,
+                pattern: "^Disk Full$".into(),
+            }],
+            ..Default::default()
+        };
+        let probes = PatternProbes::new([&request]);
+        let sensitive = predicate_lists_with(&request, &test_config(true), &probes);
+        let insensitive = predicate_lists_with(&request, &test_config(false), &probes);
+        assert_eq!(
+            sensitive,
+            vec![
+                BTreeSet::from([b"Disk".to_vec()]),
+                BTreeSet::from([b"Full".to_vec()]),
+            ]
+        );
+        assert_eq!(
+            insensitive,
+            vec![
+                BTreeSet::from([b"disk".to_vec()]),
+                BTreeSet::from([b"full".to_vec()]),
+            ]
+        );
+        // The probes are shared, so asking again, in either order, must not return the
+        // other config's casing.
+        assert_eq!(
+            predicate_lists_with(&request, &test_config(false), &probes),
+            insensitive
+        );
+        assert_eq!(
+            predicate_lists_with(&request, &test_config(true), &probes),
+            sensitive
+        );
+        assert_eq!(probes.terms.len(), 1);
+        assert_eq!(probes.regexes.len(), 1);
+    }
+
     pub(crate) fn json_metadata(options: Option<FulltextOptions>) -> RegionMetadata {
         let mut builder = RegionMetadataBuilder::from_existing(mock_metadata_with_fulltext(
             FulltextBackend::Bloom,
