@@ -93,8 +93,17 @@ fn file_key_shape<T: ServerConfig>(opts: &GreptimeOptions<T>) -> serde_json::Res
     Ok(shape)
 }
 
-/// Adds accepted input keys that do not necessarily appear in serialized options.
+/// A component whose TOML keys can be checked against the shapes it accepts.
 pub(crate) trait ServerConfig: Configurable {
+    /// Adds every input key this component accepts that the serialized options do not
+    /// show, so the key check recognizes it.
+    ///
+    /// Serialized options are a lossy view of what Serde accepts. Adding an option with
+    /// `#[serde(alias = ...)]`, `#[serde(skip_serializing)]`, a renaming or redacting
+    /// serializer, or keeping a retired key as a no-op means the key has to be added
+    /// here too, or `--strict` rejects a valid file. The same holds for options of a
+    /// backend variant that is not selected and for maps whose keys belong to the user.
+    /// Only key paths are compared; values are never read.
     fn include_additional_file_keys(_shape: &mut Value) -> serde_json::Result<()> {
         Ok(())
     }
