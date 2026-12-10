@@ -433,25 +433,42 @@ pub fn set_query_timeout(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
 fn parse_pg_query_timeout_input(input: &str) -> Result<u64> {
     match input.parse::<u64>() {
         Ok(timeout) => Ok(timeout),
-        Err(_) => PG_TIME_INPUT_REGEX
-            .captures(input)
-            .and_then(|captures| {
-                let unit_millis = match &captures[2] {
-                    "ms" => 1,
-                    "s" => 1000,
-                    "min" => 60 * 1000,
-                    "h" => 60 * 60 * 1000,
-                    "d" => 24 * 60 * 60 * 1000,
-                    _ => unreachable!("regex failed"),
-                };
-                captures[1].parse::<u64>().ok()?.checked_mul(unit_millis)
+        Err(_) => {
+            let timeout = PG_TIME_INPUT_REGEX
+                .captures(input)
+                .and_then(|captures| {
+                    let unit_millis: u64 = match &captures[2] {
+                        "ms" => 1,
+                        "s" => 1000,
+                        "min" => 60 * 1000,
+                        "h" => 60 * 60 * 1000,
+                        "d" => 24 * 60 * 60 * 1000,
+                        _ => return None,
+                    };
+                    Some(
+                        captures[1]
+                            .parse::<u64>()
+                            .ok()
+                            .and_then(|value| value.checked_mul(unit_millis)),
+                    )
+                })
+                .with_context(|| NotSupportedSnafu {
+                    feat: format!(
+                        "Unsupported timeout expr {} in set variable statement",
+                        input
+                    ),
+                })?;
+            timeout.ok_or_else(|| {
+                InvalidConfigValueSnafu.into_error(
+                    session::session_config::Error::InvalidConfigValue {
+                        name: "statement_timeout".to_string(),
+                        value: input.to_string(),
+                        hint: format!("Timeout must not exceed {} milliseconds", u64::MAX),
+                        location: snafu::Location::new(file!(), line!(), column!()),
+                    },
+                )
             })
-            .with_context(|| NotSupportedSnafu {
-                feat: format!(
-                    "Unsupported timeout expr {} in set variable statement",
-                    input
-                ),
-            }),
+        }
     }
 }
 
@@ -540,7 +557,10 @@ mod test {
         assert!(parse_pg_query_timeout_input("").is_err());
         assert!(parse_pg_query_timeout_input(" 50 ms").is_err());
         assert!(parse_pg_query_timeout_input("5s 1ms").is_err());
-        assert!(parse_pg_query_timeout_input("3a").is_err());
+        assert!(matches!(
+            parse_pg_query_timeout_input("3a"),
+            Err(Error::NotSupported { .. })
+        ));
         assert!(parse_pg_query_timeout_input("1.5min").is_err());
         assert!(parse_pg_query_timeout_input("ms").is_err());
         assert!(parse_pg_query_timeout_input("a").is_err());
@@ -557,11 +577,11 @@ mod test {
     fn test_parse_pg_query_timeout_input_overflow() {
         assert!(matches!(
             parse_pg_query_timeout_input("99999999999999999999999ms"),
-            Err(Error::NotSupported { .. })
+            Err(Error::InvalidConfigValue { .. })
         ));
         assert!(matches!(
             parse_pg_query_timeout_input(&format!("{}s", u64::MAX)),
-            Err(Error::NotSupported { .. })
+            Err(Error::InvalidConfigValue { .. })
         ));
         assert_eq!(
             u64::MAX,
@@ -574,6 +594,9 @@ mod test {
             max_days * day_millis,
             parse_pg_query_timeout_input(&format!("{max_days}d")).unwrap()
         );
-        assert!(parse_pg_query_timeout_input(&format!("{}d", max_days + 1)).is_err());
+        assert!(matches!(
+            parse_pg_query_timeout_input(&format!("{}d", max_days + 1)),
+            Err(Error::InvalidConfigValue { .. })
+        ));
     }
 }
