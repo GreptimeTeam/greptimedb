@@ -482,6 +482,24 @@ impl QueryEngineState {
                     enabled: enabled == "true",
                 });
         }
+        let enable_join_scan_bounds = options
+            .get(crate::options::QUERY_ENABLE_JOIN_SCAN_BOUNDS)
+            .map_or(true, |enabled| enabled == "true");
+        if let Some(ext) = state
+            .config_mut()
+            .options_mut()
+            .extensions
+            .get_mut::<crate::dist_plan::JoinScanBoundsOptions>()
+        {
+            ext.enabled = enable_join_scan_bounds;
+        } else {
+            state.config_mut().options_mut().extensions.insert(
+                crate::dist_plan::JoinScanBoundsOptions {
+                    enabled: enable_join_scan_bounds,
+                    ..Default::default()
+                },
+            );
+        }
         Ok(query_ctx)
     }
 

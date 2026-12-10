@@ -37,9 +37,20 @@ pub fn canonical_query_option_name(key: &str) -> Option<String> {
         "query.experimental_slice_agg_cache" => {
             Some("query.experimental_slice_agg_cache".to_string())
         }
+        "query.enable_join_scan_bounds" => Some("query.enable_join_scan_bounds".to_string()),
         _ if key.starts_with("datafusion.optimizer.") => Some(key),
         _ => None,
     }
+}
+
+/// Returns whether a query option is consumed solely on the Frontend and must be
+/// stripped from outgoing wire [`api::v1::QueryContext::extensions`] so mixed-version
+/// Datanodes never reject unknown Frontend-only options.
+pub fn is_frontend_only_query_option(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "query.enable_join_scan_bounds"
+    )
 }
 
 /// Maximum query parallelism accepted through public query-option inputs.

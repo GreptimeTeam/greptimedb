@@ -363,6 +363,7 @@ impl From<QueryContext> for api::v1::QueryContext {
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
+        extensions.retain(|key, _| !crate::query_options::is_frontend_only_query_option(key));
         if mutable_inner.read_preference != ReadPreference::Leader {
             extensions.insert(
                 READ_PREFERENCE_EXTENSION_KEY.to_string(),
@@ -1422,5 +1423,24 @@ mod test {
         let wire: api::v1::QueryContext = ctx.into();
         let restored = QueryContext::try_from(wire).unwrap();
         assert!(restored.memory_scope().is_none());
+    }
+
+    #[test]
+    fn test_enable_join_scan_bounds_is_stripped_from_wire_extensions() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        ctx.configuration_parameter()
+            .set_query_option("query.enable_join_scan_bounds", "false")
+            .unwrap();
+        let snapshot = ctx.query_option_snapshot().unwrap();
+        assert_eq!(
+            snapshot.extension("query.enable_join_scan_bounds"),
+            Some("false")
+        );
+        let wire: api::v1::QueryContext = snapshot.into();
+        assert!(
+            !wire
+                .extensions
+                .contains_key("query.enable_join_scan_bounds")
+        );
     }
 }
