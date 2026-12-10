@@ -1,0 +1,19 @@
+src/mito2/src/compaction/scheduler_test.rs
+  s_17057bba187655::t_803093575512a8 1773-1775,1777,1867-1879,1885-1896,1907,1909-1916
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f02e54ff40613698186a420908ace87b472d96fe",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
