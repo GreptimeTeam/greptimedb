@@ -11012,7 +11012,7 @@
               "refId": "A"
             }
           ],
-          "title": "Published Remote L0 Input Rows",
+          "title": "Datanode Published Remote L0 Input Rows",
           "type": "timeseries"
         },
         {
@@ -11113,7 +11113,7 @@
               "refId": "A"
             }
           ],
-          "title": "Published Remote L0 Input Files",
+          "title": "Datanode Published Remote L0 Input Files",
           "type": "timeseries"
         },
         {
@@ -11214,7 +11214,7 @@
               "refId": "A"
             }
           ],
-          "title": "Published Remote L0 Input Bytes",
+          "title": "Datanode Published Remote L0 Input Bytes",
           "type": "timeseries"
         }
       ],
@@ -11236,7 +11236,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Completed CreateJob calls per second by datanode and RPC result.",
+          "description": "Measured by the submitting Datanode. Completed CreateJob calls per second by datanode and RPC result.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11337,7 +11337,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Time spent resolving the scheduler and submitting a remote job, grouped by datanode and RPC result.",
+          "description": "Measured by the submitting Datanode. Time spent resolving the scheduler and submitting a remote job, grouped by datanode and RPC result.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11438,7 +11438,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Dispatch attempts per second by scheduler pod and outcome. A successful dispatch means the Compactor accepted the job.",
+          "description": "Reported by the Scheduler host (Metasrv or Datanode). Dispatch attempts per second by scheduler pod and outcome. A successful dispatch means the Compactor accepted the job.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11539,7 +11539,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Time to discover a live Compactor through Metasrv (find_compactor) and to submit the job to that Compactor (execute_job), by scheduler pod.",
+          "description": "Reported by the Scheduler host (Metasrv or Datanode). Time to discover a live Compactor through Metasrv (find_compactor) and to submit the job to that Compactor (execute_job), by scheduler pod.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11640,7 +11640,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Jobs currently executing and the configured background job limit per Compactor.",
+          "description": "Measured by the Compactor process. Jobs currently executing and the configured background job limit per Compactor.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11745,7 +11745,7 @@
               "refId": "B"
             }
           ],
-          "title": "Running Jobs and Slots",
+          "title": "Compactor Running Jobs and Slots",
           "type": "timeseries"
         },
         {
@@ -11753,7 +11753,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Jobs waiting for a local execution slot on each Compactor.",
+          "description": "Measured by the Compactor process. Jobs waiting for a local execution slot on each Compactor.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11846,7 +11846,7 @@
               "refId": "A"
             }
           ],
-          "title": "Queued Jobs",
+          "title": "Compactor Queued Jobs",
           "type": "timeseries"
         },
         {
@@ -11854,7 +11854,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Jobs starting execution per second on each Compactor.",
+          "description": "Measured by the Compactor process. Jobs starting execution per second on each Compactor.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11947,7 +11947,7 @@
               "refId": "A"
             }
           ],
-          "title": "Job Start Rate",
+          "title": "Compactor Job Start Rate",
           "type": "timeseries"
         },
         {
@@ -11955,7 +11955,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "95th percentile of time between submission and the start of execution, grouped by Compactor. Idle intervals have no samples.",
+          "description": "Measured by the Compactor, from submission to its local queue until execution starts. Opening the region happens before enqueue and is timed separately. Idle intervals have no samples.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -12048,7 +12048,7 @@
               "refId": "A"
             }
           ],
-          "title": "Queue Wait P95",
+          "title": "Compactor Queue Wait P95",
           "type": "timeseries"
         },
         {
@@ -12056,7 +12056,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Time spent opening a region, merging SSTs, and notifying the scheduler of the result. The region opens before the job enters the local execution queue.",
+          "description": "Measured by the Compactor process. Time spent opening a region, merging SSTs, and notifying the scheduler of the result. The region opens before the job enters the local execution queue.",
           "fieldConfig": {
             "defaults": {
               "color": {
