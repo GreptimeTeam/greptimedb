@@ -221,6 +221,8 @@ impl ExecState {
         // values, passes every input row through; splitting them would cost more than the
         // aggregation itself.
         if self.hit_slices.is_empty() && (self.pending.is_empty() || self.gave_up()) {
+            // Another partition may have given up after this one collected states.
+            collected.clear();
             return Ok(vec![slice_column.strip(&batch, schema)?]);
         }
         let mut rows: HashMap<i64, Vec<u32>> = HashMap::new();
