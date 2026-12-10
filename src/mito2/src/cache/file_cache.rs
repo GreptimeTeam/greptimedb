@@ -825,7 +825,7 @@ pub struct IndexKey {
 }
 
 impl IndexKey {
-    /// The Narthex inventory ends with its manifest; all preceding objects are in part-ID order.
+    /// Narthex objects are in part-ID order.
     pub(crate) fn narthex_objects(
         file: &crate::sst::file::FileMeta,
         region_dir: &str,
@@ -833,16 +833,11 @@ impl IndexKey {
         let Some(objects) = file.narthex_objects(region_dir) else {
             return Vec::new();
         };
-        let has_manifest = matches!(
-            &file.format,
-            crate::sst::file::FileFormat::NarthexSeriesIndex(_)
-        );
-        let manifest_index = has_manifest.then(|| objects.len() - 1);
         objects
             .into_iter()
             .enumerate()
             .map(|(i, object)| {
-                let part = (Some(i) != manifest_index).then_some(i as u32);
+                let part = i as u32;
                 let kind = match &file.format {
                     crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part),
                     crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part),
@@ -882,9 +877,9 @@ pub enum FileType {
     Parquet,
     /// Puffin file.
     Puffin(u64),
-    /// Immutable part, or the manifest when the part ID is absent.
-    Series(Option<u32>),
-    Samples(Option<u32>),
+    /// Immutable numbered Narthex part.
+    Series(u32),
+    Samples(u32),
 }
 
 impl From<crate::sst::location::SstObjectType> for FileType {
@@ -899,10 +894,8 @@ impl From<crate::sst::location::SstObjectType> for FileType {
 impl fmt::Display for FileType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FileType::Samples(None) => f.write_str("samples"),
-            FileType::Series(None) => f.write_str("series"),
-            FileType::Samples(Some(part)) => write!(f, "{part}.samples"),
-            FileType::Series(Some(part)) => write!(f, "{part}.series"),
+            FileType::Samples(part) => write!(f, "{part}.samples"),
+            FileType::Series(part) => write!(f, "{part}.series"),
             FileType::Parquet => write!(f, "parquet"),
             FileType::Puffin(version) => write!(f, "{}.puffin", version),
         }
@@ -912,17 +905,13 @@ impl fmt::Display for FileType {
 impl FileType {
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
-        match s {
-            "series" => Some(Self::Series(None)),
-            "samples" => Some(Self::Samples(None)),
-            _ if s.ends_with(".series") => {
-                Some(Self::Series(Some(s.strip_suffix(".series")?.parse().ok()?)))
-            }
-            _ if s.ends_with(".samples") => Some(Self::Samples(Some(
-                s.strip_suffix(".samples")?.parse().ok()?,
-            ))),
-            other => crate::sst::location::SstObjectType::parse(other).map(Self::from),
+        if let Some(part) = s.strip_suffix(".series") {
+            return part.parse().ok().map(Self::Series);
         }
+        if let Some(part) = s.strip_suffix(".samples") {
+            return part.parse().ok().map(Self::Samples);
+        }
+        crate::sst::location::SstObjectType::parse(s).map(Self::from)
     }
 
     /// Returns the metric label for this file type.
@@ -950,7 +939,7 @@ fn cache_file_path(cache_file_dir: &str, key: IndexKey) -> String {
     join_path(cache_file_dir, &key.to_string())
 }
 
-/// Parse index key from the file name.
+/// Parses the key from a cache filename.
 fn parse_index_key(name: &str) -> Option<IndexKey> {
     let mut split = name.splitn(3, '.');
     let region_id = split.next().and_then(|s| {
@@ -959,7 +948,6 @@ fn parse_index_key(name: &str) -> Option<IndexKey> {
     })?;
     let file_id = split.next().and_then(|s| FileId::parse_str(s).ok())?;
     let file_type = split.next().and_then(FileType::parse)?;
-
     Some(IndexKey::new(region_id, file_id, file_type))
 }
 
@@ -1145,9 +1133,8 @@ mod tests {
             total_size += bytes.len();
         }
 
-        // Only one part of this generation is resident. Its manifest and earlier parts
-        // may have been evicted before restart.
-        let native = IndexKey::new(region_id, FileId::random(), FileType::Samples(Some(7)));
+        // Earlier numbered parts may have been evicted before restart.
+        let native = IndexKey::new(region_id, FileId::random(), FileType::Samples(7));
         local_store
             .write(&cache.cache_file_path(native), "part")
             .await

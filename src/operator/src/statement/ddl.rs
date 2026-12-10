@@ -32,8 +32,8 @@ use catalog::CatalogManagerRef;
 use chrono::Utc;
 use common_base::regex_pattern::NAME_PATTERN_REG;
 use common_catalog::consts::{
-    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, is_ddl_reserved_table, is_readonly_schema,
-    is_readonly_table,
+    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, is_ddl_reserved_table,
+    is_readonly_schema, is_readonly_table,
 };
 use common_catalog::{format_full_flow_name, format_full_table_name};
 use common_error::ext::BoxedError;
@@ -101,7 +101,7 @@ use sqlparser::ast::{
 use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::TTL_KEY;
+use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use store_api::storage::ColumnId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
@@ -118,12 +118,13 @@ use crate::error::{
     self, AlterExprToRequestSnafu, BuildDfLogicalPlanSnafu, CatalogSnafu, ColumnDataTypeSnafu,
     ColumnNotFoundSnafu, ConvertSchemaSnafu, CreateLogicalTablesSnafu,
     DeserializePartitionExprSnafu, EmptyDdlExprSnafu, ExternalSnafu, ExtractTableNamesSnafu,
-    FlowNotFoundSnafu, InvalidPartitionRuleSnafu, InvalidPartitionSnafu, InvalidSqlSnafu,
-    InvalidTableNameSnafu, InvalidViewNameSnafu, InvalidViewStmtSnafu, NotSupportedSnafu,
-    PartitionExprToPbSnafu, Result, RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu,
-    SchemaNotFoundSnafu, SchemaReadOnlySnafu, SerializePartitionExprSnafu, SubstraitCodecSnafu,
-    TableAlreadyExistsSnafu, TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu,
-    TableReadOnlySnafu, UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
+    FlowNotFoundSnafu, InvalidPartitionColumnsSnafu, InvalidPartitionRuleSnafu,
+    InvalidPartitionSnafu, InvalidSqlSnafu, InvalidTableNameSnafu, InvalidViewNameSnafu,
+    InvalidViewStmtSnafu, NotSupportedSnafu, PartitionExprToPbSnafu, Result,
+    RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu, SchemaNotFoundSnafu, SchemaReadOnlySnafu,
+    SerializePartitionExprSnafu, SubstraitCodecSnafu, TableAlreadyExistsSnafu,
+    TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu, TableReadOnlySnafu,
+    UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
@@ -146,6 +147,13 @@ impl Default for DdlSubmitOptions {
     }
 }
 
+/// Flow option keys the operator accepts, in the order the unknown-option error
+/// lists them.
+///
+/// Only the default build needs this list: it is what the unknown-option error
+/// advertises, while the enterprise build passes every unknown option through to
+/// meta. `max_memory` is an enterprise flow option, so it is deliberately absent
+/// here - the default build rejects it as unknown and must not advertise it.
 #[cfg(not(feature = "enterprise"))]
 const ALLOWED_FLOW_OPTIONS: [&str; 2] = [
     DEFER_ON_MISSING_SOURCE_KEY,
@@ -245,6 +253,8 @@ fn validate_and_normalize_flow_options(
                 DEFER_ON_MISSING_SOURCE_KEY | FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY => {
                     normalize_flow_bool_option(&key, &value)?
                 }
+                // A `ReadableSize` string such as `512MB`; validated by meta.
+                // Enterprise-only: the default build rejects it as unknown below.
                 #[cfg(feature = "enterprise")]
                 _ => value,
                 #[cfg(not(feature = "enterprise"))]
@@ -295,16 +305,12 @@ fn determine_flow_type_for_source_state(
     flow_options: &HashMap<String, String>,
     has_missing_source_table: bool,
     has_instant_ttl_source_table: bool,
-    force_batching: bool,
 ) -> Result<Option<FlowType>> {
-    if has_instant_ttl_source_table && force_batching {
-        // The batching scheduler cannot read instant-TTL source tables, so
-        // reject this combination even when another source table is missing.
+    if has_instant_ttl_source_table {
+        // The batching scheduler cannot read instant-TTL source tables, and it is the
+        // only scheduler left, so reject the flow even when another source is missing.
         return InvalidSqlSnafu {
-            err_msg: format!(
-                "flow '{}' with EVAL INTERVAL requires the batching scheduler, but source tables with ttl=instant are not supported under batching mode; use a TTL longer than the flush interval",
-                flow_name
-            ),
+            err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
         }
         .fail();
     }
@@ -332,29 +338,9 @@ fn determine_flow_type_for_source_state(
     Ok(None)
 }
 
-/// The stateless streaming runtime accepts only a single source scan wrapped by
-/// projections and filters. Keep this check local to the operator: the flow
-/// validator is intentionally private to the flow crate.
-fn is_stateless_flow_plan(plan: &LogicalPlan) -> bool {
-    let mut scans = 0;
-    let mut supported_nodes = true;
-    let result = plan.apply_with_subqueries(|node| {
-        match node {
-            LogicalPlan::TableScan(_) => scans += 1,
-            LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {}
-            LogicalPlan::Distinct(Distinct::All(_)) => {}
-            _ => supported_nodes = false,
-        }
-        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
-    });
+const INSTANT_TTL_FLOW_QUERY_ERROR: &str = "instant-TTL source tables are no longer supported as flow sources; create the flow over a persisted source table with a TTL longer than the flush interval";
 
-    result.is_ok() && supported_nodes && scans == 1
-}
-
-const INSTANT_TTL_FLOW_QUERY_ERROR: &str = "instant-TTL flow sources support only stateless projection/filter queries over one source; non-stateless queries require a persisted source";
-
-const STATELESS_FLOW_QUERY_ERROR: &str =
-    "flow streaming supports only stateless projection/filter queries over one source";
+const DISTINCT_ON_FLOW_QUERY_ERROR: &str = "DISTINCT ON is not supported in flow queries";
 
 impl StatementExecutor {
     pub fn catalog_manager(&self) -> CatalogManagerRef {
@@ -513,7 +499,7 @@ impl StatementExecutor {
             create_table_stmt(&table_ref.table_info(), schema_options, quote_style)
                 .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
-        create_stmt.if_not_exists = false;
+        create_stmt.if_not_exists = stmt.if_not_exists;
 
         let table_info = table_ref.table_info();
         let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?.and_then(
@@ -680,6 +666,7 @@ impl StatementExecutor {
         );
 
         let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
+        validate_new_table_partition_columns(create_table, &partition_cols)?;
         let mut table_info = create_table_info(create_table, partition_cols)?;
 
         let resp = self
@@ -728,8 +715,8 @@ impl StatementExecutor {
 
         // Retention is enforced on the physical table only. Drop it from logical
         // creates (ingest hints, DDL exported by older versions), but keep
-        // `ttl=instant`: the inserter reads it from the logical table to forward
-        // rows to flows without persisting them.
+        // `ttl=instant`: the inserter reads it from the logical table so an
+        // instant write is discarded instead of persisted.
         let create_table_exprs = create_table_exprs
             .iter()
             .cloned()
@@ -1041,18 +1028,17 @@ impl StatementExecutor {
             .context(error::ExecuteDdlSnafu)
     }
 
-    /// Determines the flow type from source-table state, schedule requirements,
-    /// and SQL shape.
+    /// Validates a flow definition against its source tables.
     ///
-    /// Aggregates and persisted-source DISTINCT use batching. Plain DISTINCT is request-local only
-    /// for instant-TTL sources, where it retains the legacy streaming compatibility behavior.
+    /// The batching scheduler is the only execution profile, so this no longer selects a mode.
+    /// It keeps the source-table checks that must happen before the DDL procedure runs
+    /// (missing source opt-in, instant-TTL rejection, `DISTINCT ON` rejection) and always
+    /// reports [`FlowType::Batching`].
     async fn determine_flow_type(
         &self,
         expr: &CreateFlowExpr,
         query_ctx: QueryContextRef,
     ) -> Result<FlowType> {
-        let has_eval_interval = expr.eval_interval.is_some();
-
         let mut has_missing_source_table = false;
         let mut has_instant_ttl_source_table = false;
 
@@ -1076,18 +1062,13 @@ impl StatementExecutor {
 
             if table.table_info().meta.options.ttl == Some(common_time::TimeToLive::Instant) {
                 warn!(
-                    "Source table `{}` for flow `{}`'s ttl=instant, {}",
+                    "Source table `{}` for flow `{}`'s ttl=instant, rejecting flow because instant-TTL sources are not supported as flow sources",
                     format_full_table_name(
                         &src_table_name.catalog_name,
                         &src_table_name.schema_name,
                         &src_table_name.table_name
                     ),
                     expr.flow_name,
-                    if has_eval_interval {
-                        "rejecting flow because EVAL INTERVAL requires the batching scheduler which does not support instant TTL"
-                    } else {
-                        "fallback to streaming mode"
-                    }
                 );
                 has_instant_ttl_source_table = true;
             }
@@ -1098,17 +1079,14 @@ impl StatementExecutor {
             &expr.flow_options,
             has_missing_source_table,
             has_instant_ttl_source_table,
-            has_eval_interval,
         )? {
             return Ok(flow_type);
         }
 
-        // A flow with `EVAL INTERVAL` (and therefore possibly `EVAL OFFSET`)
-        // always uses the batching scheduler: the fixed epoch-phase schedule is
-        // only honored by the batching scheduler, regardless of the SQL shape.
-        // Non-aggregate SQL is supported as an explicit full-query flow (the
-        // batching engine requires a time-window expression or EVAL INTERVAL).
-        if has_eval_interval {
+        // A flow with `EVAL INTERVAL` (and therefore possibly `EVAL OFFSET`) already runs as an
+        // explicit full-query batching flow, whatever its SQL shape, so there is no schedule-less
+        // request-local shape left to reject here.
+        if expr.eval_interval.is_some() {
             return Ok(FlowType::Batching);
         }
 
@@ -1133,27 +1111,11 @@ impl StatementExecutor {
             .map_err(BoxedError::new)
             .context(ExternalSnafu)?;
         if is_tql_query {
-            if has_instant_ttl_source_table {
-                return InvalidSqlSnafu {
-                    err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
-                }
-                .fail();
-            }
             return Ok(FlowType::Batching);
         }
 
-        // Plan before selecting a mode. In particular, instant-TTL sources
-        // must not bypass validation of the stateless streaming subset.
         let plan = match stmt {
-            Statement::Tql(_) => {
-                if has_instant_ttl_source_table {
-                    return InvalidSqlSnafu {
-                        err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
-                    }
-                    .fail();
-                }
-                return Ok(FlowType::Batching);
-            }
+            Statement::Tql(_) => return Ok(FlowType::Batching),
             _ => engine
                 .planner()
                 .plan(&QueryStatement::Sql(stmt.clone()), query_ctx)
@@ -1162,74 +1124,39 @@ impl StatementExecutor {
                 .context(ExternalSnafu)?,
         };
 
-        /// Visitor to classify aggregation and DISTINCT separately. Plain DISTINCT is request
-        /// local only for instant-TTL sources; persisted-source DISTINCT keeps batching semantics.
-        struct FindQueryShape {
-            is_aggr: bool,
-            is_distinct: bool,
+        /// Visitor that only detects `DISTINCT ON`, which has no batching implementation.
+        struct FindDistinctOn {
             has_distinct_on: bool,
         }
 
-        impl TreeNodeVisitor<'_> for FindQueryShape {
+        impl TreeNodeVisitor<'_> for FindDistinctOn {
             type Node = LogicalPlan;
             fn f_down(
                 &mut self,
                 node: &Self::Node,
             ) -> datafusion_common::Result<datafusion_common::tree_node::TreeNodeRecursion>
             {
-                match node {
-                    LogicalPlan::Aggregate(_) => self.is_aggr = true,
-                    LogicalPlan::Distinct(Distinct::All(_)) => self.is_distinct = true,
-                    LogicalPlan::Distinct(Distinct::On(_)) => self.has_distinct_on = true,
-                    _ => (),
+                if matches!(node, LogicalPlan::Distinct(Distinct::On(_))) {
+                    self.has_distinct_on = true;
                 }
                 Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
             }
         }
 
-        let mut query_shape = FindQueryShape {
-            is_aggr: false,
-            is_distinct: false,
+        let mut query_shape = FindDistinctOn {
             has_distinct_on: false,
         };
 
         plan.visit_with_subqueries(&mut query_shape)
             .context(BuildDfLogicalPlanSnafu)?;
-        if query_shape.has_distinct_on {
-            return InvalidSqlSnafu {
-                err_msg: if has_instant_ttl_source_table {
-                    INSTANT_TTL_FLOW_QUERY_ERROR.to_string()
-                } else {
-                    STATELESS_FLOW_QUERY_ERROR.to_string()
-                },
-            }
-            .fail();
-        }
-        if query_shape.is_aggr {
-            return if has_instant_ttl_source_table {
-                InvalidSqlSnafu {
-                    err_msg: INSTANT_TTL_FLOW_QUERY_ERROR.to_string(),
-                }
-                .fail()
-            } else {
-                Ok(FlowType::Batching)
-            };
-        }
-        if query_shape.is_distinct && !has_instant_ttl_source_table {
-            return Ok(FlowType::Batching);
-        }
-
         ensure!(
-            is_stateless_flow_plan(&plan),
+            !query_shape.has_distinct_on,
             InvalidSqlSnafu {
-                err_msg: if has_instant_ttl_source_table {
-                    INSTANT_TTL_FLOW_QUERY_ERROR.to_string()
-                } else {
-                    STATELESS_FLOW_QUERY_ERROR.to_string()
-                },
+                err_msg: DISTINCT_ON_FLOW_QUERY_ERROR.to_string(),
             }
         );
-        Ok(FlowType::Streaming)
+
+        Ok(FlowType::Batching)
     }
 
     #[tracing::instrument(skip_all)]
@@ -1739,7 +1666,7 @@ impl StatementExecutor {
                 .await
                 .context(CatalogSnafu)?
             {
-                tables.push(table.table_info().table_id());
+                tables.push((table_name, table.table_info().table_id()));
             } else if drop_if_exists {
                 // DROP TABLE IF EXISTS meets table not found - ignored
                 continue;
@@ -1751,7 +1678,7 @@ impl StatementExecutor {
             }
         }
 
-        for (table_name, table_id) in table_names.iter().zip(tables.into_iter()) {
+        for (table_name, table_id) in tables {
             self.drop_table_procedure(table_name, table_id, drop_if_exists, query_context.clone())
                 .await?;
 
@@ -2011,12 +1938,16 @@ impl StatementExecutor {
             }
         };
 
-        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
-        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
+        // The deduplication key is fixed by the existing schema, so a repartition must not
+        // introduce a rule that `CREATE TABLE` would refuse.
         let target_partition_column_names = target_partition_columns
             .iter()
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
+        validate_table_partition_columns(&table_info, &target_partition_column_names)?;
+
+        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
+        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
         let timezone = query_context.timezone();
         // Convert SQL Exprs to PartitionExprs.
         let from_partition_exprs = match &request.source {
@@ -2653,6 +2584,104 @@ impl StatementExecutor {
             .await
             .context(error::ExecuteDdlSnafu)
     }
+}
+
+/// Rejects partition columns the engine's deduplication cannot see across.
+///
+/// A deduplicating engine keys a row by its primary keys plus its time index, and
+/// deduplicates inside one region. If a partition expression reads a column outside
+/// that key, two rows sharing the same key can hash/range into different regions and
+/// both survive. Append-only tables keep duplicates by design, so they are free to
+/// partition on any column.
+fn validate_partition_columns_in_dedup_key(
+    table: &str,
+    dedup_columns: &HashSet<&str>,
+    partition_cols: &[String],
+) -> Result<()> {
+    ensure!(
+        partition_cols
+            .iter()
+            .all(|col| dedup_columns.contains(col.as_str())),
+        InvalidPartitionColumnsSnafu {
+            table,
+            reason: "partition column must belong to primary keys or be the time index, \
+                     unless the table is append-only (append_mode = 'true')",
+        }
+    );
+    Ok(())
+}
+
+/// CREATE-side entry: validates the partition columns of a table that does not exist yet.
+fn validate_new_table_partition_columns(
+    create_table: &CreateTableExpr,
+    partition_cols: &[String],
+) -> Result<()> {
+    if keeps_duplicate_rows(
+        &create_table.engine,
+        create_table
+            .table_options
+            .get(APPEND_MODE_KEY)
+            .map(String::as_str),
+    ) {
+        return Ok(());
+    }
+
+    let mut dedup_columns: HashSet<&str> = create_table
+        .primary_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    dedup_columns.insert(create_table.time_index.as_str());
+    validate_partition_columns_in_dedup_key(
+        &create_table.table_name,
+        &dedup_columns,
+        partition_cols,
+    )
+}
+
+/// ALTER-side entry: validates the target partition columns of an existing table.
+///
+/// Repartitioning must not build a rule that `CREATE TABLE` refuses. Only the target
+/// columns are checked, so a table created before this rule can still be moved back to
+/// a rule the deduplication key covers.
+fn validate_table_partition_columns(
+    table_info: &TableInfo,
+    partition_cols: &[String],
+) -> Result<()> {
+    let meta = &table_info.meta;
+    let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
+    if keeps_duplicate_rows(&meta.engine, append_mode.map(String::as_str)) {
+        return Ok(());
+    }
+
+    let schema = &meta.schema;
+    let column_schemas = schema.column_schemas();
+    let mut dedup_columns: HashSet<&str> = meta
+        .primary_key_indices
+        .iter()
+        .map(|&index| column_schemas[index].name.as_str())
+        .collect();
+    if let Some(time_index) = schema.timestamp_column() {
+        dedup_columns.insert(time_index.name.as_str());
+    }
+    // Metric physical tables (and sparse-encoded regions) carry the series identity in
+    // reserved columns. They belong to the deduplication key, but the table metadata does
+    // not list them in `primary_key_indices`.
+    if meta.column_ids.len() == column_schemas.len() {
+        for (index, column_id) in meta.column_ids.iter().enumerate() {
+            if *column_id == store_api::storage::consts::ReservedColumnId::table_id()
+                || *column_id == store_api::storage::consts::ReservedColumnId::tsid()
+            {
+                dedup_columns.insert(column_schemas[index].name.as_str());
+            }
+        }
+    }
+    validate_partition_columns_in_dedup_key(&table_info.name, &dedup_columns, partition_cols)
+}
+
+/// Returns whether the table keeps duplicate rows instead of deduplicating them.
+fn keeps_duplicate_rows(engine: &str, append_mode: Option<&str>) -> bool {
+    engine == FILE_ENGINE || append_mode.is_some_and(|mode| mode == "true")
 }
 
 /// Parse partition statement [Partitions] into [PartitionExpr] and partition columns.
@@ -3301,7 +3330,6 @@ mod test {
 
     #[cfg(feature = "enterprise")]
     use api::v1::meta::{ProcedureDetailResponse, ReconcileRequest, ReconcileResponse};
-    use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField};
     #[cfg(feature = "enterprise")]
     use common_meta::cache_invalidator::{CacheInvalidator, CacheInvalidatorRef};
     #[cfg(feature = "enterprise")]
@@ -3324,9 +3352,6 @@ mod test {
     use common_meta::rpc::procedure::{
         MigrateRegionRequest, MigrateRegionResponse, ProcedureStateResponse,
     };
-    use datafusion::functions_aggregate::expr_fn::count;
-    use datafusion::logical_expr::builder::LogicalTableSource;
-    use datafusion::logical_expr::{LogicalPlanBuilder, col};
     use session::context::QueryContext;
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
@@ -3664,6 +3689,38 @@ mod test {
         );
     }
 
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_validate_and_normalize_flow_options_accepts_max_memory() {
+        // Spelled out: the operator layer only has to let the key through.
+        let options = HashMap::from([("max_memory".to_string(), "512MB".to_string())]);
+
+        // The size string is passed through unchanged; meta validates it.
+        assert_eq!(
+            validate_and_normalize_flow_options(options.clone(), None).unwrap(),
+            options
+        );
+    }
+
+    /// `max_memory` is an enterprise flow option: a default build rejects it as
+    /// unknown, and the error must not list it among the supported options.
+    #[cfg(not(feature = "enterprise"))]
+    #[test]
+    fn test_validate_and_normalize_flow_options_rejects_max_memory() {
+        let err = validate_and_normalize_flow_options(
+            // Spelled out on purpose: the default build does not expose the key.
+            HashMap::from([("max_memory".to_string(), "512MB".to_string())]),
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            "Invalid SQL, error: unknown flow option 'max_memory', supported options: \
+             defer_on_missing_source, experimental_enable_incremental_read",
+            err.to_string()
+        );
+    }
+
     #[cfg(not(feature = "enterprise"))]
     #[test]
     fn test_validate_and_normalize_flow_options_unknown_option() {
@@ -3746,77 +3803,6 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             validate_and_normalize_flow_options(expr.flow_options, None).unwrap(),
             HashMap::from([("access_key_id".to_string(), "['true']".to_string())])
         );
-    }
-
-    fn stateless_test_scan(name: &str) -> LogicalPlan {
-        let schema = arrow::datatypes::Schema::new(vec![ArrowField::new(
-            "value",
-            ArrowDataType::Int32,
-            true,
-        )]);
-        LogicalPlanBuilder::scan(
-            name,
-            Arc::new(LogicalTableSource::new(Arc::new(schema))),
-            None,
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-    }
-
-    #[test]
-    fn test_is_stateless_flow_plan_accepts_scan_projection_and_filter() {
-        let scan = stateless_test_scan("source");
-        assert!(is_stateless_flow_plan(&scan));
-
-        let projection = LogicalPlanBuilder::from(scan.clone())
-            .project(vec![col("value")])
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(is_stateless_flow_plan(&projection));
-
-        let filter = LogicalPlanBuilder::from(projection)
-            .filter(col("value").gt(datafusion_expr::lit(0)))
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(is_stateless_flow_plan(&filter));
-    }
-
-    #[test]
-    fn test_is_stateless_flow_plan_rejects_aggregate_and_multiple_scans() {
-        let scan = stateless_test_scan("source");
-        let aggregate = LogicalPlanBuilder::from(scan.clone())
-            .aggregate(
-                Vec::<datafusion_expr::Expr>::new(),
-                vec![count(col("value"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(!is_stateless_flow_plan(&aggregate));
-
-        let distinct = LogicalPlanBuilder::from(scan.clone())
-            .distinct()
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(is_stateless_flow_plan(&distinct));
-
-        let distinct_on_aggregate = LogicalPlanBuilder::from(aggregate)
-            .distinct()
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(!is_stateless_flow_plan(&distinct_on_aggregate));
-
-        let multiple_scans = LogicalPlanBuilder::from(stateless_test_scan("left"))
-            .cross_join(stateless_test_scan("right"))
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(!is_stateless_flow_plan(&multiple_scans));
     }
 
     // --- Schedule option tests ---
@@ -3915,9 +3901,8 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
 
     #[test]
     fn test_determine_flow_type_for_source_state_missing_sources_require_opt_in() {
-        let err =
-            determine_flow_type_for_source_state("my_flow", &HashMap::new(), true, false, false)
-                .unwrap_err();
+        let err = determine_flow_type_for_source_state("my_flow", &HashMap::new(), true, false)
+            .unwrap_err();
 
         assert!(err.to_string().contains(
             "missing source tables for flow 'my_flow'; use WITH (defer_on_missing_source = true) to create a pending flow"
@@ -3930,39 +3915,32 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             HashMap::from([(DEFER_ON_MISSING_SOURCE_KEY.to_string(), "true".to_string())]);
 
         assert_eq!(
-            determine_flow_type_for_source_state("my_flow", &flow_options, true, true, false)
-                .unwrap(),
+            determine_flow_type_for_source_state("my_flow", &flow_options, true, false).unwrap(),
             Some(FlowType::Batching)
         );
-        let err = determine_flow_type_for_source_state("my_flow", &flow_options, true, true, true)
-            .unwrap_err();
-        assert!(err.to_string().contains(
-            "flow 'my_flow' with EVAL INTERVAL requires the batching scheduler, but source tables with ttl=instant are not supported under batching mode"
-        ));
+        // An instant-TTL source is rejected even when another source is missing.
+        let err =
+            determine_flow_type_for_source_state("my_flow", &flow_options, true, true).unwrap_err();
+        assert!(err.to_string().contains(INSTANT_TTL_FLOW_QUERY_ERROR));
     }
 
     #[test]
     fn test_determine_flow_type_for_source_state_existing_sources_require_plan() {
         assert_eq!(
-            determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, true, false)
-                .unwrap(),
+            determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, false).unwrap(),
             None
         );
     }
 
     #[test]
-    fn test_determine_flow_type_for_source_state_instant_ttl_with_eval_interval_is_rejected() {
-        // A flow with `EVAL INTERVAL` is forced onto the batching scheduler,
-        // which cannot read instant-TTL source tables: reject instead of
-        // silently falling back to streaming (where the schedule/offset would
-        // be ignored).
-        let err =
-            determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, true, true)
-                .unwrap_err();
+    fn test_determine_flow_type_for_source_state_instant_ttl_is_rejected() {
+        // The batching scheduler is the only execution profile left and it
+        // cannot read instant-TTL source tables, so reject them for every flow
+        // instead of silently degrading.
+        let err = determine_flow_type_for_source_state("my_flow", &HashMap::new(), false, true)
+            .unwrap_err();
         assert!(
-            err.to_string().contains(
-                "flow 'my_flow' with EVAL INTERVAL requires the batching scheduler, but source tables with ttl=instant are not supported under batching mode"
-            ),
+            err.to_string().contains(INSTANT_TTL_FLOW_QUERY_ERROR),
             "unexpected error: {err}"
         );
     }
@@ -4162,6 +4140,90 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
     }
 
     #[test]
+    fn test_validate_new_table_partition_columns() {
+        let create_table = CreateTableExpr {
+            table_name: "my_table".to_string(),
+            time_index: "ts".to_string(),
+            primary_keys: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["b".to_string(), "a".to_string()],
+            vec!["ts".to_string()],
+        ] {
+            validate_new_table_partition_columns(&create_table, &partition_columns).unwrap();
+        }
+
+        let err =
+            validate_new_table_partition_columns(&create_table, &["c".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns for table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // Append-only tables keep duplicates, so any column may partition them.
+        let mut append_only = create_table.clone();
+        append_only
+            .table_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        assert!(keeps_duplicate_rows(
+            &append_only.engine,
+            append_only
+                .table_options
+                .get(APPEND_MODE_KEY)
+                .map(String::as_str)
+        ));
+        validate_new_table_partition_columns(&append_only, &["c".to_string()]).unwrap();
+
+        // The file engine never deduplicates rows.
+        let mut file_engine = create_table.clone();
+        file_engine.engine = FILE_ENGINE.to_string();
+        assert!(keeps_duplicate_rows(&file_engine.engine, None));
+        validate_new_table_partition_columns(&file_engine, &["c".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn test_validate_table_partition_columns() {
+        use crate::test_util::new_test_table_info;
+
+        let table_info = new_test_table_info(1024, "my_table", [1].into_iter());
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["ts".to_string()],
+            vec!["a".to_string(), "ts".to_string()],
+        ] {
+            validate_table_partition_columns(&table_info, &partition_columns).unwrap();
+        }
+
+        let err = validate_table_partition_columns(&table_info, &["b".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns for table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // A table that keeps duplicate rows may partition on any column.
+        let mut append_only = new_test_table_info(1025, "my_table", [1].into_iter());
+        append_only
+            .meta
+            .options
+            .extra_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        validate_table_partition_columns(&append_only, &["b".to_string()]).unwrap();
+
+        let mut file_engine = new_test_table_info(1026, "my_table", [1].into_iter());
+        file_engine.meta.engine = FILE_ENGINE.to_string();
+        validate_table_partition_columns(&file_engine, &["b".to_string()]).unwrap();
+    }
+
+    #[test]
     fn test_create_table_with_repartition_partition_num_hint() {
         let key = table::requests::REPARTITION_PARTITION_NUM_HINT_KEY;
         for (value, expected) in [
@@ -4212,6 +4274,37 @@ WITH ('repartition.column.hint' = ' host ')",
                 .extra_options
                 .get(REPARTITION_COLUMN_HINT_KEY),
             Some(&"host".to_string())
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_create_table_info_rejects_sketch_window_on_logical_table() {
+        let key = table::requests::SketchWindow::KEY;
+        let mut expr = create_expr_from_sql(
+            "CREATE TABLE metrics (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric",
+        );
+        expr.table_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical".into());
+        create_table_info(&expr, vec![]).unwrap();
+
+        expr.table_options.insert(key.into(), "10m".into());
+        let err = create_table_info(&expr, vec![]).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::UnrecognizedTableOption {
+                source: table::error::Error::PhysicalTableOption { key: rejected, .. },
+                ..
+            } if rejected == key
+        ));
+
+        expr.table_options.remove(LOGICAL_TABLE_METADATA_KEY);
+        expr.table_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options.get(key).map(String::as_str),
+            Some("10m")
         );
     }
 

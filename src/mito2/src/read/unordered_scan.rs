@@ -49,6 +49,9 @@ use crate::read::{ScannerMetrics, scan_util};
 ///
 /// Only an append only table should use this scanner.
 pub struct UnorderedScan {
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -72,6 +75,7 @@ impl UnorderedScan {
         let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
@@ -329,7 +333,7 @@ impl RegionScanner for UnorderedScan {
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.properties.prepare(request);
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         Ok(())
     }
@@ -352,6 +356,17 @@ impl RegionScanner for UnorderedScan {
             .predicate_group()
             .predicate_without_region();
         predicate.is_some()
+    }
+
+    fn time_range_fingerprint(
+        &self,
+        start: common_time::Timestamp,
+        end: common_time::Timestamp,
+    ) -> Option<store_api::region_engine::TimeRangeFingerprint> {
+        if self.ranges_narrowed {
+            return None;
+        }
+        self.stream_ctx.time_range_fingerprint(start, end)
     }
 
     fn add_dyn_filter_to_predicate(

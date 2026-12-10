@@ -209,9 +209,13 @@ impl ObjectStoreWalReader {
     }
 
     /// Prepares a fresh view and streams only this region's `(after, upper]`.
-    /// Call after the recovery range has been registered in the manifest. Each
-    /// call (including a retry) starts a new LIST; cached indexes never replace
-    /// that LIST. Previously indexed, still-listed immutable objects are reused.
+    /// Call after the recovery range has been registered in the manifest, or,
+    /// for a catchup that replays it before it commits, after reading the
+    /// manifest whose next version that catchup then creates conditionally: a
+    /// live source releases these entries only after a commit that conflicts
+    /// with it. Each call (including a retry) starts a new LIST; cached indexes never
+    /// replace that LIST. Previously indexed, still-listed immutable objects are
+    /// reused.
     ///
     /// The store writing the prefix may collect listed objects before their
     /// indexes are read. An object gone below the sequence where the read stops

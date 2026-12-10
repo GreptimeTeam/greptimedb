@@ -599,7 +599,7 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
         let file = version.ssts.levels()[0].files.values().next().unwrap();
         assert_eq!(file.meta_ref().file_id, encoded.file_id());
         let layer = &region.access_layer;
-        let prefix = crate::sst::location::narthex_file_dir(
+        let prefix = crate::sst::location::narthex_samples_dir(
             &layer.build_region_dir(region_id),
             encoded.file_id(),
         );
@@ -770,10 +770,11 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         ..Default::default()
     };
     // A cold descriptor read must also surface invalid local metadata while the remote is healthy.
+    let final_part = file.meta_ref().narthex_objects(&region_dir).unwrap().len() as u32 - 1;
     let manifest_key = crate::cache::file_cache::IndexKey::new(
         id,
         file.meta_ref().file_id,
-        crate::cache::file_cache::FileType::Series(None),
+        crate::cache::file_cache::FileType::Series(final_part),
     );
     let manifest_path = disk.cache_file_path(manifest_key);
     let mut manifest = local.read(&manifest_path).await.unwrap().to_vec();
@@ -790,9 +791,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         .err()
         .expect("invalid cached manifest must fail decoding");
     assert!(
-        error
-            .to_string()
-            .contains("series manifest is not readable"),
+        error.to_string().contains("invalid series header magic"),
         "{error}"
     );
     assert!(disk.contains_key(&manifest_key));
@@ -836,6 +835,7 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         .create_engine(MitoConfig {
             num_workers: 1,
             experimental_enable_series_index: true,
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
             experimental_series_index_bucket_width: Duration::from_secs(10),
             experimental_series_index_min_files: 100,
             schedule_compaction_after_edit: false,
@@ -847,13 +847,6 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     let table_dir = request.table_dir.clone();
     engine
         .handle_request(id, RegionRequest::Create(request))
-        .await?;
-    // Opening a region wakes periodic maintenance on this worker.
-    let other = RegionId::new(1234, 1);
-    let other_request = sparse_metric_create_request("narthex");
-    let other_dir = other_request.table_dir.clone();
-    engine
-        .handle_request(other, RegionRequest::Create(other_request))
         .await?;
     let region = engine.get_region(id).unwrap();
     let pause = engine.pause_compaction(id).await?;
@@ -936,6 +929,10 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         Ok(sort_batches_and_print(&rows, &["ts"]))
     };
     let discovery = scan().await?;
+    // Drain the flush wakes before publishing the inputs for the manual merges.
+    engine
+        .handle_request(id, build_series_index_request())
+        .await?;
     let neighbor = seed.series_indexes_to_add[0].clone();
     let watermark = seed
         .series_indexes_to_add
@@ -973,20 +970,9 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
     drop(pinned_reader);
     for expected in [5, 2] {
         reads.lock().unwrap().clear();
-        if expected == 5 {
-            engine
-                .handle_request(id, build_series_index_request())
-                .await?;
-        } else {
-            reopen_region(&engine, other, other_dir.clone(), true, HashMap::new()).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while region.version().ssts.series_indexes().len() != expected {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("periodic reconciliation did not compact the remaining inputs");
-        }
+        engine
+            .handle_request(id, build_series_index_request())
+            .await?;
         assert_eq!(expected, region.version().ssts.series_indexes().len());
         let paths = reads.lock().unwrap();
         assert!(paths.iter().any(|p| p.ends_with(".series")));
@@ -1264,6 +1250,8 @@ async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()>
         .find(|object| object.path.ends_with(".series"))
         .unwrap()
         .path;
+    let region_dir = region.access_layer.build_region_dir(region_id);
+    assert!(part.starts_with(&format!("{region_dir}index/{index_id}/")));
     series_reads.lock().unwrap().clear();
     let scan = async || -> WhateverResult<String> {
         let stream = engine
@@ -1334,18 +1322,6 @@ async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()>
         .access_layer
         .object_store()
         .delete(part)
-        .await
-        .unwrap();
-    assert_eq!(scan().await?, rows);
-    // An index that cannot be opened still falls back to sample discovery.
-    let manifest = objects
-        .iter()
-        .find(|object| object.path.ends_with("manifest.json"))
-        .unwrap();
-    region
-        .access_layer
-        .object_store()
-        .delete(&manifest.path)
         .await
         .unwrap();
     assert_eq!(scan().await?, rows);

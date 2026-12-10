@@ -147,6 +147,24 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
+        // SyncColumns carries catalog columns. The sketch window belongs to the table options.
+        // Preserve its region-local copy before comparing or replacing the time index metadata.
+        #[cfg(feature = "enterprise")]
+        let request = {
+            let mut request = request;
+            if let AlterKind::SyncColumns { column_metadatas } = &mut request.kind {
+                let width = version
+                    .metadata
+                    .time_index_column()
+                    .column_schema
+                    .metadata()
+                    .get(store_api::mito_engine_options::SketchWindow::KEY)
+                    .cloned();
+                store_api::metadata::ColumnMetadata::set_sketch_window(column_metadatas, width);
+            }
+            request
+        };
+
         // Checks whether we need to alter the region.
         if !request.need_alter(&version.metadata) {
             warn!(
@@ -331,6 +349,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         all_options_altered = false;
                     }
                 }
+                SetRegionOption::SketchWindow(width) => {
+                    // Persist the time index metadata before direct SST writers see the new grid.
+                    if version
+                        .metadata
+                        .time_index_column()
+                        .column_schema
+                        .metadata()
+                        .get(store_api::mito_engine_options::SKETCH_TIME_WINDOW)
+                        != width.as_ref()
+                    {
+                        all_options_altered = false;
+                    }
+                }
                 SetRegionOption::AutoFlushInterval(new_interval) => {
                     // The flush logic reads the effective interval from the region's
                     // current version each cycle, so the change takes effect on the
@@ -476,6 +507,7 @@ fn new_region_options_on_empty_memtable(
     for option in &options {
         match option {
             SetRegionOption::WriteBufferSize(_)
+            | SetRegionOption::SketchWindow(_)
             | SetRegionOption::Ttl(_)
             | SetRegionOption::Twsc(_, _)
             | SetRegionOption::AutoFlushInterval(_)
@@ -594,6 +626,24 @@ fn set_twcs_options(
                 files,
             );
             options.inactive_window_l1_merge_trigger = files;
+        }
+        mito_engine_options::TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => {
+            let groups = parse_usize_with_default(
+                key,
+                value,
+                default_option.experimental_max_groups_per_window,
+            )?;
+            ensure!(
+                groups > 0,
+                InvalidSetRegionOptionRequestSnafu { key, value }
+            );
+            log_option_update(
+                region_id,
+                key,
+                options.experimental_max_groups_per_window,
+                groups,
+            );
+            options.experimental_max_groups_per_window = groups;
         }
         mito_engine_options::TWCS_MAX_OUTPUT_FILE_SIZE => {
             let size = if value.is_empty() {
@@ -788,6 +838,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(defaults, options);
+    }
+
+    #[test]
+    fn test_set_unset_twcs_max_groups_per_window() {
+        let defaults = TwcsOptions::default();
+        let mut options = defaults.clone();
+        let key = mito_engine_options::TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW;
+        let region_id = RegionId::new(1, 1);
+        set_twcs_options(&mut options, &defaults, key, "4", region_id).unwrap();
+        assert_eq!(4, options.experimental_max_groups_per_window);
+        for invalid in ["0", "-1", "invalid"] {
+            assert!(set_twcs_options(&mut options, &defaults, key, invalid, region_id).is_err());
+            assert_eq!(4, options.experimental_max_groups_per_window);
+        }
+        set_twcs_options(&mut options, &defaults, key, "", region_id).unwrap();
+        assert_eq!(1, options.experimental_max_groups_per_window);
     }
 
     #[test]

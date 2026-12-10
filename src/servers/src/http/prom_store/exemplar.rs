@@ -855,6 +855,7 @@ mod tests {
                     prom_store_handler: handler.clone(),
                     pipeline_handler: None,
                     prom_store_with_metric_engine: true,
+                    store_exemplars: true,
                     prom_validation_mode: PromValidationMode::Strict,
                     pending_rows_batcher: Some(batcher),
                     memory_limiter: limiter.clone(),

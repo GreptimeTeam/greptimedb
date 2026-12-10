@@ -36,6 +36,7 @@ use crate::error::{
     UnexpectedSnafu,
 };
 use crate::key::{CANDIDATES_ROOT, ELECTION_KEY};
+use crate::util;
 
 struct ElectionSqlFactory<'a> {
     lock_id: u64,
@@ -72,7 +73,8 @@ struct ElectionSqlSet {
     // SQL to get all values with expire time with the given key prefix.
     //
     // Parameters:
-    // `$1`: key prefix like 'prefix%'
+    // `$1`: key prefix (inclusive)
+    // `$2`: prefix end key (exclusive)
     //
     // Returns:
     // column 0: value,
@@ -166,7 +168,7 @@ impl<'a> ElectionSqlFactory<'a> {
     fn get_value_with_lease_by_prefix_sql(&self) -> String {
         let table = self.table_ident();
         format!(
-            r#"SELECT v, TO_CHAR(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS.MS') FROM {table} WHERE k LIKE $1"#,
+            r#"SELECT v, TO_CHAR(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS.MS') FROM {table} WHERE k >= $1 AND k < $2"#,
             table = table
         )
     }
@@ -562,17 +564,25 @@ impl PgElection {
     }
 
     /// Returns all values and expire time with the given key prefix. Also returns the current time.
+    ///
+    /// The prefix must be non-empty. Since UTF-8 contains no `0xff` bytes,
+    /// the end key is finite. Candidate roots include the `/`-terminated
+    /// [`CANDIDATES_ROOT`].
     async fn get_value_with_lease_by_prefix(
         &self,
         key_prefix: &str,
     ) -> Result<(Vec<(String, Timestamp)>, Timestamp)> {
-        let key_prefix = format!("{}%", key_prefix).as_bytes().to_vec();
+        let key_prefix = key_prefix.as_bytes();
+        let range_end = util::get_prefix_end_key(key_prefix);
         self.maybe_init_client().await?;
         let res = self
             .pg_client
             .read()
             .await
-            .query(&self.sql_set.get_value_with_lease_by_prefix, &[&key_prefix])
+            .query(
+                &self.sql_set.get_value_with_lease_by_prefix,
+                &[&key_prefix, &range_end],
+            )
             .await?;
 
         let mut values_with_leases = vec![];
@@ -954,6 +964,13 @@ mod tests {
                 .await
                 .unwrap();
         }
+
+        // The old `LIKE 'test_key%'` predicate also matched this key.
+        let res = pg_election
+            .put_value_with_lease("test-key_0", &value, candidate_lease_ttl)
+            .await
+            .unwrap();
+        assert!(res);
 
         let key_prefix = "test_key".to_string();
         let (res, _) = pg_election

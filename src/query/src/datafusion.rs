@@ -20,15 +20,17 @@ mod pg_oid_alias_expr_planner;
 mod planner;
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use catalog::kvbackend::KvBackendCatalogManager;
 use common_base::Plugins;
 use common_catalog::consts::is_readonly_table;
 use common_error::ext::BoxedError;
 use common_function::function::FunctionContext;
 use common_function::function_factory::ScalarFunctionFactory;
+use common_meta::datanode::RegionStat;
 use common_query::{Output, OutputData, OutputMeta};
 use common_recordbatch::adapter::{
     RecordBatchStreamAdapter, RegionQueryStatCounters, SERIES_SCAN_EXEC_NAME,
@@ -37,6 +39,7 @@ use common_recordbatch::{EmptyRecordBatchStream, SendableRecordBatchStream};
 use common_telemetry::tracing;
 use datafusion::catalog::TableFunction;
 use datafusion::dataframe::DataFrame;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::analyze::AnalyzeExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -47,17 +50,25 @@ use datafusion_expr::{
 use datatypes::prelude::VectorRef;
 use datatypes::schema::Schema;
 use futures_util::StreamExt;
-use session::context::QueryContextRef;
+use session::context::{QueryContextRef, QueryMemoryScope};
 use snafu::{OptionExt, ResultExt, ensure};
 use sqlparser::ast::AnalyzeFormat;
 use table::TableRef;
+use table::metadata::TableId;
 use table::requests::{DeleteRequest, InsertRequest};
 use table::table::scan::{REGION_SCAN_EXEC_NAME, RegionScanExec, SeriesScanExec};
 use tracing::Span;
 
 use crate::analyze::DistAnalyzeExec;
 pub use crate::datafusion::planner::DfContextProviderAdapter;
-use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterReceiverInjectorRef};
+use crate::dist_plan::{
+    DistJoinStats, MergeScanLogicalPlan, RemoteDynFilterReceiverInjectorRef,
+    aggregate_region_stats, candidate_joins, expected_region_ids,
+};
+#[cfg(feature = "enterprise")]
+use crate::error::InvalidQueryContextExtensionSnafu;
+#[cfg(not(feature = "enterprise"))]
+use crate::error::UnsupportedFlowMemoryBudgetSnafu;
 use crate::error::{
     CatalogSnafu, CreateRecordBatchSnafu, MissingTableMutationHandlerSnafu,
     MissingTimestampColumnSnafu, QueryExecutionSnafu, Result, TableMutationSnafu,
@@ -69,9 +80,11 @@ use crate::metrics::{
     should_collect_region_watermark_from_query_ctx,
 };
 use crate::optimizer::expr_depth;
-use crate::options::ScheduledTimeExtension;
+use crate::options::FLOW_ID;
+use crate::options::{FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension};
 use crate::physical_wrapper::PhysicalPlanWrapperRef;
 use crate::planner::{DfLogicalPlanner, LogicalPlanner};
+use crate::query_engine::bounded_memory_pool;
 use crate::query_engine::{DescribeResult, QueryEngineContext, QueryEngineState};
 use crate::region_query::RegionReadLimiter;
 use crate::{QueryEngine, metrics};
@@ -171,6 +184,118 @@ impl DatafusionQueryEngine {
         query_ctx: QueryContextRef,
     ) -> QueryEngineContext {
         self.engine_context(query_ctx).unwrap()
+    }
+
+    /// Statistics of the candidate tables of the analyzed `logical_plan`, or `None` when they are
+    /// not worth fetching.
+    ///
+    /// Gated by the session opt-in and by the distributed rules: without a distributed plan no
+    /// broadcast join is built, so the statistics would have no reader.
+    ///
+    /// The candidate tables are resolved to their physical routes before the statistics of the
+    /// query are fetched: the route must still describe the table the plan captured and at least
+    /// one candidate pair must have usable routes, otherwise this is `None` without any
+    /// `region_stats` call. The region sizes of the resolved tables then come from one
+    /// `region_stats` call of the information extension, so the result belongs to this query only
+    /// and never reaches the shared engine state. A table whose statistics are unusable (missing,
+    /// duplicate, zero-sized or overflowing) is left out instead of failing the query.
+    // Consumed by the materialized broadcast join in the next PR.
+    #[allow(dead_code)]
+    async fn dist_join_stats(
+        &self,
+        ctx: &QueryEngineContext,
+        logical_plan: &LogicalPlan,
+    ) -> Option<DistJoinStats> {
+        if !self.state.with_dist_planner() {
+            return None;
+        }
+
+        if !ctx
+            .query_ctx()
+            .configuration_parameter()
+            .experimental_dist_join()
+        {
+            return None;
+        }
+
+        let candidates = candidate_joins(logical_plan);
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let catalog_manager = self
+            .state
+            .catalog_manager()
+            .as_any()
+            .downcast_ref::<KvBackendCatalogManager>()?;
+        let partition_manager = catalog_manager.partition_manager();
+
+        // Resolve the routes before fetching the statistics: a table whose route does not
+        // describe the id the plan captured is not priced, and without one candidate pair whose
+        // two sides both have usable routes the statistics describe nothing.
+        let mut routes = BTreeMap::new();
+        for table_id in candidates
+            .iter()
+            .flat_map(|candidate| [candidate.probe, candidate.build])
+            .collect::<BTreeSet<_>>()
+        {
+            let Ok((physical_table_id, route)) = partition_manager
+                .find_physical_table_route_with_id(table_id)
+                .await
+            else {
+                continue;
+            };
+            // A logical table resolves to the route of its physical table; pricing its regions
+            // under the captured id would describe another table.
+            if physical_table_id != table_id {
+                continue;
+            }
+            let Some(regions) = expected_region_ids(&route.region_routes) else {
+                continue;
+            };
+
+            routes.insert(table_id, regions);
+        }
+        let has_usable_pair = candidates.iter().any(|candidate| {
+            routes.contains_key(&candidate.probe) && routes.contains_key(&candidate.build)
+        });
+        if !has_usable_pair {
+            return None;
+        }
+
+        let reports = match catalog_manager.information_extension().region_stats().await {
+            Ok(reports) => reports,
+            Err(err) => {
+                common_telemetry::debug!(
+                    err = %err,
+                    "Failed to fetch the region statistics of the distributed broadcast join, no table is priced"
+                );
+                return None;
+            }
+        };
+
+        // One pass over the cluster-wide reports: only the reports of the candidate tables are
+        // grouped, so a query with several candidate joins does not rescan the cluster for each
+        // of them.
+        let mut reports_by_table: BTreeMap<TableId, Vec<&RegionStat>> = BTreeMap::new();
+        for report in &reports {
+            let table_id = report.id.table_id();
+            if routes.contains_key(&table_id) {
+                reports_by_table.entry(table_id).or_default().push(report);
+            }
+        }
+
+        let mut stats = DistJoinStats::default();
+        for (table_id, regions) in routes {
+            let table_reports = reports_by_table.remove(&table_id).unwrap_or_default();
+            let Some(table_stats) = aggregate_region_stats(&regions, &table_reports) else {
+                continue;
+            };
+
+            stats.tables.insert(table_id, table_stats);
+        }
+
+        (!stats.tables.is_empty()).then_some(stats)
     }
 
     #[tracing::instrument(skip_all)]
@@ -453,12 +578,14 @@ impl DatafusionQueryEngine {
                 .map_err(Into::into);
         }
 
-        // analyze first
-        let analyzed_plan = state.analyzer().execute_and_check(
-            logical_plan.clone(),
-            state.config_options(),
-            |_, _| {},
-        )?;
+        let analyzed_plan = {
+            let _timer = metrics::ANALYZE_LOGICAL_ELAPSED.start_timer();
+            state.analyzer().execute_and_check(
+                logical_plan.clone(),
+                state.config_options(),
+                |_, _| {},
+            )?
+        };
 
         expr_depth::validate_plan(&analyzed_plan)?;
         logger.after_analyze = Some(analyzed_plan.clone());
@@ -469,8 +596,9 @@ impl DatafusionQueryEngine {
         let optimized_plan = if let DfLogicalPlan::Extension(ext) = &analyzed_plan
             && ext.node.name() == MergeScanLogicalPlan::name()
         {
-            analyzed_plan.clone()
+            analyzed_plan
         } else {
+            let _timer = metrics::OPTIMIZE_LOGICAL_ELAPSED.start_timer();
             state
                 .optimizer()
                 .optimize(analyzed_plan, state, |_, _| {})?
@@ -478,12 +606,15 @@ impl DatafusionQueryEngine {
 
         expr_depth::validate_plan(&optimized_plan)?;
         common_telemetry::debug!("Create physical plan, optimized plan: {optimized_plan}");
-        logger.after_optimize = Some(optimized_plan.clone());
+        let optimized_plan = logger.after_optimize.insert(optimized_plan);
 
-        let physical_plan = state
-            .query_planner()
-            .create_physical_plan(&optimized_plan, state)
-            .await?;
+        let physical_plan = {
+            let _timer = metrics::BUILD_PHYSICAL_ELAPSED.start_timer();
+            state
+                .query_planner()
+                .create_physical_plan(optimized_plan, state)
+                .await?
+        };
 
         logger.phy_plan = Some(physical_plan.clone());
         drop(logger);
@@ -540,6 +671,144 @@ impl DatafusionQueryEngine {
         };
 
         Ok(optimized_plan)
+    }
+
+    /// Validates the Flow memory budget declared by the extensions of
+    /// `query_ctx`, if any, and returns the requested byte count.
+    ///
+    /// `Ok(None)` means the query declares no budget of its own and runs on the
+    /// node-wide pool, exactly as before the option existed.
+    ///
+    /// # Enterprise gating
+    ///
+    /// `max_memory` is an enterprise flow option, so a build without the
+    /// `enterprise` feature does not support it. Such a build must not silently
+    /// run the query on the node-wide pool either: a declared budget is refused
+    /// with the `UnsupportedFlowMemoryBudget` query error, so a limit that is not
+    /// enforced cannot be mistaken for one that is.
+    ///
+    /// This is the rule every entry point shares, so it also runs for a context
+    /// that already carries a scope: an explicit scope wins over the extension
+    /// when choosing the pool, but it does not make a declaration this build
+    /// cannot enforce - or cannot parse - acceptable.
+    fn flow_memory_budget(query_ctx: &QueryContextRef) -> Result<Option<u64>> {
+        #[cfg(not(feature = "enterprise"))]
+        {
+            if query_ctx.extensions().contains_key(FLOW_MAX_MEMORY_BYTES) {
+                return UnsupportedFlowMemoryBudgetSnafu {
+                    reason: common_meta::ddl::create_flow::FLOW_MAX_MEMORY_UNSUPPORTED_MSG
+                        .to_string(),
+                }
+                .fail();
+            }
+            Ok(None)
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            let extensions = query_ctx.extensions();
+            let Some(raw) = extensions.get(FLOW_MAX_MEMORY_BYTES) else {
+                return Ok(None);
+            };
+            // A declared bound that cannot be parsed is refused, never ignored:
+            // the caller asked for a limit, so running unbounded behind a
+            // successful response is the one outcome it must not get.
+            let bytes = raw.trim().parse::<u64>().ok().filter(|bytes| *bytes > 0);
+            bytes.map(Some).ok_or_else(|| {
+                InvalidQueryContextExtensionSnafu {
+                    reason: format!(
+                        "{FLOW_MAX_MEMORY_BYTES} must be a positive decimal byte count, got `{raw}`"
+                    ),
+                }
+                .build()
+            })
+        }
+    }
+
+    /// Builds the process-local memory scope a Flow asked for through the query
+    /// extensions of `query_ctx`, or returns `Ok(None)` when the query declares
+    /// no budget of its own.
+    ///
+    /// The declaration is validated by [`Self::flow_memory_budget`], which is
+    /// where the `enterprise` gate lives; the derivation below stays compiled in
+    /// every build, because gating it would fork the runtime behaviour.
+    ///
+    /// A Flow declares its budget with [`FLOW_MAX_MEMORY_BYTES`] (a decimal
+    /// byte count) and names itself with [`FLOW_ID`]. Turning that declaration
+    /// into the pool the query actually runs against is what keeps a single
+    /// Flow from taking down the process that executes it: the Flow fails its
+    /// own query on exhaustion instead of draining the pool every other query
+    /// in the process shares.
+    ///
+    /// The pool is always nested under the node-wide pool by
+    /// [`QueryEngineState::runtime_env_with_memory_pool`], so every byte a Flow
+    /// reserves is charged to `query.memory_pool_size` as well. That nesting,
+    /// not the declared number, is what bounds the process: a budget wider than
+    /// the node pool simply hits the node pool first.
+    ///
+    /// The allocation policy is the engine's own
+    /// `experimental_memory_pool_policy`: a scoped pool must not behave
+    /// differently from the pool it is nested in, or the same query would be
+    /// rejected or spilled differently depending on whether its Flow declared a
+    /// budget.
+    ///
+    /// With the default `Greedy` policy the sum of all Flow reservations plus
+    /// ordinary reservations stays within the node limit: every tracked
+    /// reservation is checked against both pools. The experimental `Fair` policy
+    /// is *not* a bound on the node's total - it keeps the pre-existing
+    /// `FairSpillPool` semantics, where a spillable consumer is checked against
+    /// its current fair share rather than against the pool total - and neither
+    /// policy enforces the infallible [`MemoryPool::grow`][grow]. The budget
+    /// therefore bounds tracked, spill-checkable reservations, not process RSS.
+    ///
+    /// [grow]: datafusion::execution::memory_pool::MemoryPool::grow
+    ///
+    /// # Trust boundary
+    ///
+    /// The extension is supplied by the client. `servers/src/grpc/flight.rs`
+    /// reads the Flow hints from the request metadata and builds the query
+    /// context with them *before* authentication runs, so the budget must not
+    /// be treated as an authorization decision. It is safe only because of the
+    /// nesting above: a forged budget can repartition the node pool between
+    /// flows - hand one Flow a narrow slice and another a wide one - but for
+    /// growths that consult the pool it can never make the process reserve more
+    /// than `query.memory_pool_size` (under the default policy; see the caveats
+    /// above). For the same reason no internal-channel gate is needed here: a
+    /// default distributed deployment has no internal listener at all
+    /// (`frontend/src/frontend.rs` leaves `internal_grpc` unset), so there is
+    /// no privileged entry point that could be trusted over this one.
+    fn flow_memory_scope(&self, query_ctx: &QueryContextRef) -> Result<Option<QueryMemoryScope>> {
+        let Some(requested) = Self::flow_memory_budget(query_ctx)? else {
+            return Ok(None);
+        };
+        let extensions = query_ctx.extensions();
+        // `-` keeps log lines parseable when the optional id is absent.
+        let flow_id = extensions.get(FLOW_ID).map(String::as_str).unwrap_or("-");
+
+        // A budget that does not fit the address space is clamped to `usize::MAX`.
+        let effective = usize::try_from(requested).unwrap_or(usize::MAX);
+
+        // Ties the scoped pool - and every exhaustion error it reports - to the
+        // Flow that owns it. The extensions name the Flow by id only, so the
+        // label is `flow:<id>`; a caller that knows the name labels an explicit
+        // scope with it instead.
+        let label = match extensions.get(FLOW_ID) {
+            Some(id) => format!("flow:{id}"),
+            None => "flow".to_string(),
+        };
+
+        common_telemetry::debug!(
+            "Query runs against a Flow-scoped memory pool: flow_id={}, scope={}, \
+             effective_bytes={}, requested_bytes={}",
+            flow_id,
+            label,
+            effective,
+            requested
+        );
+
+        Ok(Some(QueryMemoryScope::new(
+            label,
+            bounded_memory_pool(effective, self.state.memory_pool_policy()),
+        )))
     }
 }
 
@@ -601,8 +870,70 @@ impl QueryEngine for DatafusionQueryEngine {
         self.state.read_table(table).map_err(Into::into)
     }
 
+    fn with_flow_memory_scope_fallible(
+        &self,
+        query_ctx: QueryContextRef,
+    ) -> Result<QueryContextRef> {
+        // The declaration is validated before the early return below, so an
+        // explicit scope cannot hide a budget this build cannot enforce or
+        // cannot parse.
+        Self::flow_memory_budget(&query_ctx)?;
+        // Only the resolution can fail, so an already scoped context is returned
+        // as is, without re-deriving (and possibly re-creating) its pool: the
+        // explicit scope wins.
+        if query_ctx.memory_scope().is_some() {
+            return Ok(query_ctx);
+        }
+        let Some(scope) = self.flow_memory_scope(&query_ctx)? else {
+            return Ok(query_ctx);
+        };
+        // A plain clone rather than `fork`: the scope is per-request state, while
+        // the mutable session data (`USE db`, the current user, session
+        // variables) has to stay shared with the request that is still running.
+        let mut scoped = (*query_ctx).clone();
+        scoped.set_memory_scope(scope);
+        Ok(Arc::new(scoped))
+    }
+
     fn engine_context(&self, query_ctx: QueryContextRef) -> Result<QueryEngineContext> {
         let mut state = self.state.session_state();
+        // A process-local memory scope replaces the engine-wide pool for this
+        // unit of work only. Rebuild before applying per-query config so the
+        // options/timezone/extensions below land on the final state.
+        //
+        // The resolved scope is recorded on the query context - on a copy, never
+        // in the caller's shared `QueryContext` - and not merely installed on
+        // this state, because one logical request re-enters the engine several
+        // times with the same context: server-side plan composition calls
+        // `execute` again for the sub-plan it built, and the DML path runs its
+        // input query through `exec_query_plan`. Every one of those executions
+        // calls `engine_context` again, so without a recorded scope each would
+        // derive a *fresh* full budget from the extension and a single request
+        // could hold several budgets at once. With the scope recorded, all of
+        // them resolve to the same pool and share one budget.
+        //
+        // A context that already carries a scope - an explicit one installed by
+        // the process that owns the unit of work, or one recorded at the request
+        // entry - is used unchanged: an explicit scope always wins over a budget
+        // declared through query extensions, because the extension is only a
+        // request from whoever issued the query. Queries with neither run on the
+        // engine pool unchanged.
+        //
+        // Resolution is fallible: a build without the `enterprise` feature does
+        // not support the `max_memory` flow option, so a declared budget fails
+        // this query here instead of running it unbudgeted. The request entry
+        // rejects it first, so this is the backstop for an execution that is
+        // entered directly - not the only place the promise is kept.
+        let query_ctx = self.with_flow_memory_scope_fallible(query_ctx)?;
+        if let Some(pool) = query_ctx.memory_scope().map(QueryMemoryScope::pool) {
+            let session_id = state.session_id().to_string();
+            let runtime_env = self.state.runtime_env_with_memory_pool(pool);
+            state = SessionStateBuilder::new_from_existing(state)
+                .with_session_id(session_id)
+                .with_runtime_env(runtime_env)
+                .build();
+        }
+        // `apply_query_options` forks again, and its snapshot keeps the scope.
         let query_ctx = self.state.apply_query_options(&mut state, query_ctx)?;
         state.config_mut().set_extension(query_ctx.clone());
         state.config_mut().set_extension(self.state.clone());
@@ -767,6 +1098,7 @@ impl QueryExecutor for DatafusionQueryEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fmt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -776,11 +1108,32 @@ mod tests {
     use arrow_schema::SortOptions;
     use async_trait::async_trait;
     use catalog::RegisterTableRequest;
+    use catalog::information_schema::{
+        DatanodeInspectRequest, InformationExtension, InformationExtensionRef,
+    };
+    use catalog::kvbackend::KvBackendCatalogManagerBuilder;
+    use common_base::memory_limit::MemoryLimit;
+    use common_base::readable_size::ReadableSize;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, NUMBERS_TABLE_ID};
     use common_error::ext::BoxedError;
+    use common_meta::cache::{
+        CacheRegistryBuilder, LayeredCacheRegistryBuilder, new_table_route_cache,
+    };
+    use common_meta::cluster::NodeInfo;
+    use common_meta::datanode::{RegionManifestInfo, RegionStat};
+    use common_meta::key::flow::flow_state::FlowStat;
+    use common_meta::key::table_route::{TableRouteManager, TableRouteValue};
+    use common_meta::kv_backend::TxnService;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_procedure::ProcedureInfo;
     use common_recordbatch::{
         EmptyRecordBatchStream, RecordBatch, SendableRecordBatchStream, util,
     };
+    use datafusion::datasource::DefaultTableSource;
+    #[cfg(feature = "enterprise")]
+    use datafusion::execution::memory_pool::MemoryPool;
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit as DfMemoryLimit};
     use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
     use datafusion::physical_plan::expressions::PhysicalSortExpr;
     use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, JoinOn, PartitionMode};
@@ -788,26 +1141,31 @@ mod tests {
     use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
     use datafusion::prelude::{col, lit};
     use datafusion_common::{JoinType, NullEquality, ScalarValue};
+    use datafusion_expr::LogicalPlanBuilder;
     use datafusion_physical_expr::expressions::Column;
     use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::{ColumnSchema, SchemaRef};
+    use datatypes::schema::{ColumnSchema, SchemaBuilder, SchemaRef};
     use datatypes::vectors::{Helper, UInt32Vector, VectorRef};
-    use session::context::{QueryContext, QueryContextBuilder};
+    use partition::cache::new_partition_info_cache;
+    use session::context::{QueryContext, QueryContextBuilder, QueryMemoryScope};
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::region_engine::{
-        PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
-        ScannerProperties,
+        PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionRole,
+        RegionScanner, ScannerProperties,
     };
     use store_api::storage::{RegionId, ScanRequest};
     use table::metadata::{TableInfoBuilder, TableMetaBuilder};
+    use table::table::adapter::DfTableProviderAdapter;
     use table::table::numbers::{NUMBERS_TABLE_NAME, NumbersTable};
     use table::table::scan::RegionScanExec;
+    use table::test_util::EmptyTable;
+    use table::test_util::table_info::test_table_info;
 
     use super::*;
-    use crate::options::QueryOptions;
+    use crate::options::{FLOW_ID, QueryMemoryPoolPolicy, QueryOptions};
     use crate::parser::{QueryLanguageParser, QueryStatement};
     use crate::part_sort::PartSortExec;
-    use crate::query_engine::{QueryEngineFactory, QueryEngineRef};
+    use crate::query_engine::{QueryEngineFactory, QueryEngineRef, bounded_memory_pool};
 
     #[derive(Debug)]
     struct RecordingScanner {
@@ -1856,5 +2214,973 @@ mod tests {
                 value
             );
         }
+    }
+
+    #[test]
+    fn engine_context_swaps_memory_pool_only_for_scoped_queries() {
+        let engine = QueryEngineFactory::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions {
+                memory_pool_size: MemoryLimit::Size(ReadableSize(1024)),
+                ..Default::default()
+            },
+        )
+        .query_engine();
+
+        // Without a scope the engine-configured pool is used unchanged.
+        let ctx = engine.engine_context(QueryContext::arc()).unwrap();
+        assert!(matches!(
+            ctx.state().runtime_env().memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(1024)
+        ));
+
+        // With a scope this unit of work is bounded by the scope pool.
+        let pool = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Greedy);
+        let query_ctx = QueryContextBuilder::default()
+            .set_extension(
+                "datafusion.optimizer.max_passes".to_string(),
+                "7".to_string(),
+            )
+            .memory_scope(Some(QueryMemoryScope::new("flow_a", pool.clone())))
+            .build();
+        let ctx = engine.engine_context(Arc::new(query_ctx)).unwrap();
+        let runtime_env = ctx.state().runtime_env();
+        assert!(matches!(
+            runtime_env.memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(4096)
+        ));
+        // The scope is nested inside the node-wide pool instead of replacing
+        // it, so the scoped runtime reports the scope bound and the flow pool's
+        // reservation. The previous `Arc::ptr_eq` on the flow pool no longer
+        // holds because the installed pool is a `NestedMemoryPool`.
+        assert_eq!(0, pool.reserved());
+
+        // Nesting at engine level: a scoped reservation above the engine's 1KB
+        // node limit is refused even though the flow budget is 4KB, and both
+        // pools always agree on what was actually granted.
+        let node_pool = engine
+            .engine_state()
+            .session_state()
+            .runtime_env()
+            .memory_pool
+            .clone();
+        let reservation = MemoryConsumer::new("scoped").register(&runtime_env.memory_pool);
+        reservation.try_grow(1025).unwrap_err();
+        assert_eq!(0, node_pool.reserved());
+        assert_eq!(0, pool.reserved());
+        reservation.try_grow(1024).unwrap();
+        assert_eq!(1024, node_pool.reserved());
+        assert_eq!(1024, pool.reserved());
+        // Per-query config still lands on the rebuilt state...
+        assert_eq!(7, ctx.state().config().options().optimizer.max_passes);
+        assert_eq!(
+            Some(ctx.query_ctx().timezone().to_string()),
+            ctx.state().config().options().execution.time_zone
+        );
+        // ...and the engine-wide state is untouched.
+        assert!(matches!(
+            engine
+                .engine_state()
+                .session_state()
+                .runtime_env()
+                .memory_pool
+                .memory_limit(),
+            DfMemoryLimit::Finite(1024)
+        ));
+    }
+
+    /// Builds an engine over the `numbers` table whose node-wide memory pool is
+    /// `node_bytes` bytes, mirroring how `query.memory_pool_size` reaches
+    /// [`QueryEngineState`].
+    fn query_engine_with_node_memory_pool(node_bytes: u64) -> QueryEngineRef {
+        let catalog_manager = catalog::memory::new_memory_catalog_manager().unwrap();
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: NUMBERS_TABLE_NAME.to_string(),
+                table_id: NUMBERS_TABLE_ID,
+                table: NumbersTable::table(NUMBERS_TABLE_ID),
+            })
+            .unwrap();
+
+        QueryEngineFactory::new(
+            catalog_manager,
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions {
+                memory_pool_size: MemoryLimit::Size(ReadableSize(node_bytes)),
+                ..Default::default()
+            },
+        )
+        .query_engine()
+    }
+
+    /// The table ids of the two tables of the join of the automatic tests.
+    const PROBE_TABLE_ID: TableId = 1024;
+    const BUILD_TABLE_ID: TableId = 1025;
+
+    /// The physical table id a logical candidate table resolves to in the route gating test.
+    const LOGICAL_PHYSICAL_TABLE_ID: TableId = 1026;
+
+    /// An information extension with fixed region statistics and a counter of its `region_stats`
+    /// calls.
+    #[derive(Debug)]
+    struct TestInformationExtension {
+        reports: Vec<RegionStat>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl InformationExtension for TestInformationExtension {
+        type Error = catalog::error::Error;
+
+        async fn nodes(&self) -> std::result::Result<Vec<NodeInfo>, Self::Error> {
+            Ok(vec![])
+        }
+
+        async fn procedures(
+            &self,
+        ) -> std::result::Result<Vec<(String, ProcedureInfo)>, Self::Error> {
+            Ok(vec![])
+        }
+
+        async fn region_stats(&self) -> std::result::Result<Vec<RegionStat>, Self::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.reports.clone())
+        }
+
+        async fn flow_stats(&self) -> std::result::Result<Option<FlowStat>, Self::Error> {
+            Ok(None)
+        }
+
+        async fn inspect_datanode(
+            &self,
+            _request: DatanodeInspectRequest,
+        ) -> std::result::Result<SendableRecordBatchStream, Self::Error> {
+            Ok(common_recordbatch::RecordBatches::empty().as_stream())
+        }
+    }
+
+    /// A region report with `bytes` approximate disk bytes and `role`.
+    fn region_stat(region_id: RegionId, bytes: u64, role: RegionRole) -> RegionStat {
+        RegionStat {
+            id: region_id,
+            rcus: 0,
+            wcus: 0,
+            approximate_bytes: bytes,
+            engine: "mito".to_string(),
+            role,
+            num_rows: 0,
+            memtable_size: 0,
+            manifest_size: 0,
+            sst_size: 0,
+            sst_num: 0,
+            index_size: 0,
+            region_manifest: RegionManifestInfo::Mito {
+                manifest_version: 0,
+                flushed_entry_id: 0,
+                file_removed_cnt: 0,
+            },
+            written_bytes: 0,
+            ingested_parquet_bytes: 0,
+            query_cpu_time: 0,
+            query_scanned_bytes: 0,
+            data_topic_latest_entry_id: 0,
+            metadata_topic_latest_entry_id: 0,
+            min_timestamp: None,
+            max_timestamp: None,
+            has_pending_tails: false,
+        }
+    }
+
+    /// The region statistics of a complete query: the probe table has two regions of 4_000 and
+    /// 6_000 bytes, the build table one region of 1_000 bytes.
+    fn dist_join_reports() -> Vec<RegionStat> {
+        vec![
+            region_stat(RegionId::new(PROBE_TABLE_ID, 1), 4_000, RegionRole::Leader),
+            region_stat(RegionId::new(PROBE_TABLE_ID, 2), 6_000, RegionRole::Leader),
+            region_stat(RegionId::new(BUILD_TABLE_ID, 1), 1_000, RegionRole::Leader),
+        ]
+    }
+
+    /// Two-column schema (`number`, `host`) of the tables of the join of the tests.
+    fn dist_join_test_schema() -> SchemaRef {
+        let schema = SchemaBuilder::try_from_columns(vec![
+            ColumnSchema::new("number", ConcreteDataType::uint32_datatype(), true),
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+        ])
+        .unwrap()
+        .build()
+        .unwrap();
+        Arc::new(schema)
+    }
+
+    /// Base table `name` with `table_id`, backed by an empty table provider.
+    fn dist_join_test_table(table_id: TableId, name: &str) -> table::TableRef {
+        let info = test_table_info(
+            table_id,
+            name,
+            DEFAULT_SCHEMA_NAME,
+            DEFAULT_CATALOG_NAME,
+            dist_join_test_schema(),
+        );
+        EmptyTable::from_table_info(&info)
+    }
+
+    /// A scan of one of the tables of the join of the tests.
+    fn dist_join_test_scan(alias: &str, table_id: TableId, name: &str) -> LogicalPlan {
+        let source = Arc::new(DefaultTableSource::new(Arc::new(
+            DfTableProviderAdapter::new(dist_join_test_table(table_id, name)),
+        )));
+        LogicalPlanBuilder::scan_with_filters(alias, source, None, vec![])
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    /// `probe INNER JOIN build ON probe.number = build.number`.
+    fn dist_join_test_plan() -> LogicalPlan {
+        LogicalPlanBuilder::from(dist_join_test_scan("probe", PROBE_TABLE_ID, "probe"))
+            .join_on(
+                dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
+                JoinType::Inner,
+                vec![col("probe.number").eq(col("build.number"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    /// The statistics the engine derives from [`dist_join_reports`] and [`dist_join_test_routes`]:
+    /// the probe table with 10_000 bytes in two regions and the build table with 1_000 bytes in
+    /// one.
+    fn dist_join_test_stats() -> BTreeMap<TableId, crate::dist_plan::DistJoinTableStats> {
+        BTreeMap::from([
+            (
+                PROBE_TABLE_ID,
+                crate::dist_plan::DistJoinTableStats {
+                    total_bytes: 10_000,
+                    region_count: 2,
+                },
+            ),
+            (
+                BUILD_TABLE_ID,
+                crate::dist_plan::DistJoinTableStats {
+                    total_bytes: 1_000,
+                    region_count: 1,
+                },
+            ),
+        ])
+    }
+
+    /// A query context with or without the session opt-in.
+    fn dist_join_query_ctx(opt_in: bool) -> QueryContextRef {
+        let query_ctx = QueryContextBuilder::default().build();
+        query_ctx
+            .configuration_parameter()
+            .set_experimental_dist_join(opt_in);
+        Arc::new(query_ctx)
+    }
+
+    /// The physical route of the table `table_id` with the given region numbers.
+    fn dist_join_physical_route(
+        table_id: TableId,
+        region_numbers: &[u32],
+    ) -> (TableId, TableRouteValue) {
+        let routes = region_numbers
+            .iter()
+            .map(|region_number| RegionRoute {
+                region: Region {
+                    id: RegionId::new(table_id, *region_number),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        (table_id, TableRouteValue::physical(routes))
+    }
+
+    /// The physical routes of the tables of the join of the tests: the probe table has the regions
+    /// 1 and 2, the build table the region 1.
+    fn dist_join_test_routes() -> Vec<(TableId, TableRouteValue)> {
+        vec![
+            dist_join_physical_route(PROBE_TABLE_ID, &[1, 2]),
+            dist_join_physical_route(BUILD_TABLE_ID, &[1]),
+        ]
+    }
+
+    /// A catalog manager whose KV backend holds the given table routes. Its region statistics are
+    /// the given reports.
+    async fn dist_join_catalog_manager(
+        routes: Vec<(TableId, TableRouteValue)>,
+        reports: Vec<RegionStat>,
+        calls: Arc<AtomicUsize>,
+    ) -> Arc<KvBackendCatalogManager> {
+        let kv_backend = Arc::new(MemoryKvBackend::default());
+        let table_route_manager = TableRouteManager::new(kv_backend.clone());
+        for (table_id, table_route) in routes {
+            let (txn, _) = table_route_manager
+                .table_route_storage()
+                .build_create_txn(table_id, &table_route)
+                .unwrap();
+            assert!(kv_backend.txn(txn).await.unwrap().succeeded);
+        }
+
+        let table_route_cache = Arc::new(new_table_route_cache(
+            "test_table_route".to_string(),
+            moka::future::Cache::new(16),
+            kv_backend.clone(),
+        ));
+        let partition_info_cache = Arc::new(new_partition_info_cache(
+            "test_partition_info".to_string(),
+            moka::future::Cache::new(16),
+            table_route_cache.clone(),
+        ));
+        let cache_registry = LayeredCacheRegistryBuilder::default()
+            .add_cache_registry(
+                CacheRegistryBuilder::default()
+                    .add_cache(table_route_cache)
+                    .add_cache(partition_info_cache)
+                    .build(),
+            )
+            .build();
+        let information_extension: InformationExtensionRef =
+            Arc::new(TestInformationExtension { reports, calls });
+
+        KvBackendCatalogManagerBuilder::new(
+            information_extension,
+            kv_backend,
+            Arc::new(cache_registry),
+        )
+        .build()
+    }
+
+    /// A query engine over the catalog manager of the tests, with the distributed rules when
+    /// `with_dist_planner` is set.
+    async fn dist_join_engine(
+        reports: Vec<RegionStat>,
+        calls: Arc<AtomicUsize>,
+        with_dist_planner: bool,
+    ) -> QueryEngineRef {
+        dist_join_engine_with_routes(dist_join_test_routes(), reports, calls, with_dist_planner)
+            .await
+    }
+
+    /// A query engine over a catalog manager with the given table `routes`.
+    async fn dist_join_engine_with_routes(
+        routes: Vec<(TableId, TableRouteValue)>,
+        reports: Vec<RegionStat>,
+        calls: Arc<AtomicUsize>,
+        with_dist_planner: bool,
+    ) -> QueryEngineRef {
+        let catalog_manager = dist_join_catalog_manager(routes, reports, calls).await;
+        QueryEngineFactory::new_with_plugins(
+            catalog_manager.clone(),
+            Some(catalog_manager.partition_manager()),
+            None,
+            None,
+            None,
+            None,
+            with_dist_planner,
+            Plugins::new(),
+            QueryOptions::default(),
+        )
+        .query_engine()
+    }
+
+    /// The process-wide pool every query of the engine is charged to.
+    #[cfg(feature = "enterprise")]
+    fn node_memory_pool(engine: &QueryEngineRef) -> Arc<dyn MemoryPool> {
+        engine
+            .engine_state()
+            .session_state()
+            .runtime_env()
+            .memory_pool
+            .clone()
+    }
+
+    /// `max_memory` is an enterprise flow option, so a default build refuses a
+    /// query that declares a budget instead of silently running it on the node
+    /// pool: a limit that is not enforced must not look like one that is.
+    #[cfg(not(feature = "enterprise"))]
+    #[test]
+    fn engine_context_rejects_flow_memory_budget_on_default_build() {
+        let engine = query_engine_with_node_memory_pool(8192);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
+                .set_extension(FLOW_ID.to_string(), "42".to_string())
+                .build(),
+        );
+
+        let err = engine.engine_context(query_ctx.clone()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::error::Error::UnsupportedFlowMemoryBudget { .. }
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            "flow option `max_memory` requires the enterprise edition",
+            err.to_string()
+        );
+
+        // The request entry refuses the same declaration, so a statement that
+        // never builds an engine context cannot run under it either.
+        let entry_err = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                &entry_err,
+                crate::error::Error::UnsupportedFlowMemoryBudget { .. }
+            ),
+            "unexpected error: {entry_err:?}"
+        );
+        // The caller's shared context is left alone.
+        assert!(query_ctx.memory_scope().is_none());
+
+        // The rejected declaration never resizes the node pool.
+        assert!(matches!(
+            engine
+                .engine_state()
+                .session_state()
+                .runtime_env()
+                .memory_pool
+                .memory_limit(),
+            DfMemoryLimit::Finite(8192)
+        ));
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn engine_context_installs_flow_memory_pool_from_extension() {
+        let engine = query_engine_with_node_memory_pool(8192);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
+                .set_extension(FLOW_ID.to_string(), "42".to_string())
+                .build(),
+        );
+
+        let ctx = engine.engine_context(query_ctx.clone()).unwrap();
+        let runtime_env = ctx.state().runtime_env();
+        // The declared budget (4KB, below the 8KB node pool) becomes the bound
+        // of this unit of work.
+        assert!(matches!(
+            runtime_env.memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(4096)
+        ));
+
+        // The resolved scope is recorded on the context the engine runs under, so
+        // a nested execution under it reuses this pool (see
+        // `engine_context_shares_one_flow_budget_across_re_entries`)...
+        let scoped_ctx = ctx.query_ctx();
+        let scope = scoped_ctx.memory_scope().expect("scope is recorded");
+        assert_eq!("flow:42", scope.label());
+        assert!(matches!(
+            scope.pool().memory_limit(),
+            DfMemoryLimit::Finite(4096)
+        ));
+        // ...while the caller's context is left alone: it is shared, so the
+        // engine forks it instead of mutating it.
+        assert!(query_ctx.memory_scope().is_none());
+
+        // The Flow pool is nested, so every byte it grants is also charged to
+        // the node pool: a Flow can only use memory an ordinary query could not
+        // have taken anyway.
+        let node_pool = node_memory_pool(&engine);
+        let reservation = MemoryConsumer::new("flow_42").register(&runtime_env.memory_pool);
+        reservation.try_grow(4096).unwrap();
+        assert_eq!(4096, node_pool.reserved());
+        // The Flow budget binds first, and a refused growth is not charged to
+        // the node pool either.
+        reservation.try_grow(1).unwrap_err();
+        assert_eq!(4096, node_pool.reserved());
+        assert_eq!(4096, reservation.size());
+
+        // The engine-wide state still serves ordinary queries with its own pool.
+        assert!(matches!(
+            node_pool.memory_limit(),
+            DfMemoryLimit::Finite(8192)
+        ));
+    }
+
+    /// One logical request re-enters the engine several times (server-side plan
+    /// composition, the DML input query, nested scans). Each re-entry asks for an
+    /// `engine_context` again, so the resolved scope must be recorded on the
+    /// context they share - otherwise every one of them would derive a fresh,
+    /// independent full budget for the same request.
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn engine_context_shares_one_flow_budget_across_re_entries() {
+        let engine = query_engine_with_node_memory_pool(8192);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
+                .set_extension(FLOW_ID.to_string(), "42".to_string())
+                .build(),
+        );
+
+        // The request entry resolves the budget once and records the scope on a
+        // copy; the incoming context stays pool-free because it is shared.
+        let scoped = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap();
+        assert!(query_ctx.memory_scope().is_none());
+        assert!(!Arc::ptr_eq(&scoped, &query_ctx));
+        let entry_scope = scoped.memory_scope().expect("entry records the scope");
+        assert_eq!("flow:42", entry_scope.label());
+
+        let first = engine.engine_context(scoped.clone()).unwrap();
+        // A nested execution - `engine.execute(plan, ctx)` - builds its context
+        // from the one it was handed.
+        let nested = engine.engine_context(first.query_ctx().clone()).unwrap();
+
+        let first_ctx = first.query_ctx();
+        let first_scope = first_ctx.memory_scope().expect("scope on first");
+        let nested_ctx = nested.query_ctx();
+        let nested_scope = nested_ctx.memory_scope().expect("scope on nested");
+        // Same pool, same limit: one budget for the request, not two.
+        assert!(Arc::ptr_eq(&first_scope.pool(), &nested_scope.pool()));
+        assert!(Arc::ptr_eq(&first_scope.pool(), &entry_scope.pool()));
+        assert!(matches!(
+            nested_scope.pool().memory_limit(),
+            DfMemoryLimit::Finite(4096)
+        ));
+
+        // Both executions install their own nested wrapper around that one pool,
+        // so what the outer execution reserved is already gone from the nested
+        // one's budget, and the node pool is charged once rather than per
+        // execution.
+        let outer_runtime = first.state().runtime_env();
+        let outer = MemoryConsumer::new("flow_42_outer").register(&outer_runtime.memory_pool);
+        outer.try_grow(4096).unwrap();
+        assert_eq!(4096, nested_scope.pool().reserved());
+        assert_eq!(4096, node_memory_pool(&engine).reserved());
+        let nested_runtime = nested.state().runtime_env();
+        let inner = MemoryConsumer::new("flow_42_nested").register(&nested_runtime.memory_pool);
+        inner.try_grow(1).unwrap_err();
+        assert_eq!(4096, node_memory_pool(&engine).reserved());
+    }
+
+    /// A Flow that budgets more than the node has is not clamped: the scope
+    /// keeps its declared number, and the node pool nested outside it is what
+    /// refuses the excess.
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn engine_context_flow_pool_wider_than_the_node_pool_is_bound_by_it() {
+        let engine = query_engine_with_node_memory_pool(1024);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
+                .set_extension(FLOW_ID.to_string(), "7".to_string())
+                .build(),
+        );
+
+        let ctx = engine.engine_context(query_ctx).unwrap();
+        let runtime_env = ctx.state().runtime_env();
+        // The scope reports the budget the Flow declared...
+        assert!(matches!(
+            runtime_env.memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(4096)
+        ));
+
+        let node_pool = node_memory_pool(&engine);
+        let reservation = MemoryConsumer::new("flow_7").register(&runtime_env.memory_pool);
+        reservation.try_grow(1025).unwrap_err();
+        assert_eq!(0, node_pool.reserved());
+        assert_eq!(0, reservation.size());
+        reservation.try_grow(1024).unwrap();
+        assert_eq!(1024, node_pool.reserved());
+    }
+
+    #[test]
+    fn engine_context_keeps_node_memory_pool_without_flow_budget() {
+        let engine = query_engine_with_node_memory_pool(4096);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(
+                    "datafusion.optimizer.max_passes".to_string(),
+                    "7".to_string(),
+                )
+                .build(),
+        );
+
+        let ctx = engine.engine_context(query_ctx).unwrap();
+        let runtime_env = ctx.state().runtime_env();
+        // No flow extension: exactly the pool the engine was built with, with
+        // no scoping wrapper around it.
+        assert!(matches!(
+            runtime_env.memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(4096)
+        ));
+        // Nothing was derived, so nothing is recorded either: the query keeps
+        // running on the node pool for its whole lifetime.
+        assert!(ctx.query_ctx().memory_scope().is_none());
+        assert_eq!(7, ctx.state().config().options().optimizer.max_passes);
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn engine_context_flow_pool_cannot_exceed_the_node_pool() {
+        let engine = query_engine_with_node_memory_pool(4096);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "3000".to_string())
+                .build(),
+        );
+        let ctx = engine.engine_context(query_ctx).unwrap();
+        let runtime_env = ctx.state().runtime_env();
+        assert!(matches!(
+            runtime_env.memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(3000)
+        ));
+
+        let node_pool = node_memory_pool(&engine);
+        // An ordinary query already took 3200 of the 4096-byte node pool.
+        let ordinary = MemoryConsumer::new("ordinary").register(&node_pool);
+        ordinary.try_grow(3200).unwrap();
+
+        // The Flow still has its whole 3000-byte budget, but only 896 bytes are
+        // left in the node pool, so the node pool refuses: the aggregate of all
+        // flows and ordinary queries stays under `query.memory_pool_size`.
+        let flow = MemoryConsumer::new("flow").register(&runtime_env.memory_pool);
+        let err = flow.try_grow(1024).unwrap_err();
+        let message = format!("{err}");
+        assert!(message.contains("896.0 B"), "unexpected error: {message}");
+        assert!(!message.contains("2.9 KB"), "unexpected error: {message}");
+        assert_eq!(3200, node_pool.reserved());
+        assert_eq!(0, flow.size());
+    }
+
+    /// An explicit scope wins over a declared budget when choosing the pool, but
+    /// it does not make a budget this build cannot enforce acceptable.
+    #[cfg(not(feature = "enterprise"))]
+    #[test]
+    fn explicit_memory_scope_does_not_hide_an_unsupported_flow_budget() {
+        let engine = query_engine_with_node_memory_pool(8192);
+        let explicit = bounded_memory_pool(2048, QueryMemoryPoolPolicy::Greedy);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
+                .memory_scope(Some(QueryMemoryScope::new("explicit", explicit.clone())))
+                .build(),
+        );
+
+        let entry_err = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                &entry_err,
+                crate::error::Error::UnsupportedFlowMemoryBudget { .. }
+            ),
+            "unexpected error: {entry_err:?}"
+        );
+        let exec_err = engine.engine_context(query_ctx.clone()).unwrap_err();
+        assert!(
+            matches!(
+                &exec_err,
+                crate::error::Error::UnsupportedFlowMemoryBudget { .. }
+            ),
+            "unexpected error: {exec_err:?}"
+        );
+        // The caller's context still carries only the scope it installed.
+        assert!(Arc::ptr_eq(
+            &query_ctx.memory_scope().unwrap().pool(),
+            &explicit
+        ));
+    }
+
+    /// The enterprise counterpart: the same context is accepted, and the
+    /// explicitly installed scope (2048) - not the extension (4096) - is the pool
+    /// the query runs against.
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn explicit_memory_scope_wins_over_flow_budget() {
+        let engine = query_engine_with_node_memory_pool(8192);
+        let explicit = bounded_memory_pool(2048, QueryMemoryPoolPolicy::Greedy);
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), "4096".to_string())
+                .memory_scope(Some(QueryMemoryScope::new("explicit", explicit.clone())))
+                .build(),
+        );
+
+        // The scope is kept verbatim: the entry neither copies the context nor
+        // replaces the scope the caller installed.
+        let scoped_ctx = engine
+            .with_flow_memory_scope_fallible(query_ctx.clone())
+            .unwrap();
+        assert!(Arc::ptr_eq(&scoped_ctx, &query_ctx));
+        assert!(Arc::ptr_eq(
+            &scoped_ctx.memory_scope().unwrap().pool(),
+            &explicit
+        ));
+
+        let ctx = engine.engine_context(query_ctx).unwrap();
+        let runtime_env = ctx.state().runtime_env();
+        assert!(matches!(
+            runtime_env.memory_pool.memory_limit(),
+            DfMemoryLimit::Finite(2048)
+        ));
+        let scoped_ctx = ctx.query_ctx();
+        let scope = scoped_ctx.memory_scope().expect("scope is recorded");
+        assert_eq!("explicit", scope.label());
+        assert!(Arc::ptr_eq(&scope.pool(), &explicit));
+
+        let reservation = MemoryConsumer::new("scoped").register(&runtime_env.memory_pool);
+        reservation.try_grow(2049).unwrap_err();
+        reservation.try_grow(2048).unwrap();
+        assert_eq!(2048, explicit.reserved());
+    }
+
+    /// A declared budget that cannot be enforced is refused, not ignored: the
+    /// caller asked for a limit and must not get an unbounded query back.
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn engine_context_rejects_malformed_flow_memory_budget() {
+        let engine = query_engine_with_node_memory_pool(4 * 1024 * 1024);
+        for raw in ["nonsense", "0", "", "1.5", "-1"] {
+            let query_ctx = Arc::new(
+                QueryContextBuilder::default()
+                    .set_extension(FLOW_MAX_MEMORY_BYTES.to_string(), raw.to_string())
+                    .set_extension(FLOW_ID.to_string(), "9".to_string())
+                    .build(),
+            );
+
+            let err = engine.engine_context(query_ctx.clone()).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    crate::error::Error::InvalidQueryContextExtension { .. }
+                ),
+                "unexpected error for {raw:?}: {err:?}"
+            );
+            assert!(err.to_string().contains(FLOW_MAX_MEMORY_BYTES));
+            // The request entry refuses it too, before anything is dispatched.
+            assert!(
+                engine.with_flow_memory_scope_fallible(query_ctx).is_err(),
+                "the entry must refuse {raw:?}"
+            );
+        }
+    }
+
+    /// The statistics of the candidate tables: the engine resolves them to their physical routes
+    /// and fetches the region statistics of the query once.
+    #[tokio::test]
+    async fn test_dist_join_stats_from_physical_routes() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls.clone(), true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        let plan = dist_join_test_plan();
+
+        let stats = query_engine.dist_join_stats(&ctx, &plan).await.unwrap();
+        assert_eq!(dist_join_test_stats(), stats.tables);
+        assert!(stats.favors_right_build(PROBE_TABLE_ID, BUILD_TABLE_ID));
+        assert_eq!(
+            1,
+            calls.load(Ordering::SeqCst),
+            "the statistics of one query must come from one region stats call"
+        );
+    }
+
+    /// The gating: without the session opt-in, without a candidate join or without the
+    /// distributed rules the engine does not fetch any statistics.
+    #[tokio::test]
+    async fn test_dist_join_stats_gating() {
+        common_telemetry::init_default_ut_logging();
+
+        // Without the session opt-in.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls.clone(), true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let plan = dist_join_test_plan();
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(false))
+            .unwrap();
+        assert!(query_engine.dist_join_stats(&ctx, &plan).await.is_none());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+
+        // Without a candidate join.
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        let scan_plan = dist_join_test_scan("probe", PROBE_TABLE_ID, "probe");
+        assert!(
+            query_engine
+                .dist_join_stats(&ctx, &scan_plan)
+                .await
+                .is_none()
+        );
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+
+        // Without the distributed rules the statistics have no reader.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls.clone(), false).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        assert!(
+            query_engine
+                .dist_join_stats(&ctx, &dist_join_test_plan())
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            0,
+            calls.load(Ordering::SeqCst),
+            "a local plan must not fetch any statistics"
+        );
+    }
+
+    /// A candidate table that resolves to another physical table id is not priced under the id the
+    /// plan captured: no statistics are fetched.
+    #[tokio::test]
+    async fn test_dist_join_stats_logical_route_keeps_plan() {
+        common_telemetry::init_default_ut_logging();
+
+        // The probe table is logical and resolves to the physical table LOGICAL_PHYSICAL_TABLE_ID,
+        // whose regions the reports describe; the build table is a usable physical table. Pricing
+        // the resolved regions under the captured probe id would make the pair usable, so the
+        // engine must reject the resolution and fetch nothing.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let routes = vec![
+            (
+                PROBE_TABLE_ID,
+                TableRouteValue::logical(LOGICAL_PHYSICAL_TABLE_ID),
+            ),
+            dist_join_physical_route(LOGICAL_PHYSICAL_TABLE_ID, &[1, 2]),
+            dist_join_physical_route(BUILD_TABLE_ID, &[1]),
+        ];
+        let reports = vec![
+            region_stat(
+                RegionId::new(LOGICAL_PHYSICAL_TABLE_ID, 1),
+                4_000,
+                RegionRole::Leader,
+            ),
+            region_stat(
+                RegionId::new(LOGICAL_PHYSICAL_TABLE_ID, 2),
+                6_000,
+                RegionRole::Leader,
+            ),
+            region_stat(RegionId::new(BUILD_TABLE_ID, 1), 1_000, RegionRole::Leader),
+        ];
+        let engine = dist_join_engine_with_routes(routes, reports, calls.clone(), true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        let plan = dist_join_test_plan();
+
+        assert!(query_engine.dist_join_stats(&ctx, &plan).await.is_none());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+
+        // The logical probe is the only candidate table with a route: the pair is still unusable.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let routes = vec![
+            (
+                PROBE_TABLE_ID,
+                TableRouteValue::logical(LOGICAL_PHYSICAL_TABLE_ID),
+            ),
+            dist_join_physical_route(LOGICAL_PHYSICAL_TABLE_ID, &[1, 2]),
+        ];
+        let engine = dist_join_engine_with_routes(
+            routes,
+            vec![
+                region_stat(
+                    RegionId::new(LOGICAL_PHYSICAL_TABLE_ID, 1),
+                    4_000,
+                    RegionRole::Leader,
+                ),
+                region_stat(
+                    RegionId::new(LOGICAL_PHYSICAL_TABLE_ID, 2),
+                    6_000,
+                    RegionRole::Leader,
+                ),
+            ],
+            calls.clone(),
+            true,
+        )
+        .await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        assert!(query_engine.dist_join_stats(&ctx, &plan).await.is_none());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+    }
+
+    /// A candidate pair with a missing or empty build route is left alone: no statistics are
+    /// fetched.
+    #[tokio::test]
+    async fn test_dist_join_stats_unusable_route_keeps_plan() {
+        common_telemetry::init_default_ut_logging();
+
+        // The build table has no route.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let routes = vec![dist_join_physical_route(PROBE_TABLE_ID, &[1, 2])];
+        let engine =
+            dist_join_engine_with_routes(routes, dist_join_reports(), calls.clone(), true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+        let plan = dist_join_test_plan();
+
+        assert!(query_engine.dist_join_stats(&ctx, &plan).await.is_none());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+
+        // The build table route has no region.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let routes = vec![
+            dist_join_physical_route(PROBE_TABLE_ID, &[1, 2]),
+            dist_join_physical_route(BUILD_TABLE_ID, &[]),
+        ];
+        let engine =
+            dist_join_engine_with_routes(routes, dist_join_reports(), calls.clone(), true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let ctx = query_engine
+            .engine_context(dist_join_query_ctx(true))
+            .unwrap();
+
+        assert!(query_engine.dist_join_stats(&ctx, &plan).await.is_none());
+        assert_eq!(0, calls.load(Ordering::SeqCst));
     }
 }

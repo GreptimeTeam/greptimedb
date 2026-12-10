@@ -20,7 +20,6 @@
 //! (they used to exceed the leaf limit and fail the build), and a corrupt reference must be
 //! rejected before any row is emitted.
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use datatypes::arrow::array::{Array, RecordBatch, UInt32Array, UInt64Array};
@@ -31,7 +30,7 @@ use futures::TryStreamExt;
 use object_store::ObjectStore;
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
 
-use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
+use crate::series_index::format::{SampleKeySelection, SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::metadata::{self, Group, KeyRef, Page, PayloadReference};
@@ -138,7 +137,7 @@ async fn key_longer_than_one_page_round_trips() {
     let selection = exact(&meta, &[label.as_str(), "z"], 1, 7);
     assert_eq!(selection.bytes(), key.as_slice());
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(Arc::new(BTreeSet::from([selection.clone()])));
+    query.keys = Some(Arc::new(SampleKeySelection::from_iter([selection.clone()])));
     let batches = reader
         .read(query)
         .unwrap()
@@ -202,7 +201,7 @@ async fn many_fields_round_trip_a_key_past_the_old_ceiling() {
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     let selection = exact(&meta, &[label.as_str(), "z"], 3, 11);
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(Arc::new(BTreeSet::from([selection.clone()])));
+    query.keys = Some(Arc::new(SampleKeySelection::from_iter([selection.clone()])));
     let batches = reader
         .read(query)
         .unwrap()
@@ -350,7 +349,7 @@ async fn colliding_series_keep_their_own_exact_keys() {
         (partner_key.clone(), vec![(1, 7, 100), (1, 7, 200)]),
     ] {
         let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-        query.keys = Some(Arc::new(BTreeSet::from([selection.clone()])));
+        query.keys = Some(Arc::new(SampleKeySelection::from_iter([selection.clone()])));
         let batches = reader
             .read(query)
             .unwrap()
@@ -468,7 +467,7 @@ async fn key_reads_are_merged_per_page() {
     assert_eq!(reads, 2, "one directory and one compressed frame");
     let all_bytes = bytes;
     let mut query = request(&[TABLE_ID_COLUMN]);
-    query.keys = Some(Arc::new(BTreeSet::from([
+    query.keys = Some(Arc::new(SampleKeySelection::from_iter([
         exact(&meta, &["a", "b"], 1, 0),
         exact(&meta, &["a", "b"], 1, 259),
     ])));
@@ -1455,7 +1454,7 @@ async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
 
     let selected = exact(&meta, &[&format!("{common}b"), "z"], 1, 7);
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(Arc::new(BTreeSet::from([selected.clone()])));
+    query.keys = Some(Arc::new(SampleKeySelection::from_iter([selected.clone()])));
     let batches = reader
         .read(query)
         .unwrap()

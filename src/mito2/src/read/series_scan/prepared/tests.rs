@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use api::v1::region::build_index_request;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_expr::{col, lit};
+use datafusion_expr::{col, ident, lit};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::RawSeriesChunk;
@@ -509,7 +509,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     {
         let requests = requests.lock().unwrap();
         assert_eq!(source.samples.len(), requests.len());
-        // Selection is exact and key-only: the reader derives its coarse bounds from it.
+        // All sample readers share the exact selection and its derived coarse keys.
         let keys = source
             .candidates
             .iter()
@@ -520,10 +520,15 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                 .keys
                 .as_ref()
                 .unwrap()
+                .keys()
                 .iter()
                 .map(|key| key.bytes().to_vec())
                 .collect::<BTreeSet<_>>();
             assert_eq!(keys, requested);
+            assert!(Arc::ptr_eq(
+                request.keys.as_ref().unwrap(),
+                requests[0].keys.as_ref().unwrap(),
+            ));
             assert_eq!(Some(1001), request.start);
             assert_eq!(Some(1601), request.end);
         }
@@ -552,7 +557,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
             .lock()
             .unwrap()
             .iter()
-            .all(|r| r.keys.as_ref().unwrap().len() == 2)
+            .all(|r| r.keys.as_ref().unwrap().keys().len() == 2)
     );
     engine.stop().await.unwrap();
 }
@@ -814,6 +819,62 @@ fn series_pushdown_preserves_predicate_semantics() {
     let conjuncts = predicate_conjuncts(Some(&predicate));
     let request = series_read_request(&schema, &conjuncts).0;
     assert_eq!(Some(20), request.table_id);
+}
+
+#[tokio::test]
+async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
+    use common_time::{Timestamp, range::TimestampRange};
+    use datafusion_common::ScalarValue;
+
+    let (_env, engine, region) = fixture().await;
+    build(&engine, &region).await;
+    let metadata = region.version().metadata.clone();
+    let time = ident(&metadata.time_index_column().column_schema.name);
+    let range_start = Timestamp::new_millisecond(1000);
+    let range_end = Timestamp::new_millisecond(3000);
+    let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+    let lower_bound = time.clone().gt_eq(timestamp(1000));
+    let upper_bound = time.lt(timestamp(3000));
+    let field = metadata
+        .column_metadatas
+        .iter()
+        .find(|column| column.semantic_type == api::v1::SemanticType::Field)
+        .unwrap();
+    let field_filter = ident(&field.column_schema.name).gt(lit(0.0f64));
+    for (scan_start, residuals, covered) in [
+        (
+            range_start,
+            vec![lower_bound.clone(), upper_bound.clone()],
+            true,
+        ),
+        (
+            Timestamp::new_millisecond(999),
+            vec![lower_bound.clone(), upper_bound],
+            false,
+        ),
+        (range_start, vec![lower_bound, field_filter], false),
+    ] {
+        let mut input = scan_input(
+            &region,
+            true,
+            (0..metadata.column_metadatas.len()).collect(),
+        );
+        input.predicate = PredicateGroup::new(&metadata, &residuals).unwrap();
+        input.time_range = TimestampRange::new(scan_start, range_end);
+        let scan = SeriesScan::new(input);
+        scan.prepare_series(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            &labels(scan.metadata()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+        assert!(!source.raw.predicates.is_empty());
+        assert_eq!(source.scan_range_covers_residuals(), covered);
+    }
+    engine.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1817,9 +1878,13 @@ async fn narthex_index_open_error_falls_back_to_samples() {
     let version = region.version();
     let index = version.ssts.series_indexes().values().next().unwrap();
     let dir = region.access_layer.build_region_dir(id);
-    *failed_path.lock().unwrap() = crate::sst::location::narthex_manifest_path(
-        &crate::sst::location::narthex_file_dir(&dir, index.meta_ref().file_id),
-    );
+    *failed_path.lock().unwrap() = index
+        .meta_ref()
+        .narthex_objects(&dir)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .path;
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await
@@ -2197,7 +2262,6 @@ async fn authoritative_copy_failure_cleans_only_planned_objects() {
         source: source.into(),
         target: target.into(),
         size: 7,
-        manifest: None,
     };
     let copier = RegionFileCopier::new(region.access_layer.clone());
     assert!(
@@ -2503,10 +2567,25 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
     write(&engine, &region, 7, 1000, Some(1.0)).await;
     write(&engine, &region, 7, 2000, Some(2.0)).await;
     flush_region(&engine, region.region_id, None).await;
-    // One series is written twice, so the merge emits it as more than one chunk: the first part
-    // holds its head, this part holds its tail. The second series lives here entirely.
-    write(&engine, &region, 7, 3000, Some(3.0)).await;
-    write(&engine, &region, 7, 4000, Some(4.0)).await;
+    // Force a chunk boundary even when the raw merge coalesces the two SSTs.
+    let key = new_sparse_primary_key(&["a", "x"], &region.metadata(), 10, 7);
+    let RegionRequest::Put(mut put) = crate::test_util::sparse_metric_put(key, 3000, Some(3.0))
+    else {
+        unreachable!();
+    };
+    let template = put.rows.rows.pop().unwrap();
+    put.rows.rows.extend(
+        (0..crate::sst::parquet::DEFAULT_READ_BATCH_SIZE).map(|index| {
+            let mut row = template.clone();
+            row.values[1].value_data =
+                Some(ValueData::TimestampMillisecondValue(3000 + index as i64));
+            row
+        }),
+    );
+    engine
+        .handle_request(region.region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
     write_with_tags(&engine, &region, 8, 2500, Some(5.0), &["b", "x"]).await;
     write_with_tags(&engine, &region, 8, 3500, Some(6.0), &["b", "x"]).await;
     flush_region(&engine, region.region_id, None).await;

@@ -33,6 +33,8 @@ use crate::manifest::action::{
 use crate::manifest::manager::RegionManifestManager;
 use crate::region::MitoRegion;
 use crate::region::opener::{check_wal_history, replay_memtable};
+use crate::sst::file::{FileMeta, UncommittedSsts};
+use crate::tail_replay::{ReplayedSource, TailReplayTask, max_sequence};
 use crate::wal::entry_distributor::WalEntryReceiver;
 use crate::wal::{EntryId, Wal};
 
@@ -136,21 +138,34 @@ pub(crate) fn takeover_source(request: &RegionCatchupRequest, region: &MitoRegio
 /// becomes its writer, from the source node `source_node_id` that reported `upto` as its last
 /// entry or, in a takeover (`candidate` is set), whose WAL listing returned `upto`, a bound at or
 /// above every entry in the listed objects; entries of the source above `upto` are not recovered.
-/// Replays nothing.
 ///
-/// The log store first hands the region over (see [Wal::handoff]); a takeover also waits for the
-/// lease of its candidate meanwhile. Then the catchup commits, after the manifest the region
-/// holds (in a takeover, the version it began from), this node's handoff floor, the bound that
-/// hand-off returned, and, if `upto` is above where the manifest recovers the source's WAL from,
-/// a tail of the source up to `upto` (of kind Reported, or Listed in a takeover), raising the
-/// committed sequence by [HANDOVER_SEQUENCE_GAP]. The tail is replayed in the background once the
-/// region is writable.
+/// With `replay`, for a region that
+/// [replays its source before it is writable](MitoRegion::replays_source_before_writable), the
+/// source's entries after where the manifest recovers its WAL from are first replayed into SSTs,
+/// while a takeover waits for the lease of its candidate. If there is nothing to read (no
+/// `replay`, or the manifest already covers `upto`), a takeover waits for that lease while the
+/// log store hands the region over (see [Wal::handoff]), which comes next either way.
+///
+/// Then the catchup commits, after the manifest the region holds (in a takeover, the version it
+/// began from), this node's handoff floor, the bound that hand-off returned, and either:
+/// - the replayed SSTs, the last entry replayed as the flushed entry id if it is above the
+///   manifest's, and, if rows were replayed, their largest sequence as the flushed sequence and a
+///   committed sequence at or above it and the largest this node used;
+/// - or, without `replay` and if `upto` is above where the manifest recovers the source's WAL
+///   from, a tail of the source up to `upto` (of kind Reported, or Listed in a takeover), raising
+///   the committed sequence by [HANDOVER_SEQUENCE_GAP]. The tail is replayed in the background
+///   once the region is writable.
 ///
 /// Returns the receipt of the manifest hook and the committed edit, which the region's worker
-/// applies to the region's version, in order with the edits of flushes and compactions.
+/// applies to the region's version, in order with the edits of flushes and compactions. On a
+/// failure, the replay's tracked SSTs are deleted on a best-effort basis, unless the commit may
+/// have persisted them.
 ///
 /// Fails before the log store handoff if there are entries to recover and the request names
-/// no source, or if the region has no sequences left for another handover.
+/// no source, if the replay fails, or, without `replay`, if the region has no sequences left for
+/// another handover. Commits nothing if `abandoned` reports, right before the commit, that nobody
+/// waits for the catchup any more.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<S: LogStore>(
     region: &MitoRegion,
     wal: &Wal<S>,
@@ -158,6 +173,8 @@ pub(crate) async fn hand_over<S: LogStore>(
     source_node_id: Option<u64>,
     upto: EntryId,
     candidate: Option<CandidateLease<'_>>,
+    replay: Option<&TailReplayTask<S>>,
+    abandoned: impl FnOnce() -> bool,
 ) -> Result<(PendingManifestHook, RegionEdit)> {
     let region_id = region.region_id;
     let node_id = node_id.with_context(|| error::UnexpectedSnafu {
@@ -168,54 +185,155 @@ pub(crate) async fn hand_over<S: LogStore>(
     } else {
         UptoKind::Reported
     };
-    let bound = {
+    let (bound, tail) = {
         let manifest = region.manifest_ctx.manifest().await;
         let bound = handoff_entry_id(upto, manifest.flushed_entry_id, &manifest.pending_tails);
-        // A handover that cannot commit after this manifest fails before the log store hands the
-        // region over. The commit builds the edit again for the manifest it commits after.
-        handover_edit(
-            &manifest,
-            region.version_control.current().last_sequence,
-            HandoffFloor {
-                node_id,
-                entry_id: bound,
-            },
-            source_node_id,
-            upto,
-            upto_kind,
-        )?;
-        bound
+        let tail = match replay {
+            Some(_) => source_tail(&manifest, source_node_id, upto, upto_kind)?,
+            // A handover that cannot commit after this manifest fails before the log store hands
+            // the region over. The commit builds the edit again for the manifest it commits after.
+            None => {
+                handover_edit(
+                    &manifest,
+                    region.version_control.current().last_sequence,
+                    HandoffFloor {
+                        node_id,
+                        entry_id: bound,
+                    },
+                    source_node_id,
+                    upto,
+                    upto_kind,
+                )?;
+                None
+            }
+        };
+        (bound, tail)
     };
-    let handoff = wal.handoff(region_id, &region.provider, bound);
-    let floor = match &candidate {
+    let (uncommitted, replayed) = match (replay, tail) {
+        (Some(replay), Some(tail)) => {
+            let replayed = replay_source(region, replay, &tail, candidate.as_ref()).await?;
+            (
+                Some(replayed.uncommitted),
+                Some((replayed.files, replayed.last_entry_id)),
+            )
+        }
+        _ => (None, None),
+    };
+    let prepared = async {
+        // A stop of a region that replays its source before it is writable ends its hand-off;
+        // replayed SSTs, if any, are then deleted on a best-effort basis.
+        let handoff = async {
+            let handoff = wal.handoff(region_id, &region.provider, bound);
+            if replay.is_none() {
+                return handoff.await;
+            }
+            tokio::select! {
+                floor = handoff => floor,
+                () = region.manifest_ctx.stopped.cancelled() => {
+                    error::RegionStoppedSnafu { region_id }.fail()
+                }
+            }
+        };
         // An abandoned hand-off leaves a raised sequence floor and a release record of the
-        // unchanged watermark, which only keep this node's later ids higher. If the candidate wait
-        // fails, the log store may still persist them while the region's local history
-        // (`start_region_history`) is not registered; this attempt commits no handover, and a later
-        // successful hand-off registers the history.
-        Some(candidate) => try_join!(handoff, candidate.wait(region))?.0,
-        None => handoff.await?,
-    };
-    let mut manager = region.manifest_ctx.manifest_manager.write().await;
-    if let Some(candidate) = &candidate {
-        candidate.check(region_id, &manager)?;
-    }
-    let edit = handover_edit(
-        &manager.manifest(),
-        region.version_control.current().last_sequence,
-        HandoffFloor {
+        // unchanged watermark, which only keep this node's later ids higher. If the candidate
+        // wait fails, the log store may still persist them while the region's local history
+        // (`start_region_history`) is not registered; this attempt commits no handover, and a
+        // later successful hand-off registers the history.
+        let floor = match (&candidate, &replayed) {
+            (Some(candidate), None) => try_join!(handoff, candidate.wait(region))?.0,
+            _ => handoff.await?,
+        };
+        let manager = region.manifest_ctx.manifest_manager.write().await;
+        if let Some(candidate) = &candidate {
+            candidate.check(region_id, &manager)?;
+        }
+        let floor = HandoffFloor {
             node_id,
             entry_id: floor,
-        },
-        source_node_id,
-        upto,
-        upto_kind,
-    )?;
-    let pending = region
+        };
+        let last_sequence = region.version_control.current().last_sequence;
+        let edit = match replayed {
+            Some((files, last_entry_id)) => replayed_handover_edit(
+                &manager.manifest(),
+                last_sequence,
+                floor,
+                files,
+                last_entry_id,
+            ),
+            None => handover_edit(
+                &manager.manifest(),
+                last_sequence,
+                floor,
+                source_node_id,
+                upto,
+                upto_kind,
+            )?,
+        };
+        Ok((manager, edit))
+    }
+    .await;
+    let (mut manager, edit) = match prepared {
+        Ok(prepared) => prepared,
+        Err(e) => return Err(discard(uncommitted, e).await),
+    };
+    let committed = region
         .manifest_ctx
-        .commit_catchup_locked(&mut manager, edit.clone())
-        .await?;
-    Ok((pending, edit))
+        .commit_catchup_locked(&mut manager, edit.clone(), abandoned)
+        .await;
+    drop(manager);
+    if let Some(uncommitted) = uncommitted
+        && let Err(e) = &committed
+        && !e.may_have_persisted_manifest_update()
+    {
+        uncommitted.cleanup().await;
+    }
+    Ok((committed?, edit))
+}
+
+/// Replays `tail` of the source with `replay` while a takeover waits for the lease of its
+/// `candidate`. A failed replay ends the wait; a failed wait cancels the replay. Either failure
+/// deletes the replay's tracked SSTs on a best-effort basis.
+async fn replay_source<S: LogStore>(
+    region: &MitoRegion,
+    replay: &TailReplayTask<S>,
+    tail: &PendingTail,
+    candidate: Option<&CandidateLease<'_>>,
+) -> Result<ReplayedSource> {
+    let replayed = replay.replay_for_catchup(tail);
+    let Some(candidate) = candidate else {
+        return replayed.await;
+    };
+    let waited = candidate.wait(region);
+    tokio::pin!(replayed, waited);
+    tokio::select! {
+        replayed = &mut replayed => {
+            let replayed = replayed?;
+            match waited.await {
+                Ok(()) => Ok(replayed),
+                Err(e) => Err(discard(Some(replayed.uncommitted), e).await),
+            }
+        }
+        waited = &mut waited => match waited {
+            Ok(()) => replayed.await,
+            Err(e) => {
+                let _ = replay.state.request_cancel();
+                // A replay that ended meanwhile keeps its SSTs until they are discarded here.
+                Err(match replayed.await {
+                    Ok(replayed) => discard(Some(replayed.uncommitted), e).await,
+                    Err(_) => e,
+                })
+            }
+        },
+    }
+}
+
+/// Deletes, on a best-effort basis, the tracked SSTs a catchup replayed, if any, which no commit
+/// persisted, and returns `error`.
+async fn discard(uncommitted: Option<UncommittedSsts>, error: error::Error) -> error::Error {
+    if let Some(uncommitted) = uncommitted {
+        uncommitted.cleanup().await;
+    }
+    error
 }
 
 pub struct RegionCatchupTask<S> {
@@ -392,6 +510,8 @@ impl<S: LogStore> RegionCatchupTask<S> {
                 ),
             }
         );
+        // A catchup can replay into an open follower or a replacement awaiting registration.
+        self.region.refresh_memtable_stats_after_replay();
         Ok(())
     }
 
@@ -437,6 +557,35 @@ fn handoff_entry_id(
         .fold(upto.max(flushed_entry_id), EntryId::max)
 }
 
+/// Returns the tail of the source `source_node_id` up to `upto`, a bound of kind `upto_kind`, that
+/// a handover after `manifest` recovers: the source's entries after where the manifest recovers
+/// its WAL from. None if that replay start already covers `upto`; a listed bound may cover no
+/// entry of the region even when this returns a tail.
+fn source_tail(
+    manifest: &RegionManifest,
+    source_node_id: Option<u64>,
+    upto: EntryId,
+    upto_kind: UptoKind,
+) -> Result<Option<PendingTail>> {
+    // Entries of the source up to here are flushed, in its tails or below its handoff floor.
+    let after = manifest.wal_replay_start(source_node_id);
+    if after >= upto {
+        return Ok(None);
+    }
+    let node_id = source_node_id.with_context(|| error::InvalidRequestSnafu {
+        region_id: manifest.metadata.region_id,
+        reason: format!(
+            "the request names no source of the entries in ({after}, {upto}] to recover"
+        ),
+    })?;
+    Ok(Some(PendingTail {
+        node_id,
+        after,
+        upto,
+        upto_kind,
+    }))
+}
+
 /// Returns the edit of a handover to `floor.node_id` (see [hand_over]) that commits after
 /// `manifest`, recording a tail whose bound is of kind `upto_kind`. `last_sequence` is the largest
 /// sequence the region used on this node.
@@ -456,17 +605,9 @@ fn handover_edit(
         },
         ..Default::default()
     };
-    // Entries of the source up to here are flushed, in its tails or below its handoff floor.
-    let after = manifest.wal_replay_start(source_node_id);
-    if after >= upto {
+    let Some(tail) = source_tail(manifest, source_node_id, upto, upto_kind)? else {
         return Ok(edit);
-    }
-    let node_id = source_node_id.with_context(|| error::InvalidRequestSnafu {
-        region_id,
-        reason: format!(
-            "the request names no source of the entries in ({after}, {upto}] to recover"
-        ),
-    })?;
+    };
     let committed_sequence = manifest
         .committed_sequence
         .unwrap_or_default()
@@ -478,20 +619,41 @@ fn handover_edit(
             reason: format!("Region {region_id} has no sequences left for another handover"),
         })?;
     let mut tails = manifest.pending_tails.clone();
-    tails.push(PendingTail {
-        node_id,
-        after,
-        upto,
-        upto_kind,
-    });
+    tails.push(tail);
     edit.committed_sequence = Some(committed_sequence);
     edit.wal_recovery.pending_tails = Some(tails);
     Ok(edit)
 }
 
+/// Returns the edit of a handover to `floor.node_id` (see [hand_over]) that commits after
+/// `manifest` the SSTs `files` replayed from the source up to `last_entry_id`: it flushes the
+/// entries up to that one and, if it replayed any rows, later writes take sequences above them and
+/// above `last_sequence`, the largest sequence the region used on this node.
+fn replayed_handover_edit(
+    manifest: &RegionManifest,
+    last_sequence: SequenceNumber,
+    floor: HandoffFloor,
+    files: Vec<FileMeta>,
+    last_entry_id: Option<EntryId>,
+) -> RegionEdit {
+    let flushed_sequence = max_sequence(&files);
+    RegionEdit {
+        files_to_add: files,
+        flushed_entry_id: last_entry_id.filter(|entry_id| *entry_id > manifest.flushed_entry_id),
+        flushed_sequence,
+        committed_sequence: flushed_sequence.map(|sequence| sequence.max(last_sequence)),
+        wal_recovery: WalRecoveryEdit {
+            pending_tails: None,
+            handoff_floor: Some(floor),
+        },
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
 
     use super::*;
     use crate::error::Error;
@@ -624,6 +786,49 @@ mod tests {
         let error =
             handover_edit(&manifest, 12, floor(50), None, 40, UptoKind::Reported).unwrap_err();
         assert!(matches!(error, Error::InvalidRequest { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn test_replayed_handover_flushes_the_replayed_entries() {
+        let manifest = manifest(vec![], None);
+        let file = |sequence| FileMeta {
+            sequence: NonZeroU64::new(sequence),
+            ..Default::default()
+        };
+        let files = vec![file(30), file(40)];
+        let edit = replayed_handover_edit(&manifest, 12, floor(50), files.clone(), Some(20));
+        assert_eq!(edit.files_to_add, files);
+        assert_eq!(edit.flushed_entry_id, Some(20));
+        assert_eq!(edit.flushed_sequence, Some(40));
+        assert_eq!(edit.committed_sequence, Some(40));
+        assert_eq!(edit.wal_recovery.pending_tails, None);
+        assert_eq!(edit.wal_recovery.handoff_floor, Some(floor(50)));
+        // Above the replayed rows, this node's sequences still count.
+        let edit = replayed_handover_edit(&manifest, 45, floor(50), files, Some(20));
+        assert_eq!(edit.committed_sequence, Some(45));
+
+        // Nothing replayed above the flushed entry id, as a listed bound may name no entry.
+        let edit = replayed_handover_edit(&manifest, 12, floor(50), vec![], Some(10));
+        assert_eq!(
+            (
+                edit.flushed_entry_id,
+                edit.flushed_sequence,
+                edit.committed_sequence
+            ),
+            (None, None, None)
+        );
+        let edit = replayed_handover_edit(&manifest, 12, floor(50), vec![], None);
+        assert_eq!(edit.flushed_entry_id, None);
+        // An entry above the flushed entry id that holds no rows of the region.
+        let edit = replayed_handover_edit(&manifest, 12, floor(50), vec![], Some(20));
+        assert_eq!(
+            (
+                edit.flushed_entry_id,
+                edit.flushed_sequence,
+                edit.committed_sequence
+            ),
+            (Some(20), None, None)
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use async_stream::try_stream;
 use common_base::readable_size::ReadableSize;
 use common_runtime::runtime::RuntimeTrait;
-use common_telemetry::warn;
+use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use futures::{Stream, TryStreamExt};
 use object_store::services::Fs;
@@ -134,6 +134,16 @@ impl Metrics {
     }
 }
 
+/// How the removal of one narthex artifact directory ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NarthexDirCleanup {
+    /// The judged objects and the artifact directory are gone.
+    Removed,
+    /// The judged objects are gone, but the directory still holds objects this
+    /// pass never judged: a later pass has to finish the cleanup.
+    Pending,
+}
+
 /// A layer to access SST files under the same directory.
 pub struct AccessLayer {
     table_dir: String,
@@ -224,20 +234,78 @@ impl AccessLayer {
         Ok(())
     }
 
-    /// Deletes objects belonging to a fenced artifact in its canonical directory.
+    /// Reclaims a fenced generation when the caller only knows its unique file ID.
     pub(crate) async fn delete_narthex_artifact(
         &self,
         region_id: RegionId,
         file_id: FileId,
     ) -> Result<()> {
         let region_dir = self.build_region_dir(region_id);
-        let dir = location::narthex_file_dir(&region_dir, file_id);
-        self.object_store
-            .delete_with(&dir)
-            .recursive(true)
-            .await
-            .context(OpenDalSnafu)?;
-        Ok(())
+        let samples_dir = location::narthex_samples_dir(&region_dir, file_id);
+        let index_dir = location::narthex_series_index_dir(&region_dir, file_id);
+        let (samples, index) = tokio::join!(
+            self.delete_narthex_dir(&samples_dir),
+            self.delete_narthex_dir(&index_dir)
+        );
+        samples.and(index)
+    }
+
+    /// Deletes the directory of an exclusively owned or fenced artifact.
+    pub(crate) async fn delete_narthex_dir(&self, dir: &str) -> Result<()> {
+        match self.object_store.delete_with(dir).recursive(true).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context(OpenDalSnafu),
+        }
+    }
+
+    /// Deletes `parts`, the objects one GC pass listed and judged, and then the
+    /// artifact directory, which therefore only goes once a fresh listing finds it
+    /// empty: a part the caller never judged survives, and the caller gets
+    /// [`NarthexDirCleanup::Pending`] to retry the cleanup in a later pass.
+    pub(crate) async fn delete_narthex_artifact_parts(
+        &self,
+        dir: &str,
+        parts: &[String],
+    ) -> Result<NarthexDirCleanup> {
+        if !parts.is_empty() {
+            // Deleter does not normalize leading slashes like Operator::delete does.
+            let paths: Vec<String> = parts
+                .iter()
+                .map(|path| path.trim_start_matches('/').to_string())
+                .collect();
+            let mut deleter = self.object_store.deleter().await.context(OpenDalSnafu)?;
+            deleter.delete_iter(paths).await.context(OpenDalSnafu)?;
+            deleter.close().await.context(OpenDalSnafu)?;
+        }
+
+        if let Some(remaining) = self.first_narthex_object(dir).await? {
+            debug!(
+                "Narthex artifact directory {dir} still holds {remaining}, left for a later GC pass"
+            );
+            return Ok(NarthexDirCleanup::Pending);
+        }
+        self.object_store.delete(dir).await.context(OpenDalSnafu)?;
+        Ok(NarthexDirCleanup::Removed)
+    }
+
+    /// Returns the path of one object still under `dir`, if any.
+    async fn first_narthex_object(&self, dir: &str) -> Result<Option<String>> {
+        let watched = dir.trim_end_matches('/');
+        let mut lister = match self.object_store.lister_with(dir).recursive(true).await {
+            Ok(lister) => lister,
+            // A directory that is already gone holds no object.
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context(OpenDalSnafu),
+        };
+        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+            // Filesystem listings include the directory itself.
+            if entry.metadata().is_dir() && entry.path().trim_end_matches('/') == watched {
+                continue;
+            }
+            return Ok(Some(entry.path().to_string()));
+        }
+        Ok(None)
     }
 
     pub(crate) async fn delete_ssts(
@@ -538,7 +606,7 @@ impl AccessLayer {
         artifact: &NarthexBulkPart,
         cache_manager: &CacheManagerRef,
     ) -> Result<()> {
-        let prefix = crate::sst::location::narthex_file_dir(
+        let prefix = crate::sst::location::narthex_samples_dir(
             &self.build_region_dir(region),
             artifact.file_id(),
         );

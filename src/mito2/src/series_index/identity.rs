@@ -32,24 +32,12 @@ use store_api::storage::ColumnId;
 use crate::error::{DecodeSnafu, Result};
 use crate::series_index::MetricSeriesId;
 
-/// The identity semantics *and storage layout* an artifact was written with.
-///
-/// This is the one mandatory discriminator every artifact manifest carries. Artifacts
-/// written under hash-only identity are structurally valid and perfectly ordered, so
-/// nothing else in them distinguishes them from exact ones: an already collapsed series
-/// index looks fine and its lost labels cannot be recovered. A manifest that does not
-/// name this encoding is therefore not reusable, whatever its coverage says.
-///
-/// The serialized value names the layout as well as the identity, because two artifacts can
-/// store the same exact key in incompatible places: the samples format kept one copy per block
-/// inside its pages, then moved to one copy per series in a dedicated key area.
-/// An artifact of the older layout is structurally valid and ordered too, so without
-/// the layout in this value maintenance would mark it reusable and only a part read would fail.
+/// The identity semantics and layout declared in a samples descriptor.
+/// The older samples layout repeated each exact key inside its block descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum IdentityEncoding {
     /// Identity is [`ExactSeriesKey`], stored inside the artifact's own pages: the
-    /// series-index layout, and the retired samples layout that repeated the key in every
-    /// block descriptor.
+    /// retired samples layout that repeated the key in every block descriptor.
     #[serde(rename = "exact-sparse-key")]
     ExactSparseKey,
     /// Identity is [`ExactSeriesKey`], stored once per series in each sample group's key area
@@ -61,12 +49,8 @@ pub(crate) enum IdentityEncoding {
 impl IdentityEncoding {
     /// The encoding new samples artifacts are written with; their readers require exactly this.
     ///
-    /// Distinct from the series-index encoding on purpose: it names the key-area layout, so an
-    /// artifact written before the key area cannot be taken for a current one.
+    /// The discriminator identifies the key-area layout for validation before reading blocks.
     pub(crate) const CURRENT_SAMPLES: Self = Self::ExactSparseKeyArea;
-
-    /// The encoding new series-index artifacts are written with; their readers require this.
-    pub(crate) const CURRENT_SERIES_INDEX: Self = Self::ExactSparseKey;
 }
 
 /// The exact identity of one series: its canonical sparse primary-key bytes.
@@ -248,7 +232,7 @@ impl fmt::Debug for Hex<'_> {
 /// the labels they persist always come from the same key.
 pub(crate) fn decode_series_identity(
     primary_key: &[u8],
-    tag_columns: &[(ColumnId, String)],
+    tag_columns: &[(ColumnId, std::sync::Arc<str>)],
     offsets: &mut SparseOffsetsCache,
     buf: &mut Vec<u8>,
 ) -> Result<(ExactSeriesKey, Vec<Option<String>>)> {
@@ -366,7 +350,7 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let tag_columns = [(0, "tag_0".to_string()), (1, "tag_1".to_string())];
+        let tag_columns = [(0, "tag_0".into()), (1, "tag_1".into())];
         let (decoded, tags) =
             decode_series_identity(&encoded, &tag_columns, &mut offsets, &mut Vec::new()).unwrap();
         assert_eq!(exact, decoded);

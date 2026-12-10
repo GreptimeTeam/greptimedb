@@ -21,13 +21,16 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use api::v1::SemanticType;
-use common_error::ext::BoxedError;
+use common_error::ext::{BoxedError, PlainError};
+use common_error::status_code::StatusCode;
 use common_query::series_frame::{
-    PendingBatching, pack_raw_series_with, raw_series_frame_schema_with_ordering,
+    PendingBatching, SequenceValidator, frame_schema_with, pack_raw_series_with,
+    raw_series_frame_schema_with_ordering,
 };
 use common_recordbatch::adapter::{
     RecordBatchStreamAdapter, RegionQueryStatCounters, SERIES_SCAN_EXEC_NAME,
 };
+use common_recordbatch::recordbatch::raw_series_chunk_memory_size;
 use common_recordbatch::{
     DfRecordBatch, DfSendableRecordBatchStream, MemoryTrackedStream, QueryMemoryTracker,
     RecordBatch, SendableRecordBatchStream,
@@ -35,6 +38,7 @@ use common_recordbatch::{
 use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::warn;
+use common_time::Timestamp;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::context::TaskContext;
 use datafusion::logical_expr::Operator;
@@ -60,11 +64,17 @@ use datafusion_physical_expr::{
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::compute::SortOptions;
 use datatypes::series::SeriesOrdering;
+use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
+use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
-use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
+use store_api::metadata::RegionMetadataRef;
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+};
 use store_api::region_engine::{
-    BoundTag, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScannerRef,
+    BoundTag, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream,
+    RegionScannerRef, SendableRawSeriesStream, TimeRangeFingerprint,
 };
 use store_api::storage::{ScanRequest, TimeSeriesDistribution};
 
@@ -94,6 +104,8 @@ pub struct RegionScanExec {
     /// Dynamic filters accepted by the scanner and applied to decoded output batches.
     /// The wrappers themselves remain live and are updated by their producers.
     pushed_dyn_filters: Arc<Mutex<Vec<Arc<dyn PhysicalExpr>>>>,
+    /// The request the scanner was built from.
+    request: Arc<ScanRequest>,
 }
 
 impl std::fmt::Debug for RegionScanExec {
@@ -332,6 +344,7 @@ impl RegionScanExec {
             explain_verbose: false,
             query_memory_tracker,
             pushed_dyn_filters: Arc::new(Mutex::new(Vec::new())),
+            request: Arc::new(request),
         })
     }
 
@@ -358,6 +371,42 @@ impl RegionScanExec {
 
     pub fn is_partition_set(&self) -> bool {
         self.is_partition_set
+    }
+
+    pub fn request(&self) -> &ScanRequest {
+        &self.request
+    }
+
+    pub fn scanner_metadata(&self) -> RegionMetadataRef {
+        self.scanner.lock().unwrap().metadata()
+    }
+
+    /// Returns true if the scan reads a metric engine region, either a logical region or
+    /// the physical region shared by logical regions.
+    pub fn reads_metric_region(&self) -> bool {
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().is_logical_region()
+            || scanner
+                .metadata()
+                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .is_some()
+    }
+
+    /// Returns true if dynamic filters were pushed into this scan.
+    pub fn has_pushed_dyn_filters(&self) -> bool {
+        !self.pushed_dyn_filters.lock().unwrap().is_empty()
+    }
+
+    /// See [store_api::region_engine::RegionScanner::time_range_fingerprint].
+    pub fn time_range_fingerprint(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Option<TimeRangeFingerprint> {
+        self.scanner
+            .lock()
+            .unwrap()
+            .time_range_fingerprint(start, end)
     }
 
     pub fn scanner_type(&self) -> String {
@@ -406,6 +455,7 @@ impl RegionScanExec {
             explain_verbose: self.explain_verbose,
             query_memory_tracker: self.query_memory_tracker.clone(),
             pushed_dyn_filters: self.pushed_dyn_filters.clone(),
+            request: self.request.clone(),
         })
     }
 
@@ -735,6 +785,226 @@ impl SeriesScanExec {
     }
 }
 
+impl SeriesScanExec {
+    /// Opens a typed scan when the scan is not governed by the frame memory tracker.
+    ///
+    /// The typed consumer accounts for retained chunks separately. Scans that enforce frame
+    /// memory limits still execute through the tracked RecordBatch path.
+    pub fn execute_raw_series(
+        &self,
+        partition: usize,
+        context: &TaskContext,
+    ) -> DfResult<Option<SendableRawSeriesStream>> {
+        if self.scan.query_memory_tracker.is_some() {
+            return Ok(None);
+        }
+        let (inner, span) = self.open_raw_series(partition, context)?;
+        let decode = inner.label_decode_spec();
+        let labels = if decode.is_some() {
+            FrameLabelMode::Key
+        } else {
+            FrameLabelMode::Explicit
+        };
+        if frame_schema_with(inner.schema(), labels, decode, inner.ordering())? != self.arrow_schema
+        {
+            return Err(DataFusionError::Execution(
+                "raw series label representation changed after planning".into(),
+            ));
+        }
+        Ok(Some(Box::pin(RawScanStream {
+            validator: SequenceValidator::new(inner.ordering()),
+            label_mode: labels,
+            done: false,
+            inner,
+            metric: StreamMetrics::new(&self.scan.metric, partition),
+            span,
+            await_timer: None,
+        })))
+    }
+
+    fn open_raw_series(
+        &self,
+        partition: usize,
+        context: &TaskContext,
+    ) -> DfResult<(SendableRawSeriesStream, Span)> {
+        let partitions = self.properties.output_partitioning().partition_count();
+        if partition >= partitions {
+            return Err(DataFusionError::Execution(format!(
+                "partition {partition} out of bounds for {partitions} partitions"
+            )));
+        }
+        if !self.scan.pushed_dyn_filters.lock().unwrap().is_empty() {
+            return Err(DataFusionError::Execution(
+                "dynamic filters changed after native series planning".into(),
+            ));
+        }
+        let tracing_context = TracingContext::from_json(context.session_id().as_str());
+        let span = tracing_context.attach(common_telemetry::tracing::info_span!(
+            "read_from_region",
+            partition = partition
+        ));
+        let _enter = span.enter();
+        let ctx = QueryScanContext {
+            explain_verbose: self.scan.explain_verbose,
+            memory_pool: context.memory_pool().clone(),
+        };
+        let scanner = self.scan.scanner.lock().unwrap();
+        let current = scanner
+            .raw_series_schema(&self.scan_binding)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .ok_or_else(|| {
+                DataFusionError::Execution("raw series capability changed after planning".into())
+            })?;
+        let current_ordering = scanner
+            .raw_series_ordering()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let frame_labels = if scanner
+            .raw_series_has_explicit_labels(&self.scan_binding)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+        {
+            RawLabelSource::Explicit
+        } else {
+            self.scan_binding.clone()
+        };
+        let current_frame =
+            raw_series_frame_schema_with_ordering(&current, &frame_labels, current_ordering)?;
+        if current_frame != self.arrow_schema
+            || scanner.properties().num_partitions().max(1) != partitions
+        {
+            return Err(DataFusionError::Execution(
+                "raw series schema or prepared partitions changed after planning".into(),
+            ));
+        }
+        let raw = scanner
+            .scan_series_partition(&ctx, &self.scan.metric, partition, &self.scan_binding)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "raw series capability disappeared during execution".into(),
+                )
+            })?;
+        if raw.ordering() != current_ordering {
+            return Err(DataFusionError::Execution(
+                "raw series stream ordering does not match its planned guarantee".into(),
+            ));
+        }
+        if raw.schema().fields.len() != self.series_schema.fields.len()
+            || raw
+                .schema()
+                .fields
+                .iter()
+                .zip(self.series_schema.fields.iter())
+                .any(|(a, b)| a.name != b.name)
+            || raw.schema().eval_grid.is_some()
+            || !same_label_source(raw.label_source(), &self.scan_binding)
+        {
+            return Err(DataFusionError::Execution(
+                "raw series stream does not match its planned binding".into(),
+            ));
+        }
+        drop(_enter);
+        Ok((raw, span))
+    }
+}
+
+struct RawScanStream {
+    validator: SequenceValidator,
+    label_mode: FrameLabelMode,
+    done: bool,
+    inner: SendableRawSeriesStream,
+    metric: StreamMetrics,
+    span: Span,
+    await_timer: Option<Instant>,
+}
+
+impl Stream for RawScanStream {
+    type Item = Result<RawSeriesChunk, BoxedError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        let budget = std::task::ready!(tokio::task::coop::poll_proceed(cx));
+        let _enter = this.span.enter();
+        let timer = this.metric.poll_timer();
+        this.await_timer.get_or_insert(Instant::now());
+        let result = this.inner.as_mut().poll_next(cx);
+        drop(timer);
+        let Poll::Ready(chunk) = result else {
+            return Poll::Pending;
+        };
+        budget.made_progress();
+        if let Some(started) = this.await_timer.take() {
+            this.metric.record_await_duration(started.elapsed());
+        }
+        match chunk {
+            Some(Ok(chunk)) => {
+                let validation = (|| {
+                    this.validator.validate(&chunk).map_err(raw_scan_error)?;
+                    if chunk.metric.is_some() != (this.label_mode == FrameLabelMode::Explicit) {
+                        return Err(raw_scan_error(
+                            "raw chunk label mode does not match frame mode",
+                        ));
+                    }
+                    RawSeriesChunk::try_new(
+                        this.inner.schema(),
+                        chunk.primary_key,
+                        chunk.metric,
+                        chunk.time,
+                        chunk.fields,
+                        chunk.is_last,
+                    )
+                    .map_err(BoxedError::new)
+                })();
+                if let Ok(chunk) = &validation {
+                    this.metric.record_output(chunk.time.len());
+                    this.metric
+                        .record_output_bytes(raw_series_chunk_memory_size(chunk));
+                } else {
+                    this.done = true;
+                }
+                Poll::Ready(Some(validation))
+            }
+            Some(Err(error)) => {
+                this.done = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            None => {
+                this.done = true;
+                Poll::Ready(
+                    this.validator
+                        .finish()
+                        .err()
+                        .map(|error| Err(raw_scan_error(error))),
+                )
+            }
+        }
+    }
+}
+
+fn raw_scan_error(error: impl std::fmt::Display) -> BoxedError {
+    BoxedError::new(PlainError::new(error.to_string(), StatusCode::Unexpected))
+}
+
+impl RawSeriesStream for RawScanStream {
+    fn schema(&self) -> &Arc<SeriesSchema> {
+        self.inner.schema()
+    }
+
+    fn label_source(&self) -> &RawLabelSource {
+        self.inner.label_source()
+    }
+
+    fn label_decode_spec(&self) -> Option<&LabelDecodeSpec> {
+        self.inner.label_decode_spec()
+    }
+
+    fn ordering(&self) -> SeriesOrdering {
+        self.inner.ordering()
+    }
+}
+
 fn same_label_source(left: &RawLabelSource, right: &RawLabelSource) -> bool {
     match (left, right) {
         (RawLabelSource::Explicit, RawLabelSource::Explicit) => true,
@@ -817,82 +1087,9 @@ impl ExecutionPlan for SeriesScanExec {
         &self,
         partition: usize,
         context: Arc<TaskContext>,
-    ) -> datafusion_common::Result<DfSendableRecordBatchStream> {
-        let partitions = self.properties.output_partitioning().partition_count();
-        if partition >= partitions {
-            return Err(DataFusionError::Execution(format!(
-                "partition {partition} out of bounds for {partitions} partitions"
-            )));
-        }
-        if !self.scan.pushed_dyn_filters.lock().unwrap().is_empty() {
-            return Err(DataFusionError::Execution(
-                "dynamic filters changed after native series planning".into(),
-            ));
-        }
-        let tracing_context = TracingContext::from_json(context.session_id().as_str());
-        let span = tracing_context.attach(common_telemetry::tracing::info_span!(
-            "read_from_region",
-            partition = partition
-        ));
+    ) -> DfResult<DfSendableRecordBatchStream> {
+        let (raw, span) = self.open_raw_series(partition, &context)?;
         let _enter = span.enter();
-        let ctx = QueryScanContext {
-            explain_verbose: self.scan.explain_verbose,
-            memory_pool: context.memory_pool().clone(),
-        };
-        let scanner = self.scan.scanner.lock().unwrap();
-        let current = scanner
-            .raw_series_schema(&self.scan_binding)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .ok_or_else(|| {
-                DataFusionError::Execution("raw series capability changed after planning".into())
-            })?;
-        let current_ordering = scanner
-            .raw_series_ordering()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let frame_labels = if scanner
-            .raw_series_has_explicit_labels(&self.scan_binding)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-        {
-            RawLabelSource::Explicit
-        } else {
-            self.scan_binding.clone()
-        };
-        let current_frame =
-            raw_series_frame_schema_with_ordering(&current, &frame_labels, current_ordering)?;
-        if current_frame != self.arrow_schema
-            || scanner.properties().num_partitions().max(1) != partitions
-        {
-            return Err(DataFusionError::Execution(
-                "raw series schema or prepared partitions changed after planning".into(),
-            ));
-        }
-        let raw = scanner
-            .scan_series_partition(&ctx, &self.scan.metric, partition, &self.scan_binding)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .ok_or_else(|| {
-                DataFusionError::Execution(
-                    "raw series capability disappeared during execution".into(),
-                )
-            })?;
-        if raw.ordering() != current_ordering {
-            return Err(DataFusionError::Execution(
-                "raw series stream ordering does not match its planned guarantee".into(),
-            ));
-        }
-        if raw.schema().fields.len() != self.series_schema.fields.len()
-            || raw
-                .schema()
-                .fields
-                .iter()
-                .zip(self.series_schema.fields.iter())
-                .any(|(a, b)| a.name != b.name)
-            || raw.schema().eval_grid.is_some()
-            || !same_label_source(raw.label_source(), &self.scan_binding)
-        {
-            return Err(DataFusionError::Execution(
-                "raw series stream does not match its planned binding".into(),
-            ));
-        }
         // This stream is polled by the query engine's DataFusion execution, whose runtimes are
         // built with the time driver enabled, so the packer may hold a partially filled batch across
         // a pending period instead of publishing one batch per source wakeup.

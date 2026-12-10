@@ -452,6 +452,10 @@ impl TaskState {
     }
 }
 
+/// A window count that makes [`DirtyTimeWindows::gen_filter_exprs`] take every dirty
+/// window after merging, as an explicit flush needs.
+pub const DRAIN_ALL_WINDOWS: usize = usize::MAX;
+
 /// For keep recording of dirty time windows, which is time window that have new data inserted
 /// since last query.
 #[derive(Debug, Clone)]
@@ -595,33 +599,6 @@ impl DirtyTimeWindows {
         self.windows.is_empty()
     }
 
-    /// Get the effective count of time windows, which is the number of time windows that can be
-    /// used for query, compute from total time window range divided by `window_size`.
-    pub fn effective_count(&self, window_size: &Duration) -> usize {
-        if self.windows.is_empty() {
-            return 0;
-        }
-        let window_size =
-            chrono::Duration::from_std(*window_size).unwrap_or(chrono::Duration::zero());
-        let total_window_time_range =
-            self.windows
-                .iter()
-                .fold(chrono::Duration::zero(), |acc, (start, end)| {
-                    if let Some(end) = end {
-                        acc + end.sub(start).unwrap_or(chrono::Duration::zero())
-                    } else {
-                        acc + window_size
-                    }
-                });
-
-        // not sure window_size is zero have any meaning, but just in case
-        if window_size.num_seconds() == 0 {
-            0
-        } else {
-            (total_window_time_range.num_seconds() / window_size.num_seconds()) as usize
-        }
-    }
-
     /// Generate all filter expressions consuming all time windows
     ///
     /// there is two limits:
@@ -679,7 +656,12 @@ impl DirtyTimeWindows {
         }
 
         // get the first `window_cnt` time windows
-        let max_time_range = window_size * window_cnt as i32;
+        let drain_all = window_cnt == DRAIN_ALL_WINDOWS;
+        let max_time_range = if drain_all {
+            chrono::Duration::MAX
+        } else {
+            window_size * window_cnt as i32
+        };
 
         let mut to_be_query = BTreeMap::new();
         let mut new_windows = self.windows.clone();
@@ -703,7 +685,7 @@ impl DirtyTimeWindows {
             let Some(x) = end.sub(start) else {
                 continue;
             };
-            if cur_time_range + x <= max_time_range {
+            if drain_all || cur_time_range + x <= max_time_range {
                 to_be_query.insert(*start, Some(end));
                 new_windows.remove(start);
                 cur_time_range += x;
@@ -1194,6 +1176,54 @@ mod test {
                 .map(|e| unparser.expr_to_sql(e).unwrap().to_string());
             assert_eq!(expected_filter_expr, to_sql.as_deref());
         }
+
+        // `col()` would parse `Tag.X` into the qualified column `tag."x"`.
+        let mut dirty = DirtyTimeWindows::default();
+        dirty.add_window(Timestamp::new_second(0), Some(Timestamp::new_second(300)));
+        let filter_expr = dirty
+            .gen_filter_exprs(
+                "Tag.X",
+                None,
+                chrono::Duration::seconds(5 * 60),
+                dirty.max_filter_num_per_query,
+                0,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .expr;
+
+        let mut columns = std::collections::HashSet::new();
+        datafusion_expr::utils::expr_to_columns(&filter_expr, &mut columns).unwrap();
+        let columns = columns.into_iter().collect::<Vec<_>>();
+        assert_eq!(1, columns.len(), "{columns:?}");
+        assert_eq!("Tag.X", columns[0].name);
+        assert_eq!(None, columns[0].relation);
+
+        let unparser = datafusion::sql::unparser::Unparser::default();
+        assert_eq!(
+            r#"(("Tag.X" >= CAST('1970-01-01 00:00:00' AS TIMESTAMP)) AND ("Tag.X" < CAST('1970-01-01 00:05:00' AS TIMESTAMP)))"#,
+            unparser.expr_to_sql(&filter_expr).unwrap().to_string()
+        );
+    }
+
+    #[test]
+    fn test_drain_all_takes_merged_windows() {
+        // The gap is merged, so the merged range is wider than the dirty windows add up to.
+        let window_size = chrono::Duration::seconds(5);
+        let mut dirty = DirtyTimeWindows::default();
+        dirty.add_window(Timestamp::new_second(0), Some(Timestamp::new_second(5)));
+        dirty.add_window(Timestamp::new_second(15), Some(Timestamp::new_second(20)));
+
+        let filter = dirty
+            .gen_filter_exprs("ts", None, window_size, DRAIN_ALL_WINDOWS, 0, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vec![(Timestamp::new_second(0), Timestamp::new_second(20))],
+            filter.time_ranges
+        );
+        assert!(dirty.windows.is_empty());
     }
 
     #[test]
@@ -1309,6 +1339,22 @@ mod test {
                 ((Timestamp::new_second(8), None), (Timestamp::new_second(5), None)),
                 ((Timestamp::new_second(8), Some(Timestamp::new_second(10))), (Timestamp::new_second(5), Some(Timestamp::new_second(10)))),
                 ((Timestamp::new_second(8), Some(Timestamp::new_second(9))), (Timestamp::new_second(5), Some(Timestamp::new_second(10)))),
+            ],
+        },
+        // Month windows are 28-31 days wide.
+        TestCase{
+            sql: "SELECT date_trunc('month', ts) AS time_window FROM numbers_with_ts GROUP BY time_window;".to_string(),
+            aligns: vec![
+                // 2024-01-01 -> 2024-01-01
+                ((Timestamp::new_second(1704067200), None), (Timestamp::new_second(1704067200), None)),
+                // [2023-12-15, 2024-01-01) -> [2023-12-01, 2024-01-01)
+                ((Timestamp::new_second(1702598400), Some(Timestamp::new_second(1704067200))), (Timestamp::new_second(1701388800), Some(Timestamp::new_second(1704067200)))),
+                // [2024-02-10, 2024-02-11) -> [2024-02-01, 2024-03-01)
+                ((Timestamp::new_second(1707523200), Some(Timestamp::new_second(1707609600))), (Timestamp::new_second(1706745600), Some(Timestamp::new_second(1709251200)))),
+                // [2024-01-10, 2024-01-11) -> [2024-01-01, 2024-02-01)
+                ((Timestamp::new_second(1704844800), Some(Timestamp::new_second(1704931200))), (Timestamp::new_second(1704067200), Some(Timestamp::new_second(1706745600)))),
+                // [1969-01-15, 1969-01-16) -> [1969-01-01, 1969-02-01)
+                ((Timestamp::new_second(-30326400), Some(Timestamp::new_second(-30240000))), (Timestamp::new_second(-31536000), Some(Timestamp::new_second(-28857600)))),
             ],
         }];
 

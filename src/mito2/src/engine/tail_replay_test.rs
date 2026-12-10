@@ -66,9 +66,9 @@ use crate::engine::flush_test::MockRegionHook;
 use crate::engine::index_build_test::async_build_mode_config;
 use crate::engine::listener::EventListener;
 use crate::engine::object_store_wal_test::{
-    CANDIDATE_LEASE_ID, count_rows, count_ssts, create_leased_region_on, create_region,
-    is_replaced, next_manifest_version, open_request, put_range, stored_entry_ids, wait_until,
-    wal_config, wal_options,
+    CANDIDATE_LEASE_ID, count_rows, count_ssts, create_leased_region_at, create_leased_region_on,
+    create_region, create_region_at, is_replaced, next_manifest_version, open_request, put_range,
+    scan_rows, sorted_lines, stored_entry_ids, wait_until, wal_config, wal_options,
 };
 use crate::engine::pending_tail_test::{add_field, commit_edit, set_pending_tails};
 use crate::engine::region_hook::RegionHookRef;
@@ -112,6 +112,7 @@ struct TailReplayListener {
     failures: Mutex<Vec<(StatusCode, String)>>,
     ended: AtomicUsize,
     lease_checks: AtomicUsize,
+    permit_waits: AtomicUsize,
     fence_begins: AtomicUsize,
     /// Index builds the worker learned stopped.
     index_builds_stopped: AtomicUsize,
@@ -147,6 +148,10 @@ impl EventListener for TailReplayListener {
 
     fn on_discarded_tails_wal_released(&self, _region_id: RegionId) {
         self.discard_releases.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_replay_permit_wait(&self, _region_id: RegionId) {
+        self.permit_waits.fetch_add(1, Ordering::Relaxed);
     }
 
     fn on_tail_lease_check(&self, _region_id: RegionId) {
@@ -279,6 +284,7 @@ struct TestRegion {
     listener: Arc<TailReplayListener>,
     region_id: RegionId,
     table_dir: String,
+    path_type: PathType,
     /// The WAL entries holding rows `[0, 3)` and `[3, 6)`.
     entries: [EntryId; 2],
 }
@@ -289,6 +295,21 @@ impl TestRegion {
     async fn new(prefix: &str, leased: bool, mock_layer: Option<MockLayer>) -> Self {
         let config = MitoConfig::default();
         Self::build(prefix, leased, mock_layer, None, config, Some(NODE_ID)).await
+    }
+
+    /// As [Self::new] with leases, for a region at a metadata path, as the metadata region of a
+    /// metric engine table, with `wal_layer` over the WAL storage of every node.
+    async fn metadata(prefix: &str, wal_layer: Option<MockLayer>) -> Self {
+        Self::build_at(
+            prefix,
+            true,
+            None,
+            wal_layer,
+            MitoConfig::default(),
+            Some(NODE_ID),
+            PathType::Metadata,
+        )
+        .await
     }
 
     /// As [Self::new], with `wal_layer` over the WAL storage of every node.
@@ -314,6 +335,28 @@ impl TestRegion {
         wal_layer: Option<MockLayer>,
         config: MitoConfig,
         node_id: Option<u64>,
+    ) -> Self {
+        Self::build_at(
+            prefix,
+            leased,
+            mock_layer,
+            wal_layer,
+            config,
+            node_id,
+            PathType::Bare,
+        )
+        .await
+    }
+
+    /// As [Self::build], for a region at a path of `path_type`.
+    async fn build_at(
+        prefix: &str,
+        leased: bool,
+        mock_layer: Option<MockLayer>,
+        wal_layer: Option<MockLayer>,
+        config: MitoConfig,
+        node_id: Option<u64>,
+        path_type: PathType,
     ) -> Self {
         let mut env = TestEnv::with_prefix(prefix).await;
         if let Some(node_id) = node_id {
@@ -345,10 +388,11 @@ impl TestRegion {
             .await;
         let region_id = RegionId::new(1, 1);
         let (table_dir, schema) = if leased {
-            let (table_dir, schema, _) = create_leased_region_on(&engine, region_id).await;
+            let (table_dir, schema, _) =
+                create_leased_region_at(&engine, region_id, path_type).await;
             (table_dir, schema)
         } else {
-            create_region(&engine, region_id).await
+            create_region_at(&engine, region_id, path_type).await
         };
         let mut entries = [0; 2];
         for (i, entry) in entries.iter_mut().enumerate() {
@@ -368,6 +412,7 @@ impl TestRegion {
             listener,
             region_id,
             table_dir,
+            path_type,
             entries,
         }
     }
@@ -385,12 +430,14 @@ impl TestRegion {
 
     /// Reopens the region as a Follower.
     async fn reopen(&self) {
-        reopen_region(
+        reopen_region_with(
             &self.engine,
             self.region_id,
             self.table_dir.clone(),
+            self.path_type,
             false,
             wal_options(),
+            false,
         )
         .await;
     }
@@ -528,6 +575,26 @@ impl TestRegion {
         response.last_entry_ids[&region_id]
     }
 
+    /// Writes an entry of the region that does not decode to the WAL of [REMOTE_NODE_ID], and
+    /// returns its id.
+    async fn write_remote_garbage(&self) -> EntryId {
+        let store = ObjectStoreLogStore::try_new(
+            self.wal_store.clone(),
+            &wal_config(),
+            REMOTE_NODE_ID,
+            FIXED_DIRECTORY_GENERATION,
+        )
+        .await
+        .unwrap();
+        let provider = Provider::object_store_provider(self.region_id, remote_prefix());
+        let entry = store
+            .entry(vec![0xff; 16], 0, self.region_id, &provider)
+            .unwrap();
+        let response = store.append_batch(vec![entry]).await.unwrap();
+        store.stop().await.unwrap();
+        response.last_entry_ids[&self.region_id]
+    }
+
     /// Reopens the region with a tail in the WAL of [REMOTE_NODE_ID], deletes that WAL and
     /// promotes the region, so its replay keeps failing.
     async fn start_failing_remote_replay(&self) {
@@ -615,6 +682,7 @@ impl TestRegion {
             engine,
             region_id,
             table_dir,
+            path_type,
             ..
         } = self;
         log_store.crash().await;
@@ -644,7 +712,7 @@ impl TestRegion {
             table_dir,
             options: wal_options(),
             skip_wal_replay: false,
-            path_type: PathType::Bare,
+            path_type,
             checkpoint: None,
             requirements: Default::default(),
         });
@@ -664,7 +732,7 @@ impl TestRegion {
     }
 
     fn region_dir(&self) -> String {
-        region_dir_from_table_dir(&self.table_dir, self.region_id, PathType::Bare)
+        region_dir_from_table_dir(&self.table_dir, self.region_id, self.path_type)
     }
 
     async fn stored_ssts(&self) -> usize {
@@ -1952,8 +2020,8 @@ async fn test_replay_chunks_fire_sst_written_hook() {
 
 #[tokio::test]
 async fn test_replay_writes_chunk_when_memory_budget_is_exhausted() {
-    // The replay budget is 8 KiB: a 256 B floor and a 4 KiB pool, which a few hundred rows
-    // exceed. The engine flushes at 32 KiB, above what the region itself writes.
+    // The replay budget is 8 KiB, whose 4 KiB pool a few hundred rows exceed. The engine flushes
+    // at 32 KiB, above what the region itself writes.
     let config = MitoConfig {
         global_write_buffer_size: ReadableSize::kb(64),
         ..Default::default()
@@ -3182,6 +3250,7 @@ impl TestRegion {
             &self.engine,
             self.region_id,
             self.table_dir.clone(),
+            self.path_type,
             false,
             wal_options(),
             true,
@@ -3221,12 +3290,6 @@ impl TestRegion {
     /// Asserts that a scan reads this node's rows `[0, 6)` and the remote rows `[6, 9)`, each
     /// with its own value.
     async fn assert_reads_handed_over_rows(&self) {
-        let stream = self
-            .engine
-            .scan_to_stream(self.region_id, ScanRequest::default())
-            .await
-            .unwrap();
-        let batches = RecordBatches::try_collect(stream).await.unwrap();
         let expected = "\
 +-------+---------+---------------------+
 | tag_0 | field_0 | ts                  |
@@ -3241,13 +3304,7 @@ impl TestRegion {
 | 7     | 7.0     | 1970-01-01T00:00:07 |
 | 8     | 8.0     | 1970-01-01T00:00:08 |
 +-------+---------+---------------------+";
-        // A scan does not order its output, so the lines are compared as a multiset.
-        let sorted_lines = |table: &str| {
-            let mut lines = table.lines().map(str::to_string).collect::<Vec<_>>();
-            lines.sort_unstable();
-            lines
-        };
-        let scanned = batches.pretty_print().unwrap();
+        let scanned = scan_rows(&self.engine, self.region_id).await;
         assert_eq!(sorted_lines(expected), sorted_lines(&scanned));
     }
 }
@@ -5751,4 +5808,647 @@ async fn test_takeover_whose_reopen_fails_leaves_region_promotable() {
     assert!(!is_replaced(&region.engine, &mito_region));
     region.promote_with_lease();
     assert!(mito_region.is_writable());
+}
+
+/// The handover of a region at a metadata path, as the metadata region of a metric engine table,
+/// replays the source's entries before it makes the region writable: it commits their SSTs, the
+/// reported entry as flushed and this node's handoff floor, and records no tail, so the region is
+/// readable once the catchup ends. Writes after it outrank the replayed rows.
+#[tokio::test]
+async fn test_handover_of_metadata_region_replays_source_before_writable() {
+    let region = TestRegion::metadata("handover-metadata", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let last = region.write_handed_over_remote_rows().await;
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_writable());
+    assert!(!region.has_pending_tails());
+    let manifest = region.manifest().await;
+    assert!(manifest.pending_tails.is_empty());
+    assert_eq!(last, manifest.flushed_entry_id);
+    // A floor at or below the flushed entry id is dropped, so check where this node's WAL replay
+    // starts.
+    assert!(manifest.wal_replay_start(Some(NODE_ID)) >= last);
+    assert_eq!(last, mito_region.version_control.current().last_entry_id);
+    assert!(region.stored_ssts().await > ssts);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+    region.overwrite_remote_row().await;
+    assert!(region.sees_overwrite().await);
+}
+
+/// The handover of a region at a metadata path whose source flushed up to its reported entry, as a
+/// downgrade's flush does, replays nothing and commits only this node's handoff floor, which the
+/// manifest drops as the flushed entry id covers it, so only the manifest version steps.
+#[tokio::test]
+async fn test_handover_of_flushed_metadata_region_commits_only_the_floor() {
+    let region = TestRegion::metadata("handover-metadata-flushed", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let before = region.manifest().await;
+    let reported = region.entries[1];
+    assert_eq!(before.flushed_entry_id, reported);
+
+    region
+        .catchup_from(reported, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_writable());
+    let manifest = region.manifest().await;
+    assert!(manifest.pending_tails.is_empty());
+    assert_eq!(before.flushed_entry_id, manifest.flushed_entry_id);
+    assert_eq!(before.committed_sequence, manifest.committed_sequence);
+    // The edit carries the floor, which the manifest drops as the flushed entry id covers it.
+    assert_eq!(before.manifest_version + 1, manifest.manifest_version);
+    assert_eq!(ssts, region.stored_ssts().await);
+}
+
+/// A takeover of a region at a metadata path replays the source's WAL up to the listed bound while
+/// it waits for the lease of its candidate, and commits only once the lease arrives. Only the last
+/// entry it replayed is flushed, not the bound.
+#[tokio::test]
+async fn test_takeover_of_metadata_region_replays_listed_source() {
+    let region = TestRegion::metadata("takeover-metadata", None).await;
+    region.flush_and_demote().await;
+    let last = region.write_handed_over_remote_rows().await;
+    let bound = region.remote_listed_bound().await;
+    assert!(bound > last);
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+    assert!(!catchup.is_finished());
+    assert!(mito_region.is_follower());
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+    tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    assert!(mito_region.is_writable());
+    let manifest = region.manifest().await;
+    assert!(manifest.pending_tails.is_empty());
+    assert_eq!(last, manifest.flushed_entry_id);
+    assert!(manifest.handoff_floors[&NODE_ID] >= bound);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A handover of a region at a metadata path that cannot read its source's WAL fails retryably,
+/// keeps the region a Follower and leaves neither SSTs nor manifest changes behind; a retry once
+/// the WAL is readable again hands the region over.
+#[tokio::test]
+async fn test_metadata_handover_failing_to_read_source_is_retried() {
+    let region = TestRegion::metadata("handover-metadata-unreadable", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let last = region.write_handed_over_remote_rows().await;
+    let objects = region
+        .wal_store
+        .list(&format!("{}/objects/", remote_prefix()))
+        .await
+        .unwrap();
+    let mut saved = Vec::with_capacity(objects.len());
+    for object in objects {
+        let bytes = region.wal_store.read(object.path()).await.unwrap();
+        region.wal_store.delete(object.path()).await.unwrap();
+        saved.push((object.path().to_string(), bytes));
+    }
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+
+    let error = region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::ReplayNodeWal { source, .. }) if matches!(source.as_ref(), Error::ReadNodeWal { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(error.retry_hint().is_retryable());
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+    assert_eq!(ssts, region.stored_ssts().await);
+    for (path, bytes) in saved {
+        region.wal_store.write(&path, bytes).await.unwrap();
+    }
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+    assert_eq!(last, region.manifest().await.flushed_entry_id);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A handover of a region at a metadata path whose commit conflicts with a version another writer
+/// published keeps its SSTs, which the commit may have persisted, and fails retryably; the retry
+/// reopens the region from that version and replays the source again.
+#[tokio::test]
+async fn test_metadata_handover_commit_conflict_keeps_ssts_and_is_retried() {
+    let region = TestRegion::metadata("handover-metadata-conflict", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let last = region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    region.log_store.hold_creates();
+    let handover = region.spawn_catchup_from(last, Some(REMOTE_NODE_ID));
+    // The hand-off, after the replay, waits for the object that carries its record.
+    region.wait_for_parked_hand_off().await;
+    let replayed = region.stored_ssts().await;
+    assert!(replayed > ssts);
+    let store = region.env.get_object_store().unwrap();
+    publish_delta(
+        &store,
+        &region.region_dir(),
+        version,
+        encode_delta(nop_action()).await,
+    )
+    .await;
+    region.log_store.release_creates();
+
+    let error = handover.await.unwrap().unwrap_err();
+    assert!(error.retry_hint().is_retryable(), "{error:?}");
+    assert!(mito_region.is_follower());
+    assert_eq!(replayed, region.stored_ssts().await);
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+    assert!(is_replaced(&region.engine, &mito_region));
+    assert_eq!(last, region.manifest().await.flushed_entry_id);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+/// Closing a region at a metadata path ends its handover's replay of a source WAL whose reads
+/// stall: the catchup ends as the region is not found, leaves no SSTs, and no longer blocks a
+/// later catchup of the region.
+#[tokio::test]
+async fn test_close_ends_metadata_handover_stalled_on_source_read() {
+    let stall = Arc::new(AtomicBool::new(false));
+    let stalled = Arc::new(AtomicUsize::new(0));
+    let layer = stall_listings(is_remote_wal, stall.clone(), stalled.clone());
+    let region = TestRegion::metadata("handover-metadata-stalled", Some(layer)).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let last = region.write_handed_over_remote_rows().await;
+    stall.store(true, Ordering::Relaxed);
+    let handover = region.spawn_catchup_from(last, Some(REMOTE_NODE_ID));
+    wait_until(|| stalled.load(Ordering::Relaxed) > 0).await;
+
+    let close = RegionRequest::Close(RegionCloseRequest::default());
+    region
+        .engine
+        .handle_request(region.region_id, close)
+        .await
+        .unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), handover)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
+    let worker = region.engine.inner.workers.worker(region.region_id);
+    assert!(!worker.catchup_regions().is_region_exists(region.region_id));
+    assert_eq!(ssts, region.stored_ssts().await);
+}
+
+/// A takeover of a region at a metadata path that receives the lease of another candidate after
+/// its replay fails retryably, deletes the replayed SSTs and keeps the region a Follower.
+#[tokio::test]
+async fn test_metadata_takeover_on_lease_of_another_candidate_deletes_replayed_ssts() {
+    let region = TestRegion::metadata("takeover-metadata-other-candidate", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+    // The replay has ended once it gave its permit back after writing its SST.
+    let limits = region.engine.inner.workers.tail_replay_limits();
+    for _ in 0..1000 {
+        if region.stored_ssts().await > ssts && limits.is_catchup_replay_idle() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(region.stored_ssts().await > ssts && limits.is_catchup_replay_idle());
+
+    region.record_lease(Some(CANDIDATE_LEASE_ID + 1));
+    let error = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_candidate_lease_not_received(&error);
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+    assert_eq!(ssts, region.stored_ssts().await);
+}
+
+/// A takeover of a region at a metadata path whose listed bound the manifest already covers
+/// replays nothing, and still commits only once the lease of its candidate arrives.
+#[tokio::test]
+async fn test_metadata_takeover_with_nothing_to_replay_waits_for_candidate_lease() {
+    let region = TestRegion::metadata("takeover-metadata-nothing", None).await;
+    region.flush_and_demote().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let installed = mito_region.manifest_ctx.manifest_version().await;
+    let prepared = takeover_prepared(installed, region.entries[1]);
+    region
+        .engine
+        .renew_node_lease(Instant::now() + Duration::from_secs(60));
+
+    let takeover = region.take_over_prepared(prepared);
+    tokio::pin!(takeover);
+    tokio::select! {
+        result = &mut takeover => panic!("the takeover ended before its candidate lease: {result:?}"),
+        () = region.wait_until_lease_waited() => {}
+    }
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+
+    takeover.await.unwrap();
+    assert!(mito_region.is_writable());
+    assert_eq!(installed + 1, region.manifest().await.manifest_version);
+}
+
+/// A takeover of a region at a metadata path whose replay succeeded, and whose candidate lease
+/// arrived, deletes the replayed SSTs when a later lease of no candidate arrives before the
+/// commit.
+#[tokio::test]
+async fn test_metadata_takeover_on_later_lease_before_commit_deletes_replayed_ssts() {
+    let region = TestRegion::metadata("takeover-metadata-later-lease", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    // The hand-off, after the replay and the wait, waits for the object that carries its record.
+    region.log_store.hold_creates();
+    let catchup = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+    region.wait_for_parked_hand_off().await;
+    assert!(region.stored_ssts().await > ssts);
+    region.engine.record_granted_lease(
+        region.region_id,
+        Instant::now() + Duration::from_millis(2),
+        None,
+    );
+    region.log_store.release_creates();
+
+    let error = tokio::time::timeout(TAKEOVER_TIMEOUT, catchup)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_candidate_lease_not_received(&error);
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+    assert_eq!(ssts, region.stored_ssts().await);
+}
+
+/// A handover of a region at a metadata path that is closed while its hand-off waits, after the
+/// replay, ends without the hand-off and deletes the replayed SSTs, as nothing was committed.
+#[tokio::test]
+async fn test_metadata_handover_closed_before_commit_deletes_replayed_ssts() {
+    let region = TestRegion::metadata("handover-metadata-closed", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let last = region.write_handed_over_remote_rows().await;
+    region.log_store.hold_creates();
+    let handover = region.spawn_catchup_from(last, Some(REMOTE_NODE_ID));
+    region.wait_for_parked_hand_off().await;
+    assert!(region.stored_ssts().await > ssts);
+    let close = RegionRequest::Close(RegionCloseRequest::default());
+    region
+        .engine
+        .handle_request(region.region_id, close)
+        .await
+        .unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), handover)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
+    assert_eq!(ssts, region.stored_ssts().await);
+    region.log_store.release_creates();
+}
+
+/// A handover of a region at a metadata path whose caller gives up after the replay commits
+/// nothing and deletes the replayed SSTs. A retry of the handover succeeds.
+#[tokio::test]
+async fn test_abandoned_metadata_handover_deletes_replayed_ssts() {
+    let region = TestRegion::metadata("handover-metadata-abandoned", None).await;
+    region.flush_and_demote().await;
+    let mut ssts = region.stored_sst_names().await;
+    ssts.sort_unstable();
+    let last = region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    region.log_store.hold_creates();
+    let handover = region.spawn_catchup_from(last, Some(REMOTE_NODE_ID));
+    region.wait_for_parked_hand_off().await;
+    assert!(region.stored_ssts().await > ssts.len());
+    handover.abort();
+    assert!(handover.await.unwrap_err().is_cancelled());
+    region.log_store.release_creates();
+
+    wait_until(|| !region.engine.is_region_catching_up(region.region_id)).await;
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+    let mut kept = region.stored_sst_names().await;
+    kept.sort_unstable();
+    assert_eq!(ssts, kept);
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_writable());
+    assert_eq!(version + 1, next_manifest_version(&mito_region).await);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A handover of a region at a metadata path waits for a permit of the catchup replays while all
+/// are taken, and replays once one is released.
+#[tokio::test]
+async fn test_metadata_handover_waits_for_a_catchup_replay_permit() {
+    let region = TestRegion::metadata("handover-metadata-catchup-permits", None).await;
+    region.flush_and_demote().await;
+    let last = region.write_handed_over_remote_rows().await;
+    let limits = region.engine.inner.workers.tail_replay_limits();
+    let permits = limits.take_catchup_permits();
+
+    let handover = region.spawn_catchup_from(last, Some(REMOTE_NODE_ID));
+    wait_until(|| region.listener.permit_waits.load(Ordering::Relaxed) > 0).await;
+    assert!(!handover.is_finished());
+    drop(permits);
+
+    tokio::time::timeout(TAKEOVER_TIMEOUT, handover)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(last, region.manifest().await.flushed_entry_id);
+}
+
+/// A takeover of a region at a metadata path that receives the lease of another candidate while
+/// its read of the source stalls ends without the read, which it cancels.
+#[tokio::test]
+async fn test_metadata_takeover_on_lease_of_another_candidate_cancels_stalled_replay() {
+    let stall = Arc::new(AtomicBool::new(false));
+    let stalled = Arc::new(AtomicUsize::new(0));
+    let layer = stall_listings(is_remote_wal, stall.clone(), stalled.clone());
+    let region = TestRegion::metadata("takeover-metadata-stalled", Some(layer)).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let bound = region.remote_listed_bound().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let installed = mito_region.manifest_ctx.manifest_version().await;
+    region
+        .engine
+        .renew_node_lease(Instant::now() + Duration::from_secs(60));
+    stall.store(true, Ordering::Relaxed);
+
+    let (result, ()) = tokio::join!(
+        region.take_over_prepared(takeover_prepared(installed, bound)),
+        async {
+            wait_until(|| stalled.load(Ordering::Relaxed) > 0).await;
+            region.wait_until_lease_waited().await;
+            region.record_lease(Some(CANDIDATE_LEASE_ID + 1));
+        }
+    );
+
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, Error::CandidateLeaseNotReceived { .. }),
+        "{error:?}"
+    );
+    assert!(mito_region.is_follower());
+}
+
+/// A takeover of a region at a metadata path whose replay fails ends at once, without waiting for
+/// the lease of its candidate.
+#[tokio::test]
+async fn test_metadata_takeover_whose_replay_fails_ends_its_lease_wait() {
+    let region = TestRegion::metadata("takeover-metadata-replay-fails", None).await;
+    region.flush_and_demote().await;
+    region.write_handed_over_remote_rows().await;
+    let bound = region.remote_listed_bound().await;
+    region.delete_remote_objects().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let installed = mito_region.manifest_ctx.manifest_version().await;
+    region
+        .engine
+        .renew_node_lease(Instant::now() + Duration::from_secs(60));
+
+    let error = region
+        .take_over_prepared(takeover_prepared(installed, bound))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::ReplayNodeWal { .. }), "{error:?}");
+    assert!(mito_region.is_follower());
+}
+
+/// The handover of a region at a metadata path whose source's entries hold no rows of it flushes
+/// the last of them, with no SSTs and unchanged sequences.
+#[tokio::test]
+async fn test_metadata_handover_of_entries_without_rows_flushes_them() {
+    let region = TestRegion::metadata("handover-metadata-no-rows", None).await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let before = region.manifest().await;
+    let last = region
+        .write_remote_rows_after(region.region_id, 6, 6, Some(region.entries[1]))
+        .await;
+    assert!(last > before.flushed_entry_id);
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+
+    let manifest = region.manifest().await;
+    assert_eq!(last, manifest.flushed_entry_id);
+    assert_eq!(before.flushed_sequence, manifest.flushed_sequence);
+    assert_eq!(before.committed_sequence, manifest.committed_sequence);
+    assert_eq!(ssts, region.stored_ssts().await);
+}
+
+/// A handover of a region at a metadata path whose commit is refused before it writes anything
+/// deletes the replayed SSTs and keeps the region a Follower.
+#[tokio::test]
+async fn test_metadata_handover_refused_commit_deletes_replayed_ssts() {
+    let faults = DeltaFaults::default();
+    let region = TestRegion::build_at(
+        "handover-metadata-refused",
+        true,
+        Some(faults.layer()),
+        None,
+        MitoConfig::default(),
+        Some(NODE_ID),
+        PathType::Metadata,
+    )
+    .await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let last = region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    faults.reject_next_write();
+
+    let error = region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("mock failed write"),
+        "{error:?}"
+    );
+
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+    assert_eq!(ssts, region.stored_ssts().await);
+}
+
+/// A takeover of a region at a metadata path that outlasts an attempt of the migration refuses
+/// the next attempt as busy; once it commits, an attempt with the same candidate lease id catches
+/// the region up again through `catch_up_again`, after the replayed handover raised the version's
+/// last entry id, and succeeds.
+#[tokio::test]
+async fn test_metadata_takeover_outlasting_an_attempt_converges() {
+    let region = TestRegion::metadata("takeover-metadata-repeat", None).await;
+    region.flush_and_demote().await;
+    let last = region.write_handed_over_remote_rows().await;
+    let first = region.spawn_take_over(takeover_request(Some(CANDIDATE_LEASE_ID)));
+    region.wait_until_lease_waited().await;
+
+    let error = region
+        .take_over(takeover_request(Some(CANDIDATE_LEASE_ID)))
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    region.record_lease(Some(CANDIDATE_LEASE_ID));
+    tokio::time::timeout(TAKEOVER_TIMEOUT, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.manifest_ctx.awaits_leader_lease());
+
+    region.take_over_granting(CANDIDATE_LEASE_ID).await.unwrap();
+
+    assert!(is_replaced(&region.engine, &mito_region));
+    assert!(
+        region
+            .engine
+            .get_region(region.region_id)
+            .unwrap()
+            .is_writable()
+    );
+    assert_eq!(last, region.manifest().await.flushed_entry_id);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
+}
+
+/// A handover of a region at a metadata path whose replay fails on an entry that does not decode,
+/// after it wrote the chunk of an earlier entry, deletes that chunk and keeps the decode error.
+#[tokio::test]
+async fn test_metadata_handover_failing_after_a_chunk_deletes_it() {
+    // A replay budget of 8 KiB writes each entry of a few hundred rows to its own chunk.
+    let config = MitoConfig {
+        global_write_buffer_size: ReadableSize::kb(64),
+        ..Default::default()
+    };
+    let region = TestRegion::build_at(
+        "handover-metadata-bad-entry",
+        true,
+        None,
+        None,
+        config,
+        Some(NODE_ID),
+        PathType::Metadata,
+    )
+    .await;
+    region.flush_and_demote().await;
+    let ssts = region.stored_ssts().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    region
+        .write_remote_rows_after(region.region_id, 6, 300, Some(region.entries[1]))
+        .await;
+    let bad = region.write_remote_garbage().await;
+
+    let error = region
+        .catchup_from(bad, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::DecodeWal { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+    assert_eq!(ssts, region.stored_ssts().await);
+}
+
+/// A handover of a region at a metadata path whose commit lands but loses its response keeps the
+/// replayed SSTs, which the landed version references; the retry reopens the region from it.
+#[tokio::test]
+async fn test_metadata_handover_with_lost_commit_response_keeps_replayed_ssts() {
+    let faults = DeltaFaults::default();
+    let region = TestRegion::build_at(
+        "handover-metadata-lost-response",
+        true,
+        Some(faults.layer()),
+        None,
+        MitoConfig::default(),
+        Some(NODE_ID),
+        PathType::Metadata,
+    )
+    .await;
+    region.flush_and_demote().await;
+    let last = region.write_handed_over_remote_rows().await;
+    faults.lose_next_response();
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap_err();
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_follower());
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+    assert!(is_replaced(&region.engine, &mito_region));
+    assert_eq!(last, region.manifest().await.flushed_entry_id);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
 }

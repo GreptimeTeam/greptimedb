@@ -37,7 +37,7 @@ use common_wal::options::{KafkaWalOptions, WalOptions};
 use store_api::storage::RegionId;
 
 use crate::error::Result;
-use crate::metasrv::SelectorContext;
+use crate::metasrv::{SelectorContext, SelectorRef};
 use crate::node_scheduling::NodeSchedulingManagerRef;
 use crate::procedure::drain_datanode::manager::DrainDatanodeManager;
 use crate::procedure::drain_datanode::{
@@ -50,6 +50,7 @@ use crate::procedure::region_migration::test_util::{
     TestRegionFollowerMigrationProcedureFactory, TestingEnv,
 };
 use crate::procedure::test_util::{MockHeartbeatReceiver, new_open_region_reply};
+use crate::selector::round_robin::RoundRobinSelector;
 use crate::service::mailbox::{Channel, MailboxRef};
 use crate::test_util::{create_meta_peer_client, new_node_scheduling_discovery, put_datanodes};
 
@@ -99,6 +100,7 @@ pub(super) struct TestEnv {
     pub(super) node_scheduling_manager: NodeSchedulingManagerRef,
     pub(super) region_migration_manager: RegionMigrationManagerRef,
     pub(super) selector_ctx: SelectorContext,
+    pub(super) selector: SelectorRef,
 }
 
 impl TestEnv {
@@ -144,6 +146,7 @@ impl TestEnv {
             node_scheduling_manager,
             region_migration_manager,
             selector_ctx,
+            selector: Arc::new(RoundRobinSelector::default()),
         }
     }
 
@@ -163,6 +166,8 @@ impl TestEnv {
             self.node_scheduling_manager.clone(),
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
+            self.selector.clone(),
+            None,
             persistent_ctx,
         )
     }
@@ -188,6 +193,8 @@ impl TestEnv {
             self.node_scheduling_manager.clone(),
             self.region_migration_manager.clone(),
             self.selector_ctx.clone(),
+            self.selector.clone(),
+            None,
         )
     }
 
@@ -249,6 +256,7 @@ fn mock_instruction_reply(message: &MailboxMessage) -> Option<MailboxMessage> {
                         exists: true,
                         error: None,
                         has_skip_wal_writes: false,
+                        write_fence_unconfirmed: false,
                     })
                     .collect(),
             ))

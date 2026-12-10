@@ -14,9 +14,13 @@
 
 //! Columnar series format. See `docs/formats/mito-series.md` for the wire contract.
 
-pub(super) mod codec;
+mod catalog;
+pub(crate) mod codec;
 mod metadata;
-pub(crate) use metadata::{Page, PageReference, Trailer};
+pub(crate) use metadata::{
+    HEADER_SIZE as SERIES_HEADER_SIZE, Page, PageReference, TRAILER_SIZE as SERIES_TRAILER_SIZE,
+    Trailer,
+};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
@@ -24,23 +28,17 @@ mod writer;
 
 use std::sync::Arc;
 
-use crate::sst::file::{FileMeta, WindowSequence};
-use crate::sst::location;
-use common_time::Timestamp;
+use crate::sst::file::{FileMeta, FileTimeRange};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
 
 use crate::error::{InvalidMetaSnafu, Result};
-use crate::series_index::artifact::ArtifactFormat;
-use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 
 pub(crate) const VERSION: u32 = 1;
-pub(crate) const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Packing and compression choices are internal and do not change the wire version.
 #[derive(Debug, Clone)]
@@ -58,7 +56,7 @@ impl Default for ColumnarSeriesFormat {
     fn default() -> Self {
         Self {
             block_rows: 8192,
-            zstd_level: 3,
+            zstd_level: 1,
             compression: codec::Compression::Zstd,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 8 * 1024 * 1024,
@@ -74,27 +72,29 @@ impl ColumnarSeriesFormat {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         file: &FileMeta,
-        prefix: String,
+        region_dir: &str,
     ) -> Result<Box<writer::ColumnarWriter>> {
         Ok(Box::new(writer::ColumnarWriter::new(
             self.clone(),
             metadata,
             store,
             file,
-            prefix,
+            region_dir,
         )?))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Tag {
     pub(crate) column_id: u32,
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Part {
+    #[serde(skip)]
     pub(crate) part_id: u32,
+    #[serde(skip)]
     pub(crate) file_size: u64,
     pub(crate) num_series: u64,
     pub(crate) first: MetricSeriesId,
@@ -102,71 +102,32 @@ pub(crate) struct Part {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Manifest {
-    #[serde(skip)]
-    pub(crate) prefix: String,
-    pub(crate) format: ArtifactFormat,
-    pub(crate) version: u32,
-    /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
-    pub(crate) identity_encoding: IdentityEncoding,
-    pub(crate) region_id: u64,
+pub(crate) struct Descriptor {
+    pub(crate) time_range: FileTimeRange,
+    pub(crate) parts: Vec<Part>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Catalog {
     pub(crate) generation: FileId,
     pub(crate) tags: Vec<Tag>,
-    pub(crate) coverage: SeriesCoverage,
+    pub(crate) time_range: FileTimeRange,
     pub(crate) files: Vec<Part>,
+    pub(crate) final_trailer: Trailer,
 }
 
-/// V1 series-file coverage header. The region manifest holds the certified window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SeriesCoverage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    artifact: Option<crate::series_index::artifact::ArtifactMetadata>,
-    file_size: u64,
-    index_uuid: FileId,
-    bucket_start: Timestamp,
-    bucket_end: Timestamp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source_file_ids: Option<Vec<FileId>>,
-    min_file_sequence: u64,
-    max_file_sequence: u64,
-    compaction_window_secs: i64,
-    window_sequences: BTreeMap<i64, WindowSequence>,
-}
-
-impl SeriesCoverage {
-    fn from_file(file: &FileMeta) -> Self {
-        Self {
-            artifact: None,
-            file_size: 0,
-            index_uuid: file.file_id,
-            bucket_start: file.time_range.0,
-            bucket_end: file.time_range.1,
-            source_file_ids: None,
-            min_file_sequence: 0,
-            max_file_sequence: 0,
-            compaction_window_secs: 0,
-            window_sequences: BTreeMap::new(),
-        }
-    }
-}
-
-impl Manifest {
+impl Catalog {
     fn retained_size(&self) -> usize {
-        std::mem::size_of::<Self>() + self.prefix.capacity() + self.files.capacity() * std::mem::size_of::<Part>()
+        std::mem::size_of::<Self>()
+            + self.files.capacity() * std::mem::size_of::<Part>()
             + self.tags.capacity() * std::mem::size_of::<Tag>()
-            + self.tags.iter().map(|tag| tag.name.capacity()).sum::<usize>()
-            + self.coverage.source_file_ids.as_ref().map_or(0, Vec::capacity) * std::mem::size_of::<FileId>()
-            // BTree nodes include allocation and partially occupied key/value slots.
-            + 512
-            + self.coverage.window_sequences.len() * 128
+            + self
+                .tags
+                .iter()
+                .map(|tag| tag.name.len() + 2 * std::mem::size_of::<usize>())
+                .sum::<usize>()
     }
 
-    pub(crate) fn part_path(&self, id: u32) -> String {
-        crate::sst::location::narthex_part_path(&self.prefix, id as usize, "series")
-    }
-    pub(crate) fn path(&self) -> String {
-        location::narthex_manifest_path(&self.prefix)
-    }
     pub(crate) fn schema(&self) -> SchemaRef {
         let mut fields = vec![
             Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
@@ -174,7 +135,10 @@ impl Manifest {
             Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
         ];
         fields.extend(self.tags.iter().map(|tag| {
-            crate::sst::with_field_id(Field::new(&tag.name, DataType::Utf8, true), tag.column_id)
+            crate::sst::with_field_id(
+                Field::new(tag.name.as_ref(), DataType::Utf8, true),
+                tag.column_id,
+            )
         }));
         Arc::new(Schema::new(fields))
     }
