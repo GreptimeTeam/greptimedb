@@ -359,6 +359,24 @@ fn test_validate_flow_options_unknown_option_matches_invalid_sql_error() {
     assert!(!err.output_msg().contains("sensitive-value"));
 }
 
+#[test]
+fn test_validate_flow_options_rejects_negative_expire_after() {
+    let mut task = test_create_flow_task(
+        "my_flow",
+        vec![],
+        TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "my_sink_table"),
+        false,
+    );
+    task.expire_after = Some(-3600);
+
+    let err = validate_flow_options(&task).unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, err.status_code());
+    assert!(
+        err.output_msg()
+            .contains("EXPIRE AFTER must not be negative")
+    );
+}
+
 /// A default build does not support the `max_memory` flow option: it must be
 /// rejected as an unknown option, and the error must not advertise it.
 #[cfg(not(feature = "enterprise"))]
