@@ -390,7 +390,7 @@ impl StartCommand {
 
         common_runtime::init_global_runtimes(&opts.runtime);
 
-        crate::options::flush_deferred_config_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);

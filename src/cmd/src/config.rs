@@ -72,7 +72,7 @@ fn report_unknown_file_keys<T: ServerConfig>(
         }
         .fail();
     }
-    crate::options::defer_unknown_config_warning(format!(
+    crate::options::defer_unknown_config_error(format!(
         "Ignoring unknown configuration keys in {path:?}: {keys}. \
          Start with --strict to reject them."
     ));
@@ -293,7 +293,7 @@ mod tests {
         write!(file, "[storage]\nwrite_cache_size = \"20GiB\"").unwrap();
         let path = file.path().to_str().unwrap();
         let env_prefix = "SERVER_CONFIG_UNKNOWN_KEY_TEST";
-        crate::options::take_unknown_config_warnings();
+        crate::options::take_unknown_config_errors();
 
         let opts = load_server_options::<DatanodeOptions>(Some(path), env_prefix, false).unwrap();
         // The misplaced key is ignored, so the write cache keeps its default size.
@@ -310,15 +310,15 @@ mod tests {
             mito.write_cache_size,
             MitoConfig::default().write_cache_size
         );
-        let warnings = crate::options::take_unknown_config_warnings();
+        let errors = crate::options::take_unknown_config_errors();
         // The error log names the keys and the flag, never the values.
         assert!(
-            warnings.iter().any(|warning| {
-                warning.contains("storage.write_cache_size")
-                    && warning.contains("--strict")
-                    && !warning.contains("20GiB")
+            errors.iter().any(|error| {
+                error.contains("storage.write_cache_size")
+                    && error.contains("--strict")
+                    && !error.contains("20GiB")
             }),
-            "{warnings:?}"
+            "{errors:?}"
         );
 
         let error = load_server_options::<DatanodeOptions>(Some(path), env_prefix, true)

@@ -45,9 +45,9 @@ pub struct GlobalOptions {
     pub strict_config: bool,
 }
 
-/// Warnings about unknown server configuration keys, buffered for the same reason
+/// Errors about unknown server configuration keys, buffered for the same reason
 /// as the plugin tags in `common_options::plugin_options`.
-static UNKNOWN_CONFIG_WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static UNKNOWN_CONFIG_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// All the options of GreptimeDB.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -103,36 +103,36 @@ where
         .map_err(serde::de::Error::custom)
 }
 
-/// Emits the warnings that were buffered while loading the configuration: plugin
+/// Emits the diagnostics that were buffered while loading the configuration: plugin
 /// options that this build does not recognize, and unknown server keys that were
 /// ignored because `--strict` was not given.
 ///
 /// Config loading runs before the global tracing subscriber is installed, so
-/// the warnings are buffered and must be flushed once logging is initialized.
+/// the diagnostics are buffered and must be flushed once logging is initialized.
 /// Each server's `build` method calls this right after initializing logging.
-pub(crate) fn flush_deferred_config_warnings() {
+pub(crate) fn flush_deferred_config_diagnostics() {
     for tag in common_options::plugin_options::take_dropped_plugin_warnings() {
         common_telemetry::warn!(
             "Ignoring unrecognized plugin option `{tag}` in the config; \
              it likely belongs to a plugin that is not compiled into this build."
         );
     }
-    for warning in take_unknown_config_warnings() {
-        common_telemetry::error!("{warning}");
+    for message in take_unknown_config_errors() {
+        common_telemetry::error!("{message}");
     }
 }
 
-/// Buffers an error about ignored unknown configuration keys for
-/// [`flush_deferred_config_warnings`].
-pub(crate) fn defer_unknown_config_warning(warning: String) {
-    if let Ok(mut warnings) = UNKNOWN_CONFIG_WARNINGS.lock() {
-        warnings.push(warning);
+/// Buffers the error about ignored unknown configuration keys for
+/// [`flush_deferred_config_diagnostics`].
+pub(crate) fn defer_unknown_config_error(message: String) {
+    if let Ok(mut messages) = UNKNOWN_CONFIG_ERRORS.lock() {
+        messages.push(message);
     }
 }
 
-pub(crate) fn take_unknown_config_warnings() -> Vec<String> {
-    UNKNOWN_CONFIG_WARNINGS
+pub(crate) fn take_unknown_config_errors() -> Vec<String> {
+    UNKNOWN_CONFIG_ERRORS
         .lock()
-        .map(|mut warnings| std::mem::take(&mut *warnings))
+        .map(|mut messages| std::mem::take(&mut *messages))
         .unwrap_or_default()
 }
