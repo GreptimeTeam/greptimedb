@@ -86,4 +86,13 @@ pub trait RegionIndexSnapshot: Send + Sync {
     /// Materializes the entire decoded payload of a named blob in memory.
     /// For compressed blobs this can exceed [`IndexBlobMetadata::stored_length`].
     async fn read_blob(&self, file: &FileRef, key: &str) -> Result<Bytes, BoxedError>;
+
+    /// Reads entire, uncompressed blobs in key order. Missing or ambiguous keys, compression,
+    /// or a total size greater than `max_bytes` fail before any payload in this batch is read.
+    async fn read_uncompressed_blobs(
+        &self,
+        file: &FileRef,
+        keys: &[&str],
+        max_bytes: u64,
+    ) -> Result<Vec<Bytes>, BoxedError>;
 }

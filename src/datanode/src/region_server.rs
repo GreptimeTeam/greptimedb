@@ -15,6 +15,7 @@
 mod catalog;
 mod registrations;
 mod remote_dyn_filter;
+mod sketch;
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -94,6 +95,8 @@ use store_api::storage::RegionId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, timeout};
 use tonic::{Request, Response, Result as TonicResult};
+
+pub use crate::region_server::sketch::RegionSketchReader;
 
 use crate::datanode::record_shutdown_error;
 use crate::error::{
@@ -643,6 +646,15 @@ impl RegionServer {
         self.inner.runtime.clone()
     }
 
+    /// Returns a Region-bound sketch reader without reading files or taking a snapshot.
+    /// Returns `None` if the engine does not support sketch reading; Region lookup failures remain errors.
+    pub fn sketch_reader(&self, region_id: RegionId) -> Result<Option<RegionSketchReader>> {
+        let engine = self
+            .find_engine(region_id)?
+            .context(RegionNotFoundSnafu { region_id })?;
+        Ok(RegionSketchReader::new(engine, region_id))
+    }
+
     pub fn region_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
         match self.inner.region_map.get(&region_id) {
             Some(e) => e.region_statistic(region_id),
@@ -767,6 +779,7 @@ impl RegionServer {
             affected_rows,
             extensions,
             metadata: Vec::new(),
+            sketch: None,
         })
     }
 
@@ -1231,19 +1244,25 @@ impl RegionServer {
         }
         let failed_requests_cnt = crate::metrics::REGION_SERVER_REQUEST_FAILURE_COUNT
             .with_label_values(&[request.as_ref()]);
-        let response = match &request {
+        let response = match request {
+            region_request::Body::SketchStat(request) => {
+                self.handle_sketch_request(request, false).await
+            }
+            region_request::Body::SketchQuery(request) => {
+                self.handle_sketch_request(request, true).await
+            }
             region_request::Body::Creates(_)
             | region_request::Body::Drops(_)
             | region_request::Body::Alters(_) => self.handle_batch_ddl_requests(request).await,
             region_request::Body::Sync(sync_request) => {
-                self.handle_sync_region_request(sync_request).await
+                self.handle_sync_region_request(&sync_request).await
             }
             region_request::Body::ListMetadata(list_metadata_request) => {
-                self.handle_list_metadata_request(list_metadata_request)
+                self.handle_list_metadata_request(&list_metadata_request)
                     .await
             }
             region_request::Body::RemoteDynFilter(remote_dyn_filter_request) => {
-                self.handle_remote_dyn_filter_request(remote_dyn_filter_request)
+                self.handle_remote_dyn_filter_request(&remote_dyn_filter_request)
                     .await
             }
             _ => self.handle_requests_in_serial(request).await,
@@ -1261,6 +1280,7 @@ impl RegionServer {
             affected_rows: response.affected_rows as _,
             extensions: response.extensions,
             metadata: response.metadata,
+            sketch: response.sketch,
             failures: Vec::new(),
         })
     }
@@ -1415,6 +1435,7 @@ fn encode_batch_write_response(result: BatchRegionResponse<error::Error>) -> Reg
             }),
         }),
         metadata: Vec::new(),
+        sketch: None,
         affected_rows: result.affected_rows as _,
         extensions: result.extensions,
         failures: result
@@ -2049,6 +2070,7 @@ impl RegionServerInner {
                     affected_rows: result.affected_rows,
                     extensions: result.extensions,
                     metadata: Vec::new(),
+                    sketch: None,
                 })
             }
             Err(err) => {
@@ -2157,6 +2179,7 @@ impl RegionServerInner {
                     affected_rows: result.affected_rows,
                     extensions: result.extensions,
                     metadata: Vec::new(),
+                    sketch: None,
                 })
             }
             Err(err) => {
@@ -2689,6 +2712,23 @@ mod tests {
         RecordBatches::try_new(schema, vec![batch])
             .unwrap()
             .as_stream()
+    }
+
+    #[test]
+    fn test_sketch_reader_optional_capability() {
+        let server = mock_region_server();
+        let region_id = RegionId::new(1, 1);
+        assert!(matches!(
+            server.sketch_reader(region_id),
+            Err(crate::error::Error::RegionNotFound { .. })
+        ));
+
+        let (engine, _receiver) = MockRegionEngine::new("no-sketch");
+        server
+            .inner
+            .region_map
+            .insert(region_id, RegionEngineWithStatus::Ready(engine));
+        assert!(server.sketch_reader(region_id).unwrap().is_none());
     }
 
     #[tokio::test]

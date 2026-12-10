@@ -172,7 +172,7 @@ fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "728743d05b882df1514e21c3b8659d4059ac5301" }
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "3f514d189b6442158f2c27703a4ea08e4fa7d89c" }
 hdfs-native = "0.14.6"
 hex = "0.4"
 hostname = "0.4.0"
