@@ -18,12 +18,12 @@
 use std::sync::Arc;
 
 use common_recordbatch::SendableRecordBatchStream;
-use datatypes::schema::SchemaRef;
+use datatypes::schema::{Schema, SchemaRef};
 use snafu::{ResultExt, ensure};
 use store_api::storage::ScanRequest;
 
 use crate::error::{ProjectSchemaSnafu, ProjectionOutOfBoundsSnafu, Result};
-use crate::mysql::{connection, stream};
+use crate::mysql::{connection, filter, stream};
 use crate::region::RelationalRegion;
 
 #[derive(Debug)]
@@ -32,6 +32,7 @@ pub(crate) struct RelationalScanPlan {
     connection: String,
     remote_table: String,
     sql: String,
+    params: Vec<mysql_async::Value>,
     schema: SchemaRef,
     scan_to_remote: Vec<Option<usize>>,
 }
@@ -43,6 +44,7 @@ impl RelationalScanPlan {
             self.connection.clone(),
             self.remote_table.clone(),
             self.sql.clone(),
+            self.params.clone(),
             self.schema.clone(),
             self.scan_to_remote.clone(),
         )
@@ -104,13 +106,33 @@ impl RelationalRegion {
             })
             .collect();
 
-        let sql = connection::build_select_sql(&options.remote_table, &opts, &select_names)?;
+        // The predicate translator must see only the real remote columns: a
+        // filter on the synthetic time index (`greptime_timestamp`, filled
+        // locally) must fail the existence check rather than be pushed as a
+        // remote `WHERE` against a column the remote table does not have.
+        let remote_schema = Schema::new(
+            self.metadata
+                .schema
+                .column_schemas()
+                .iter()
+                .filter(|column| !column.is_time_index())
+                .cloned()
+                .collect(),
+        );
+        let (where_clause, params) = filter::build_where(&request.filters, &remote_schema);
+        let sql = connection::build_select_sql(
+            &options.remote_table,
+            &opts,
+            &select_names,
+            where_clause.as_deref(),
+        )?;
 
         Ok(RelationalScanPlan {
             opts,
             connection: options.connection,
             remote_table: options.remote_table,
             sql,
+            params,
             schema: scan_schema,
             scan_to_remote,
         })

@@ -1,0 +1,336 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Renders a translated [`SqlPred`] into a MySQL `WHERE` clause with bound
+//! parameters.
+//!
+//! The translator ([`common_query::filter::translate`]) is the single source of
+//! truth for "can this filter be pushed down?"; this module only renders its
+//! output and never re-decides.
+
+use common_query::filter::translate;
+use common_relational::filter::{CmpOp, SqlPred};
+use datafusion_expr::expr::Expr;
+use datatypes::prelude::{ConcreteDataType, Value};
+use datatypes::schema::Schema;
+use mysql_async::Value as MySqlValue;
+
+use crate::mysql::connection::quote_ident;
+
+/// Translates `filters` into a MySQL `WHERE` clause (without the `WHERE`
+/// keyword) plus the bound parameters, in placeholder order.
+///
+/// A filter that cannot be translated or rendered is skipped; the local filter
+/// still re-applies it. Returns `None` when nothing could be pushed down.
+pub(crate) fn build_where(
+    filters: &[Expr],
+    schema: &Schema,
+) -> (Option<String>, Vec<MySqlValue>) {
+    let mut clauses = Vec::new();
+    let mut params = Vec::new();
+
+    for filter in filters {
+        let Some(pred) = translate(filter, schema) else {
+            continue;
+        };
+        // Render each predicate into its own temporary parameter vector; only
+        // merge on success so a mid-render failure never desynchronizes the
+        // `?` placeholder order.
+        let mut clause = String::new();
+        let mut local_params = Vec::new();
+        if render(&pred, &mut clause, &mut local_params) {
+            clauses.push(clause);
+            params.extend(local_params);
+        }
+    }
+
+    if clauses.is_empty() {
+        (None, Vec::new())
+    } else {
+        (Some(clauses.join(" AND ")), params)
+    }
+}
+
+/// Renders a single predicate into `out`, pushing any bound parameters into
+/// `params`. Returns `false` when a literal cannot be encoded, in which case the
+/// predicate must be skipped (and the caller discards `params`).
+fn render(pred: &SqlPred, out: &mut String, params: &mut Vec<MySqlValue>) -> bool {
+    match pred {
+        SqlPred::And(children) => {
+            let mut parts = Vec::with_capacity(children.len());
+            for child in children {
+                let mut part = String::new();
+                if !render(child, &mut part, params) {
+                    return false;
+                }
+                // SQL precedence: AND binds tighter than OR, so an `Or` child
+                // of an `And` needs parentheses.
+                if matches!(child, SqlPred::Or(_)) {
+                    parts.push(format!("({part})"));
+                } else {
+                    parts.push(part);
+                }
+            }
+            out.push_str(&parts.join(" AND "));
+            true
+        }
+        SqlPred::Or(children) => {
+            let mut parts = Vec::with_capacity(children.len());
+            for child in children {
+                let mut part = String::new();
+                if !render(child, &mut part, params) {
+                    return false;
+                }
+                parts.push(part);
+            }
+            out.push_str(&parts.join(" OR "));
+            true
+        }
+        SqlPred::Cmp {
+            column,
+            data_type,
+            op,
+            literal,
+        } => {
+            let Some(param) = scalar_to_param(literal, data_type) else {
+                return false;
+            };
+            out.push_str(&format!("{} {} ?", quote_ident(column), op_str(*op)));
+            params.push(param);
+            true
+        }
+        SqlPred::IsNull(column) => {
+            out.push_str(&format!("{} IS NULL", quote_ident(column)));
+            true
+        }
+        SqlPred::IsNotNull(column) => {
+            out.push_str(&format!("{} IS NOT NULL", quote_ident(column)));
+            true
+        }
+        SqlPred::In {
+            column,
+            data_type,
+            literals,
+        } => {
+            let mut local = Vec::with_capacity(literals.len());
+            for literal in literals {
+                let Some(param) = scalar_to_param(literal, data_type) else {
+                    return false;
+                };
+                local.push(param);
+            }
+            let placeholders = vec!["?"; literals.len()].join(", ");
+            out.push_str(&format!("{} IN ({placeholders})", quote_ident(column)));
+            params.extend(local);
+            true
+        }
+    }
+}
+
+fn op_str(op: CmpOp) -> &'static str {
+    match op {
+        CmpOp::Eq => "=",
+        CmpOp::NotEq => "<>",
+        CmpOp::Lt => "<",
+        CmpOp::LtEq => "<=",
+        CmpOp::Gt => ">",
+        CmpOp::GtEq => ">=",
+    }
+}
+
+/// Encodes a literal as a bound parameter for the binary protocol, keyed by the
+/// column type. Returns `None` for a type mismatch or a type not pushed in
+/// phase 1 (`Date`/`Timestamp`/`Time`/`Json`/collections).
+fn scalar_to_param(literal: &Value, data_type: &ConcreteDataType) -> Option<MySqlValue> {
+    use ConcreteDataType::{
+        Binary, Boolean, Decimal128, Float32, Float64, Int16, Int32, Int64, Int8, String, UInt16,
+        UInt32, UInt64, UInt8,
+    };
+
+    match data_type {
+        Boolean(_) => match literal {
+            Value::Boolean(v) => Some(MySqlValue::Int(*v as i64)),
+            _ => None,
+        },
+        Int8(_) => match literal {
+            Value::Int8(v) => Some(MySqlValue::Int(*v as i64)),
+            _ => None,
+        },
+        Int16(_) => match literal {
+            Value::Int16(v) => Some(MySqlValue::Int(*v as i64)),
+            _ => None,
+        },
+        Int32(_) => match literal {
+            Value::Int32(v) => Some(MySqlValue::Int(*v as i64)),
+            _ => None,
+        },
+        Int64(_) => match literal {
+            Value::Int64(v) => Some(MySqlValue::Int(*v)),
+            _ => None,
+        },
+        UInt8(_) => match literal {
+            Value::UInt8(v) => Some(MySqlValue::UInt(*v as u64)),
+            _ => None,
+        },
+        UInt16(_) => match literal {
+            Value::UInt16(v) => Some(MySqlValue::UInt(*v as u64)),
+            _ => None,
+        },
+        UInt32(_) => match literal {
+            Value::UInt32(v) => Some(MySqlValue::UInt(*v as u64)),
+            _ => None,
+        },
+        UInt64(_) => match literal {
+            Value::UInt64(v) => Some(MySqlValue::UInt(*v)),
+            _ => None,
+        },
+        Float32(_) => match literal {
+            Value::Float32(v) => Some(MySqlValue::Float(v.0)),
+            _ => None,
+        },
+        Float64(_) => match literal {
+            Value::Float64(v) => Some(MySqlValue::Double(v.0)),
+            _ => None,
+        },
+        Decimal128(_) => match literal {
+            // The binary protocol transports a DECIMAL as its string bytes.
+            Value::Decimal128(v) => Some(MySqlValue::Bytes(v.to_string().into_bytes())),
+            _ => None,
+        },
+        String(_) => match literal {
+            Value::String(v) => Some(MySqlValue::Bytes(v.as_utf8().as_bytes().to_vec())),
+            _ => None,
+        },
+        Binary(_) => match literal {
+            Value::Binary(v) => Some(MySqlValue::Bytes(v.to_vec())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datatypes::prelude::ConcreteDataType;
+    use mysql_async::Value as MySqlValue;
+
+    #[test]
+    fn test_op_str() {
+        assert_eq!(op_str(CmpOp::Eq), "=");
+        assert_eq!(op_str(CmpOp::NotEq), "<>");
+        assert_eq!(op_str(CmpOp::Lt), "<");
+        assert_eq!(op_str(CmpOp::LtEq), "<=");
+        assert_eq!(op_str(CmpOp::Gt), ">");
+        assert_eq!(op_str(CmpOp::GtEq), ">=");
+    }
+
+    #[test]
+    fn test_scalar_to_param() {
+        assert_eq!(
+            scalar_to_param(&Value::Boolean(true), &ConcreteDataType::boolean_datatype()),
+            Some(MySqlValue::Int(1))
+        );
+        assert_eq!(
+            scalar_to_param(&Value::Int64(42), &ConcreteDataType::int64_datatype()),
+            Some(MySqlValue::Int(42))
+        );
+        assert_eq!(
+            scalar_to_param(&Value::UInt64(42), &ConcreteDataType::uint64_datatype()),
+            Some(MySqlValue::UInt(42))
+        );
+        assert_eq!(
+            scalar_to_param(
+                &Value::from("paid"),
+                &ConcreteDataType::string_datatype()
+            ),
+            Some(MySqlValue::Bytes(b"paid".to_vec()))
+        );
+        // Type mismatch: an Int64 literal on a String column must not be encoded.
+        assert_eq!(
+            scalar_to_param(&Value::Int64(1), &ConcreteDataType::string_datatype()),
+            None
+        );
+        // Unsupported type: Date/Timestamp are not pushed in phase 1.
+        assert_eq!(
+            scalar_to_param(&Value::Null, &ConcreteDataType::date_datatype()),
+            None
+        );
+    }
+
+    #[test]
+    fn test_render_cmp_in_is_null() {
+        let pred = SqlPred::Cmp {
+            column: "id".to_string(),
+            data_type: ConcreteDataType::int64_datatype(),
+            op: CmpOp::Eq,
+            literal: Value::Int64(5),
+        };
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        assert!(render(&pred, &mut sql, &mut params));
+        assert_eq!(sql, "`id` = ?");
+        assert_eq!(params, vec![MySqlValue::Int(5)]);
+
+        let pred = SqlPred::In {
+            column: "status".to_string(),
+            data_type: ConcreteDataType::string_datatype(),
+            literals: vec![Value::from("paid"), Value::from("shipped")],
+        };
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        assert!(render(&pred, &mut sql, &mut params));
+        assert_eq!(sql, "`status` IN (?, ?)");
+        assert_eq!(params.len(), 2);
+
+        let pred = SqlPred::IsNull("note".to_string());
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        assert!(render(&pred, &mut sql, &mut params));
+        assert_eq!(sql, "`note` IS NULL");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_render_and_or_parentheses() {
+        // `And(Or(...), Cmp)` must parenthesize the `Or`.
+        let pred = SqlPred::And(vec![
+            SqlPred::Or(vec![
+                SqlPred::Cmp {
+                    column: "a".to_string(),
+                    data_type: ConcreteDataType::int64_datatype(),
+                    op: CmpOp::Eq,
+                    literal: Value::Int64(1),
+                },
+                SqlPred::Cmp {
+                    column: "b".to_string(),
+                    data_type: ConcreteDataType::int64_datatype(),
+                    op: CmpOp::Eq,
+                    literal: Value::Int64(2),
+                },
+            ]),
+            SqlPred::Cmp {
+                column: "c".to_string(),
+                data_type: ConcreteDataType::int64_datatype(),
+                op: CmpOp::Eq,
+                literal: Value::Int64(3),
+            },
+        ]);
+        let mut sql = String::new();
+        let mut params = Vec::new();
+        assert!(render(&pred, &mut sql, &mut params));
+        assert_eq!(sql, "(`a` = ? OR `b` = ?) AND `c` = ?");
+        assert_eq!(params.len(), 3);
+    }
+}

@@ -13,8 +13,10 @@
 // limitations under the License.
 
 //! Shared, engine-agnostic mapping between a remote relational database's
-//! column types and GreptimeDB [`datatypes::prelude::ConcreteDataType`]s.
+//! column types and GreptimeDB [`datatypes::prelude::ConcreteDataType`]s, plus
+//! the dialect-agnostic predicate IR for filter pushdown.
 
 pub mod convert;
+pub mod filter;
 
 pub use convert::{MySqlType, from_mysql_type_name};
