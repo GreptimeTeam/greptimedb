@@ -42,8 +42,9 @@ pub struct FulltextRequest {
     pub terms: Vec<FulltextTerm>,
     pub likes: Vec<FulltextLike>,
     /// Each inner `Vec` is one disjunction: a row group is prunable only if it
-    /// contains none of its branches. Groups are conjoined with each other and with
-    /// `terms`/`likes`.
+    /// contains none of its branches. A branch holds a conjunction of leaves, so
+    /// every leaf probe of it must be present. Groups are conjoined with each other
+    /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
 }
 
@@ -74,8 +75,17 @@ pub struct FulltextLike {
 }
 
 /// One branch of a `matches_term`/`LIKE` disjunction on a single index target.
+///
+/// A branch is a conjunction: it matches only if every leaf does, so its probes are
+/// the union of its leaves' probes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum OrBranch {
+pub struct OrBranch {
+    pub leaves: Vec<OrBranchLeaf>,
+}
+
+/// One probeable leaf of an [`OrBranch`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OrBranchLeaf {
     Term(FulltextTerm),
     Like(FulltextLike),
 }
@@ -185,23 +195,26 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         }
     }
 
-    /// Extracts an `OR` chain of `matches_term`/`LIKE` leaves as one group of probes.
+    /// Extracts an `OR` chain of `matches_term`/`LIKE` branches as one group of probes.
     ///
-    /// A chain with any leaf this cannot probe yields no group: pruning on the
+    /// A chain with any branch this cannot probe yields no group: pruning on the
     /// remaining branches could drop matching rows.
     fn extract_or_request(
         expr: &Expr,
         metadata: &RegionMetadata,
         requests: &mut BTreeMap<IndexTarget, FulltextRequest>,
     ) -> Result<()> {
-        let mut leaves = Vec::new();
-        if !Self::flatten_or_leaves(metadata, expr, &mut leaves)? {
+        let mut branches = Vec::new();
+        if !Self::flatten_or_branches(metadata, expr, &mut branches)? {
             return Ok(());
         }
-        let Some((target, _)) = leaves.first().cloned() else {
+        let Some((target, _)) = branches.first().cloned() else {
             return Ok(());
         };
-        if leaves.iter().any(|(leaf_target, _)| *leaf_target != target) {
+        if branches
+            .iter()
+            .any(|(branch_target, _)| *branch_target != target)
+        {
             return Ok(());
         }
 
@@ -209,17 +222,17 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             .entry(target)
             .or_default()
             .or_groups
-            .push(leaves.into_iter().map(|(_, branch)| branch).collect());
+            .push(branches.into_iter().map(|(_, branch)| branch).collect());
         Ok(())
     }
 
-    /// Collects the leaves of an `OR` chain in order.
+    /// Collects the branches of an `OR` chain in order.
     ///
-    /// Returns `false` if any operand is not a probeable leaf.
-    fn flatten_or_leaves(
+    /// Returns `false` if any operand is neither a probeable leaf nor a chain of them.
+    fn flatten_or_branches(
         metadata: &RegionMetadata,
         expr: &Expr,
-        leaves: &mut Vec<(IndexTarget, OrBranch)>,
+        branches: &mut Vec<(IndexTarget, OrBranch)>,
     ) -> Result<bool> {
         if let Expr::BinaryExpr(BinaryExpr {
             left,
@@ -227,33 +240,63 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             right,
         }) = expr
         {
-            let left_ok = Self::flatten_or_leaves(metadata, left, leaves)?;
-            let right_ok = Self::flatten_or_leaves(metadata, right, leaves)?;
+            let left_ok = Self::flatten_or_branches(metadata, left, branches)?;
+            let right_ok = Self::flatten_or_branches(metadata, right, branches)?;
             return Ok(left_ok && right_ok);
         }
-        let Some(leaf) = Self::expr_to_or_branch(metadata, expr)? else {
+        let Some(branch) = Self::expr_to_or_branch(metadata, expr)? else {
             return Ok(false);
         };
-        leaves.push(leaf);
+        branches.push(branch);
         Ok(true)
     }
 
-    /// Converts one operand of an `OR` chain into a branch on its index target.
+    /// Collects the leaves of one operand of an `OR` chain on their index target.
+    ///
+    /// A leaf contributes itself. A chain of `AND` contributes the leaves of its
+    /// children, because a branch matches only if every one of them does. Anything
+    /// else is not a probe and yields `None`, which drops the whole chain.
     ///
     /// `OR` groups only feed the bloom coarse pass, so a leaf on another backend
-    /// returns `None`.
+    /// yields `None` too.
     fn expr_to_or_branch(
         metadata: &RegionMetadata,
         expr: &Expr,
     ) -> Result<Option<(IndexTarget, OrBranch)>> {
+        if let Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        }) = expr
+        {
+            let Some((left_target, mut branch)) = Self::expr_to_or_branch(metadata, left)? else {
+                return Ok(None);
+            };
+            let Some((right_target, right_branch)) = Self::expr_to_or_branch(metadata, right)?
+            else {
+                return Ok(None);
+            };
+            if left_target != right_target {
+                return Ok(None);
+            }
+            // A leaf repeated in the branch adds no probe but would multiply the
+            // clauses the branch contributes.
+            for leaf in right_branch.leaves {
+                if !branch.leaves.contains(&leaf) {
+                    branch.leaves.push(leaf);
+                }
+            }
+            return Ok(Some((left_target, branch)));
+        }
+
         let leaf = match expr {
             Expr::Like(like) => Self::expr_to_like(metadata, like)?
-                .map(|(target, like)| (target, OrBranch::Like(like))),
+                .map(|(target, like)| (target, OrBranchLeaf::Like(like))),
             Expr::ScalarFunction(func) => Self::expr_to_term(metadata, func)?
-                .map(|(target, term)| (target, OrBranch::Term(term))),
+                .map(|(target, term)| (target, OrBranchLeaf::Term(term))),
             _ => None,
         };
-        let Some((target, branch)) = leaf else {
+        let Some((target, leaf)) = leaf else {
             return Ok(None);
         };
         let Some(options) = fulltext_target_options(metadata, &target)? else {
@@ -262,7 +305,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         if options.backend != FulltextBackend::Bloom {
             return Ok(None);
         }
-        Ok(Some((target, branch)))
+        Ok(Some((target, OrBranch { leaves: vec![leaf] })))
     }
 
     fn extract_request(
@@ -1063,6 +1106,25 @@ mod tests {
         requests
     }
 
+    /// One `OR` branch holding `leaves` as a conjunction.
+    fn branch(leaves: Vec<OrBranchLeaf>) -> OrBranch {
+        OrBranch { leaves }
+    }
+
+    fn term_leaf(term: &str, col_lowered: bool) -> OrBranchLeaf {
+        OrBranchLeaf::Term(FulltextTerm {
+            col_lowered,
+            term: term.into(),
+        })
+    }
+
+    fn like_leaf(pattern: &str) -> OrBranchLeaf {
+        OrBranchLeaf::Like(FulltextLike {
+            col_lowered: false,
+            pattern: pattern.into(),
+        })
+    }
+
     #[test]
     fn test_extract_requests_or_group() {
         let metadata = mock_metadata();
@@ -1074,40 +1136,22 @@ mod tests {
             (
                 alpha.clone().or(beta.clone()),
                 vec![
-                    OrBranch::Term(FulltextTerm {
-                        col_lowered: false,
-                        term: "alpha".into(),
-                    }),
-                    OrBranch::Term(FulltextTerm {
-                        col_lowered: false,
-                        term: "beta".into(),
-                    }),
+                    branch(vec![term_leaf("alpha", false)]),
+                    branch(vec![term_leaf("beta", false)]),
                 ],
             ),
             (
                 term("alpha", true).or(beta.clone()),
                 vec![
-                    OrBranch::Term(FulltextTerm {
-                        col_lowered: true,
-                        term: "alpha".into(),
-                    }),
-                    OrBranch::Term(FulltextTerm {
-                        col_lowered: false,
-                        term: "beta".into(),
-                    }),
+                    branch(vec![term_leaf("alpha", true)]),
+                    branch(vec![term_leaf("beta", false)]),
                 ],
             ),
             (
                 alpha.clone().or(gamma),
                 vec![
-                    OrBranch::Term(FulltextTerm {
-                        col_lowered: false,
-                        term: "alpha".into(),
-                    }),
-                    OrBranch::Like(FulltextLike {
-                        col_lowered: false,
-                        pattern: "% gamma theta%".into(),
-                    }),
+                    branch(vec![term_leaf("alpha", false)]),
+                    branch(vec![like_leaf("% gamma theta%")]),
                 ],
             ),
         ] {
@@ -1118,7 +1162,7 @@ mod tests {
 
     #[test]
     fn test_extract_requests_or_requires_bloom_target() {
-        let chain = term("alpha", false).or(term("beta", false));
+        let chain = term("alpha", false).or(term("beta", false).and(term("gamma", false)));
 
         let tantivy = mock_metadata_with_fulltext(FulltextBackend::Tantivy);
         assert!(extract(&chain, &tantivy).is_empty(), "{chain}");
@@ -1127,16 +1171,27 @@ mod tests {
         assert_eq!(
             or_branches(&extract(&chain, &bloom)),
             vec![vec![
-                OrBranch::Term(FulltextTerm {
-                    col_lowered: false,
-                    term: "alpha".into(),
-                }),
-                OrBranch::Term(FulltextTerm {
-                    col_lowered: false,
-                    term: "beta".into(),
-                }),
+                branch(vec![term_leaf("alpha", false)]),
+                branch(vec![term_leaf("beta", false), term_leaf("gamma", false)]),
             ]]
         );
+
+        // A leaf a conjunction cannot probe rejects its whole branch, here the
+        // Tantivy JSON path.
+        let mixed = json_metadata(Some(FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Tantivy,
+            ..Default::default()
+        }));
+        let ordinary = term("alpha", false);
+        let json = matches_term_func().call(vec![json_expr("$.message", None), "beta".lit()]);
+        for expr in [
+            ordinary.clone().or(term("beta", false).and(json.clone())),
+            ordinary.clone().or(json.clone().and(term("beta", false))),
+            term("beta", false).and(json.clone()).or(ordinary.clone()),
+        ] {
+            assert!(extract(&expr, &mixed).is_empty(), "{expr}");
+        }
     }
 
     #[test]
@@ -1145,34 +1200,50 @@ mod tests {
         let alpha = term("alpha", false);
         let beta = term("beta", false);
         let gamma = term("gamma", false);
+        let delta = term("delta", false);
         for expr in [
-            // An `AND` on either side of the `OR`.
-            alpha.clone().and(beta.clone()).or(beta.clone()),
-            alpha.clone().or(beta.clone().and(alpha.clone())),
-            // An `AND` inside a longer chain.
+            // A disjunction inside a branch, however deep.
             alpha
                 .clone()
-                .or(beta.clone())
-                .or(gamma.clone().and(alpha.clone())),
+                .or(beta.clone().and(gamma.clone().or(delta.clone()))),
+            beta.clone().and(gamma.clone().or(delta)).or(alpha.clone()),
+            // `NOT`, `NOT LIKE`, `ILIKE` and `matches` are not term probes, in a
+            // branch of its own or inside a conjunction.
+            Expr::Not(Box::new(alpha.clone())).or(beta.clone()),
+            alpha
+                .clone()
+                .or(beta.clone().and(Expr::Not(Box::new(gamma.clone())))),
             alpha
                 .clone()
                 .or(beta.clone())
                 .or(Expr::Not(Box::new(gamma.clone()))),
-            // `NOT`, `NOT LIKE`, `ILIKE` and `matches` are not term probes.
-            Expr::Not(Box::new(alpha.clone())).or(beta.clone()),
             alpha
                 .clone()
                 .or(datafusion_expr::col("text").not_like("beta%".lit())),
+            alpha.clone().or(beta
+                .clone()
+                .and(datafusion_expr::col("text").not_like("beta%".lit()))),
             alpha
                 .clone()
                 .or(datafusion_expr::col("text").ilike("beta%".lit())),
+            alpha.clone().or(beta
+                .clone()
+                .and(datafusion_expr::col("text").ilike("beta%".lit()))),
             // `LIKE` without a whole token to probe for.
             alpha
                 .clone()
                 .or(datafusion_expr::col("text").like("%flow%".lit())),
+            alpha.clone().or(beta
+                .clone()
+                .and(datafusion_expr::col("text").like("%flow%".lit()))),
             alpha
                 .clone()
                 .or(matches_func().call(vec![datafusion_expr::col("text"), "beta".lit()])),
+            // Scalars that are not leaves.
+            alpha.clone().or(beta
+                .clone()
+                .and(datafusion_expr::col("ts").between(0i64.lit(), 1i64.lit()))),
+            alpha.or(beta.and(datafusion_expr::col("text").is_not_null())),
         ] {
             let requests = extract(&expr, &metadata);
             assert!(requests.is_empty(), "{expr}");
@@ -1185,13 +1256,11 @@ mod tests {
         let alpha = term("alpha", false);
         let beta = term("beta", false);
         let gamma = term("gamma", false);
-        let branch = |term: &str| {
-            OrBranch::Term(FulltextTerm {
-                col_lowered: false,
-                term: term.into(),
-            })
-        };
-        let expected = vec![vec![branch("alpha"), branch("beta"), branch("gamma")]];
+        let expected = vec![vec![
+            branch(vec![term_leaf("alpha", false)]),
+            branch(vec![term_leaf("beta", false)]),
+            branch(vec![term_leaf("gamma", false)]),
+        ]];
 
         // `OR` is associative, so both association orders yield the same chain.
         let left_assoc = alpha.clone().or(beta.clone()).or(gamma.clone());
@@ -1205,12 +1274,59 @@ mod tests {
         assert_eq!(
             or_branches(&extract(&mixed, &metadata)),
             vec![vec![
-                branch("alpha"),
-                OrBranch::Like(FulltextLike {
-                    col_lowered: false,
-                    pattern: "% gamma theta%".into(),
-                }),
-                branch("beta"),
+                branch(vec![term_leaf("alpha", false)]),
+                branch(vec![like_leaf("% gamma theta%")]),
+                branch(vec![term_leaf("beta", false)]),
+            ]]
+        );
+    }
+
+    #[test]
+    fn test_extract_requests_or_branch_conjunction() {
+        let metadata = mock_metadata();
+        let alpha = term("alpha", false);
+        let beta = term("beta", false);
+        let gamma = term("gamma", false);
+
+        // `alpha OR (beta AND gamma)` keeps two branches, and the second one needs
+        // both of its leaves.
+        assert_eq!(
+            or_branches(&extract(
+                &alpha.clone().or(beta.clone().and(gamma.clone())),
+                &metadata
+            )),
+            vec![vec![
+                branch(vec![term_leaf("alpha", false)]),
+                branch(vec![term_leaf("beta", false), term_leaf("gamma", false)]),
+            ]]
+        );
+
+        // A conjunction keeps every leaf's lowering in order, whichever way the
+        // `AND` associates.
+        let like = datafusion_expr::col("text").like("% gamma theta%".lit());
+        let expected = vec![vec![
+            branch(vec![term_leaf("alpha", true)]),
+            branch(vec![
+                term_leaf("beta", false),
+                like_leaf("% gamma theta%"),
+                term_leaf("gamma", false),
+            ]),
+        ]];
+        let left_assoc = term("alpha", true).or(beta.clone().and(like.clone()).and(gamma.clone()));
+        let right_assoc = term("alpha", true).or(beta.clone().and(like.clone().and(gamma.clone())));
+        assert_eq!(or_branches(&extract(&left_assoc, &metadata)), expected);
+        assert_eq!(or_branches(&extract(&right_assoc, &metadata)), expected);
+
+        // A leaf repeated in a branch adds no probe, so `alpha OR (beta AND beta)`
+        // contributes one clause instead of two.
+        assert_eq!(
+            or_branches(&extract(
+                &alpha.or(beta.clone().and(beta.clone())),
+                &metadata
+            )),
+            vec![vec![
+                branch(vec![term_leaf("alpha", false)]),
+                branch(vec![term_leaf("beta", false)]),
             ]]
         );
     }
@@ -1228,7 +1344,13 @@ mod tests {
             json.clone().or(ordinary.clone()),
             // A third leaf on the other target rejects the whole chain.
             ordinary.clone().or(ordinary.clone()).or(json.clone()),
-            ordinary.or(json.or(term("error", false))),
+            ordinary.clone().or(json.clone().or(term("error", false))),
+            // A conjunction mixing the two targets rejects the whole chain too.
+            ordinary.clone().or(ordinary.clone().and(json.clone())),
+            ordinary.clone().or(json.clone().and(ordinary.clone())),
+            ordinary
+                .clone()
+                .or(json.clone().or(ordinary.clone().and(json.clone()))),
         ] {
             let requests = extract(&expr, &metadata);
             assert!(requests.is_empty(), "{expr}");

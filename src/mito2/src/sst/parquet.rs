@@ -4209,4 +4209,83 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 5);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 250);
     }
+
+    #[tokio::test]
+    async fn test_write_flat_read_with_fulltext_or_conjunction_index() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(fulltext_region_metadata());
+        let row_group_size = 50;
+
+        // rg0 holds "alpha", rg1 only "beta", rg2 both "beta" and "gamma", and rg3
+        // only "gamma".
+        let flat_batches = vec![
+            new_fulltext_record_batch_by_range("a", "alpha zero", "quick brown fox", 0, 50),
+            new_fulltext_record_batch_by_range("b", "beta zero", "quick brown fox", 50, 100),
+            new_fulltext_record_batch_by_range("c", "gamma beta zero", "lazy dog", 100, 150),
+            new_fulltext_record_batch_by_range("d", "gamma zero", "lazy dog", 150, 200),
+        ];
+        let flat_source = new_flat_source_from_record_batches(flat_batches);
+        let write_opts = WriteOptions {
+            row_group_size,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path.clone(),
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+        let cache = create_test_cache();
+
+        let matches_term_func = || {
+            Arc::new(
+                ScalarFunctionFactory::from(
+                    Arc::new(MatchesTermFunction::default()) as FunctionRef,
+                )
+                .provide(Default::default()),
+            )
+        };
+        let term = |name: &str| {
+            Expr::ScalarFunction(ScalarFunction {
+                args: vec![col("text_bloom"), name.lit()],
+                func: matches_term_func(),
+            })
+        };
+
+        // `matches_term(text_bloom, 'alpha') OR (matches_term(text_bloom, 'beta') AND
+        // matches_term(text_bloom, 'gamma'))` needs both probes of its conjunction, so
+        // rg1 holds "beta" without "gamma" and is pruned. A disjunction of its three
+        // leaves would keep rg1 and rg3.
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![term("alpha").or(term("beta").and(term("gamma")))],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 2);
+        assert_eq!(50, selection.get(0).unwrap().row_count());
+        assert_eq!(50, selection.get(2).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 4);
+        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
+    }
 }
