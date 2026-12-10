@@ -85,13 +85,13 @@
 //!
 //! [`SettlementEvidence`](settlement::SettlementEvidence) records those facts
 //! as typed fields, also in precedence order;
-//! `FinalSettlement::from_evidence` returns the settlement of the first set
-//! field. There is deliberately no default evidence value: a caller must
-//! construct the fields it actually means, and an evidence value with every
-//! fact unset asserts `ReplayNotSent`. This foundation neither executes nor
-//! submits a replay, so `ReplayNotSent` is the only settlement the queue
-//! derives on its own; the other variants are published by an explicit owner
-//! settlement.
+//! [`FinalSettlement::from_evidence`](settlement::FinalSettlement::from_evidence)
+//! returns the settlement of the first set field. There is deliberately no
+//! default evidence value: a caller must construct the fields it actually
+//! means, and an evidence value with every fact unset asserts
+//! `ReplayNotSent`. This foundation neither executes nor submits a replay, so
+//! `ReplayNotSent` is the only settlement the queue derives on its own; the
+//! other variants are published by an explicit owner settlement.
 //!
 //! Authorization does not mean the request was submitted. `ReplayNotSent` is
 //! valid when the queue can prove that no replay was submitted and that no

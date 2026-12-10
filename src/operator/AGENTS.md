@@ -23,14 +23,9 @@ insert/delete routing.
 
 ## Write queue foundation
 
-`src/operator/src/write_queue.rs` declares `ledger`, `state` and `settlement`.
-This is a foundation layer only: there is no queue store, replay runtime,
-worker, transport submission or frontend wiring, and the queue is not
-operational. Higher layers may depend on these modules; these modules must not
-depend on record, completion or admission ownership. The conservative memory
-accounting model (what is included and excluded, and why it estimates rather
-than measures RSS) is documented once in `src/operator/src/write_queue.rs`;
-type docs describe only their own invariant and ownership.
+`write_queue` is a foundation layer only. Record, completion and admission
+layers may depend on it, but it must not depend on those ownership layers.
+See `write_queue.rs` for the accounting and settlement contracts.
 
 ## Change coupling
 

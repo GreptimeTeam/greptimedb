@@ -14,14 +14,12 @@
 
 /// The terminal outcome of the replay stage for one queued record.
 ///
-/// A record has exactly one settlement, and every waiter observes it. The
-/// variants are listed in precedence order: when several facts hold at once,
-/// the earliest variant is the settlement. The full model and the evidence
-/// rules are documented once in the [`write_queue`](crate::write_queue)
-/// module documentation.
-///
-/// A settlement describes the replay stage, not the original first-round RPC.
+/// Variants are listed in precedence order: when several facts hold at once,
+/// the earliest variant is the settlement. A settlement describes the replay
+/// stage, not the original first-round RPC. The full model is documented in
+/// the [`write_queue`](crate::write_queue) module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the derived settlement must be published or recorded"]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
@@ -51,12 +49,10 @@ pub(crate) enum FinalSettlement {
 
 /// Typed facts about the replay stage used to derive a settlement.
 ///
-/// Fields are declared in precedence order: [`FinalSettlement::from_evidence`]
-/// returns the settlement of the first set field, and no set field derives
-/// [`FinalSettlement::ReplayNotSent`]. There is deliberately no default value:
-/// all-unset evidence asserts `ReplayNotSent`. See the
-/// [`write_queue`](crate::write_queue) module documentation for when each fact
-/// must be recorded. None of these facts is first-round evidence.
+/// Fields are declared in precedence order; [`FinalSettlement::from_evidence`]
+/// returns the settlement of the first set field. None of these facts is
+/// first-round evidence; see the [`write_queue`](crate::write_queue) module
+/// documentation for the full evidence rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
@@ -76,10 +72,10 @@ pub(crate) struct SettlementEvidence {
 }
 
 impl FinalSettlement {
-    /// Derives the settlement by precedence; all-unset evidence returns
-    /// [`Self::ReplayNotSent`]. The precedence order and the proof conditions
-    /// for that result are described in the
-    /// [`write_queue`](crate::write_queue) module documentation.
+    /// Derives the settlement from the evidence by precedence. The precedence
+    /// order and the proof conditions for a replay-not-sent result are
+    /// described in the [`write_queue`](crate::write_queue) module
+    /// documentation.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "write-queue consumer lands in a later PR")
