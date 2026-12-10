@@ -57,7 +57,7 @@ fn report_unknown_file_keys<T: ServerConfig>(
     let path = file.path();
     // Keep the serialization failure as the source: it names the component that could
     // not be checked, which the key list alone cannot.
-    let shape = file_key_shape(opts).with_context(|_| ConfigKeyCheckSnafu {
+    let shape = build_file_key_shape(opts).with_context(|_| ConfigKeyCheckSnafu {
         path: path.to_string(),
     })?;
     let keys = file.unknown_keys(&shape);
@@ -78,7 +78,7 @@ fn report_unknown_file_keys<T: ServerConfig>(
     Ok(())
 }
 
-fn file_key_shape<T: ServerConfig>(opts: &GreptimeOptions<T>) -> serde_json::Result<Value> {
+fn build_file_key_shape<T: ServerConfig>(opts: &GreptimeOptions<T>) -> serde_json::Result<Value> {
     // Serde buffers flattened fields such as `storage` and tagged payloads before it
     // matches their keys. Comparing the shapes also checks keys inside those buffers.
     let mut shape = serde_json::to_value(&opts.component)?;
@@ -121,8 +121,8 @@ impl ServerConfig for MetasrvOptions {
     fn include_additional_file_keys(shape: &mut Value) -> serde_json::Result<()> {
         // The example places Kafka settings under the default `raft_engine` provider.
         let wal = &mut shape["wal"];
-        include_fields(wal, serde_json::to_value(MetasrvKafkaConfig::default())?);
-        include_fields(wal, serde_json::to_value(ObjectStoreWalConfig::default())?);
+        merge_missing_fields(wal, serde_json::to_value(MetasrvKafkaConfig::default())?);
+        merge_missing_fields(wal, serde_json::to_value(ObjectStoreWalConfig::default())?);
         include_kafka_security_keys(wal)
     }
 }
@@ -148,9 +148,9 @@ fn include_retired_histogram_keys(shape: &mut Value) {
 
 fn include_storage_node_keys(shape: &mut Value) -> serde_json::Result<()> {
     let wal = &mut shape["wal"];
-    include_fields(wal, serde_json::to_value(RaftEngineConfig::default())?);
-    include_fields(wal, serde_json::to_value(DatanodeKafkaConfig::default())?);
-    include_fields(wal, serde_json::to_value(ObjectStoreWalConfig::default())?);
+    merge_missing_fields(wal, serde_json::to_value(RaftEngineConfig::default())?);
+    merge_missing_fields(wal, serde_json::to_value(DatanodeKafkaConfig::default())?);
+    merge_missing_fields(wal, serde_json::to_value(ObjectStoreWalConfig::default())?);
     include_kafka_security_keys(wal)?;
     // Removed with the WAL index (#9563); both keys stay accepted as no-ops.
     wal["create_index"] = Value::Null;
@@ -211,7 +211,7 @@ fn include_storage_provider_keys(storage: &mut Value) -> serde_json::Result<()> 
     ] {
         let mut provider_shape = serde_json::to_value(provider)?;
         include_credentials(&mut provider_shape);
-        include_fields(&mut known_fields, provider_shape);
+        merge_missing_fields(&mut known_fields, provider_shape);
     }
     // HDFS keys are present in the examples even when that provider isn't compiled in.
     known_fields["name_node"] = Value::Null;
@@ -220,9 +220,9 @@ fn include_storage_provider_keys(storage: &mut Value) -> serde_json::Result<()> 
     include_credentials(storage);
     for provider in storage["providers"].as_array_mut().into_iter().flatten() {
         include_credentials(provider);
-        include_fields(provider, known_fields.clone());
+        merge_missing_fields(provider, known_fields.clone());
     }
-    include_fields(storage, known_fields);
+    merge_missing_fields(storage, known_fields);
     Ok(())
 }
 
@@ -241,12 +241,12 @@ fn include_credentials(provider: &mut Value) {
     }
 }
 
-fn include_fields(shape: &mut Value, additional: Value) {
+fn merge_missing_fields(shape: &mut Value, additional: Value) {
     if let (Value::Object(shape), Value::Object(additional)) = (shape, additional) {
         for (key, extra) in additional {
             match shape.entry(key) {
                 serde_json::map::Entry::Occupied(mut entry) => {
-                    include_fields(entry.get_mut(), extra)
+                    merge_missing_fields(entry.get_mut(), extra)
                 }
                 serde_json::map::Entry::Vacant(entry) => {
                     entry.insert(extra);
