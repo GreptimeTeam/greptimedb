@@ -2276,7 +2276,7 @@ impl StatementExecutor {
         ensure!(
             !is_readonly_schema(&alter_expr.schema_name),
             SchemaReadOnlySnafu {
-                name: alter_expr.schema_name.clone()
+                name: alter_expr.schema_name
             }
         );
 
