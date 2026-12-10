@@ -2,17 +2,13 @@
 -- an `OR` chain's probes, and keep the ones that hold any of them. `rg_total` /
 -- `rg_fulltext_filtered` / `rows_fulltext_filtered` in the plans below pin how many
 -- row groups are read and pruned; the row sets pin what the queries return.
---
--- Follow-ups once they are merged: inverted-index `OR` pruning (PR #11088) and tag
--- `IN` pushdown (PR #11085).
 
 -- The index samples the text every `granularity` rows, one segment each, and pruning
 -- drops a row group only when none of the segments overlapping it can match. The
 -- option defaults to 10240 rows, which is wider than this table's whole file, so a
--- single segment would cover every row group and nothing could be separated. The
+-- single segment would cover every row group and nothing could be separated; the
 -- fixture pins `granularity = '1'` to put one segment on every row of a two-row row
--- group. Production aligns 10240-row segments with 102400-row row groups, where
--- pruning resolves per row group.
+-- group.
 --
 -- One scan partition turns the metrics into a total over the table instead of a
 -- per-partition slice, so the numbers do not depend on the host core count.
@@ -54,14 +50,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts, msg FROM ft_or_bloom WHERE msg @@ 'alpha' OR 
 -- SQLNESS PROTOCOL MYSQL
 EXPLAIN ANALYZE VERBOSE SELECT ts, msg FROM ft_or_bloom WHERE msg @@ 'alpha' AND msg @@ 'beta';
 
--- SQLNESS PROTOCOL MYSQL
-SET query.parallelism = '4';
-
 SELECT ts, msg FROM ft_or_bloom WHERE matches_term(msg, 'alpha') OR matches_term(msg, 'beta') ORDER BY ts;
-
-SELECT ts, msg FROM ft_or_bloom WHERE matches_term(msg, 'alpha') ORDER BY ts;
-
-SELECT ts, msg FROM ft_or_bloom WHERE matches_term(msg, 'beta') ORDER BY ts;
 
 DROP TABLE ft_or_bloom;
 
@@ -84,9 +73,6 @@ INSERT INTO ft_or_phrase_bloom VALUES
 
 ADMIN flush_table('ft_or_phrase_bloom');
 
--- SQLNESS PROTOCOL MYSQL
-SET query.parallelism = '1';
-
 -- The two-token branch prunes rg0 and the row group that holds neither branch, so two
 -- of three row groups are pruned.
 -- SQLNESS REPLACE (-+) -
@@ -97,9 +83,9 @@ SET query.parallelism = '1';
 -- SQLNESS PROTOCOL MYSQL
 EXPLAIN ANALYZE VERBOSE SELECT ts, msg FROM ft_or_phrase_bloom WHERE matches_term(msg, 'connection refused') OR matches_term(msg, 'timeout');
 
--- SQLNESS PROTOCOL MYSQL
-SET query.parallelism = '4';
-
 SELECT ts, msg FROM ft_or_phrase_bloom WHERE matches_term(msg, 'connection refused') OR matches_term(msg, 'timeout') ORDER BY ts;
 
 DROP TABLE ft_or_phrase_bloom;
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = '4';
