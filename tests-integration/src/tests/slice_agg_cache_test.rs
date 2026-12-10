@@ -319,8 +319,21 @@ async fn test_slice_agg_cache_matches_uncached_results() {
     }
 
     // In a window mostly without rows, only the slices with rows are looked up and cached;
-    // the others stay in the scan.
+    // the others stay in the scan. Rows every other hour before the data leave the ranges
+    // to scan too fragmented to prune, so the scan reads the cached slices again.
     {
+        let rows: Vec<_> = (1..=100)
+            .map(|i| format!("({}, 'h0', {i})", BASE_MS - 2 * i * HOUR_MS))
+            .collect();
+        execute_sql(
+            &instance,
+            &format!(
+                "INSERT INTO {TABLE} (ts, host, v) VALUES {}",
+                rows.join(",")
+            ),
+        )
+        .await;
+        execute_sql(&instance, &format!("ADMIN FLUSH_TABLE('{TABLE}')")).await;
         let (start, end) = (BASE_MS - 10 * 24 * HOUR_MS, BASE_MS + 10 * 24 * HOUR_MS);
         compare_window(&instance, start, end, "sparse").await;
         let (sql, _) = queries(start, end)
@@ -330,7 +343,7 @@ async fn test_slice_agg_cache_matches_uncached_results() {
         let explain = explain_cached(&instance, &sql).await;
         let hits = slice_hits(&explain).unwrap();
         let empty = slice_metric(&explain, "slice_empty").unwrap();
-        assert!(hits > 0 && empty > hits, "`{sql}`: {explain}");
+        assert!(hits > 100 && empty > hits, "`{sql}`: {explain}");
         compare_window(&instance, start, end, "sparse, cached").await;
     }
 

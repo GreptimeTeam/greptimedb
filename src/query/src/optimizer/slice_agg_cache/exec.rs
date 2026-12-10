@@ -55,6 +55,11 @@ use crate::optimizer::slice_agg_cache::store::{
     FingerprintDigest, SliceCacheStore, SliceEntry, SliceKey, fingerprint_digest,
 };
 
+/// Slices fingerprinted per call to the scanner.
+const FINGERPRINT_BATCH: usize = 256;
+/// Most ranges to scan that cached slices are pruned around.
+const MAX_PRUNED_RANGES: usize = 64;
+
 /// The start of the slice a timestamp falls in, in the unit of the timestamp.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SliceStartExpr {
@@ -419,7 +424,9 @@ impl SliceAggExec {
         };
 
         let lookup = self.look_up_slices(scan);
-        if !lookup.hit_slices.is_empty() {
+        // Rows of cached slices that are not pruned are dropped after aggregation, so a
+        // predicate too fragmented to evaluate cheaply is not worth adding.
+        if !lookup.hit_slices.is_empty() && lookup.misses.len() <= MAX_PRUNED_RANGES {
             self.prune_hit_slices(scan, &lookup.misses)?;
         }
         self.store.report_bytes();
@@ -446,50 +453,53 @@ impl SliceAggExec {
     /// there; caching it would cost a lookup on every run.
     fn look_up_slices(&self, scan: &RegionScanExec) -> SliceLookup {
         let mut lookup = SliceLookup::default();
-        let bounds: Vec<_> = self
-            .slices
-            .iter()
-            .map(|&(lo, hi)| {
-                (
-                    Timestamp::new(lo, self.ts_unit),
-                    Timestamp::new(hi, self.ts_unit),
-                )
-            })
-            .collect();
-        let rows = scan.time_range_fingerprints(&bounds);
-        for (&(lo, hi), rows) in self.slices.iter().zip(rows) {
-            let start = lo.div_euclid(self.width) * self.width;
-            let key = SliceKey {
-                plan: self.identity,
-                start: lo,
-                end: hi,
-            };
-            // A slice the window cuts short gets other bounds once the window slides, so
-            // caching it would only hold memory until the idle timeout.
-            let fingerprint = match rows {
-                TimeRangeRows::Fingerprint(fingerprint) if hi - lo == self.width => {
-                    Some(fingerprint_digest(&fingerprint))
-                }
-                TimeRangeRows::Empty => {
-                    lookup.empty += 1;
-                    None
-                }
-                _ => None,
-            };
-            if let Some(fingerprint) = fingerprint {
-                if let Some(entry) = self.store.entries.get(&key) {
-                    if entry.fingerprint == fingerprint {
-                        lookup.hits.extend(entry.batches.iter().cloned());
-                        lookup.hit_slices.insert(start);
-                        continue;
+        // A fingerprint lists every file overlapping its slice, so fingerprints are taken
+        // in batches to bound their memory when many files span many slices.
+        for slices in self.slices.chunks(FINGERPRINT_BATCH) {
+            let bounds: Vec<_> = slices
+                .iter()
+                .map(|&(lo, hi)| {
+                    (
+                        Timestamp::new(lo, self.ts_unit),
+                        Timestamp::new(hi, self.ts_unit),
+                    )
+                })
+                .collect();
+            let rows = scan.time_range_fingerprints(&bounds);
+            for (&(lo, hi), rows) in slices.iter().zip(rows) {
+                let start = lo.div_euclid(self.width) * self.width;
+                let key = SliceKey {
+                    plan: self.identity,
+                    start: lo,
+                    end: hi,
+                };
+                // A slice the window cuts short gets other bounds once the window slides, so
+                // caching it would only hold memory until the idle timeout.
+                let fingerprint = match rows {
+                    TimeRangeRows::Fingerprint(fingerprint) if hi - lo == self.width => {
+                        Some(fingerprint_digest(&fingerprint))
                     }
-                    lookup.stale += 1;
+                    TimeRangeRows::Empty => {
+                        lookup.empty += 1;
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(fingerprint) = fingerprint {
+                    if let Some(entry) = self.store.entries.get(&key) {
+                        if entry.fingerprint == fingerprint {
+                            lookup.hits.extend(entry.batches.iter().cloned());
+                            lookup.hit_slices.insert(start);
+                            continue;
+                        }
+                        lookup.stale += 1;
+                    }
+                    lookup.pending.insert(start, (key, fingerprint));
                 }
-                lookup.pending.insert(start, (key, fingerprint));
-            }
-            match lookup.misses.last_mut() {
-                Some(last) if last.1 == lo => last.1 = hi,
-                _ => lookup.misses.push((lo, hi)),
+                match lookup.misses.last_mut() {
+                    Some(last) if last.1 == lo => last.1 = hi,
+                    _ => lookup.misses.push((lo, hi)),
+                }
             }
         }
         lookup
