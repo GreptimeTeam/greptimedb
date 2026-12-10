@@ -362,6 +362,16 @@ fn compile_selectors_with_grid_and_value_field(
              series may not interleave",
         ));
     }
+    // A string is legal only as a function argument; as the expression it is a parse error in
+    // Prometheus, so it is the statement's own argument and not a shape this compiler lacks.
+    if let PromExpr::StringLiteral(literal) = unparen(&stmt.expr) {
+        return Err(DataFusionError::External(Box::new(
+            crate::promql::error::StringLiteralExpressionSnafu {
+                literal: literal.val.clone(),
+            }
+            .build(),
+        )));
+    }
     if !matches!(
         stmt.expr.value_type(),
         ValueType::Vector | ValueType::Scalar
