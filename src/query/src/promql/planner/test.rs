@@ -4532,6 +4532,47 @@ async fn label_functions_reject_a_destination_label_that_names_a_value_field() {
     }
 }
 
+/// A string literal is not an expression: Prometheus accepts a string only as a function argument.
+/// The native route reports it as the statement's own argument error instead of declining the
+/// shape, which would read as a route that cannot plan it.
+#[tokio::test]
+async fn a_string_literal_root_is_an_invalid_argument() {
+    for query in [r#""1+1""#, r#""some text""#] {
+        let error = PromPlanner::stmt_to_plan_with_annotations(
+            native_engine_provider(vec![]).await,
+            &build_eval_stmt(query),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("a string literal is not a PromQL expression");
+        assert_eq!(
+            error.status_code(),
+            StatusCode::InvalidArguments,
+            "`{query}`: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("a string literal is not a PromQL expression"),
+            "`{query}`: {error}"
+        );
+    }
+
+    // A string stays legal where Prometheus allows it: as a function argument.
+    let plan = build_native_fused_plan(
+        r#"label_replace(some_metric, "dst", "$1", "tag_0", "(.*)")"#,
+        true,
+    )
+    .await;
+    assert!(
+        find_fused_series(&plan).is_some(),
+        "a string argument must still answer on the native route: {}",
+        plan.display_indent()
+    );
+}
+
 /// An argument `label_replace` or `label_join` refuses is the statement's own error: it keeps the
 /// `InvalidArguments` status and the wording the existing planner reports, instead of surfacing as
 /// an internal planning failure.

@@ -255,6 +255,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("a string literal is not a PromQL expression: {:?}", literal))]
+    StringLiteralExpression {
+        literal: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("invalid label name {:?}", label_name))]
     InvalidLabelName {
         label_name: String,
@@ -296,7 +303,8 @@ impl ErrorExt for Error {
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
             | InvalidDestinationLabelName { .. }
-            | InvalidLabelName { .. } => StatusCode::InvalidArguments,
+            | InvalidLabelName { .. }
+            | StringLiteralExpression { .. } => StatusCode::InvalidArguments,
 
             UnknownTable { .. } => StatusCode::Internal,
 
