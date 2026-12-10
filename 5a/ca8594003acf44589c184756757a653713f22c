@@ -1,0 +1,29 @@
+grafana/dashboards/metrics/cluster/dashboard.json
+  s_17057bba187655::t_858303d663b666 11015,11116,11217,11239,11340,11441,11542,11643,11748,11756,11849,11857,11950,11958,12051,12059
+grafana/dashboards/metrics/cluster/dashboard.md
+  s_17057bba187655::t_d038191879c102 126-128,132-140
+grafana/dashboards/metrics/cluster/dashboard.yaml
+  s_17057bba187655::t_08f8ecb8b60048 1503,1513,1523,1537,1547,1557,1567,1575,1577,1590,1592,1600,1602,1610,1612,1622
+grafana/dashboards/metrics/standalone/dashboard.json
+  s_17057bba187655::t_484847804e22df 11015,11116,11217,11239,11340,11441,11542,11643,11748,11756,11849,11857,11950,11958,12051,12059
+grafana/dashboards/metrics/standalone/dashboard.md
+  s_17057bba187655::t_6b9b2e20e7e7ef 126-128,132-140
+grafana/dashboards/metrics/standalone/dashboard.yaml
+  s_17057bba187655::t_86bb22579128ca 1503,1513,1523,1537,1547,1557,1567,1575,1577,1590,1592,1600,1602,1610,1612,1622
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5aca8594003acf44589c184756757a653713f22c",
+  "prompts": {},
+  "sessions": {
+    "s_17057bba187655": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1c56d-fbcd-75c2-86d2-c4b3f17c03dc",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
