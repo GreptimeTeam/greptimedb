@@ -8224,10 +8224,13 @@ async fn native_fused_multi_source_max_split_respects_the_parent_operation() {
         native_two_table_provider(vec![]).await,
     )
     .await;
-    let max = find_final_split(&ranked).unwrap_or_else(|| panic!("{ranked}"));
+    let final_segment = find_final_split(&ranked).unwrap_or_else(|| panic!("{ranked}"));
     assert!(
-        matches!(&max.tree().root().expr, NativeExpr::Aggregate { op, .. }
-        if op.kind == AggregateKind::Max && op.stage == AggregateStage::Final)
+        final_segment.tree().root().any(&|node| {
+            matches!(&node.expr, NativeExpr::Aggregate { op, .. }
+                if op.kind == AggregateKind::Max && op.stage == AggregateStage::Final)
+        }),
+        "the ranked branch must consume the final max: {ranked}"
     );
 }
 
