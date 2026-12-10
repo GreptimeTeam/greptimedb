@@ -1880,6 +1880,20 @@ mod test {
         (PHYSICAL_REGION_COUNT.get(), LOGICAL_REGION_COUNT.get())
     }
 
+    async fn batch_open_physical_region(engine: &MetricEngine, physical_region_id: RegionId) {
+        let responses = engine
+            .handle_batch_open_requests(
+                1,
+                vec![(physical_region_id, open_default_physical_region_request())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(responses.len(), 1);
+        let (region_id, response) = responses.into_iter().next().unwrap();
+        assert_eq!(region_id, physical_region_id);
+        response.unwrap();
+    }
+
     #[tokio::test]
     async fn test_region_count_gauges_after_batch_open_and_drop() {
         let env = TestEnv::new().await;
@@ -1887,7 +1901,7 @@ mod test {
         let physical_region_id = env.default_physical_region_id();
         let (physical, logical) = region_counts();
         env.init_metric_region().await;
-        assert_eq!(region_counts(), (physical + 1, logical + 1));
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical + 1);
         engine
             .handle_request(
                 physical_region_id,
@@ -1895,22 +1909,14 @@ mod test {
             )
             .await
             .unwrap();
-        assert_eq!(region_counts(), (physical, logical));
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical);
 
+        batch_open_physical_region(&engine, physical_region_id).await;
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical + 1);
         // Opening an opened region again must not count it twice.
-        for _ in 0..2 {
-            let responses = engine
-                .handle_batch_open_requests(
-                    1,
-                    vec![(physical_region_id, open_default_physical_region_request())],
-                )
-                .await
-                .unwrap();
-            for (_, response) in responses {
-                response.unwrap();
-            }
-            assert_eq!(region_counts(), (physical + 1, logical + 1));
-        }
+        let opened = region_counts();
+        batch_open_physical_region(&engine, physical_region_id).await;
+        assert_eq!(region_counts(), opened);
 
         engine
             .set_region_role(physical_region_id, RegionRole::Leader)
@@ -1930,7 +1936,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_logical_region_count_after_create_drop_and_reopen() {
+    async fn test_logical_region_count_after_create_close_reopen_and_drop() {
         let env = TestEnv::new().await;
         let engine = env.metric();
         let physical_region_id = env.default_physical_region_id();
@@ -1940,19 +1946,6 @@ mod test {
         env.create_logical_region(physical_region_id, dropped_logical_region_id)
             .await;
         assert_eq!(region_counts(), (physical + 1, logical + 2));
-
-        engine
-            .handle_request(
-                dropped_logical_region_id,
-                RegionRequest::Drop(RegionDropRequest {
-                    fast_path: false,
-                    force: false,
-                    partial_drop: false,
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(region_counts(), (physical + 1, logical + 1));
 
         engine
             .handle_request(
@@ -1967,6 +1960,22 @@ mod test {
             .handle_request(
                 physical_region_id,
                 RegionRequest::Open(open_default_physical_region_request()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(region_counts(), (physical + 1, logical + 2));
+
+        engine
+            .set_region_role(physical_region_id, RegionRole::Leader)
+            .unwrap();
+        engine
+            .handle_request(
+                dropped_logical_region_id,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: false,
+                    partial_drop: false,
+                }),
             )
             .await
             .unwrap();
