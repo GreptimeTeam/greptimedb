@@ -145,3 +145,31 @@ impl Drop for SliceCacheStore {
         SLICE_AGG_CACHE_BYTES.sub(*self.reported_bytes.get_mut() as i64);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn test_fixed_width() {
+        // A zero width would divide by zero when splitting the window into slices.
+        for (width, expected) in [
+            (None, None),
+            (Some(Duration::from_secs(900)), Some(900_000_000_000)),
+            (Some(Duration::ZERO), None),
+            (Some(Duration::MAX), None),
+        ] {
+            let options = QueryOptions {
+                experimental_slice_agg_cache_slice_width: width,
+                ..Default::default()
+            };
+            assert_eq!(
+                expected,
+                SliceCacheStore::new(&options).fixed_width,
+                "{width:?}"
+            );
+        }
+    }
+}
