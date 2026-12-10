@@ -58,8 +58,8 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 - **DDL**: `service/procedure.rs` (`ddl`) is leader-only and hands off to
   `common-meta`'s `DdlManager`, executed via `common-procedure`.
 - **Region migration**: `procedure/region_migration/manager.rs` plus per-step
-  files; triggered by failover or an explicit command. Submissions wait for procedure
-  recovery so recovered migrations reclaim their tracker slots first. Single-region submissions
+  files; triggered by failover or an explicit command. New submissions return `RetryLater`
+  until procedure recovery finishes, so recovered migrations reclaim their tracker slots first. Single-region submissions
   dispatch source followers through the optional `RegionFollowerMigrationProcedureFactory` trait; without
   a factory they return no procedure. Drain skips followers unless a factory is installed.
   With a factory, it batches both roles and excludes existing peers when choosing destinations.

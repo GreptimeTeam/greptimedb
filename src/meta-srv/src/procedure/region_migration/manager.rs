@@ -1240,19 +1240,25 @@ mod test {
         assert!(!procedure_manager.is_ready());
 
         // Recovered procedures reclaim their regions in the tracker, so no new
-        // submission may take a region before recovery completes.
-        assert_matches!(
-            manager
-                .submit_procedure(ProcedureContext::default(), task.clone())
-                .await,
-            Err(error::Error::RetryLater { .. })
-        );
-        assert_matches!(
-            manager
-                .submit_region_migration_task(task.clone().into())
-                .await,
-            Err(error::Error::RetryLater { .. })
-        );
+        // submission may take a region before recovery completes. Equal peers fail
+        // validation only after the region is taken, so `RetryLater` shows the
+        // submission is rejected before that.
+        let mut invalid = task.clone();
+        invalid.to_peer = invalid.from_peer.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_matches!(
+                manager
+                    .submit_procedure(ProcedureContext::default(), invalid.clone())
+                    .await,
+                Err(error::Error::RetryLater { .. })
+            );
+            assert_matches!(
+                manager.submit_region_migration_task(invalid.into()).await,
+                Err(error::Error::RetryLater { .. })
+            );
+        })
+        .await
+        .expect("submissions during recovery should be rejected without waiting");
         assert!(!manager.tracker.contains(region_id));
 
         gate.release.notify_one();
