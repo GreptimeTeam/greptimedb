@@ -585,10 +585,6 @@ impl FulltextIndexApplier {
     /// An `OR` group is distributed into CNF. A branch of several probes needs all of
     /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
     /// probe of every branch, which the bloom filter applier reads as a disjunction.
-    ///
-    /// At most [`MAX_TOTAL_PROBES`] probes survive. The conjunctive probes of `terms` and
-    /// `likes` are taken first, then the `OR` groups in request order while they fit, so a
-    /// request loses trailing groups instead of its conjunctive probes.
     fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
@@ -613,18 +609,9 @@ impl FulltextIndexApplier {
 
         // Predicates are conjoined, so a probe set repeated across them is redundant.
         let mut lists = HashSet::new();
-        // Conjunctive probes are never dropped: each one prunes on its own, and only terms of
-        // over a thousand tokens reach the cap alone. They are counted first and can exceed
-        // the cap on their own, which then leaves no room for any group.
-        let mut total_probes = 0usize;
         for probe in term_probes.chain(like_probes) {
-            if lists.insert(iter::once(probe).collect::<BTreeSet<_>>()) {
-                total_probes += 1;
-            }
+            lists.insert(iter::once(probe).collect::<BTreeSet<_>>());
         }
-        // Clauses per group, kept apart until the cap admits or rejects a whole group.
-        let mut group_clauses: Vec<BTreeSet<BTreeSet<Vec<u8>>>> =
-            Vec::with_capacity(request.or_groups.len());
         'groups: for group in &request.or_groups {
             if group.is_empty() {
                 continue;
@@ -662,7 +649,7 @@ impl FulltextIndexApplier {
                     let longest = branch.iter().max_by_key(|probe| probe.len()).unwrap();
                     clause.insert(longest.clone());
                 }
-                group_clauses.push(iter::once(clause).collect());
+                lists.insert(clause);
                 continue;
             }
 
@@ -684,23 +671,7 @@ impl FulltextIndexApplier {
                 }
                 clauses = expanded;
             }
-            group_clauses.push(clauses.into_iter().collect());
-        }
-
-        for clauses in group_clauses {
-            let probes = clauses
-                .iter()
-                .filter(|clause| !lists.contains(*clause))
-                .map(BTreeSet::len)
-                .sum::<usize>();
-            if total_probes + probes > MAX_TOTAL_PROBES {
-                // Whole groups only. Keeping a subset of the clauses stays sound but spends
-                // the cap on uneven pruning, and cutting probes out of a clause would prune
-                // row groups that do match.
-                continue;
-            }
             lists.extend(clauses);
-            total_probes += probes;
         }
 
         lists
@@ -715,19 +686,6 @@ impl FulltextIndexApplier {
 /// A group with more combinations falls back to a single clause, which weakens
 /// pruning but stays sound.
 const MAX_OR_GROUP_CLAUSES: usize = 64;
-
-/// Upper bound on the probes one request may contribute, over all its conjunctive
-/// terms and `OR` groups.
-///
-/// Pruning is per searched row group, and one probe costs one bloom filter lookup in
-/// each of them, so a request costs about `probes × row groups × indexed columns` per
-/// SST and repeats that for every file it prunes. At 1024 probes a file with a hundred
-/// row groups does ~10^5 lookups per column: cheap next to reading its filters, while a
-/// further probe only spends work on row groups that such a conjunction has already
-/// pruned to almost nothing. Real queries stay far below it, since a term yields one
-/// probe per token and one `OR` group up to [`MAX_OR_GROUP_CLAUSES`] clauses, i.e. 1024
-/// probes take sixteen capped groups or hundreds of tokens.
-const MAX_TOTAL_PROBES: usize = 1024;
 
 /// The source of the index.
 #[derive(Clone)]
@@ -1430,102 +1388,6 @@ mod tests {
         assert_eq!(lists.len(), MAX_OR_GROUP_CLAUSES);
         assert!(lists.iter().all(|list| list.len() == 2));
         assert!(lists.contains(&BTreeSet::from([b"c3".to_vec(), b"d7".to_vec()])));
-    }
-
-    /// Returns one `OR` group whose single CNF clause holds `probes` distinct probes.
-    fn single_clause_group(prefix: &str, probes: usize) -> Vec<OrBranch> {
-        (0..probes)
-            .map(|i| term_branch(&format!("{prefix}t{i}"), false))
-            .collect()
-    }
-
-    #[test]
-    fn test_request_to_predicates_keeps_groups_under_total_probe_cap() {
-        let request = FulltextRequest {
-            or_groups: vec![
-                single_clause_group("a", MAX_TOTAL_PROBES - 2),
-                single_clause_group("b", 1),
-            ],
-            ..Default::default()
-        };
-        let lists = predicate_lists(&request, &test_config(false));
-        assert_eq!(lists.len(), 2);
-        assert_eq!(
-            lists.iter().map(BTreeSet::len).sum::<usize>(),
-            MAX_TOTAL_PROBES - 1
-        );
-    }
-
-    #[test]
-    fn test_request_to_predicates_drops_groups_over_total_probe_cap() {
-        // Two term probes plus the first group reach the cap, so the second group is
-        // dropped while the conjunctive terms stay.
-        let request = FulltextRequest {
-            terms: vec![FulltextTerm {
-                col_lowered: false,
-                term: "alpha beta".into(),
-            }],
-            or_groups: vec![
-                single_clause_group("a", MAX_TOTAL_PROBES - 2),
-                single_clause_group("b", 1),
-            ],
-            ..Default::default()
-        };
-        let lists = predicate_lists(&request, &test_config(false));
-        assert_eq!(lists.len(), 3);
-        assert!(lists.contains(&BTreeSet::from([b"alpha".to_vec()])));
-        assert!(lists.contains(&BTreeSet::from([b"beta".to_vec()])));
-        assert!(lists.iter().all(|list| !list.contains(&b"bt0".to_vec())));
-        assert_eq!(
-            lists.iter().map(BTreeSet::len).sum::<usize>(),
-            MAX_TOTAL_PROBES
-        );
-
-        // A group that fits after a dropped one is still kept.
-        let request = FulltextRequest {
-            or_groups: vec![
-                single_clause_group("a", MAX_TOTAL_PROBES - 4),
-                single_clause_group("b", 8),
-                single_clause_group("c", 4),
-            ],
-            ..Default::default()
-        };
-        let lists = predicate_lists(&request, &test_config(false));
-        let mut sizes = lists.iter().map(BTreeSet::len).collect::<Vec<_>>();
-        sizes.sort_unstable();
-        assert_eq!(sizes, vec![4, MAX_TOTAL_PROBES - 4]);
-    }
-
-    #[test]
-    fn test_request_to_predicates_drops_multi_branch_group_whole() {
-        // The last group expands to four clauses of two probes, which does not fit, so it
-        // is dropped whole even though one of its clauses alone would have fit.
-        let multi_branch = || vec![term_branch("bt0 bt1", false), term_branch("ct0 ct1", false)];
-        let request = FulltextRequest {
-            or_groups: vec![
-                single_clause_group("a", MAX_TOTAL_PROBES - 5),
-                multi_branch(),
-            ],
-            ..Default::default()
-        };
-        let lists = predicate_lists(&request, &test_config(false));
-        assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].len(), MAX_TOTAL_PROBES - 5);
-
-        // With room for its remaining clauses the whole group survives.
-        let request = FulltextRequest {
-            or_groups: vec![
-                single_clause_group("a", MAX_TOTAL_PROBES - 10),
-                multi_branch(),
-            ],
-            ..Default::default()
-        };
-        let lists = predicate_lists(&request, &test_config(false));
-        assert_eq!(lists.len(), 5);
-        assert_eq!(
-            lists.iter().map(BTreeSet::len).sum::<usize>(),
-            MAX_TOTAL_PROBES - 2
-        );
     }
 
     #[test]
