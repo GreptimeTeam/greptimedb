@@ -693,9 +693,21 @@ pub trait PreparedSeriesSource: Send + Sync {
 }
 
 /// Opaque identity of the rows a scan reads in a time range. See
-/// [RegionScanner::time_range_fingerprint].
+/// [RegionScanner::time_range_fingerprints].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TimeRangeFingerprint(Vec<u8>);
+
+/// What a scanner can tell about the rows it reads in a time range. See
+/// [RegionScanner::time_range_fingerprints].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeRangeRows {
+    /// The scanner cannot vouch for the rows.
+    Unknown,
+    /// The scanner reads no rows.
+    Empty,
+    /// The identity of the rows the scanner reads.
+    Fingerprint(TimeRangeFingerprint),
+}
 
 impl TimeRangeFingerprint {
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -840,26 +852,27 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// Check if there is any predicate exclude region partition exprs that may be executed in this scanner.
     fn has_predicate_without_region(&self) -> bool;
 
-    /// Returns the identity of the rows this scanner reads in `[start, end)` of the time
-    /// index, or `None` if it cannot vouch for them.
+    /// Returns what this scanner reads in each `[start, end)` of the time index in
+    /// `ranges`, which must be sorted and disjoint.
     ///
     /// Two scanners built from the same request return equal fingerprints for a range
-    /// only if they read the same rows in it. The fingerprint describes the data the
-    /// scanner was built on, not the region's current state, so states computed by this
-    /// scan always match the fingerprint it reports. A scanner therefore returns `None` for
-    /// a range that its memtable reads can add rows to, including rows written while it
-    /// runs, and for every range once [RegionScanner::prepare] has replaced its ranges
-    /// with anything other than a regrouping of the ranges it was built with.
+    /// only if they read the same rows in it. A fingerprint describes the data the scanner
+    /// was built on, not the region's current state, so states computed by this scan
+    /// always match the fingerprint it reports. A scanner therefore returns
+    /// [TimeRangeRows::Unknown] for a range that its memtable reads can add rows to,
+    /// including rows written while it runs, and for every range once
+    /// [RegionScanner::prepare] has replaced its ranges with anything other than a
+    /// regrouping of the ranges it was built with. [TimeRangeRows::Empty] holds under the
+    /// same conditions.
     ///
-    /// The fingerprint does not cover dynamic filters added after the scanner is built,
-    /// which can prune what it reads. Callers that reuse states computed from the rows
-    /// must not do so for a scanner with dynamic filters.
-    fn time_range_fingerprint(
+    /// The result does not cover dynamic filters added after the scanner is built, which
+    /// can prune what it reads. Callers that reuse states computed from the rows must not
+    /// do so for a scanner with dynamic filters.
+    fn time_range_fingerprints(
         &self,
-        _start: common_time::Timestamp,
-        _end: common_time::Timestamp,
-    ) -> Option<TimeRangeFingerprint> {
-        None
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<TimeRangeRows> {
+        vec![TimeRangeRows::Unknown; ranges.len()]
     }
 
     /// Add the given dynamic filter expressions to the predicate of the scanner.

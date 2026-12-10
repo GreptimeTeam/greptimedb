@@ -233,15 +233,19 @@ async fn explain_cached(instance: &Arc<Instance>, sql: &str) -> String {
     explain
 }
 
-/// Returns the sum of `slice_hits` over the plans of an `EXPLAIN ANALYZE`, or `None` if
-/// no plan was rewritten.
 fn slice_hits(explain: &str) -> Option<usize> {
+    slice_metric(explain, "slice_hits")
+}
+
+/// Returns the sum of a slice metric over the plans of an `EXPLAIN ANALYZE`, or `None` if
+/// no plan was rewritten.
+fn slice_metric(explain: &str, name: &str) -> Option<usize> {
     if !explain.contains("SliceAggExec") {
         return None;
     }
     Some(
         explain
-            .match_indices("slice_hits: ")
+            .match_indices(&format!("{name}: "))
             .map(|(i, m)| {
                 explain[i + m.len()..]
                     .chars()
@@ -312,6 +316,22 @@ async fn test_slice_agg_cache_matches_uncached_results() {
                 "`{sql}`: {explain}"
             );
         }
+    }
+
+    // In a window mostly without rows, only the slices with rows are looked up and cached;
+    // the others stay in the scan.
+    {
+        let (start, end) = (BASE_MS - 10 * 24 * HOUR_MS, BASE_MS + 10 * 24 * HOUR_MS);
+        compare_window(&instance, start, end, "sparse").await;
+        let (sql, _) = queries(start, end)
+            .into_iter()
+            .find(|(_, plan)| *plan == Plan::Bucket)
+            .unwrap();
+        let explain = explain_cached(&instance, &sql).await;
+        let hits = slice_hits(&explain).unwrap();
+        let empty = slice_metric(&explain, "slice_empty").unwrap();
+        assert!(hits > 0 && empty > hits, "`{sql}`: {explain}");
+        compare_window(&instance, start, end, "sparse, cached").await;
     }
 
     let range = format!("ts >= {start}::TIMESTAMP(3) AND ts < {end}::TIMESTAMP(3)");

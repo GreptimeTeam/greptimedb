@@ -19,7 +19,7 @@
 //! A slice is served from the cache when the scanner reports the same
 //! [TimeRangeFingerprint](store_api::region_engine::TimeRangeFingerprint) for it as the cached entry, and is pruned from the scan. The
 //! other slices are computed by the same scan and cached once every partition has
-//! finished. All states therefore come from the data the scanner was built on. The final
+//! finished, except those the scanner reports to have no rows. All states therefore come from the data the scanner was built on. The final
 //! aggregation merges states regardless of how rows were split, so the result does not
 //! change.
 

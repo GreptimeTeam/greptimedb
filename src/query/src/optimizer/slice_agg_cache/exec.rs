@@ -44,6 +44,7 @@ use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use futures::StreamExt;
+use store_api::region_engine::TimeRangeRows;
 use table::table::scan::RegionScanExec;
 
 use crate::metrics::SLICE_AGG_CACHE_SLICES_TOTAL;
@@ -137,6 +138,8 @@ struct SliceLookup {
     pending: HashMap<i64, (SliceKey, FingerprintDigest)>,
     /// Pending slices whose cached entry has another fingerprint.
     stale: usize,
+    /// Slices the scanner reads no rows in, which are scanned but not cached.
+    empty: usize,
     /// Ranges to scan, with adjacent slices merged.
     misses: Vec<(i64, i64)>,
 }
@@ -439,11 +442,22 @@ impl SliceAggExec {
     }
 
     /// Looks each slice up in the cache against the fingerprint the scanner gives it.
-    /// Each fingerprint walks the files and ranges of the scan, so the lookup costs
-    /// slices × files comparisons, with slices capped at `MAX_SLICES`.
+    /// A slice the scanner reads no rows in is left to the scan, which costs nothing
+    /// there; caching it would cost a lookup on every run.
     fn look_up_slices(&self, scan: &RegionScanExec) -> SliceLookup {
         let mut lookup = SliceLookup::default();
-        for &(lo, hi) in &self.slices {
+        let bounds: Vec<_> = self
+            .slices
+            .iter()
+            .map(|&(lo, hi)| {
+                (
+                    Timestamp::new(lo, self.ts_unit),
+                    Timestamp::new(hi, self.ts_unit),
+                )
+            })
+            .collect();
+        let rows = scan.time_range_fingerprints(&bounds);
+        for (&(lo, hi), rows) in self.slices.iter().zip(rows) {
             let start = lo.div_euclid(self.width) * self.width;
             let key = SliceKey {
                 plan: self.identity,
@@ -452,15 +466,15 @@ impl SliceAggExec {
             };
             // A slice the window cuts short gets other bounds once the window slides, so
             // caching it would only hold memory until the idle timeout.
-            let fingerprint = if hi - lo == self.width {
-                scan.time_range_fingerprint(
-                    Timestamp::new(lo, self.ts_unit),
-                    Timestamp::new(hi, self.ts_unit),
-                )
-                .as_ref()
-                .map(fingerprint_digest)
-            } else {
-                None
+            let fingerprint = match rows {
+                TimeRangeRows::Fingerprint(fingerprint) if hi - lo == self.width => {
+                    Some(fingerprint_digest(&fingerprint))
+                }
+                TimeRangeRows::Empty => {
+                    lookup.empty += 1;
+                    None
+                }
+                _ => None,
             };
             if let Some(fingerprint) = fingerprint {
                 if let Some(entry) = self.store.entries.get(&key) {
@@ -517,9 +531,11 @@ impl SliceAggExec {
     fn record_slice_metrics(&self, lookup: &SliceLookup) {
         // `uncacheable` slices are cut short by the window or have no fingerprint, `stale`
         // ones a cached entry whose fingerprint differs, and `absent` ones no entry.
-        let uncacheable = self.slices.len() - lookup.hit_slices.len() - lookup.pending.len();
+        let uncacheable =
+            self.slices.len() - lookup.hit_slices.len() - lookup.pending.len() - lookup.empty;
         for (name, result, count) in [
             ("slice_hits", "hit", lookup.hit_slices.len()),
+            ("slice_empty", "empty", lookup.empty),
             ("slice_stale", "stale", lookup.stale),
             (
                 "slice_absent",
