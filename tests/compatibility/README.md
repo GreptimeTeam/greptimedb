@@ -66,6 +66,14 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned `FlightDescriptor::cmd` request (`LogicalExprNode` predicates + Arrow IPC column
+bindings) and `FlightInfo::app_metadata` response payloads:
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
 ## Region option fixtures
 
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's

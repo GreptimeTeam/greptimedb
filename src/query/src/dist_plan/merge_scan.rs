@@ -542,6 +542,8 @@ pub struct MergeScanExec {
     captured_remote_dyn_filters: Arc<Mutex<[Vec<CapturedDynFilter>; 2]>>,
     target_partition: usize,
     enable_per_region_metrics: bool,
+    /// Conservative summed upper bounds across all selected `regions` resolved at planning time.
+    resolved_scan_bounds: Option<store_api::region_engine::RegionScanBounds>,
 }
 
 impl std::fmt::Debug for MergeScanExec {
@@ -630,7 +632,22 @@ impl MergeScanExec {
             captured_remote_dyn_filters: Arc::default(),
             target_partition,
             enable_per_region_metrics,
+            resolved_scan_bounds: None,
         })
+    }
+
+    /// Attaches planning-time summed region scan upper bounds resolved for this occurrence.
+    pub fn with_resolved_scan_bounds(
+        mut self,
+        bounds: Option<store_api::region_engine::RegionScanBounds>,
+    ) -> Self {
+        self.resolved_scan_bounds = bounds;
+        self
+    }
+
+    /// Returns the planning-time summed region scan upper bounds resolved for this occurrence.
+    pub fn resolved_scan_bounds(&self) -> Option<store_api::region_engine::RegionScanBounds> {
+        self.resolved_scan_bounds
     }
 
     /// Redeclares only a direct raw source when its selected regions may split a key.

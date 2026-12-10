@@ -1608,7 +1608,7 @@ pub struct ExpectedScanColumn {
 }
 
 /// Conservative upper bounds over non-disjoint sources in a region's current read view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionScanBounds {
     /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
     pub max_rows: u64,
@@ -1617,7 +1617,7 @@ pub struct RegionScanBounds {
 }
 
 /// Outcome of a bounded memory-only scan-bound inspection on one region.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionScanBoundsOutcome {
     /// Conservative upper bounds when all covered sources are bounded within the budget.
     pub bounds: Option<RegionScanBounds>,
