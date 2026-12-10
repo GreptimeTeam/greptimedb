@@ -190,6 +190,7 @@ impl CompactionTask {
         let (applied, receiver) = oneshot::channel();
         let notify = CompactionUnitNotification::Finished {
             plan_id: self.execution.plan_id(),
+            remote: location == "remote",
             result: result.map_err(Arc::new),
             applied,
         };
@@ -271,6 +272,7 @@ mod tests {
                     plan_id,
                     result,
                     applied,
+                    ..
                 }),
             ..
         } = request.request

@@ -21,7 +21,11 @@ use store_api::storage::RegionId;
 use crate::compaction::{CompactionPickFinished, CompactionTransition};
 use crate::config::IndexBuildMode;
 use crate::error::{RegionNotFoundSnafu, StaleCompactionExecutionSnafu};
-use crate::metrics::COMPACTION_REQUEST_COUNT;
+use crate::manifest::action::RegionEdit;
+use crate::metrics::{
+    COMPACTION_REQUEST_COUNT, REMOTE_COMPACTION_L0_INPUT_BYTES, REMOTE_COMPACTION_L0_INPUT_FILES,
+    REMOTE_COMPACTION_L0_INPUT_ROWS,
+};
 use crate::region::MitoRegionRef;
 use crate::request::{
     BuildIndexRequest, CompactionFailed, CompactionFinished, CompactionUnitNotification, OnFailure,
@@ -30,6 +34,21 @@ use crate::request::{
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_rebuild_index::needs_background_indexes;
+
+/// Counts L0 backlog retired by this published edit, including expired inputs.
+fn record_remote_l0_inputs(edit: &RegionEdit) {
+    let mut files = 0;
+    let mut rows = 0u64;
+    let mut bytes = 0u64;
+    for input in edit.files_to_remove.iter().filter(|input| input.level == 0) {
+        files += 1;
+        rows = rows.saturating_add(input.num_rows);
+        bytes = bytes.saturating_add(input.file_size);
+    }
+    REMOTE_COMPACTION_L0_INPUT_FILES.inc_by(files);
+    REMOTE_COMPACTION_L0_INPUT_ROWS.inc_by(rows);
+    REMOTE_COMPACTION_L0_INPUT_BYTES.inc_by(bytes);
+}
 
 fn made_progress(files_to_add: usize, files_to_remove: usize) -> bool {
     files_to_add > 0 || files_to_remove > files_to_add
@@ -47,6 +66,7 @@ impl<S> RegionWorkerLoop<S> {
         match notify {
             CompactionUnitNotification::Finished {
                 plan_id,
+                remote,
                 result,
                 applied,
             } => {
@@ -62,6 +82,9 @@ impl<S> RegionWorkerLoop<S> {
                         let progress =
                             made_progress(edit.files_to_add.len(), edit.files_to_remove.len());
                         self.apply_published_edit(&region, edit.clone(), &[]).await;
+                        if remote {
+                            record_remote_l0_inputs(&edit);
+                        }
                         self.listener.on_compaction_unit_applied(region_id, plan_id);
                         self.compaction_scheduler.on_unit_finished(
                             region_id,
@@ -229,6 +252,8 @@ impl<S> RegionWorkerLoop<S> {
 
         self.apply_published_edit(&region, request.edit.clone(), &[])
             .await;
+
+        record_remote_l0_inputs(&request.edit);
 
         let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add)
             .into_iter()

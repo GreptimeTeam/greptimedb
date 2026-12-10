@@ -1459,6 +1459,7 @@ pub(crate) enum CompactionUnitNotification {
     /// A persisted edit or error awaits worker apply or failure acknowledgement.
     Finished {
         plan_id: u64,
+        remote: bool,
         result: std::result::Result<RegionEdit, Arc<Error>>,
         applied: tokio::sync::oneshot::Sender<()>,
     },
