@@ -122,10 +122,11 @@ impl PhysicalRegionState {
 /// Internal states of metric engine
 #[derive(Default)]
 pub(crate) struct MetricEngineState {
-    /// Physical regions states. Its size is tracked by [`PHYSICAL_REGION_COUNT`].
+    /// States of the opened physical regions, counted by [`PHYSICAL_REGION_COUNT`] as they are
+    /// added and removed.
     physical_regions: HashMap<RegionId, PhysicalRegionState>,
-    /// Mapping from logical region id to physical region id. Its size is tracked by
-    /// [`LOGICAL_REGION_COUNT`].
+    /// Mapping from opened logical region id to physical region id, counted by
+    /// [`LOGICAL_REGION_COUNT`] as they are added and removed.
     logical_regions: HashMap<RegionId, RegionId>,
     /// Cache for the column metadata of logical regions.
     /// The column order is the same with the order in the metadata, which is
