@@ -1732,13 +1732,14 @@ mod tests {
         FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ranges);
         assert_eq!(ranges.len(), 4);
 
+        // A new read-ahead keeps one row group ahead, so a scan that stops early
+        // wastes at most one row group.
         let mut read_ahead = ReadAhead::default();
-        for (key, range) in ranges.iter().enumerate().skip(2) {
-            assert!(read_ahead.try_load(key as u64, range));
-        }
+        assert!(read_ahead.try_load(2, &ranges[2]));
+        assert!(!read_ahead.try_load(3, &ranges[3]));
         read_ahead.wait().await;
 
-        // Row groups read ahead are served from the page cache; the first one is not.
+        // The row group read ahead is served from the page cache; the others are not.
         for (i, range) in ranges.iter().enumerate() {
             let fetch_metrics = ParquetFetchMetrics::default();
             let mut reader = range
@@ -1748,7 +1749,7 @@ mod tests {
                 .unwrap();
             while reader.next_batch().await.unwrap().is_some() {}
             let data = fetch_metrics.data.lock().unwrap();
-            assert_eq!(data.pages_to_fetch_store == 0, i >= 2, "row group {i}");
+            assert_eq!(data.pages_to_fetch_store == 0, i == 2, "row group {i}");
         }
     }
 
