@@ -346,12 +346,12 @@ with_metric_engine = true
 prom_validation_mode = "strict"
 ## Whether to store exemplars received via Prometheus Remote Write (v1 and v2, over HTTP and PostgreSQL COPY).
 ## Exemplar persistence also requires metric-engine ingestion (`with_metric_engine = true`).
-## When disabled, incoming exemplars are skipped and counted in `greptime_servers_exemplars_dropped_total`,
-## while previously stored exemplars remain queryable via `query_exemplars`.
-## For Remote Write v2 compatibility with v1.3.2, requests still return HTTP success with
-## `X-Prometheus-Remote-Write-Exemplars-Written: 0` when storage is disabled: Prometheus counts
-## unacknowledged exemplars in mixed batches as failures and logs an error, and treats an all-zero
-## response to an exemplar-only batch as a non-retryable failure.
+## When disabled, Remote Write skips incoming exemplars without parsing their contents and
+## counts them in `greptime_servers_exemplars_dropped_total`.
+## Remote Write v2 HTTP success responses report the request's discarded exemplar count in
+## `X-Prometheus-Remote-Write-Exemplars-Written`, so Prometheus treats those exemplars
+## as acknowledged.
+## Previously stored exemplars remain queryable via `query_exemplars`.
 store_exemplars = false
 
 

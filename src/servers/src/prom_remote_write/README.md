@@ -46,11 +46,10 @@ existing logical metric tables.
 Exemplar persistence is disabled by default and requires both
 `prom_store.store_exemplars = true` and metric-engine ingestion
 (`prom_store.with_metric_engine = true`) with logical metric-engine source
-tables. When `prom_store.store_exemplars` is disabled, v1 checks each exemplar
-field's wire type and length before skipping its contents. Remote Write v2
-validates the embedded exemplar message during conversion. Both versions count
-skipped exemplars in `greptime_servers_exemplars_dropped_total`. Previously
-stored exemplars remain queryable via `query_exemplars`.
+tables. When storage is disabled, v1 and v2 check each exemplar field's wire
+type and length, then skip its contents without parsing the embedded message.
+Both count skipped exemplars in `greptime_servers_exemplars_dropped_total`.
+Previously stored exemplars remain queryable via `query_exemplars`.
 
 Exemplars are stored in the target database's `greptime_metrics_exemplars` table using
 ordinary Mito storage with sparse primary keys and append mode. Remote Write v1
@@ -75,13 +74,18 @@ Each histogram row stores one Struct field named
 - original Prometheus labels as Greptime tags.
 
 The v2 response reports sample, histogram, and exemplar counts in Prometheus
-remote-write headers. Exemplar counts reflect confirmed storage writes, including
-partial writes on error. Invalid exemplar observations are dropped during
-conversion and excluded from the exemplar count.
+remote-write headers. With exemplar storage enabled, exemplar counts reflect
+confirmed storage writes, including partial writes on error. Conversion drops
+invalid exemplar observations and excludes them from the count.
 
-When `prom_store.store_exemplars` is disabled, v2 still returns HTTP success
-(`204 No Content`, or `202 Accepted` when async batching accepts rows) with
-`X-Prometheus-Remote-Write-Exemplars-Written: 0`. For a mixed batch, Prometheus
-counts the unacknowledged exemplars as failures and logs an error. For an
-exemplar-only batch, Prometheus treats the all-zero response as a non-retryable
-failure.
+With exemplar storage disabled, a v2 HTTP success response (`204 No Content`, or
+`202 Accepted` when async batching accepts rows) reports the request's discarded
+exemplar count in `X-Prometheus-Remote-Write-Exemplars-Written`. Prometheus thus
+treats both mixed and exemplar-only batches as successful. The count includes
+entries with malformed contents because the decoder skips the embedded message
+without validating it. To monitor v2 drops, use
+`greptime_servers_exemplars_dropped_total{protocol="prometheus_v2"}`.
+
+Only HTTP success responses acknowledge discarded exemplars. Error responses
+report only exemplars actually written, and PostgreSQL `COPY FROM STDIN` row
+counts exclude discarded exemplars.
