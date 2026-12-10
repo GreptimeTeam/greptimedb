@@ -50,7 +50,6 @@ use table::table_name::TableName;
 
 use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
-use crate::dist_plan::materialize::MaterializeLogicalPlan;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan};
@@ -196,17 +195,6 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 None,
             )?));
         }
-        // The local stage of a broadcast merge: the build side is evaluated once by this
-        // node, and the merge stage owns it as its only child.
-        if node.as_any().is::<MaterializeLogicalPlan>() {
-            let build = physical_inputs.first().cloned().ok_or_else(|| {
-                DataFusionError::Internal(
-                    "Expect Materialize to have exactly one physical input".to_string(),
-                )
-            })?;
-            return Ok(Some(Arc::new(MaterializeExec::new(build)) as _));
-        }
-
         // A broadcast merge stage is a `MergeScanExec` over the unmodified `remote_input`
         // template: the merge stage itself binds the materialized batches into the data
         // slot at execution time, encodes the bound join once and ships it to the regions.
@@ -244,26 +232,14 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .get_extension()
                 .unwrap_or_else(QueryContext::arc);
 
-            // The `Materialize` logical child is planned before this node, so the build side
-            // is evaluated by exactly one `MaterializeExec`.
-            let materialize = match physical_inputs.first() {
-                Some(input) => input
-                    .downcast_ref::<MaterializeExec>()
-                    .map(|exec| Arc::new(exec.clone()))
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(format!(
-                            "Expect the input of a materialized broadcast join to be a MaterializeExec, found {}",
-                            input.name()
-                        ))
-                    })?,
-                // The physical planner plans `inputs()` as the children unconditionally, and
-                // `inputs()` of this node is the single build child.
-                None => {
-                    return Err(DataFusionError::Internal(
-                        "MaterializeBroadcastJoin expects one physical input".to_string(),
-                    ));
-                }
-            };
+            // The build side is the only child of the stage, and this node is the only one that
+            // evaluates it: the stage runs the planned build side exactly once.
+            let build = physical_inputs.first().cloned().ok_or_else(|| {
+                DataFusionError::Internal(
+                    "MaterializeBroadcastJoin expects one physical input".to_string(),
+                )
+            })?;
+            let materialize = Arc::new(MaterializeExec::new(build));
 
             let merge_scan_plan = MergeScanExec::new(
                 session_state,
@@ -305,8 +281,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
         let optimized_plan = input_plan;
         let direct_raw = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>());
-        let routing_plan = input_plan;
-        let Some(table_name) = Self::extract_full_table_name(routing_plan)? else {
+        let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
             if direct_raw {
                 return Err(DataFusionError::Plan(
                     "raw series source has no region route table".into(),
@@ -316,7 +291,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
             return fallback(optimized_plan).await;
         };
 
-        let (regions, series_disjoint) = match self.get_regions(&table_name, routing_plan).await {
+        let (regions, series_disjoint) = match self.get_regions(&table_name, input_plan).await {
             Ok(regions) => regions,
             Err(error) if direct_raw => {
                 return Err(error);
@@ -960,9 +935,7 @@ mod tests {
     use datafusion_expr::JoinType;
 
     use super::{DistExtensionPlanner, physical_regions_disjoint};
-    use crate::dist_plan::{
-        MaterializeBroadcastJoin, MaterializeLogicalPlan, MaterializedInput, MergeScanExec,
-    };
+    use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput, MergeScanExec};
     use crate::region_query::{RegionQueryHandler, RegionQueryTarget};
 
     const LOGICAL_TABLE_ID: u32 = 1024;
@@ -1727,11 +1700,7 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let node = MaterializeBroadcastJoin::new(
-            template,
-            MaterializeLogicalPlan::new(build).into_logical_plan(),
-            routing_plan,
-        );
+        let node = MaterializeBroadcastJoin::new(template, build, routing_plan);
 
         // The stage keeps the whole route: planning it on the fragment would drop the rows of the
         // regions the shell's predicate excludes.

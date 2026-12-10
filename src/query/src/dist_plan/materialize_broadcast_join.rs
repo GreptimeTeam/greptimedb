@@ -23,15 +23,15 @@
 //!   MaterializedInput rows=0
 //!   <probe fragment>
 //! ]]
-//!   Materialize(build)
+//!   <build input>
 //! ```
 //!
 //! - `remote_input` is the join template the regions run: its left input is a
 //!   [`MaterializedInput`] data slot, its right input is the probe fragment. The probe
 //!   fragment is the only table scan of `remote_input`.
-//! - `build_input` is the local child: a [`MaterializeLogicalPlan`] over the build side.
-//!   The frontend plans and executes it, binds the produced batches into the data slot,
-//!   and ships the plan with the data to the regions.
+//! - `build_input` is the local child: the build side itself. The broadcast planner wraps it in
+//!   a [`MaterializeExec`](crate::dist_plan::MaterializeExec) the frontend executes, binds the
+//!   produced batches into the data slot, and ships the plan with the data to the regions.
 //! - `probe_routing` is the plan the merge stage routes and prunes its regions with: the probe
 //!   side's own merge scan input, i.e. what an ordinary `MergeScan` of that side routes on. The
 //!   fragment may carry a shell (a filter above a renamed partition column, for instance) whose
@@ -57,10 +57,8 @@ pub struct MaterializeBroadcastJoin {
     ///
     /// [`MaterializedInput`]: crate::dist_plan::MaterializedInput
     remote_input: LogicalPlan,
-    /// The local child: the [`Materialize`] stage over the build side. The frontend plans
-    /// and executes it, which is why it is the only input visible to plan traversal.
-    ///
-    /// [`Materialize`]: crate::dist_plan::MaterializeLogicalPlan
+    /// The local child: the build side. The frontend plans and executes it, which is why it is
+    /// the only input visible to plan traversal.
     build_input: LogicalPlan,
     /// The plan the merge stage routes and prunes its regions with: the probe side's merge scan
     /// input. The fragment stays what the regions run; this plan selects them.
@@ -101,8 +99,8 @@ impl UserDefinedLogicalNodeCore for MaterializeBroadcastJoin {
         Self::name()
     }
 
-    /// Only the local materialization of the build side is visible: the remote join
-    /// template is hidden, like the remote input of a `MergeScan`.
+    /// Only the build side, evaluated by the frontend, is visible: the remote join template is
+    /// hidden, like the remote input of a `MergeScan`.
     fn inputs(&self) -> Vec<&LogicalPlan> {
         vec![self.build_input()]
     }
@@ -127,11 +125,13 @@ impl UserDefinedLogicalNodeCore for MaterializeBroadcastJoin {
     fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
         let mut inputs = inputs.into_iter();
         let Some(build_input) = inputs.next() else {
-            return Ok(self.clone());
+            return Err(datafusion_common::DataFusionError::Internal(
+                "Expect MaterializeBroadcastJoin to have exactly one input".to_string(),
+            ));
         };
         if inputs.next().is_some() {
             return Err(datafusion_common::DataFusionError::Internal(
-                "Expect MaterializeBroadcastJoin to have at most one input".to_string(),
+                "Expect MaterializeBroadcastJoin to have exactly one input".to_string(),
             ));
         }
         Ok(Self {
@@ -143,9 +143,9 @@ impl UserDefinedLogicalNodeCore for MaterializeBroadcastJoin {
 
 impl MaterializeBroadcastJoin {
     /// Creates a broadcast merge stage. `remote_input` runs in the regions and starts with
-    /// a [`MaterializedInput`] data slot on its left; `build_input` is the local
-    /// `Materialize` stage over the build side, and `probe_routing` is the probe side's merge
-    /// scan input, i.e. the plan that routes and prunes the regions.
+    /// a [`MaterializedInput`] data slot on its left; `build_input` is the build side, planned
+    /// and executed by the frontend, and `probe_routing` is the probe side's merge scan input,
+    /// i.e. the plan that routes and prunes the regions.
     ///
     /// [`MaterializedInput`]: crate::dist_plan::MaterializedInput
     pub fn new(
@@ -177,7 +177,7 @@ impl MaterializeBroadcastJoin {
         &self.remote_input
     }
 
-    /// The local child, i.e. the `Materialize` stage over the build side.
+    /// The local child, i.e. the build side the frontend materializes.
     pub fn build_input(&self) -> &LogicalPlan {
         &self.build_input
     }
@@ -244,5 +244,35 @@ mod tests {
             .with_exprs_and_inputs(vec![], vec![literal_plan("rebuilt")])
             .unwrap();
         assert_eq!(&routing, rebuilt.probe_routing());
+    }
+
+    /// The build side is the only input of the stage: plan traversal plans and evaluates it, so a
+    /// rebuild replaces it, while the remote template and the routing plan stay hidden.
+    #[test]
+    fn the_build_side_is_the_only_input() {
+        let template = template();
+        let build = literal_plan("build");
+        let node =
+            MaterializeBroadcastJoin::new(template.clone(), build.clone(), literal_plan("routing"));
+        assert_eq!(vec![&build], node.inputs());
+        assert_eq!(&build, node.build_input());
+
+        let new_build = literal_plan("rebuilt");
+        let rebuilt = node
+            .with_exprs_and_inputs(vec![], vec![new_build.clone()])
+            .unwrap();
+        assert_eq!(&new_build, rebuilt.build_input());
+        assert_eq!(&template, rebuilt.remote_input());
+        assert_eq!(node.probe_routing(), rebuilt.probe_routing());
+
+        assert!(
+            node.with_exprs_and_inputs(vec![], vec![]).is_err(),
+            "the stage needs its build side"
+        );
+        assert!(
+            node.with_exprs_and_inputs(vec![], vec![literal_plan("a"), literal_plan("b")])
+                .is_err(),
+            "the stage has exactly one input"
+        );
     }
 }

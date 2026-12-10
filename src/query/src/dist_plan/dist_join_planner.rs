@@ -70,8 +70,11 @@ pub(crate) struct DistJoinStats {
 ///
 /// The build side is materialized in the frontend's memory, so the rewrite is only planned when
 /// the statistics of the build table stay at or below this bound; a larger build table keeps the
-/// frontend join. The bound is a planning decision from statistics: the materialization itself has
-/// no run-time limit and never fails a running query.
+/// frontend join. This is the planning bound on the on-disk bytes of the build table, not the
+/// limit of the running query: the materialized rows travel as one encoded region request, whose
+/// 512 MiB cap (`MAX_BROADCAST_PAYLOAD_BYTES`) fails the query with `ResourcesExhausted` above it.
+/// The layer that adds the fallback also charges the build batches to the query memory pool, which
+/// can reject them and undo the rewrite once.
 pub(crate) const MAX_BROADCAST_BUILD_BYTES: u64 = 64 * 1024 * 1024;
 
 impl DistJoinStats {

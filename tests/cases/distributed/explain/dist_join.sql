@@ -167,6 +167,50 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
+-- A build row reaches the query once per probe region that joins it, so a value the regions
+-- receive from the frontend is the same in all of them and a value a region computes for itself
+-- is not. The probe row below joins the two build rows of key 10 from the second probe region:
+-- the probe rows `p_id` 2 and 6 belong to the region `p_id < 100`, `p_id` 101 belongs to the
+-- region `100 <= p_id < 200` (the partitioning of the table above, not a runtime placement), and
+-- the probe predicate keeps all three. The two build rows of key 10 therefore arrive from both
+-- regions, and `COUNT(DISTINCT b_noise)` of each stays 1 exactly when the regions join the same
+-- materialized value: two independent `random()` calls collide with probability zero.
+-- SQLNESS PROTOCOL MYSQL
+INSERT INTO dist_join_probe (p_id, p_key, p_val, p_pad, ts) VALUES
+    (101, 10, 600, '', 1008);
+
+-- The aggregate runs on the frontend over the rows of both probe regions, and the rewritten plan
+-- keeps one `MaterializeExec` for the build side: two probe regions read it, so the count below
+-- is a statement about a shared value, not about a single evaluation.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_id, COUNT(*) AS probe_rows,
+       COUNT(DISTINCT b.b_noise) AS distinct_noise
+FROM dist_join_probe p INNER JOIN
+     (SELECT b_id, b_key, b_val, random() AS b_noise FROM dist_join_build) b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+GROUP BY b.b_id
+ORDER BY b.b_id;
+
+-- Every matching probe row arrives, and the rows of one build row carry the same `b_noise` in
+-- both probe regions: `probe_rows` counts the probe rows that joined the build row - two in the
+-- first probe region and one in the second - and `distinct_noise` stays 1 for each of them.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_id, COUNT(*) AS probe_rows, COUNT(DISTINCT b.b_noise) AS distinct_noise
+FROM dist_join_probe p INNER JOIN
+     (SELECT b_id, b_key, b_val, random() AS b_noise FROM dist_join_build) b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+GROUP BY b.b_id
+ORDER BY b.b_id;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;

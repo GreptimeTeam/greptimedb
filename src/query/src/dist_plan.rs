@@ -17,7 +17,6 @@ mod commutativity;
 mod dist_join_planner;
 mod dyn_filter_bridge;
 mod filter_id;
-mod materialize;
 mod materialize_broadcast_join;
 mod materialize_exec;
 mod materialized_input;
@@ -39,7 +38,6 @@ pub(crate) use dist_join_planner::{
     expected_region_ids, restore_join_schema, side_base_table_id,
 };
 pub use filter_id::{FilterFingerprint, FilterId, ParseFilterIdError, RemoteDynFilterProducerId};
-pub(crate) use materialize::MaterializeLogicalPlan;
 pub(crate) use materialize_broadcast_join::MaterializeBroadcastJoin;
 pub(crate) use materialize_exec::MaterializeExec;
 pub(crate) use materialized_input::MaterializedInput;

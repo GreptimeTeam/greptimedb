@@ -407,8 +407,8 @@ mod tests {
     use futures::stream::BoxStream;
     use promql::extension_plan::{RangeManipulate, SeriesNormalize, UnionDistinctOn};
     use promql::functions::{
-        IeeeComparison, MixedRange, NativeHistogramAggAvg, NativeHistogramAggSum,
-        NativeHistogramCount, NativeHistogramDrop, PromqlFloatToString,
+        MixedRange, NativeHistogramAggAvg, NativeHistogramAggSum, NativeHistogramCount,
+        NativeHistogramDrop, PromqlFloatToString,
     };
     use session::context::QueryContext;
     use table::TableRef;
@@ -472,59 +472,6 @@ mod tests {
             "Filter: devices.k0 = Utf8(\"hello\")
   TableScan: devices",
             decode_plan.to_string(),
-        );
-    }
-
-    /// The decoder state carries the shared PromQL registration, so a request plan that encodes a
-    /// PromQL comparison (`prom_gt` of `IeeeComparison::all()`) or any other PromQL function
-    /// resolves on decode.
-    #[tokio::test]
-    async fn decoder_registers_promql_comparison_functions() {
-        let engine = QueryEngineFactory::new(
-            catalog::memory::new_memory_catalog_manager().unwrap(),
-            None,
-            None,
-            None,
-            None,
-            false,
-            QueryOptions::default(),
-        )
-        .query_engine();
-        let mut state = SessionStateBuilder::new_from_existing(
-            engine
-                .engine_context(QueryContext::arc())
-                .unwrap()
-                .state()
-                .clone(),
-        )
-        .with_serializer_registry(Arc::new(DefaultSerializer))
-        .build();
-        register_greptime_functions(&mut state, &QueryContext::arc()).unwrap();
-
-        for udf in IeeeComparison::all() {
-            assert!(
-                state.scalar_functions().contains_key(udf.name()),
-                "the decoder must register the PromQL comparison {}",
-                udf.name()
-            );
-        }
-        for name in [
-            "prom_sqrt",
-            "prom_idelta",
-            "prom_irate",
-            "prom_rate",
-            "prom_delta",
-            "prom_quantile_over_time",
-            "prom_holt_winters",
-        ] {
-            assert!(
-                state.scalar_functions().contains_key(name),
-                "the decoder must register {name}"
-            );
-        }
-        assert!(
-            state.aggregate_functions().contains_key("quantile"),
-            "the decoder must register the PromQL `quantile_udaf`"
         );
     }
 

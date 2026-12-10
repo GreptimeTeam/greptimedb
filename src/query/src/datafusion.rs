@@ -203,15 +203,18 @@ impl DatafusionQueryEngine {
     /// Runs on the optimized plan: the columns of both sides are the ones the query reads, so the
     /// template and the materialized payload are as narrow as the plan itself. `stats` are the
     /// statistics of [`Self::dist_join_stats`]; without them no join can be priced.
+    ///
+    /// Takes the optimized plan by value: most queries have no join to broadcast, and such a
+    /// query gets its own plan back instead of a copy of the whole tree.
     async fn maybe_materialize_broadcast(
         &self,
-        optimized_plan: &LogicalPlan,
+        optimized_plan: LogicalPlan,
         ctx: &QueryEngineContext,
         stats: Option<&DistJoinStats>,
     ) -> Result<LogicalPlan> {
         use crate::dist_plan::{
-            MAX_BROADCAST_BUILD_BYTES, MaterializeBroadcastJoin, MaterializeLogicalPlan,
-            MaterializedInput, MergeScanLogicalPlan, restore_join_schema, side_base_table_id,
+            MAX_BROADCAST_BUILD_BYTES, MaterializeBroadcastJoin, MaterializedInput,
+            MergeScanLogicalPlan, restore_join_schema, side_base_table_id,
         };
         use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
         use datafusion_expr::{Join, LogicalPlan as DfLogicalPlan};
@@ -375,17 +378,17 @@ impl DatafusionQueryEngine {
             .configuration_parameter()
             .experimental_dist_join()
         {
-            return Ok(optimized_plan.clone());
+            return Ok(optimized_plan);
         }
         let Some(stats) = stats else {
-            return Ok(optimized_plan.clone());
+            return Ok(optimized_plan);
         };
         // The cost heuristic decides which side of the join is the broadcast build, trying both
         // orientations: the join inputs may be swapped by earlier passes, so the small side is
         // whichever side the heuristic actually favors.
         let mut materialize_left = None;
         let Some((original_join, left, right)) =
-            find_materializable_small(optimized_plan, &mut |left, right| {
+            find_materializable_small(&optimized_plan, &mut |left, right| {
                 // The materialized payload is encoded from the remote plan, and
                 // Substrait/Arrow IPC can drop the JSON2 extension type that
                 // `JsonSchemaConcretizeRule` put on a boundary schema. A JSON2 column on either
@@ -410,9 +413,10 @@ impl DatafusionQueryEngine {
                     return false;
                 }
                 // The build side is materialized in the frontend's memory, so a build table
-                // above the planning bound keeps the frontend join. This is the only size
-                // decision of the rewrite: the materialization has no run-time limit, i.e. the
-                // amount of data the build side turns out to hold never fails the query.
+                // above the planning bound keeps the frontend join. The bound is taken from
+                // statistics; what the build side turns out to hold is still bounded at run time
+                // by the size of one encoded region request, and the layer that adds the fallback
+                // also charges it to the query memory pool.
                 let build_table = if right_build { right_table } else { left_table };
                 if !stats
                     .tables
@@ -425,7 +429,7 @@ impl DatafusionQueryEngine {
                 true
             })
         else {
-            return Ok(optimized_plan.clone());
+            return Ok(optimized_plan);
         };
         let materialize_left =
             materialize_left.expect("an accepted join sets the broadcast orientation");
@@ -437,15 +441,13 @@ impl DatafusionQueryEngine {
         } else {
             (left, right)
         };
-        // The build side is evaluated once, on the frontend: `Materialize` is the local
-        // child of the broadcast merge stage, and the remote join reads its batches from
-        // a data slot that starts empty. The physical layer binds the data into the slot.
-        // The materialized plan is the whole local side, shell included: the expressions above
-        // the merge scan are what computes the values that travel to the regions, and the merge
-        // scan at its bottom is the distributed scan only the merge stage can read.
+        // The build side is evaluated once, on the frontend: it is the local child of the
+        // broadcast merge stage, and the remote join reads its batches from a data slot that
+        // starts empty. The build plan is the whole local side, shell included: the expressions
+        // above the merge scan are what computes the values that travel to the regions, and the
+        // merge scan at its bottom is the distributed scan only the merge stage can read.
         let build_plan = build.local;
         let broadcast_slot = MaterializedInput::new(build_plan.schema().clone(), Vec::new());
-        let build_materialize = MaterializeLogicalPlan::new(build_plan).into_logical_plan();
         // The materialized side becomes the join's left input so DataFusion hashes it as
         // the build side. When the materialized side is the original right input, the
         // join keys swap with it; when it is the original left input, they keep their
@@ -480,7 +482,7 @@ impl DatafusionQueryEngine {
             }
         };
         let Some(remote_input) = restored_plan else {
-            return Ok(optimized_plan.clone());
+            return Ok(optimized_plan);
         };
         // Every expression of the remote template runs once per probe region, so the whole
         // template is checked, not only its join condition: a subquery in a probe projection or
@@ -488,18 +490,19 @@ impl DatafusionQueryEngine {
         // for the same row. The build side is evaluated once, on the frontend, and is already
         // the data slot here.
         if plan_contains_subquery(&remote_input) {
-            return Ok(optimized_plan.clone());
+            return Ok(optimized_plan);
         }
         // The remote join is encoded after the build side is materialized, so a plan the pinned
         // Substrait producer rejects (e.g. a `SimilarTo` the producer does not support) would
         // fail the query there. Check the encoding of the template with the data slot still
         // empty, while keeping the frontend join is still possible.
         if !crate::dist_plan::encodes_remote_plan(&remote_input) {
-            return Ok(optimized_plan.clone());
+            return Ok(optimized_plan);
         }
         // The regions run `remote_input`; its only table scan is the probe fragment, so the
-        // merge stage is routed to the probe regions. The frontend runs
-        // `Materialize(build)` and binds the batches into the data slot of `remote_input`.
+        // merge stage is routed to the probe regions. The broadcast planner wraps the local
+        // build child in the stage that runs it once and binds the batches into the data slot of
+        // `remote_input`.
         //
         // Routing and pruning use the probe's merge scan input rather than the fragment: the
         // fragment's shell (a filter above a projection, for instance) names the columns of the
@@ -512,7 +515,7 @@ impl DatafusionQueryEngine {
         // share a column name, and resolving it by name would silently drop valid rows.
         let outer = MaterializeBroadcastJoin::new(
             remote_input,
-            build_materialize,
+            build_plan,
             probe.merge_scan.input().clone(),
         );
 
@@ -535,7 +538,6 @@ impl DatafusionQueryEngine {
             }
         }
         Ok(optimized_plan
-            .clone()
             .rewrite(&mut Replace {
                 original: original_join,
                 replacement: outer.into_logical_plan(),
@@ -975,7 +977,7 @@ impl DatafusionQueryEngine {
         // the remote join template, the materialized build side and the payload derived from it
         // carry only those columns.
         let optimized_plan = self
-            .maybe_materialize_broadcast(&optimized_plan, ctx, dist_join_stats.as_ref())
+            .maybe_materialize_broadcast(optimized_plan, ctx, dist_join_stats.as_ref())
             .await?;
 
         expr_depth::validate_plan(&optimized_plan)?;
@@ -1539,7 +1541,7 @@ mod tests {
     use table::test_util::table_info::test_table_info;
 
     use super::*;
-    use crate::dist_plan::{MaterializeBroadcastJoin, MaterializeLogicalPlan, MaterializedInput};
+    use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput};
     use crate::options::{FLOW_ID, QueryMemoryPoolPolicy, QueryOptions};
     use crate::parser::{QueryLanguageParser, QueryStatement};
     use crate::part_sort::PartSortExec;
@@ -3438,7 +3440,7 @@ mod tests {
             .optimize(analyzed, state, |_, _| {})
             .unwrap();
         engine
-            .maybe_materialize_broadcast(&optimized, ctx, stats.as_ref())
+            .maybe_materialize_broadcast(optimized, ctx, stats.as_ref())
             .await
             .unwrap()
     }
@@ -3485,7 +3487,7 @@ mod tests {
     }
 
     /// Asserts that `plan` holds a materialized broadcast join: the remote join reads the build
-    /// side from an empty data slot and the local child is the stage that fills it.
+    /// side from an empty data slot and the build side itself is the local child.
     fn assert_materialized_broadcast(plan: &LogicalPlan) -> &MaterializeBroadcastJoin {
         let Some(broadcast) = find_broadcast_join(plan) else {
             panic!(
@@ -3497,20 +3499,22 @@ mod tests {
         let [build_input] = inputs.as_slice() else {
             panic!("the broadcast join has one input, got {}", inputs.len());
         };
-        let LogicalPlan::Extension(build_input) = *build_input else {
-            panic!(
-                "the local child of the broadcast join is a stage, got:\n{}",
-                build_input.display_indent()
-            );
-        };
+        // The build side is planned by the frontend as it is: the data slot exists only in the
+        // remote template.
+        let mut build_holds_a_slot = false;
+        let _ = build_input.apply(|node| {
+            if let LogicalPlan::Extension(extension) = node
+                && extension.node.as_any().is::<MaterializedInput>()
+            {
+                build_holds_a_slot = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
         assert!(
-            build_input
-                .node
-                .as_any()
-                .downcast_ref::<MaterializeLogicalPlan>()
-                .is_some(),
-            "the local child of the broadcast join is a Materialize stage, got {}",
-            build_input.node.name()
+            !build_holds_a_slot,
+            "the local child of the broadcast join is the build side itself, got:\n{}",
+            build_input.display_indent()
         );
         // The remote template wraps the join in a projection, and the join reads the build side
         // from a data slot that starts empty.
@@ -3569,7 +3573,7 @@ mod tests {
         );
 
         // The engine plans the broadcast shape for execution: the remote join reads the
-        // build side from a data slot, which the local `Materialize` stage fills.
+        // build side from a data slot, which the locally planned build stage fills.
         let materialized = materialized_logical_plan(query_engine, &mut ctx, &plan).await;
         assert_materialized_broadcast(&materialized);
         assert_eq!(2, calls.load(Ordering::SeqCst));
@@ -4195,7 +4199,7 @@ mod tests {
 
         let (ctx, stats) = broadcast_ctx(query_engine);
         let materialized = query_engine
-            .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+            .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
             .await
             .unwrap();
 
@@ -4261,7 +4265,7 @@ mod tests {
 
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
                 .await
                 .unwrap();
 
@@ -4351,7 +4355,7 @@ mod tests {
 
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
             let broadcast = assert_materialized_broadcast(&materialized);
@@ -4367,11 +4371,9 @@ mod tests {
                 routing.display_indent()
             );
 
-            let inputs = broadcast.build_input().inputs();
-            let [build_local] = inputs.as_slice() else {
-                panic!("the {name} build side of the materialize stage has one input");
-            };
-            let LogicalPlan::Projection(projection) = *build_local else {
+            // The frontend materializes the build side as it is, projection included.
+            let build_local = broadcast.build_input();
+            let LogicalPlan::Projection(projection) = build_local else {
                 panic!(
                     "the materialized {name} build side keeps its projection, got:\n{}",
                     build_local.display_indent()
@@ -4501,7 +4503,7 @@ mod tests {
 
                 let (ctx, stats) = broadcast_ctx(query_engine);
                 let materialized = query_engine
-                    .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                    .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
                     .await
                     .unwrap();
                 let broadcast = assert_materialized_broadcast(&materialized);
@@ -4560,7 +4562,7 @@ mod tests {
             let plan = merge_scan_join_plan_with_filter(Some(filter));
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
                 .await
                 .unwrap();
 
@@ -4600,7 +4602,7 @@ mod tests {
             let (ctx, stats) = broadcast_ctx(query_engine);
 
             let materialized = query_engine
-                .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
                 .await
                 .unwrap();
 
