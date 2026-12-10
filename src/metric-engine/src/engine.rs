@@ -808,7 +808,8 @@ mod test {
     use crate::maybe_skip_kafka_log_store_integration_test;
     use crate::metrics::{LOGICAL_REGION_COUNT, PHYSICAL_REGION_COUNT};
     use crate::test_util::{
-        TestEnv, build_rows, create_logical_region_request, row_schema_with_tags,
+        TestEnv, build_rows, create_logical_region_request, open_default_physical_region_request,
+        row_schema_with_tags,
     };
 
     #[tokio::test]
@@ -1856,20 +1857,6 @@ mod test {
                 .get(&logical_region_id1)
                 .is_none()
         );
-    }
-
-    fn open_default_physical_region_request() -> RegionOpenRequest {
-        RegionOpenRequest {
-            engine: METRIC_ENGINE_NAME.to_string(),
-            table_dir: TestEnv::default_table_dir(),
-            path_type: PathType::Bare,
-            options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
-                .into_iter()
-                .collect(),
-            skip_wal_replay: false,
-            checkpoint: None,
-            requirements: Default::default(),
-        }
     }
 
     /// Returns the physical and logical region counts.

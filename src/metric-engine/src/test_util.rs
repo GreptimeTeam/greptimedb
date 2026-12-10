@@ -360,6 +360,22 @@ pub fn alter_logical_region_add_tag_columns(
     }
 }
 
+/// Returns a [RegionOpenRequest] that opens the physical region in
+/// [`TestEnv::default_table_dir`].
+pub fn open_default_physical_region_request() -> RegionOpenRequest {
+    RegionOpenRequest {
+        engine: METRIC_ENGINE_NAME.to_string(),
+        table_dir: TestEnv::default_table_dir(),
+        path_type: PathType::Bare,
+        options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+            .into_iter()
+            .collect(),
+        skip_wal_replay: false,
+        checkpoint: None,
+        requirements: Default::default(),
+    }
+}
+
 /// Generate a [RegionCreateRequest] for logical region.
 /// Only need to specify tag column's name
 pub fn create_logical_region_request(
