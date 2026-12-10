@@ -462,6 +462,7 @@ mod test {
     use sql::ast::{Expr, Value};
 
     use super::set_skip_wal;
+    use crate::error::Error;
     use crate::statement::set::{parse_pg_query_timeout_input, set_experimental_dist_join};
 
     #[test]
@@ -549,12 +550,19 @@ mod test {
         assert_eq!(12, parse_pg_query_timeout_input("12ms").unwrap());
         assert_eq!(2000, parse_pg_query_timeout_input("2s").unwrap());
         assert_eq!(60000, parse_pg_query_timeout_input("1min").unwrap());
+        assert_eq!(3_600_000, parse_pg_query_timeout_input("1h").unwrap());
     }
 
     #[test]
     fn test_parse_pg_query_timeout_input_overflow() {
-        assert!(parse_pg_query_timeout_input("99999999999999999999999ms").is_err());
-        assert!(parse_pg_query_timeout_input(&format!("{}s", u64::MAX)).is_err());
+        assert!(matches!(
+            parse_pg_query_timeout_input("99999999999999999999999ms"),
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            parse_pg_query_timeout_input(&format!("{}s", u64::MAX)),
+            Err(Error::NotSupported { .. })
+        ));
         assert_eq!(
             u64::MAX,
             parse_pg_query_timeout_input(&format!("{}ms", u64::MAX)).unwrap()
