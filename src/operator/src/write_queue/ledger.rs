@@ -392,16 +392,21 @@ mod tests {
         assert_eq!(budget.retained_bytes(), 15);
         assert_eq!(budget.retained_records(), 1);
 
-        // The record slot is released independently of the byte charges.
-        drop(reserved.record_slot);
-        assert_eq!(budget.retained_records(), 0);
-        assert_eq!(budget.retained_bytes(), 15);
-
-        // Each named guard releases only its own component.
+        // Releasing a byte charge leaves the record slot untouched.
         drop(reserved.request);
         assert_eq!(budget.retained_bytes(), 12);
+        assert_eq!(budget.retained_records(), 1);
+
+        // Releasing the record slot leaves the remaining byte charges
+        // untouched.
+        drop(reserved.record_slot);
+        assert_eq!(budget.retained_bytes(), 12);
+        assert_eq!(budget.retained_records(), 0);
+
+        // Each remaining guard releases only its own byte component.
         drop(reserved.record);
         assert_eq!(budget.retained_bytes(), 7);
+        assert_eq!(budget.retained_records(), 0);
         drop(reserved.completion);
         assert_eq!(budget.retained_bytes(), 0);
         assert_eq!(budget.retained_records(), 0);
