@@ -15,13 +15,12 @@
 #![recursion_limit = "256"]
 #![doc = include_str!("../../../../README.md")]
 
-use ::standalone::options::StandaloneOptions;
 use clap::{Parser, Subcommand};
 use cmd::datanode::builder::InstanceBuilder;
 #[cfg(unix)]
 use cmd::error::DaemonizeSnafu;
 use cmd::error::{InitTlsProviderSnafu, Result};
-use cmd::options::{GlobalOptions, GreptimeOptions};
+use cmd::options::GlobalOptions;
 use cmd::{App, cli, datanode, flownode, frontend, metasrv, standalone, user};
 use common_base::Plugins;
 use common_version::{product_name, verbose_version, version};
@@ -69,8 +68,6 @@ enum SubCommand {
     User(user::Command),
 }
 
-type DaemonOptions = GreptimeOptions<StandaloneOptions>;
-
 #[cfg(not(windows))]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -115,7 +112,10 @@ fn main() -> Result<()> {
         .block_on(main_body(cli, daemon_options))
 }
 
-async fn main_body(cli: Command, daemon_options: Option<DaemonOptions>) -> Result<()> {
+async fn main_body(
+    cli: Command,
+    daemon_options: Option<standalone::StandaloneOptions>,
+) -> Result<()> {
     setup_human_panic();
     install_default_crypto_provider().map_err(|msg| InitTlsProviderSnafu { msg }.build())?;
     start(cli, daemon_options).await
@@ -123,7 +123,7 @@ async fn main_body(cli: Command, daemon_options: Option<DaemonOptions>) -> Resul
 
 /// Loads daemon options before stderr is redirected and forks before building a Tokio runtime.
 /// On non-Unix platforms `--daemon` is not available.
-fn maybe_daemonize(cli: &Command) -> Result<Option<DaemonOptions>> {
+fn maybe_daemonize(cli: &Command) -> Result<Option<standalone::StandaloneOptions>> {
     let SubCommand::Standalone(cmd) = &cli.subcmd else {
         return Ok(None);
     };
@@ -157,7 +157,7 @@ fn maybe_daemonize(cli: &Command) -> Result<Option<DaemonOptions>> {
     Ok(None)
 }
 
-async fn start(cli: Command, daemon_options: Option<DaemonOptions>) -> Result<()> {
+async fn start(cli: Command, daemon_options: Option<standalone::StandaloneOptions>) -> Result<()> {
     match cli.subcmd {
         SubCommand::Datanode(cmd) => match cmd.subcmd {
             datanode::SubCommand::Start(ref start) => {
