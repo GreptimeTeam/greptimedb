@@ -20485,13 +20485,15 @@ async fn distributed_native_promql_over_a_time_partitioned_narthex_table_matches
     assert_time_split_narthex_matches_reference(cluster.fe_instance()).await;
 }
 
-/// A narthex table partitioned on its sample value keeps both versions of a sample overwritten
-/// across the partition bound, one per region. Regions do not order writes against each other, so
-/// the native route refuses the series, and the error has to say which sample and why.
+/// A narthex table partitioned on its sample value keeps every write, so one series can hold
+/// two different samples at the same timestamp, one in each region. Regions do not order writes
+/// against each other, so the native route refuses the series, and the error has to say which
+/// sample and why. The table keeps duplicate rows (`append_mode = 'true'`), which is the shape a
+/// deduplicating table may not be created with.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_reports_an_overwrite_across_a_value_partition() {
+async fn native_promql_reports_conflicting_samples_across_regions() {
     common_telemetry::init_default_ut_logging();
-    let standalone = GreptimeDbStandaloneBuilder::new("native_promql_value_partition_overwrite")
+    let standalone = GreptimeDbStandaloneBuilder::new("native_promql_value_partition_conflict")
         .with_query_options(QueryOptions {
             experimental_native_promql: true,
             ..Default::default()
@@ -20503,7 +20505,7 @@ async fn native_promql_reports_an_overwrite_across_a_value_partition() {
     for sql in [
         "CREATE TABLE phy (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(job)) \
          PARTITION ON COLUMNS (val) (val < 0, val >= 0) ENGINE=metric \
-         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex', 'append_mode'='true')",
         "CREATE TABLE value_split (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
          PRIMARY KEY(job)) ENGINE=metric WITH ('on_physical_table'='phy')",
         "INSERT INTO value_split (job, ts, val) VALUES ('api', 0, 5), ('api', 60000, -1)",
