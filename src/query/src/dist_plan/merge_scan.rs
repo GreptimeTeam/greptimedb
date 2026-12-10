@@ -3097,6 +3097,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -3107,6 +3108,7 @@ mod tests {
                 level: 0,
                 metrics: Vec::new(),
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5817,6 +5819,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5833,6 +5836,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5850,6 +5854,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 42)],
                     native: None,
+                    estimated_rows: None,
                 },
                 PlanMetrics {
                     plan: "RegionScanExec: region=2".to_string(),
@@ -5857,6 +5862,7 @@ mod tests {
                     level: 0,
                     metrics: vec![("output_bytes".to_string(), 18)],
                     native: None,
+                    estimated_rows: None,
                 },
             ],
             ..Default::default()
@@ -5905,6 +5911,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -5975,6 +5982,7 @@ mod tests {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 24)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };

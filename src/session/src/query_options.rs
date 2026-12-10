@@ -51,7 +51,9 @@ const DATAFUSION_OPTIMIZER_OPTIONS: &[&str] = &[
 /// Returns a canonical query option alias or a supported DataFusion optimizer option name.
 pub fn canonical_query_option_name(key: &str) -> Option<String> {
     let key = key.to_ascii_lowercase();
-    if DATAFUSION_OPTIMIZER_OPTIONS.contains(&key.as_str()) {
+    if key == "datafusion.explain.show_statistics"
+        || DATAFUSION_OPTIMIZER_OPTIONS.contains(&key.as_str())
+    {
         return Some(key);
     }
     QUERY_OPTIONS
@@ -64,6 +66,16 @@ pub fn canonical_query_option_name(key: &str) -> Option<String> {
 /// order it reports them.
 pub fn reported_query_options() -> impl Iterator<Item = &'static str> {
     QUERY_OPTIONS.iter().map(|(canonical, _)| *canonical)
+}
+
+/// Returns whether a query option is consumed solely on the Frontend and must be
+/// stripped from outgoing wire [`api::v1::QueryContext::extensions`] so mixed-version
+/// Datanodes never reject unknown Frontend-only options.
+pub fn is_frontend_only_query_option(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "datafusion.explain.show_statistics"
+    )
 }
 
 /// Maximum query parallelism accepted through public query-option inputs.

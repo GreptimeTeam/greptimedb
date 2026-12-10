@@ -74,6 +74,15 @@ and that a watermark only adds its own key:
 cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
 ```
 
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
+```
+
 ### Schema mismatch status metadata
 
 The status encoder test checks that a schema mismatch sends code 1011 in
@@ -94,7 +103,6 @@ code `1013` when it has no state for a valid procedure ID. An older frontend
 running `procedure_state` does not recognize `1013` and reports
 `Internal error: 1003` instead of the procedure-not-found message. This does
 not affect HTTP clients querying the upgraded metasrv directly.
-
 ## Region option fixtures
 
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
