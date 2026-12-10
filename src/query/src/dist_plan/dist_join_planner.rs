@@ -88,9 +88,8 @@ impl DistJoinStats {
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
-    /// A missing table, a table without regions or bytes, or an overflowing product means "no". A
-    /// zero `total_bytes` never gets here: a table with a zero-sized region has no statistics at
-    /// all.
+    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
+    /// here: a table with a zero-sized region has no statistics at all.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;

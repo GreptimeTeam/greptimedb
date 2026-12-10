@@ -267,8 +267,6 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
 DROP TABLE dist_join_probe;
 
-DROP TABLE dist_join_probe;
-
 DROP TABLE dist_join_build;
 
 DROP TABLE dist_join_gen;

@@ -631,8 +631,7 @@ impl DatafusionQueryEngine {
                 _ => (materialize_right, materialize_left),
             };
             if materialize_right == materialize_left {
-                // Neither orientation favors a broadcast, or both do (degenerate equal stats):
-                // keep the plan unchanged.
+                // Neither orientation favors a broadcast: keep the plan unchanged.
                 continue;
             }
             // The build side is materialized in the frontend's memory, so a build table above the
@@ -5271,7 +5270,7 @@ mod tests {
             );
 
             let materialized = query_engine
-                .maybe_materialize_broadcast(&analyzed, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(analyzed, &ctx, Some(&stats))
                 .await
                 .unwrap();
             let broadcast = assert_materialized_broadcast(&materialized);
@@ -5427,7 +5426,7 @@ mod tests {
             let (analyzed, _) = analyzed_join(&ctx, &plan).await;
 
             let materialized = query_engine
-                .maybe_materialize_broadcast(&analyzed, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(analyzed.clone(), &ctx, Some(&stats))
                 .await
                 .unwrap();
             assert!(
@@ -5598,7 +5597,7 @@ mod tests {
         ] {
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan.clone(), &ctx, Some(&stats))
                 .await
                 .unwrap();
 
@@ -5694,7 +5693,7 @@ mod tests {
         ] {
             let (ctx, stats) = broadcast_ctx(query_engine);
             let materialized = query_engine
-                .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
                 .await
                 .unwrap();
             assert!(
@@ -5754,7 +5753,7 @@ mod tests {
 
         let (ctx, stats) = broadcast_ctx(query_engine);
         let materialized = query_engine
-            .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+            .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
             .await
             .unwrap();
         let LogicalPlan::Union(union) = &materialized else {
