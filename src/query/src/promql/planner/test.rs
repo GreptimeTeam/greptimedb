@@ -8177,8 +8177,7 @@ async fn native_fused_multi_source_aggregate_segmentation_plan() {
     )
     .await;
     let plan =
-        build_native_fused_plan_with_provider("sum(max by (tag_0) (m)) / sum(n)", true, provider)
-            .await;
+        build_native_fused_plan_with_provider("max by (tag_0) (m) / sum(n)", true, provider).await;
     let scans = multi_source_aggregate_scans(&plan, ["m", "n"]);
     for (scan, table_id) in scans.into_iter().zip([1024u32, 1025]) {
         assert_eq!("phy", scan.table_name.table());
@@ -8198,7 +8197,7 @@ async fn native_fused_multi_source_aggregate_segmentation_plan() {
 #[tokio::test]
 async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
     let plan = build_native_fused_plan_with_provider(
-        "sum(max by (tag_0) (some_metric)) / sum(other_metric)",
+        "max by (tag_0) (some_metric) / sum(other_metric)",
         true,
         native_two_table_provider(vec![]).await,
     )
@@ -8206,6 +8205,30 @@ async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
     let tables = ["some_metric", "other_metric"];
     let scans = multi_source_aggregate_scans(&plan, tables);
     assert_eq!(tables, scans.map(|scan| scan.table_name.table()));
+}
+
+#[tokio::test]
+async fn native_fused_multi_source_max_split_respects_the_parent_operation() {
+    let sum = build_native_fused_plan_with_provider(
+        "sum(max by (tag_0) (some_metric)) / sum(other_metric)",
+        true,
+        native_two_table_provider(vec![]).await,
+    )
+    .await;
+    assert!(find_fused_series(&sum).is_some(), "{sum}");
+    assert!(find_final_split(&sum).is_none(), "{sum}");
+
+    let ranked = build_native_fused_plan_with_provider(
+        "other_metric * on(tag_0) group_left() topk by (tag_0) (1, max by (tag_0) (some_metric))",
+        true,
+        native_two_table_provider(vec![]).await,
+    )
+    .await;
+    let max = find_final_split(&ranked).unwrap_or_else(|| panic!("{ranked}"));
+    assert!(
+        matches!(&max.tree().root().expr, NativeExpr::Aggregate { op, .. }
+        if op.kind == AggregateKind::Max && op.stage == AggregateStage::Final)
+    );
 }
 
 /// Nested aggregates and their wrappers publish expression names, including segmented trees that

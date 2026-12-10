@@ -42,7 +42,8 @@ use crate::extension_plan::{
 };
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
+    AggregateKind, BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType,
+    reads_across_series,
 };
 use crate::vector_match::Cardinality;
 
@@ -238,7 +239,7 @@ fn collect_segment<'a>(
     node: &'a NativeNode,
     sources: &mut Vec<usize>,
     cut: &mut Vec<&'a NativeNode>,
-    should_cut: &mut impl FnMut(&NativeNode) -> bool,
+    should_cut: &mut impl FnMut(&NativeNode, &NativeNode) -> bool,
 ) {
     match &node.expr {
         NativeExpr::Input(input) => {
@@ -248,7 +249,7 @@ fn collect_segment<'a>(
         }
         expr => {
             for child in expr.children() {
-                if should_cut(child) {
+                if should_cut(node, child) {
                     cut.push(child);
                 } else {
                     collect_segment(child, sources, cut, should_cut);
@@ -345,12 +346,14 @@ fn rewrite_segment(
 
 /// Splits `node` into one segment and the subtrees cut out of it.
 pub fn cut_segments(node: &NativeNode, canonical_segmentation: bool) -> Segment {
-    cut_segments_where(node, |child| cut_as_segment(child, canonical_segmentation))
+    cut_segments_where(node, |_, child| {
+        cut_as_segment(child, canonical_segmentation)
+    })
 }
 
 fn cut_segments_where(
     node: &NativeNode,
-    mut should_cut: impl FnMut(&NativeNode) -> bool,
+    mut should_cut: impl FnMut(&NativeNode, &NativeNode) -> bool,
 ) -> Segment {
     let mut sources = Vec::new();
     let mut cut = Vec::new();
@@ -902,8 +905,14 @@ pub fn segment_tree(
             break;
         }
         let mut aggregate_cuts = Vec::new();
-        let segment = cut_segments_where(current_tree.root(), |child| {
-            let aggregate = if first_iteration && bare_scans.len() > 1 {
+        let segment = cut_segments_where(current_tree.root(), |parent, child| {
+            // A sum over maxima can consume the complete max in its evaluated segment. A raw
+            // partial max here adds an exchange for the intermediate extrema states.
+            let max_below_sum = matches!(&parent.expr, NativeExpr::Aggregate { op, .. }
+                if op.kind == AggregateKind::Sum)
+                && matches!(&child.expr, NativeExpr::Aggregate { op, .. }
+                    if op.kind == AggregateKind::Max);
+            let aggregate = if first_iteration && bare_scans.len() > 1 && !max_below_sum {
                 build_aggregate_segment(
                     child,
                     bare_scans,
