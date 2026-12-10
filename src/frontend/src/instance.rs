@@ -368,7 +368,7 @@ impl Instance {
         let query_ctx = if matches!(&stmt, Statement::SetVariables(_)) {
             query_ctx
         } else {
-            Arc::new(
+            let snapshot = Arc::new(
                 query_ctx
                     .query_option_snapshot()
                     .map_err(|error| {
@@ -378,7 +378,19 @@ impl Instance {
                         .build()
                     })
                     .context(PlanStatementSnafu)?,
-            )
+            );
+            if !matches!(&stmt, Statement::Explain(e) if e.analyze)
+                && !matches!(&stmt, Statement::Tql(Tql::Analyze(_)))
+            {
+                snapshot.clear_explain_options();
+            }
+            if !matches!(
+                &stmt,
+                Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_))
+            ) {
+                snapshot.clear_explain_format();
+            }
+            snapshot
         };
 
         let query_interceptor = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
@@ -1083,6 +1095,20 @@ impl Instance {
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
+        let query_ctx = Arc::new(
+            query_ctx
+                .query_option_snapshot()
+                .map_err(|error| {
+                    query::error::InvalidQueryContextExtensionSnafu {
+                        reason: error.to_string(),
+                    }
+                    .build()
+                })
+                .context(PlanStatementSnafu)?,
+        );
+        if !matches!(&plan, LogicalPlan::Analyze(_)) {
+            query_ctx.clear_explain_options();
+        }
         if let Some(stmt) = &stmt {
             self.check_unselected_mysql_database(stmt, &query_ctx)
                 .await?;

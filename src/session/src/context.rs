@@ -363,6 +363,7 @@ impl From<QueryContext> for api::v1::QueryContext {
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
+        extensions.retain(|key, _| !crate::query_options::is_frontend_only_query_option(key));
         if mutable_inner.read_preference != ReadPreference::Leader {
             extensions.insert(
                 READ_PREFERENCE_EXTENSION_KEY.to_string(),
@@ -701,6 +702,9 @@ impl QueryContext {
     /// Creates a per-query immutable option snapshot while retaining shared mutable session data.
     pub fn query_option_snapshot(&self) -> Result<Self, crate::session_config::Error> {
         let mut snapshot = self.clone();
+        snapshot.mutable_query_context_data = Arc::new(RwLock::new(
+            self.mutable_query_context_data.read().unwrap().clone(),
+        ));
         let options = snapshot.effective_query_options()?;
         snapshot
             .extensions
@@ -787,6 +791,31 @@ impl QueryContext {
             .write()
             .unwrap()
             .explain_format = Some(format);
+    }
+
+    /// Clears any per-statement explain format override.
+    pub fn clear_explain_format(&self) {
+        self.mutable_query_context_data
+            .write()
+            .unwrap()
+            .explain_format = None;
+    }
+
+    /// Returns whether this query executes an `EXPLAIN ANALYZE` or `TQL ANALYZE` plan.
+    pub fn is_explain_analyze(&self) -> bool {
+        self.mutable_query_context_data
+            .read()
+            .unwrap()
+            .explain_options
+            .is_some()
+    }
+
+    /// Clears per-statement `EXPLAIN ANALYZE` execution options.
+    pub fn clear_explain_options(&self) {
+        self.mutable_query_context_data
+            .write()
+            .unwrap()
+            .explain_options = None;
     }
 
     pub fn explain_verbose(&self) -> bool {
@@ -1422,5 +1451,87 @@ mod test {
         let wire: api::v1::QueryContext = ctx.into();
         let restored = QueryContext::try_from(wire).unwrap();
         assert!(restored.memory_scope().is_none());
+    }
+
+    #[test]
+    fn test_frontend_only_show_statistics_stripped_from_wire_extensions() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        ctx.configuration_parameter()
+            .set_query_option("datafusion.explain.show_statistics", "true")
+            .unwrap();
+        ctx.configuration_parameter()
+            .set_query_option("query.parallelism", "4")
+            .unwrap();
+
+        let snapshot = ctx.query_option_snapshot().unwrap();
+        assert_eq!(
+            snapshot.extension("datafusion.explain.show_statistics"),
+            Some("true"),
+            "Frontend local snapshot must retain datafusion.explain.show_statistics"
+        );
+
+        let wire: api::v1::QueryContext = snapshot.into();
+        assert!(
+            !wire
+                .extensions
+                .contains_key("datafusion.explain.show_statistics"),
+            "Wire QueryContext must strip Frontend-only display options: {:?}",
+            wire.extensions
+        );
+        assert_eq!(
+            wire.extensions.get("query.parallelism").map(String::as_str),
+            Some("4")
+        );
+
+        // Simulate a pre-upgrade Datanode option parser whose allowlist predates
+        // `datafusion.explain.show_statistics`.
+        for (key, value) in &wire.extensions {
+            if crate::hints::is_reserved_extension_key(key) {
+                continue;
+            }
+            assert_ne!(
+                key.to_ascii_lowercase(),
+                "datafusion.explain.show_statistics"
+            );
+            let parsed = crate::query_options::parse_query_option(key, value, u16::MAX).unwrap();
+            assert!(parsed.is_some(), "expected valid wire option for {key}");
+        }
+
+        let datanode_ctx = QueryContext::try_from(wire).unwrap();
+        let effective = datanode_ctx.effective_query_options().unwrap();
+        assert!(!effective.contains_key("datafusion.explain.show_statistics"));
+        assert_eq!(
+            effective.get("query.parallelism").map(String::as_str),
+            Some("4")
+        );
+    }
+
+    #[test]
+    fn test_multi_statement_explain_analyze_state_isolation() {
+        let session_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        assert!(!session_ctx.is_explain_analyze());
+
+        // First statement: `EXPLAIN ANALYZE FORMAT JSON SELECT 1`
+        let stmt1 = session_ctx.query_option_snapshot().unwrap();
+        stmt1.set_explain_format("JSON".to_string());
+        stmt1.set_explain_verbose(false);
+        assert!(stmt1.is_explain_analyze());
+        assert!(!stmt1.explain_verbose());
+        assert_eq!(stmt1.explain_format().as_deref(), Some("JSON"));
+        let wire1: api::v1::QueryContext = stmt1.into();
+        assert_eq!(
+            wire1.explain,
+            Some(api::v1::ExplainOptions { verbose: false })
+        );
+
+        // Second statement in the same request/session: ordinary `SELECT 1`
+        assert!(!session_ctx.is_explain_analyze());
+        assert_eq!(session_ctx.explain_format(), None);
+        let stmt2 = session_ctx.query_option_snapshot().unwrap();
+        assert!(!stmt2.is_explain_analyze());
+        assert!(!stmt2.explain_verbose());
+        assert_eq!(stmt2.explain_format(), None);
+        let wire2: api::v1::QueryContext = stmt2.into();
+        assert_eq!(wire2.explain, None);
     }
 }

@@ -66,6 +66,15 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
+```
+
 ## Region option fixtures
 
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
