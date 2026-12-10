@@ -34,12 +34,25 @@ impl MetadataVisibilityProvider for PermissionBasedVisibility {
                 schema,
                 table,
                 is_physical_metric_table,
-            } => PermissionReq::TableMetadataRead {
-                catalog,
-                schema,
-                table,
-                is_physical_metric_table,
-            },
+                is_system_object,
+            } => {
+                // A system-schema object is decided by the system-table policy,
+                // which also governs a direct SELECT on that relation.
+                if is_system_object {
+                    PermissionReq::SystemTableMetadataRead {
+                        catalog,
+                        schema,
+                        table,
+                    }
+                } else {
+                    PermissionReq::TableMetadataRead {
+                        catalog,
+                        schema,
+                        table,
+                        is_physical_metric_table,
+                    }
+                }
+            }
             MetadataObject::Schema { catalog, schema } => {
                 PermissionReq::SchemaRead { catalog, schema }
             }

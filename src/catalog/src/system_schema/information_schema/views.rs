@@ -229,6 +229,10 @@ impl InformationSchemaViewsBuilder {
                                     schema: &schema_name,
                                     table: &info.name,
                                     is_physical_metric_table: false,
+                                    is_system_object: common_catalog::consts::system_schema_name(
+                                        &schema_name,
+                                    )
+                                    .is_some(),
                                 })
                                 .map(|visible| visible.then_some(info))
                         } else {

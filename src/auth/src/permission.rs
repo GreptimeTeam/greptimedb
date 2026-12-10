@@ -233,6 +233,15 @@ pub enum PermissionReq<'a> {
         /// distinguish them read this flag.
         is_physical_metric_table: bool,
     },
+    /// Like [`PermissionReq::TableMetadataRead`], for an object that lives in a
+    /// system schema (`information_schema`, `greptime_private`, `pg_catalog`).
+    /// Checkers decide it with the system-table policy (the rule that governs
+    /// `SELECT ... FROM <schema>.<table>`), not with ordinary table ACLs.
+    SystemTableMetadataRead {
+        catalog: &'a str,
+        schema: &'a str,
+        table: &'a str,
+    },
     /// Reads the definition or statistics of a catalog-scoped flow.
     FlowRead {
         catalog: &'a str,
@@ -263,6 +272,7 @@ impl<'a> PermissionReq<'a> {
             | PermissionReq::Dashboard { action, .. } => action.access_mode() == AccessMode::Read,
             PermissionReq::SchemaRead { .. }
             | PermissionReq::TableMetadataRead { .. }
+            | PermissionReq::SystemTableMetadataRead { .. }
             | PermissionReq::FlowRead { .. }
             | PermissionReq::TriggerRead { .. } => true,
 

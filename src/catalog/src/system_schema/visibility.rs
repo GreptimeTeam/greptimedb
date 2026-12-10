@@ -52,6 +52,12 @@ pub enum MetadataObject<'a> {
         schema: &'a str,
         table: &'a str,
         is_physical_metric_table: bool,
+        /// The object lives in a system schema (`information_schema`,
+        /// `greptime_private`, `pg_catalog`). Access to such an object is decided
+        /// by the system-table policy rather than by ordinary table ACLs, so a
+        /// user granted only `Table(public, *, [select])` still sees the
+        /// `information_schema.triggers` row when that table is readable.
+        is_system_object: bool,
     },
     Schema {
         catalog: &'a str,

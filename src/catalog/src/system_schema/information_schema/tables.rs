@@ -309,6 +309,10 @@ impl InformationSchemaTablesBuilder {
                             schema: &schema_name,
                             table: &info.name,
                             is_physical_metric_table: info.is_physical_table(),
+                            is_system_object: common_catalog::consts::system_schema_name(
+                                &schema_name,
+                            )
+                            .is_some(),
                         })? {
                             visible.push(table);
                         }
