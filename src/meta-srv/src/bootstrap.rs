@@ -295,6 +295,8 @@ pub async fn metasrv_builder(
     plugins: &Plugins,
     kv_backend: Option<KvBackendRef>,
 ) -> Result<MetasrvBuilder> {
+    opts.validate()?;
+
     let (mut kv_backend, election) = match (kv_backend, &opts.backend) {
         (Some(kv_backend), _) => (kv_backend, None),
         (None, BackendImpl::MemoryStore) => (Arc::new(MemoryKvBackend::new()) as _, None),
@@ -336,9 +338,11 @@ pub async fn metasrv_builder(
                 recycling_method: RecyclingMethod::Verified,
             });
 
+            let pool_options = opts.postgres_pool.clone().unwrap_or_default();
             let election = build_postgres_election(
                 &opts.store_addrs,
                 Some(cfg.clone()),
+                &pool_options,
                 opts.backend_tls.clone(),
                 opts.grpc.server_addr.clone(),
                 opts.store_key_prefix.clone(),
@@ -353,6 +357,7 @@ pub async fn metasrv_builder(
             let kv_backend: KvBackendRef = build_postgres_kv_backend(
                 &opts.store_addrs,
                 Some(cfg),
+                &pool_options,
                 opts.backend_tls.clone(),
                 opts.meta_schema_name.as_deref(),
                 &opts.meta_table_name,
@@ -371,9 +376,11 @@ pub async fn metasrv_builder(
 
             use crate::utils::mysql::{build_mysql_election, build_mysql_kv_backend};
 
+            let pool_options = opts.mysql_pool.clone().unwrap_or_default();
             let kv_backend: KvBackendRef = build_mysql_kv_backend(
                 &opts.store_addrs,
                 opts.backend_tls.as_ref(),
+                &pool_options,
                 &opts.meta_table_name,
                 opts.max_txn_ops,
             )
@@ -387,6 +394,7 @@ pub async fn metasrv_builder(
             let election = build_mysql_election(
                 &opts.store_addrs,
                 opts.backend_tls.as_ref(),
+                &pool_options,
                 opts.grpc.server_addr.clone(),
                 opts.store_key_prefix.clone(),
                 candidate_lease_ttl,
@@ -541,6 +549,24 @@ mod tests {
         assert!(matches!(err, error::Error::RepartitionGcRequired { .. }));
         assert!(instance.http_server().is_none());
         assert!(matches!(instance.mut_http_server(), Either::Left(Some(_))));
+    }
+
+    #[cfg(feature = "mysql_kvbackend")]
+    #[tokio::test]
+    async fn metasrv_builder_rejects_mysql_pool_for_other_backends() {
+        let opts = MetasrvOptions {
+            backend: BackendImpl::EtcdStore,
+            mysql_pool: Some(Default::default()),
+            ..Default::default()
+        };
+
+        // Fails before any backend is contacted.
+        let err = metasrv_builder(&opts, &Plugins::new(), None)
+            .await
+            .err()
+            .expect("mysql_pool with a non-MySQL backend must be rejected");
+        assert!(matches!(err, error::Error::InvalidArguments { .. }));
+        assert!(err.to_string().contains("mysql_pool"));
     }
 
     struct TestExtraHttpRouterProvider;

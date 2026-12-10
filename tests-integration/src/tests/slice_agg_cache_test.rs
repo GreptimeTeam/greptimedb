@@ -80,6 +80,8 @@ async fn query_in(
 enum Plan {
     /// Not rewritten.
     Original,
+    /// Slices taken from a time bucket the query groups by.
+    Bucket,
     /// Slices from an added group key.
     Added,
 }
@@ -95,7 +97,7 @@ fn queries(start: i64, end: i64) -> Vec<(String, Plan)> {
                 "SELECT date_bin(INTERVAL '10 minutes', ts) AS b, host, count(*), sum(v), avg(v), max(v) \
                  FROM {TABLE} WHERE {range} GROUP BY b, host ORDER BY b, host"
             ),
-            Plan::Added,
+            Plan::Bucket,
         ),
         // The time index is not projected, so the scan has to carry it for slicing.
         (
@@ -128,6 +130,39 @@ fn queries(start: i64, end: i64) -> Vec<(String, Plan)> {
         (
             format!(
                 "SELECT date_bin(INTERVAL '30 minutes', ts) AS b, approx_distinct(CAST(v AS BIGINT)) FROM {TABLE} \
+                 WHERE {range} GROUP BY b ORDER BY b"
+            ),
+            Plan::Bucket,
+        ),
+        // A string interval makes `date_bin` cast the time index to nanoseconds.
+        (
+            format!(
+                "SELECT date_bin('20 minutes', ts) AS b, count(*), sum(v) FROM {TABLE} \
+                 WHERE {range} GROUP BY b ORDER BY b"
+            ),
+            Plan::Bucket,
+        ),
+        // The aggregation groups by a column a projection computes as the bucket.
+        (
+            format!(
+                "WITH t AS (SELECT date_bin(INTERVAL '10 minutes', ts) AS b, ts, v FROM {TABLE} \
+                 WHERE {range}) SELECT b, count(*), sum(v) FROM t GROUP BY b ORDER BY b"
+            ),
+            Plan::Bucket,
+        ),
+        // A cast to a time zone shifts the epoch value, so the bucket no longer gives the
+        // slice of the row.
+        (
+            format!(
+                "SELECT date_bin('20 minutes', arrow_cast(ts, 'Timestamp(Nanosecond, Some(\"+08:00\"))')) \
+                 AS b, count(*), sum(v) FROM {TABLE} WHERE {range} GROUP BY b ORDER BY b"
+            ),
+            Plan::Added,
+        ),
+        // Buckets that cross slice boundaries.
+        (
+            format!(
+                "SELECT date_bin(INTERVAL '25 minutes', ts) AS b, count(*), sum(v) FROM {TABLE} \
                  WHERE {range} GROUP BY b ORDER BY b"
             ),
             Plan::Added,
@@ -245,14 +280,15 @@ async fn test_slice_agg_cache_matches_uncached_results() {
     create_table(&instance, &mut rng).await;
 
     // The rewritten shapes must hit the cache when repeated, otherwise the comparisons
-    // below prove nothing. A plan is rewritten from its second run.
+    // below prove nothing. A plan with an added key is rewritten from its second run.
     let (start, end) = (
         BASE_MS + 30 * MINUTE_MS,
         BASE_MS + 7 * HOUR_MS + 5 * MINUTE_MS,
     );
     for (sql, plan) in queries(start, end) {
         let first = explain(&instance, &sql).await;
-        assert!(!first.contains("SliceAggExec"), "`{sql}`: {first}");
+        let rewritten_first = first.contains("SliceAggExec");
+        assert_eq!(plan == Plan::Bucket, rewritten_first, "`{sql}`: {first}");
         query(&instance, &sql, true).await;
         let explain = explain_cached(&instance, &sql).await;
         let hits = slice_hits(&explain);
@@ -263,7 +299,11 @@ async fn test_slice_agg_cache_matches_uncached_results() {
                 hits.is_some_and(|h| h > 0),
                 "expected cache hits for `{sql}`, got {hits:?}"
             );
-            assert!(explain.contains("slice_start("), "`{sql}`");
+            assert_eq!(
+                plan == Plan::Added,
+                explain.contains("slice_start("),
+                "`{sql}`"
+            );
             // The window cuts the first and last slices short; they are never cached.
             assert!(
                 explain.contains("slice_uncacheable: 2"),
@@ -384,6 +424,33 @@ async fn test_slice_agg_cache_matches_uncached_results() {
     let expected = query(&instance, &earliest, false).await;
     for _ in 0..2 {
         assert_eq!(expected, query(&instance, &earliest, true).await);
+    }
+
+    // `date_bin` returns null for millisecond timestamps past 2262, whose nanoseconds
+    // overflow i64.
+    execute_sql(
+        &instance,
+        "CREATE TABLE slice_far (ts TIMESTAMP(3) TIME INDEX, v DOUBLE)",
+    )
+    .await;
+    let year_2300 = 10_413_792_000_000i64;
+    execute_sql(
+        &instance,
+        &format!(
+            "INSERT INTO slice_far VALUES ({year_2300}, 1), ({}, 2)",
+            year_2300 + HOUR_MS
+        ),
+    )
+    .await;
+    execute_sql(&instance, "ADMIN FLUSH_TABLE('slice_far')").await;
+    let far = format!(
+        "SELECT date_bin(INTERVAL '5 minutes', ts) AS b, count(*) FROM slice_far \
+         WHERE ts >= {year_2300}::TIMESTAMP(3) AND ts < {}::TIMESTAMP(3) GROUP BY b",
+        year_2300 + 2 * HOUR_MS
+    );
+    let expected = query(&instance, &far, false).await;
+    for _ in 0..2 {
+        assert_eq!(expected, query(&instance, &far, true).await);
     }
 
     // Metric engine tables are never rewritten.

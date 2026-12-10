@@ -32,9 +32,11 @@ use std::sync::{Arc, Mutex};
 
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
+use datafusion::arrow::datatypes::DataType;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -45,9 +47,10 @@ use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, InputOrderMode, Partitioning, PlanProperties,
     replace_children_if_necessary,
 };
-use datafusion_common::Result;
 use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::Expr;
+use datafusion_functions::datetime::date_bin::DateBinFunc;
 use datafusion_physical_expr::PhysicalExpr;
 use table::predicate::implied_time_range_from_exprs;
 use table::table::scan::RegionScanExec;
@@ -60,6 +63,7 @@ use self::identity::{has_non_immutable_expr, plan_exprs, plan_identity};
 use self::store::SliceCacheStore;
 
 const SLICE_SECONDS: i64 = 3600;
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 const MAX_SLICES: i64 = 10_000;
 const SLICE_COLUMN: &str = "__slice_start";
 const SLICE_TS_COLUMN: &str = "__slice_ts";
@@ -286,29 +290,60 @@ fn rewrite(
     let Some((input, input_ts)) = carry_scan_column(agg.input(), scan_ts)? else {
         return skip("unsupported_plan");
     };
-    if store.seen.get(&identity).is_none() {
-        store.seen.insert(identity, ());
-        return skip("first_run");
+    // A group key that falls in one slice per group gives the slice of each group, so the
+    // aggregation stays as planned. An extra key column doubles the cost of grouping
+    // even when it adds no groups.
+    let mut bucket = None;
+    for (index, (expr, _)) in agg.group_expr().expr().iter().enumerate() {
+        if let Some(scale) = bucket_below(expr, agg.input(), scan_ts, ts_unit, (start, end))? {
+            bucket = Some((index, scale));
+            break;
+        }
     }
-    let mut group_exprs = agg.group_expr().expr().to_vec();
-    let index = group_exprs.len();
-    group_exprs.push((
-        Arc::new(SliceStartExpr {
-            name: ts_name.clone(),
-            index: input_ts,
-            width,
-        }),
-        SLICE_COLUMN.to_string(),
-    ));
-    let partial = Arc::new(AggregateExec::try_new(
-        AggregateMode::Partial,
-        PhysicalGroupBy::new_single(group_exprs),
-        agg.aggr_expr().to_vec(),
-        agg.filter_expr().to_vec(),
-        input.clone(),
-        input.schema(),
-    )?);
-    let slice_column = SliceColumn { index, width };
+    let (partial, slice_column) = match bucket {
+        Some((index, scale)) => (
+            node.clone(),
+            SliceColumn {
+                index,
+                added: false,
+                scale,
+                width,
+            },
+        ),
+        None => {
+            if store.seen.get(&identity).is_none() {
+                store.seen.insert(identity, ());
+                return skip("first_run");
+            }
+            let mut group_exprs = agg.group_expr().expr().to_vec();
+            let index = group_exprs.len();
+            group_exprs.push((
+                Arc::new(SliceStartExpr {
+                    name: ts_name.clone(),
+                    index: input_ts,
+                    width,
+                }),
+                SLICE_COLUMN.to_string(),
+            ));
+            let partial = AggregateExec::try_new(
+                AggregateMode::Partial,
+                PhysicalGroupBy::new_single(group_exprs),
+                agg.aggr_expr().to_vec(),
+                agg.filter_expr().to_vec(),
+                input.clone(),
+                input.schema(),
+            )?;
+            (
+                Arc::new(partial) as Arc<dyn ExecutionPlan>,
+                SliceColumn {
+                    index,
+                    added: true,
+                    scale: 1,
+                    width,
+                },
+            )
+        }
+    };
 
     Ok(Some(Arc::new(SliceAggExec {
         input: partial,
@@ -416,6 +451,114 @@ fn split_slices(
         return Err("no_full_slice");
     }
     Ok(slices)
+}
+
+/// If every group of `expr` lies within one slice, returns how many units of `expr` make
+/// one unit of the time index. That holds for the time index itself and for `date_bin`
+/// from the epoch whose stride divides the slice width and is a whole number of time
+/// units. An interval given as a string makes `date_bin` cast the time index to
+/// nanoseconds; with an origin, `date_bin` is not accepted.
+fn bucket_within_slice(
+    expr: &Arc<dyn PhysicalExpr>,
+    ts_index: usize,
+    ts_unit: TimeUnit,
+    (start, end): (i64, i64),
+) -> Option<i64> {
+    let is_ts = |e: &Arc<dyn PhysicalExpr>| {
+        e.downcast_ref::<Column>()
+            .is_some_and(|c| c.index() == ts_index)
+    };
+    if is_ts(expr) {
+        return Some(1);
+    }
+    let func = expr.downcast_ref::<ScalarFunctionExpr>()?;
+    let args = func.args();
+    if !func.fun().inner().is::<DateBinFunc>() || args.len() != 2 {
+        return None;
+    }
+    let scale = if is_ts(&args[1]) {
+        1
+    } else {
+        let cast = args[1].downcast_ref::<CastExpr>()?;
+        // The time index has no time zone, and a cast to one shifts the epoch value.
+        if !is_ts(cast.expr())
+            || !matches!(
+                cast.cast_type(),
+                DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Nanosecond, None)
+            )
+        {
+            return None;
+        }
+        ts_unit.factor() as i64
+    };
+    let stride = match args[0].downcast_ref::<Literal>().map(|l| l.value()) {
+        Some(ScalarValue::IntervalMonthDayNano(Some(v))) if v.months == 0 => (v.days as i64)
+            .checked_mul(NANOS_PER_DAY)
+            .and_then(|d| d.checked_add(v.nanoseconds)),
+        Some(ScalarValue::IntervalDayTime(Some(v))) => (v.days as i64)
+            .checked_mul(NANOS_PER_DAY)
+            .and_then(|d| d.checked_add(v.milliseconds as i64 * 1_000_000)),
+        _ => None,
+    };
+    // `date_bin` bins in nanoseconds and returns null for a timestamp whose nanoseconds or
+    // bin overflow i64, so every row in `[start, end)` must convert and round down.
+    let factor = ts_unit.factor() as i64;
+    let in_range = start
+        .checked_mul(factor)
+        .zip(stride)
+        .and_then(|(start, stride)| start.checked_sub(stride))
+        .is_some()
+        && (end - 1).checked_mul(factor).is_some();
+    stride
+        .is_some_and(|stride| {
+            in_range
+                && stride > 0
+                && (SLICE_SECONDS * 1_000_000_000) % stride == 0
+                && stride % factor == 0
+        })
+        .then_some(scale)
+}
+
+/// Applies [bucket_within_slice] to `expr` over the output of `plan`, following a column
+/// down the row-wise operators above the scan to the expression that computes it, as for
+/// a bucket defined in a subquery.
+fn bucket_below(
+    expr: &Arc<dyn PhysicalExpr>,
+    plan: &Arc<dyn ExecutionPlan>,
+    scan_ts: usize,
+    ts_unit: TimeUnit,
+    range: (i64, i64),
+) -> Result<Option<i64>> {
+    if let Some((carried, ts_index)) = carry_scan_column(plan, scan_ts)?
+        && Arc::ptr_eq(&carried, plan)
+        && let Some(scale) = bucket_within_slice(expr, ts_index, ts_unit, range)
+    {
+        return Ok(Some(scale));
+    }
+    let Some(column) = expr.downcast_ref::<Column>() else {
+        return Ok(None);
+    };
+    let (expr, input): (Arc<dyn PhysicalExpr>, _) =
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+            (
+                projection.expr()[column.index()].expr.clone(),
+                projection.input().clone(),
+            )
+        } else if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+            let index = filter
+                .projection()
+                .as_ref()
+                .map_or(column.index(), |projection| projection[column.index()]);
+            (
+                Arc::new(Column::new(column.name(), index)),
+                filter.input().clone(),
+            )
+        } else if plan.is::<CooperativeExec>() {
+            (expr.clone(), plan.children()[0].clone())
+        } else {
+            return Ok(None);
+        };
+    bucket_below(&expr, &input, scan_ts, ts_unit, range)
 }
 
 fn skip(reason: &str) -> Result<Option<Arc<dyn ExecutionPlan>>> {

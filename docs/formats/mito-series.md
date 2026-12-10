@@ -11,7 +11,7 @@ Region manifests serialize these roles as `narthex_samples` and
 
 ## Region manifest
 
-A series index owns numbered `<region_dir>/<file_id>/part-<n>.series`
+A series index owns numbered `<region_dir>/index/<file_id>/part-<n>.series`
 objects. The region manifest records each part's `file_size` in ordinal order
 and the final part's `catalog_tail_size`, measured from the start of its catalog
 to EOF. The manifest determines physical ownership. A byte copy of a part

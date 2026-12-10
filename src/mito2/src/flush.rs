@@ -2427,6 +2427,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_uncommitted_ssts_cleanup_cancelled_narthex_series() {
+        use crate::sst::file::{NarthexFileKind, RegionFileId};
+        use crate::sst::location;
+        use crate::sst::parquet::writer::SstWriteGuard;
+
+        let env = SchedulerEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        let file_id = store_api::storage::FileId::random();
+        let dir = location::narthex_series_index_dir(
+            &env.access_layer.build_region_dir(region_id),
+            file_id,
+        );
+        let part = location::narthex_part_path(&dir, 0, "series");
+        let store = env.access_layer.object_store();
+        let uncommitted = UncommittedSsts::new(region_id, env.access_layer.clone(), None);
+
+        let (uploaded, first_part) = oneshot::channel();
+        let task = tokio::spawn({
+            let uncommitted = uncommitted.clone();
+            let store = store.clone();
+            let part = part.clone();
+            async move {
+                uncommitted
+                    .before_create_narthex(
+                        RegionFileId::new(region_id, file_id),
+                        NarthexFileKind::SeriesIndex,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .write(&part, Bytes::from_static(b"series"))
+                    .await
+                    .unwrap();
+                uploaded.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        // Cancel after the upload and before any finalized metadata can be tracked.
+        first_part.await.unwrap();
+        assert_eq!(
+            store.read(&part).await.unwrap().to_bytes(),
+            b"series".as_slice()
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        uncommitted.cleanup_for_test().await.unwrap();
+        assert!(!store.exists(&part).await.unwrap());
+        assert!(!store.exists(&dir).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_uncommitted_ssts_cleanup_finalized_file() {
         let env = SchedulerEnv::new().await;
         let region_id = RegionId::new(1, 1);

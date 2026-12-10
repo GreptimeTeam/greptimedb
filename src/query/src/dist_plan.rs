@@ -14,6 +14,7 @@
 
 mod analyzer;
 mod commutativity;
+mod dist_join_planner;
 mod dyn_filter_bridge;
 mod filter_id;
 mod merge_scan;
@@ -27,6 +28,11 @@ mod remote_dyn_filter_registry;
 pub use analyzer::{DistPlannerAnalyzer, DistPlannerOptions};
 #[cfg(test)]
 pub(crate) use commutativity::{Categorizer, Commutativity};
+#[cfg(test)]
+pub(crate) use dist_join_planner::DistJoinTableStats;
+pub(crate) use dist_join_planner::{
+    DistJoinStats, aggregate_region_stats, candidate_joins, expected_region_ids,
+};
 pub use filter_id::{FilterFingerprint, FilterId, ParseFilterIdError, RemoteDynFilterProducerId};
 pub use merge_scan::{MergeScanExec, MergeScanLogicalPlan};
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};

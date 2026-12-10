@@ -194,8 +194,10 @@ mod tests {
             object_store::services::Fs::default().root(root.path().to_str().unwrap()),
         )
         .unwrap();
-        let dir =
-            crate::sst::location::narthex_file_dir("region/", store_api::storage::FileId::random());
+        let dir = crate::sst::location::narthex_series_index_dir(
+            "region/",
+            store_api::storage::FileId::random(),
+        );
         let mut outputs = Outputs {
             store: store.clone(),
             active: None,
@@ -203,9 +205,9 @@ mod tests {
             committed: false,
             upload: None,
         };
-        outputs.open(format!("{dir}part-0.samples")).await.unwrap();
+        outputs.open(format!("{dir}part-0.series")).await.unwrap();
         outputs.write(vec![1, 2, 3]).await.unwrap();
-        outputs.close(FileType::Samples(0)).await.unwrap();
+        outputs.close(FileType::Series(0)).await.unwrap();
         assert!(root.path().join(&dir).is_dir());
         outputs.cleanup().await.unwrap();
         assert!(!root.path().join(&dir).exists());
