@@ -39,7 +39,8 @@ use rand::{Rng, SeedableRng};
 
 use super::{
     CounterReset, FieldSamples, FloatWindow, POSITION_COMPARISONS, PendingBatch, RangeEvaluator,
-    RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, subquery_grid,
+    RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, expired_float_samples,
+    subquery_grid,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::functions::{
@@ -61,6 +62,26 @@ use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 type Row = (i64, Vec<Option<f64>>);
 
 #[test]
+fn expiration_probe_matches_full_search() {
+    let mut timestamps = vec![i64::MIN];
+    timestamps.extend((-128..=128).map(|i| i / 2 * 3));
+    timestamps.push(i64::MAX);
+    let limits = [i128::from(i64::MIN) - 1, i128::from(i64::MIN)]
+        .into_iter()
+        .chain(-193..=193)
+        .chain([i128::from(i64::MAX), i128::from(i64::MAX) + 1]);
+    for lower in limits {
+        for count in 0..=timestamps.len() {
+            let times = &timestamps[..count];
+            assert_eq!(
+                expired_float_samples(times, lower),
+                times.partition_point(|&timestamp| i128::from(timestamp) <= lower),
+            );
+        }
+    }
+}
+
+#[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
         let field = FieldSamples {
@@ -68,7 +89,7 @@ fn accumulate_positioning_comparison_counts() {
             ..Default::default()
         };
         let mut pending = PendingBatch::with_fields(1);
-        POSITION_COMPARISONS.store(0, std::sync::atomic::Ordering::Relaxed);
+        POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
             let eval_ts = point as i64 + window_samples as i64 - 1;
             accumulate(&mut pending, point, eval_ts, std::slice::from_ref(&field));
@@ -76,7 +97,7 @@ fn accumulate_positioning_comparison_counts() {
                 pending.clear_points();
             }
         }
-        POSITION_COMPARISONS.load(std::sync::atomic::Ordering::Relaxed)
+        POSITION_COMPARISONS.with(std::cell::Cell::get)
     }
 
     assert_eq!(count(100_000, 100_000, 6, 1), 200_005);
@@ -2572,6 +2593,52 @@ fn retains_only_samples_later_windows_need() {
             .unwrap();
         // At most one window plus one grid step of samples survives each chunk.
         assert!(evaluator.fields[0].timestamps.len() <= 60);
+    }
+}
+
+#[test]
+fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
+    for len in [63, 64, 65, 66, 154, 611] {
+        let timestamps: Vec<_> = (0..len as i64).collect();
+        for (period, edges) in [(4, false), (113, false), (113, true)] {
+            let values: Vec<_> = (0..len)
+                .map(|i| match (edges, i % 23) {
+                    (true, 0) => f64::NAN,
+                    (true, 1) => f64::INFINITY,
+                    (true, 2) => -0.0,
+                    (true, 3) => f64::NEG_INFINITY,
+                    _ => (i % period) as f64,
+                })
+                .collect();
+            let mut scalar = FieldSamples::new(true);
+            let mut bulk = FieldSamples::new(true);
+            for field in [&mut scalar, &mut bulk] {
+                field.base = 700;
+                field.push(-1, None, 90.0);
+            }
+            for (&timestamp, &value) in timestamps.iter().zip(&values) {
+                scalar.push(timestamp, None, value);
+            }
+            for split in [0, 1, len / 2, len] {
+                let (earlier, later) = timestamps.split_at(split);
+                let (first, second) = values.split_at(split);
+                bulk.timestamps.truncate(1);
+                bulk.values.truncate(1);
+                bulk.resets.clear();
+                bulk.push_bulk(earlier, None, first);
+                bulk.push_bulk(later, None, second);
+                assert!(
+                    bulk.resets
+                        .iter()
+                        .map(|r| (r.position, r.previous_value.to_bits()))
+                        .eq(scalar
+                            .resets
+                            .iter()
+                            .map(|r| (r.position, r.previous_value.to_bits()))),
+                    "len={len}, period={period}, edges={edges}, split={split}"
+                );
+            }
+        }
     }
 }
 
