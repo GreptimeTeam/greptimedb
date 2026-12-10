@@ -2026,6 +2026,19 @@ impl RegionEngine for MitoEngine {
         Ok(true)
     }
 
+    async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .workers
+            .submit_to_worker(
+                region_id,
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender },
+            )
+            .await
+            .map_err(BoxedError::new)?;
+        receiver.await.context(RecvSnafu).map_err(BoxedError::new)
+    }
+
     async fn set_region_role_state_gracefully(
         &self,
         region_id: RegionId,

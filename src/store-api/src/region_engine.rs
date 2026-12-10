@@ -1748,8 +1748,8 @@ pub trait RegionEngine: Send + Sync {
 
     /// Sets [RegionRole] for a region from a lease the metasrv grants until `deadline`, in reply
     /// to a heartbeat sent at `sent_at`. Returns false if the engine ignores a Leader lease because
-    /// the region was downgraded or (re)opened after `sent_at`, a catchup runs on it, or it waits
-    /// for a reload.
+    /// the region was downgraded, (re)opened or began entering staging after `sent_at`, a catchup
+    /// runs on it, or it waits for a reload.
     ///
     /// The region must not acknowledge a write whose WAL append completes at or after the
     /// deadline of its latest Leader or StagingLeader lease. Leases of other roles do not extend
@@ -1818,6 +1818,13 @@ pub trait RegionEngine: Send + Sync {
         region_id: RegionId,
         region_role_state: SettableRegionRoleState,
     ) -> Result<SetRegionRoleStateResponse, BoxedError>;
+
+    /// Saves the metadata the engine backfilled when it opened the region, once a Leader lease
+    /// made the region a writable leader. Unlike [Self::set_region_role_state_gracefully], it
+    /// never changes the role: it skips a region that is no longer a writable leader.
+    async fn persist_backfilled_metadata(&self, _region_id: RegionId) -> Result<(), BoxedError> {
+        Ok(())
+    }
 
     /// Indicates region role.
     ///

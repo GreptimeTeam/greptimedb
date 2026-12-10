@@ -621,6 +621,24 @@ impl RegionServer {
         }
     }
 
+    /// Saves the metadata backfilled when the region was opened, see
+    /// [`RegionEngine::persist_backfilled_metadata`](store_api::region_engine::RegionEngine::persist_backfilled_metadata).
+    pub async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<()> {
+        // Cloning releases the DashMap guard before awaiting the engine operation.
+        let engine = self
+            .inner
+            .region_map
+            .get(&region_id)
+            .map(|entry| entry.value().clone());
+        if let Some(engine) = engine {
+            engine
+                .persist_backfilled_metadata(region_id)
+                .await
+                .with_context(|_| HandleRegionRequestSnafu { region_id })?;
+        }
+        Ok(())
+    }
+
     pub fn runtime(&self) -> Runtime {
         self.inner.runtime.clone()
     }
