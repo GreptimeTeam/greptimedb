@@ -945,6 +945,62 @@ mod test {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_flight_bulk_omitted_partition_column_default() {
+        let (db, server) = setup_grpc_server(
+            StorageType::File,
+            "test_flight_bulk_omitted_partition_column_default",
+        )
+        .await;
+        let addr = server.bind_addr().unwrap().to_string();
+
+        let client = Client::with_urls(vec![addr]);
+        let client = Database::new_with_dbname("greptime-public", client);
+        client
+            .sql(
+                "CREATE TABLE foo (ts TIMESTAMP TIME INDEX, a INT NOT NULL, \"B\" STRING NOT NULL, PRIMARY KEY (a, \"B\")) \
+                 PARTITION ON COLUMNS (\"B\") (\"B\" < 'm', \"B\" >= 'm')",
+            )
+            .await
+            .unwrap();
+
+        let batch = create_record_batches_without_nullable_column(1)
+            .remove(0)
+            .into_df_record_batch();
+        let mut messages = vec![encode_put_schema(batch.schema().as_ref())];
+        messages.extend(FlightEncoder::default().encode(FlightMessage::RecordBatch(batch)));
+        let mut responses = client
+            .do_put_with_hints(tokio_stream::iter(messages).boxed(), &[])
+            .await
+            .unwrap();
+        assert_eq!(responses.next().await.unwrap().unwrap().affected_rows(), 0);
+        let Some(Err(err)) = responses.next().await else {
+            panic!("expected the bulk write without a partition column to fail");
+        };
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        let message = err.to_string();
+        assert!(
+            message.contains("Partition column 'B' is missing and has no default value"),
+            "{message}"
+        );
+
+        client
+            .sql("ALTER TABLE foo MODIFY COLUMN \"B\" SET DEFAULT 'z'")
+            .await
+            .unwrap();
+        test_put_record_batches(&client, create_record_batches_without_nullable_column(1)).await;
+
+        // A row routed by NULL would sit in the `B < 'm'` region and be filtered out.
+        let sql = "select count(*) from foo where `B` = 'z'";
+        let expected = "\
++----------+
+| count(*) |
++----------+
+| 9        |
++----------+";
+        query_and_expect(db.frontend().as_ref(), sql, expected).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_distributed_frontend_database_and_flight_health() {
         common_telemetry::init_default_ut_logging();
 
