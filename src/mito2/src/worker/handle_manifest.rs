@@ -64,6 +64,7 @@ pub(crate) type RegionEditQueues = HashMap<RegionId, RegionEditQueue>;
 pub(crate) enum RegionEditDispatch {
     Started,
     Queued,
+    Completed,
     Rejected,
 }
 
@@ -373,7 +374,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.handle_region_edit(request)
     }
 
-    /// Executes an admitted edit and reports whether it started, queued, or failed synchronously.
+    /// Executes an admitted edit and reports whether the queue can continue draining.
     fn handle_region_edit(&mut self, request: RegionEditRequest) -> RegionEditDispatch {
         let region_id = request.region_id;
         let Some(region) = self.regions.get_region(region_id) else {
@@ -456,6 +457,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return RegionEditDispatch::Rejected;
             }
         };
+
+        if matches!(kind, RegionEditKind::Ingest { .. }) && edit.files_to_add.is_empty() {
+            waiters.reply_with(|| Ok(()));
+            return RegionEditDispatch::Completed;
+        }
 
         // Allow retrieving `is_staging` before spawn the edit region task.
         let is_staging = region.is_staging();
@@ -820,11 +826,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let Some(request) = next else {
                 return;
             };
-            // Rejected edits produce no completion notification. Keep draining them so neither
+            // Synchronously completed or rejected edits produce no completion notification. Keep draining them so neither
             // the next edit nor the staging boundary is stranded. Execution bypasses admission.
             match self.handle_region_edit(request) {
                 RegionEditDispatch::Started | RegionEditDispatch::Queued => return,
-                RegionEditDispatch::Rejected => continue,
+                RegionEditDispatch::Completed | RegionEditDispatch::Rejected => continue,
             }
         }
     }
@@ -1058,7 +1064,7 @@ fn prepare_region_edit(
         }
     );
     let current = region.version_control.current();
-    // The worker rechecks the routing fence after queueing, before publishing a new file.
+    // The worker checks the current routing version before publishing new files.
     let ingest_scope = match kind {
         RegionEditKind::Ingest {
             partition_expr_version,
@@ -1079,6 +1085,39 @@ fn prepare_region_edit(
             reason: "Unsupported SST level",
         }
     );
+    // Single-file edits need no allocation for duplicate detection.
+    let single_file = edit.files_to_add.len() == 1;
+    let mut seen = HashSet::new();
+    let mut ingested_bytes = 0u64;
+    edit.files_to_add.retain_mut(|file| {
+        // The proof is a statement about the bytes, so a visible object keeps whatever it already
+        // states; an external caller proves nothing about an object this region has not seen.
+        let visible = current
+            .version
+            .ssts
+            .levels()
+            .iter()
+            .filter_map(|level| level.files.get(&file.file_id))
+            .find(|handle| handle.file_id() == file.file_id());
+        if let Some(visible) = visible {
+            if is_ingest {
+                return false;
+            }
+            file.row_sequence_provenance = visible.meta_ref().row_sequence_provenance;
+        } else if external {
+            file.row_sequence_provenance = None;
+            if is_ingest {
+                if !single_file && !seen.insert(file.file_id()) {
+                    return false;
+                }
+                file.partition_expr = ingest_scope.clone();
+                if matches!(file.format, file::FileFormat::Parquet) {
+                    ingested_bytes = ingested_bytes.saturating_add(file.file_size);
+                }
+            }
+        }
+        true
+    });
     let sequence =
         if edit.files_to_add.is_empty() {
             None
@@ -1092,39 +1131,10 @@ fn prepare_region_edit(
             edit.committed_sequence = Some(sequence);
             NonZeroU64::new(sequence)
         };
-    // Single-file edits need no allocation for duplicate detection.
-    let single_file = edit.files_to_add.len() == 1;
-    let mut seen = HashSet::new();
-    let mut ingested_bytes = 0u64;
     for file in &mut edit.files_to_add {
         file.sequence = sequence;
         file.preserve_row_sequence = false;
         file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
-        // The proof is a statement about the bytes, so a visible object keeps whatever it already
-        // states; an external caller proves nothing about an object this region has not seen.
-        let visible = current
-            .version
-            .ssts
-            .levels()
-            .iter()
-            .filter_map(|level| level.files.get(&file.file_id))
-            .find(|handle| handle.file_id() == file.file_id());
-        if let Some(visible) = visible {
-            file.row_sequence_provenance = visible.meta_ref().row_sequence_provenance;
-            if is_ingest {
-                file.partition_expr = visible.meta_ref().partition_expr.clone();
-            }
-        } else if external {
-            file.row_sequence_provenance = None;
-            if is_ingest {
-                file.partition_expr = ingest_scope.clone();
-                if matches!(file.format, file::FileFormat::Parquet)
-                    && (single_file || seen.insert(file.file_id()))
-                {
-                    ingested_bytes = ingested_bytes.saturating_add(file.file_size);
-                }
-            }
-        }
     }
     Ok(ingested_bytes)
 }

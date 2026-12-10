@@ -634,8 +634,8 @@ impl MitoEngine {
     /// Publishes newly written, region-local SSTs and counts their Parquet bytes as write load.
     /// The region remains writable. The worker assigns the files a new sequence and clears
     /// caller-supplied dedup trust. Newly visible files do not inherit sequence provenance
-    /// from the caller. Files already visible in the region retain their provenance and do
-    /// not contribute to write load again.
+    /// from the caller. Already-visible files retain their sequence and metadata. Retrying a batch
+    /// containing only visible files leaves the manifest and write-load counter unchanged.
     ///
     /// A stale routing version returns `PartitionExprVersionMismatch` with status
     /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.

@@ -2012,6 +2012,18 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
         err,
         crate::error::Error::RejectWriteInStaging { .. }
     ));
+    let err = engine
+        .ingest_ssts(
+            region_id,
+            test_region_edit(region_id, FileId::random()).files_to_add,
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::error::Error::RejectWriteInStaging { .. }
+    ));
     engine.stop().await.unwrap();
 }
 
@@ -2360,11 +2372,10 @@ async fn test_ingest_ssts_write_statistics() {
         })
         .await;
     let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
     engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(CreateRequestBuilder::new().build()),
-        )
+        .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
     let file = |size| FileMeta {
@@ -2407,6 +2418,9 @@ async fn test_ingest_ssts_write_statistics() {
             .iter()
             .all(|level| !level.files.contains_key(&stale.file_id))
     );
+    let region = engine.get_region(region_id).unwrap();
+    let imported_id = imported.file_id;
+    let imported_sequence = region.manifest_ctx.manifest().await.files[&imported_id].sequence;
     let first = file(200);
     engine
         .ingest_ssts(region_id, vec![imported, first.clone(), first.clone()], 0)
@@ -2417,7 +2431,25 @@ async fn test_ingest_ssts_write_statistics() {
         200,
         "exclude visible and in-request duplicates"
     );
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows(0, 1),
+        },
+    )
+    .await;
+    let before = region.manifest_ctx.manifest().await;
+    assert_eq!(before.files[&imported_id].sequence, imported_sequence);
+    let sequence = region.version_control.current().last_sequence;
+    assert!(before.files[&first.file_id].sequence.unwrap().get() < sequence);
     engine.ingest_ssts(region_id, vec![first], 0).await.unwrap();
+    assert_eq!(
+        before.manifest_version,
+        region.manifest_ctx.manifest().await.manifest_version
+    );
+    assert_eq!(sequence, region.version_control.current().last_sequence);
     assert_eq!(statistic(), 200, "notification retry is not new ingestion");
     let mut invalid_level = file(400);
     invalid_level.level = 9;
