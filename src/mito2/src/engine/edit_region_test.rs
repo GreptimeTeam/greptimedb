@@ -744,8 +744,14 @@ async fn test_stalled_write_fails_fast_if_region_closed_during_editing() {
     assert!(edit_task.await.unwrap().is_err());
 }
 
+#[rstest::rstest]
+#[case::import(false, 0)]
+#[case::ingest(true, 60)]
 #[tokio::test]
-async fn test_raw_add_only_region_edits_are_merged() {
+async fn test_raw_add_only_region_edits_are_merged(
+    #[case] ingest: bool,
+    #[case] expected_bytes: u64,
+) {
     let mut env = TestEnv::new().await;
     let (engine, mut request_rx) = create_engine_with_request_listener(&mut env).await;
 
@@ -775,18 +781,36 @@ async fn test_raw_add_only_region_edits_are_merged() {
 
     // Both queued edits are raw add-only edits, so they should be merged into
     // a single edit and share the same committed sequence.
-    let second_file_id = FileId::random();
-    let second_edit = test_region_edit(region.region_id, second_file_id);
-    let second_edit_engine = engine.clone();
-    let second_edit_task =
-        tokio::spawn(async move { second_edit_engine.edit_region(region_id, second_edit).await });
+    let file = |file_size| FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        file_size,
+        ..Default::default()
+    };
+    let (a, b, c) = (file(10), file(20), file(30));
+    let second_file_id = a.file_id;
+    let third_file_id = c.file_id;
+    let submit = |files| {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            if ingest {
+                engine.ingest_ssts(region_id, files, 0).await
+            } else {
+                engine
+                    .edit_region(
+                        region_id,
+                        RegionEdit {
+                            files_to_add: files,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
+        })
+    };
+    let second_edit_task = submit(vec![a, b.clone()]);
     wait_worker_recv_event(&mut request_rx).await;
-
-    let third_file_id = FileId::random();
-    let third_edit = test_region_edit(region.region_id, third_file_id);
-    let third_edit_engine = engine.clone();
-    let third_edit_task =
-        tokio::spawn(async move { third_edit_engine.edit_region(region_id, third_edit).await });
+    let third_edit_task = submit(vec![b, c]);
     wait_worker_recv_event(&mut request_rx).await;
 
     drop(manifest_guard);
@@ -800,6 +824,13 @@ async fn test_raw_add_only_region_edits_are_merged() {
     assert_eq!(Some(1), region_file_sequence(&region, first_file_id));
     assert_eq!(Some(2), region_file_sequence(&region, second_file_id));
     assert_eq!(Some(2), region_file_sequence(&region, third_file_id));
+    assert_eq!(
+        engine
+            .get_region_statistic(region_id)
+            .unwrap()
+            .ingested_parquet_bytes,
+        expected_bytes
+    );
 }
 
 #[tokio::test]
@@ -2320,7 +2351,7 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
 }
 
 #[tokio::test]
-async fn test_bulk_ingestion_write_statistics() {
+async fn test_ingest_ssts_write_statistics() {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
@@ -2390,12 +2421,11 @@ async fn test_bulk_ingestion_write_statistics() {
     assert_eq!(statistic(), 200, "notification retry is not new ingestion");
     let mut invalid_level = file(400);
     invalid_level.level = 9;
-    assert!(
-        engine
-            .ingest_ssts(region_id, vec![invalid_level], 0)
-            .await
-            .is_err()
-    );
+    let error = engine
+        .ingest_ssts(region_id, vec![invalid_level], 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
     assert_eq!(statistic(), 200, "worker rejection must not count");
     engine
         .ingest_ssts(region_id, vec![file(300)], 0)
@@ -2411,7 +2441,54 @@ async fn test_bulk_ingestion_write_statistics() {
 }
 
 #[tokio::test]
-async fn test_bulk_ingestion_records_region_scope() {
+async fn test_ingest_ssts_excludes_narthex_bytes() {
+    use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
+    use crate::test_util::sparse_metric_create_request;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        file_size: 10,
+        format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            parts: smallvec::smallvec![NarthexSamplePartMeta {
+                file_size: 10,
+                tail_size: 1,
+            }],
+        })),
+        ..Default::default()
+    };
+    let file_id = file.file_id;
+    engine.ingest_ssts(region_id, vec![file], 0).await.unwrap();
+    assert_eq!(
+        Some(1),
+        region_file_sequence(&engine.get_region(region_id).unwrap(), file_id)
+    );
+    assert_eq!(
+        0,
+        engine
+            .get_region_statistic(region_id)
+            .unwrap()
+            .ingested_parquet_bytes
+    );
+}
+
+#[tokio::test]
+async fn test_ingest_ssts_records_region_scope() {
     use datatypes::value::Value;
     use partition::expr::col;
 

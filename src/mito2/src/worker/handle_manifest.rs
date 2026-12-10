@@ -46,7 +46,7 @@ use crate::region::opener::{
 };
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DdlRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
@@ -104,7 +104,7 @@ impl RegionEditQueue {
     }
 
     fn dequeue(&mut self) -> Option<RegionEditRequest> {
-        fn mergeable_import(request: &RegionEditRequest) -> Option<RegionEditKind> {
+        fn mergeable_edit_kind(request: &RegionEditRequest) -> Option<RegionEditKind> {
             let edit = &request.edit;
             // Only the `RegionEdit`:
             // 1. contains the "raw" (file without a sequence) files to add,
@@ -129,13 +129,13 @@ impl RegionEditQueue {
         }
 
         let mut merged = self.requests.pop_front()?;
-        let Some(kind) = mergeable_import(&merged) else {
+        let Some(kind) = mergeable_edit_kind(&merged) else {
             return Some(merged);
         };
 
-        // Merging must preserve the source and staging binding of every import.
+        // Merged edits share their kind (including the ingestion version) and staging binding.
         while let Some(request) = self.requests.pop_front_if(|request| {
-            mergeable_import(request) == Some(kind)
+            mergeable_edit_kind(request) == Some(kind)
                 && request.staging_partition_expr == merged.staging_partition_expr
         }) {
             merged.edit.files_to_add.extend(request.edit.files_to_add);
@@ -342,7 +342,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    fn is_import_without_staging_binding(request: &RegionEditRequest) -> bool {
+    fn is_edit_without_staging_binding(request: &RegionEditRequest) -> bool {
         request.staging_partition_expr.is_none()
     }
 
@@ -355,14 +355,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             || self.pending_ddls.has_enter_staging(region_id)
     }
 
-    /// Handles a newly received edit, rejecting unbound imports while EnterStaging drains
-    /// previously accepted edits. Queued edits bypass this admission check.
+    /// While EnterStaging drains admitted edits, new imports and direct ingestion need a staging
+    /// binding. Queued edits bypass this admission check.
     pub(crate) fn handle_incoming_region_edit(
         &mut self,
         request: RegionEditRequest,
     ) -> RegionEditDispatch {
         let region_id = request.region_id;
-        if Self::is_import_without_staging_binding(&request)
+        if Self::is_edit_without_staging_binding(&request)
             && self.has_pending_enter_staging(region_id)
         {
             request
@@ -383,8 +383,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Rejected;
         };
 
-        // Unbound imports must not be acknowledged into a manifest that staging can discard.
-        if Self::is_import_without_staging_binding(&request) && region.in_staging_session() {
+        // Unbound imports and direct ingestion cannot publish into a discardable staging manifest.
+        if Self::is_edit_without_staging_binding(&request) && region.in_staging_session() {
             request
                 .waiters
                 .reply_with(|| RejectWriteInStagingSnafu { region_id }.fail());
@@ -1033,12 +1033,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
+/// Prepares the edit and returns the newly ingested Parquet bytes to count after publication.
 fn prepare_region_edit(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
     kind: RegionEditKind,
 ) -> Result<u64> {
-    let external = !matches!(kind, RegionEditKind::Import { external: false });
+    let external = match kind {
+        RegionEditKind::Import { external } => external,
+        RegionEditKind::Ingest { .. } => true,
+    };
+    let is_ingest = matches!(kind, RegionEditKind::Ingest { .. });
     let region_id = region.region_id;
     region.version().options.validate_file_formats(
         region_id,
@@ -1059,12 +1064,8 @@ fn prepare_region_edit(
             partition_expr_version,
         } => {
             region.check_partition_expr_version(Some(partition_expr_version))?;
-            Some(
-                crate::region::parse_partition_expr(
-                    current.version.metadata.partition_expr.as_deref(),
-                )?
-                .map(file::PartitionExprRef::from),
-            )
+            parse_partition_expr(current.version.metadata.partition_expr.as_deref())?
+                .map(file::PartitionExprRef::from)
         }
         RegionEditKind::Import { .. } => None,
     };
@@ -1091,6 +1092,7 @@ fn prepare_region_edit(
             edit.committed_sequence = Some(sequence);
             NonZeroU64::new(sequence)
         };
+    // Single-file edits need no allocation for duplicate detection.
     let single_file = edit.files_to_add.len() == 1;
     let mut seen = HashSet::new();
     let mut ingested_bytes = 0u64;
@@ -1109,13 +1111,13 @@ fn prepare_region_edit(
             .find(|handle| handle.file_id() == file.file_id());
         if let Some(visible) = visible {
             file.row_sequence_provenance = visible.meta_ref().row_sequence_provenance;
-            if ingest_scope.is_some() {
+            if is_ingest {
                 file.partition_expr = visible.meta_ref().partition_expr.clone();
             }
         } else if external {
             file.row_sequence_provenance = None;
-            if let Some(scope) = &ingest_scope {
-                file.partition_expr = scope.clone();
+            if is_ingest {
+                file.partition_expr = ingest_scope.clone();
                 if matches!(file.format, file::FileFormat::Parquet)
                     && (single_file || seen.insert(file.file_id()))
                 {

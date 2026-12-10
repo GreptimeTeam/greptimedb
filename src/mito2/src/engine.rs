@@ -632,7 +632,13 @@ impl MitoEngine {
     }
 
     /// Publishes newly written, region-local SSTs and counts their Parquet bytes as write load.
-    /// The partition expression version identifies the routing rule used to write these files.
+    /// The region remains writable. The worker assigns the files a new sequence and clears
+    /// caller-supplied dedup trust. Newly visible files do not inherit sequence provenance
+    /// from the caller. Files already visible in the region retain their provenance and do
+    /// not contribute to write load again.
+    ///
+    /// A stale routing version returns `PartitionExprVersionMismatch` with status
+    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
     pub async fn ingest_ssts(
         &self,
         region_id: RegionId,

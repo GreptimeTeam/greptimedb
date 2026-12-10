@@ -942,7 +942,7 @@ pub struct RegionStatistic {
     /// Total ingested Parquet bytes since the region opened.
     /// Counts committed flush output and newly ingested region-local Parquet files.
     ///
-    /// Excludes index files, compaction and imported SSTs.
+    /// Excludes index files, compaction output, and generic file attachments such as repartition.
     /// Resets when the region instance is recreated; manifest replay does not increment it.
     /// Accepts the legacy `flushed_parquet_bytes` key; upgrade metasrv before datanodes.
     #[serde(default, alias = "flushed_parquet_bytes")]
