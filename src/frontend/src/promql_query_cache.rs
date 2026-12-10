@@ -64,6 +64,10 @@ const FILL_BYTES: u64 = 48;
 /// What one field of a key's schema is charged beyond the bytes of its text.
 const FIELD_BYTES: u64 = 64;
 
+/// What packing two adjacent fills into one batch adds beyond the rows of both: the packed
+/// batch's arrays and buffers, and the alignment `concat` rounds each new buffer up to.
+const PACKED_BATCH_BYTES: u64 = 1024;
+
 /// The planner that evaluated a PromQL query.
 ///
 /// Both routes evaluate the same expression on the same grid but build different
@@ -597,22 +601,45 @@ fn fill_bytes(fill: &Fill) -> Option<u64> {
     FILL_BYTES.checked_add(fill.retained_bytes)
 }
 
-/// The weight of an entry holding `first` and `second`, or [`None`] when the charge does not
-/// fit a cache weight.
+/// The bytes an entry holding fills charged `fills` is charged: its own overhead, its key, and
+/// one charge per fill.
 ///
 /// The sum is checked rather than saturated: a value whose charge overflows is refused, never
 /// charged the largest weight, because a few bytes would let a multi-gigabyte value outlive
 /// the budget it does not fit.
+fn entry_bytes(
+    identity: &QueryIdentity,
+    fills: impl IntoIterator<Item = Option<u64>>,
+) -> Option<u64> {
+    let mut bytes = ENTRY_OVERHEAD_BYTES.checked_add(identity.key_bytes())?;
+    for fill in fills {
+        bytes = bytes.checked_add(fill?)?;
+    }
+    Some(bytes)
+}
+
+/// The weight of an entry holding `first` and `second`, or [`None`] when the charge does not
+/// fit a cache weight.
 fn value_weight(
     identity: &QueryIdentity,
     first: Option<&Fill>,
     second: Option<&Fill>,
 ) -> Option<u32> {
-    let mut bytes = ENTRY_OVERHEAD_BYTES.checked_add(identity.key_bytes())?;
-    for fill in [first, second].into_iter().flatten() {
-        bytes = bytes.checked_add(fill_bytes(fill)?)?;
-    }
-    u32::try_from(bytes).ok()
+    let fills = [first, second].into_iter().flatten().map(fill_bytes);
+    u32::try_from(entry_bytes(identity, fills)?).ok()
+}
+
+/// The weight of an entry holding `kept` beside the two adjacent fills `left` and `right`
+/// packed into one fill, which is what [`join`] would charge.
+///
+/// The packed fill carries the rows of both, so its charge follows from the two fills'
+/// `retained_bytes` alone: it is known before a row is copied, which is what lets
+/// [`PromqlRollupCache::place`] refuse a join the budget cannot keep and leave the resident
+/// rows where they are.
+fn packed_weight(identity: &QueryIdentity, kept: &Fill, left: &Fill, right: &Fill) -> Option<u32> {
+    let rows = left.retained_bytes.checked_add(right.retained_bytes)?;
+    let packed = FILL_BYTES.checked_add(rows.checked_add(PACKED_BATCH_BYTES)?)?;
+    u32::try_from(entry_bytes(identity, [fill_bytes(kept), Some(packed)])?).ok()
 }
 
 /// The fill covering two adjacent fills, whose rows are physically joined into one batch.
@@ -885,8 +912,10 @@ impl PromqlRollupCache {
     ///
     /// A value whose charge does not fit the budget, or a weight, is not published at all:
     /// the resident span is left as it was rather than evicted for a fill the budget could
-    /// never keep. An annotated read never reaches this method: a message belongs to the
-    /// window that recorded it, not to the points it stored.
+    /// never keep. A fill that only joins by packing an edge the budget cannot keep is refused
+    /// before the pack, so the resident rows are neither copied nor replaced. An annotated read
+    /// never reaches this method: a message belongs to the window that recorded it, not to the
+    /// points it stored.
     ///
     /// A publication and a reset ([`PromqlRollupCache::clear`]) are mutually exclusive. The
     /// compute below reads the resident value and then returns the operation that replaces it,
@@ -951,7 +980,24 @@ impl PromqlRollupCache {
             };
             back
         };
-        let extended = if joined.end_ms() == resident.start_ms() {
+        let prepend = joined.end_ms() == resident.start_ms();
+        // An entry that already holds two fills packs the fill into the edge it meets, which
+        // copies both. The charge that packed edge would be is known from the two fills alone,
+        // so a join the budget or a weight cannot keep is refused here, before the copy: the
+        // resident rows stay as they are, and a refresh that can never be kept stops paying
+        // for the copy it would throw away.
+        if let Some(second) = &current.second {
+            let packed = if prepend {
+                packed_weight(identity, second, &joined, &current.first)
+            } else {
+                packed_weight(identity, &current.first, second, &joined)
+            };
+            let fits = packed.is_some_and(|weight| u64::from(weight) <= self.config.max_bytes());
+            if !fits {
+                return Op::Nop;
+            }
+        }
+        let extended = if prepend {
             prepended(&current, joined)
         } else {
             appended(&current, joined)
@@ -1614,6 +1660,66 @@ mod tests {
                 .is_empty(),
             "the fill the budget could not hold was not published at all"
         );
+    }
+
+    #[test]
+    fn a_join_the_budget_cannot_keep_is_refused_before_it_copies() {
+        // Two fills resident and a third that only joins by packing the second. The charge the
+        // pack would be follows from the two fills alone, so a budget that cannot hold it
+        // refuses the fill before the pack instead of copying rows it then throws away.
+        let identity = identity();
+        let first = marked(span(HEAD_MS, 2 * SPAN_STEPS), 1);
+        let second = marked(span(HEAD_MS + 2 * SPAN_MS, 2 * SPAN_STEPS), 2);
+        let third = marked(span(HEAD_MS + 4 * SPAN_MS, 2 * SPAN_STEPS), 3);
+        let first_rows = Arc::clone(&first.rows);
+        let second_rows = Arc::clone(&second.rows);
+        let two = u64::from(
+            value_weight(&identity, Some(&first), Some(&second)).expect("two fills fit a weight"),
+        );
+        let packed = u64::from(
+            packed_weight(&identity, &first, &second, &third)
+                .expect("the packed edge fits a weight"),
+        );
+        assert!(
+            packed > two,
+            "the packed edge is charged the rows of both fills and more"
+        );
+        let cache = PromqlRollupCache::new(
+            PromqlRollupCacheConfig::new(packed - 1, Duration::ZERO, TTL)
+                .expect("the test configuration is valid"),
+        );
+        let shared = shared();
+        cache.publish(&shared, first);
+        cache.publish(&shared, second);
+        let resident = span(HEAD_MS, 4 * SPAN_STEPS);
+        assert_eq!(
+            2,
+            served(&cache, resident).slices().len(),
+            "the budget holds the two adjacent fills"
+        );
+
+        cache.publish(&shared, third);
+
+        let cover = served(&cache, resident);
+        assert_eq!(
+            resident.end_ms(),
+            cover.cursor(),
+            "the refused fill left the resident span as it was"
+        );
+        assert_eq!(2, cover.slices().len(), "the refused fill added nothing");
+        assert!(
+            Arc::ptr_eq(&cover.slices()[0].0.rows, &first_rows),
+            "the refused pack did not copy the base"
+        );
+        assert!(
+            Arc::ptr_eq(&cover.slices()[1].0.rows, &second_rows),
+            "the refused pack did not copy the edge it would have joined"
+        );
+        assert_eq!(
+            span(HEAD_MS + 2 * SPAN_MS, 2 * SPAN_STEPS),
+            cover.slices()[1].0.span
+        );
+        assert_eq!(1, cache.entry_count());
     }
 
     #[test]
