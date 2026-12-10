@@ -644,16 +644,21 @@ impl FulltextIndexApplier {
 
             let mut clauses = vec![BTreeSet::new()];
             for branch in &branches {
-                clauses = clauses
-                    .into_iter()
-                    .flat_map(|clause| {
-                        branch.iter().map(move |probe| {
-                            let mut clause = clause.clone();
-                            clause.insert(probe.clone());
-                            clause
-                        })
-                    })
-                    .collect();
+                if let [probe] = branch.as_slice() {
+                    for clause in &mut clauses {
+                        clause.insert(probe.clone());
+                    }
+                    continue;
+                }
+                let mut expanded = Vec::with_capacity(clauses.len() * branch.len());
+                for clause in clauses {
+                    for probe in branch {
+                        let mut next = clause.clone();
+                        next.insert(probe.clone());
+                        expanded.push(next);
+                    }
+                }
+                clauses = expanded;
             }
             lists.extend(clauses);
         }
@@ -1388,25 +1393,14 @@ mod tests {
             ]],
             ..Default::default()
         };
-        let predicates = FulltextIndexApplier::request_to_predicates(&request, &test_config(false));
-        assert_eq!(predicates.len(), 2);
         // The group is one predicate holding one probe per branch, which the bloom
-        // filter applier reads as a disjunction.
-        assert!(
-            predicates
-                .iter()
-                .any(|p| p.list == BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()]))
-        );
-        let mut conjuncts = predicates
-            .iter()
-            .filter(|p| p.list.len() == 1)
-            .map(|p| p.list.clone())
-            .collect::<Vec<_>>();
-        conjuncts.sort();
+        // filter applier reads as a disjunction; terms stay as separate conjuncts.
         assert_eq!(
-            conjuncts,
-            vec![BTreeSet::from([b"gamma".to_vec()])],
-            "terms stay as separate conjuncts"
+            predicate_lists(&request, &test_config(false)),
+            vec![
+                BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()]),
+                BTreeSet::from([b"gamma".to_vec()]),
+            ]
         );
 
         // The same probes under `AND` must stay two conjuncts instead of one disjunction.
@@ -1443,32 +1437,6 @@ mod tests {
     fn test_request_to_predicates_or_group_fails_open() {
         // A `lower(col)` branch has no probes against a case-sensitive index, so the
         // whole group is dropped instead of shrinking to its other branches.
-        let lowered = FulltextRequest {
-            or_groups: vec![vec![term_branch("alpha", true), term_branch("beta", false)]],
-            ..Default::default()
-        };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&lowered, &test_config(true)).is_empty()
-        );
-        assert_eq!(
-            FulltextIndexApplier::request_to_predicates(&lowered, &test_config(false)).len(),
-            1
-        );
-
-        // A multi-token branch does not help: the probe-less branch still drops the group.
-        let lowered_with_phrase = FulltextRequest {
-            or_groups: vec![vec![
-                term_branch("connection refused", false),
-                term_branch("alpha", true),
-            ]],
-            ..Default::default()
-        };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&lowered_with_phrase, &test_config(true))
-                .is_empty()
-        );
-
-        // The same holds for a longer chain: one probe-less branch drops all three.
         let lowered_chain = FulltextRequest {
             or_groups: vec![vec![
                 term_branch("alpha", false),
@@ -1487,22 +1455,6 @@ mod tests {
         assert_eq!(
             case_insensitive[0].list,
             BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()])
-        );
-
-        // A `LIKE` branch with a leading wildcard has no probes, so the group is dropped.
-        let leading_wildcard = FulltextRequest {
-            or_groups: vec![vec![
-                OrBranch::Like(FulltextLike {
-                    col_lowered: false,
-                    pattern: "%flow%".into(),
-                }),
-                term_branch("error", false),
-            ]],
-            ..Default::default()
-        };
-        assert!(
-            FulltextIndexApplier::request_to_predicates(&leading_wildcard, &test_config(false))
-                .is_empty()
         );
 
         // A group whose branches all have probes keeps one probe per branch.

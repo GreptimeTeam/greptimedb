@@ -144,15 +144,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             Self::extract_requests(expr, self.metadata, &mut requests);
         }
 
-        // Check if any request carries a usable probe
-        let has_requests = requests.iter().any(|(_, request)| {
-            !request.queries.is_empty()
-                || !request.terms.is_empty()
-                || !request.likes.is_empty()
-                || !request.or_groups.is_empty()
-        });
-
-        Ok(has_requests.then(|| {
+        Ok((!requests.is_empty()).then(|| {
             FulltextIndexApplier::new(
                 self.table_dir,
                 self.path_type,
@@ -195,10 +187,8 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
 
     /// Extracts an `OR` chain of `matches_term`/`LIKE` leaves as one group of probes.
     ///
-    /// Every leaf of the chain must be on the same index target, and every leaf must
-    /// be a term probe: a chain holding a nested `AND`, `NOT`, `ILIKE`, `matches`, or
-    /// a second target yields no group. The expression then keeps pruning nothing
-    /// rather than pruning on a subset of its disjunction.
+    /// A chain with any leaf this cannot probe yields no group: pruning on the
+    /// remaining branches could drop matching rows.
     fn extract_or_request(
         expr: &Expr,
         metadata: &RegionMetadata,
@@ -223,10 +213,9 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         Ok(())
     }
 
-    /// Collects the leaves of a same-target `OR` chain in order.
+    /// Collects the leaves of an `OR` chain in order.
     ///
-    /// Returns `false` if any operand is not a term probe, in which case the caller
-    /// drops the whole chain.
+    /// Returns `false` if any operand is not a probeable leaf.
     fn flatten_or_leaves(
         metadata: &RegionMetadata,
         expr: &Expr,
@@ -251,18 +240,29 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
 
     /// Converts one operand of an `OR` chain into a branch on its index target.
     ///
-    /// Only leaves are accepted: `AND`, `NOT`, `ILIKE`, and `matches` all return `None`.
+    /// `OR` groups only feed the bloom coarse pass, so a leaf on another backend
+    /// returns `None`.
     fn expr_to_or_branch(
         metadata: &RegionMetadata,
         expr: &Expr,
     ) -> Result<Option<(IndexTarget, OrBranch)>> {
-        Ok(match expr {
+        let leaf = match expr {
             Expr::Like(like) => Self::expr_to_like(metadata, like)?
                 .map(|(target, like)| (target, OrBranch::Like(like))),
             Expr::ScalarFunction(func) => Self::expr_to_term(metadata, func)?
                 .map(|(target, term)| (target, OrBranch::Term(term))),
             _ => None,
-        })
+        };
+        let Some((target, branch)) = leaf else {
+            return Ok(None);
+        };
+        let Some(options) = fulltext_target_options(metadata, &target)? else {
+            return Ok(None);
+        };
+        if options.backend != FulltextBackend::Bloom {
+            return Ok(None);
+        }
+        Ok(Some((target, branch)))
     }
 
     fn extract_request(
@@ -1114,6 +1114,29 @@ mod tests {
             let requests = extract(&expr, &metadata);
             assert_eq!(or_branches(&requests), vec![expected], "{expr}");
         }
+    }
+
+    #[test]
+    fn test_extract_requests_or_requires_bloom_target() {
+        let chain = term("alpha", false).or(term("beta", false));
+
+        let tantivy = mock_metadata_with_fulltext(FulltextBackend::Tantivy);
+        assert!(extract(&chain, &tantivy).is_empty(), "{chain}");
+
+        let bloom = mock_metadata();
+        assert_eq!(
+            or_branches(&extract(&chain, &bloom)),
+            vec![vec![
+                OrBranch::Term(FulltextTerm {
+                    col_lowered: false,
+                    term: "alpha".into(),
+                }),
+                OrBranch::Term(FulltextTerm {
+                    col_lowered: false,
+                    term: "beta".into(),
+                }),
+            ]]
+        );
     }
 
     #[test]
