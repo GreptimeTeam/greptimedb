@@ -249,6 +249,32 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
         .collect()
 }
 
+/// Whether the scan's own time range already implies every one of `conjuncts`, so
+/// treating them as satisfied cannot admit a row they reject.
+///
+/// `implied_time_range_from_exprs` returns a range `I` in which the conjunction `C` of the
+/// conjuncts holds at every timestamp (`t ∈ I ⇒ C(t)`), so a scan range `R ⊆ I` also satisfies
+/// `C` everywhere it can yield a row, and replaying `C` drops no row of `R`. Every row a sample
+/// source yields after [`filter_visibility`] lies inside `input.time_range`: a source that clips
+/// keeps the `ceil(start)..ceil(end)` slice of it in the sample time unit and returns a block
+/// whole only when the block crosses neither bound, and a source that does not clip is filtered
+/// against the range itself. A conjunct the extractor cannot fold into a range answers `None`,
+/// which is "unknown" rather than "no rows", so it keeps its replay.
+fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr]) -> bool {
+    let input = &context.input;
+    let Some(range) = input.time_range.as_ref() else {
+        return false;
+    };
+    let metadata = input.region_metadata();
+    let time_index = &metadata.time_index_column().column_schema;
+    implied_time_range_from_exprs(
+        &time_index.name,
+        metadata.time_index_type().unit(),
+        conjuncts,
+    )
+    .is_some_and(|implied| range.and(&implied) == *range)
+}
+
 struct Candidate {
     /// The canonical sparse key: the identity every comparison, sample attribution and output
     /// chunk uses. It must not be qualified by region: every region holding a fragment of one
@@ -739,6 +765,9 @@ enum PreparedOutput {
     Raw(RawSeriesChunk),
 }
 
+/// Sample conjuncts compiled into filters, replayed around the series merge.
+type ConjunctFilters = Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>;
+
 impl ColumnarPreparedSource {
     pub(crate) fn read_batches(&self, range: Range<usize>) -> Result<BoxedRecordBatchStream> {
         Ok(Box::pin(self.read_output(range, false)?.and_then(
@@ -769,15 +798,10 @@ impl ColumnarPreparedSource {
     }
 
     fn scan_range_covers_residuals(&self) -> bool {
-        let input = &self.context.input;
-        let metadata = input.region_metadata();
-        let time_index = &metadata.time_index_column().column_schema;
-        let Some(range) = input.time_range.as_ref() else {
-            return false;
-        };
         // Discovery already applies the tag conjuncts. Every other conjunct must
         // follow from the bounds enforced by the sample visibility check.
-        let mut residuals = predicate_conjuncts(input.predicate_group().predicate());
+        let metadata = self.context.input.region_metadata();
+        let mut residuals = predicate_conjuncts(self.context.input.predicate_group().predicate());
         residuals.retain(|expr| {
             !expr.column_refs().iter().all(|column| {
                 metadata
@@ -785,12 +809,48 @@ impl ColumnarPreparedSource {
                     .is_some_and(|column| column.semantic_type == SemanticType::Tag)
             })
         });
-        implied_time_range_from_exprs(
-            &time_index.name,
-            metadata.time_index_type().unit(),
-            &residuals,
-        )
-        .is_some_and(|implied| range.and(&implied) == *range)
+        scan_range_implies_time_conjuncts(&self.context, &residuals)
+    }
+
+    /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
+    /// block before the merge, and the remaining conjuncts replayed after it.
+    ///
+    /// The first list is empty when the scan time range already implies those conjuncts
+    /// (see [`scan_range_implies_time_conjuncts`]), so replaying them cannot drop a row.
+    fn compile_predicates(&self) -> Result<(ConjunctFilters, ConjunctFilters)> {
+        let context = &self.context;
+        let mut filters = Vec::new();
+        let mut time_conjuncts = Vec::new();
+        let mut time_filters = Vec::new();
+        if !matches!(self.labels, RawLabelSource::Explicit) || context.input.compaction {
+            return Ok((time_filters, filters));
+        }
+        // Batch output keeps this schema before and after the merge.
+        let schema = context.input.mapper.input_arrow_schema(false);
+        let time_index = &context
+            .input
+            .region_metadata()
+            .time_index_column()
+            .column_schema
+            .name;
+        for expr in predicate_conjuncts(context.input.predicate_group().predicate()) {
+            let filter = Predicate::to_physical_expr(expr, &schema)
+                .map_err(|error| invalid(error.to_string()))?;
+            if expr
+                .column_refs()
+                .iter()
+                .all(|column| &column.name == time_index)
+            {
+                time_conjuncts.push(expr);
+                time_filters.push(filter);
+            } else {
+                filters.push(filter);
+            }
+        }
+        if scan_range_implies_time_conjuncts(context, &time_conjuncts) {
+            time_filters.clear();
+        }
+        Ok((time_filters, filters))
     }
 
     fn read_output(
@@ -816,31 +876,7 @@ impl ColumnarPreparedSource {
         // merge would otherwise pick a row they reject. Other conjuncts may depend on
         // which version dedup keeps and stay after the merge. Volatile conjuncts never get
         // here: DataFusion's `PushDownFilter` keeps them in the `Filter` above the scan.
-        let mut time_filters = Vec::new();
-        let mut filters = Vec::new();
-        if matches!(self.labels, RawLabelSource::Explicit) && !context.input.compaction {
-            // Batch output keeps this schema before and after the merge.
-            let schema = context.input.mapper.input_arrow_schema(false);
-            let time_index = &context
-                .input
-                .region_metadata()
-                .time_index_column()
-                .column_schema
-                .name;
-            for expr in predicate_conjuncts(context.input.predicate_group().predicate()) {
-                let filter = Predicate::to_physical_expr(expr, &schema)
-                    .map_err(|error| invalid(error.to_string()))?;
-                if expr
-                    .column_refs()
-                    .iter()
-                    .all(|column| &column.name == time_index)
-                {
-                    time_filters.push(filter);
-                } else {
-                    filters.push(filter);
-                }
-            }
-        }
+        let (time_filters, filters) = self.compile_predicates()?;
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
@@ -1203,6 +1239,36 @@ fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordB
     RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
 }
 
+/// Materializes a tag column that holds one value for the whole block.
+///
+/// The flat schema declares a string tag as `Dictionary(UInt32, Utf8)`
+/// ([`crate::sst::tag_maybe_to_dictionary_field`]), so the block's value is one dictionary entry
+/// that every row points at. Building the array row by row and casting it instead hashes and copies
+/// the value once per row. Both shapes read back the same value per row, which is what the batch
+/// consumers take: `PromSeriesDivideExec` groups by `__tsid`, and the Prometheus response renders
+/// the string tags as the series' labels, so the values cannot be dropped, only built without the
+/// per-row work.
+fn constant_tag_array(value: Option<&str>, rows: usize, data_type: &DataType) -> Result<ArrayRef> {
+    if let DataType::Dictionary(key, dictionary_value) = data_type
+        && matches!(key.as_ref(), DataType::UInt32)
+        && matches!(dictionary_value.as_ref(), DataType::Utf8)
+    {
+        let Some(value) = value else {
+            // The row-per-row cast appends a null per row, so the nulls live on the dictionary
+            // keys. A valid key 0 pointing at a null entry would not report `is_null`.
+            return Ok(datatypes::arrow::array::new_null_array(data_type, rows));
+        };
+        return Ok(Arc::new(
+            DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from_value(0, rows),
+                Arc::new(StringArray::from(vec![value])),
+            )
+            .context(ComputeArrowSnafu)?,
+        ));
+    }
+    Ok(Arc::new(StringArray::from(vec![value; rows])))
+}
+
 fn sample_to_flat(
     batch: RecordBatch,
     candidate: &Candidate,
@@ -1260,7 +1326,7 @@ fn sample_to_flat(
                             .tags
                             .get(&column.column_id)
                             .ok_or_else(|| invalid("missing series tag"))?;
-                        Arc::new(StringArray::from(vec![value.as_deref(); batch.num_rows()]))
+                        constant_tag_array(value.as_deref(), batch.num_rows(), field.data_type())?
                     }
                 } else {
                     match batch.column_by_name(name) {
@@ -1576,4 +1642,209 @@ pub(crate) fn scan_batches(
             yield ScanBatch::RecordBatch(batch);
         }
     })
+}
+
+#[cfg(test)]
+mod tag_column_tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use api::v1::region::build_index_request;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datatypes::arrow_array::string_array_value_at_index;
+    use datatypes::prelude::ConcreteDataType;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::region_engine::RegionEngine;
+    use store_api::region_request::{RegionBuildIndexRequest, RegionRequest};
+    use store_api::storage::RegionId;
+
+    use super::*;
+    use crate::config::MitoConfig;
+    use crate::read::flat_projection::FlatProjectionMapper;
+    use crate::read::scan_region::ScanInput;
+    use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
+    use crate::test_util::{TestEnv, flush_region, sparse_metric_put};
+
+    /// Building the dictionary value directly reads back what the row-per-row string array cast
+    /// reads, for a present and for an absent tag value.
+    #[test]
+    fn constant_tag_array_reads_back_like_the_string_cast() {
+        let dictionary = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        // A row whose dictionary entry is null must read back null, whichever shape built it.
+        let logical_null = |array: &ArrayRef, row: usize| {
+            array
+                .logical_nulls()
+                .is_some_and(|nulls| nulls.is_null(row))
+        };
+        for value in [Some("dc01"), None] {
+            let built = constant_tag_array(value, 3, &dictionary).unwrap();
+            let squashed = cast(&StringArray::from(vec![value; 3]), &dictionary).unwrap();
+            assert_eq!(built.data_type(), &dictionary);
+            assert_eq!(built.len(), 3);
+            for row in 0..3 {
+                assert_eq!(logical_null(&built, row), logical_null(&squashed, row));
+                assert_eq!(
+                    string_array_value_at_index(&built, row),
+                    string_array_value_at_index(&squashed, row),
+                );
+            }
+        }
+        // A non-dictionary tag keeps the plain string array, which the caller then casts.
+        assert_eq!(
+            constant_tag_array(Some("a"), 2, &DataType::Utf8)
+                .unwrap()
+                .data_type(),
+            &DataType::Utf8
+        );
+    }
+
+    /// An absent tag value is physically null on every row, exactly as the row-per-row string
+    /// array cast renders it, rather than a valid dictionary key pointing at a null entry.
+    #[test]
+    fn constant_tag_array_reports_null_tag_rows_as_null() {
+        let dictionary = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let rows = 3;
+        let built = constant_tag_array(None, rows, &dictionary).unwrap();
+        let cast_from_strings =
+            cast(&StringArray::from(vec![None::<&str>; rows]), &dictionary).unwrap();
+        assert_eq!(built.data_type(), &dictionary);
+        assert_eq!(built.len(), rows);
+        for row in 0..rows {
+            assert!(built.is_null(row), "row {row} should be physically null");
+            assert_eq!(
+                built.is_null(row),
+                cast_from_strings.is_null(row),
+                "row {row} disagrees with the string cast"
+            );
+            assert!(
+                built
+                    .logical_nulls()
+                    .is_some_and(|nulls| nulls.is_null(row)),
+                "row {row} should be logically null"
+            );
+            assert_eq!(
+                string_array_value_at_index(&built, row),
+                string_array_value_at_index(&cast_from_strings, row),
+            );
+        }
+    }
+
+    /// The prepared batch keeps the series' tag values: the batch consumers read them as the
+    /// series labels, and `__tsid` as the PromQL series identity.
+    #[tokio::test]
+    async fn prepared_batch_carries_the_series_tags() {
+        let mut env = TestEnv::with_prefix("prepared-tag-batch").await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                experimental_enable_series_index: true,
+                experimental_series_index_bucket_width: Duration::from_secs(100),
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                experimental_series_index_min_files: 1,
+                ..Default::default()
+            })
+            .await;
+        let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+        metadata
+            .column_metadatas
+            .iter_mut()
+            .find(|c| c.column_id == 2)
+            .unwrap()
+            .column_schema
+            .data_type = ConcreteDataType::float64_datatype();
+        let mut create = crate::test_util::CreateRequestBuilder::new()
+            .insert_option("primary_key_encoding", "sparse")
+            .insert_option("sst_format", "narthex")
+            .insert_option("merge_mode", "last_row")
+            .build();
+        create.column_metadatas = metadata.column_metadatas;
+        create.primary_key = metadata.primary_key;
+        let region_id = RegionId::new(43, 0);
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        for (tags, tsid) in [(["a", "x"], 1_u64), (["b", "y"], 2_u64)] {
+            let key = new_sparse_primary_key(&tags, &region.version().metadata, 10, tsid);
+            engine
+                .handle_request(region_id, sparse_metric_put(key, 1000, Some(1.0)))
+                .await
+                .unwrap();
+            flush_region(&engine, region_id, None).await;
+        }
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::BuildIndex(RegionBuildIndexRequest {
+                    options: Some(build_index_request::Options::SeriesIndex(Default::default())),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let version = region.version();
+        let mapper = FlatProjectionMapper::new(
+            &version.metadata,
+            (0..version.metadata.column_metadatas.len()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let input = ScanInput::builder(region.access_layer.clone(), mapper)
+            .with_files(
+                version
+                    .ssts
+                    .levels()
+                    .iter()
+                    .flat_map(|level| level.files())
+                    .cloned()
+                    .collect(),
+            )
+            .with_merge_mode(version.options.merge_mode())
+            .with_narthex_format(true)
+            .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
+            .build();
+        let context = Arc::new(StreamContext::seq_scan_ctx(input));
+        let metrics = PartitionMetrics::new(
+            region_id,
+            0,
+            "test",
+            Instant::now(),
+            false,
+            &ExecutionPlanMetricsSet::new(),
+        );
+        let pool = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+        let source = Preparation::default()
+            .prepare_batches(context.clone(), context.partition_ranges(), metrics, pool)
+            .await
+            .unwrap();
+        let batches = source
+            .read_batches(0..source.num_series())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        let mut tags = BTreeMap::<u64, (Option<String>, Option<String>)>::new();
+        for batch in &batches {
+            let tsid = batch.column_by_name("__tsid").unwrap();
+            let tag_0 = batch.column_by_name("tag_0").unwrap();
+            let tag_1 = batch.column_by_name("tag_1").unwrap();
+            assert!(matches!(tag_0.data_type(), DataType::Dictionary(..)));
+            let tsid = tsid.as_any().downcast_ref::<UInt64Array>().unwrap();
+            for row in 0..batch.num_rows() {
+                let entry = tags.entry(tsid.value(row)).or_default();
+                *entry = (
+                    string_array_value_at_index(tag_0, row).map(str::to_string),
+                    string_array_value_at_index(tag_1, row).map(str::to_string),
+                );
+            }
+        }
+        let expected = BTreeMap::from([
+            (1, (Some("a".to_string()), Some("x".to_string()))),
+            (2, (Some("b".to_string()), Some("y".to_string()))),
+        ]);
+        assert_eq!(expected, tags);
+        engine.stop().await.unwrap();
+    }
 }

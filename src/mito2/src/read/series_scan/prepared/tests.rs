@@ -562,6 +562,141 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     engine.stop().await.unwrap();
 }
 
+/// Scans the region through the columnar prepared batch path with
+/// `ts >= 1500 AND ts <= 3500` over `range`, and returns the `(time, field_0)` rows
+/// together with the number of time-only filters the sample blocks replay.
+async fn scan_time_predicate_rows(
+    region: &MitoRegionRef,
+    range: Option<common_time::range::TimestampRange>,
+) -> (Vec<(i64, f64)>, usize) {
+    use datafusion_common::ScalarValue;
+
+    let time_lit = |value: i64| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+    let version = region.version();
+    let mapper = FlatProjectionMapper::new(
+        &version.metadata,
+        0..version.metadata.column_metadatas.len(),
+    )
+    .unwrap();
+    let input = ScanInput::builder(region.access_layer.clone(), mapper)
+        .with_files(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .cloned()
+                .collect(),
+        )
+        .with_merge_mode(version.options.merge_mode())
+        .with_narthex_format(true)
+        .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
+        .with_predicate(
+            PredicateGroup::new(
+                &version.metadata,
+                &[
+                    col("ts").gt_eq(time_lit(1500)),
+                    col("ts").lt_eq(time_lit(3500)),
+                ],
+            )
+            .unwrap(),
+        )
+        .with_time_range(range)
+        .build();
+    let scan = SeriesScan::new(input);
+    let stream = scan
+        .scan_partition(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            0,
+        )
+        .unwrap();
+    let batches = common_recordbatch::RecordBatches::try_collect(stream)
+        .await
+        .unwrap();
+    let mut rows = batches
+        .iter()
+        .flat_map(|batch| {
+            let time = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+                .unwrap();
+            let field = batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::Float64Array>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|row| (time.value(row), field.value(row)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable_by_key(|(time, _)| *time);
+    let (time_filters, residuals) = scan
+        .prepared
+        .source
+        .get()
+        .expect("the scan prepares its sample sources")
+        .as_ref()
+        .unwrap()
+        .compile_predicates()
+        .unwrap();
+    assert_eq!(0, residuals.len(), "both conjuncts are time-only");
+    (rows, time_filters.len())
+}
+
+/// A scan range that already implies the time conjuncts makes their per-block replay
+/// redundant; a wider (or absent) range keeps it, and both shapes return the same rows.
+#[tokio::test]
+async fn time_conjuncts_replay_only_when_the_scan_range_is_wider() {
+    use common_time::Timestamp;
+    use common_time::range::TimestampRange;
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for (tsid, timestamp, value) in [
+        (0, 1000, 1.0),
+        (0, 2000, 2.0),
+        (0, 3000, 3.0),
+        (0, 4000, 4.0),
+        (1, 2500, 25.0),
+    ] {
+        write(&engine, &region, tsid, timestamp, Some(value)).await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    // Exactly what `ts >= 1500 AND ts <= 3500` implies, so the range enforces both bounds.
+    let (rows, time_filters) = scan_time_predicate_rows(
+        &region,
+        TimestampRange::new(
+            Timestamp::new_millisecond(1500),
+            Timestamp::new_millisecond(3501),
+        ),
+    )
+    .await;
+    assert_eq!(0, time_filters, "a covering range leaves nothing to replay");
+    let expected = vec![(2000, 2.0), (2500, 25.0), (3000, 3.0)];
+    assert_eq!(expected, rows);
+
+    // A wider range, and no range at all, leave both bounds to the replay: it must run and
+    // drop the rows outside them.
+    for range in [
+        TimestampRange::new(
+            Timestamp::new_millisecond(0),
+            Timestamp::new_millisecond(10_000),
+        ),
+        None,
+    ] {
+        let (rows, time_filters) = scan_time_predicate_rows(&region, range).await;
+        assert_eq!(2, time_filters, "range {range:?} must keep the replay");
+        assert_eq!(expected, rows, "range {range:?}");
+    }
+    engine.stop().await.unwrap();
+}
+
 #[rstest::rstest]
 #[case(common_time::timestamp::TimeUnit::Second)]
 #[case(common_time::timestamp::TimeUnit::Millisecond)]
