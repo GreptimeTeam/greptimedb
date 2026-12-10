@@ -104,6 +104,8 @@ mod apply_staging_manifest_test;
 mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
+#[cfg(test)]
+mod partition_version_gate_fix_test;
 mod puffin_index;
 
 use std::any::Any;

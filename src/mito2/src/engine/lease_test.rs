@@ -160,8 +160,13 @@ fn put(
     schema: &[ColumnSchema],
     start: usize,
 ) -> JoinHandle<Result<RegionResponse, BoxedError>> {
+    let mut request = put_request(schema, start);
+    if let RegionRequest::Put(request) = &mut request {
+        request.partition_expr_version = engine
+            .find_region(region_id)
+            .map(|region| region.expected_partition_expr_version());
+    }
     let engine = engine.clone();
-    let request = put_request(schema, start);
     tokio::spawn(async move { engine.handle_request(region_id, request).await })
 }
 

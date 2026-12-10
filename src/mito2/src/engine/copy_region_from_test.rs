@@ -763,13 +763,19 @@ async fn test_narthex_copy_and_remap(
             .unwrap();
     }
     let metadata = engine.get_region(source).unwrap().metadata();
-    let put = |label: &str, tsid, value| {
+    let put = |region: RegionId, label: &str, tsid, value| {
         let key = crate::test_util::sst_util::new_sparse_primary_key(&[label], &metadata, 42, tsid);
-        crate::test_util::sparse_metric_put(key, 1000, Some(value))
+        let mut request = crate::test_util::sparse_metric_put(key, 1000, Some(value));
+        if let RegionRequest::Put(request) = &mut request {
+            request.partition_expr_version = engine
+                .find_region(region)
+                .map(|routed| routed.expected_partition_expr_version());
+        }
+        request
     };
     for (label, tsid) in [("api", 7), ("worker", 8)] {
         engine
-            .handle_request(source, put(label, tsid, 1.0))
+            .handle_request(source, put(source, label, tsid, 1.0))
             .await
             .unwrap();
         flush_region(&engine, source, None).await;
@@ -1121,7 +1127,7 @@ async fn test_narthex_copy_and_remap(
         use futures::TryStreamExt;
         use store_api::region_engine::{BoundTag, QueryScanContext, RawLabelSource};
         engine
-            .handle_request(target, put("api", 7, 99.0))
+            .handle_request(target, put(target, "api", 7, 99.0))
             .await
             .unwrap();
         assert_eq!(

@@ -2072,7 +2072,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
 
-        let response = env
+        let err = env
             .metric()
             .handle_request(
                 logical_region_id,
@@ -2084,8 +2084,10 @@ mod tests {
                 }),
             )
             .await
-            .unwrap();
-        assert_eq!(response.affected_rows, 3);
+            .unwrap_err();
+        // A region in staging carries the directive's expression, so a write
+        // without a version is rejected like one with a stale version.
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
 
         let response = env
             .metric()

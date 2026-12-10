@@ -838,19 +838,19 @@ fn check_partition_expr_version(
     expected_version: u64,
     request_version: Option<u64>,
 ) -> Result<()> {
-    let request_version = match request_version {
-        None => return Ok(()),
-        Some(value) => value,
-    };
-    if request_version != expected_version {
-        return PartitionExprVersionMismatchSnafu {
+    match request_version {
+        // An empty expression has version 0, so only an unpartitioned region accepts a
+        // request that carries no version.
+        None if expected_version == 0 => Ok(()),
+        Some(request_version) if request_version == expected_version => Ok(()),
+        request_version => PartitionExprVersionMismatchSnafu {
             region_id,
-            request_version,
+            // An absent version is reported as the version of an unpartitioned route.
+            request_version: request_version.unwrap_or_default(),
             expected_version,
         }
-        .fail();
+        .fail(),
     }
-    Ok(())
 }
 
 #[cfg(test)]
