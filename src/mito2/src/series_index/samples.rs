@@ -274,6 +274,8 @@ struct SamplesSchema {
     fields: Vec<ValueColumn>,
 }
 
+/// The writer borrows the samples schema to serialize it without cloning.
+/// The reader deserializes the same descriptor with an owned schema.
 #[derive(Debug, Serialize, Deserialize)]
 struct PartDescriptor<S> {
     file_id: FileId,

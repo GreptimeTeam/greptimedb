@@ -240,7 +240,7 @@ impl ColumnarSamplesFormat {
         store: ObjectStore,
         prefix: &str,
         file_id: FileId,
-    ) -> Result<Box<dyn FormatWriter>> {
+    ) -> Result<Box<dyn FormatWriter<Output = (u64, NarthexSamplesMeta)>>> {
         Ok(Box::new(writer::SamplesWriter::new(
             self.clone(),
             metadata,
@@ -298,16 +298,10 @@ async fn build(
     for batch in batches {
         writer.write(batch).await.unwrap();
     }
-    let artifact = writer.finish().await.unwrap();
-    samples_handle(
-        RegionFileId::new(meta.region_id, file_id),
-        artifact
-            .objects
-            .iter()
-            .map(NarthexSamplePartMeta::try_from)
-            .collect::<Result<_>>()
-            .unwrap(),
-    )
+    let (file_size, samples) = writer.finish().await.unwrap();
+    let handle = samples_handle(RegionFileId::new(meta.region_id, file_id), samples.parts);
+    assert_eq!(file_size, handle.meta_ref().file_size);
+    handle
 }
 
 async fn upload_memory_part(
@@ -1072,11 +1066,8 @@ async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] 
             no_columns.iter().map(|b| b.num_rows()).sum::<usize>(),
             rows.len()
         );
-        for object in handle.meta_ref().narthex_objects(REGION_DIR).unwrap() {
-            assert_eq!(
-                store.read(&object.path).await.unwrap().len() as u64,
-                object.file_size
-            );
+        for (path, size) in handle.meta_ref().narthex_objects(REGION_DIR).unwrap() {
+            assert_eq!(store.read(&path).await.unwrap().len() as u64, size);
         }
     }
 }
@@ -3308,16 +3299,8 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
         // Each individual row fits, so nothing should be lost during retry.
         writer.set_ipc_sample_bytes_limit(256 * 1024);
         writer.write(&input).await.unwrap();
-        let artifact = Box::new(writer).finish().await.unwrap();
-        let handle = samples_handle(
-            RegionFileId::new(m.region_id, file_id),
-            artifact
-                .objects
-                .iter()
-                .map(NarthexSamplePartMeta::try_from)
-                .collect::<Result<_>>()
-                .unwrap(),
-        );
+        let (_, samples) = Box::new(writer).finish().await.unwrap();
+        let handle = samples_handle(RegionFileId::new(m.region_id, file_id), samples.parts);
         let bytes = store
             .read(&sample_part_path(&handle, 0))
             .await

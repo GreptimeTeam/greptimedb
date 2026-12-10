@@ -976,7 +976,6 @@ mod tests {
     #[case::cancelled_final_part(true)]
     #[tokio::test]
     async fn narthex_upload_cleans_staged_and_uploaded_parts(#[case] cancel: bool) {
-        use crate::series_index::artifact::ArtifactObject;
         use object_store::layers::mock::MockLayerBuilder;
         let env = TestEnv::new().await;
         let root = create_temp_dir("narthex-upload");
@@ -1019,14 +1018,7 @@ mod tests {
                 .write(&WriteCache::narthex_stage(&path), vec![42; 16])
                 .await
                 .unwrap();
-            inventory.push((
-                IndexKey::new(owner, id, FileType::Series(part)),
-                ArtifactObject {
-                    path,
-                    file_size: 16,
-                    tail_size: None,
-                },
-            ));
+            inventory.push((IndexKey::new(owner, id, FileType::Series(part)), path));
         }
         let mut upload = NarthexUpload::new(
             &cache,
@@ -1036,21 +1028,21 @@ mod tests {
             OperationType::Compact,
             Some(signal),
         );
-        for (part, (_, object)) in inventory[..2].iter().enumerate() {
+        for (part, (_, path)) in inventory[..2].iter().enumerate() {
             upload
-                .upload_closed(&object.path, FileType::Series(part as u32))
+                .upload_closed(path, FileType::Series(part as u32))
                 .await
                 .unwrap();
-            assert!(remote.exists(&object.path).await.unwrap());
+            assert!(remote.exists(path).await.unwrap());
             assert!(
                 !local
-                    .exists(&WriteCache::narthex_stage(&object.path))
+                    .exists(&WriteCache::narthex_stage(path))
                     .await
                     .unwrap()
             );
         }
         let error = upload
-            .upload_closed(&inventory[2].1.path, FileType::Series(2))
+            .upload_closed(&inventory[2].1, FileType::Series(2))
             .await
             .unwrap_err();
         let directory = remote_root.path().join(&artifact_dir);
@@ -1061,11 +1053,11 @@ mod tests {
             matches!(error, error::Error::SstWriteCancelled { .. }),
             cancel
         );
-        for (key, object) in inventory {
-            assert!(!remote.exists(&object.path).await.unwrap());
+        for (key, path) in inventory {
+            assert!(!remote.exists(&path).await.unwrap());
             assert!(
                 !local
-                    .exists(&WriteCache::narthex_stage(&object.path))
+                    .exists(&WriteCache::narthex_stage(&path))
                     .await
                     .unwrap()
             );

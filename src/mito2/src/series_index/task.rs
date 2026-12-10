@@ -954,7 +954,7 @@ mod tests {
             .unwrap();
         assert!(region.version().ssts.series_indexes().is_empty());
         let index = pinned.ssts.series_indexes().values().next().unwrap();
-        for object in index
+        for (path, _) in index
             .meta_ref()
             .narthex_objects(&region.access_layer.build_region_dir(target))
             .unwrap()
@@ -963,7 +963,7 @@ mod tests {
                 region
                     .access_layer
                     .object_store()
-                    .exists(&object.path)
+                    .exists(&path)
                     .await
                     .unwrap()
             );
@@ -1044,10 +1044,9 @@ mod tests {
             .meta_ref()
             .narthex_objects(&region.access_layer.build_region_dir(id))
             .unwrap()
-            .into_iter()
-            .find(|o| o.tail_size.is_some())
+            .pop()
             .unwrap()
-            .path;
+            .0;
         let store = region.access_layer.object_store();
         let saved = store.read(&path).await.unwrap().to_bytes();
         match broken {

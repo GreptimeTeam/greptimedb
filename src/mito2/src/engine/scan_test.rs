@@ -335,9 +335,9 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
         .narthex_objects(&region.access_layer.build_region_dir(id))
         .unwrap()
         .into_iter()
-        .find(|o| o.path.ends_with(".series"))
+        .find(|(path, _)| path.ends_with(".series"))
         .unwrap()
-        .path;
+        .0;
     engine
         .handle_request(
             id,
@@ -738,8 +738,8 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
             handle.meta_ref(),
             &region.access_layer.build_region_dir(id),
         );
-        for (i, (key, object)) in objects.into_iter().enumerate() {
-            let range = 0..object.file_size;
+        for (i, (key, path, size)) in objects.into_iter().enumerate() {
+            let range = 0..size;
             let cached = disk
                 .read_ranges(key, std::slice::from_ref(&range))
                 .await
@@ -753,7 +753,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
                 region
                     .access_layer
                     .object_store()
-                    .read(&object.path)
+                    .read(&path)
                     .await
                     .unwrap()
                     .to_bytes()
@@ -903,7 +903,7 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
                 .narthex_objects(&dir)
                 .unwrap()
                 .into_iter()
-                .map(|o| o.path),
+                .map(|(path, _)| path),
         );
         let start = if n == 0 { 10 } else { 0 };
         let window = WindowSequence {
@@ -957,9 +957,7 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
         .find(|f| f.meta_ref().series_window().unwrap().start == 0)
         .unwrap();
     let retired_id = old.file_id();
-    let old_path = old.meta_ref().narthex_objects(&dir).unwrap()[0]
-        .path
-        .clone();
+    let old_path = old.meta_ref().narthex_objects(&dir).unwrap()[0].0.clone();
     let count_request = || SeriesReadRequest {
         projection: vec![crate::series_index::ROW_COUNT_COLUMN.to_owned()],
         ..Default::default()
@@ -1056,9 +1054,9 @@ async fn test_narthex_merge_existing_series_indexes() -> WhateverResult<()> {
                 .narthex_objects(&dir)
                 .unwrap()
                 .into_iter()
-                .find(|object| object.path.ends_with(".series"))
+                .find(|(path, _)| path.ends_with(".series"))
                 .unwrap()
-                .path
+                .0
         })
         .collect();
     let [healthy, missing] = parts.as_slice() else {
@@ -1247,9 +1245,9 @@ async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()>
         .unwrap();
     let part = &objects
         .iter()
-        .find(|object| object.path.ends_with(".series"))
+        .find(|(path, _)| path.ends_with(".series"))
         .unwrap()
-        .path;
+        .0;
     series_reads.lock().unwrap().clear();
     let scan = async || -> WhateverResult<String> {
         let stream = engine
@@ -1291,7 +1289,7 @@ async fn test_narthex_incremental_index_after_compaction() -> WhateverResult<()>
     assert!(!series_reads.lock().unwrap().iter().any(|path| {
         covered_paths
             .iter()
-            .any(|obj| path.trim_start_matches('/') == obj.path.trim_start_matches('/'))
+            .any(|(covered, _)| path.trim_start_matches('/') == covered.trim_start_matches('/'))
     }));
     let indexed = region.version();
     assert_eq!(indexed.ssts.series_indexes().len(), 2);

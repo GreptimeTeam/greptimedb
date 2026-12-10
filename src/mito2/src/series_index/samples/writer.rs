@@ -35,7 +35,6 @@ use store_api::storage::{FileId, consts};
 
 use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
-use crate::series_index::artifact::{ArtifactMetadata, ArtifactObject};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
@@ -49,7 +48,7 @@ use crate::series_index::samples::{
     SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit, ValueColumn, codec, histogram,
     invalid, require, valid_rows, validate_narthex_metadata,
 };
-use crate::sst::file::NarthexSamplePartMeta;
+use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location::narthex_part_path;
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
@@ -867,25 +866,24 @@ impl SamplesWriter {
         self.finish_part().await
     }
 
-    async fn complete(&mut self) -> Result<ArtifactMetadata> {
+    async fn complete(&mut self) -> Result<(u64, NarthexSamplesMeta)> {
         self.finish_parts().await?;
         let Destination::Store { outputs, parts } = &mut self.outputs else {
             return Err(invalid("expected samples object store writer"));
         };
         let mut file_size = 0u64;
-        let mut objects = Vec::with_capacity(parts.len());
-        for (index, part) in parts.iter().enumerate() {
+        for part in parts.iter() {
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("sample artifact size overflow"))?;
-            objects.push(ArtifactObject {
-                path: narthex_part_path(&self.prefix, index, "samples"),
-                file_size: part.file_size,
-                tail_size: Some(part.tail_size),
-            });
         }
         outputs.commit().await;
-        Ok(ArtifactMetadata { objects, file_size })
+        Ok((
+            file_size,
+            NarthexSamplesMeta {
+                parts: std::mem::take(parts),
+            },
+        ))
     }
 }
 
@@ -907,6 +905,8 @@ impl SamplesWriter {
 }
 #[async_trait]
 impl FormatWriter for SamplesWriter {
+    type Output = (u64, NarthexSamplesMeta);
+
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         require(!self.failed, "sample writer failed previously")?;
         self.failed = true;
@@ -920,7 +920,7 @@ impl FormatWriter for SamplesWriter {
         }
         result
     }
-    async fn finish(mut self: Box<Self>) -> Result<ArtifactMetadata> {
+    async fn finish(mut self: Box<Self>) -> Result<Self::Output> {
         let result = self.complete().await;
         if result.is_err()
             && let Err(error) = self.outputs.cleanup().await
