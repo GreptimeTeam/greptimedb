@@ -32,9 +32,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+#[cfg(any(test, feature = "testing"))]
+use std::sync::Mutex;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use common_error::ext::BoxedError;
@@ -788,9 +790,19 @@ fn appended(value: &Value, fill: Fill) -> Option<(Arc<Fill>, Option<Arc<Fill>>)>
 pub struct PromqlRollupCache {
     config: PromqlRollupCacheConfig,
     entries: Cache<IdentityPhase, Arc<Value>>,
+    /// Exclusive for a reset, shared by everything that publishes.
+    ///
+    /// Same-key writes are already serialized by moka's per-key lock, so this is not about
+    /// ordering two fills of one span; it is what keeps a reset from landing between the
+    /// value a publication read and the value it stores. Different keys stay concurrent.
+    publishing: RwLock<()>,
     /// How many selected slices were served from an existing entry.
     #[cfg(any(test, feature = "testing"))]
     hits: AtomicU64,
+    /// Where a publication parks between reading the resident value and returning the
+    /// operation that replaces it, so a test can make a reset meet it there.
+    #[cfg(any(test, feature = "testing"))]
+    publish_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl PromqlRollupCache {
@@ -804,8 +816,11 @@ impl PromqlRollupCache {
         Self {
             config,
             entries,
+            publishing: RwLock::new(()),
             #[cfg(any(test, feature = "testing"))]
             hits: AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            publish_hook: Mutex::new(None),
         }
     }
 
@@ -846,11 +861,41 @@ impl PromqlRollupCache {
         self.hits.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Sets the hook [`PromqlRollupCache::publish`] runs between reading the resident value of
+    /// its key and returning the operation that replaces it.
+    ///
+    /// A test parks a publication there to make a reset meet one that is already underway: the
+    /// two are mutually exclusive, so the reset must wait for the publication to be stored
+    /// before it stamps the cache.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_publish_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.publish_hook.lock().unwrap() = hook;
+    }
+
+    /// Runs the hook [`PromqlRollupCache::set_publish_hook`] installed, if one is.
+    ///
+    /// The mutex is released before the hook runs, so a hook that parks for a long time does
+    /// not hold it while it does.
+    #[cfg(any(test, feature = "testing"))]
+    fn run_publish_hook(&self) {
+        let hook = self.publish_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Empties the cache, dropping every entry of every request.
     ///
     /// This is the local reset behind `POST /debug/reset_promql_rollup_cache`; it does not
     /// touch source data or other frontends.
+    ///
+    /// A reset and a publication are mutually exclusive: it holds `publishing` exclusively, so
+    /// it waits for every publication already underway, and none can start while it runs. An
+    /// invalidation stamps the cache once and says nothing about what comes after it, so a
+    /// fill whose compute read its value before the stamp would otherwise store it after the
+    /// stamp and serve pre-reset rows afterwards.
     pub fn clear(&self) {
+        let _reset = self.publishing.write().unwrap();
         self.entries.invalidate_all();
         self.entries.run_pending_tasks();
     }
@@ -947,14 +992,25 @@ impl PromqlRollupCache {
     /// the resident span is left as it was rather than evicted for a fill the budget could
     /// never keep. An annotated read never reaches this method: a message belongs to the
     /// window that recorded it, not to the points it stored.
+    ///
+    /// A publication and a reset ([`PromqlRollupCache::clear`]) are mutually exclusive. The
+    /// compute below reads the resident value and then returns the operation that replaces it,
+    /// and an invalidation that landed between those two steps would be stamped before the
+    /// fill is stored: the `Put` would then outlive the reset and serve pre-reset rows from
+    /// then on. Holding `publishing` shared for the whole compute is what makes the reset wait
+    /// instead; two publications of one key are already serialized by moka's per-key lock, and
+    /// publications of different keys stay concurrent.
     pub fn publish(&self, identity: &Arc<QueryIdentity>, phase_ms: i64, fill: Fill) {
         let now = Instant::now();
         let key = IdentityPhase {
             identity: Arc::clone(identity),
             phase_ms,
         };
+        let _publishing = self.publishing.read().unwrap();
         self.entries.entry(key).and_compute_with(|maybe| {
             let current = maybe.map(|entry| entry.into_value());
+            #[cfg(any(test, feature = "testing"))]
+            self.run_publish_hook();
             self.place(identity, now, current, fill)
         });
     }
@@ -1167,7 +1223,7 @@ pub(crate) fn clone_rows(rows: &RecordBatches) -> server_error::Result<RecordBat
 /// `rows` as one batch, which is what a published fill holds.
 ///
 /// A span cut out of a read holds one batch per batch of that read, and a hit assembles such
-/// a payload batch by batch, which measured ~30% more expensive per chunk than assembling a
+/// a payload batch by batch, which measured ~30% more expensive per hit than assembling a
 /// single-batch payload. The copy is paid once, when the span is published (or when two fills
 /// are joined into one), against a read that dominates it; rows that are already one batch
 /// keep their buffers.
@@ -1191,6 +1247,7 @@ pub(crate) fn one_batch(rows: &RecordBatches) -> server_error::Result<RecordBatc
 mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use std::sync::Barrier;
     use std::time::UNIX_EPOCH;
 
     use common_recordbatch::RecordBatch;
@@ -1379,13 +1436,13 @@ mod tests {
 
     /// What the cache serves a request for `query` of the test identity.
     fn served(cache: &PromqlRollupCache, query: TimeChunk) -> Cover {
+        served_at(cache, query, Instant::now())
+    }
+
+    /// What the cache serves a request for `query` of the test identity as of `now`.
+    fn served_at(cache: &PromqlRollupCache, query: TimeChunk, now: Instant) -> Cover {
         let identity = shared();
-        cache.cover(
-            &identity,
-            phase_of(&identity, query.start_ms()),
-            query,
-            Instant::now(),
-        )
+        cache.cover(&identity, phase_of(&identity, query.start_ms()), query, now)
     }
 
     /// The fills that answer a request for `query`, which the resident span must cover whole.
@@ -1751,45 +1808,90 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_entry_never_outlives_the_fill_that_started_it() {
-        // A ttl short enough to wait out. Every write restarts moka's own clock, which is why
-        // the entry carries the deadline of the fill that started its span: extending the
-        // span must not extend how long the oldest rows are served.
-        let config =
-            PromqlRollupCacheConfig::new(1 << 20, Duration::ZERO, Duration::from_millis(300))
-                .expect("the test configuration is valid");
-        let cache = PromqlRollupCache::new(config);
-        publish(&cache, filled(span(HEAD_MS, SPAN_STEPS)));
-        assert_eq!(1, served(&cache, span(HEAD_MS, SPAN_STEPS)).slices().len());
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    #[test]
+    fn an_entry_never_outlives_the_fill_that_started_it() {
+        // Every write restarts moka's own clock, which is why the entry also carries the
+        // deadline of the fill that started its span: extending the span must not extend how
+        // long the oldest rows are served. Only `cover` decides what is served as of an
+        // instant, so the deadline is read rather than waited out.
+        let cache = cache();
+        let first = span(HEAD_MS, SPAN_STEPS);
+        publish(&cache, filled(first));
+        // Taken between the two writes, and so within the first fill's deadline by a ttl.
+        let mid = Instant::now();
         publish(&cache, filled(span(HEAD_MS + SPAN_MS, SPAN_STEPS)));
-        tokio::time::sleep(Duration::from_millis(250)).await;
 
-        // Past the first fill's deadline nothing is served, although a write reached the
-        // entry a quarter of a second ago.
+        // The second fill inherited the first one's deadline: a ttl after the write that
+        // extended the span, nothing of the entry is served.
         assert!(
-            served(&cache, span(HEAD_MS, 2 * SPAN_STEPS))
-                .slices()
-                .is_empty()
+            served_at(&cache, first, mid + TTL).slices().is_empty(),
+            "the fill that started the span is not served past its deadline"
         );
         assert!(
-            served(&cache, span(HEAD_MS + SPAN_MS, SPAN_STEPS))
+            served_at(&cache, span(HEAD_MS + SPAN_MS, SPAN_STEPS), mid + TTL)
                 .slices()
-                .is_empty()
+                .is_empty(),
+            "and neither is the half the later fill added"
         );
 
-        // The expired entry is replaced rather than extended: a write after the deadline
-        // starts a span of its own.
-        publish(&cache, filled(span(HEAD_MS + SPAN_MS, SPAN_STEPS)));
-        let cover = served(&cache, span(HEAD_MS + SPAN_MS, SPAN_STEPS));
-        assert_eq!(1, cover.slices().len());
+        // Before the deadline both fills of the entry are served.
+        let both = span(HEAD_MS, 2 * SPAN_STEPS);
+        let cover = served_at(&cache, both, mid);
         assert_eq!(
-            span(HEAD_MS + SPAN_MS, SPAN_STEPS),
-            cover.slices()[0].0.span,
-            "the replace did not merge with the expired span"
+            2,
+            cover.slices().len(),
+            "both fills of the entry are served"
         );
+        assert_eq!(both.end_ms(), cover.cursor());
+    }
+
+    #[test]
+    fn a_reset_never_lands_behind_a_publication_that_is_underway() {
+        let cache = Arc::new(cache());
+        let resident = span(HEAD_MS, SPAN_STEPS);
+
+        // The publication parks inside its compute: it has read the value it found, and it has
+        // not returned the operation that stores the fill yet. That is the window a reset must
+        // not land in.
+        let parked = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        cache.set_publish_hook(Some(Arc::new({
+            let parked = Arc::clone(&parked);
+            let release = Arc::clone(&release);
+            move || {
+                parked.wait();
+                release.wait();
+            }
+        })));
+
+        let writer = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || publish(&cache, filled(resident)))
+        };
+        parked.wait();
+
+        // The reset runs while that fill is on its way in. It waits for the publication, so it
+        // stamps the cache after the fill was stored and never before.
+        let clearing = Arc::new(Barrier::new(2));
+        let resetter = {
+            let cache = Arc::clone(&cache);
+            let clearing = Arc::clone(&clearing);
+            std::thread::spawn(move || {
+                clearing.wait();
+                cache.clear();
+            })
+        };
+        clearing.wait();
+        release.wait();
+        writer.join().expect("the writer thread finished");
+        resetter.join().expect("the reset thread finished");
+        cache.set_publish_hook(None);
+
+        assert!(
+            served(&cache, resident).slices().is_empty(),
+            "the fill that was underway when the reset ran is not served afterwards"
+        );
+        assert_eq!(0, cache.entry_count(), "the reset left no entry behind");
     }
 
     #[test]

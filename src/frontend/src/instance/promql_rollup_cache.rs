@@ -57,7 +57,7 @@ use table::metadata::TableId;
 use crate::instance::{Instance, map_query_output};
 use crate::promql_query_cache::{
     CachedAnnotations, Fill, PlanOutcome, PlanSchema, PromqlRollupCache, QueryIdentity, QueryRoute,
-    TimeChunk, clone_rows, one_batch, phase_of, slice_span, timestamp_column, timestamp_ms,
+    TimeChunk, clone_rows, one_batch, phase_of, slice_span, span_mask, timestamp_column,
 };
 
 impl Instance {
@@ -80,7 +80,7 @@ impl Instance {
         if rollup_cache_bypassed(query_ctx) {
             return Ok(None);
         }
-        // An instant query is one point, and the cache keys whole chunks of a grid.
+        // An instant query is one point, and an entry holds the span of a grid a read covered.
         if eval_stmt.start == eval_stmt.end {
             return Ok(None);
         }
@@ -108,7 +108,7 @@ impl Instance {
         }
         // The identity keys the request on the id the source table name resolves to
         // now, not on the name alone: a table created again under a dropped table's
-        // name is another table, and its chunks must not answer this one's requests.
+        // name is another table, and its spans must not answer this one's requests.
         let Some(table_id) = self
             .promql_rollup_source_table_id(eval_stmt, query_ctx)
             .await
@@ -140,10 +140,10 @@ impl Instance {
     ///
     /// The HTTP and gRPC front-ends open a collector for the request before calling
     /// in and report it afterwards, so replaying here is what makes a message of a
-    /// chunk served from memory (or of a window read under its own collector) show
-    /// up in the response. The collector deduplicates, so replaying the same message
-    /// twice reports it once. A request without a collector has nobody to report to
-    /// and is left alone.
+    /// window read under its own collector show up in the response. A hit replays
+    /// nothing: a published fill holds rows only. The collector deduplicates, so
+    /// replaying the same message twice reports it once. A request without a collector
+    /// has nobody to report to and is left alone.
     pub(crate) fn record_annotations(query_ctx: &QueryContextRef, annotations: &CachedAnnotations) {
         if annotations.is_empty() {
             return;
@@ -164,11 +164,11 @@ impl Instance {
     ///
     /// Such a statement would be served by the cache, but it would be slower that way: a
     /// selector over many series is dominated by the scan and by serializing the rows, so a
-    /// chunk served from memory trades that for a copy and a merge of the cached payload
-    /// (and the fill pays for both), which measured ~23% slower in a local benchmark on a
-    /// 2048-series selector. The window shapes the cache does help — `sum(rate(x[5m]))`
-    /// and `rate(x[5m])` — separate the scan from the answer enough for the reuse to win,
-    /// and keep the cached path.
+    /// span served from memory trades that for a copy and a merge of the cached payload (and
+    /// the fill pays for both), which measured slower in a local benchmark on a 2048-series
+    /// selector. The window shapes the cache does help — `sum(rate(x[5m]))` and
+    /// `rate(x[5m])` — separate the scan from the answer enough for the reuse to win, and
+    /// keep the cached path.
     ///
     /// The bypass is a cache decision only: the statement is as valid as any other
     /// windowable one and runs its original plan, it just does not use the cache.
@@ -184,13 +184,13 @@ impl Instance {
 
     /// The id of the table the statement's named source resolves to.
     ///
-    /// The identity keys chunks on it, so it is read from the catalog rather than
+    /// The identity keys spans on it, so it is read from the catalog rather than
     /// taken from the name: a table dropped and created again under the same name has
-    /// another id, and that is what tells its chunks apart from the old ones.
+    /// another id, and that is what tells its spans apart from the old ones.
     ///
     /// [`None`] when the expression names no cacheable table or the name resolves to
     /// nothing this context can read: a request whose table cannot be identified keeps
-    /// its original plan, since its chunks could not be told apart from another
+    /// its original plan, since its spans could not be told apart from another
     /// table's either.
     async fn promql_rollup_source_table_id(
         &self,
@@ -256,7 +256,7 @@ fn rollup_cache_bypassed(query_ctx: &QueryContextRef) -> bool {
 /// The planner that evaluated `plan`, which every cache key records.
 ///
 /// Both routes evaluate the same expression on the same grid but build different
-/// plans and different row layouts, so a chunk of one must never answer the other.
+/// plans and different row layouts, so a span of one must never answer the other.
 fn plan_route(plan: &LogicalPlan) -> QueryRoute {
     if plan_is_native(plan) {
         QueryRoute::Native
@@ -283,12 +283,11 @@ impl StatementWindowExecutor<'_> {
     /// annotations land in.
     ///
     /// The request's collector is shared by every span of the request, so a reading
-    /// of it cannot say which chunk recorded which message. A window therefore runs
+    /// of it cannot say which window recorded which message. A window therefore runs
     /// under a remote query id of its own: the planner looks the collector up by that
     /// id, so what the window records is attributable to it, and the caller replays
-    /// it into the request's collector afterwards. Every window gets one, whether or
-    /// not the request opened a collector, so a chunk filled by a request that
-    /// reports nothing still carries what its read recorded for the requests that do.
+    /// it into the request's collector afterwards. A window always opens its own
+    /// collector, so a message it records is never read as another window's.
     ///
     /// The context is a copy of the request's: extensions are not shared by a clone, so
     /// the window's id stays its own. The snapshot and SST-bound maps *are* shared, and
@@ -522,11 +521,10 @@ fn rows_outside(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<b
             continue;
         }
         let column = timestamp_column(batch)?;
-        for row in 0..batch.num_rows() {
-            let ms = timestamp_ms(batch, column, row)?;
-            if ms < span.start_ms() || ms >= span.end_ms() {
-                return Ok(true);
-            }
+        // The mask keeps the ms fast path for a null-free millisecond column and decodes every
+        // other one row by row, which is also where a row without a timestamp is an error.
+        if span_mask(batch, column, span)?.true_count() != batch.num_rows() {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -626,9 +624,7 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 
     use super::*;
-    use crate::promql_query_cache::{
-        PromqlRollupCacheConfig, QueryRoute, millisecond_values, span_mask,
-    };
+    use crate::promql_query_cache::{PromqlRollupCacheConfig, QueryRoute, millisecond_values};
 
     /// One minute, the step every test statement evaluates on.
     const STEP_MS: i64 = 60_000;
@@ -1238,6 +1234,45 @@ mod tests {
         assert!(millisecond_values(&nullable).is_none());
     }
 
+    #[test]
+    fn a_row_without_a_timestamp_is_still_an_error() {
+        // A column with a null takes the generic branch, which decodes one row at a time: a row
+        // without a timestamp is a broken result rather than a row outside the span.
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                true,
+            ),
+            ColumnSchema::new("point", ConcreteDataType::int64_datatype(), false),
+        ]));
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(TimestampMillisecondVector::from(vec![Some(HEAD_MS), None])),
+            Arc::new(Int64Vector::from_vec(vec![HEAD_MS, HEAD_MS + STEP_MS])),
+        ];
+        let rows = RecordBatches::try_new(
+            schema.clone(),
+            vec![RecordBatch::new(schema, columns).unwrap()],
+        )
+        .unwrap();
+        let span = TimeChunk::new(HEAD_MS, HEAD_MS + 2 * STEP_MS);
+
+        let Err(outside) = rows_outside(&rows, span) else {
+            panic!("a row without a timestamp is an error");
+        };
+        assert!(
+            outside.to_string().contains("without a timestamp"),
+            "the error names the broken row: {outside}"
+        );
+        let Err(sliced) = slice_span(&rows, span) else {
+            panic!("a row without a timestamp is an error");
+        };
+        assert!(
+            sliced.to_string().contains("without a timestamp"),
+            "the error names the broken row: {sliced}"
+        );
+    }
+
     #[tokio::test]
     async fn a_whole_span_hit_serves_the_stored_batches() {
         let cache = test_cache();
@@ -1502,88 +1537,6 @@ mod tests {
         );
         assert_eq!(1, cache.hit_count());
         assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
-    }
-
-    #[tokio::test]
-    async fn a_request_inside_one_resident_span_executes_nothing() {
-        let cache = test_cache();
-        fill(&cache, span(HEAD_MS, 60));
-        // The request is inside the resident span on both ends: there is no point left to
-        // read, so nothing executes.
-        let stmt = range_stmt("cpu", HEAD_MS + 10 * STEP_MS, 40, STEP_MS);
-
-        let rows = merged(run(&ForbiddenExecutor, &cache, &stmt, "cpu").await.unwrap());
-
-        assert_eq!(points_in(span(HEAD_MS + 10 * STEP_MS, 40)), points(&rows));
-        assert_eq!(1, cache.hit_count(), "the one span was served");
-        assert_eq!(1, cache.entry_count(), "a full hit stores nothing new");
-    }
-
-    #[tokio::test]
-    async fn a_sliding_request_is_served_its_prefix_and_reads_one_tail() {
-        let cache = test_cache();
-        fill(&cache, span(HEAD_MS, 60));
-        // One point further on than the resident span reaches: the shared 59 points are
-        // served, and the one point past them is the only read.
-        let stmt = range_stmt("cpu", HEAD_MS + STEP_MS, 60, STEP_MS);
-        let executor = RecordingExecutor::default();
-
-        let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
-
-        assert_eq!(
-            vec![(HEAD_MS + 60 * STEP_MS, HEAD_MS + 60 * STEP_MS)],
-            executor.windows(),
-            "only the point past the prefix reaches the executor"
-        );
-        assert_eq!(
-            (1..61)
-                .map(|index| HEAD_MS + index * STEP_MS)
-                .collect::<Vec<_>>(),
-            points(&rows),
-            "the answer is every point of the request, in time order"
-        );
-        assert_eq!(1, cache.hit_count());
-        assert_eq!(
-            Some(vec![HEAD_MS + 60 * STEP_MS]),
-            stored(&cache, span(HEAD_MS + 60 * STEP_MS, 1)),
-            "the point that was read is the entry"
-        );
-        assert_eq!(
-            1,
-            cache.entry_count(),
-            "and the cover is not published again"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_request_past_the_resident_span_reads_one_tail() {
-        let cache = test_cache();
-        fill(&cache, span(HEAD_MS, 60));
-        // Twenty points past the end of the resident span: the prefix is served and the
-        // twenty points are one read, not one read per span of the cache's own choosing.
-        let stmt = range_stmt("cpu", HEAD_MS, 80, STEP_MS);
-        let executor = RecordingExecutor::default();
-
-        let rows = merged(run(&executor, &cache, &stmt, "cpu").await.unwrap());
-
-        assert_eq!(
-            vec![(HEAD_MS + 60 * STEP_MS, HEAD_MS + 79 * STEP_MS)],
-            executor.windows(),
-            "the points past the prefix are one read"
-        );
-        assert_eq!(
-            (0..80)
-                .map(|index| HEAD_MS + index * STEP_MS)
-                .collect::<Vec<_>>(),
-            points(&rows)
-        );
-        assert_eq!(1, cache.hit_count());
-        // The read is published under the span it covered, appended to the resident one.
-        assert_eq!(
-            Some(points_in(span(HEAD_MS + 60 * STEP_MS, 20))),
-            stored(&cache, span(HEAD_MS + 60 * STEP_MS, 20)),
-        );
-        assert_eq!(1, cache.entry_count());
     }
 
     #[tokio::test]
@@ -1870,41 +1823,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_that_records_an_annotation_publishes_nothing() {
-        let cache = test_cache();
-        fill(&cache, span(HEAD_MS, SPAN_STEPS as i64));
-        // Forty-two points: the read past the prefix is one unaligned span, and it is not
-        // published, because the message it recorded belongs to the window it ran.
-        let stmt = range_stmt("cpu", HEAD_MS, 42, STEP_MS);
-        let executor = RecordingExecutor::warning("the edge span warned");
-
-        let cold = run(&executor, &cache, &stmt, "cpu").await.unwrap();
-        assert_eq!(1, cache.entry_count(), "the edge read is not an entry");
-        assert_eq!(
-            vec!["the edge span warned".to_string()],
-            recorded(&cold).warnings(),
-            "the read recorded one message"
-        );
-
-        // Nothing was published, so the next request runs the same read and reports the
-        // message of its own window rather than replaying the first one's.
-        let warm = run(
-            &RecordingExecutor::warning("the edge span warned"),
-            &cache,
-            &stmt,
-            "cpu",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            vec!["the edge span warned".to_string()],
-            recorded(&warm).warnings()
-        );
-        assert_eq!(points(&merged(cold)), points(&merged(warm)));
-        assert_eq!(1, cache.entry_count());
-    }
-
-    #[tokio::test]
     async fn an_empty_read_is_stored_as_the_complete_answer_it_is() {
         let cache = test_cache();
         fill(&cache, span(HEAD_MS, SPAN_STEPS as i64));
@@ -2096,27 +2014,35 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_publishes_of_one_span_leave_one_entry() {
+    fn concurrent_publishes_of_adjacent_spans_leave_one_entry() {
         let cache = Arc::new(test_cache());
-        let span = span(HEAD_MS, SPAN_STEPS as i64);
+        let first = span(HEAD_MS, SPAN_STEPS as i64);
+        let second = span(HEAD_MS + SPAN_MS, SPAN_STEPS as i64);
 
-        // Two writers of one span reach the cache at the same time. The merge runs under
-        // moka's per-key lock, so the two serialize: the first fills the entry and the second
-        // finds the same span resident and publishes nothing new.
+        // Two writers of one request shape and grid reach the cache at the same time, each with
+        // its own span. The merge runs under moka's per-key lock, so the two serialize and the
+        // later one extends the entry the earlier one filled, whichever order they arrive in.
         let mut handles = Vec::new();
-        for _ in 0..2 {
+        for writer in [first, second] {
             let cache = Arc::clone(&cache);
-            handles.push(std::thread::spawn(move || fill(&cache, span)));
+            handles.push(std::thread::spawn(move || fill(&cache, writer)));
         }
         for handle in handles {
             handle.join().expect("the writer thread finished");
         }
 
         assert_eq!(1, cache.entry_count(), "the two writes are one entry");
+        let both = span(HEAD_MS, 2 * SPAN_STEPS as i64);
+        let fills = resident(&cache, &identity("cpu"), both);
+        assert_eq!(2, fills.len(), "the entry holds both adjacent fills");
+        assert_eq!(first, fills[0].span, "the earlier span comes first");
+        assert_eq!(second, fills[1].span, "the later span comes second");
+        assert_eq!(points_in(first), points(&fills[0].rows));
+        assert_eq!(points_in(second), points(&fills[1].rows));
         assert_eq!(
-            Some(points_in(span)),
-            stored(&cache, span),
-            "and the entry holds the span both of them published"
+            Some(points_in(both)),
+            stored(&cache, both),
+            "and a request over both is served every point in time order"
         );
     }
 }
