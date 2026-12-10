@@ -476,14 +476,11 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
         ..Default::default()
     };
     let inventory = IndexKey::narthex_objects(&file, &region.access_layer.build_region_dir(owner));
-    for (_, object) in &inventory {
+    for (_, path, size) in &inventory {
         region
             .access_layer
             .object_store()
-            .write(
-                &object.path,
-                vec![object.file_size as u8; object.file_size as usize],
-            )
+            .write(path, vec![*size as u8; *size as usize])
             .await
             .unwrap();
     }
@@ -494,13 +491,13 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
     let slots: Vec<_> = std::iter::from_fn(|| cache.reserve_edit_preload()).collect();
     let mut skipped = file.clone();
     skipped.file_id = FileId::random();
-    for (_, object) in
+    for (_, path, size) in
         IndexKey::narthex_objects(&skipped, &region.access_layer.build_region_dir(owner))
     {
         region
             .access_layer
             .object_store()
-            .write(&object.path, vec![0u8; object.file_size as usize])
+            .write(&path, vec![0u8; size as usize])
             .await
             .unwrap();
     }
@@ -534,16 +531,13 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
         id
     );
     let disk = engine.cache_manager().write_cache().unwrap().file_cache();
-    for (key, object) in inventory {
-        let range = 0..object.file_size;
+    for (key, _, size) in inventory {
+        let range = 0..size;
         let bytes = disk
             .read_ranges(key, std::slice::from_ref(&range))
             .await
             .unwrap();
-        assert_eq!(
-            bytes[0].as_ref(),
-            vec![object.file_size as u8; object.file_size as usize]
-        );
+        assert_eq!(bytes[0].as_ref(), vec![size as u8; size as usize]);
         assert!(!disk.contains_key(&IndexKey::new(target, id, key.file_type)));
     }
 }

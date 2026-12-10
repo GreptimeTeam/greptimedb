@@ -56,8 +56,7 @@ use crate::error::{
 };
 use crate::read::FlatSource;
 use crate::region::options::MergeMode;
-use crate::series_index::artifact::ArtifactFormat;
-use crate::sst::file::RegionFileId;
+use crate::sst::file::{NarthexFileKind, RegionFileId};
 use crate::sst::index::{Indexer, IndexerBuilder};
 use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
@@ -253,7 +252,7 @@ pub(crate) trait SstWriteGuard: Send + Sync {
     async fn before_create_narthex(
         &self,
         file_id: RegionFileId,
-        format: ArtifactFormat,
+        kind: NarthexFileKind,
     ) -> Result<()>;
 }
 

@@ -797,11 +797,13 @@ async fn test_narthex_copy_and_remap(
         let descriptors = sources
             .iter()
             .zip(&targets)
-            .map(|(source, target)| FileDescriptor::NarthexObject {
-                source: source.path.clone(),
-                target: target.path.clone(),
-                size: target.file_size,
-            })
+            .map(
+                |((source, _), (target, size))| FileDescriptor::NarthexObject {
+                    source: source.clone(),
+                    target: target.clone(),
+                    size: *size,
+                },
+            )
             .collect();
         RegionFileCopier::new(owner.access_layer.clone())
             .copy_files(source, target, descriptors, 2)
@@ -817,8 +819,8 @@ async fn test_narthex_copy_and_remap(
             .unwrap();
         let keys: Vec<_> = reader.read_full_keys().try_collect().await.unwrap();
         assert_eq!(keys.len(), 2);
-        for target in targets {
-            store.delete(&target.path).await.unwrap();
+        for (target, _) in targets {
+            store.delete(&target).await.unwrap();
         }
     }
     if fail_copy {
@@ -829,7 +831,7 @@ async fn test_narthex_copy_and_remap(
             .unwrap()
             .narthex_objects(&source_dir)
             .unwrap()[0]
-            .path
+            .0
             .clone();
         let store = owner.access_layer.object_store();
         let saved = store.read(&missing).await.unwrap().to_bytes();
@@ -852,11 +854,11 @@ async fn test_narthex_copy_and_remap(
         assert!(failed.series_indexes.is_empty());
         let from = owner.access_layer.build_region_dir(source);
         let to = owner.access_layer.build_region_dir(target);
-        for object in before
+        for (path, _) in before
             .all_files()
             .flat_map(|file| file.narthex_objects(&source_dir).unwrap())
         {
-            let target_path = format!("{to}{}", object.path.strip_prefix(&from).unwrap());
+            let target_path = format!("{to}{}", path.strip_prefix(&from).unwrap());
             assert!(
                 !store.exists(&target_path).await.unwrap(),
                 "partial copy leaked {target_path}"
@@ -953,19 +955,19 @@ async fn test_narthex_copy_and_remap(
             meta.narthex_objects(&destination.access_layer.build_region_dir(physical_owner))
                 .unwrap()
                 .iter()
-                .all(|object| object.path.starts_with(&prefix))
+                .all(|(path, _)| path.starts_with(&prefix))
         );
-        for object in meta
+        for (path, size) in meta
             .narthex_objects(&destination.access_layer.build_region_dir(physical_owner))
             .unwrap()
         {
             let actual = destination
                 .access_layer
                 .object_store()
-                .stat(&object.path)
+                .stat(&path)
                 .await
                 .unwrap();
-            assert_eq!(actual.content_length(), object.file_size);
+            assert_eq!(actual.content_length(), size);
         }
     }
     // Physical copies survive complete deletion of their source. Remaps retain
@@ -986,7 +988,7 @@ async fn test_narthex_copy_and_remap(
         let paths: Vec<_> = before
             .all_files()
             .flat_map(|file| file.narthex_objects(&source_dir).unwrap())
-            .map(|object| object.path.clone())
+            .map(|(path, _)| path)
             .collect();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {

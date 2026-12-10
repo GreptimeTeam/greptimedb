@@ -32,27 +32,6 @@ use store_api::storage::ColumnId;
 use crate::error::{DecodeSnafu, Result};
 use crate::series_index::MetricSeriesId;
 
-/// The identity semantics and layout declared in a samples descriptor.
-/// The older samples layout repeated each exact key inside its block descriptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum IdentityEncoding {
-    /// Identity is [`ExactSeriesKey`], stored inside the artifact's own pages: the
-    /// retired samples layout that repeated the key in every block descriptor.
-    #[serde(rename = "exact-sparse-key")]
-    ExactSparseKey,
-    /// Identity is [`ExactSeriesKey`], stored once per series in each sample group's key area
-    /// after its column payloads.
-    #[serde(rename = "exact-sparse-key-area")]
-    ExactSparseKeyArea,
-}
-
-impl IdentityEncoding {
-    /// The encoding new samples artifacts are written with; their readers require exactly this.
-    ///
-    /// The discriminator identifies the key-area layout for validation before reading blocks.
-    pub(crate) const CURRENT_SAMPLES: Self = Self::ExactSparseKeyArea;
-}
-
 /// The exact identity of one series: its canonical sparse primary-key bytes.
 ///
 /// The key is the SST's own encoding of
