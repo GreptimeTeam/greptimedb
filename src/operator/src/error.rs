@@ -792,11 +792,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display(
-        "Invalid partition columns when creating table '{}', reason: {}",
-        table,
-        reason
-    ))]
+    #[snafu(display("Invalid partition columns for table '{}', reason: {}", table, reason))]
     InvalidPartitionColumns {
         table: String,
         reason: String,

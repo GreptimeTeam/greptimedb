@@ -14,7 +14,7 @@ PARTITION ON COLUMNS (val) (
     val >= 0
 );
 
-Error: 1004(InvalidArguments), Invalid partition columns when creating table 'region_dedup_probe', reason: partition column must belong to primary keys or be the time index, unless the table is append-only (append_mode = 'true')
+Error: 1004(InvalidArguments), Invalid partition columns for table 'region_dedup_probe', reason: partition column must belong to primary keys or be the time index, unless the table is append-only (append_mode = 'true')
 
 -- Rejected: without primary keys, only the time index may be a partition column.
 CREATE TABLE no_pk_probe (
@@ -26,7 +26,7 @@ PARTITION ON COLUMNS (val) (
     val >= 0
 );
 
-Error: 1004(InvalidArguments), Invalid partition columns when creating table 'no_pk_probe', reason: partition column must belong to primary keys or be the time index, unless the table is append-only (append_mode = 'true')
+Error: 1004(InvalidArguments), Invalid partition columns for table 'no_pk_probe', reason: partition column must belong to primary keys or be the time index, unless the table is append-only (append_mode = 'true')
 
 -- Accepted: partition on a primary key column, so both writes share a region and the
 -- second one replaces the first.

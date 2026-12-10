@@ -1937,12 +1937,16 @@ impl StatementExecutor {
             }
         };
 
-        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
-        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
+        // The deduplication key is fixed by the existing schema, so a repartition must not
+        // introduce a rule that `CREATE TABLE` would refuse.
         let target_partition_column_names = target_partition_columns
             .iter()
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
+        validate_table_partition_columns(&table_info, &target_partition_column_names)?;
+
+        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
+        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
         let timezone = query_context.timezone();
         // Convert SQL Exprs to PartitionExprs.
         let from_partition_exprs = match &request.source {
@@ -2583,26 +2587,22 @@ impl StatementExecutor {
 
 /// Rejects partition columns the engine's deduplication cannot see across.
 ///
-/// A deduplicating engine (everything except append-only tables) keys a row by
-/// its primary keys plus the time index, and deduplicates inside one region. If
-/// a partition expression reads a column outside that key, two rows sharing the
-/// same key can hash/range into different regions and both survive. Append-only
-/// tables keep duplicates by design, so they are free to partition on any
-/// column.
-fn validate_partition_columns(
-    create_table: &CreateTableExpr,
+/// A deduplicating engine keys a row by its primary keys plus its time index, and
+/// deduplicates inside one region. If a partition expression reads a column outside
+/// that key, two rows sharing the same key can hash/range into different regions and
+/// both survive. Append-only tables keep duplicates by design, so they are free to
+/// partition on any column.
+fn ensure_partition_columns_in_dedup_key(
+    table: &str,
+    dedup_columns: &HashSet<&str>,
     partition_cols: &[String],
 ) -> Result<()> {
-    if is_append_only(create_table) {
-        return Ok(());
-    }
-
     ensure!(
         partition_cols
             .iter()
-            .all(|col| col == &create_table.time_index || create_table.primary_keys.contains(col)),
+            .all(|col| dedup_columns.contains(col.as_str())),
         InvalidPartitionColumnsSnafu {
-            table: &create_table.table_name,
+            table,
             reason: "partition column must belong to primary keys or be the time index, \
                      unless the table is append-only (append_mode = 'true')",
         }
@@ -2610,13 +2610,73 @@ fn validate_partition_columns(
     Ok(())
 }
 
-/// Returns whether the table created by `create_table` keeps duplicate rows.
-fn is_append_only(create_table: &CreateTableExpr) -> bool {
-    create_table.engine == FILE_ENGINE
-        || create_table
+/// CREATE-side entry: validates the partition columns of a table that does not exist yet.
+fn validate_partition_columns(
+    create_table: &CreateTableExpr,
+    partition_cols: &[String],
+) -> Result<()> {
+    if is_append_only(
+        &create_table.engine,
+        create_table
             .table_options
             .get(APPEND_MODE_KEY)
-            .is_some_and(|mode| mode == "true")
+            .map(String::as_str),
+    ) {
+        return Ok(());
+    }
+
+    let mut dedup_columns: HashSet<&str> = create_table
+        .primary_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    dedup_columns.insert(create_table.time_index.as_str());
+    ensure_partition_columns_in_dedup_key(&create_table.table_name, &dedup_columns, partition_cols)
+}
+
+/// ALTER-side entry: validates the target partition columns of an existing table.
+///
+/// Repartitioning must not build a rule that `CREATE TABLE` refuses. Only the target
+/// columns are checked, so a table created before this rule can still be moved back to
+/// a rule the deduplication key covers.
+fn validate_table_partition_columns(
+    table_info: &TableInfo,
+    partition_cols: &[String],
+) -> Result<()> {
+    let meta = &table_info.meta;
+    let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
+    if is_append_only(&meta.engine, append_mode.map(String::as_str)) {
+        return Ok(());
+    }
+
+    let schema = &meta.schema;
+    let column_schemas = schema.column_schemas();
+    let mut dedup_columns: HashSet<&str> = meta
+        .primary_key_indices
+        .iter()
+        .map(|&index| column_schemas[index].name.as_str())
+        .collect();
+    if let Some(time_index) = schema.timestamp_column() {
+        dedup_columns.insert(time_index.name.as_str());
+    }
+    // Metric physical tables (and sparse-encoded regions) carry the series identity in
+    // reserved columns. They belong to the deduplication key, but the table metadata does
+    // not list them in `primary_key_indices`.
+    if meta.column_ids.len() == column_schemas.len() {
+        for (index, column_id) in meta.column_ids.iter().enumerate() {
+            if *column_id == store_api::storage::consts::ReservedColumnId::table_id()
+                || *column_id == store_api::storage::consts::ReservedColumnId::tsid()
+            {
+                dedup_columns.insert(column_schemas[index].name.as_str());
+            }
+        }
+    }
+    ensure_partition_columns_in_dedup_key(&table_info.name, &dedup_columns, partition_cols)
+}
+
+/// Returns whether the table keeps duplicate rows instead of deduplicating them.
+fn is_append_only(engine: &str, append_mode: Option<&str>) -> bool {
+    engine == FILE_ENGINE || append_mode.is_some_and(|mode| mode == "true")
 }
 
 /// Parse partition statement [Partitions] into [PartitionExpr] and partition columns.
@@ -4094,7 +4154,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         let err = validate_partition_columns(&create_table, &["c".to_string()]).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Invalid partition columns when creating table 'my_table', reason: partition column \
+            "Invalid partition columns for table 'my_table', reason: partition column \
              must belong to primary keys or be the time index, unless the table is append-only \
              (append_mode = 'true')",
         );
@@ -4104,14 +4164,56 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         append_only
             .table_options
             .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
-        assert!(is_append_only(&append_only));
+        assert!(is_append_only(
+            &append_only.engine,
+            append_only
+                .table_options
+                .get(APPEND_MODE_KEY)
+                .map(String::as_str)
+        ));
         validate_partition_columns(&append_only, &["c".to_string()]).unwrap();
 
         // The file engine never deduplicates rows.
         let mut file_engine = create_table.clone();
         file_engine.engine = FILE_ENGINE.to_string();
-        assert!(is_append_only(&file_engine));
+        assert!(is_append_only(&file_engine.engine, None));
         validate_partition_columns(&file_engine, &["c".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn test_validate_table_partition_columns() {
+        use crate::test_util::new_test_table_info;
+
+        let table_info = new_test_table_info(1024, "my_table", [1].into_iter());
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["ts".to_string()],
+            vec!["a".to_string(), "ts".to_string()],
+        ] {
+            validate_table_partition_columns(&table_info, &partition_columns).unwrap();
+        }
+
+        let err = validate_table_partition_columns(&table_info, &["b".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns for table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // A table that keeps duplicate rows may partition on any column.
+        let mut append_only = new_test_table_info(1025, "my_table", [1].into_iter());
+        append_only
+            .meta
+            .options
+            .extra_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        validate_table_partition_columns(&append_only, &["b".to_string()]).unwrap();
+
+        let mut file_engine = new_test_table_info(1026, "my_table", [1].into_iter());
+        file_engine.meta.engine = FILE_ENGINE.to_string();
+        validate_table_partition_columns(&file_engine, &["b".to_string()]).unwrap();
     }
 
     #[test]

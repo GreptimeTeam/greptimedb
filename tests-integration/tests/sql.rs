@@ -3109,9 +3109,7 @@ async fn test_create_partitioned_on_value_column_rejected() {
             .map(|db_err| db_err.message().to_string())
             .unwrap_or_else(|| format!("{err:?}"));
         assert!(
-            message.contains(&format!(
-                "Invalid partition columns when creating table '{name}'"
-            )),
+            message.contains(&format!("Invalid partition columns for table '{name}'")),
             "unexpected error creating {name} partitioned on a value column: {message}"
         );
     }
