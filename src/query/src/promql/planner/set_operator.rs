@@ -713,22 +713,10 @@ impl PromPlanner {
 
         let output_context = left_context.clone();
         let output_schema = left.schema().clone();
-        let mut left_context = left_context;
-        let mut right_context = right_context;
-        if Self::only_temporality_match_label_mismatches(&left_context, &right_context, modifier) {
-            let aligned = Self::align_temporality_match_column(
-                left,
-                right,
-                &mut left_context,
-                &mut right_context,
-            )?;
-            left = aligned.0;
-            right = aligned.1;
-        };
 
-        // Temporality alignment may add the OTLP marker to one side's context and
-        // schema, so recompute which labels each side actually carries before
-        // deciding whether a match label is a real column or a missing one.
+        // A missing string label and a NULL marker both normalize to the empty
+        // match key, so no temporality alignment is needed here. Skipping it also
+        // preserves the visible LHS column type, including dictionaries.
         let left_tag_col_set = left_context
             .tag_columns
             .iter()
@@ -873,8 +861,8 @@ impl PromPlanner {
                 operator: "AND/UNLESS operator"
             }
         );
-        // Generate join plan.
-        // All set operations in PromQL are "distinct"
+        // Generate join plan. A semi/anti join emits each surviving LHS row once;
+        // the final distinct only removes duplicate visible rows.
         let result = match op.id() {
             token::T_LAND => LogicalPlanBuilder::from(left)
                 .join_detailed(
@@ -910,13 +898,14 @@ impl PromPlanner {
                 DfExpr::Column(Column::new(qualifier.cloned(), field.name().clone()))
             }))
             .context(DataFusionPlanningSnafu)?
+            // Deduplicate after the visible projection so the internal match keys
+            // never become distributed aggregate grouping keys.
             .distinct()
             .context(DataFusionPlanningSnafu)?
             .build()
             .context(DataFusionPlanningSnafu)?;
 
-        // AND/UNLESS preserve the complete left operand's visible columns and values; encoded
-        // markers are decoded.
+        // AND/UNLESS preserve the complete left operand's visible columns and values.
         self.ctx = output_context;
         Ok(result)
     }
