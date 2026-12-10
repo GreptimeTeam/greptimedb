@@ -27,7 +27,7 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, error, warn};
-use common_time::Timestamp;
+use common_time::{TimeToLive, Timestamp};
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use partition::expr::PartitionExpr;
@@ -44,7 +44,7 @@ use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
-use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef, SeriesIndexReference};
+use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
@@ -1080,6 +1080,17 @@ impl FileHandle {
         self.inner.meta.file_size
     }
 
+    /// Checks whether the whole file is expired.
+    pub(crate) fn is_expired(&self, now: &Timestamp, ttl: &TimeToLive) -> bool {
+        match ttl.is_expired(&self.time_range().1, now) {
+            Ok(expired) => expired,
+            Err(error) => {
+                common_telemetry::error!(error; "Failed to calculate region TTL expire time");
+                false
+            }
+        }
+    }
+
     pub fn index_size(&self) -> u64 {
         self.inner.meta.index_file_size
     }
@@ -1235,9 +1246,6 @@ impl FileHandleInner {
         // Normalize expressions while metadata is still exclusively owned.
         let meta = Self::register_metadata(meta, file_ref_manager.as_deref());
         let lifetime = Arc::new(SstLifetime {
-            _series_index_reference: file_ref_manager
-                .as_ref()
-                .and_then(|manager| manager.pin_series_index(&meta)),
             samples_opened_at: matches!(meta.format, FileFormat::NarthexSamples(_))
                 .then(Instant::now),
             meta: Mutex::new(meta.clone()),
@@ -1290,8 +1298,6 @@ impl FileHandleInner {
 /// Physical deletion must wait for readers of every index metadata version.
 /// Independent logical references (for example, copied regions) do not share this guard.
 struct SstLifetime {
-    // The last metadata view releases its reference before this lifetime schedules purge.
-    _series_index_reference: Option<SeriesIndexReference>,
     /// Runtime age of this reference, preserved across index metadata updates.
     samples_opened_at: Option<Instant>,
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.

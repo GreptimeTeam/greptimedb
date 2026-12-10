@@ -602,7 +602,7 @@ experimental_manifest_keep_removed_file_ttl = "1h"
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Interval for series-index backfill and repair. Zero uses the default of 30 minutes.
+## Interval for series-index backfill and TTL expiration. Zero uses the default of 30 minutes.
 #+ experimental_series_index_maintenance_interval = "30m"
 
 ## Minimum age of a sample SST before an automatic series-index build considers it.

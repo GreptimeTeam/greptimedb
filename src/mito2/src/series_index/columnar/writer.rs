@@ -540,14 +540,14 @@ fn encode_block(
         tag_bounds.push((min, max));
         chunks.push(bytes);
     }
-    // Keep label statistics within the normal page budget, including descriptor overhead.
-    // A large value still lives in the dictionary and has its full identity.
-    let mut budget = metadata::PAGE_TARGET.saturating_sub(12 + block.encoded_size_without_bounds());
-    for (column, (min, max)) in block.columns.iter_mut().skip(2).zip(tag_bounds) {
-        let bytes = 2 * size_of::<u64>() + min.len() + max.len();
-        if let Some(remaining) = budget.checked_sub(bytes) {
+    // Bounds are optional. Keep them only when the descriptor fits in a metadata page.
+    let bounds_size: usize = tag_bounds
+        .iter()
+        .map(|(min, max)| 2 * size_of::<u64>() + min.len() + max.len())
+        .sum();
+    if 12 + block.encoded_size_without_bounds() + bounds_size <= metadata::PAGE_LIMIT {
+        for (column, (min, max)) in block.columns.iter_mut().skip(2).zip(tag_bounds) {
             column.bounds = Some((min.to_owned(), max.to_owned()));
-            budget = remaining;
         }
     }
     Ok((block, chunks))

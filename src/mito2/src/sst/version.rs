@@ -276,17 +276,7 @@ impl LevelMeta {
     pub fn get_expired_files(&self, now: &Timestamp, ttl: &TimeToLive) -> Vec<FileHandle> {
         self.files
             .values()
-            .filter(|v| {
-                let (_, end) = v.time_range();
-
-                match ttl.is_expired(&end, now) {
-                    Ok(expired) => expired,
-                    Err(e) => {
-                        common_telemetry::error!(e; "Failed to calculate region TTL expire time");
-                        false
-                    }
-                }
-            })
+            .filter(|file| file.is_expired(now, ttl))
             .cloned()
             .collect()
     }

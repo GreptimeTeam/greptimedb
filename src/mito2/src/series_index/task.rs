@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use common_meta::key::SchemaMetadataManagerRef;
 use common_telemetry::{info, warn};
-use futures::TryStreamExt;
+use common_time::{TimeToLive, Timestamp};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
@@ -29,6 +30,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::compaction::find_dynamic_options;
 use crate::error::{Error, InvalidRequestSnafu, RegionBusySnafu, Result, WorkerStoppedSnafu};
 use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
@@ -39,7 +41,7 @@ use crate::request::{
 };
 use crate::series_index::is_sparse_metric_metadata;
 
-use crate::sst::file::{FileFormat, FileHandle, overlaps};
+use crate::sst::file::{FileFormat, FileHandle};
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
 
@@ -139,6 +141,7 @@ pub(crate) fn spawn_series_index_tasks(
     worker_id: u32,
     write_cache: Option<crate::cache::write_cache::WriteCacheRef>,
     regions: RegionMapRef,
+    schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
     grace_period: Duration,
@@ -150,9 +153,9 @@ pub(crate) fn spawn_series_index_tasks(
             write_cache,
             worker_id,
             regions,
+            schema_metadata_manager,
             failed_merge: HashMap::new(),
             last_backfill: HashMap::new(),
-            last_checked: HashMap::new(),
             state,
             receiver,
             grace_period,
@@ -168,10 +171,10 @@ pub(crate) fn spawn_series_index_tasks(
 struct SeriesIndexTask {
     write_cache: Option<crate::cache::write_cache::WriteCacheRef>,
     regions: RegionMapRef,
+    schema_metadata_manager: SchemaMetadataManagerRef,
     /// Resume after a failed merge write on the next pass. Holds no reader pins.
     failed_merge: HashMap<RegionId, MergeRank>,
     last_backfill: HashMap<RegionId, (Weak<MitoRegion>, FileId)>,
-    last_checked: HashMap<RegionId, (Weak<MitoRegion>, FileId)>,
     worker_id: u32,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
@@ -189,13 +192,6 @@ fn index_bucket(file: &FileHandle) -> Option<i64> {
     let first = first.split().0.div_euclid(INDEX_BUCKET_SECONDS);
     let last = last.split().0.div_euclid(INDEX_BUCKET_SECONDS);
     (first == last).then_some(first)
-}
-
-/// Reason an index can be removed without a replacement.
-#[derive(Clone, Copy)]
-pub(crate) enum SeriesIndexRemoval {
-    Unreferenced,
-    Damaged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -306,20 +302,8 @@ impl SeriesIndexTask {
 
     async fn reconcile_manual(&mut self, region: MitoRegionRef) -> Result<()> {
         self.validate_manual_region(&region)?;
-        let version = region.version();
-        version.ensure_no_pending_tails()?;
-        let mut indexes = version
-            .ssts
-            .series_indexes()
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        indexes.sort_unstable_by_key(|index| index.meta_ref().file_id);
-        drop(version);
-        for index in indexes {
-            self.validate_manual_region(&region)?;
-            self.check_index(&region, index).await?;
-        }
+        region.version().ensure_no_pending_tails()?;
+        let ttl = self.region_ttl(&region).await;
         let uncovered = region
             .version()
             .ssts
@@ -329,7 +313,7 @@ impl SeriesIndexTask {
             .filter(|file| !file.meta_ref().series_index_covered())
             .map(|file| file.meta_ref().file_id)
             .collect::<HashSet<_>>();
-        while self.backfill(&region, Some(&uncovered)).await? {
+        while self.backfill(&region, ttl, Some(&uncovered)).await? {
             self.validate_manual_region(&region)?;
         }
         self.merge_indexes(&region).await?;
@@ -365,84 +349,49 @@ impl SeriesIndexTask {
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(region, truncated, &metadata, edit, &inputs, None)
+        self.publish(region, truncated, &metadata, edit, &inputs)
             .await?;
         self.state.wake(region.region_id);
         Ok(())
     }
 
-    /// Checks at most one index, rotating through the current inventory.
-    async fn check_next_index(&mut self, region: &MitoRegionRef) -> Result<()> {
-        let after = cursor(&self.last_checked, region);
-        let Some(index) = region
-            .version()
+    async fn region_ttl(&self, region: &MitoRegion) -> TimeToLive {
+        let options = region.version().options.clone();
+        match find_dynamic_options(region.region_id, &options, &self.schema_metadata_manager).await
+        {
+            Ok((_, ttl)) => ttl,
+            Err(error) => {
+                warn!(error; "Failed to get TTL for series indexes in region {}", region.region_id);
+                options.ttl.unwrap_or_default()
+            }
+        }
+    }
+
+    /// Publishes expiration as an ordinary edit. Old versions keep their file handles.
+    async fn expire_indexes(&self, region: &MitoRegionRef, ttl: TimeToLive) -> Result<()> {
+        if ttl == TimeToLive::Forever {
+            return Ok(());
+        }
+        let now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
+        let version = region.version();
+        let expired: Vec<_> = version
             .ssts
             .series_indexes()
             .values()
-            .min_by_key(|file| rotate(file.meta_ref().file_id, after))
+            .filter(|file| file.is_expired(&now, &ttl))
             .cloned()
-        else {
-            return Ok(());
-        };
-        self.last_checked.insert(
-            region.region_id,
-            (Arc::downgrade(region), index.meta_ref().file_id),
-        );
-        self.check_index(region, index).await
-    }
-
-    async fn check_index(&self, region: &MitoRegionRef, index: FileHandle) -> Result<()> {
-        let version = region.version();
-        if version
-            .ssts
-            .series_indexes()
-            .get(&index.meta_ref().file_id)
-            .is_none_or(|current| current.meta_ref() != index.meta_ref())
-        {
+            .collect();
+        if expired.is_empty() {
             return Ok(());
         }
-        let referenced = version
-            .ssts
-            .levels()
-            .iter()
-            .flat_map(|level| level.files.values())
-            .any(|sample| {
-                sample.meta_ref().series_index_covered()
-                    && overlaps(&sample.time_range(), &index.time_range())
-            });
         let metadata = version.metadata.clone();
         let truncated = version.truncated_entry_id;
         drop(version);
-        let removal = if !referenced {
-            SeriesIndexRemoval::Unreferenced
-        } else {
-            let checked = async {
-                // Bypass caches so this pass observes missing or damaged objects in storage.
-                let reader =
-                    narthex::open_series(&region.access_layer, None, &index, &metadata).await?;
-                let mut keys = reader.read_full_keys();
-                while keys.try_next().await?.is_some() {}
-                Ok::<_, Error>(())
-            }
-            .await;
-            match checked {
-                Ok(()) => return Ok(()),
-                Err(error)
-                    if error.is_object_not_found()
-                        || matches!(error, Error::InvalidMeta { .. })
-                        || matches!(&error, Error::OpenDal { error, .. } if error.kind() == object_store::ErrorKind::RangeNotSatisfied) =>
-                {
-                    warn!(error; "Retiring damaged series index {:?}", index.file_id());
-                    SeriesIndexRemoval::Damaged
-                }
-                Err(error) => return Err(error),
-            }
-        };
         let edit = RegionEdit {
-            series_indexes_to_remove: vec![index.file_id()],
+            series_indexes_to_remove: expired.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
-        self.publish(region, truncated, &metadata, edit, &[index], Some(removal))
+        self.publish(region, truncated, &metadata, edit, &expired)
             .await
     }
 
@@ -450,11 +399,13 @@ impl SeriesIndexTask {
     async fn backfill(
         &mut self,
         region: &MitoRegionRef,
+        ttl: TimeToLive,
         manual_inputs: Option<&HashSet<FileId>>,
     ) -> Result<bool> {
         let version = region.version();
         let after = cursor(&self.last_backfill, region);
         let now = Instant::now();
+        let ttl_now = Timestamp::new_millisecond(self.time_provider.current_time_millis());
         let mut inputs = version
             .ssts
             .levels()
@@ -463,6 +414,7 @@ impl SeriesIndexTask {
             .filter(|file| {
                 matches!(file.meta_ref().format, FileFormat::NarthexSamples(_))
                     && !file.meta_ref().series_index_covered()
+                    && !file.is_expired(&ttl_now, &ttl)
                     && match manual_inputs {
                         Some(ids) => ids.contains(&file.meta_ref().file_id),
                         None => {
@@ -514,7 +466,7 @@ impl SeriesIndexTask {
             meta.set_series_index_covered(true);
             meta
         }));
-        self.publish(region, truncated, &metadata, edit, &inputs, None)
+        self.publish(region, truncated, &metadata, edit, &inputs)
             .await?;
         Ok(true)
     }
@@ -526,7 +478,6 @@ impl SeriesIndexTask {
         metadata: &RegionMetadataRef,
         mut edit: RegionEdit,
         inputs: &[FileHandle],
-        removal: Option<SeriesIndexRemoval>,
     ) -> Result<()> {
         let handles: Vec<_> = edit
             .series_indexes_to_add
@@ -547,7 +498,7 @@ impl SeriesIndexTask {
         let (tx, rx) = oneshot::channel();
         let result = region
             .manifest_ctx
-            .publish_series_indexes(&mut edit, truncated, metadata, inputs, removal)
+            .publish_series_indexes(&mut edit, truncated, metadata, inputs)
             .await;
         if let Err(error) = &result
             && (matches!(error, Error::RegionBusy { .. })
@@ -586,8 +537,6 @@ impl SeriesIndexTask {
             .retain(|id, _| self.regions.get_region(*id).is_some());
         self.last_backfill
             .retain(|_, (region, _)| region.strong_count() > 0);
-        self.last_checked
-            .retain(|_, (region, _)| region.strong_count() > 0);
         for region in self.regions.list_regions() {
             if !self.state.is_running() {
                 break;
@@ -607,16 +556,17 @@ impl SeriesIndexTask {
         }
         drop(version);
         let region_id = region.region_id;
-        if let Err(error) = self.merge_indexes(&region).await {
-            warn!(error; "Failed to compact series indexes in region {region_id}");
-        }
         if periodic {
-            if let Err(error) = self.check_next_index(&region).await {
-                warn!(error; "Failed to check a series index in region {region_id}");
+            let ttl = self.region_ttl(&region).await;
+            if let Err(error) = self.expire_indexes(&region, ttl).await {
+                warn!(error; "Failed to expire series indexes in region {region_id}");
             }
-            if let Err(error) = self.backfill(&region, None).await {
+            if let Err(error) = self.backfill(&region, ttl, None).await {
                 warn!(error; "Failed to backfill a series index in region {region_id}");
             }
+        }
+        if let Err(error) = self.merge_indexes(&region).await {
+            warn!(error; "Failed to compact series indexes in region {region_id}");
         }
     }
 }
@@ -635,6 +585,8 @@ fn rotate(file: FileId, after: Option<FileId>) -> (bool, FileId) {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt;
+
     use super::*;
     use crate::config::MitoConfig;
     use crate::engine::MitoEngine;
@@ -777,7 +729,6 @@ mod tests {
                 current.truncated_entry_id,
                 &current.metadata,
                 &pinned_inputs[..1],
-                Some(SeriesIndexRemoval::Damaged),
             )
             .await
             .unwrap_err();
@@ -833,148 +784,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_manual_build_checks_both_indexes_and_retires_unreferenced() {
-        use store_api::region_request::RegionTruncateRequest;
+    async fn test_periodic_ttl_retires_index_and_purges_after_last_handle() {
+        use crate::time_provider::mock::MockTimeProvider;
 
+        let now = common_time::util::current_time_millis();
+        let clock = Arc::new(MockTimeProvider::new(now));
+        let hour_ms = 3_600_000;
         let mut env = TestEnv::new().await;
         let engine = env
-            .create_engine(MitoConfig {
-                schedule_compaction_after_edit: false,
-                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-                ..Default::default()
-            })
+            .create_engine_with_time(
+                MitoConfig {
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                None,
+                None,
+                clock.clone(),
+            )
             .await;
         let id = RegionId::new(1024, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create.options.insert("ttl".into(), "1h".into());
         engine
-            .handle_request(
-                id,
-                RegionRequest::Create(sparse_metric_create_request("narthex")),
-            )
+            .handle_request(id, RegionRequest::Create(create))
             .await
             .unwrap();
         let region = engine.get_region(id).unwrap();
-        flush_sample(&engine, &region, "first", 1000).await;
-        flush_sample(
-            &engine,
-            &region,
-            "second",
-            INDEX_BUCKET_SECONDS * 1000 + 1000,
-        )
-        .await;
-        let version = region.version();
-        let mut indexes = version.ssts.series_indexes().values().collect::<Vec<_>>();
-        indexes.sort_unstable_by_key(|index| index.meta_ref().file_id);
-        let [healthy, damaged] = indexes.as_slice() else {
-            panic!("expected two series indexes")
-        };
-        let healthy_id = healthy.meta_ref().file_id;
-        let damaged_id = damaged.meta_ref().file_id;
-        let damaged_range = damaged.time_range();
-        let object = damaged
-            .meta_ref()
-            .narthex_objects(&region.access_layer.build_region_dir(id))
+        flush_sample(&engine, &region, "old", now).await;
+        let old = region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .next()
             .unwrap()
-            .pop()
-            .unwrap();
-        region
-            .access_layer
-            .object_store()
-            .delete(&object.path)
-            .await
-            .unwrap();
-        engine
-            .handle_request(id, build_series_index_request())
-            .await
-            .unwrap();
-        let repaired = region.version();
-        assert_eq!(repaired.ssts.series_indexes().len(), 2);
-        assert!(repaired.ssts.series_indexes().contains_key(&healthy_id));
-        assert!(!repaired.ssts.series_indexes().contains_key(&damaged_id));
-        assert!(
-            repaired
-                .ssts
-                .levels()
-                .iter()
-                .flat_map(|level| level.files.values())
-                .all(|file| file.meta_ref().series_index_covered())
-        );
-
-        engine
-            .handle_request(
-                id,
-                RegionRequest::Truncate(RegionTruncateRequest::ByTimeRanges {
-                    time_ranges: vec![damaged_range],
-                }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(region.version().ssts.series_indexes().len(), 2);
-        engine
-            .handle_request(id, build_series_index_request())
-            .await
-            .unwrap();
-        let current = region.version();
-        assert_eq!(current.ssts.series_indexes().len(), 1);
-        assert!(current.ssts.series_indexes().contains_key(&healthy_id));
-        assert!(
-            current.ssts.levels()[0]
-                .files
-                .values()
-                .all(|file| file.meta_ref().series_index_covered())
-        );
-        engine.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_periodic_repair_restores_lost_index_coverage() {
-        let mut env = TestEnv::new().await;
-        let engine = env
-            .create_engine(MitoConfig {
-                experimental_series_index_maintenance_interval: Duration::from_millis(100),
-                experimental_series_index_grace_period: Duration::ZERO,
-                ..Default::default()
-            })
-            .await;
-        let id = RegionId::new(1024, 0);
-        engine
-            .handle_request(
-                id,
-                RegionRequest::Create(sparse_metric_create_request("narthex")),
-            )
-            .await
-            .unwrap();
-        let region = engine.get_region(id).unwrap();
-        flush_sample(&engine, &region, "repair", 1000).await;
-        let pinned = region.version();
-        let index = pinned.ssts.series_indexes().values().next().unwrap();
-        let objects = index
+            .clone();
+        flush_sample(&engine, &region, "new", now + 3 * hour_ms).await;
+        let path = old
             .meta_ref()
-            .narthex_objects(&region.access_layer.build_region_dir(id))
-            .unwrap();
-        region
-            .access_layer
-            .object_store()
-            .delete(&objects.last().unwrap().path)
+            .file_path(region.access_layer.table_dir(), region.path_type());
+        clock.set_now(now + 2 * hour_ms);
+        crate::engine::object_store_wal_test::wait_until(|| {
+            !region
+                .version()
+                .ssts
+                .series_indexes()
+                .contains_key(&old.meta_ref().file_id)
+        })
+        .await;
+        let store = region.access_layer.object_store();
+        assert!(store.exists(&path).await.unwrap());
+        assert_eq!(region.version().ssts.series_indexes().len(), 1);
+        engine
+            .handle_request(id, build_series_index_request())
             .await
             .unwrap();
+        assert_eq!(region.version().ssts.series_indexes().len(), 1);
+        drop(old);
         tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let current = region.version();
-                if current.ssts.series_indexes().len() == 1
-                    && !current
-                        .ssts
-                        .series_indexes()
-                        .contains_key(&index.meta_ref().file_id)
-                    && current.ssts.levels()[0]
-                        .files
-                        .values()
-                        .next()
-                        .unwrap()
-                        .meta_ref()
-                        .series_index_covered()
-                {
-                    break;
-                }
+            while store.exists(&path).await.unwrap() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

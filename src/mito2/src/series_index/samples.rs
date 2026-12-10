@@ -318,6 +318,8 @@ struct MemoryArtifact {
     keys: Bytes,
     blocks: Vec<(usize, metadata::Block)>,
     fields: Vec<ValueColumn>,
+    retained_flush:
+        std::sync::OnceLock<(crate::sst::file::FileHandle, crate::sst::file::FileHandle)>,
 }
 
 impl Manifest {

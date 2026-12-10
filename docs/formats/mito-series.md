@@ -16,6 +16,8 @@ objects. The region manifest records each part's `file_size` in ordinal order
 and the final part's `catalog_tail_size`, measured from the start of its catalog
 to EOF. The manifest determines physical ownership. Physical region COPY preserves part
 bytes and file UUIDs and publishes copied samples and indexes together.
+The caller must wait for deletion to finish before copying a retired UUID back
+into the destination region.
 
 A sample SST marked `series_index_covered` certifies that the region's live
 indexes contain each of its exact keys in an index whose inclusive time bounds

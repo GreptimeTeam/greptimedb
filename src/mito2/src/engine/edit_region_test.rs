@@ -117,6 +117,129 @@ async fn test_delayed_series_index_notification_after_removal() -> WhateverResul
 }
 
 #[tokio::test]
+async fn test_narthex_compaction_installs_delayed_backfill_index() -> WhateverResult<()> {
+    use common_recordbatch::RecordBatches;
+    use store_api::storage::ScanRequest;
+
+    use crate::engine::compaction_test::compact;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{flush_region, sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await?;
+    let region = engine.get_region(id).unwrap();
+    let key = |tag, tsid| new_sparse_primary_key(&[tag], &region.metadata(), 42, tsid);
+    for ts in [1000, 2000] {
+        engine
+            .handle_request(id, sparse_metric_put(key("first", 7), ts, Some(1.0)))
+            .await?;
+    }
+    flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, sparse_metric_put(key("second", 8), 1500, Some(2.0)))
+        .await?;
+    flush_region(&engine, id, None).await;
+    let second_ts = Timestamp::new_millisecond(1500);
+    let second_index = region
+        .version()
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0 == second_ts)
+        .unwrap()
+        .file_id();
+    engine
+        .edit_region(
+            id,
+            RegionEdit {
+                series_indexes_to_remove: vec![second_index],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let version = region.version();
+    let samples: Vec<_> = version.ssts.levels()[0].files.values().cloned().collect();
+    let second_sample = samples
+        .iter()
+        .find(|file| file.time_range().0 == second_ts)
+        .unwrap();
+    let index = crate::sst::narthex::write_series(
+        &region.access_layer,
+        None,
+        version.metadata.clone(),
+        std::slice::from_ref(second_sample),
+    )
+    .await?;
+    let new_index = index.file_id;
+    let mut backfill = RegionEdit {
+        series_indexes_to_add: vec![index],
+        files_to_add: samples
+            .iter()
+            .map(|file| {
+                let mut meta = file.meta_ref().clone();
+                meta.set_series_index_covered(true);
+                meta
+            })
+            .collect(),
+        ..Default::default()
+    };
+    // Publish only the manifest edit. Compaction finishes before its worker notification arrives.
+    region
+        .manifest_ctx
+        .publish_series_indexes(
+            &mut backfill,
+            version.truncated_entry_id,
+            &version.metadata,
+            &samples,
+        )
+        .await?;
+    assert!(
+        !region
+            .version()
+            .ssts
+            .series_indexes()
+            .contains_key(&new_index)
+    );
+    compact(&engine, id).await;
+
+    let version = region.version();
+    assert!(version.ssts.levels()[0].files.is_empty());
+    assert!(
+        version.ssts.levels()[1]
+            .files
+            .values()
+            .next()
+            .unwrap()
+            .meta_ref()
+            .series_index_covered()
+    );
+    assert!(version.ssts.series_indexes().contains_key(&new_index));
+    let batches =
+        RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+            .await?;
+    assert_eq!(
+        3,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    engine.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_runtime_edits_share_manifest_file_metadata() {
     for flush in [false, true] {
         let mut env = TestEnv::new().await;

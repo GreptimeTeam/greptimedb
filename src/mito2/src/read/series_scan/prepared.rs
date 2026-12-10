@@ -299,8 +299,8 @@ impl ColumnarPreparedSource {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
-        // The series reader can open catalogs and decode the first block on this
-        // poll. Use the query runtime's stack even for callers on a small stack.
+        // Direct preparation can overflow a caller's default stack during catalog discovery,
+        // as exercised by the Narthex physical COPY test in debug builds.
         let task = common_runtime::spawn_query(async move {
             Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
         });

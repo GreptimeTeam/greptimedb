@@ -100,7 +100,7 @@ pub struct MitoConfig {
     // Background job configs:
     /// Max number of running background index build jobs (default: 1/8 of cpu cores).
     pub max_background_index_builds: usize,
-    /// Interval for series-index backfill and repair. Zero uses the default of 30 minutes.
+    /// Interval for series-index backfill and TTL expiration. Zero uses the default of 30 minutes.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
     /// Minimum age of a sample SST before an automatic series-index build considers it.

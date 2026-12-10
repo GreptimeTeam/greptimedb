@@ -417,6 +417,7 @@ impl SamplesWriter {
             keys: Bytes::from(keys.into_boxed_slice()),
             blocks,
             fields: self.manifest.fields,
+            retained_flush: Default::default(),
         }))
     }
 
