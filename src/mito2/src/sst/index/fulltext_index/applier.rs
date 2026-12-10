@@ -1369,82 +1369,6 @@ mod tests {
         }
     }
 
-    /// Random regexes cut from one text, checked like
-    /// `test_probes_keep_matching_rows_random`: every probe of a pattern that matches
-    /// `text` has to be a token of `text`.
-    ///
-    /// The patterns here are derived from the text they are checked against, so this
-    /// covers escaping, classes, anchors and `` but cannot reach a pattern matching a
-    /// *different* text than the one it was cut from.
-    /// `test_regex_probes_hold_for_every_matching_text` generates the patterns first and
-    /// expands them into several matching texts, and is the soundness check.
-    #[test]
-    fn test_regex_probes_keep_matching_rows_random() {
-        // Word characters of every class, separators, and the metacharacters a
-        // pattern has to escape. `\u{130}` is left out because lowercasing it
-        // changes both length and class.
-        const ALPHABET: &[char] = &[
-            'a', 'b', 'A', '1', '_', '-', ' ', '.', ':', '*', '+', '(', ')', '|', '[', ']', '\\',
-            '^', '$', '错', '误', '汉', 'é', 'Д', 'Σ',
-        ];
-        let mut rng = StdRng::seed_from_u64(7);
-        let random_char = |rng: &mut StdRng| ALPHABET[rng.random_range(0..ALPHABET.len())];
-
-        let mut matched = 0;
-        let mut probed = 0;
-        for _ in 0..20000 {
-            let text = (0..rng.random_range(0..10))
-                .map(|_| random_char(&mut rng))
-                .collect::<String>();
-            let chars = text.chars().collect::<Vec<_>>();
-            let start = rng.random_range(0..=chars.len());
-            let end = rng.random_range(start..=chars.len());
-
-            // Every construct below matches the character it replaces, so the pattern
-            // matches the slice it was built from.
-            let mut pattern = String::new();
-            if start == 0 && rng.random_bool(0.4) {
-                pattern.push('^');
-            }
-            for &c in &chars[start..end] {
-                let escaped = regex::escape(&c.to_string());
-                match rng.random_range(0..8) {
-                    0 => pattern.push('.'),
-                    1 => pattern.push_str(&format!("[{escaped}]")),
-                    2 => pattern.push_str(&format!("(?:{escaped}|[ab])")),
-                    3 => pattern.push_str(&format!("(?:{escaped})+")),
-                    4 => pattern.push_str(&format!("(?:{escaped})*")),
-                    5 => pattern.push_str(&format!("(?:{escaped}){{0,2}}")),
-                    6 => pattern.push_str(&format!(r"\b{escaped}\b")),
-                    _ => pattern.push_str(&escaped),
-                }
-            }
-            if end == chars.len() && rng.random_bool(0.4) {
-                pattern.push('$');
-            }
-            if rng.random_bool(0.2) {
-                pattern = format!("(?:{pattern}|{pattern})");
-            }
-
-            let Ok(compiled) = regex::Regex::new(&pattern) else {
-                continue;
-            };
-            if !compiled.is_match(&text) {
-                continue;
-            }
-            matched += 1;
-            let predicate = Predicate::Regex(&pattern);
-            assert!(predicate.eval(&text));
-            probed += usize::from(predicate.assert_probes_indexed(&text) > 0);
-        }
-        // A generator that stops matching would pass without checking anything. Only a
-        // literal run bracketed by the pattern's own separators probes here, so this
-        // corpus probes rarely; `test_regex_probes_hold_for_every_matching_text` is the
-        // denser one.
-        assert!(matched > 1000, "matched: {matched}");
-        assert!(probed > 50, "probed: {probed}");
-    }
-
     /// A small regex tree, rendered both to a pattern and to texts that match it.
     ///
     /// [`Self::expand`] only builds texts the pattern matches by construction, which
@@ -1578,12 +1502,10 @@ mod tests {
     /// Every probe of a generated pattern must be a token of every text the pattern
     /// matches.
     ///
-    /// `test_regex_probes_keep_matching_rows_random` derives patterns from one text, so
-    /// it can only check that extraction agrees with the text the pattern was cut from,
-    /// and it repeats single characters only. Here the pattern comes first and is
-    /// expanded into several matching texts, so a quantifier over a multi-character word
-    /// is checked against both `word` and `wordword`, where the body's edge run is not a
-    /// token.
+    /// The pattern is generated first and expanded into several matching texts, so a
+    /// quantifier over a multi-character word is checked against both `word` and
+    /// `wordword`, where the body's edge run is not a token. A corpus cut from a single
+    /// text cannot reach that.
     #[test]
     fn test_regex_probes_hold_for_every_matching_text() {
         let mut rng = StdRng::seed_from_u64(11);

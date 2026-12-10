@@ -604,70 +604,21 @@ mod tests {
         assert!(extract_regex_probes(r"\p{NoSuchProperty}").is_empty());
     }
 
-    /// Pins the `regex-syntax` HIR the extractor reads: a crate upgrade that changes
-    /// these shapes has to fail here rather than silently drop row groups.
+    /// Pins the one HIR shape the extractor reads: adjacent literal characters merge
+    /// into a single `Literal`, so a plain pattern reaches `push_literal_probes` as a
+    /// whole and its runs are computed on the full string. How `(?i)` lowers is not
+    /// pinned: `extract_regex_probes` rejects those patterns from the AST before it
+    /// parses the HIR, so a crate upgrade that changes their shape changes no probe.
     #[test]
     fn test_regex_probes_pin_hir_shape() {
-        let hir = |pattern: &str| {
-            ParserBuilder::new()
-                .utf8(true)
-                .build()
-                .parse(pattern)
-                .unwrap()
-        };
-        let class_matches = |class: &regex_syntax::hir::Class, c: char| {
-            let regex_syntax::hir::Class::Unicode(class) = class else {
-                panic!("expected a Unicode class");
-            };
-            class
-                .iter()
-                .any(|range| range.start() <= c && c <= range.end())
-        };
-        let classes = |pattern: &str| -> Vec<regex_syntax::hir::Class> {
-            let hir = hir(pattern);
-            let subs = match hir.kind() {
-                HirKind::Concat(subs) => subs.clone(),
-                _ => vec![hir.clone()],
-            };
-            subs.iter()
-                .map(|sub| match sub.kind() {
-                    HirKind::Class(class) => class.clone(),
-                    kind => panic!("{pattern}: expected a class, got {kind:?}"),
-                })
-                .collect()
-        };
-
-        // Adjacent literal characters merge into one `Literal`, so a plain pattern
-        // reaches `push_literal_probes` as a whole.
-        let plain = hir("abc");
-        let HirKind::Literal(literal) = plain.kind() else {
+        let hir = ParserBuilder::new()
+            .utf8(true)
+            .build()
+            .parse("abc")
+            .unwrap();
+        let HirKind::Literal(literal) = hir.kind() else {
             panic!("a plain pattern is a single Literal node");
         };
         assert_eq!(&literal.0[..], b"abc");
-
-        // `(?i)` lowers a character with case variants to a `Class`, never to a
-        // `Literal`: `(?i)abc` requires neither `abc` nor `ABC`.
-        let abc = classes("(?i)abc");
-        assert_eq!(abc.len(), 3);
-        for (class, lower) in abc.iter().zip(['a', 'b', 'c']) {
-            let upper = lower.to_ascii_uppercase();
-            assert!(class_matches(class, lower) && class_matches(class, upper));
-        }
-
-        // Simple case folding adds characters of another class: `(?i)k` also matches
-        // U+212A KELVIN SIGN, which neither `tokenize` nor a lowercase index folds
-        // with `k`.
-        let kelvin = classes("(?i)k");
-        assert!(class_matches(&kelvin[0], 'k') && class_matches(&kelvin[0], 'K'));
-        assert!(class_matches(&kelvin[0], '\u{212A}'));
-
-        // A character without case variants keeps its `Literal`, so the flag cannot
-        // be read off the HIR.
-        let no_change = hir("(?i)1a");
-        let HirKind::Concat(subs) = no_change.kind() else {
-            panic!("(?i)1a is a concat");
-        };
-        assert!(matches!(subs[0].kind(), HirKind::Literal(_)));
-        assert!(matches!(subs[1].kind(), HirKind::Class(_)));
     }
 }

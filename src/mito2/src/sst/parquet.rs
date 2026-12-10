@@ -4419,7 +4419,9 @@ mod tests {
         };
 
         // The pattern's own `=` and ` ` bracket `alpha`, so it is the only probe:
-        // rg1 and rg2 hold neither it nor a match.
+        // rg1 and rg2 hold neither it nor a match. The class repetition keeps the
+        // predicate a regex: `SimplifyExpressions` turns a literal pattern such as
+        // `code=alpha status` into `LIKE '%code=alpha status%'` before the scan.
         let mut metrics = ReaderMetrics::default();
         let selection = fulltext_row_group_selection(
             &env,
@@ -4427,7 +4429,7 @@ mod tests {
             &metadata,
             &handle,
             &cache,
-            vec![regex("code=alpha status")],
+            vec![regex("code=alpha [a-z]+")],
             &mut metrics,
         )
         .await
