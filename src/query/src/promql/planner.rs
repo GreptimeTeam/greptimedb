@@ -78,8 +78,8 @@ use promql::extension_plan::{
 };
 use promql::functions::{
     AbsentOverTime, AvgOverTime, Changes, CountOverTime, Delta, Deriv, DoubleExponentialSmoothing,
-    IDelta, IeeeComparison, IeeeSqrt, Increase, LastOverTime, MatchGroupViolation, MaxOverTime,
-    MinOverTime, MixedRange, NativeHistogramAbsentOverTime, NativeHistogramAdd,
+    GoDatePart, IDelta, IeeeComparison, IeeeSqrt, Increase, LastOverTime, MatchGroupViolation,
+    MaxOverTime, MinOverTime, MixedRange, NativeHistogramAbsentOverTime, NativeHistogramAdd,
     NativeHistogramAggAvg, NativeHistogramAggSum, NativeHistogramAvg, NativeHistogramAvgOverTime,
     NativeHistogramChanges, NativeHistogramCount, NativeHistogramCountOverTime,
     NativeHistogramDelta, NativeHistogramDivScalar, NativeHistogramDrop, NativeHistogramEq,
@@ -91,7 +91,7 @@ use promql::functions::{
     PredictLinear, PresentOverTime, PromqlFloatToString, QuantileOverTime, Rate, Resets, Round,
     StddevOverTime, StdvarOverTime, SumOverTime, UniqueMatchGroup, quantile_udaf,
 };
-use promql::functions::{DateUnit, GoDatePart};
+use promql::map_time::DateFunction;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::token::TokenType;
 use promql_parser::parser::value::ValueType;
@@ -4088,58 +4088,32 @@ impl PromPlanner {
             }
             "minute" | "hour" | "month" | "year" | "day_of_month" | "day_of_week"
             | "day_of_year" | "days_in_month" => {
-                let date_part = match func.name {
-                    "minute" => Some("minute"),
-                    "hour" => Some("hour"),
-                    "month" => Some("month"),
-                    "year" => Some("year"),
-                    "day_of_month" => Some("day"),
-                    "day_of_week" => Some("dow"),
-                    "day_of_year" => Some("doy"),
-                    // `days_in_month` is built from `date_trunc` and selects no
-                    // `date_part` unit.
-                    "days_in_month" => None,
-                    _ => unreachable!("not a date function: {}", func.name),
-                };
-                // The sample-value path computes the fields with Go's date arithmetic:
-                // `date_part` returns NULL for finite values past Chrono's year 262143.
-                let go_date_unit = match func.name {
-                    "minute" => DateUnit::Minute,
-                    "hour" => DateUnit::Hour,
-                    "month" => DateUnit::Month,
-                    "year" => DateUnit::Year,
-                    "day_of_month" => DateUnit::DayOfMonth,
-                    "day_of_week" => DateUnit::DayOfWeek,
-                    "day_of_year" => DateUnit::DayOfYear,
-                    "days_in_month" => DateUnit::DaysInMonth,
+                let (function, date_part) = match func.name {
+                    "minute" => (DateFunction::Minute, Some("minute")),
+                    "hour" => (DateFunction::Hour, Some("hour")),
+                    "month" => (DateFunction::Month, Some("month")),
+                    "year" => (DateFunction::Year, Some("year")),
+                    "day_of_month" => (DateFunction::DayOfMonth, Some("day")),
+                    "day_of_week" => (DateFunction::DayOfWeek, Some("dow")),
+                    "day_of_year" => (DateFunction::DayOfYear, Some("doy")),
+                    "days_in_month" => (DateFunction::DaysInMonth, None),
                     _ => unreachable!("not a date function: {}", func.name),
                 };
                 if has_input_arg {
-                    // With an argument, Prometheus reads each sample value as a Unix
-                    // timestamp in seconds (truncated towards zero, UTC), not as the time
-                    // index of the sample. Compute the calendar fields from the raw
-                    // Float64 value with Go's absolute-date arithmetic so finite values
-                    // beyond Chrono's range are kept and non-finite values match
-                    // Prometheus (Go's int64 cast: NaN and out-of-range -> i64::MIN).
+                    let udf = Arc::new(GoDatePart::scalar_udf(function));
                     for value in &self.ctx.field_columns {
                         if Self::field_column_is_native_histogram(input_schema, value) {
-                            // Prometheus skips native histogram samples. An alternative
-                            // float column carries the value of the same sample.
-                            if !alternative_samples {
-                                exprs.push(DfExpr::ScalarFunction(ScalarFunction {
-                                    func: native_histogram_drop_udf(func.name),
-                                    args: vec![DfExpr::Column(Column::from_name(value))],
-                                }));
-                            }
                             continue;
                         }
                         let output = DfExpr::ScalarFunction(ScalarFunction {
-                            func: Arc::new(GoDatePart::scalar_udf(go_date_unit)),
+                            func: Arc::clone(&udf),
                             args: vec![DfExpr::Column(Column::from_name(value))],
                         });
-                        // Name the column after the function call so the instant-vector
-                        // result keeps the same column name as before.
                         exprs.push(output.alias(format!("{}({value})", func.name)));
+                    }
+                    if exprs.is_empty() {
+                        // Keep a value column for the empty-vector filter on histogram-only input.
+                        exprs.push(DfExpr::Literal(ScalarValue::Float64(None), None));
                     }
                 } else {
                     // Without an argument, they read the evaluation instant, which the

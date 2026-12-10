@@ -13849,6 +13849,41 @@ async fn native_histogram_value_sort_is_empty_but_label_sort_preserves_samples()
 }
 
 #[tokio::test]
+async fn date_functions_silently_ignore_histograms() {
+    let state = build_query_engine_state();
+    for function in [
+        "minute",
+        "hour",
+        "month",
+        "year",
+        "day_of_month",
+        "day_of_week",
+        "day_of_year",
+        "days_in_month",
+    ] {
+        let collector = PromqlAnnotationCollector::default();
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            operator_table_provider(),
+            &operator_eval_stmt(&format!("{function}(lh)")),
+            &state,
+            Some(collector.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_, batches) = execute(plan, &state).await;
+        assert_eq!(batch_rows(&batches), 0, "{function}");
+        let mut warnings = vec![];
+        let mut infos = vec![];
+        collector.append_to(&mut warnings, &mut infos);
+        assert!(
+            warnings.is_empty() && infos.is_empty(),
+            "{function}: {warnings:?} {infos:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn date_functions_skip_native_histogram_columns_with_float_alternative() {
     // A table storing float and native histogram samples in alternative columns gives
     // every date function a float column to read. The native histogram column must be
@@ -13945,28 +13980,6 @@ async fn native_histogram_all_function_arms_route_correctly() {
         ("rad(some_metric)", "prom_native_histogram_drop_float"),
         ("deg(some_metric)", "prom_native_histogram_drop_float"),
         ("sgn(some_metric)", "prom_native_histogram_drop_float"),
-        // Date functions dropped with the float-null UDF: Prometheus skips native
-        // histogram samples when reading the sample value as a timestamp.
-        ("minute(some_metric)", "prom_native_histogram_drop_float"),
-        ("hour(some_metric)", "prom_native_histogram_drop_float"),
-        ("month(some_metric)", "prom_native_histogram_drop_float"),
-        ("year(some_metric)", "prom_native_histogram_drop_float"),
-        (
-            "day_of_month(some_metric)",
-            "prom_native_histogram_drop_float",
-        ),
-        (
-            "day_of_week(some_metric)",
-            "prom_native_histogram_drop_float",
-        ),
-        (
-            "day_of_year(some_metric)",
-            "prom_native_histogram_drop_float",
-        ),
-        (
-            "days_in_month(some_metric)",
-            "prom_native_histogram_drop_float",
-        ),
         // Instant helper functions routed to native histogram UDFs.
         (
             "histogram_count(some_metric)",

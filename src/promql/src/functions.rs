@@ -51,7 +51,7 @@ pub use deriv::Deriv;
 pub use double_exponential_smoothing::DoubleExponentialSmoothing;
 pub(crate) use edge_count::{EdgeKind, count_edges};
 pub use extrapolate_rate::{Delta, Increase, Rate};
-pub use go_time::{DateUnit, GoDatePart};
+pub use go_time::GoDatePart;
 pub use idelta::IDelta;
 pub(crate) use idelta::instant_delta;
 pub use ieee_float::{IeeeComparison, IeeeSqrt};
