@@ -958,12 +958,12 @@ mod test {
         client
             .sql(
                 "CREATE TABLE foo (ts TIMESTAMP TIME INDEX, a INT NOT NULL, \"B\" STRING NOT NULL, PRIMARY KEY (a, \"B\")) \
-                 PARTITION ON COLUMNS (\"B\") (\"B\" < 'm', \"B\" >= 'm')",
+                 PARTITION ON COLUMNS (a, \"B\") (\"B\" < 'm', \"B\" >= 'm' AND a < 0, \"B\" >= 'm' AND a >= 0)",
             )
             .await
             .unwrap();
 
-        let batch = create_record_batches_without_nullable_column(1)
+        let batch = create_record_batches_without_nullable_column(-4)
             .remove(0)
             .into_df_record_batch();
         let mut messages = vec![encode_put_schema(batch.schema().as_ref())];
@@ -987,9 +987,10 @@ mod test {
             .sql("ALTER TABLE foo MODIFY COLUMN \"B\" SET DEFAULT 'z'")
             .await
             .unwrap();
-        test_put_record_batches(&client, create_record_batches_without_nullable_column(1)).await;
+        test_put_record_batches(&client, create_record_batches_without_nullable_column(-4)).await;
 
-        // A row routed by NULL would sit in the `B < 'm'` region and be filtered out.
+        // The filled rows span both `B >= 'm'` regions; a row routed by NULL would sit in
+        // the `B < 'm'` region and be filtered out.
         let sql = "select count(*) from foo where `B` = 'z'";
         let expected = "\
 +----------+

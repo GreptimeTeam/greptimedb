@@ -795,7 +795,7 @@ impl TablePartitioner {
             let vector = column
                 .create_default_vector(batch.num_rows())
                 .context(error::ColumnDefaultValueSnafu { column: name })?
-                .context(error::InvalidInsertRequestSnafu {
+                .with_context(|| error::InvalidInsertRequestSnafu {
                     reason: format!(
                         "Partition column '{name}' is missing and has no default value"
                     ),
@@ -818,9 +818,12 @@ impl TablePartitioner {
             .chain(fields)
             .collect::<Vec<_>>();
         let columns = batch.columns().iter().cloned().chain(columns).collect();
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .context(error::ComputeArrowSnafu)
-            .map(Some)
+        RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            columns,
+        )
+        .context(error::ComputeArrowSnafu)
+        .map(Some)
     }
 }
 
