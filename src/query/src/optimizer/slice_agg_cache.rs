@@ -299,19 +299,14 @@ fn rewrite(
     // A group key that falls in one slice per group gives the slice of each group, so the
     // aggregation stays as planned. An extra key column doubles the cost of grouping
     // even when it adds no groups.
-    let buckets: Vec<_> = if Arc::ptr_eq(&input, agg.input()) {
-        agg.group_expr()
-            .expr()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (expr, _))| {
-                bucket_within_slice(expr, input_ts, ts_unit, (start, end))
-                    .map(|(scale, stride)| (index, scale, stride))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut buckets = Vec::new();
+    for (index, (expr, _)) in agg.group_expr().expr().iter().enumerate() {
+        if let Some((scale, stride)) =
+            bucket_below(expr, agg.input(), scan_ts, ts_unit, (start, end))?
+        {
+            buckets.push((index, scale, stride));
+        }
+    }
     let factor = ts_unit.factor() as i64;
     let Some(span) = end
         .checked_sub(start)
@@ -586,6 +581,48 @@ fn slice_width(span: i64, strides: &[i64], fixed: Option<i64>) -> Option<(i64, O
             .find_map(|wider| fit(wider).map(|bucket| (wider, Some(bucket))))
             .unwrap_or((width, None)),
     )
+}
+
+/// Applies [bucket_within_slice] to `expr` over the output of `plan`, following a column
+/// down the row-wise operators above the scan to the expression that computes it, as for
+/// a bucket defined in a subquery.
+fn bucket_below(
+    expr: &Arc<dyn PhysicalExpr>,
+    plan: &Arc<dyn ExecutionPlan>,
+    scan_ts: usize,
+    ts_unit: TimeUnit,
+    range: (i64, i64),
+) -> Result<Option<(i64, i64)>> {
+    if let Some((carried, ts_index)) = carry_scan_column(plan, scan_ts)?
+        && Arc::ptr_eq(&carried, plan)
+        && let Some(bucket) = bucket_within_slice(expr, ts_index, ts_unit, range)
+    {
+        return Ok(Some(bucket));
+    }
+    let Some(column) = expr.downcast_ref::<Column>() else {
+        return Ok(None);
+    };
+    let (expr, input): (Arc<dyn PhysicalExpr>, _) =
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+            (
+                projection.expr()[column.index()].expr.clone(),
+                projection.input().clone(),
+            )
+        } else if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+            let index = filter
+                .projection()
+                .as_ref()
+                .map_or(column.index(), |projection| projection[column.index()]);
+            (
+                Arc::new(Column::new(column.name(), index)),
+                filter.input().clone(),
+            )
+        } else if plan.is::<CooperativeExec>() {
+            (expr.clone(), plan.children()[0].clone())
+        } else {
+            return Ok(None);
+        };
+    bucket_below(&expr, &input, scan_ts, ts_unit, range)
 }
 
 fn skip(reason: &str) -> Result<Option<Arc<dyn ExecutionPlan>>> {

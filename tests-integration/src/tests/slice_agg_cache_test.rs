@@ -142,6 +142,14 @@ fn queries(start: i64, end: i64) -> Vec<(String, Plan)> {
             ),
             Plan::Bucket,
         ),
+        // The aggregation groups by a column a projection computes as the bucket.
+        (
+            format!(
+                "WITH t AS (SELECT date_bin(INTERVAL '10 minutes', ts) AS b, ts, v FROM {TABLE} \
+                 WHERE {range}) SELECT b, count(*), sum(v) FROM t GROUP BY b ORDER BY b"
+            ),
+            Plan::Bucket,
+        ),
         // A cast to a time zone shifts the epoch value, so the bucket no longer gives the
         // slice of the row.
         (
