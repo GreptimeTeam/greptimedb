@@ -181,6 +181,11 @@ pub struct QueryOptions {
     /// Experimental: capacity of the slice aggregate cache. Default: 1/16 of the system
     /// memory, at most `512MiB`; `256MiB` if the system memory is unknown.
     pub experimental_slice_agg_cache_size: ReadableSize,
+    /// Experimental: slice width for every cached aggregation. If not set, the width follows
+    /// the window span: 5 minutes from 1 hour, 15 minutes from 6 hours and 30 minutes from 3
+    /// days; windows shorter than 1 hour are not cached.
+    #[serde(with = "humantime_serde")]
+    pub experimental_slice_agg_cache_slice_width: Option<Duration>,
     /// Experimental: slice aggregate cache entries not read for this long are dropped.
     /// Default: `1h`.
     #[serde(with = "humantime_serde")]
@@ -213,6 +218,7 @@ impl Default for QueryOptions {
                 .map_or(ReadableSize::mb(256), |memory| {
                     std::cmp::min(memory / 16, ReadableSize::mb(512))
                 }),
+            experimental_slice_agg_cache_slice_width: None,
             experimental_slice_agg_cache_idle_timeout: Duration::from_secs(3600),
             remote_allowed_hosts: Vec::new(),
             allow_server_credentials: true,
