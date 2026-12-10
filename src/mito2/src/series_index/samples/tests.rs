@@ -656,8 +656,35 @@ fn frozen_shuffled_float_byte_planes() {
         decoded.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
         bits
     );
+    let clipped = codec::decode_shuffled_float(&bytes, bits.len(), 1..bits.len() - 1).unwrap();
+    assert_eq!(
+        clipped.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+        bits[1..bits.len() - 1],
+    );
+    assert!(codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len() + 1).is_err());
     assert!(codec::decode_shuffled_float(&bytes[1..], bits.len(), 0..bits.len()).is_err());
     assert!(codec::decode_shuffled_float(&encoded, bits.len(), 0..bits.len()).is_err());
+}
+
+#[test]
+fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
+    let bits: Vec<_> = (1..=267u64)
+        .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
+        .collect();
+    let mut encoded = Vec::new();
+    codec::append_shuffled_float(
+        &bits.iter().copied().map(Some).collect::<Vec<_>>(),
+        &mut encoded,
+    );
+    for selected in [0..267, 1..129, 4..131, 5..150, 5..37, 9..40, 267..267] {
+        let decoded = codec::decode_shuffled_float(&encoded, bits.len(), selected.clone()).unwrap();
+        assert!(
+            decoded
+                .into_iter()
+                .map(f64::to_bits)
+                .eq(bits[selected].iter().copied())
+        );
+    }
 }
 
 #[tokio::test]
