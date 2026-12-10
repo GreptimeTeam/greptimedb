@@ -667,7 +667,7 @@ async fn test_sql_skip_wal(distributed: bool) {
     cases.push(sql_get);
     for case in &mut cases {
         case.create_table = Some(if distributed {
-            "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT) PARTITION ON COLUMNS (v) (v < 0, v >= 0)"
+            "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT, PRIMARY KEY (v)) PARTITION ON COLUMNS (v) (v < 0, v >= 0)"
         } else {
             "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT)"
         });
@@ -5204,6 +5204,8 @@ experimental_spill_max_temp_directory_size = "1GiB"
 experimental_spill_compression = "uncompressed"
 experimental_memory_pool_policy = "greedy"
 experimental_native_promql = false
+experimental_slice_agg_cache = false
+experimental_slice_agg_cache_idle_timeout = "1h"
 remote_allowed_hosts = []
 allow_server_credentials = true
 
@@ -5220,7 +5222,6 @@ ttl = "2months 29days 2h 52m 48s"
 
 [promql_rollup_cache]
 enable = false
-chunk = "5m"
 tail = "5m"
 ttl = "30m"
 "#,
@@ -5258,6 +5259,7 @@ fn drop_lines_with_inconsistent_results(input: String) -> String {
         "page_cache_size =",
         "selector_result_cache_size =",
         "range_result_cache_size =",
+        "experimental_slice_agg_cache_size =",
         "prefilter_result_cache_size =",
         "metadata_cache_size =",
         "content_cache_size =",

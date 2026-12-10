@@ -83,11 +83,16 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
-  follower replay. Keep it backward compatible. Compaction task state does not
-  belong in the manifest. Compatibility fixtures:
+  follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
+  A missing `json_path` denotes a whole-column index. Keep it backward compatible.
+  Compaction task state does not belong in the manifest. Compatibility fixtures:
   `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
+- **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
+  [series](../../docs/formats/mito-series.md) descriptors live in part tails.
+  The region manifest owns the inventory and certified series window. Verify
+  reader, writer, and byte-copy behavior when changing descriptors.
   [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
   Arrow IPC with a shared part tail. The region manifest records each part and
   tail size for reads, cache, copy, and cleanup.
@@ -103,7 +108,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
 - **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
-  Narthex files and publishes index replacements through a region manifest edit. Expiry respects the certified window. Reader handles pin retired files until the last reader releases them.
+  Narthex files and publishes index replacements through a region manifest edit.
+  The last numbered series part holds the inline catalog. The region manifest
+  owns part sizes and certified coverage. Reader handles pin retired files.
 - **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
   schema and required artifacts before skipping sample keys. Samples and live memtables
   determine visibility. The series and sample wire formats are documented in
@@ -272,7 +279,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   and `defers_background_flush()`, a flush request `is_flushable()` and `is_staging()` (`is_writable()` and
   `is_flushable()` are false while ending staging). `handle_close` leaves staging first.
   Tail replays never run for them: entering staging fails while tails are pending.
-- Direct SST imports without a staging binding cannot publish into staging.
+- Direct SST imports without a staging binding and direct SST ingestion are rejected in staging.
+  Direct ingestion counts newly visible Parquet bytes once per open region instance.
   `worker/handle_manifest.rs` seals edit admission while EnterStaging drains accepted
   edits. Scheduler-owned DDLs resume through execution, bypassing initial admission.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a

@@ -388,7 +388,7 @@ impl From<StatusCode> for PgErrorCode {
             // ====== Begin of common status code ==============
             StatusCode::Success => PgErrorCode::Ec00000,
             StatusCode::Unsupported => PgErrorCode::Ec0A000,
-            StatusCode::InvalidArguments => PgErrorCode::Ec22023,
+            StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch => PgErrorCode::Ec22023,
             StatusCode::Cancelled => PgErrorCode::Ec57014,
             StatusCode::Suspended => PgErrorCode::Ec57P03,
             StatusCode::DeadlineExceeded => PgErrorCode::Ec57014,

@@ -62,6 +62,8 @@ use serde::{Deserialize, Serialize};
 use servers::grpc::GrpcOptions;
 use servers::http::HttpOptions;
 use servers::tls::TlsOption;
+#[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+use snafu::ensure;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 use tokio::sync::broadcast::error::RecvError;
@@ -69,6 +71,8 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::cluster::MetaPeerClientRef;
 use crate::discovery;
 use crate::discovery::node_info::NodeInfoAccessor;
+#[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+use crate::error::InvalidArgumentsSnafu;
 use crate::error::{
     self, InitMetadataSnafu, KvBackendSnafu, Result, StartProcedureManagerSnafu,
     StartTelemetryTaskSnafu, StopProcedureManagerSnafu,
@@ -207,6 +211,110 @@ impl Default for BackendClientOptions {
     }
 }
 
+/// Largest accepted value for [`MysqlPoolOptions::max_connections`] and
+/// [`PostgresPoolOptions::max_size`].
+///
+/// sqlx and deadpool allocate the storage for the maximum number of pool slots when the
+/// pool is created, so a larger value fails inside the library at startup instead of as a
+/// configuration error.
+#[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+pub const MAX_POOL_CONNECTIONS: u32 = 65_535;
+
+/// Connection pool options for the MySQL metadata backend.
+///
+/// Metasrv opens one pool for metadata and one for leader election, and both
+/// apply these options. The defaults are the sqlx pool defaults.
+#[cfg(feature = "mysql_kvbackend")]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct MysqlPoolOptions {
+    /// The maximum number of connections a pool maintains.
+    ///
+    /// It must not exceed [`MAX_POOL_CONNECTIONS`].
+    pub max_connections: u32,
+    /// The minimum number of connections a pool keeps open.
+    ///
+    /// It must not exceed `max_connections`.
+    pub min_connections: u32,
+    /// The maximum time to wait for a connection from the pool.
+    ///
+    /// `0s` is rejected: sqlx has no unlimited acquire, and a zero budget fails the first
+    /// connection at startup.
+    #[serde(with = "humantime_serde")]
+    pub acquire_timeout: Duration,
+    /// The maximum time an idle connection stays in the pool before it is closed.
+    ///
+    /// Set to `0s` to keep idle connections until `max_lifetime` retires them.
+    #[serde(with = "humantime_serde")]
+    pub idle_timeout: Duration,
+    /// The maximum lifetime of a connection. An expired connection is closed when
+    /// it returns to the pool.
+    ///
+    /// Set to `0s` to keep connections until `idle_timeout` closes them.
+    #[serde(with = "humantime_serde")]
+    pub max_lifetime: Duration,
+    /// Whether to ping a connection before the pool hands it out.
+    pub test_before_acquire: bool,
+}
+
+#[cfg(feature = "mysql_kvbackend")]
+impl Default for MysqlPoolOptions {
+    fn default() -> Self {
+        Self {
+            max_connections: 10,
+            min_connections: 0,
+            acquire_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(10 * 60),
+            max_lifetime: Duration::from_secs(30 * 60),
+            test_before_acquire: true,
+        }
+    }
+}
+
+/// Connection pool options for the PostgreSQL metadata backend.
+///
+/// Metasrv opens one pool for metadata and one for leader election, and both
+/// apply these options. The defaults are the deadpool-postgres pool defaults.
+#[cfg(feature = "pg_kvbackend")]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct PostgresPoolOptions {
+    /// The maximum number of connections a pool maintains.
+    ///
+    /// Defaults to the number of physical CPU cores × 4. It must not exceed
+    /// [`MAX_POOL_CONNECTIONS`].
+    pub max_size: usize,
+    /// The maximum time to wait for a free slot in the pool.
+    ///
+    /// Checking or creating the connection afterwards is bounded by `recycle_timeout` and
+    /// `create_timeout`. Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub wait_timeout: Duration,
+    /// The maximum time to create a new connection.
+    ///
+    /// Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub create_timeout: Duration,
+    /// The maximum time to check a connection before the pool hands it out.
+    ///
+    /// Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub recycle_timeout: Duration,
+}
+
+#[cfg(feature = "pg_kvbackend")]
+impl Default for PostgresPoolOptions {
+    fn default() -> Self {
+        Self {
+            // Follows deadpool's default so that existing deployments keep the same pool size.
+            max_size: deadpool_postgres::PoolConfig::default().max_size,
+            wait_timeout: Duration::ZERO,
+            create_timeout: Duration::ZERO,
+            recycle_timeout: Duration::ZERO,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetasrvOptions {
@@ -227,6 +335,18 @@ pub struct MetasrvOptions {
     /// Currently, only applicable when using etcd as the metadata store.
     #[serde(default)]
     pub backend_client: BackendClientOptions,
+    /// The connection pool options for the MySQL metadata backend.
+    ///
+    /// `None` uses the defaults. Configuring it with another `backend` is
+    /// rejected by [`MetasrvOptions::validate`].
+    #[cfg(feature = "mysql_kvbackend")]
+    pub mysql_pool: Option<MysqlPoolOptions>,
+    /// The connection pool options for the PostgreSQL metadata backend.
+    ///
+    /// `None` uses the defaults. Configuring it with another `backend` is
+    /// rejected by [`MetasrvOptions::validate`].
+    #[cfg(feature = "pg_kvbackend")]
+    pub postgres_pool: Option<PostgresPoolOptions>,
     /// The type of selector.
     pub selector: SelectorType,
     /// Whether to enable region failover.
@@ -345,6 +465,11 @@ impl fmt::Debug for MetasrvOptions {
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("backend_client", &self.backend_client);
 
+        #[cfg(feature = "mysql_kvbackend")]
+        debug_struct.field("mysql_pool", &self.mysql_pool);
+        #[cfg(feature = "pg_kvbackend")]
+        debug_struct.field("postgres_pool", &self.postgres_pool);
+
         #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
         debug_struct.field("meta_table_name", &self.meta_table_name);
 
@@ -414,7 +539,34 @@ impl Default for MetasrvOptions {
             stats_persistence: StatsPersistenceOptions::default(),
             gc: GcSchedulerOptions::default(),
             backend_client: BackendClientOptions::default(),
+            #[cfg(feature = "mysql_kvbackend")]
+            mysql_pool: None,
+            #[cfg(feature = "pg_kvbackend")]
+            postgres_pool: None,
         }
+    }
+}
+
+impl MetasrvOptions {
+    /// Rejects backend-specific options that do not apply to the selected `backend`,
+    /// so a setting the operator expects to take effect is never silently ignored.
+    pub fn validate(&self) -> Result<()> {
+        #[cfg(feature = "mysql_kvbackend")]
+        ensure!(
+            self.mysql_pool.is_none() || matches!(self.backend, BackendImpl::MysqlStore),
+            InvalidArgumentsSnafu {
+                err_msg: "`mysql_pool` is only applicable when `backend` is `mysql_store`",
+            }
+        );
+        #[cfg(feature = "pg_kvbackend")]
+        ensure!(
+            self.postgres_pool.is_none() || matches!(self.backend, BackendImpl::PostgresStore),
+            InvalidArgumentsSnafu {
+                err_msg: "`postgres_pool` is only applicable when `backend` is `postgres_store`",
+            }
+        );
+
+        Ok(())
     }
 }
 
@@ -609,6 +761,7 @@ pub struct Metasrv {
     flow_selector: SelectorRef,
     handler_group: RwLock<Option<HeartbeatHandlerGroupRef>>,
     handler_group_builder: Mutex<Option<HeartbeatHandlerGroupBuilder>>,
+    leadership_change_notifier: Mutex<Option<LeadershipChangeNotifier>>,
     election: Option<ElectionRef>,
     procedure_manager: ProcedureManagerRef,
     mailbox: MailboxRef,
@@ -692,21 +845,7 @@ impl Metasrv {
             leadership_change_notifier
                 .add_listener(Arc::new(ProcedureManagerListenerAdapter(procedure_manager)));
             leadership_change_notifier.add_listener(self.node_expiry_listener.clone());
-            if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
-                leadership_change_notifier.add_listener(region_supervisor_ticker.clone() as _);
-            }
-            if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
-                leadership_change_notifier.add_listener(wal_prune_ticker.clone() as _);
-            }
-            if let Some(region_flush_trigger) = &self.region_flush_ticker {
-                leadership_change_notifier.add_listener(region_flush_trigger.clone() as _);
-            }
-            if let Some(gc_ticker) = &self.gc_ticker {
-                leadership_change_notifier.add_listener(gc_ticker.clone() as _);
-            }
-            if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
-                customizer.customize(&mut leadership_change_notifier);
-            }
+            self.add_leader_only_listeners(&mut leadership_change_notifier);
 
             let state_handler = MetaStateHandler {
                 greptimedb_telemetry_task,
@@ -795,11 +934,34 @@ impl Metasrv {
                 .await
                 .context(StartProcedureManagerSnafu)?;
             self.node_expiry_listener.start();
+
+            let mut leadership_change_notifier = LeadershipChangeNotifier::default();
+            self.add_leader_only_listeners(&mut leadership_change_notifier);
+            leadership_change_notifier.notify_on_leader_start().await;
+            *self.leadership_change_notifier.lock().unwrap() = Some(leadership_change_notifier);
         }
 
         info!("Metasrv started");
 
         Ok(())
+    }
+
+    fn add_leader_only_listeners(&self, notifier: &mut LeadershipChangeNotifier) {
+        if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
+            notifier.add_listener(region_supervisor_ticker.clone() as _);
+        }
+        if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
+            notifier.add_listener(wal_prune_ticker.clone() as _);
+        }
+        if let Some(region_flush_ticker) = &self.region_flush_ticker {
+            notifier.add_listener(region_flush_ticker.clone() as _);
+        }
+        if let Some(gc_ticker) = &self.gc_ticker {
+            notifier.add_listener(gc_ticker.clone() as _);
+        }
+        if let Some(customizer) = self.plugins.get::<LeadershipChangeNotifierCustomizerRef>() {
+            customizer.customize(notifier);
+        }
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -810,6 +972,11 @@ impl Metasrv {
         {
             warn!("Metasrv already stopped");
             return Ok(());
+        }
+
+        let leadership_change_notifier = self.leadership_change_notifier.lock().unwrap().take();
+        if let Some(leadership_change_notifier) = leadership_change_notifier {
+            leadership_change_notifier.notify_on_leader_stop().await;
         }
 
         self.node_expiry_listener.stop();
@@ -1047,6 +1214,132 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mysql_kvbackend")]
+    #[test]
+    fn test_deserialize_mysql_pool_options() {
+        let defaults = MysqlPoolOptions::default();
+        let options: MetasrvOptions = toml::from_str(
+            r#"
+            [mysql_pool]
+            max_connections = 32
+            min_connections = 4
+            acquire_timeout = "5s"
+            idle_timeout = "0s"
+            max_lifetime = "1h"
+            test_before_acquire = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.mysql_pool,
+            Some(MysqlPoolOptions {
+                max_connections: 32,
+                min_connections: 4,
+                acquire_timeout: Duration::from_secs(5),
+                idle_timeout: Duration::ZERO,
+                max_lifetime: Duration::from_secs(3600),
+                test_before_acquire: false,
+            })
+        );
+
+        // Omitted fields fall back to the defaults.
+        let options: MetasrvOptions =
+            toml::from_str("[mysql_pool]\nmax_connections = 32\n").unwrap();
+        assert_eq!(
+            options.mysql_pool,
+            Some(MysqlPoolOptions {
+                max_connections: 32,
+                ..defaults
+            })
+        );
+
+        // The section is optional.
+        let options: MetasrvOptions = toml::from_str("").unwrap();
+        assert_eq!(options.mysql_pool, None);
+    }
+
+    #[cfg(feature = "pg_kvbackend")]
+    #[test]
+    fn test_deserialize_postgres_pool_options() {
+        let options: MetasrvOptions = toml::from_str(
+            r#"
+            [postgres_pool]
+            max_size = 32
+            wait_timeout = "5s"
+            create_timeout = "0s"
+            recycle_timeout = "1s"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.postgres_pool,
+            Some(PostgresPoolOptions {
+                max_size: 32,
+                wait_timeout: Duration::from_secs(5),
+                create_timeout: Duration::ZERO,
+                recycle_timeout: Duration::from_secs(1),
+            })
+        );
+
+        // Omitted fields fall back to the defaults.
+        let options: MetasrvOptions = toml::from_str("[postgres_pool]\nmax_size = 32\n").unwrap();
+        assert_eq!(
+            options.postgres_pool,
+            Some(PostgresPoolOptions {
+                max_size: 32,
+                ..Default::default()
+            })
+        );
+
+        // The section is optional.
+        let options: MetasrvOptions = toml::from_str("").unwrap();
+        assert_eq!(options.postgres_pool, None);
+    }
+
+    #[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+    #[test]
+    fn test_validate_rejects_pool_options_for_other_backends() {
+        let rejects = |opts: &MetasrvOptions| {
+            let err = opts.validate().unwrap_err();
+            assert!(matches!(err, error::Error::InvalidArguments { .. }));
+            err.to_string()
+        };
+
+        #[cfg(feature = "mysql_kvbackend")]
+        {
+            let mut opts = MetasrvOptions {
+                backend: BackendImpl::EtcdStore,
+                mysql_pool: Some(MysqlPoolOptions::default()),
+                ..Default::default()
+            };
+            assert!(rejects(&opts).contains("mysql_pool"));
+
+            opts.backend = BackendImpl::MysqlStore;
+            opts.validate().unwrap();
+
+            opts.backend = BackendImpl::EtcdStore;
+            opts.mysql_pool = None;
+            opts.validate().unwrap();
+        }
+
+        #[cfg(feature = "pg_kvbackend")]
+        {
+            let mut opts = MetasrvOptions {
+                backend: BackendImpl::EtcdStore,
+                postgres_pool: Some(PostgresPoolOptions::default()),
+                ..Default::default()
+            };
+            assert!(rejects(&opts).contains("postgres_pool"));
+
+            opts.backend = BackendImpl::PostgresStore;
+            opts.validate().unwrap();
+
+            opts.backend = BackendImpl::EtcdStore;
+            opts.postgres_pool = None;
+            opts.validate().unwrap();
+        }
+    }
+
     #[test]
     fn test_deserialize_metasrv_node_info() {
         let str = r#"{"addr":"127.0.0.1:4002","version":"0.1.0","git_commit":"1234567890","start_time_ms":1715145600}"#;
@@ -1071,5 +1364,101 @@ mod tests {
         );
         assert!(selected.event_types.allows("create_database"));
         assert!(!selected.event_types.allows("drop_database"));
+    }
+
+    #[tokio::test]
+    async fn test_metasrv_starts_and_stops_leadership_listeners_without_election() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common_meta::leadership_notifier::{
+            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeListener,
+        };
+
+        use crate::metasrv::builder::MetasrvBuilder;
+        use crate::procedure::wal_prune::manager::WalPruneTicker;
+        use crate::region::flush_trigger::RegionFlushTicker;
+
+        #[derive(Default)]
+        struct RecordingListener {
+            starts: AtomicUsize,
+            stops: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LeadershipChangeListener for RecordingListener {
+            fn name(&self) -> &str {
+                "RecordingListener"
+            }
+
+            async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let mut options = MetasrvOptions {
+            enable_region_failover: true,
+            allow_region_failover_on_local_wal: true,
+            enable_telemetry: false,
+            ..Default::default()
+        };
+        options.gc.enable = true;
+
+        let mut metasrv = MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+        assert!(metasrv.election().is_none());
+
+        let (wal_prune_tx, _wal_prune_rx) = tokio::sync::mpsc::channel(8);
+        let wal_prune_ticker = Arc::new(WalPruneTicker::new(Duration::from_secs(60), wal_prune_tx));
+        metasrv.wal_prune_ticker = Some(wal_prune_ticker.clone());
+
+        let (region_flush_tx, _region_flush_rx) = tokio::sync::mpsc::channel(8);
+        let region_flush_ticker = Arc::new(RegionFlushTicker::new(
+            Duration::from_secs(60),
+            region_flush_tx,
+        ));
+        metasrv.region_flush_ticker = Some(region_flush_ticker.clone());
+
+        let region_supervisor_ticker = metasrv.region_supervisor_ticker.clone().unwrap();
+        let gc_ticker = metasrv.gc_ticker.clone().unwrap();
+
+        let listener = Arc::new(RecordingListener::default());
+        let customizer: LeadershipChangeNotifierCustomizerRef =
+            Arc::new(DefaultLeadershipChangeNotifierCustomizer::new());
+        customizer.add_listener(listener.clone());
+        metasrv.plugins().insert(customizer);
+
+        assert!(!region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+
+        metasrv.try_start().await.unwrap();
+
+        assert!(region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_some());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_some());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 0);
+
+        metasrv.shutdown().await.unwrap();
+
+        assert!(!region_supervisor_ticker.has_tick_handle());
+        assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
+        assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
+        assert_eq!(listener.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
     }
 }

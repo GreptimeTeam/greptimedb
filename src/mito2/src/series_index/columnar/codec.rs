@@ -36,15 +36,19 @@ pub(crate) enum Compression {
     Zstd = 1,
 }
 
-pub(crate) fn checksum(bytes: &[u8]) -> u64 {
-    twox_hash::XxHash64::oneshot(0, bytes)
-}
-
 pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Result<Vec<u8>> {
     match compression {
         Compression::None => Ok(bytes.to_vec()),
-        Compression::Zstd => zstd::stream::encode_all(bytes, level)
-            .map_err(|e| invalid(format!("series compression: {e}"))),
+        Compression::Zstd => {
+            let encode = || -> std::io::Result<Vec<u8>> {
+                let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
+                encoder.include_checksum(false)?;
+                encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
+                std::io::copy(&mut &bytes[..], &mut encoder)?;
+                encoder.finish()
+            };
+            encode().map_err(|e| invalid(format!("series compression: {e}")))
+        }
     }
 }
 
@@ -78,7 +82,7 @@ pub(crate) const RELEASED_OUTPUT_BYTES: usize = 64 * 1024;
 /// frame declares before any window cap applies (a 13-byte legacy frame can ask for megabytes). The
 /// writer emits modern frames only, so anything else is malformed input rather than a compatibility
 /// requirement, and it is refused before it reaches the decoder.
-const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
+pub(crate) const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
 
 /// Retain one small, idle decompressor per thread. A one-shot decode normally needs only the
 /// context's fixed workspace, since it writes into the caller's output buffer.

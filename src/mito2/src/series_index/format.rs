@@ -31,7 +31,6 @@ use store_api::storage::consts::ReservedColumnId;
 use crate::cache::columnar::SampleDiscoveryCache;
 use crate::error::{InvalidRecordBatchSnafu, Result};
 use crate::series_index::MetricSeriesId;
-use crate::series_index::artifact::ArtifactMetadata;
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::PARQUET_FIELD_ID_KEY;
 
@@ -40,8 +39,10 @@ use crate::sst::PARQUET_FIELD_ID_KEY;
 /// cleanup on cancellation while a writer is live.
 #[async_trait]
 pub(crate) trait FormatWriter: Send {
+    type Output;
+
     async fn write(&mut self, batch: &RecordBatch) -> Result<()>;
-    async fn finish(self: Box<Self>) -> Result<ArtifactMetadata>;
+    async fn finish(self: Box<Self>) -> Result<Self::Output>;
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 

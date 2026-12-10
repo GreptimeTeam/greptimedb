@@ -26,6 +26,9 @@ use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
+use common_function::function::FunctionRef;
+use common_function::function_factory::ScalarFunctionFactory;
+use common_function::scalars::matches_term::MatchesTermFunction;
 use common_recordbatch::RecordBatches;
 use datafusion_expr::expr::InList;
 use datafusion_expr::{Expr, col, lit};
@@ -33,7 +36,9 @@ use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::TimestampMillisecondType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions, SkippingIndexType};
+use datatypes::schema::{
+    ColumnSchema, FulltextBackend, FulltextOptions, SkippingIndexOptions, SkippingIndexType,
+};
 use puffin::puffin_manager::{PuffinManager, PuffinReader, PuffinWriter};
 use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::metadata::ColumnMetadata;
@@ -128,6 +133,48 @@ fn bloom_filter_test_cache() -> Arc<CacheManager> {
             .puffin_metadata_size(CACHE_SIZE)
             .build(),
     )
+}
+
+async fn scan_with_fulltext_index(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    request: ScanRequest,
+    cache_manager: Arc<CacheManager>,
+    ignore_fulltext_index: bool,
+) -> RecordBatches {
+    let region = engine.get_region(region_id).unwrap();
+    let scanner = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        request,
+        CacheStrategy::EnableAll(cache_manager),
+    )
+    .with_ignore_fulltext_index(ignore_fulltext_index)
+    .scanner()
+    .await
+    .unwrap();
+
+    RecordBatches::try_collect(scanner.scan().await.unwrap())
+        .await
+        .unwrap()
+}
+
+/// Collects the values of a string column from all batches, sorted.
+fn sorted_string_column(batches: &RecordBatches, name: &str) -> Vec<String> {
+    let mut values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .map(|value| value.unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    values.sort();
+    values
 }
 
 async fn scan_with_bloom_filter(
@@ -324,6 +371,171 @@ async fn bloom_mixed_in_index_on_off_equivalent() {
         indexed_rows, unindexed_rows,
         "Bloom filtering must not prune rows matched by a nonliteral IN member"
     );
+}
+
+#[tokio::test]
+async fn bloom_fulltext_or_in_index_on_off_equivalent() {
+    let mut env = TestEnv::with_prefix("bloom_fulltext_or_in_index_on_off_equivalent_").await;
+    let listener = Arc::new(IndexBuildListener::default());
+    let engine = env
+        .create_engine_with(
+            async_build_mode_config(true),
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+
+    let mut request = CreateRequestBuilder::new().build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Bloom,
+            granularity: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // Only rows 0, 2, 4 and 6 match `alpha OR beta`.
+    let texts = [
+        "alpha probe",
+        "gamma probe",
+        "beta probe",
+        "delta probe",
+        "alpha beta probe",
+        "epsilon probe",
+        "beta gamma probe",
+        "nothing here",
+    ];
+    let rows = |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(api::v1::value::ValueData::StringValue((*text).into())),
+            };
+        }
+        rows
+    };
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas.clone(),
+            rows: rows(0, 4),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    listener.wait_finish(1).await;
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: rows(4, 8),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    listener.wait_finish(2).await;
+
+    let filter = Expr::ScalarFunction(datafusion_expr::expr::ScalarFunction {
+        args: vec![col("field_0"), lit("alpha")],
+        func: Arc::new(
+            ScalarFunctionFactory::from(Arc::new(MatchesTermFunction::default()) as FunctionRef)
+                .provide(Default::default()),
+        ),
+    })
+    .or(Expr::ScalarFunction(
+        datafusion_expr::expr::ScalarFunction {
+            args: vec![col("field_0"), lit("beta")],
+            func:
+                Arc::new(
+                    ScalarFunctionFactory::from(
+                        Arc::new(MatchesTermFunction::default()) as FunctionRef
+                    )
+                    .provide(Default::default()),
+                ),
+        },
+    ));
+    let filtered_request = ScanRequest {
+        filters: vec![filter],
+        ..Default::default()
+    };
+    let cache_manager = bloom_filter_test_cache();
+
+    let indexed = scan_with_fulltext_index(
+        &engine,
+        region_id,
+        filtered_request.clone(),
+        cache_manager.clone(),
+        false,
+    )
+    .await;
+    let unindexed =
+        scan_with_fulltext_index(&engine, region_id, filtered_request, cache_manager, true).await;
+    let full_scan = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let expected = [
+        "alpha beta probe",
+        "alpha probe",
+        "beta gamma probe",
+        "beta probe",
+    ]
+    .map(String::from)
+    .to_vec();
+    let all_rows = [
+        "alpha beta probe",
+        "alpha probe",
+        "beta gamma probe",
+        "beta probe",
+        "delta probe",
+        "epsilon probe",
+        "gamma probe",
+        "nothing here",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(sorted_string_column(&full_scan, "field_0"), all_rows);
+    assert_eq!(
+        sorted_string_column(&indexed, "field_0"),
+        expected,
+        "the `OR` index must keep the rows of both branches and prune the rest"
+    );
+    assert_eq!(
+        sorted_string_column(&unindexed, "field_0"),
+        all_rows,
+        "the fulltext index is the only row filter here, so disabling it keeps every row"
+    );
+    engine.stop().await.unwrap();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2809,7 +3021,7 @@ impl IndexCreator for RebuildSketchCreator {
             finished.store(true, Ordering::Relaxed);
         }
         Ok(vec![CompletedEntry {
-            column_id: Some(0),
+            target: index::target::IndexTarget::ColumnId(0),
             kind: IndexKind::Extension(ExtensionIndexKind::Hll),
             format_version: 1,
         }])

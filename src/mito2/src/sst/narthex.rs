@@ -31,7 +31,6 @@ use store_api::storage::{FileId, SequenceNumber};
 
 use crate::access_layer::{AccessLayer, SstWriteRequest};
 use crate::access_layer::{OperationType, SstInfoArray};
-use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
@@ -43,8 +42,7 @@ use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::reader::SamplesReader;
 use crate::sst::file::{
-    FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSamplePartMeta, NarthexSamplesMeta,
-    NarthexSeriesIndexMeta, RegionFileId,
+    FileFormat, FileHandle, FileMeta, NarthexFileKind, RegionFileId, WindowSequence,
 };
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
@@ -160,10 +158,10 @@ pub(crate) async fn write_samples(
     let region_id = request.metadata.region_id;
     if let Some(guard) = guard {
         guard
-            .before_create_narthex(RegionFileId::new(region_id, id))
+            .before_create_narthex(RegionFileId::new(region_id, id), NarthexFileKind::Samples)
             .await?;
     }
-    let prefix = location::narthex_file_dir(&layer.build_region_dir(region_id), id);
+    let prefix = location::narthex_samples_dir(&layer.build_region_dir(region_id), id);
     let cache = request.cache_manager.write_cache();
     let store = cache.map_or_else(
         || layer.object_store().clone(),
@@ -178,14 +176,13 @@ pub(crate) async fn write_samples(
         store,
         &prefix,
         id,
-        id,
     )?);
     if let Some(cache) = cache {
         writer.set_upload(NarthexUpload::new(
             cache,
             layer.object_store(),
             prefix,
-            IndexKey::new(region_id, id, FileType::Samples(None)),
+            RegionFileId::new(region_id, id),
             request.op_type,
             cancellation.clone(),
         ));
@@ -246,7 +243,7 @@ pub(crate) async fn write_samples(
         writer.abort().await?;
         return Ok(Default::default());
     }
-    let artifact = writer.finish().await?;
+    let (file_size, meta) = writer.finish().await?;
     let unit = request.metadata.time_index_type().unit();
     let info = SstInfo {
         file_id: id,
@@ -254,7 +251,7 @@ pub(crate) async fn write_samples(
             common_time::Timestamp::new(lower, unit),
             common_time::Timestamp::new(upper, unit),
         ),
-        file_size: artifact.file_size,
+        file_size,
         num_rows: rows,
         num_series: series,
         num_row_groups: 0,
@@ -262,13 +259,7 @@ pub(crate) async fn write_samples(
         max_row_group_decoded_size: 0,
         file_metadata: None,
         index_metadata: Default::default(),
-        format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            parts: artifact
-                .objects
-                .iter()
-                .map(NarthexSamplePartMeta::try_from)
-                .collect::<Result<_>>()?,
-        })),
+        format: FileFormat::NarthexSamples(Box::new(meta)),
     };
     Ok(smallvec::smallvec![info])
 }
@@ -297,8 +288,8 @@ pub(crate) async fn write_series(
     cache: Option<&WriteCacheRef>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
-    window: crate::sst::file::WindowSequence,
-) -> Result<crate::sst::file::FileMeta> {
+    window: WindowSequence,
+) -> Result<FileMeta> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     let operation = if matches!(
         sources[0].meta_ref().format,
@@ -309,7 +300,7 @@ pub(crate) async fn write_series(
         "build"
     };
     let id = FileId::random();
-    let prefix = location::narthex_file_dir(&layer.build_region_dir(metadata.region_id), id);
+    let region_dir = layer.build_region_dir(metadata.region_id);
     let mut file = FileMeta {
         region_id: metadata.region_id,
         file_id: id,
@@ -320,11 +311,6 @@ pub(crate) async fn write_series(
             .ok_or_else(|| {
                 crate::series_index::columnar::invalid("empty narthex index source set")
             })?,
-        format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            manifest_size: 0,
-            parts: Default::default(),
-            window,
-        })),
         ..Default::default()
     };
     let mut writer = ColumnarSeriesFormat::default().narthex_writer(
@@ -333,15 +319,16 @@ pub(crate) async fn write_series(
             || layer.object_store().clone(),
             |cache| cache.file_cache().local_store(),
         ),
-        &file,
-        prefix.clone(),
+        id,
+        &region_dir,
+        window,
     )?;
     if let Some(cache) = cache {
         writer.set_upload(NarthexUpload::new(
             cache,
             layer.object_store(),
-            prefix,
-            IndexKey::new(metadata.region_id, id, FileType::Series(None)),
+            location::narthex_series_index_dir(&region_dir, id),
+            RegionFileId::new(metadata.region_id, id),
             OperationType::Compact,
             None,
         ));
@@ -401,31 +388,19 @@ pub(crate) async fn write_series(
         return Err(abort_narthex_write(writer, error).await);
     }
     let finish = Instant::now();
-    let artifact = writer.finish().await?;
+    let (file_size, meta) = writer.finish().await?;
     SERIES_INDEX_BUILD_ELAPSED
         .with_label_values(&[operation, "finish"])
         .observe(finish.elapsed().as_secs_f64());
-    file.file_size = artifact.file_size;
-    if let FileFormat::NarthexSeriesIndex(index) = &mut file.format {
-        // The series codec returns its manifest after the ordered parts.
-        let (manifest, parts) = artifact.objects.split_last().ok_or_else(|| {
-            crate::series_index::columnar::invalid("missing Narthex series manifest")
-        })?;
-        index.manifest_size = manifest.file_size;
-        index.parts = parts
-            .iter()
-            .map(|part| NarthexPartMeta {
-                file_size: part.file_size,
-            })
-            .collect();
-    }
+    file.file_size = file_size;
+    file.format = FileFormat::NarthexSeriesIndex(Box::new(meta));
     Ok(file)
 }
 
 /// Complete cleanup before reporting a failed write. Drop cleanup remains a fallback
 /// for cancellation, but can race runtime shutdown after an ordinary returned error.
 pub(crate) async fn abort_narthex_write(
-    writer: Box<dyn crate::series_index::format::FormatWriter>,
+    writer: Box<impl FormatWriter + ?Sized>,
     error: crate::error::Error,
 ) -> crate::error::Error {
     if let Err(cleanup_error) = writer.abort().await {

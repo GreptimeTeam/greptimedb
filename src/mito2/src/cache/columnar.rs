@@ -55,7 +55,7 @@ pub(crate) enum SampleKeyLayout {
 // even when its source SST is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
-    SeriesManifest(FileId),
+    SeriesCatalog(FileId),
     SamplesTails(RegionFileId),
     SampleDiscovery(Arc<SampleDiscoveryIdentity>),
     SeriesTrailer(MetadataPart),
@@ -87,7 +87,7 @@ const SAMPLE_KEY_FRAME: &str = "columnar_sample_key_frame";
 
 #[derive(Clone)]
 pub(crate) enum NarthexMetadata {
-    SeriesManifest(Arc<(Arc<series::Manifest>, SchemaRef)>),
+    SeriesCatalog(Arc<(Arc<series::Catalog>, SchemaRef)>),
     SamplesTails(Arc<samples::reader::SamplesDescriptor>),
     SampleDiscovery(SampleDiscoveryKeys),
     SeriesTrailer(Arc<series::Trailer>),
@@ -118,7 +118,7 @@ macro_rules! metadata_value {
         }
     };
 }
-metadata_value!((Arc<series::Manifest>, SchemaRef), SeriesManifest);
+metadata_value!((Arc<series::Catalog>, SchemaRef), SeriesCatalog);
 metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
@@ -575,7 +575,7 @@ impl ObjectReader {
             .context(crate::error::OpenDalSnafu)?;
         Ok(Self {
             remote,
-            refill_on_read: matches!(kind, FileType::Samples(None) | FileType::Series(None)),
+            refill_on_read: false,
             local,
             refill,
         })
@@ -997,7 +997,7 @@ mod tests {
         let block = cache
             .load_series_block(key, async {
                 Ok(DecodedProjection::from([(
-                    "tag".to_owned(),
+                    "tag".into(),
                     Arc::new(Decoded::Null(7)),
                 )]))
             })
@@ -1175,16 +1175,9 @@ mod tests {
         let cache = strategy.columnar_metadata().unwrap();
         let store =
             object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let reader = ObjectReader::open(
-            None,
-            None,
-            FileType::Samples(Some(0)),
-            &store,
-            "samples",
-            128,
-        )
-        .await
-        .unwrap();
+        let reader = ObjectReader::open(None, None, FileType::Samples(0), &store, "samples", 128)
+            .await
+            .unwrap();
         let mut part = PartArea::new(
             reader,
             Some(cache),

@@ -184,16 +184,14 @@ impl Default for PromStoreConfig {
 /// The frontend `[promql_rollup_cache]` section, as the strings the frontend
 /// parses itself.
 ///
-/// `max_bytes` is a `ReadableSize` (`256MB`) and the three durations are
-/// `humantime` (`5m`, `10m`, `1h`), so a case can express any value the frontend
+/// `max_bytes` is a `ReadableSize` (`256MB`) and the two durations are
+/// `humantime` (`10m`, `1h`), so a case can express any value the frontend
 /// accepts without this schema re-implementing its parsers. An unset field is not
 /// rendered, so the frontend default applies.
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct PromqlRollupCacheConfig {
     #[serde(default)]
     pub(super) max_bytes: Option<String>,
-    #[serde(default)]
-    pub(super) chunk: Option<String>,
     #[serde(default)]
     pub(super) tail: Option<String>,
     #[serde(default)]
@@ -553,14 +551,13 @@ metric = "metric"
 
 [scenario.remote_write.prom_store.candidate_promql_rollup_cache]
 max_bytes = "256MB"
-chunk = "1m"
 tail = "0s"
 ttl = "1h"
 "#,
         )
         .unwrap();
         assert_eq!(
-            json!({"max_bytes": "256MB", "chunk": "1m", "tail": "0s", "ttl": "1h"}),
+            json!({"max_bytes": "256MB", "tail": "0s", "ttl": "1h"}),
             plan_cache_json(&case)
         );
 
@@ -579,7 +576,7 @@ ttl = "1h"
         )
         .unwrap();
         assert_eq!(
-            json!({"max_bytes": null, "chunk": null, "tail": "0s", "ttl": "1h"}),
+            json!({"max_bytes": null, "tail": "0s", "ttl": "1h"}),
             plan_cache_json(&case)
         );
     }

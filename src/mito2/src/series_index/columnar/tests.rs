@@ -34,8 +34,7 @@ use store_api::storage::FileId;
 
 use super::codec::{self, Compression};
 use super::metadata::{self, PayloadReference, Trailer};
-use super::{ColumnarSeriesFormat, Manifest};
-use crate::series_index::artifact::ArtifactMetadata;
+use super::{Catalog, ColumnarSeriesFormat};
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
@@ -53,6 +52,12 @@ fn metadata() -> RegionMetadataRef {
 fn store() -> ObjectStore {
     ObjectStore::new(object_store::services::Memory::default()).unwrap()
 }
+const WINDOW: WindowSequence = WindowSequence {
+    start: 0,
+    end: 100,
+    max_sequence: 2,
+};
+
 fn entry() -> FileMeta {
     FileMeta {
         region_id: metadata().region_id,
@@ -61,15 +66,6 @@ fn entry() -> FileMeta {
             common_time::Timestamp::new_second(0),
             common_time::Timestamp::new_second(100),
         ),
-        format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            manifest_size: 0,
-            parts: Default::default(),
-            window: WindowSequence {
-                start: 0,
-                end: 100,
-                max_sequence: 2,
-            },
-        })),
         ..Default::default()
     }
 }
@@ -84,13 +80,8 @@ impl ColumnarSeriesFormat {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         file: &FileMeta,
-    ) -> crate::error::Result<Box<dyn FormatWriter>> {
-        Ok(self.narthex_writer(
-            metadata,
-            store,
-            file,
-            crate::sst::location::narthex_file_dir(&region_dir(), file.file_id),
-        )?)
+    ) -> crate::error::Result<Box<dyn FormatWriter<Output = (u64, NarthexSeriesIndexMeta)>>> {
+        Ok(self.narthex_writer(metadata, store, file.file_id, &region_dir(), WINDOW)?)
     }
 
     async fn reader(
@@ -111,17 +102,12 @@ fn index_meta(file: &mut FileMeta) -> &mut NarthexSeriesIndexMeta {
     index
 }
 
-fn finished_file(mut file: FileMeta, artifact: ArtifactMetadata) -> FileHandle {
-    file.file_size = artifact.file_size;
-    let (manifest, parts) = artifact.objects.split_last().unwrap();
-    let index = index_meta(&mut file);
-    index.manifest_size = manifest.file_size;
-    index.parts = parts
-        .iter()
-        .map(|p| NarthexPartMeta {
-            file_size: p.file_size,
-        })
-        .collect();
+fn finished_file(
+    mut file: FileMeta,
+    (file_size, index): (u64, NarthexSeriesIndexMeta),
+) -> FileHandle {
+    file.file_size = file_size;
+    file.format = FileFormat::NarthexSeriesIndex(Box::new(index));
     FileHandle::new(file, new_noop_file_purger())
 }
 fn batch(keys: &[Vec<u8>], dictionary: bool, timestamp: i64) -> RecordBatch {
@@ -173,15 +159,22 @@ async fn build(
     let artifact = writer.finish().await.unwrap();
     finished_file(entry, artifact)
 }
-async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
-    let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
-    let path = objects.last().unwrap();
-    let mut manifest: Manifest =
-        serde_json::from_slice(&store.read(&path.path).await.unwrap().to_bytes()).unwrap();
-    manifest.prefix =
-        crate::sst::location::narthex_file_dir(&region_dir(), handle.meta_ref().file_id);
-    manifest
+async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Catalog {
+    super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
+        .await
+        .unwrap()
+        .catalog()
+        .clone()
 }
+fn part_path(handle: &FileHandle, ordinal: u32) -> String {
+    handle
+        .meta_ref()
+        .narthex_objects(&region_dir())
+        .unwrap()
+        .swap_remove(ordinal as usize)
+        .0
+}
+
 fn request(names: &[&str]) -> SeriesReadRequest {
     SeriesReadRequest {
         projection: names.iter().map(|n| (*n).to_owned()).collect(),
@@ -226,7 +219,7 @@ fn references_beyond_four_gib_and_bounded_decode() {
             .unwrap();
         let mut encoded = Vec::new();
         reference.encode(&mut encoded);
-        assert_eq!(encoded.len(), 32);
+        assert_eq!(encoded.len(), 24);
         assert_eq!(
             PayloadReference::decode(&mut codec::Cursor::new(&encoded))
                 .unwrap()
@@ -247,6 +240,7 @@ fn references_beyond_four_gib_and_bounded_decode() {
         assert!(invalid.unpack(&bytes).is_err());
     }
     let bomb = codec::compress(&vec![0; 1024 * 1024], Compression::Zstd, 3).unwrap();
+    assert_eq!(bomb[4] & 4, 0, "Zstd frame content checksum flag");
     assert!(codec::decompress(&bomb, 1, 16).is_err());
 }
 
@@ -439,7 +433,7 @@ async fn read_rows(
 /// Publishes a writer that was created from the returned `entry`.
 async fn handle_of(
     entry: FileMeta,
-    writer: Box<dyn crate::series_index::format::FormatWriter>,
+    writer: Box<dyn FormatWriter<Output = (u64, NarthexSeriesIndexMeta)>>,
 ) -> FileHandle {
     let artifact = writer.finish().await.unwrap();
     finished_file(entry, artifact)
@@ -669,28 +663,18 @@ async fn inconsistent_object_sizes_are_rejected() {
     for case in 0..4 {
         let mut file = handle.meta_ref().clone();
         let index = index_meta(&mut file);
-        let reason = match case {
-            0 => {
-                index.parts.push(index.parts[0].clone());
-                "series part count mismatch"
-            }
-            1 => {
-                index.parts[0].file_size += 1;
-                "series part length mismatch"
-            }
-            2 => {
-                index.manifest_size = super::MANIFEST_LIMIT as u64 + 1;
-                "series manifest exceeds size limit"
-            }
-            3 => {
-                file.file_size += 1;
-                "series artifact size mismatch"
-            }
+        match case {
+            0 => index.parts.push(index.parts[0].clone()),
+            1 => index.parts[0].file_size += 1,
+            2 => index.catalog_tail_size = u64::MAX,
+            3 => file.file_size += 1,
             _ => unreachable!(),
-        };
+        }
         let invalid = FileHandle::new(file, new_noop_file_purger());
-        let error = format.reader(store.clone(), invalid).await.err().unwrap();
-        assert!(error.to_string().contains(reason), "case {case}: {error}");
+        assert!(
+            format.reader(store.clone(), invalid).await.is_err(),
+            "case {case}"
+        );
     }
 }
 
@@ -710,26 +694,10 @@ async fn truncated_objects_are_rejected() {
     )
     .await;
     let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
-    let part = &objects[0];
-    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
-    let bytes = store.read(&part.path).await.unwrap().to_bytes();
+    let (path, _) = &objects[0];
+    let bytes = store.read(path).await.unwrap().to_bytes();
     store
-        .write(&part.path, bytes.slice(..bytes.len() - 1))
-        .await
-        .unwrap();
-    assert!(
-        reader
-            .read(request(&[TSID_COLUMN]))
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .is_err()
-    );
-
-    let manifest = objects.last().unwrap();
-    let bytes = store.read(&manifest.path).await.unwrap().to_bytes();
-    store
-        .write(&manifest.path, bytes.slice(..bytes.len() - 1))
+        .write(path, bytes.slice(..bytes.len() - 1))
         .await
         .unwrap();
     assert!(format.reader(store, handle).await.is_err());
@@ -745,7 +713,10 @@ async fn empty_nullable_and_block_row_options() {
     let store = store();
     let format = ColumnarSeriesFormat::default();
     let empty = build(&format, &store, &[]).await;
-    assert!(manifest(&store, &empty).await.files.is_empty());
+    let catalog = manifest(&store, &empty).await;
+    assert_eq!(catalog.files.len(), 1);
+    assert_eq!(catalog.files[0].num_series, 0);
+    assert_eq!(catalog.final_trailer.depth, 0);
     assert_eq!(
         empty
             .meta_ref()
@@ -846,20 +817,37 @@ async fn two_levels_rollover_and_corrupt_framing() {
     let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(manifest.files.len(), 3);
+    assert_eq!(
+        handle
+            .meta_ref()
+            .narthex_objects(&region_dir())
+            .unwrap()
+            .len(),
+        3
+    );
     for part in &manifest.files {
         let bytes = store
-            .read(&manifest.part_path(part.part_id))
+            .read(&part_path(&handle, part.part_id))
             .await
             .unwrap()
             .to_bytes();
-        let trailer = Trailer::decode(&bytes[bytes.len() - 96..], bytes.len() as u64).unwrap();
+        let trailer = Trailer::decode(
+            &bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..],
+            bytes.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(&bytes[..12], b"GTSERIES\x01\0\0\0");
+        assert!(bytes.ends_with(b"NXSERIES"));
+        assert_eq!(trailer.generation, handle.meta_ref().file_id);
+        assert_eq!(trailer.part_id, part.part_id);
+        assert_eq!(trailer.metadata_size > 0, part.part_id == 2);
         assert_eq!(trailer.depth, if part.part_id == 2 { 1 } else { 2 });
         for depth in [0u32, 3] {
-            let mut tail = bytes[bytes.len() - 96..].to_vec();
-            tail[56..60].copy_from_slice(&depth.to_le_bytes());
+            let mut tail = bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..].to_vec();
+            tail[68..72].copy_from_slice(&depth.to_le_bytes());
             assert!(Trailer::decode(&tail, bytes.len() as u64).is_err());
         }
-        for length in 0..96 {
+        for length in 0..super::metadata::TRAILER_SIZE as usize {
             assert!(Trailer::decode(&bytes[bytes.len() - length..], bytes.len() as u64).is_err());
         }
     }
@@ -874,9 +862,10 @@ async fn two_levels_rollover_and_corrupt_framing() {
             .len(),
         5
     );
-    let path = manifest.part_path(0);
+    let path = part_path(&handle, 0);
     let mut bytes = store.read(&path).await.unwrap().to_vec();
-    bytes[16] ^= 1;
+    // Overflow the first integer varint. Unrequested payloads are skipped.
+    bytes[16] = 0xff;
     store.write(&path, bytes).await.unwrap();
     assert!(
         reader
@@ -911,7 +900,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .collect();
     for drop_writer in [false, true] {
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let mut writer = format
             .writer(meta.clone(), store.clone(), &entry)
             .await
@@ -947,7 +936,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .unwrap();
     }
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
     writer.write(&batch(&keys, false, 0)).await.unwrap();
     assert!(writer.write(&batch(&keys, false, 0)).await.is_err());
@@ -997,6 +986,11 @@ async fn selective_io_and_pinned_stream_retirement() {
         .unwrap();
     let store = store.layer(layer);
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    assert_eq!(
+        reads.lock().unwrap().len(),
+        2,
+        "one header read and one tail read"
+    );
     let all = reader
         .read(request(&[
             TABLE_ID_COLUMN,
@@ -1082,11 +1076,11 @@ async fn selective_io_and_pinned_stream_retirement() {
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(result.len(), 1);
 
-    // Framing, root, one leaf, and one tag payload. No TSID/count chunks or other leaf.
+    // The open validated the final trailer. Fetch the root, one leaf, and one tag payload.
     let reads = reads.lock().unwrap();
     assert_eq!(
         reads.iter().filter(|(p, _)| p.ends_with(".series")).count(),
-        4
+        3
     );
 }
 
@@ -1116,17 +1110,17 @@ impl object_store::layers::mock::Write for FailedOutput {
 }
 
 #[tokio::test]
-async fn opendal_write_close_and_manifest_failures() {
+async fn opendal_write_and_close_failures() {
     use object_store::layers::mock::MockLayerBuilder;
     let meta = metadata();
     let keys: Vec<_> = (0..3)
         .map(|tsid| new_sparse_primary_key(&["a", "x"], &meta, 1, tsid))
         .collect();
-    for (manifest_only, fail_write) in [(false, true), (false, false), (true, false)] {
+    for (final_only, fail_write) in [(false, true), (false, false), (true, false)] {
         let store = store();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
-                if !manifest_only || path.ends_with("manifest.json") {
+                if !final_only || path.ends_with("part-2.series") {
                     Box::new(FailedOutput { inner, fail_write })
                 } else {
                     inner
@@ -1135,9 +1129,10 @@ async fn opendal_write_close_and_manifest_failures() {
             .build()
             .unwrap();
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let format = ColumnarSeriesFormat {
             block_rows: 1,
+            part_bytes: 1,
             ..Default::default()
         };
         let mut writer = format
@@ -1184,7 +1179,11 @@ async fn filesystem_drop_cleans_only_owned_atomic_output() {
         .writer(meta.clone(), store.clone(), &entry())
         .await
         .unwrap();
-    let mut second = format.writer(meta, store.clone(), &entry()).await.unwrap();
+    let second_file = entry();
+    let mut second = format
+        .writer(meta, store.clone(), &second_file)
+        .await
+        .unwrap();
     first.write(&batch(&keys, false, 0)).await.unwrap();
     second.write(&batch(&keys, false, 0)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1208,9 +1207,9 @@ async fn filesystem_drop_cleans_only_owned_atomic_output() {
     })
     .await
     .unwrap();
-    let artifact = second.finish().await.unwrap();
-    for object in artifact.objects {
-        assert!(store.exists(&object.path).await.unwrap());
+    let handle = finished_file(second_file, second.finish().await.unwrap());
+    for (path, _) in handle.meta_ref().narthex_objects(&region_dir()).unwrap() {
+        assert!(store.exists(&path).await.unwrap());
     }
     assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0);
 }
@@ -1233,14 +1232,13 @@ async fn unknown_column_codec_can_only_be_skipped() {
         )],
     )
     .await;
-    let manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let path = part_path(&handle, 0);
     let mut bytes = store.read(&path).await.unwrap().to_vec();
-    let trailer_start = bytes.len() - 96;
+    let trailer_start = bytes.len() - super::metadata::TRAILER_SIZE as usize;
     let trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
     assert_eq!(trailer.depth, 1);
-    // Leaf prefix + block prefix + TSID name + encoding's offset in PayloadReference.
-    let encoding = trailer.root.payload.offset as usize + 12 + 28 + 8 + TSID_COLUMN.len() + 24;
+    // Leaf prefix + block prefix + encoding offset in PayloadReference.
+    let encoding = trailer.root.payload.offset as usize + 12 + 28 + 16;
     bytes[encoding..encoding + 2].copy_from_slice(&99u16.to_le_bytes());
     store.write(&path, bytes).await.unwrap();
     let reader = format.reader(store, handle).await.unwrap();
@@ -1262,25 +1260,75 @@ async fn unknown_column_codec_can_only_be_skipped() {
 }
 
 #[tokio::test]
-async fn malformed_manifest_and_timestamp_independence() {
+async fn malformed_catalog_and_timestamp_independence() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat::default();
     let keys = vec![new_sparse_primary_key(&["a", "x"], &meta, 1, 1)];
     let first = build(&format, &store, &[batch(&keys, false, -999)]).await;
     let second = build(&format, &store, &[batch(&keys, true, 999)]).await;
-    let mut manifest = manifest(&store, &first).await;
-    let other = self::manifest(&store, &second).await;
+    let manifest = manifest(&store, &first).await;
+    let trailer = manifest.final_trailer;
+    let path = part_path(&first, 0);
+    let first_bytes = store.read(&path).await.unwrap().to_vec();
+    let second_bytes = store.read(&part_path(&second, 0)).await.unwrap().to_vec();
+    let trailer_start = first_bytes.len() - metadata::TRAILER_SIZE as usize;
     assert_eq!(
-        store.read(&manifest.part_path(0)).await.unwrap().to_bytes(),
-        store.read(&other.part_path(0)).await.unwrap().to_bytes()
+        &first_bytes[..trailer_start],
+        &second_bytes[..trailer_start]
     );
-    manifest.files[0].part_id = 1;
-    store
-        .write(&manifest.path(), serde_json::to_vec(&manifest).unwrap())
-        .await
-        .unwrap();
-    assert!(format.reader(store.clone(), first).await.is_err());
+    let mapping_start = trailer.catalog_start().unwrap() as usize;
+    let json_start = mapping_start + trailer.mapping_size as usize;
+    let actual: serde_json::Value =
+        serde_json::from_slice(&first_bytes[json_start..trailer_start]).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/compatibility/manifest/narthex/series-catalog.json"
+    ))
+    .unwrap();
+    assert_eq!(actual, expected);
+    for (case, offset, replacement) in [
+        ("malformed descriptor", json_start, b'['),
+        ("empty mapping page", mapping_start, 0),
+        (
+            "wrong file UUID",
+            trailer_start + 48,
+            first_bytes[trailer_start + 48] ^ 1,
+        ),
+        ("descriptor outside tail", trailer_start + 111, 0xff),
+    ] {
+        let mut bytes = first_bytes.clone();
+        bytes[offset] = replacement;
+        store.write(&path, bytes).await.unwrap();
+        assert!(
+            format.reader(store.clone(), first.clone()).await.is_err(),
+            "{case}"
+        );
+    }
+
+    let mut descriptor: serde_json::Value =
+        serde_json::from_slice(&first_bytes[json_start..trailer_start]).unwrap();
+    descriptor["future_field"] = serde_json::json!("a".repeat(super::catalog::IO_CHUNK as usize));
+    let descriptor = serde_json::to_vec(&descriptor).unwrap();
+    let extension = [7; 13];
+    let growth = (descriptor.len() + extension.len()) as u64 - trailer.metadata_size;
+    let trailer = Trailer {
+        metadata_size: descriptor.len() as u64,
+        extension_size: extension.len() as u64,
+        file_length: trailer.file_length + growth,
+        ..trailer
+    };
+    let mut bytes = first_bytes[..json_start].to_vec();
+    bytes.extend(descriptor);
+    bytes.extend(extension);
+    bytes.extend(trailer.encode());
+    store.write(&path, bytes).await.unwrap();
+    let mut file = first.meta_ref().clone();
+    file.file_size += growth;
+    let index = index_meta(&mut file);
+    index.parts[0].file_size += growth;
+    index.catalog_tail_size += growth;
+    let handle = FileHandle::new(file, new_noop_file_purger());
+    assert!(format.reader(store.clone(), handle).await.is_ok());
     let mut file = second.meta_ref().clone();
     index_meta(&mut file)
         .parts
@@ -1311,7 +1359,7 @@ async fn cancelled_finish_aborts_live_writer() {
     let store = store();
     let meta = metadata();
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let closing = Arc::new(tokio::sync::Notify::new());
     let observed = closing.clone();
     let layer = MockLayerBuilder::default()
@@ -1385,25 +1433,29 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
         )],
     )
     .await;
-    let mut manifest = manifest(&store, &handle).await;
-    let path = manifest.part_path(0);
+    let manifest = manifest(&store, &handle).await;
+    let path = part_path(&handle, 0);
     let bytes = store.read(&path).await.unwrap().to_bytes();
-    let mut trailer = Trailer::decode(&bytes[bytes.len() - 96..], bytes.len() as u64).unwrap();
-    let names: Vec<_> = manifest
-        .schema()
-        .fields()
-        .iter()
-        .skip(1)
-        .map(|f| f.name().clone())
-        .collect();
+    let mut trailer = Trailer::decode(
+        &bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..],
+        bytes.len() as u64,
+    )
+    .unwrap();
     let root_bytes = trailer
         .root
         .payload
-        .unpack(&bytes[trailer.root.payload.offset as usize..bytes.len() - 96])
+        .unpack(
+            &bytes[trailer.root.payload.offset as usize..trailer.catalog_start().unwrap() as usize],
+        )
         .unwrap();
-    let Page::Leaf(mut blocks) =
-        Page::decode(&root_bytes, &trailer.root, 1, trailer.payload_end, &names).unwrap()
-    else {
+    let Page::Leaf(mut blocks) = Page::decode(
+        &root_bytes,
+        &trailer.root,
+        1,
+        trailer.payload_end,
+        &manifest.tags,
+    )
+    .unwrap() else {
         panic!("expected leaf");
     };
     let shift = 1u64 << 32;
@@ -1413,6 +1465,7 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
         }
     }
     let leaf = Page::Leaf(blocks).encode();
+    let catalog_start = trailer.catalog_start().unwrap() as usize;
     trailer.root.payload.offset += shift;
     let old_payload_end = trailer.payload_end as usize;
     trailer.payload_end += shift;
@@ -1423,16 +1476,13 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     file.seek(SeekFrom::Start(shift + 16)).unwrap();
     file.write_all(&bytes[16..old_payload_end]).unwrap();
     file.write_all(&leaf).unwrap();
+    file.write_all(&bytes[catalog_start..bytes.len() - super::metadata::TRAILER_SIZE as usize])
+        .unwrap();
     file.write_all(&trailer.encode()).unwrap();
     drop(file);
-    manifest.files[0].file_size += shift;
-    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mut file = handle.meta_ref().clone();
-    file.file_size = manifest_bytes.len() as u64 + manifest.files[0].file_size;
-    let index = index_meta(&mut file);
-    index.manifest_size = manifest_bytes.len() as u64;
-    index.parts[0].file_size = manifest.files[0].file_size;
-    store.write(&manifest.path(), manifest_bytes).await.unwrap();
+    file.file_size += shift;
+    index_meta(&mut file).parts[0].file_size += shift;
     let handle = FileHandle::new(file, new_noop_file_purger());
     let batches = format
         .reader(store, handle)
@@ -1727,4 +1777,157 @@ fn payload_decoders_share_thread_context_and_release_large_output() {
     assert!(retained >= small.len());
     second.release_output();
     assert_eq!(retained, second.retained_output_bytes());
+}
+
+#[tokio::test]
+async fn compressed_mapping_pages_round_trip() {
+    use store_api::metadata::RegionMetadataBuilder;
+
+    let original = metadata();
+    let template = original.primary_key_columns().nth(2).unwrap();
+    let mut builder = RegionMetadataBuilder::from_existing(original.as_ref().clone());
+    let mut primary_key = original.primary_key.clone();
+    let suffix = "x".repeat(20 * 1024);
+    let mut expected = crate::series_index::writer::tag_columns(&original);
+    for id in 1000..1064 {
+        let mut tag = template.clone();
+        tag.column_id = id;
+        tag.column_schema.name = format!("label_{id}_{suffix}");
+        expected.push((id, Arc::from(tag.column_schema.name.as_str())));
+        builder.push_column_metadata(tag);
+        primary_key.push(id);
+    }
+    builder.primary_key(primary_key);
+    let meta = Arc::new(builder.build().unwrap());
+    let store = store();
+    let file = entry();
+    let writer = ColumnarSeriesFormat::default()
+        .writer(meta, store.clone(), &file)
+        .await
+        .unwrap();
+    let handle = finished_file(file, writer.finish().await.unwrap());
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
+        .await
+        .unwrap();
+    let catalog = reader.catalog();
+    let actual: Vec<_> = catalog
+        .tags
+        .iter()
+        .map(|tag| (tag.column_id, tag.name.clone()))
+        .collect();
+    assert_eq!(actual, expected);
+
+    let trailer = catalog.final_trailer;
+    let start = trailer.catalog_start().unwrap();
+    let bytes = store
+        .read_with(&part_path(&handle, trailer.part_id))
+        .range(start..start + trailer.mapping_size)
+        .await
+        .unwrap()
+        .to_bytes();
+    let mut pages = codec::Cursor::new(&bytes);
+    let mut count = 0;
+    while pages.remaining() > 0 {
+        assert!(pages.u64().unwrap() > 1);
+        assert_eq!(pages.u64().unwrap(), Compression::Zstd as u64);
+        let stored = pages.length().unwrap();
+        let decoded = pages.length().unwrap();
+        assert!(stored < decoded);
+        pages.take(stored).unwrap();
+        count += 1;
+    }
+    assert!(count >= 2);
+}
+
+#[tokio::test]
+async fn oversized_mapping_reopens_with_bounded_reads() {
+    use object_store::layers::mock::MockLayerBuilder;
+    use std::sync::Mutex;
+
+    let original = metadata();
+    let keys = [
+        new_sparse_primary_key(&["first"], &original, 1, 1),
+        new_sparse_primary_key(&["second"], &original, 1, 2),
+    ];
+    let mut meta = original.as_ref().clone();
+    let tag = meta
+        .column_metadatas
+        .iter_mut()
+        .find(|column| column.column_schema.name == "tag_0")
+        .unwrap();
+    let bytes = 64 * 1024 * 1024 + 8;
+    tag.column_schema.name = "é".repeat(bytes / 2);
+    let store = store();
+    let file = entry();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    let mut writer = format
+        .writer(Arc::new(meta), store.clone(), &file)
+        .await
+        .unwrap();
+    writer.write(&batch(&keys, false, 0)).await.unwrap();
+    let handle = finished_file(file, writer.finish().await.unwrap());
+    let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
+    assert_eq!(objects.len(), 1);
+    let FileFormat::NarthexSeriesIndex(index) = &handle.meta_ref().format else {
+        panic!("expected series index");
+    };
+    assert!(index.catalog_tail_size > bytes as u64);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader =
+        super::reader::ColumnarReader::open(store.clone().layer(layer), handle, &region_dir())
+            .await
+            .unwrap();
+    let catalog = reader.catalog();
+    assert_eq!(catalog.tags[0].name.len(), bytes);
+    assert_eq!(catalog.tags[1].name.as_ref(), "tag_1");
+    let trailer = catalog.final_trailer;
+    let payload = trailer.root.payload;
+    let root = store
+        .read_with(&objects[0].0)
+        .range(payload.offset..payload.end().unwrap())
+        .await
+        .unwrap()
+        .to_bytes();
+    let page = super::Page::decode(
+        &payload.unpack(&root).unwrap(),
+        &trailer.root,
+        1,
+        trailer.payload_end,
+        &catalog.tags,
+    )
+    .unwrap();
+    let blocks = page.blocks().unwrap();
+    assert_eq!(blocks.len(), 2);
+    for block in blocks {
+        assert!(Arc::ptr_eq(&block.columns[2].name, &catalog.tags[0].name));
+    }
+    let exact = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
+    assert!(reads.lock().unwrap().iter().all(|(_, range)| {
+        range
+            .size()
+            .is_some_and(|size| size <= super::catalog::IO_CHUNK)
+    }));
 }

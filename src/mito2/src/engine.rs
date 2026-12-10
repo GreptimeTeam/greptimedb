@@ -179,8 +179,8 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegionRef, RegionMetadataLoader, RegionRoleState};
-use crate::request::{RegionEditRequest, WorkerRequest};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -560,6 +560,18 @@ impl MitoEngine {
             .map(|region| region.region_statistic())
     }
 
+    /// Refreshes each live region's heartbeat sample while the caller is running.
+    /// Returns false if the refresh was interrupted.
+    pub fn refresh_region_storage_stats_while(&self, running: impl Fn() -> bool) -> bool {
+        for region in self.inner.workers.region_weak_refs() {
+            if !running() {
+                return false;
+            }
+            MitoRegion::refresh_storage_stats(&region);
+        }
+        running()
+    }
+
     /// Returns primary key encoding of the region.
     pub fn get_primary_key_encoding(&self, region_id: RegionId) -> Option<PrimaryKeyEncoding> {
         self.find_region(region_id)
@@ -615,6 +627,44 @@ impl MitoEngine {
     /// Other region editing intention will result in an "invalid request" error.
     /// Also note that if a region is to be edited directly, we MUST not write data to it thereafter.
     pub async fn edit_region(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
+        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true })
+            .await
+    }
+
+    /// Publishes newly written, region-local SSTs and counts their Parquet bytes as write load.
+    /// The region remains writable. The worker assigns the files a new sequence and clears
+    /// caller-supplied dedup trust. Newly visible files do not inherit sequence provenance
+    /// from the caller. Already-visible files retain their sequence and metadata. Retrying a batch
+    /// containing only visible files leaves the manifest and write-load counter unchanged.
+    ///
+    /// A stale routing version returns `PartitionExprVersionMismatch` with status
+    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
+    pub async fn ingest_ssts(
+        &self,
+        region_id: RegionId,
+        files: Vec<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let edit = RegionEdit {
+            files_to_add: files,
+            ..Default::default()
+        };
+        self.edit_region_with_kind(
+            region_id,
+            edit,
+            RegionEditKind::Ingest {
+                partition_expr_version,
+            },
+        )
+        .await
+    }
+
+    async fn edit_region_with_kind(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        kind: RegionEditKind,
+    ) -> Result<()> {
         let _timer = HANDLE_REQUEST_ELAPSED
             .with_label_values(&["edit_region"])
             .start_timer();
@@ -628,7 +678,9 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let request = WorkerRequest::EditRegion(RegionEditRequest::new(region_id, edit, true, tx));
+        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        request.kind = kind;
+        let request = WorkerRequest::EditRegion(request);
         self.inner
             .workers
             .submit_to_worker(region_id, request)
@@ -1975,6 +2027,11 @@ impl RegionEngine for MitoEngine {
         self.get_region_statistic(region_id)
     }
 
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        self.find_region(region_id)
+            .map(|region| region.heartbeat_statistic())
+    }
+
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<(), BoxedError> {
         self.inner
             .set_region_role(region_id, role)
@@ -2024,6 +2081,19 @@ impl RegionEngine for MitoEngine {
         };
         self.inner.notify_if_can_no_longer_replay(&region, previous);
         Ok(true)
+    }
+
+    async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .workers
+            .submit_to_worker(
+                region_id,
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender },
+            )
+            .await
+            .map_err(BoxedError::new)?;
+        receiver.await.context(RecvSnafu).map_err(BoxedError::new)
     }
 
     async fn set_region_role_state_gracefully(

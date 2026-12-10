@@ -522,11 +522,11 @@ impl Block {
         let rows = c.u32()?;
         let count = c.u32()? as usize;
         require(
-            min <= max && valid_rows(rows as usize, manifest.fields.len()),
+            min <= max && valid_rows(rows as usize, manifest.schema.fields.len()),
             "invalid sample block bounds/count",
         )?;
         require(
-            count >= 3 && count <= manifest.fields.len() + 3 && count <= c.remaining() / 36,
+            count >= 3 && count <= manifest.schema.fields.len() + 3 && count <= c.remaining() / 36,
             "invalid sample column count",
         )?;
         let mut columns = Vec::with_capacity(count);
@@ -543,7 +543,7 @@ impl Block {
                     role == index as u32 + 1
                         && column_id
                             == if index == 0 {
-                                manifest.timestamp.column_id
+                                manifest.schema.timestamp.column_id
                             } else {
                                 0
                             }
@@ -555,7 +555,7 @@ impl Block {
                     role == 4 && nulls < rows,
                     "invalid sample field role/null count",
                 )?;
-                let position = manifest.fields[next_field..]
+                let position = manifest.schema.fields[next_field..]
                     .iter()
                     .position(|f| f.column_id == column_id)
                     .ok_or_else(|| invalid("unknown or unordered sample field"))?
@@ -564,7 +564,7 @@ impl Block {
                 // A known value encoding must be the one its field's type is stored with, so a
                 // chunk is never decoded as another kind of value.
                 if known_encoding {
-                    let field_encoding = manifest.fields[position].encoding()?;
+                    let field_encoding = manifest.schema.fields[position].encoding()?;
                     require(
                         payload.encoding == field_encoding
                             || (payload.encoding == SHUFFLED_FLOAT64_ENCODING

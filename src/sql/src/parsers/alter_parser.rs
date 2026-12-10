@@ -903,6 +903,52 @@ mod tests {
     }
 
     #[test]
+    fn test_add_column_after_roundtrips_column_name() {
+        for (after, expected, rendered) in [
+            ("prev", "prev", r#"AFTER prev"#),
+            ("null", "null", r#"AFTER null"#),
+            ("select", "select", r#"AFTER select"#),
+            ("interval", "interval", r#"AFTER interval"#),
+            ("time", "time", r#"AFTER time"#),
+            (r#""Prev.Col""#, "Prev.Col", r#"AFTER "Prev.Col""#),
+            (r#""A""B""#, "A\"B", r#"AFTER "A""B""#),
+            (r#""A""""B""#, "A\"\"B", r#"AFTER "A""""B""#),
+            (r#""A""""""B""#, "A\"\"\"B", r#"AFTER "A""""""B""#),
+        ] {
+            let parse = |sql: &str| {
+                ParserContext::create_with_dialect(
+                    sql,
+                    &GreptimeDbDialect {},
+                    ParseOptions::default(),
+                )
+                .unwrap()
+                .pop()
+                .unwrap()
+            };
+            let Statement::AlterTable(alter) =
+                parse(&format!("ALTER TABLE t ADD COLUMN c INT AFTER {after}"))
+            else {
+                unreachable!()
+            };
+            assert!(
+                alter.to_string().ends_with(rendered),
+                "expected suffix {rendered}, got: {alter}"
+            );
+
+            let Statement::AlterTable(reparsed) = parse(&alter.to_string()) else {
+                unreachable!()
+            };
+            let AlterTableOperation::AddColumns { add_columns } = reparsed.alter_operation() else {
+                unreachable!()
+            };
+            let Some(AddColumnLocation::After { column_name }) = &add_columns[0].location else {
+                panic!("expected AFTER location, got: {reparsed}");
+            };
+            assert_eq!(expected, column_name.as_str());
+        }
+    }
+
+    #[test]
     fn test_add_column_rejects_unsupported_attributes() {
         for definition in [
             "payload STRING FULLTEXT INDEX",

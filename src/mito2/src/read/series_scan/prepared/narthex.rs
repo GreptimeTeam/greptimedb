@@ -45,7 +45,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
-use crate::sst::file::{FileFormat, WindowSequence};
+use crate::sst::file::WindowSequence;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
@@ -118,10 +118,9 @@ pub(crate) async fn open_sources(
     let mut windows = BTreeMap::new();
     let mut unavailable = BTreeSet::new();
     for file in &context.input.narthex_series_indexes {
-        let FileFormat::NarthexSeriesIndex(index) = &file.meta_ref().format else {
+        let Some(window) = file.meta_ref().series_window() else {
             continue;
         };
-        let window = index.window;
         if file.region_id() != context.input.region_metadata().region_id
             || !indices
                 .iter()

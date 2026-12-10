@@ -78,7 +78,7 @@ pub(super) fn input_columns(
         .fields()
         .iter()
         .skip(2)
-        .take(3 + manifest.fields.len())
+        .take(3 + manifest.schema.fields.len())
         .cloned()
         .collect::<Vec<_>>();
     let arrays = fields

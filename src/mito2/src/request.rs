@@ -890,6 +890,12 @@ pub(crate) enum WorkerRequest {
         sender: Sender<SetRegionRoleStateResponse>,
     },
 
+    /// Finalizes a promotion by a Leader lease without changing the role.
+    FinalizeLeasePromotion {
+        region_id: RegionId,
+        sender: Sender<()>,
+    },
+
     /// Stops admitting compactions and reports when the active cycle ends.
     PauseCompaction {
         region_id: RegionId,
@@ -1607,8 +1613,9 @@ impl Waiters {
 }
 
 /// Transient execution semantics; this is never serialized into the manifest.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionEditKind {
+    Ingest { partition_expr_version: u64 },
     Import { external: bool },
 }
 

@@ -31,11 +31,11 @@ use crate::data::schema_export::append_schema_ddl;
 use crate::data::storage_export::{
     AzblobBackend, FsBackend, GcsBackend, OssBackend, S3Backend, StorageExport, StorageType,
 };
-use crate::data::{COPY_PATH_PLACEHOLDER, collect_schema_job_results, default_database};
-use crate::database::{DatabaseClient, parse_proxy_opts};
-use crate::error::{
-    EmptyResultSnafu, Error, OpenDalSnafu, OutputDirNotSetSnafu, Result, SchemaNotFoundSnafu,
+use crate::data::{
+    COPY_PATH_PLACEHOLDER, collect_schema_job_results, default_database, select_schema,
 };
+use crate::database::{DatabaseClient, parse_proxy_opts};
+use crate::error::{EmptyResultSnafu, Error, OpenDalSnafu, OutputDirNotSetSnafu, Result};
 use crate::{Tool, database};
 
 type TableReference = (String, String, String);
@@ -219,14 +219,8 @@ impl Export {
         };
 
         // Check if the schema exists
-        db_names
-            .into_iter()
-            .find(|db_name| db_name.to_lowercase() == schema.to_lowercase())
-            .map(|name| vec![name])
-            .context(SchemaNotFoundSnafu {
-                catalog: &self.catalog,
-                schema,
-            })
+        let name = select_schema(&self.catalog, schema, &db_names)?;
+        Ok(vec![name.clone()])
     }
 
     /// Iterate over all db names.

@@ -32,7 +32,7 @@ use datafusion::functions_aggregate::min_max::{max, min};
 use datafusion::functions_nested::expr_fn::make_array;
 use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{ExprSchema, JoinType, ScalarValue, TableReference};
+use datafusion_common::{Column, ExprSchema, JoinType, ScalarValue, TableReference};
 use datafusion_expr::expr::{Exists, NullTreatment, ScalarFunction};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
@@ -2767,6 +2767,45 @@ fn remote_dyn_filter_producer_ids_do_not_collide_between_subquery_and_outer_plan
     collect_merge_scan_remote_dyn_filter_producer_ids(&rewritten, &mut producer_ids);
 
     assert_eq!(producer_ids.len(), 2);
+}
+
+/// A subquery whose root is an extension is wrapped in a projection over the extension's columns,
+/// each named as the extension names it: `col` would re-parse a stored name as identifier text.
+#[test]
+fn subquery_over_an_extension_projects_its_mixed_case_field() {
+    let test_table = TestTable::table_with_name(0, "t".to_string());
+    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+        DfTableProviderAdapter::new(test_table),
+    )));
+    let inner = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        .unwrap()
+        .project(vec![col("pk1").alias("Tag"), col("pk2").alias("tag")])
+        .unwrap()
+        .build()
+        .unwrap();
+    let subquery = Subquery {
+        subquery: Arc::new(MergeScanLogicalPlan::new(inner, false).into_logical_plan()),
+        outer_ref_columns: Default::default(),
+        spans: Default::default(),
+    };
+
+    let rewritten = DistPlannerAnalyzer::handle_subquery(subquery).unwrap();
+
+    let LogicalPlan::Projection(projection) = rewritten.subquery.as_ref() else {
+        panic!(
+            "the extension root is projected over: {}",
+            rewritten.subquery
+        );
+    };
+    assert_eq!(
+        projection.expr,
+        vec![
+            Expr::Column(Column::from_name("Tag")),
+            Expr::Column(Column::from_name("tag")),
+        ],
+        "the projection references the two fields it wraps: {}",
+        rewritten.subquery
+    );
 }
 
 #[test]
