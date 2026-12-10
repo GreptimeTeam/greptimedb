@@ -27,6 +27,7 @@ use common_cache::paged::{PageFetchStats, PagedCache};
 use crate::cache::columnar::MetadataPart;
 use crate::metrics;
 use crate::sst::file::RegionFileId;
+use crate::sst::parquet::helper::MERGE_GAP;
 
 /// Default byte blocks, independent of the Parquet format's encoded data-page boundaries.
 pub(crate) const PAGE_SIZE: u64 = 64 * 1024;
@@ -144,8 +145,9 @@ impl ParquetPageCache {
         Ok(result)
     }
 
-    /// Reads ranges from resident blocks and the rest through `reader`, without
-    /// inserting blocks. Returns the outputs and the requested bytes served from blocks.
+    /// Reads ranges from resident blocks and the rest through `reader`, which must
+    /// merge ranges within [MERGE_GAP]. Returns the outputs and the requested bytes
+    /// served from resident blocks.
     pub(crate) async fn read_resident<R: RangeReader + ?Sized>(
         &self,
         file: RegionFileId,
@@ -154,7 +156,7 @@ impl ParquetPageCache {
     ) -> Result<(Vec<Bytes>, u64), Arc<io::Error>> {
         let (output, cached) = self
             .cache
-            .read_resident(&PageFile::Parquet(file), ranges, reader)
+            .read_resident(&PageFile::Parquet(file), ranges, reader, MERGE_GAP as u64)
             .await?;
         metrics::cache_page_resident_read_metrics(ranges, cached);
         Ok((output, cached))

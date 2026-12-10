@@ -223,23 +223,26 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
     }
 
     /// Serves `ranges` from resident pages and reads the rest of each range through
-    /// `reader`, in input order. Never loads, inserts, or reports lookups, so callers
-    /// that read content once (compaction inputs) do not displace other entries.
-    /// Returns the outputs and the requested bytes served from resident pages.
+    /// `reader`, in input order, without loading or inserting pages or reporting lookups.
+    ///
+    /// `merge_gap` must be the gap within which `reader` merges ranges into one read.
+    /// Resident bytes inside such a merged read are read again anyway, so they are read
+    /// through `reader` instead of copied from the cache. Returns the outputs and the
+    /// requested bytes served from resident pages.
     pub async fn read_resident<R: RangeReader + ?Sized>(
         &self,
         file: &K,
         ranges: &[Range<u64>],
         reader: &R,
+        merge_gap: u64,
     ) -> Result<(Vec<Bytes>, u64), Arc<io::Error>> {
         let page_size = NonZeroU64::new(self.page_size).ok_or_else(invalid_request)?;
         // The file size is unknown here. Pages past EOF are never resident, and the
         // resident final page is shorter than `page_size`.
         let layout = PageLayout::new(page_size, u64::MAX);
         let mut resident = BTreeMap::new();
-        let mut pieces = Vec::with_capacity(ranges.len());
-        let mut missing: Vec<Range<u64>> = Vec::new();
-        let mut cached_bytes = 0;
+        // Pieces of each range in order: resident bytes or a span to read.
+        let mut pieces: Vec<Vec<(Range<u64>, Option<Bytes>)>> = Vec::with_capacity(ranges.len());
         for range in ranges {
             let mut range_pieces = Vec::new();
             for id in layout.page_ids(range.clone()).map_err(Arc::new)? {
@@ -259,31 +262,66 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
                     .request_slice(id, range.clone())
                     .map_err(Arc::new)?
                     .ok_or_else(invalid_request)?;
-                match page {
-                    Some(page) => {
-                        if slice.end > page.len() {
-                            return Err(invalid_request());
-                        }
-                        cached_bytes += slice.len() as u64;
-                        range_pieces.push(Piece::Resident(page.slice(slice)));
+                let page_start = id * page_size.get();
+                let span = page_start + slice.start as u64..page_start + slice.end as u64;
+                let bytes = match page {
+                    Some(page) if slice.end > page.len() => return Err(invalid_request()),
+                    Some(page) => Some(page.slice(slice)),
+                    None => None,
+                };
+                range_pieces.push((span, bytes));
+            }
+            pieces.push(range_pieces);
+        }
+
+        // Spans the reader reads once it merges the missing spans.
+        let mut merged: Vec<Range<u64>> = pieces
+            .iter()
+            .flatten()
+            .filter(|(_, bytes)| bytes.is_none())
+            .map(|(span, _)| span.clone())
+            .collect();
+        merged.sort_unstable_by_key(|span| span.start);
+        merged.dedup_by(|next, prev| {
+            if next.start <= prev.end.saturating_add(merge_gap) {
+                prev.end = prev.end.max(next.end);
+                true
+            } else {
+                false
+            }
+        });
+        let read_anyway = |span: &Range<u64>| {
+            let i = merged.partition_point(|read| read.start <= span.start);
+            i > 0 && span.end <= merged[i - 1].end
+        };
+
+        let mut cached_bytes = 0;
+        let mut missing: Vec<Range<u64>> = Vec::new();
+        let mut plans = Vec::with_capacity(pieces.len());
+        for range_pieces in pieces {
+            let mut plan = Vec::with_capacity(range_pieces.len());
+            for (span, bytes) in range_pieces {
+                match bytes {
+                    Some(bytes) if !read_anyway(&span) => {
+                        cached_bytes += bytes.len() as u64;
+                        plan.push(Piece::Resident(bytes));
                     }
-                    None => {
-                        let page_start = id * page_size.get();
-                        let gap = page_start + slice.start as u64..page_start + slice.end as u64;
-                        // Consecutive missing pages of a range are read as one range.
-                        if let Some(Piece::Missing(index)) = range_pieces.last()
-                            && missing[*index].end == gap.start
+                    _ => {
+                        // Consecutive spans to read in a range are read as one range.
+                        if let Some(Piece::Missing(index)) = plan.last()
+                            && missing[*index].end == span.start
                         {
-                            missing[*index].end = gap.end;
+                            missing[*index].end = span.end;
                         } else {
-                            range_pieces.push(Piece::Missing(missing.len()));
-                            missing.push(gap);
+                            plan.push(Piece::Missing(missing.len()));
+                            missing.push(span);
                         }
                     }
                 }
             }
-            pieces.push(range_pieces);
+            plans.push(plan);
         }
+
         let mut read = if missing.is_empty() {
             Vec::new()
         } else {
@@ -298,15 +336,17 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             return Err(invalid_request());
         }
         let mut output = Vec::with_capacity(ranges.len());
-        for range_pieces in pieces {
-            output.push(match range_pieces.as_slice() {
+        for (range, plan) in ranges.iter().zip(plans) {
+            output.push(match plan.as_slice() {
                 [] => Bytes::new(),
                 [Piece::Resident(bytes)] => bytes.clone(),
-                // Each gap belongs to exactly one range.
+                // Each span to read belongs to exactly one range.
                 [Piece::Missing(index)] => std::mem::take(&mut read[*index]),
                 _ => {
-                    let mut assembled = BytesMut::new();
-                    for piece in &range_pieces {
+                    let len =
+                        usize::try_from(range.end - range.start).map_err(|_| invalid_request())?;
+                    let mut assembled = BytesMut::with_capacity(len);
+                    for piece in &plan {
                         match piece {
                             Piece::Resident(bytes) => assembled.extend_from_slice(bytes),
                             Piece::Missing(index) => assembled.extend_from_slice(&read[*index]),
@@ -513,7 +553,7 @@ struct CachedPage {
 /// Part of a range served by [`PagedCache::read_resident`].
 enum Piece {
     Resident(Bytes),
-    /// Index of a gap read through the reader.
+    /// Index of a span read through the reader.
     Missing(usize),
 }
 

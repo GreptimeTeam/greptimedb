@@ -560,7 +560,7 @@ async fn test_read_resident_reads_gaps_without_caching() {
         .unwrap();
     let reader = Reader::default();
     let (values, cached) = cache
-        .read_resident(&1, &[2..10, 5..6, 0..2, 8..8], &reader)
+        .read_resident(&1, &[2..10, 5..6, 0..2, 8..8], &reader, 0)
         .await
         .unwrap();
     assert_eq!(
@@ -581,12 +581,23 @@ async fn test_read_resident_reads_gaps_without_caching() {
     // Adjacent missing pages of one range are read as one range.
     let reader = Reader::default();
     let (values, cached) = cache
-        .read_resident(&2, std::slice::from_ref(&(1..10)), &reader)
+        .read_resident(&2, std::slice::from_ref(&(1..10)), &reader, 0)
         .await
         .unwrap();
     assert_eq!(values, [Bytes::from((1..10).collect::<Vec<u8>>())]);
     assert_eq!(cached, 0);
     assert_eq!(*reader.batches.lock().unwrap(), vec![vec![1..10]]);
+
+    // A reader merging reads 4 bytes apart reads the resident page between two
+    // missing ones anyway, so it is read through instead of counted as cached.
+    let reader = Reader::default();
+    let (values, cached) = cache
+        .read_resident(&1, std::slice::from_ref(&(0..10)), &reader, 4)
+        .await
+        .unwrap();
+    assert_eq!(values, [Bytes::from((0..10).collect::<Vec<u8>>())]);
+    assert_eq!(cached, 0);
+    assert_eq!(*reader.batches.lock().unwrap(), vec![vec![0..10]]);
 
     assert_eq!(observation.loaded.load(Ordering::Relaxed), 1);
     for (file, page) in [(1, 0), (1, 2), (2, 0)] {
