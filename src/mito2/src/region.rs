@@ -58,10 +58,9 @@ use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
-    InvalidPartitionExprSnafu, InvalidRequestSnafu, PartitionExprVersionMismatchSnafu,
-    RegionBusySnafu, RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu,
-    RegionStateSnafu, RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu,
-    UpdateManifestSnafu,
+    InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
+    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -2765,13 +2764,7 @@ impl ManifestContext {
         check_state: impl FnOnce(RegionRoleState, RegionId) -> Result<()>,
     ) -> Result<ManifestVersion> {
         let manager = self.manifest_manager.write().await;
-        let manifest = if is_staging {
-            manager
-                .staging_manifest()
-                .unwrap_or_else(|| manager.manifest())
-        } else {
-            manager.manifest()
-        };
+        let manifest = manager.manifest();
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.
         check_state(self.state.load(), manifest.metadata.region_id)?;
@@ -2788,20 +2781,6 @@ impl ManifestContext {
             let RegionMetaAction::Edit(edit) = &action else {
                 continue;
             };
-
-            // A live series index UUID identifies one physical owner in this region.
-            for index in &edit.series_indexes_to_add {
-                ensure!(
-                    manifest
-                        .series_indexes
-                        .get(&index.file_id)
-                        .is_none_or(|existing| existing.region_id == index.region_id),
-                    InvalidRequestSnafu {
-                        region_id: manifest.metadata.region_id,
-                        reason: "Series index UUID already belongs to another region",
-                    }
-                );
-            }
 
             // Checks whether the region is truncated.
             let Some(truncated_entry_id) = manifest.truncated_entry_id else {

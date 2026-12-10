@@ -92,6 +92,15 @@ impl SstVersion {
             let file = file.into();
             indexes
                 .entry(file.file_id)
+                .and_modify(|current| {
+                    if current.file_id() != file.file_id() {
+                        // Reimport can move the UUID to another physical owner. Existing
+                        // readers keep their old handle and its lifetime.
+                        *current = FileHandle::new(file.clone(), purger.clone());
+                    } else if current.meta_ref() != file.as_ref() {
+                        *current = current.with_updated_index(file.clone());
+                    }
+                })
                 .or_insert_with(|| FileHandle::new(file, purger.clone()));
         }
     }

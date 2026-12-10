@@ -707,7 +707,7 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
 #[tokio::test]
 async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: bool) {
     use crate::manifest::action::RegionEdit;
-    use crate::sst::file::{FileFormat, RegionFileId};
+    use crate::sst::file::FileFormat;
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
     use crate::test_util::{flush_region, reopen_region};
     use datatypes::value::Value;
@@ -942,28 +942,31 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
     }
     if !remap && !fail_copy {
         let index = before.series_indexes.values().next().unwrap();
-        let error = engine
-            .edit_region(
-                target,
-                RegionEdit {
-                    series_indexes_to_add: vec![index.as_ref().clone()],
-                    series_indexes_to_remove: vec![RegionFileId::new(target, index.file_id)],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .output_msg()
-                .contains("Series index UUID already belongs to another region")
-        );
-        let manifest = destination.manifest_ctx.manifest().await;
-        assert_eq!(manifest.manifest_version, after.manifest_version);
-        assert_eq!(manifest.series_indexes[&index.file_id].region_id, target);
+        let copy = &after.series_indexes[&index.file_id];
+        let pinned = destination.version();
+        // Reimport the source-owned object, then restore the copy before dropping the source.
+        for (incoming, previous) in [(index, copy), (copy, index)] {
+            engine
+                .edit_region(
+                    target,
+                    RegionEdit {
+                        series_indexes_to_add: vec![incoming.as_ref().clone()],
+                        series_indexes_to_remove: vec![previous.file_id()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let manifest = destination.manifest_ctx.manifest().await;
+            assert_eq!(manifest.series_indexes[&index.file_id], *incoming);
+            assert_eq!(
+                destination.version().ssts.series_indexes()[&index.file_id].file_id(),
+                incoming.file_id()
+            );
+        }
         assert_eq!(
-            destination.version().ssts.series_indexes()[&index.file_id].region_id(),
-            target
+            pinned.ssts.series_indexes()[&index.file_id].file_id(),
+            copy.file_id()
         );
     }
     let physical_owner = if remap { source } else { target };
