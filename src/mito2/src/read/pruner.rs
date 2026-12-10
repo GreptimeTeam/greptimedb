@@ -110,8 +110,16 @@ impl PartitionPruner {
     /// range of its index. Indices that are built out of scan order get no read ahead.
     /// A file's later row groups are read ahead by
     /// [build_flat_file_range_scan_stream](crate::read::scan_util::build_flat_file_range_scan_stream).
-    pub(crate) fn with_read_ahead(mut self) -> Self {
-        self.read_ahead = Some(Mutex::new(ReadAhead::default()));
+    ///
+    /// `adaptive` is false when indices are built ahead of reading them, as sequential
+    /// scans build all files of a range at once; reaching an index then says nothing
+    /// about storage waits, so the distance stays at one index.
+    pub(crate) fn with_read_ahead(mut self, adaptive: bool) -> Self {
+        self.read_ahead = Some(Mutex::new(if adaptive {
+            ReadAhead::default()
+        } else {
+            ReadAhead::fixed()
+        }));
         self
     }
 

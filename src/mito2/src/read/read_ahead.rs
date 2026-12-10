@@ -57,6 +57,8 @@ pub(crate) struct ReadAhead {
     bytes: u64,
     /// Number of row groups to keep ahead, in `1..=MAX_ROW_GROUPS`.
     distance: usize,
+    /// Whether `distance` adapts to storage waits.
+    adaptive: bool,
     /// Drive the reads. Dropping the read-ahead aborts them; a read handed to a
     /// reader continues there.
     reads: JoinSet<()>,
@@ -68,12 +70,20 @@ impl Default for ReadAhead {
             ahead: VecDeque::new(),
             bytes: 0,
             distance: 1,
+            adaptive: true,
             reads: JoinSet::new(),
         }
     }
 }
 
 impl ReadAhead {
+    /// A read-ahead that keeps one row group ahead.
+    pub(crate) fn fixed() -> Self {
+        let mut read_ahead = Self::default();
+        read_ahead.adaptive = false;
+        read_ahead
+    }
+
     /// Takes the read of row group `key`, which the scan reaches now, drops the reads
     /// of row groups before it, and adapts the distance.
     pub(crate) fn take(&mut self, key: u64) -> Option<PrefetchedRanges> {
@@ -85,11 +95,13 @@ impl ReadAhead {
             let len = read.len();
             self.bytes -= len;
             if front == key {
-                self.distance = if read.is_ready() {
-                    (self.distance - 1).max(1)
-                } else {
-                    (self.distance * 2).min(MAX_ROW_GROUPS)
-                };
+                if self.adaptive {
+                    self.distance = if read.is_ready() {
+                        (self.distance - 1).max(1)
+                    } else {
+                        (self.distance * 2).min(MAX_ROW_GROUPS)
+                    };
+                }
                 taken = Some(read);
             } else {
                 READ_AHEAD_BYTES.with_label_values(&["unused"]).inc_by(len);
@@ -121,12 +133,6 @@ impl ReadAhead {
         self.ahead.push_back((key, read));
         self.bytes += len;
         true
-    }
-
-    /// Waits for all started reads.
-    #[cfg(test)]
-    pub(crate) async fn wait(&mut self) {
-        while self.reads.join_next().await.is_some() {}
     }
 }
 

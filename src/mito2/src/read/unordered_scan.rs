@@ -274,7 +274,7 @@ impl UnorderedScan {
         pruner.add_partition_ranges(&part_ranges);
         let mut partition_pruner = PartitionPruner::new(pruner, &part_ranges);
         if read_ahead_enabled(&stream_ctx.input) {
-            partition_pruner = partition_pruner.with_read_ahead();
+            partition_pruner = partition_pruner.with_read_ahead(true);
         }
         let partition_pruner = Arc::new(partition_pruner);
 

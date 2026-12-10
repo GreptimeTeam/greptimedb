@@ -1669,6 +1669,7 @@ mod tests {
     async fn test_read_ahead_hands_the_reader_its_first_fetch() {
         use crate::read::range::FileRangeBuilder;
         use crate::read::read_ahead::ReadAhead;
+        use crate::sst::parquet::file_range::FileRange;
         use crate::sst::parquet::row_group::ParquetFetchMetrics;
 
         let mut env = TestEnv::new().await;
@@ -1733,21 +1734,37 @@ mod tests {
         let mut read_ahead = ReadAhead::default();
         assert!(read_ahead.try_read(2, &ranges[2]));
         assert!(!read_ahead.try_read(3, &ranges[3]));
-        read_ahead.wait().await;
 
         // The row group read ahead reads nothing more from storage; the others do.
-        for (i, range) in ranges.iter().enumerate() {
-            let prefetched = if i == 2 { read_ahead.take(2) } else { None };
+        async fn read(
+            range: &FileRange,
+            prefetched: Option<crate::sst::parquet::push_decoder::PrefetchedRanges>,
+        ) -> (Vec<RecordBatch>, usize) {
             let fetch_metrics = ParquetFetchMetrics::default();
             let mut reader = range
                 .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
                 .await
                 .unwrap()
                 .unwrap();
-            while reader.next_batch().await.unwrap().is_some() {}
-            let data = fetch_metrics.data.lock().unwrap();
-            assert_eq!(data.pages_to_fetch_store == 0, i == 2, "row group {i}");
+            let mut batches = Vec::new();
+            while let Some(batch) = reader.next_batch().await.unwrap() {
+                batches.push(batch);
+            }
+            let store_pages = fetch_metrics.data.lock().unwrap().pages_to_fetch_store;
+            (batches, store_pages)
         }
+        for (i, range) in ranges.iter().enumerate() {
+            let prefetched = if i == 2 { read_ahead.take(2) } else { None };
+            let (_, store_pages) = read(range, prefetched).await;
+            assert_eq!(store_pages == 0, i == 2, "row group {i}");
+        }
+
+        // Bytes read ahead for another row group are not used.
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(2, &ranges[2]));
+        let (batches, store_pages) = read(&ranges[3], read_ahead.take(2)).await;
+        assert!(store_pages > 0);
+        assert_eq!(batches, read(&ranges[3], None).await.0);
     }
 
     #[tokio::test]

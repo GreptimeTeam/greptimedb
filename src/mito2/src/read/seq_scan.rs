@@ -538,7 +538,7 @@ impl SeqScan {
         pruner.add_partition_ranges(&partition_ranges);
         let mut partition_pruner = PartitionPruner::new(pruner, &partition_ranges);
         if read_ahead_across_ranges(&stream_ctx) {
-            partition_pruner = partition_pruner.with_read_ahead();
+            partition_pruner = partition_pruner.with_read_ahead(false);
         }
         let partition_pruner = Arc::new(partition_pruner);
 
@@ -809,8 +809,6 @@ pub(crate) fn compaction_input_channel_size() -> usize {
     compute_parallel_channel_size(DEFAULT_READ_BATCH_SIZE)
 }
 
-/// Builds flat sources for the partition range and push them to the `sources` vector.
-/// Returns the estimated rows per batch after splitting if splitting is applied, or `None`.
 /// Returns whether a sequential scan reads row groups ahead across the partition
 /// ranges of a partition. Not when the range result cache may serve a range, whose
 /// row groups would be read for nothing.
@@ -818,6 +816,8 @@ fn read_ahead_across_ranges(stream_ctx: &StreamContext) -> bool {
     read_ahead_enabled(&stream_ctx.input) && !may_cache_range_results(stream_ctx)
 }
 
+/// Builds flat sources for the partition range and push them to the `sources` vector.
+/// Returns the estimated rows per batch after splitting if splitting is applied, or `None`.
 pub(crate) async fn build_flat_sources(
     stream_ctx: &Arc<StreamContext>,
     part_range: &PartitionRange,

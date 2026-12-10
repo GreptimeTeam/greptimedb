@@ -1891,7 +1891,8 @@ impl RowGroupReaderBuilder {
                 refined_selection,
                 self.projection.mask.clone(),
                 build_ctx.fetch_metrics,
-                None,
+                // Read ahead for the full projection when the prefilter read no column.
+                build_ctx.prefetched,
             )
             .await?;
         self.make_projected_stream(stream)
@@ -1955,7 +1956,17 @@ impl RowGroupReaderBuilder {
             None,
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
-        Some(PrefetchedRanges::new(fetcher, ranges))
+        // Bytes read ahead count against the scan memory limit; skip reading ahead
+        // rather than fail the scan when the limit is reached.
+        let reservation = match &self.memory_tracker {
+            Some(tracker) => Some(
+                tracker
+                    .reserve(usize::try_from(PrefetchedRanges::len_of(&ranges)).ok()?)
+                    .ok()?,
+            ),
+            None => None,
+        };
+        Some(PrefetchedRanges::new(fetcher, ranges, reservation))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.

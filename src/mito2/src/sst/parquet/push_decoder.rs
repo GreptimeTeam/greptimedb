@@ -24,7 +24,7 @@ use common_base::range_read::{Metadata, RangeReader};
 use tokio::sync::OnceCell;
 
 use bytes::Bytes;
-use common_recordbatch::QueryMemoryTracker;
+use common_recordbatch::{QueryMemoryReservation, QueryMemoryTracker};
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
@@ -220,11 +220,17 @@ impl SstParquetRangeFetcher {
 pub(crate) struct PrefetchedRanges {
     ranges: Arc<[Range<u64>]>,
     bytes: Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>,
+    /// Scan memory held until every clone, and so the bytes, is dropped.
+    _reservation: Option<Arc<QueryMemoryReservation>>,
 }
 
 impl PrefetchedRanges {
     /// Prepares a read of `ranges` through `fetcher`. Nothing is read until a clone is polled.
-    pub(crate) fn new(fetcher: SstParquetRangeFetcher, ranges: Vec<Range<u64>>) -> Self {
+    pub(crate) fn new(
+        fetcher: SstParquetRangeFetcher,
+        ranges: Vec<Range<u64>>,
+        reservation: Option<QueryMemoryReservation>,
+    ) -> Self {
         let ranges: Arc<[Range<u64>]> = ranges.into();
         let to_fetch = ranges.clone();
         let bytes = async move {
@@ -239,15 +245,21 @@ impl PrefetchedRanges {
         }
         .boxed()
         .shared();
-        Self { ranges, bytes }
+        Self {
+            ranges,
+            bytes,
+            _reservation: reservation.map(Arc::new),
+        }
+    }
+
+    /// Total length of `ranges`.
+    pub(crate) fn len_of(ranges: &[Range<u64>]) -> u64 {
+        ranges.iter().map(|range| range.end - range.start).sum()
     }
 
     /// Total length of the ranges.
     pub(crate) fn len(&self) -> u64 {
-        self.ranges
-            .iter()
-            .map(|range| range.end - range.start)
-            .sum()
+        Self::len_of(&self.ranges)
     }
 
     /// Returns true if the read has finished.
