@@ -426,7 +426,11 @@ impl ScanRegion {
     /// Unordered scan.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn unordered_scan(self) -> Result<UnorderedScan> {
-        let input = self.scan_input().await?;
+        let mut input = self.scan_input().await?;
+        // An unordered scan only runs on append-only regions without a row selector,
+        // and it neither merges nor dedups rows, so only a sequence filter reads
+        // the stored row sequences.
+        input.uniform_file_sequence = input.sequence_range.is_none();
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
         READ_SST_COUNT.observe(input.num_files() as f64);
@@ -1039,6 +1043,8 @@ pub struct ScanInput {
     pub(crate) sequence_range: Option<SequenceRange>,
     /// Whether this scan is for compaction.
     pub(crate) compaction: bool,
+    /// Whether SST rows may carry their file's sequence instead of the stored `__sequence`.
+    pub(crate) uniform_file_sequence: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
     /// Values below 2 decode inputs on the merging task.
     pub(crate) compaction_read_parallelism: usize,
@@ -1115,6 +1121,7 @@ impl ScanInput {
             snapshot_sequence: self.snapshot_sequence,
             sequence_range: self.sequence_range,
             compaction: self.compaction,
+            uniform_file_sequence: self.uniform_file_sequence,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
@@ -1164,6 +1171,7 @@ impl ScanInput {
                 snapshot_sequence: None,
                 sequence_range: None,
                 compaction: false,
+                uniform_file_sequence: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
@@ -1747,6 +1755,7 @@ impl ScanInput {
         let res = reader
             .expected_metadata(Some(self.mapper.metadata().clone()))
             .compaction(self.compaction)
+            .uniform_file_sequence(self.uniform_file_sequence)
             .pre_filter_mode(pre_filter_mode)
             .postpone_time_index_filter(postpone_time_index_filter)
             .decode_primary_key_values(decode_pk_values)

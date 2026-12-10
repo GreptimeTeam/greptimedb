@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fixed byte blocks shared across row groups of an immutable Parquet file.
+//! Fixed-size byte blocks of immutable Parquet files, aligned to column chunks when known.
 
 use std::io;
 use std::mem;
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
-use common_cache::paged::{PageFetchStats, PagedCache};
+use common_cache::paged::{PageArea, PageFetchStats, PagedCache};
 
 use crate::cache::columnar::MetadataPart;
 use crate::metrics;
@@ -55,10 +55,17 @@ fn parse_page_size(value: Option<&str>) -> u64 {
 pub(crate) const MAX_PAGE_SIZE: u64 = u32::MAX as u64
     - (mem::size_of::<(PageFile, u64)>() + mem::size_of::<Bytes>() + mem::size_of::<u64>()) as u64;
 
-/// Caches immutable Parquet file bytes in fixed-size blocks shared across row groups.
+/// Identifies the immutable bytes a block belongs to.
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum PageFile {
+    /// Blocks aligned to the file start.
     Parquet(RegionFileId),
+    /// Blocks aligned to the start of the column chunk `start..end`.
+    ParquetChunk {
+        file: RegionFileId,
+        start: u64,
+        end: u64,
+    },
     Narthex {
         part: MetadataPart,
         start: u64,
@@ -119,10 +126,15 @@ impl ParquetPageCache {
 
     /// Fetches ranges in input order, sharing missing blocks and returning [`PageFetchStats`].
     /// The reader must address the immutable file identified by `file`.
+    ///
+    /// `chunks` are the file's column chunk byte ranges, sorted and disjoint. A range
+    /// inside a chunk uses blocks aligned to that chunk, so its first and last blocks
+    /// never read a neighbouring column; other ranges use blocks aligned to the file.
     pub(crate) async fn fetch<R: RangeReader + ?Sized>(
         &self,
         file: RegionFileId,
         file_size: u64,
+        chunks: &[Range<u64>],
         ranges: &[Range<u64>],
         reader: &R,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
@@ -136,10 +148,47 @@ impl ParquetPageCache {
                 ),
             )));
         }
-        let result = self
-            .cache
-            .fetch(PageFile::Parquet(file), file_size, ranges, reader)
-            .await?;
+        if chunks
+            .iter()
+            .any(|chunk| chunk.start > chunk.end || chunk.end > file_size)
+            || chunks.windows(2).any(|pair| pair[0].end > pair[1].start)
+        {
+            return Err(Arc::new(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Parquet column chunks must be sorted, disjoint and within the file",
+            )));
+        }
+        let mut areas = vec![PageArea {
+            key: PageFile::Parquet(file),
+            offset: 0,
+            size: file_size,
+        }];
+        let mut chunk_areas = vec![None; chunks.len()];
+        let mut requests = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let index = chunks.partition_point(|chunk| chunk.start <= range.start);
+            let area = match index.checked_sub(1) {
+                Some(chunk_index) if !range.is_empty() && range.end <= chunks[chunk_index].end => {
+                    *chunk_areas[chunk_index].get_or_insert_with(|| {
+                        let chunk = &chunks[chunk_index];
+                        areas.push(PageArea {
+                            key: PageFile::ParquetChunk {
+                                file,
+                                start: chunk.start,
+                                end: chunk.end,
+                            },
+                            offset: chunk.start,
+                            size: chunk.end - chunk.start,
+                        });
+                        areas.len() - 1
+                    })
+                }
+                _ => 0,
+            };
+            let offset = areas[area].offset;
+            requests.push((area, range.start - offset..range.end - offset));
+        }
+        let result = self.cache.fetch_areas(&areas, &requests, reader).await?;
         metrics::cache_page_fetch_metrics("page", &result.1);
         Ok(result)
     }
@@ -175,6 +224,22 @@ impl ParquetPageCache {
     pub(crate) async fn contains(&self, file: RegionFileId, page_id: u64) -> bool {
         self.cache.contains(&PageFile::Parquet(file), page_id).await
     }
+
+    /// Checks whether block `page_id` of column chunk `chunk` is resident.
+    #[cfg(test)]
+    pub(crate) async fn contains_chunk_page(
+        &self,
+        file: RegionFileId,
+        chunk: Range<u64>,
+        page_id: u64,
+    ) -> bool {
+        let key = PageFile::ParquetChunk {
+            file,
+            start: chunk.start,
+            end: chunk.end,
+        };
+        self.cache.contains(&key, page_id).await
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +267,128 @@ mod tests {
         }
     }
 
+    /// Records each `read_vec` call as one batch of reader ranges.
+    #[derive(Default)]
+    struct BatchReader(Mutex<Vec<Vec<Range<u64>>>>);
+
+    impl BatchReader {
+        fn reads(&self) -> Vec<Range<u64>> {
+            self.0.lock().unwrap().concat()
+        }
+    }
+
+    #[async_trait]
+    impl RangeReader for BatchReader {
+        async fn metadata(&self) -> io::Result<Metadata> {
+            unreachable!("fetch already has the immutable file size")
+        }
+        async fn read(&self, range: Range<u64>) -> io::Result<Bytes> {
+            Ok(Bytes::from(range.map(|n| n as u8).collect::<Vec<_>>()))
+        }
+        async fn read_vec(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
+            self.0.lock().unwrap().push(ranges.to_vec());
+            let mut output = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                output.push(self.read(range.clone()).await?);
+            }
+            Ok(output)
+        }
+    }
+
+    fn expected(ranges: &[Range<u64>]) -> Vec<Bytes> {
+        ranges
+            .iter()
+            .map(|r| Bytes::from(r.clone().map(|n| n as u8).collect::<Vec<_>>()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn chunk_blocks_do_not_read_neighbouring_chunks() {
+        let cache = ParquetPageCache::new(1024 * 1024, PAGE_SIZE);
+        let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
+        let size = PAGE_SIZE * 4;
+        // Adjacent chunks whose boundary is not block aligned.
+        let first = 10..PAGE_SIZE + 30;
+        let second = PAGE_SIZE + 30..PAGE_SIZE * 3 + 7;
+        let chunks = [first.clone(), second.clone()];
+        let reader = BatchReader::default();
+
+        let ranges = [first.start..first.start + 4, first.end - 4..first.end];
+        let (output, stats) = cache
+            .fetch(file, size, &chunks, &ranges, &reader)
+            .await
+            .unwrap();
+        assert_eq!(output, expected(&ranges));
+        assert_eq!(
+            reader.reads(),
+            [
+                first.start..first.start + PAGE_SIZE,
+                first.start + PAGE_SIZE..first.end
+            ]
+        );
+        assert_eq!(stats.aligned_bytes, first.end - first.start);
+
+        // The second chunk's first block starts at its own first byte and is not
+        // served by the first chunk's tail block.
+        let ranges = [second.start..second.start + 4, second.end - 1..second.end];
+        let (output, stats) = cache
+            .fetch(file, size, &chunks, &ranges, &reader)
+            .await
+            .unwrap();
+        assert_eq!(output, expected(&ranges));
+        assert_eq!(stats.cache_hit, 0);
+        assert_eq!(
+            reader.reads()[2..],
+            [
+                second.start..second.start + PAGE_SIZE,
+                second.start + PAGE_SIZE..second.end
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn misses_of_several_chunks_share_one_vector_read() {
+        let cache = ParquetPageCache::new(1024 * 1024, PAGE_SIZE);
+        let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
+        let size = PAGE_SIZE * 4;
+        let chunks = [
+            100..200,
+            200..PAGE_SIZE + 300,
+            PAGE_SIZE + 300..PAGE_SIZE + 400,
+        ];
+        let reader = BatchReader::default();
+        // Out of input order, plus a range outside every chunk.
+        let ranges = [
+            PAGE_SIZE + 350..PAGE_SIZE + 360,
+            150..160,
+            PAGE_SIZE * 3 + 1..PAGE_SIZE * 3 + 2,
+            250..PAGE_SIZE + 260,
+        ];
+        let (output, stats) = cache
+            .fetch(file, size, &chunks, &ranges, &reader)
+            .await
+            .unwrap();
+        assert_eq!(output, expected(&ranges));
+        assert_eq!(
+            *reader.0.lock().unwrap(),
+            [vec![
+                100..200,
+                200..PAGE_SIZE + 200,
+                PAGE_SIZE + 200..PAGE_SIZE + 300,
+                PAGE_SIZE + 300..PAGE_SIZE + 400,
+                PAGE_SIZE * 3..PAGE_SIZE * 4,
+            ]]
+        );
+        assert_eq!(stats.cache_miss, 5);
+        let (output, stats) = cache
+            .fetch(file, size, &chunks, &ranges, &reader)
+            .await
+            .unwrap();
+        assert_eq!(output, expected(&ranges));
+        assert_eq!((stats.cache_hit, stats.cache_miss), (5, 0));
+        assert_eq!(reader.0.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn test_aligns_and_reuses_partial_overlaps_without_merging_reads() {
         let cache = ParquetPageCache::new(1024 * 1024, PAGE_SIZE);
@@ -212,6 +399,7 @@ mod tests {
             .fetch(
                 file,
                 size,
+                &[],
                 &[1..4, PAGE_SIZE - 2..PAGE_SIZE + 2, size - 3..size],
                 &reader,
             )
@@ -233,7 +421,7 @@ mod tests {
             &[0..PAGE_SIZE, PAGE_SIZE..PAGE_SIZE * 2, PAGE_SIZE * 2..size]
         );
         let (_, stats) = cache
-            .fetch(file, size, &[2..6, 4..8], &reader)
+            .fetch(file, size, &[], &[2..6, 4..8], &reader)
             .await
             .unwrap();
         assert_eq!(
@@ -252,12 +440,15 @@ mod tests {
         let reader = Reader::default();
         let ranges = [0..4, 2..6];
         let (a, b) = tokio::join!(
-            cache.fetch(first, 100, &ranges, &reader),
-            cache.fetch(first, 100, &ranges, &reader)
+            cache.fetch(first, 100, &[], &ranges, &reader),
+            cache.fetch(first, 100, &[], &ranges, &reader)
         );
         assert_eq!(a.unwrap().0, b.unwrap().0);
         assert_eq!(reader.0.lock().unwrap().len(), 1);
-        cache.fetch(second, 100, &ranges, &reader).await.unwrap();
+        cache
+            .fetch(second, 100, &[], &ranges, &reader)
+            .await
+            .unwrap();
         assert_eq!(reader.0.lock().unwrap().len(), 2);
         assert!(cache.contains(first, 0).await);
         assert!(cache.contains(second, 0).await);
@@ -315,11 +506,17 @@ mod tests {
                 .iter()
                 .map(|r| Bytes::from(r.clone().map(|n| n as u8).collect::<Vec<_>>()))
                 .collect();
-            let (actual, _) = cache.fetch(file, size, &ranges, &reader).await.unwrap();
+            let (actual, _) = cache
+                .fetch(file, size, &[], &ranges, &reader)
+                .await
+                .unwrap();
             assert_eq!(actual, expected);
             let reads = reader.0.lock().unwrap().len();
             assert!(reader.0.lock().unwrap().iter().all(|r| r.end <= size));
-            let (cached, stats) = cache.fetch(file, size, &ranges, &reader).await.unwrap();
+            let (cached, stats) = cache
+                .fetch(file, size, &[], &ranges, &reader)
+                .await
+                .unwrap();
             assert_eq!(cached, expected);
             assert_eq!(stats.cache_miss, 0);
             assert_eq!(reader.0.lock().unwrap().len(), reads);
@@ -337,7 +534,13 @@ mod tests {
         let reader = Reader::default();
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         cache
-            .fetch(file, PAGE_SIZE * 2, std::slice::from_ref(&(0..1)), &reader)
+            .fetch(
+                file,
+                PAGE_SIZE * 2,
+                &[],
+                std::slice::from_ref(&(0..1)),
+                &reader,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -378,8 +581,15 @@ mod tests {
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         let reader = Reader::default();
         let ranges = [0..4, 4..8];
-        let expected = cache.fetch(file, 100, &ranges, &reader).await.unwrap().0;
-        retained.fetch(file, 100, &ranges, &reader).await.unwrap();
+        let expected = cache
+            .fetch(file, 100, &[], &ranges, &reader)
+            .await
+            .unwrap()
+            .0;
+        retained
+            .fetch(file, 100, &[], &ranges, &reader)
+            .await
+            .unwrap();
         cache.cache.run_pending_tasks().await;
         retained.cache.run_pending_tasks().await;
         assert!(retained.contains(file, 0).await);
@@ -391,7 +601,7 @@ mod tests {
         .await
         .unwrap();
         assert!(retained.contains(file, 0).await);
-        let (actual, stats) = cache.fetch(file, 100, &ranges, &reader).await.unwrap();
+        let (actual, stats) = cache.fetch(file, 100, &[], &ranges, &reader).await.unwrap();
         assert_eq!(actual, expected);
         assert_eq!(stats.cache_miss, 1);
         assert_eq!(reader.0.lock().unwrap().len(), 3);
@@ -404,7 +614,7 @@ mod tests {
             let cache = ParquetPageCache::new(1024, page_size);
             let reader = Reader::default();
             let error = cache
-                .fetch(file, 100, std::slice::from_ref(&(0..4)), &reader)
+                .fetch(file, 100, &[], std::slice::from_ref(&(0..4)), &reader)
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -418,7 +628,7 @@ mod tests {
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         let reader = Reader::default();
         let result = cache
-            .fetch(file, 100, &[0..4, 4..8], &reader)
+            .fetch(file, 100, &[], &[0..4, 4..8], &reader)
             .await
             .unwrap();
         assert_eq!(&result.0[0][..], &[0, 1, 2, 3]);

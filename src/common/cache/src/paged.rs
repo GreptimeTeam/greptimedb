@@ -164,10 +164,24 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         ranges: &[Range<u64>],
         reader: &R,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
-        self.fetch_inner(&file, file_size, ranges, |layout, missing| {
-            self.load_missing(&file, layout, file_size, missing, reader)
-        })
-        .await
+        let areas = [PageArea::whole(file, file_size)];
+        let ranges = single_area_ranges(ranges);
+        self.fetch_areas(&areas, &ranges, reader).await
+    }
+
+    /// Fetches `(area index, area-relative range)` requests in input order.
+    ///
+    /// Each area pages from its own first byte, so its pages never cover bytes
+    /// outside it. Missing pages of all areas are read through one
+    /// [`RangeReader::read_vec`] call, addressed at `area.offset + page offset`.
+    pub async fn fetch_areas<R: RangeReader + ?Sized>(
+        &self,
+        areas: &[PageArea<K>],
+        ranges: &[(usize, Range<u64>)],
+        reader: &R,
+    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
+        self.fetch_inner(areas, ranges, |missing| self.load_missing(missing, reader))
+            .await
     }
 
     /// Looks up resident pages inline and drives all missing pages as one
@@ -180,85 +194,106 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         ranges: &[Range<u64>],
         reader: Arc<R>,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
-        let file_key = &file;
-        self.fetch_inner(
-            file_key,
-            file_size,
-            ranges,
-            move |layout, missing| async move {
-                let cache = self.clone();
-                let key = file_key.clone();
-                let worker_reader = reader.clone();
-                let ids = missing.clone();
-                if let Some(result) = pool
-                    .run(async move {
-                        cache
-                            .load_missing(&key, layout, file_size, ids, &*worker_reader)
-                            .await
-                    })
-                    .await
-                {
-                    return result;
-                }
-                // No worker can deliver this result. Read directly, without taking
-                // a Moka initializer on the query stream.
-                let spans = missing
+        let areas = [PageArea::whole(file, file_size)];
+        let ranges = single_area_ranges(ranges);
+        self.fetch_inner(&areas, &ranges, move |missing| async move {
+            let cache = self.clone();
+            let worker_reader = reader.clone();
+            let pages = missing.clone();
+            if let Some(result) = pool
+                .run(async move { cache.load_missing(pages, &*worker_reader).await })
+                .await
+            {
+                return result;
+            }
+            // No worker can deliver this result. Read directly, without taking
+            // a Moka initializer on the query stream.
+            let spans = missing
+                .iter()
+                .map(|page| page.read.clone())
+                .collect::<Vec<_>>();
+            let buffers = reader.read_vec(&spans).await?;
+            if buffers.len() != spans.len()
+                || buffers
                     .iter()
-                    .map(|id| layout.page_range(*id).ok_or_else(invalid_request))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let buffers = reader.read_vec(&spans).await?;
-                if buffers.len() != spans.len()
-                    || buffers
-                        .iter()
-                        .zip(&spans)
-                        .any(|(buf, r)| buf.len() as u64 != r.end - r.start)
-                {
-                    return Err(invalid_request());
-                }
-                let bytes = buffers.iter().map(|buf| buf.len() as u64).sum();
-                Ok((missing.into_iter().zip(buffers).collect(), bytes))
-            },
-        )
+                    .zip(&spans)
+                    .any(|(buf, r)| buf.len() as u64 != r.end - r.start)
+            {
+                return Err(invalid_request());
+            }
+            let bytes = buffers.iter().map(|buf| buf.len() as u64).sum();
+            Ok((
+                missing
+                    .into_iter()
+                    .map(|page| page.slot)
+                    .zip(buffers)
+                    .collect(),
+                bytes,
+            ))
+        })
         .await
     }
 
-    async fn fetch_inner<F: Future<Output = Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>>>>(
+    async fn fetch_inner<F: Future<Output = Result<LoadedPages, Arc<io::Error>>>>(
         &self,
-        file: &K,
-        file_size: u64,
-        ranges: &[Range<u64>],
-        load: impl FnOnce(PageLayout, Vec<u64>) -> F,
+        areas: &[PageArea<K>],
+        ranges: &[(usize, Range<u64>)],
+        load: impl FnOnce(Vec<MissingPage<K>>) -> F,
     ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
-        if ranges.iter().any(|r| r.start > r.end || r.end > file_size) {
+        if areas
+            .iter()
+            .any(|area| area.offset.checked_add(area.size).is_none())
+            || ranges.iter().any(|(area, r)| {
+                areas
+                    .get(*area)
+                    .is_none_or(|area| r.start > r.end || r.end > area.size)
+            })
+        {
             return Err(invalid_request());
         }
         let page_size = NonZeroU64::new(self.page_size).ok_or_else(invalid_request)?;
-        let layout = PageLayout::new(page_size, file_size);
+        let layouts = areas
+            .iter()
+            .map(|area| PageLayout::new(page_size, area.size))
+            .collect::<Vec<_>>();
         let mut stats = PageFetchStats::default();
-        let mut ids = BTreeSet::new();
-        for range in ranges {
+        let mut slots = BTreeSet::new();
+        let mut absolute = Vec::with_capacity(ranges.len());
+        for (area, range) in ranges {
             stats.requested_bytes = stats
                 .requested_bytes
                 .checked_add(range.end - range.start)
                 .ok_or_else(invalid_request)?;
-            ids.extend(layout.page_ids(range.clone()).map_err(Arc::new)?);
+            let ids = layouts[*area].page_ids(range.clone()).map_err(Arc::new)?;
+            slots.extend(ids.map(|id| (*area, id)));
+            let offset = areas[*area].offset;
+            absolute.push(offset + range.start..offset + range.end);
         }
-        stats.unique_requested_bytes = unique_requested_bytes(ranges);
+        stats.unique_requested_bytes = unique_requested_bytes(&absolute);
         let mut pages = BTreeMap::new();
         let mut missing = Vec::new();
-        for id in ids {
-            let range = layout.page_range(id).ok_or_else(invalid_request)?;
+        for (index, id) in slots {
+            let area = &areas[index];
+            let range = layouts[index].page_range(id).ok_or_else(invalid_request)?;
             stats.aligned_bytes += range.end - range.start;
-            if let Some(page) = self.cache.get(&(file.clone(), id)).await {
-                check_file_size(&page, file_size)?;
-                pages.insert(id, page.bytes.clone());
+            let key = (area.key.clone(), id);
+            if let Some(page) = self.cache.get(&key).await {
+                check_file_size(&page, area.size)?;
+                pages.insert((index, id), page.bytes.clone());
             } else {
-                missing.push(id);
+                missing.push(MissingPage {
+                    slot: (index, id),
+                    key,
+                    read: area.offset + range.start..area.offset + range.end,
+                    size: area.size,
+                });
             }
         }
-        for range in ranges {
+        missing.sort_unstable_by_key(|page| page.read.start);
+        for (area, range) in ranges {
+            let layout = &layouts[*area];
             for id in layout.page_ids(range.clone()).map_err(Arc::new)? {
-                if pages.contains_key(&id) {
+                if pages.contains_key(&(*area, id)) {
                     let slice = layout
                         .request_slice(id, range.clone())
                         .map_err(Arc::new)?
@@ -275,23 +310,24 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             misses: stats.cache_miss,
         });
         if !missing.is_empty() {
-            let (loaded, bytes) = load(layout, missing).await?;
+            let (loaded, bytes) = load(missing).await?;
             pages.extend(loaded);
             stats.loaded_bytes = bytes;
         }
         let mut output = Vec::with_capacity(ranges.len());
-        for range in ranges {
+        for (area, range) in ranges {
             if range.is_empty() {
                 output.push(Bytes::new());
                 continue;
             }
+            let layout = &layouts[*area];
             let ids = layout.page_ids(range.clone()).map_err(Arc::new)?;
             if ids.end - ids.start == 1 {
                 let slice = layout
                     .request_slice(ids.start, range.clone())
                     .map_err(Arc::new)?
                     .ok_or_else(invalid_request)?;
-                let page = pages.get(&ids.start).ok_or_else(invalid_request)?;
+                let page = pages.get(&(*area, ids.start)).ok_or_else(invalid_request)?;
                 if slice.end > page.len() {
                     return Err(invalid_request());
                 }
@@ -305,7 +341,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
                     .request_slice(id, range.clone())
                     .map_err(Arc::new)?
                     .ok_or_else(invalid_request)?;
-                let page = pages.get(&id).ok_or_else(invalid_request)?;
+                let page = pages.get(&(*area, id)).ok_or_else(invalid_request)?;
                 if slice.end > page.len() {
                     return Err(invalid_request());
                 }
@@ -321,18 +357,15 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
 
     async fn load_missing<R: RangeReader + ?Sized>(
         &self,
-        file: &K,
-        layout: PageLayout,
-        file_size: u64,
-        missing: Vec<u64>,
+        missing: Vec<MissingPage<K>>,
         reader: &R,
-    ) -> Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>> {
+    ) -> Result<LoadedPages, Arc<io::Error>> {
         let mut pages = Vec::with_capacity(missing.len());
         let mut loaded_bytes = 0;
         let loads = |requests: batch::BatchSender<_, _>| {
-            missing.into_iter().map(move |id| {
-                self.load_page((file.clone(), id), layout, file_size, requests.clone())
-            })
+            missing
+                .into_iter()
+                .map(move |page| self.load_page(page, requests.clone()))
         };
         batch::load(
             loads,
@@ -372,32 +405,35 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
 
     async fn load_page(
         &self,
-        key: (K, u64),
-        layout: PageLayout,
-        file_size: u64,
+        page: MissingPage<K>,
         requests: batch::BatchSender<Range<u64>, Result<Bytes, Arc<io::Error>>>,
-    ) -> Result<(u64, Bytes), Arc<io::Error>> {
-        let range = layout.page_range(key.1).ok_or_else(invalid_request)?;
-        let page = self
+    ) -> Result<((usize, u64), Bytes), Arc<io::Error>> {
+        let MissingPage {
+            slot,
+            key,
+            read,
+            size,
+        } = page;
+        let cached = self
             .cache
             .try_get_with(&key, async {
                 let bytes = requests
-                    .request(range.clone())
+                    .request(read.clone())
                     .await
                     .ok_or_else(|| io::Error::other("Page read batch cancelled"))?
                     .map_err(|error: Arc<io::Error>| io::Error::new(error.kind(), error))?;
-                if bytes.len() as u64 != range.end - range.start {
+                if bytes.len() as u64 != read.end - read.start {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "Invalid page response length",
                     ));
                 }
                 // Detach readers' shared backing buffers from cache accounting.
-                Ok(self.create_cached_page(file_size, Bytes::copy_from_slice(&bytes)))
+                Ok(self.create_cached_page(size, Bytes::copy_from_slice(&bytes)))
             })
             .await?;
-        check_file_size(&page, file_size)?;
-        Ok((key.1, page.bytes.clone()))
+        check_file_size(&cached, size)?;
+        Ok((slot, cached.bytes.clone()))
     }
 
     fn create_cached_page(&self, file_size: u64, bytes: Bytes) -> Arc<CachedPage> {
@@ -406,6 +442,43 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         });
         Arc::new(CachedPage { file_size, bytes })
     }
+}
+
+/// An immutable byte span paged independently from its own first byte.
+pub struct PageArea<K> {
+    /// Identity of the span's content; pages are cached as `(key, page id)`.
+    pub key: K,
+    /// Reader position of the span's first byte.
+    pub offset: u64,
+    /// Span length. The last page is clipped here, and cached pages of `key`
+    /// must have been loaded with the same length.
+    pub size: u64,
+}
+
+impl<K> PageArea<K> {
+    fn whole(key: K, size: u64) -> Self {
+        Self {
+            key,
+            offset: 0,
+            size,
+        }
+    }
+}
+
+/// A page this fetch must load: its output slot, cache key, reader range and area size.
+#[derive(Clone)]
+struct MissingPage<K> {
+    slot: (usize, u64),
+    key: (K, u64),
+    read: Range<u64>,
+    size: u64,
+}
+
+/// Loaded pages by `(area index, page id)` and the bytes read for them.
+type LoadedPages = (Vec<((usize, u64), Bytes)>, u64);
+
+fn single_area_ranges(ranges: &[Range<u64>]) -> Vec<(usize, Range<u64>)> {
+    ranges.iter().map(|range| (0, range.clone())).collect()
 }
 
 struct CachedPage {

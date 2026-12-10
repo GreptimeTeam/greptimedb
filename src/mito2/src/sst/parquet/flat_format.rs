@@ -185,9 +185,9 @@ pub(crate) fn field_column_start(metadata: &RegionMetadata, num_columns: usize) 
     num_columns - FIXED_POS_COLUMN_NUM - field_column_count
 }
 
-// TODO(yingwen): Add an option to skip reading internal columns if the region is
-// append only and doesn't use sparse encoding (We need to check the table id under
-// sparse encoding).
+// TODO(yingwen): Add an option to skip reading `__primary_key` and `__op_type` if the
+// region is append only and doesn't use sparse encoding (We need to check the table id
+// under sparse encoding). Unordered scans already skip `__sequence`.
 /// Helper for reading the flat SST format with projection.
 ///
 /// Physical Parquet projections describe stored columns and drive pruning and

@@ -33,6 +33,7 @@ use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection};
 use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
+use parquet::file::metadata::RowGroupMetaData;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 
 use crate::cache::CacheStrategy;
@@ -62,6 +63,8 @@ pub struct SstParquetRangeFetcher {
     /// Immutable SST size, resolved once when no manifest hint is available.
     file_size: OnceCell<u64>,
     file_size_hint: u64,
+    /// Byte ranges of the row group's column chunks, sorted by offset.
+    column_chunks: Vec<Range<u64>>,
     /// Optional metrics for tracking fetch operations.
     fetch_metrics: Option<ParquetFetchMetrics>,
     /// Shared quota for decoding this fetcher's row group.
@@ -84,6 +87,7 @@ impl SstParquetRangeFetcher {
             cache_strategy,
             file_size: OnceCell::new(),
             file_size_hint: 0,
+            column_chunks: Vec::new(),
             fetch_metrics,
             memory_tracker: None,
         }
@@ -92,6 +96,25 @@ impl SstParquetRangeFetcher {
     /// Sets the shared quota for this decoder's projected row group.
     pub(crate) fn with_memory_tracker(mut self, tracker: Option<QueryMemoryTracker>) -> Self {
         self.memory_tracker = tracker;
+        self
+    }
+
+    /// Aligns page cache blocks of ranges inside `row_group`'s column chunks to the chunks.
+    pub(crate) fn with_row_group_chunks(mut self, row_group: &RowGroupMetaData) -> Self {
+        let mut chunks = row_group
+            .columns()
+            .iter()
+            .map(|column| {
+                let (start, len) = column.byte_range();
+                start..start.saturating_add(len)
+            })
+            .collect::<Vec<_>>();
+        chunks.sort_unstable_by_key(|chunk| chunk.start);
+        // Chunk alignment only saves bytes; files from other writers whose chunk
+        // ranges overlap keep file-aligned blocks.
+        if chunks.windows(2).all(|pair| pair[0].end <= pair[1].start) {
+            self.column_chunks = chunks;
+        }
         self
     }
 
@@ -161,7 +184,13 @@ impl SstParquetRangeFetcher {
         let output = if let Some(cache) = self.cache_strategy.parquet_page_cache() {
             let size = self.resolve_file_size(ranges).await?;
             let (output, stats) = cache
-                .fetch(self.region_file_id, size, ranges, &reader)
+                .fetch(
+                    self.region_file_id,
+                    size,
+                    &self.column_chunks,
+                    ranges,
+                    &reader,
+                )
                 .await
                 .map_err(|error| {
                     if let Some(source) = crate::cache::find_shared_page_source::<Error>(&error) {
@@ -317,12 +346,19 @@ pub fn build_sst_parquet_record_batch_stream(
     row_group_idx: usize,
     row_selection: Option<RowSelection>,
     projection: ProjectionMask,
-    fetcher: SstParquetRangeFetcher,
+    mut fetcher: SstParquetRangeFetcher,
     file_path: String,
     batch_size: usize,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    let row_group = arrow_metadata
+        .metadata()
+        .row_groups()
+        .get(row_group_idx)
+        .context(UnexpectedSnafu {
+            reason: "Parquet row group index out of range",
+        })?;
+    fetcher = fetcher.with_row_group_chunks(row_group);
     let uncompressed_bytes = if fetcher.memory_tracker.is_some() {
-        let row_group = arrow_metadata.metadata().row_group(row_group_idx);
         row_group
             .columns()
             .iter()
@@ -453,6 +489,9 @@ mod tests {
                 },
                 None,
             )
+            // Column-chunk pages do not record the file size, so serving the
+            // deleted object from cache needs the manifest size.
+            .with_file_size(file_size)
             .with_memory_tracker(Some(tracker.clone()));
             build_sst_parquet_record_batch_stream(
                 metadata.clone(),

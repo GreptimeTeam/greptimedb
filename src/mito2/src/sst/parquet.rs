@@ -626,7 +626,9 @@ mod tests {
     use crate::sst::index::fulltext_index::applier::builder::FulltextIndexApplierBuilder;
     use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
     use crate::sst::index::{IndexBuildType, Indexer, IndexerBuilder, IndexerBuilderImpl};
-    use crate::sst::parquet::flat_format::{FlatWriteFormat, time_index_column_index};
+    use crate::sst::parquet::flat_format::{
+        FlatWriteFormat, replace_sequence_column, time_index_column_index,
+    };
     use crate::sst::parquet::metadata::{MetadataLoader, extract_primary_key_range};
     use crate::sst::parquet::reader::{ParquetReader, ParquetReaderBuilder, ReaderMetrics};
     use crate::sst::parquet::row_selection::RowGroupSelection;
@@ -965,6 +967,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_uniform_file_sequence_skips_stored_sequence() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_meta = FileMeta {
+            sequence: std::num::NonZeroU64::new(42),
+            ..sst_file_handle(0, 1000).meta_ref().clone()
+        };
+        let handle = FileHandle::new(file_meta, Arc::new(NoopFilePurger));
+        let metadata = Arc::new(sst_region_metadata());
+        let source = new_flat_source_from_record_batches(vec![
+            new_record_batch_with_custom_sequence(&["a", "d"], 0, 60, 7),
+            new_record_batch_with_custom_sequence(&["b", "f"], 0, 40, 9),
+        ]);
+        let write_opts = WriteOptions {
+            row_group_size: 50,
+            ..Default::default()
+        };
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            FixedPathProvider {
+                region_file_id: handle.file_id(),
+            },
+            &mut metrics,
+        )
+        .await;
+        writer
+            .write_all_flat(source, None, &write_opts)
+            .await
+            .unwrap();
+
+        let read = |uniform: bool, compaction: bool| {
+            let builder = ParquetReaderBuilder::new(
+                FILE_DIR.to_string(),
+                PathType::Bare,
+                handle.clone(),
+                object_store.clone(),
+            )
+            .uniform_file_sequence(uniform)
+            .compaction(compaction);
+            async move {
+                let (context, selection) = builder
+                    .build_reader_input(&mut ReaderMetrics::default())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let builder = context.reader_builder();
+                let schema = builder.parquet_metadata().file_metadata().schema_descr();
+                let reads_sequence = builder
+                    .projection_mask()
+                    .leaf_included(schema.num_columns() - 2);
+                let mut reader = ParquetReader::new(Arc::new(context), selection)
+                    .await
+                    .unwrap();
+                let mut batches = Vec::new();
+                while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                    batches.push(batch);
+                }
+                (reads_sequence, batches)
+            }
+        };
+
+        let (reads_sequence, stored) = read(false, false).await;
+        assert!(reads_sequence);
+        let (reads_sequence, uniform) = read(true, false).await;
+        assert!(!reads_sequence);
+        assert_eq!(stored.len(), uniform.len());
+        for (stored, uniform) in stored.iter().zip(&uniform) {
+            assert_eq!(uniform, &replace_sequence_column(stored, 42).unwrap());
+        }
+        // Compaction keeps the stored row sequences.
+        let (reads_sequence, compacted) = read(true, true).await;
+        assert!(reads_sequence);
+        assert_eq!(compacted, stored);
+    }
+
+    #[tokio::test]
     async fn test_read_with_cache() {
         let mut env = TestEnv::new().await;
         let object_store = env.init_object_store_manager();
@@ -1040,21 +1122,25 @@ mod tests {
             ranges
         };
 
-        // Every byte block touched by the four row groups is retained. Blocks
-        // are shared across row groups, while file identity remains isolated.
+        // Every block of the column chunks the four row groups read is retained,
+        // paged from each chunk's first byte, while file identity remains isolated.
         let pages = cache.parquet_page_cache().unwrap();
+        let page_size = crate::cache::parquet_page::PAGE_SIZE;
         for i in 0..4 {
             for range in get_ranges(i) {
-                for page in range.start / crate::cache::parquet_page::PAGE_SIZE
-                    ..=(range.end - 1) / crate::cache::parquet_page::PAGE_SIZE
-                {
-                    assert!(pages.contains(handle.file_id(), page).await);
+                for page in 0..(range.end - range.start).div_ceil(page_size) {
+                    assert!(
+                        pages
+                            .contains_chunk_page(handle.file_id(), range.clone(), page)
+                            .await
+                    );
                 }
             }
         }
         let other =
             crate::sst::file::RegionFileId::new(handle.file_id().region_id(), FileId::random());
-        assert!(!pages.contains(other, 0).await);
+        let first = get_ranges(0).remove(0);
+        assert!(!pages.contains_chunk_page(other, first, 0).await);
     }
 
     #[tokio::test]

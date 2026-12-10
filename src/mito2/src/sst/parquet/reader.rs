@@ -31,8 +31,8 @@ use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{Expr, Volatility};
-use datatypes::arrow::array::ArrayRef;
-use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
+use datatypes::arrow::array::{ArrayRef, UInt64Array};
+use datatypes::arrow::datatypes::{Field, FieldRef, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::extension::json::{Json2ExtensionType, is_json2_extension_type};
@@ -45,11 +45,13 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowS
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
+use parquet::schema::types::SchemaDescriptor;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
-use store_api::storage::{ColumnId, FileId};
+use store_api::storage::consts::SEQUENCE_COLUMN_NAME;
+use store_api::storage::{ColumnId, FileId, SequenceNumber};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
@@ -58,8 +60,8 @@ use crate::cache::{
     prepare_sst_meta,
 };
 use crate::error::{
-    ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result, SerializePartitionExprSnafu,
-    UnexpectedSnafu,
+    NewRecordBatchSnafu, ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result,
+    SerializePartitionExprSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
 use crate::read::prune::FlatPruneReader;
@@ -77,7 +79,9 @@ use crate::sst::index::inverted_index::applier::{
 use crate::sst::parquet::file_range::{
     FileRangeContext, FileRangeContextRef, PartitionFilterContext, PreFilterMode, RangeBase,
 };
-use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
+use crate::sst::parquet::flat_format::{
+    FlatReadFormat, primary_key_column_index, sequence_column_index,
+};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
 use crate::sst::parquet::metadata::MetadataLoader;
@@ -212,6 +216,8 @@ pub struct ParquetReaderBuilder {
     expected_metadata: Option<RegionMetadataRef>,
     /// Whether this reader is for compaction.
     compaction: bool,
+    /// Whether rows may carry the file's sequence instead of the stored `__sequence`.
+    uniform_file_sequence: bool,
     /// Mode to pre-filter columns.
     pre_filter_mode: PreFilterMode,
     /// Whether to run the reduced-column predicate prefilter pass.
@@ -257,6 +263,7 @@ impl ParquetReaderBuilder {
             fulltext_index_appliers: [None, None],
             expected_metadata: None,
             compaction: false,
+            uniform_file_sequence: false,
             pre_filter_mode: PreFilterMode::All,
             enable_predicate_prefilter: true,
             postpone_time_index_filter: false,
@@ -345,6 +352,13 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub fn compaction(mut self, compaction: bool) -> Self {
         self.compaction = compaction;
+        self
+    }
+
+    /// Lets rows carry the file's sequence, so the reader can skip the stored `__sequence`.
+    #[must_use]
+    pub(crate) fn uniform_file_sequence(mut self, uniform: bool) -> Self {
+        self.uniform_file_sequence = uniform;
         self
     }
 
@@ -520,8 +534,16 @@ impl ParquetReaderBuilder {
 
         // Computes the projection mask.
         let parquet_read_cols = read_format.parquet_read_columns();
-        let projection_plan =
+        let mut projection_plan =
             build_projection_plan(parquet_read_cols, parquet_schema_desc, &file_schema)?;
+        let mut uniform_sequence = None;
+        if self.uniform_file_sequence
+            && !self.compaction
+            && let Some(sequence) = file_meta.sequence
+            && exclude_sequence_leaf(&mut projection_plan.mask, parquet_schema_desc)
+        {
+            uniform_sequence = Some(sequence.get());
+        }
         let has_nested_projection = parquet_read_cols.has_nested();
         let selection = self
             .row_groups_to_read(&read_format, &parquet_meta, &mut metrics.filter_metrics)
@@ -614,6 +636,9 @@ impl ParquetReaderBuilder {
         let arrow_metadata =
             ArrowReaderMetadata::try_new(parquet_meta.clone(), arrow_reader_options)
                 .context(ReadDataPartSnafu)?;
+        let uniform_sequence = uniform_sequence
+            .map(|sequence| UniformSequence::new(arrow_metadata.schema(), sequence))
+            .transpose()?;
 
         let json2_rewrite_targets = self
             .json2_rewrite_targets
@@ -651,6 +676,7 @@ impl ParquetReaderBuilder {
             cache_strategy: self.cache_strategy.clone(),
             prefilter_builder: filter_plan.prefilter_builder,
             batch_size: self.batch_size,
+            uniform_sequence,
         };
 
         let partition_filter = self.build_partition_filter(&read_format, &prune_schema)?;
@@ -1791,6 +1817,77 @@ pub(crate) struct RowGroupReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Set when `projection` skips the stored `__sequence` column.
+    uniform_sequence: Option<UniformSequence>,
+}
+
+/// The `__sequence` column inserted into batches decoded without it, so they keep
+/// the layout of a full projection.
+#[derive(Clone)]
+struct UniformSequence {
+    field: FieldRef,
+    sequence: SequenceNumber,
+}
+
+impl UniformSequence {
+    fn new(schema: &SchemaRef, sequence: SequenceNumber) -> Result<Self> {
+        let field = schema
+            .fields()
+            .get(sequence_column_index(schema.fields().len()))
+            .filter(|field| field.name() == SEQUENCE_COLUMN_NAME)
+            .context(UnexpectedSnafu {
+                reason: "SST schema has no sequence column at the internal column position",
+            })?;
+        Ok(Self {
+            field: field.clone(),
+            sequence,
+        })
+    }
+
+    /// Inserts the column before `__op_type`, the last column of a decoded batch.
+    fn insert(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let values: ArrayRef = Arc::new(UInt64Array::from_value(self.sequence, batch.num_rows()));
+        let index = batch
+            .num_columns()
+            .checked_sub(1)
+            .context(UnexpectedSnafu {
+                reason: "Decoded SST batch has no columns",
+            })?;
+        let schema = batch.schema();
+        let mut fields = schema.fields().to_vec();
+        fields.insert(index, self.field.clone());
+        let mut columns = batch.columns().to_vec();
+        columns.insert(index, values);
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new_with_metadata(
+                fields,
+                schema.metadata().clone(),
+            )),
+            columns,
+        )
+        .context(NewRecordBatchSnafu)
+    }
+}
+
+/// Removes the `__sequence` leaf from `mask`. Returns false, leaving `mask`
+/// unchanged, if the mask does not read it.
+fn exclude_sequence_leaf(mask: &mut ProjectionMask, schema: &SchemaDescriptor) -> bool {
+    let num_leaves = schema.num_columns();
+    if num_leaves < INTERNAL_COLUMN_NUM {
+        return false;
+    }
+    // The internal columns are the last primitive roots, so they are also the last leaves.
+    let sequence_leaf = sequence_column_index(num_leaves);
+    if !mask.leaf_included(sequence_leaf)
+        || schema.column(sequence_leaf).name() != SEQUENCE_COLUMN_NAME
+    {
+        return false;
+    }
+    *mask = ProjectionMask::leaves(
+        schema,
+        (0..num_leaves).filter(|&leaf| leaf != sequence_leaf && mask.leaf_included(leaf)),
+    );
+    true
 }
 
 /// Context passed to [RowGroupReaderBuilder::build()] carrying all information
@@ -1825,6 +1922,11 @@ impl RowGroupReaderBuilder {
 
     pub(crate) fn cache_strategy(&self) -> &CacheStrategy {
         &self.cache_strategy
+    }
+
+    #[cfg(test)]
+    pub(crate) fn projection_mask(&self) -> &ProjectionMask {
+        &self.projection.mask
     }
 
     pub(crate) fn has_predicate_prefilter(&self) -> bool {
@@ -1896,6 +1998,15 @@ impl RowGroupReaderBuilder {
         &self,
         stream: ProjectedRecordBatchStream,
     ) -> Result<ProjectedRecordBatchStream> {
+        let stream = match &self.uniform_sequence {
+            Some(sequence) => {
+                let sequence = sequence.clone();
+                stream
+                    .map(move |batch| batch.and_then(|batch| sequence.insert(batch)))
+                    .boxed()
+            }
+            None => stream,
+        };
         if !self.has_nested_projection && self.json2_rewrite_targets.is_empty() {
             return Ok(stream);
         }
@@ -3169,6 +3280,7 @@ mod tests {
                 cache_strategy,
                 prefilter_builder: filter_plan.prefilter_builder,
                 batch_size: DEFAULT_READ_BATCH_SIZE,
+                uniform_sequence: None,
             },
             metadata,
         )
