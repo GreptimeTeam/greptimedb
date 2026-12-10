@@ -512,6 +512,49 @@ mod tests {
     }
 
     #[test]
+    fn test_concurrent_single_reservations_never_overcommit() {
+        // Two reservations of 100 bytes fit, and nothing else does.
+        let budget = MemoryBudget::new(200, 0);
+        let barrier = Arc::new(Barrier::new(8));
+
+        let handles = (0..8)
+            .map(|_| {
+                let budget = budget.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    budget.reserve(100)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Successful reservations are retained until after the assertions
+        // below; dropping them as they arrive would release the bytes being
+        // asserted on.
+        let mut reserved = Vec::new();
+        let mut rejections = Vec::new();
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(guard) => reserved.push(guard),
+                Err(reason) => rejections.push(reason),
+            }
+        }
+
+        assert_eq!(reserved.len(), 2);
+        assert_eq!(rejections.len(), 6);
+        for reason in rejections {
+            assert_eq!(reason, RejectReason::FullBytes);
+        }
+
+        assert_eq!(budget.retained_bytes(), 200);
+        assert_eq!(budget.retained_records(), 0);
+
+        drop(reserved);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
     fn test_concurrent_record_slot_reservations_never_overcommit() {
         // The byte budget is far larger than what the threads can consume, so
         // the record-slot limit is the only reason a reservation may fail.
