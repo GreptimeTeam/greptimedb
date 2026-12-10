@@ -1806,6 +1806,66 @@ fn payload_decoders_share_thread_context_and_release_large_output() {
 }
 
 #[tokio::test]
+async fn compressed_mapping_pages_round_trip() {
+    use store_api::metadata::RegionMetadataBuilder;
+
+    let original = metadata();
+    let template = original.primary_key_columns().nth(2).unwrap();
+    let mut builder = RegionMetadataBuilder::from_existing(original.as_ref().clone());
+    let mut primary_key = original.primary_key.clone();
+    let suffix = "x".repeat(20 * 1024);
+    let mut expected = crate::series_index::writer::tag_columns(&original);
+    for id in 1000..1064 {
+        let mut tag = template.clone();
+        tag.column_id = id;
+        tag.column_schema.name = format!("label_{id}_{suffix}");
+        expected.push((id, Arc::from(tag.column_schema.name.as_str())));
+        builder.push_column_metadata(tag);
+        primary_key.push(id);
+    }
+    builder.primary_key(primary_key);
+    let meta = Arc::new(builder.build().unwrap());
+    let store = store();
+    let file = entry();
+    let writer = ColumnarSeriesFormat::default()
+        .writer(meta, store.clone(), &file)
+        .await
+        .unwrap();
+    let handle = finished_file(file, writer.finish().await.unwrap());
+    let reader = super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
+        .await
+        .unwrap();
+    let catalog = reader.catalog();
+    let actual: Vec<_> = catalog
+        .tags
+        .iter()
+        .map(|tag| (tag.column_id, tag.name.clone()))
+        .collect();
+    assert_eq!(actual, expected);
+
+    let trailer = catalog.final_trailer;
+    let start = trailer.catalog_start().unwrap();
+    let bytes = store
+        .read_with(&part_path(&handle, trailer.part_id))
+        .range(start..start + trailer.mapping_size)
+        .await
+        .unwrap()
+        .to_bytes();
+    let mut pages = codec::Cursor::new(&bytes);
+    let mut count = 0;
+    while pages.remaining() > 0 {
+        assert!(pages.u64().unwrap() > 1);
+        assert_eq!(pages.u64().unwrap(), Compression::Zstd as u64);
+        let stored = pages.length().unwrap();
+        let decoded = pages.length().unwrap();
+        assert!(stored < decoded);
+        pages.take(stored).unwrap();
+        count += 1;
+    }
+    assert!(count >= 2);
+}
+
+#[tokio::test]
 async fn oversized_mapping_reopens_with_bounded_reads() {
     use object_store::layers::mock::MockLayerBuilder;
     use std::sync::Mutex;

@@ -497,7 +497,7 @@ impl StatementExecutor {
             create_table_stmt(&table_ref.table_info(), schema_options, quote_style)
                 .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
-        create_stmt.if_not_exists = false;
+        create_stmt.if_not_exists = stmt.if_not_exists;
 
         let table_info = table_ref.table_info();
         let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?.and_then(
@@ -712,8 +712,8 @@ impl StatementExecutor {
 
         // Retention is enforced on the physical table only. Drop it from logical
         // creates (ingest hints, DDL exported by older versions), but keep
-        // `ttl=instant`: the inserter reads it from the logical table to forward
-        // rows to flows without persisting them.
+        // `ttl=instant`: the inserter reads it from the logical table so an
+        // instant write is discarded instead of persisted.
         let create_table_exprs = create_table_exprs
             .iter()
             .cloned()
@@ -4084,6 +4084,37 @@ WITH ('repartition.column.hint' = ' host ')",
                 .extra_options
                 .get(REPARTITION_COLUMN_HINT_KEY),
             Some(&"host".to_string())
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_create_table_info_rejects_sketch_window_on_logical_table() {
+        let key = table::requests::SketchWindow::KEY;
+        let mut expr = create_expr_from_sql(
+            "CREATE TABLE metrics (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric",
+        );
+        expr.table_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical".into());
+        create_table_info(&expr, vec![]).unwrap();
+
+        expr.table_options.insert(key.into(), "10m".into());
+        let err = create_table_info(&expr, vec![]).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::UnrecognizedTableOption {
+                source: table::error::Error::PhysicalTableOption { key: rejected, .. },
+                ..
+            } if rejected == key
+        ));
+
+        expr.table_options.remove(LOGICAL_TABLE_METADATA_KEY);
+        expr.table_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options.get(key).map(String::as_str),
+            Some("10m")
         );
     }
 

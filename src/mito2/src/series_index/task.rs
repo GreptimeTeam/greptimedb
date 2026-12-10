@@ -975,13 +975,13 @@ mod tests {
     enum BrokenIndex {
         MissingPart,
         TruncatedPart,
-        InvalidCatalog,
+        IncompatibleSchema,
     }
 
     #[rstest::rstest]
     #[case::missing_part(BrokenIndex::MissingPart)]
     #[case::truncated_part(BrokenIndex::TruncatedPart)]
-    #[case::incompatible_schema(BrokenIndex::InvalidCatalog)]
+    #[case::incompatible_schema(BrokenIndex::IncompatibleSchema)]
     #[tokio::test]
     async fn test_unreadable_merge_does_not_starve_another_window(#[case] broken: BrokenIndex) {
         let mut env = TestEnv::new().await;
@@ -1055,18 +1055,45 @@ mod tests {
             BrokenIndex::TruncatedPart => {
                 store.write(&path, saved.slice(..1)).await.unwrap();
             }
-            BrokenIndex::InvalidCatalog => {
+            BrokenIndex::IncompatibleSchema => {
+                use crate::series_index::columnar::codec::Cursor;
+                use crate::series_index::columnar::reader::ColumnarReader;
+                use crate::series_index::columnar::{SERIES_TRAILER_SIZE, Trailer};
+
                 let mut bytes = saved.to_vec();
-                *bytes.last_mut().unwrap() ^= 1;
+                let trailer_start = bytes.len() - SERIES_TRAILER_SIZE as usize;
+                let trailer = Trailer::decode(&bytes[trailer_start..], bytes.len() as u64).unwrap();
+                let mapping_start = trailer.catalog_start().unwrap() as usize;
+                let mapping_end = mapping_start + trailer.mapping_size as usize;
+                let mut page = Cursor::new(&bytes[mapping_start..mapping_end]);
+                assert_eq!(page.u64().unwrap(), 1);
+                assert_eq!(page.u64().unwrap(), 0);
+                let stored = page.u64().unwrap();
+                assert_eq!(page.u64().unwrap(), stored);
+                let id_offset = mapping_end - page.remaining();
+                let column_id = metadata.primary_key[2];
+                assert_eq!(page.varint().unwrap(), u64::from(column_id) * 2);
+                assert_eq!(mapping_end - page.remaining(), id_offset + 1);
+                let unknown_id = 63;
+                assert!(metadata.column_by_id(unknown_id).is_none());
+                bytes[id_offset] = u8::try_from(unknown_id * 2).unwrap();
                 store.write(&path, bytes).await.unwrap();
+
+                ColumnarReader::open(
+                    store.clone(),
+                    cheapest.clone(),
+                    &region.access_layer.build_region_dir(id),
+                )
+                .await
+                .unwrap();
             }
         }
         drop(version);
         flush_windows(3).await;
         let error = reconcile().await.unwrap_err();
-        if matches!(broken, BrokenIndex::InvalidCatalog) {
+        if matches!(broken, BrokenIndex::IncompatibleSchema) {
             assert!(
-                format!("{error:?}").contains("series trailer magic mismatch"),
+                format!("{error:?}").contains("series tag absent from scan schema"),
                 "{error:?}"
             );
         }

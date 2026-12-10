@@ -82,6 +82,7 @@ use crate::optimizer::promql_tsid_narrow_join::PromqlTsidNarrowJoin;
 use crate::optimizer::remove_duplicate::RemoveDuplicate;
 use crate::optimizer::scan_hint::ScanHintRule;
 use crate::optimizer::series_frame_output::SeriesFrameOutput;
+use crate::optimizer::slice_agg_cache::SliceAggCache;
 use crate::optimizer::sst_manifest_aggregate::{
     SstManifestAggregatePlanner, SstManifestAggregateRule,
 };
@@ -92,7 +93,7 @@ use crate::optimizer::type_conversion::TypeConversionRule;
 use crate::optimizer::windowed_sort::WindowedSortPhysicalRule;
 use crate::options::{
     FactorizedJoinAggOptions, NativePromqlExtension, QueryMemoryPoolPolicy,
-    QueryOptions as QueryOptionsNew,
+    QueryOptions as QueryOptionsNew, SliceAggCacheExtension,
 };
 use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use crate::promql::planner::native::native_promql_requested;
@@ -121,6 +122,7 @@ pub struct QueryEngineState {
     extension_rules: Vec<Arc<dyn ExtensionAnalyzerRule + Send + Sync>>,
     plugins: Plugins,
     experimental_native_promql: bool,
+    experimental_slice_agg_cache: bool,
     /// Whether this engine plans distributed statements.
     with_dist_planner: bool,
     /// Allocation policy of the engine's memory pool, kept so a scoped pool can
@@ -313,6 +315,9 @@ impl QueryEngineState {
         physical_optimizer
             .rules
             .push(Arc::new(GlobalTopKOverFilteredScan));
+        physical_optimizer
+            .rules
+            .push(Arc::new(SliceAggCache::new(&options)));
         // Fold complete statistics first. AggregateStatistics traverses unary
         // nodes looking for a partial aggregate and could otherwise replace
         // the wrapped COUNT using only the residual scan's statistics.
@@ -374,6 +379,7 @@ impl QueryEngineState {
             extension_rules,
             plugins,
             experimental_native_promql: options.experimental_native_promql,
+            experimental_slice_agg_cache: options.experimental_slice_agg_cache,
             with_dist_planner,
             memory_pool_policy: options.experimental_memory_pool_policy,
             scalar_functions: Arc::new(RwLock::new(HashMap::new())),
@@ -429,6 +435,18 @@ impl QueryEngineState {
             })?;
             *state.config_mut() = state.config().clone().with_target_partitions(partitions);
         }
+        let slice_agg_cache = options
+            .get("query.experimental_slice_agg_cache")
+            .map_or(self.experimental_slice_agg_cache, |enabled| {
+                enabled == "true"
+            });
+        state
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(SliceAggCacheExtension {
+                enabled: slice_agg_cache,
+            });
         if let Some(fallback) = options.get("query.allow_query_fallback") {
             state
                 .config_mut()

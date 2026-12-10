@@ -154,6 +154,22 @@ pub struct ValueCount {
     pub count: i64,
 }
 
+/// Row and distinct-timestamp counters returned by one query.
+#[derive(Debug, sqlx::FromRow)]
+pub struct RowAndDistinctCount {
+    pub count: i64,
+    pub distinct_count: i64,
+}
+
+/// Fetches both counters in one query, instead of one query per counter per table.
+pub async fn count_rows_and_distinct(db: &MySqlPool, sql: &str) -> Result<RowAndDistinctCount> {
+    // Safety: the SQL is built by fuzz validators from generated identifiers only.
+    sqlx::query_as::<_, RowAndDistinctCount>(sqlx::AssertSqlSafe(sql))
+        .fetch_one(db)
+        .await
+        .context(error::ExecuteQuerySnafu { sql })
+}
+
 pub async fn count_values(db: &MySqlPool, sql: &str) -> Result<ValueCount> {
     // Safety: the SQL is built by fuzz validators from generated identifiers only.
     sqlx::query_as::<_, ValueCount>(sqlx::AssertSqlSafe(sql))

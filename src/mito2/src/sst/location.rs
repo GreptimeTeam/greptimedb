@@ -214,10 +214,14 @@ mod tests {
         let id = FileId::random();
         let dir = narthex_samples_dir("table/region/", id);
         assert_eq!(dir, format!("table/region/{id}/"));
-        assert!(is_narthex_file_dir(&dir));
-        let path = narthex_part_path(&dir, 0, "samples");
-        assert_eq!(parse_narthex_file_id(&path), Some(id));
-        assert_eq!(parse_narthex_file_id(&dir), None);
+        let series_dir = narthex_series_index_dir("table/region/", id);
+        assert_eq!(series_dir, format!("table/region/index/{id}/"));
+        for (dir, extension) in [(&dir, "samples"), (&series_dir, "series")] {
+            assert!(is_narthex_file_dir(dir));
+            let path = narthex_part_path(dir, 0, extension);
+            assert_eq!(parse_narthex_file_id(&path), Some(id));
+            assert_eq!(parse_narthex_file_id(dir), None);
+        }
         assert_eq!(
             parse_narthex_file_id("table/region/index/part-0.series"),
             None

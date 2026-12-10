@@ -173,7 +173,7 @@ fn bench_decode_prom_request(c: &mut Criterion) {
             |b, &mode| {
                 b.iter(|| {
                     let data = data.clone();
-                    prom_request.decode(data, mode, &mut p).unwrap();
+                    prom_request.decode(data, mode, false, &mut p).unwrap();
                     prom_request.as_row_insert_requests();
                 });
             },
@@ -269,7 +269,12 @@ fn bench_prom_v1_vs_v2_decode(c: &mut Criterion) {
                     || bytes.clone(),
                     |bytes| {
                         prom_request
-                            .decode(black_box(bytes), PromValidationMode::Strict, &mut processor)
+                            .decode(
+                                black_box(bytes),
+                                PromValidationMode::Strict,
+                                false,
+                                &mut processor,
+                            )
                             .unwrap();
                         let rows = prom_request.as_row_insert_requests();
                         black_box(&rows);

@@ -59,7 +59,7 @@ use tests_fuzz::utils::{
     get_gt_fuzz_input_max_alter_actions, get_gt_fuzz_input_max_tables,
     init_greptime_connections_via_env, parse_refused_regions,
 };
-use tests_fuzz::validator::row::count_values;
+use tests_fuzz::validator::row::count_rows_and_distinct;
 use tokio::sync::{mpsc, oneshot};
 
 const BARRIER_ACK_TIMEOUT_SECS: u64 = 10;
@@ -463,36 +463,50 @@ async fn validate_rows(
     logical_tables: &BTreeMap<Ident, TableContextRef>,
     inserted_rows: &HashMap<String, u64>,
 ) -> Result<()> {
-    for table_ctx in logical_tables.values() {
+    // One SQL query per logical table returns both counters; the per-table validations run
+    // concurrently.
+    let validations = logical_tables.values().map(|table_ctx| {
         let expected = *inserted_rows.get(&table_ctx.name.to_string()).unwrap_or(&0) as usize;
-        let count_sql = format!("SELECT COUNT(1) AS count FROM {}", table_ctx.name);
-        let count = retry_with_backoff(
-            || count_values(&ctx.greptime, &count_sql),
-            VALIDATE_QUERY_MAX_ATTEMPTS,
-            VALIDATE_QUERY_INIT_BACKOFF,
-            VALIDATE_QUERY_MAX_BACKOFF,
-        )
-        .await?;
-        let distinct_count_sql = format!(
-            "SELECT COUNT(DISTINCT {}) AS count FROM {}",
+        let sql = format!(
+            "SELECT COUNT(1) AS count, COUNT(DISTINCT {}) AS distinct_count FROM {}",
             table_ctx.timestamp_column().unwrap().name,
             table_ctx.name
         );
-        let distinct_count = retry_with_backoff(
-            || count_values(&ctx.greptime, &distinct_count_sql),
-            VALIDATE_QUERY_MAX_ATTEMPTS,
-            VALIDATE_QUERY_INIT_BACKOFF,
-            VALIDATE_QUERY_MAX_BACKOFF,
-        )
-        .await?;
-        info!(
-            "Validate rows for table: {}, expected: {}, count: {}, distinct_count: {}",
-            table_ctx.name, expected, count.count as usize, distinct_count.count as usize
-        );
-        assert_eq!(count.count as usize, expected);
-
-        assert_eq!(distinct_count.count as usize, expected);
-    }
+        let table_name = table_ctx.name.to_string();
+        async move {
+            let row = retry_with_backoff(
+                || count_rows_and_distinct(&ctx.greptime, &sql),
+                VALIDATE_QUERY_MAX_ATTEMPTS,
+                VALIDATE_QUERY_INIT_BACKOFF,
+                VALIDATE_QUERY_MAX_BACKOFF,
+            )
+            .await?;
+            info!(
+                "Validate rows for table: {}, expected: {}, count: {}, distinct_count: {}",
+                table_name, expected, row.count as usize, row.distinct_count as usize
+            );
+            ensure!(
+                row.count as usize == expected,
+                error::UnexpectedSnafu {
+                    violated: format!(
+                        "table {table_name}: expected {expected} rows, got {}",
+                        row.count
+                    ),
+                }
+            );
+            ensure!(
+                row.distinct_count as usize == expected,
+                error::UnexpectedSnafu {
+                    violated: format!(
+                        "table {table_name}: expected {expected} distinct timestamps, got {}",
+                        row.distinct_count
+                    ),
+                }
+            );
+            Ok(())
+        }
+    });
+    futures::future::try_join_all(validations).await?;
     Ok(())
 }
 
@@ -536,6 +550,10 @@ async fn cleanup_tables(
     Ok(())
 }
 
+/// Probability that a repartition attempts a merge instead of a split when the table's partition
+/// definition has more than two expressions.
+const MERGE_PROBABILITY: f64 = 0.25;
+
 fn repartition_operation<R: Rng + 'static>(
     table_ctx: &TableContextRef,
     rng: &mut R,
@@ -545,8 +563,8 @@ fn repartition_operation<R: Rng + 'static>(
         return Ok(alter_table_partitions_expr(table_ctx, partition, true));
     }
 
-    let split = rng.random_bool(0.5);
-    if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || split {
+    if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || !rng.random_bool(MERGE_PROBABILITY)
+    {
         let expr = SplitPartitionExprGeneratorBuilder::default()
             .table_ctx(table_ctx.clone())
             .build()

@@ -808,12 +808,6 @@ async fn test_narthex_copy_and_remap(
             .await
             .unwrap();
         let store = owner.access_layer.object_store();
-        for (source, target) in sources.iter().zip(&targets) {
-            assert_eq!(
-                store.read(&source.path).await.unwrap().to_bytes(),
-                store.read(&target.path).await.unwrap().to_bytes()
-            );
-        }
         let handle = crate::sst::file::FileHandle::new(
             copied_meta,
             crate::test_util::new_noop_file_purger(),

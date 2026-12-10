@@ -1214,28 +1214,40 @@ fn encode_histogram(
             }
             values
         };
-        let mut by_bucket = vec![Vec::new(); bucket_values.len()];
-        for exemplar in &data_point.exemplars {
-            let value = match exemplars::value(exemplar) {
-                Ok(value) => value,
-                Err(_) => {
+        let mut by_bucket = Vec::new();
+        if !data_point.exemplars.is_empty()
+            && (!metric_ctx.store_exemplars || !metric_ctx.with_metric_engine)
+        {
+            crate::metrics::EXEMPLARS_DROPPED_TOTAL
+                .with_label_values(&["otlp"])
+                .inc_by(data_point.exemplars.len() as u64);
+        } else {
+            for exemplar in &data_point.exemplars {
+                let value = match exemplars::value(exemplar) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        crate::metrics::EXEMPLARS_DROPPED_TOTAL
+                            .with_label_values(&["otlp"])
+                            .inc();
+                        continue;
+                    }
+                };
+                let Some(bucket) = bucket_values.iter().position(|(bound, _)| {
+                    value <= *bound || (value.is_nan() && *bound == f64::INFINITY)
+                }) else {
                     crate::metrics::EXEMPLARS_DROPPED_TOTAL
                         .with_label_values(&["otlp"])
                         .inc();
                     continue;
+                };
+                if by_bucket.is_empty() {
+                    by_bucket.resize_with(bucket_values.len(), Vec::new);
                 }
-            };
-            let Some(bucket) = bucket_values.iter().position(|(bound, _)| {
-                value <= *bound || (value.is_nan() && *bound == f64::INFINITY)
-            }) else {
-                crate::metrics::EXEMPLARS_DROPPED_TOTAL
-                    .with_label_values(&["otlp"])
-                    .inc();
-                continue;
-            };
-            by_bucket[bucket].push(exemplar);
+                by_bucket[bucket].push(exemplar);
+            }
         }
-        for ((bound, value), bucket_exemplars) in bucket_values.into_iter().zip(by_bucket) {
+        let mut by_bucket = by_bucket.into_iter();
+        for (bound, value) in bucket_values {
             let mut bucket_row = bucket_table.alloc_one_row();
             write_tags_and_timestamp(
                 bucket_table,
@@ -1251,13 +1263,15 @@ fn encode_histogram(
             row_writer::write_tag(bucket_table, HISTOGRAM_LE_COLUMN, bound, &mut bucket_row)?;
             row_writer::write_f64(bucket_table, greptime_value(), value, &mut bucket_row)?;
 
-            exemplars::append(
-                exemplars,
-                bucket_exemplars,
-                &bucket_table_name,
-                bucket_table.num_rows(),
-                metric_ctx,
-            );
+            if let Some(bucket_exemplars) = by_bucket.next() {
+                exemplars::append(
+                    exemplars,
+                    bucket_exemplars,
+                    &bucket_table_name,
+                    bucket_table.num_rows(),
+                    metric_ctx,
+                );
+            }
             bucket_table.add_row(bucket_row);
         }
 
@@ -1618,6 +1632,7 @@ mod tests {
             request,
             &mut OtlpMetricCtx {
                 with_metric_engine: true,
+                store_exemplars: true,
                 ..descriptor_ctx()
             },
         )
@@ -1898,6 +1913,7 @@ mod tests {
                 }
                 let mut ctx = OtlpMetricCtx {
                     with_metric_engine: true,
+                    store_exemplars: true,
                     metric_translation_strategy: strategy,
                     promote_all_resource_attrs: true,
                     promote_scope_attrs: true,
@@ -2889,6 +2905,7 @@ mod tests {
                 metrics_request(metrics),
                 &mut OtlpMetricCtx {
                     with_metric_engine: true,
+                    store_exemplars: true,
                     ..Default::default()
                 },
             )
@@ -2904,6 +2921,13 @@ mod tests {
     fn test_histogram_exemplars_follow_emitted_buckets() {
         use otel_arrow_rust::proto::opentelemetry::metrics::v1::{Exemplar, exemplar};
         use prost::Message;
+
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_histogram_exemplars_follow_emitted_buckets",
+        ) {
+            return;
+        }
 
         for mode in ["delta", "cumulative", "empty", "stale"] {
             let mut point = HistogramDataPoint {
@@ -2964,12 +2988,31 @@ mod tests {
                 });
             let ctx = OtlpMetricCtx {
                 with_metric_engine: true,
+                store_exemplars: true,
                 ..Default::default()
             };
             let mut conversion =
                 to_grpc_insert_requests(request.clone(), &mut ctx.clone()).unwrap();
             assert_eq!(conversion.outcome.accepted_data_points, 2, "{mode}");
             assert_eq!(conversion.outcome.rejected_data_points, 1, "{mode}");
+
+            // With storage disabled, histogram exemplars are skipped once without bucketing.
+            let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["otlp"]);
+            let before = dropped.get();
+            let disabled = to_grpc_insert_requests(
+                request.clone(),
+                &mut OtlpMetricCtx {
+                    with_metric_engine: true,
+                    store_exemplars: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(disabled.outcome.accepted_data_points, 2, "{mode}");
+            assert_eq!(disabled.outcome.rejected_data_points, 1, "{mode}");
+            assert_eq!(disabled.rows, conversion.rows, "{mode}");
+            assert!(disabled.exemplars.is_empty(), "{mode}");
+            assert_eq!(dropped.get() - before, 8, "{mode}");
 
             // Exemplars must not change either the histogram or the independent gauge payload.
             for point in &mut histogram.data_points {
@@ -3051,6 +3094,7 @@ mod tests {
             }]),
             &mut OtlpMetricCtx {
                 with_metric_engine: true,
+                store_exemplars: true,
                 ..Default::default()
             },
         )
