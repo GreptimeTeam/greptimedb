@@ -2199,7 +2199,7 @@ impl ManifestContext {
             .filter(|index| {
                 ranges
                     .iter()
-                    .any(|(start, end)| index.time_range.0 >= *start && index.time_range.1 <= *end)
+                    .any(|range| overlaps(&index.time_range, range))
                     && !surviving_ranges
                         .iter()
                         .any(|range| overlaps(&index.time_range, range))

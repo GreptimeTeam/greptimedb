@@ -81,16 +81,22 @@ async fn test_partial_truncate_retires_only_unused_narthex_indexes() {
 
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
-        flush_region, reopen_region, sparse_metric_create_request, sparse_metric_put,
+        build_series_index_request, flush_region, reopen_region, sparse_metric_create_request,
+        sparse_metric_put,
     };
 
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let id = RegionId::new(1, 1);
     let mut request = sparse_metric_create_request("narthex");
-    request
-        .options
-        .insert("ttl".to_string(), "forever".to_string());
+    for (key, value) in [
+        ("ttl", "forever"),
+        ("compaction.type", "twcs"),
+        ("compaction.twcs.active_window.trigger_file_num", "100"),
+        ("compaction.twcs.inactive_window.trigger_file_num", "100"),
+    ] {
+        request.options.insert(key.to_string(), value.to_string());
+    }
     let dir = request.table_dir.clone();
     let options = request.options.clone();
     engine
@@ -98,54 +104,41 @@ async fn test_partial_truncate_retires_only_unused_narthex_indexes() {
         .await
         .unwrap();
     let region = engine.get_region(id).unwrap();
-    for (times, tag, tsid) in [
-        (&[1000][..], "expired", 7),
-        (&[3000][..], "overlap", 8),
-        (&[2000, 4000][..], "surviving", 9),
-    ] {
-        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, tsid);
-        for &time in times {
-            engine
-                .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
-                .await
-                .unwrap();
-        }
+    for (tsid, time) in [-1000, 1000, 2000, 3000, 4000].into_iter().enumerate() {
+        let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, tsid as u64);
+        engine
+            .handle_request(id, sparse_metric_put(key, time, Some(1.0)))
+            .await
+            .unwrap();
         flush_region(&engine, id, None).await;
     }
-    let before = region.manifest_ctx.manifest().await;
-    assert_eq!(before.series_indexes.len(), 3);
-    let retired = before
-        .series_indexes
-        .values()
-        .find(|index| index.time_range.0 == Timestamp::new_millisecond(1000))
-        .unwrap()
-        .file_id;
     engine
-        .handle_request(
-            id,
-            RegionRequest::Truncate(RegionTruncateRequest::ByTimeRanges {
-                time_ranges: vec![(
-                    Timestamp::new_millisecond(1000),
-                    Timestamp::new_millisecond(3000),
-                )],
-            }),
-        )
+        .handle_request(id, build_series_index_request())
         .await
         .unwrap();
-    assert_eq!(region.version().ssts.series_indexes().len(), 2);
-    assert!(
-        !region
-            .version()
-            .ssts
-            .series_indexes()
-            .contains_key(&retired)
-    );
 
-    reopen_region(&engine, id, dir, true, options).await;
-    let reopened = engine.get_region(id).unwrap().manifest_ctx.manifest().await;
-    assert_eq!(reopened.files.len(), 1);
-    assert_eq!(reopened.series_indexes.len(), 2);
-    assert!(!reopened.series_indexes.contains_key(&retired));
+    let before = region.manifest_ctx.manifest().await;
+    assert_eq!(before.files.len(), 5);
+    assert_eq!(before.series_indexes.len(), 2);
+    let timestamp = Timestamp::new_millisecond;
+    let merged = before
+        .series_indexes
+        .values()
+        .find(|index| index.time_range == (timestamp(1000), timestamp(4000)))
+        .unwrap();
+    let truncate = |start, end| {
+        RegionRequest::Truncate(RegionTruncateRequest::ByTimeRanges {
+            time_ranges: vec![(timestamp(start), timestamp(end))],
+        })
+    };
+    engine
+        .handle_request(id, truncate(-1000, 2000))
+        .await
+        .unwrap();
+
+    let current = region.version();
+    assert_eq!(current.ssts.series_indexes().len(), 1);
+    assert!(current.ssts.series_indexes().contains_key(&merged.file_id));
     let rows = RecordBatches::try_collect(
         engine
             .scan_to_stream(id, ScanRequest::default())
@@ -155,7 +148,17 @@ async fn test_partial_truncate_retires_only_unused_narthex_indexes() {
     .await
     .unwrap();
     assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
-    assert!(rows.pretty_print().unwrap().contains("surviving"));
+    drop(current);
+
+    engine
+        .handle_request(id, truncate(3000, 4000))
+        .await
+        .unwrap();
+    assert!(region.version().ssts.series_indexes().is_empty());
+    reopen_region(&engine, id, dir, true, options).await;
+    let reopened = engine.get_region(id).unwrap().manifest_ctx.manifest().await;
+    assert!(reopened.files.is_empty());
+    assert!(reopened.series_indexes.is_empty());
     engine.stop().await.unwrap();
 }
 
