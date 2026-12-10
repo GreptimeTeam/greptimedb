@@ -199,22 +199,29 @@ fn extract_incremental_aggregate(plan: &LogicalPlan) -> Result<Option<&Aggregate
     }
 }
 
+/// Supported aggregate input shape: row-level filters stacked over a single
+/// table scan, where `SubqueryAlias` is a transparent wrapper for
+/// `FROM table AS alias`.
+///
+/// A flow can legitimately stack several `Filter` layers: its own retained
+/// predicate (`EXPIRE AFTER`) and the user's `WHERE` each become one, because
+/// `AddFilterRewriter` reaches the scan first and stacks its predicate above it.
+/// Stacked row-level predicates are one conjunction over the same rows, which is
+/// what the incremental rewrite needs from its delta input.
 fn check_input_plan_shape(plan: &LogicalPlan) -> Result<(), String> {
-    let plan = peel_subquery_aliases(plan);
-    match plan {
-        // Supported aggregate input shape: optional WHERE filter over a table scan.
-        // SubqueryAlias is a transparent naming wrapper for `FROM table AS alias`.
-        LogicalPlan::TableScan(_) => Ok(()),
-        LogicalPlan::Filter(filter) => match peel_subquery_aliases(filter.input.as_ref()) {
-            LogicalPlan::TableScan(_) => Ok(()),
-            _ => Err(
-                "unsupported aggregate input plan shape in incremental aggregate rewrite"
-                    .to_string(),
-            ),
-        },
-        _ => Err(
-            "unsupported aggregate input plan shape in incremental aggregate rewrite".to_string(),
-        ),
+    let mut plan = plan;
+    loop {
+        plan = peel_subquery_aliases(plan);
+        match plan {
+            LogicalPlan::TableScan(_) => return Ok(()),
+            LogicalPlan::Filter(filter) => plan = filter.input.as_ref(),
+            _ => {
+                return Err(
+                    "unsupported aggregate input plan shape in incremental aggregate rewrite"
+                        .to_string(),
+                );
+            }
+        }
     }
 }
 
