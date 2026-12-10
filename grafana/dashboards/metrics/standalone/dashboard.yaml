@@ -1532,9 +1532,9 @@ groups:
               legendFormat: '[{{instance}}]-[{{pod}}]'
     - title: Remote Compactor
       panels:
-        - title: Datanode Dispatch Rate
+        - title: Datanode Submission Rate
           type: timeseries
-          description: Measured by the submitting Datanode. Completed CreateJob calls per second by datanode and RPC result.
+          description: Remote job submissions completed per second by each Datanode, grouped by final result. Errors include Scheduler discovery failures.
           unit: ops
           queries:
             - expr: sum by (instance, pod, result) (rate(greptime_datanode_remote_compaction_create_job_seconds_count[$__rate_interval]))
@@ -1542,9 +1542,9 @@ groups:
                 type: prometheus
                 uid: ${metrics}
               legendFormat: '{{result}} [{{instance}}]-[{{pod}}]'
-        - title: Datanode Dispatch P95
+        - title: Datanode Submission P95
           type: timeseries
-          description: Measured by the submitting Datanode. Time spent resolving the scheduler and submitting a remote job, grouped by datanode and RPC result.
+          description: Time from Scheduler discovery until the Datanode receives a job ID or a final error, including any rediscovery and retry.
           unit: s
           queries:
             - expr: histogram_quantile(0.95, sum by (instance, pod, le, result) (rate(greptime_datanode_remote_compaction_create_job_seconds_bucket[$__rate_interval])))
@@ -1554,7 +1554,7 @@ groups:
               legendFormat: '{{result}} [{{instance}}]-[{{pod}}]'
         - title: Scheduler Dispatch Results
           type: timeseries
-          description: Reported by the Scheduler host (Metasrv or Datanode). Dispatch attempts per second by scheduler pod and outcome. A successful dispatch means the Compactor accepted the job.
+          description: Dispatch attempts per second by Scheduler pod and outcome. A successful dispatch means the Compactor accepted the job.
           unit: ops
           queries:
             - expr: sum by (instance, pod, result) (rate(greptime_remote_job_scheduler_dispatch_total[$__rate_interval]))
@@ -1564,7 +1564,7 @@ groups:
               legendFormat: '{{result}} [{{instance}}]-[{{pod}}]'
         - title: Scheduler Stage P95
           type: timeseries
-          description: Reported by the Scheduler host (Metasrv or Datanode). Time to discover a live Compactor through Metasrv (find_compactor) and to submit the job to that Compactor (execute_job), by scheduler pod.
+          description: Time each Scheduler pod spends selecting a live Compactor (find_compactor) and sending it the job (execute_job).
           unit: s
           queries:
             - expr: histogram_quantile(0.95, sum by (instance, pod, stage, le) (rate(greptime_remote_job_scheduler_stage_seconds_bucket[$__rate_interval])))
@@ -1619,7 +1619,7 @@ groups:
               legendFormat: '[{{instance}}]-[{{pod}}]'
         - title: Compactor Job Stage P95
           type: timeseries
-          description: Measured by the Compactor process. Time spent opening a region, merging SSTs, and notifying the scheduler of the result. The region opens before the job enters the local execution queue.
+          description: Time each Compactor spends opening the region, merging SSTs, and reporting the result to the Datanode through Metasrv. The region opens before the job enters the local execution queue.
           unit: s
           queries:
             - expr: histogram_quantile(0.95, sum by (instance, pod, le, stage) (rate(greptime_compactor_job_stage_seconds_bucket[$__rate_interval])))
