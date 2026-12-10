@@ -1,0 +1,19 @@
+.github/workflows/tsbs.yml
+  s_4802af53681f82::t_08aa6f08d064ff 97,147,243-245,358,412-429,526-551
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c5459f9d6232dcac0e21fc6e14df3ffb3a727e0d",
+  "prompts": {},
+  "sessions": {
+    "s_4802af53681f82": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25eac-864e-7160-95f1-8bdd6024d657",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
