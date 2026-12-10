@@ -271,8 +271,6 @@ pub struct LocalGcWorker {
 pub struct ManifestOpenConfig {
     pub compress_manifest: bool,
     pub manifest_checkpoint_distance: u64,
-    pub experimental_manifest_keep_removed_file_count: usize,
-    pub experimental_manifest_keep_removed_file_ttl: Duration,
 }
 
 impl From<MitoConfig> for ManifestOpenConfig {
@@ -280,10 +278,6 @@ impl From<MitoConfig> for ManifestOpenConfig {
         Self {
             compress_manifest: mito_config.compress_manifest,
             manifest_checkpoint_distance: mito_config.manifest_checkpoint_distance,
-            experimental_manifest_keep_removed_file_count: mito_config
-                .experimental_manifest_keep_removed_file_count,
-            experimental_manifest_keep_removed_file_ttl: mito_config
-                .experimental_manifest_keep_removed_file_ttl,
         }
     }
 }

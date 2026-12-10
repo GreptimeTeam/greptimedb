@@ -2243,8 +2243,8 @@ mod tests {
         let pool = bounded_memory_pool(4096, QueryMemoryPoolPolicy::Greedy);
         let query_ctx = QueryContextBuilder::default()
             .set_extension(
-                "datafusion.optimizer.max_passes".to_string(),
-                "7".to_string(),
+                "datafusion.optimizer.filter_null_join_keys".to_string(),
+                "true".to_string(),
             )
             .memory_scope(Some(QueryMemoryScope::new("flow_a", pool.clone())))
             .build();
@@ -2277,7 +2277,13 @@ mod tests {
         assert_eq!(1024, node_pool.reserved());
         assert_eq!(1024, pool.reserved());
         // Per-query config still lands on the rebuilt state...
-        assert_eq!(7, ctx.state().config().options().optimizer.max_passes);
+        assert!(
+            ctx.state()
+                .config()
+                .options()
+                .optimizer
+                .filter_null_join_keys
+        );
         assert_eq!(
             Some(ctx.query_ctx().timezone().to_string()),
             ctx.state().config().options().execution.time_zone
@@ -2811,8 +2817,8 @@ mod tests {
         let query_ctx = Arc::new(
             QueryContextBuilder::default()
                 .set_extension(
-                    "datafusion.optimizer.max_passes".to_string(),
-                    "7".to_string(),
+                    "datafusion.optimizer.filter_null_join_keys".to_string(),
+                    "true".to_string(),
                 )
                 .build(),
         );
@@ -2828,7 +2834,13 @@ mod tests {
         // Nothing was derived, so nothing is recorded either: the query keeps
         // running on the node pool for its whole lifetime.
         assert!(ctx.query_ctx().memory_scope().is_none());
-        assert_eq!(7, ctx.state().config().options().optimizer.max_passes);
+        assert!(
+            ctx.state()
+                .config()
+                .options()
+                .optimizer
+                .filter_null_join_keys
+        );
     }
 
     #[cfg(feature = "enterprise")]
