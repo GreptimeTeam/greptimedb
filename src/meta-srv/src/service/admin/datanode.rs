@@ -527,7 +527,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_ne!(StatusCode::OK, response.status());
+        assert_eq!(StatusCode::INTERNAL_SERVER_ERROR, response.status());
+        let body = to_bytes(Body::new(response.into_body()), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("not leader"));
 
         assert!(!switches.maintenance_mode().await.unwrap());
         assert!(!switches.is_procedure_paused().await.unwrap());
