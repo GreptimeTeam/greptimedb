@@ -99,13 +99,14 @@ fn should_delete_file(
         .unwrap_or(false)
 }
 
-/// Whether the object is directly inside one of the generation's canonical directories.
-fn is_narthex_object(region_dir: &str, file_id: FileId, path: &str) -> bool {
-    let Some(parent) = location::parent_dir(path.trim_start_matches('/')) else {
-        return false;
-    };
-    parent == location::narthex_samples_dir(region_dir, file_id).trim_start_matches('/')
-        || parent == location::narthex_series_index_dir(region_dir, file_id).trim_start_matches('/')
+/// Returns the parent if the object is directly inside a canonical generation directory.
+fn narthex_object_dir<'a>(region_dir: &str, file_id: FileId, path: &'a str) -> Option<&'a str> {
+    let parent = location::parent_dir(path.trim_start_matches('/'))?;
+    let is_canonical = parent
+        == location::narthex_samples_dir(region_dir, file_id).trim_start_matches('/')
+        || parent
+            == location::narthex_series_index_dir(region_dir, file_id).trim_start_matches('/');
+    is_canonical.then_some(parent)
 }
 
 /// Whether an unknown (untracked) entry is withheld only by the young-object
@@ -133,13 +134,16 @@ fn is_deferred_unknown_file(
         )
 }
 
+/// Judged object paths grouped by generation and validated directory.
+type NarthexParts = HashMap<FileId, HashMap<String, Vec<String>>>;
+
 /// The files one GC pass judged deletable, and the narthex objects it judged.
 #[derive(Debug, Default)]
 pub struct DeletableFiles {
     /// Candidates for `delete_files`, and the source of the pass's report counts.
     pub files: Vec<RemovedFile>,
     /// The judged objects of each deletable narthex artifact. Empty in the fast mode.
-    pub narthex_parts: HashMap<FileId, Vec<String>>,
+    pub narthex_parts: NarthexParts,
     /// An unknown object was withheld by the young-object rule and needs a later
     /// pass.
     pub deferred_unknown: bool,
@@ -755,7 +759,7 @@ impl LocalGcWorker {
         &self,
         region_id: RegionId,
         removed_files: &[RemovedFile],
-        narthex_parts: &HashMap<FileId, Vec<String>>,
+        narthex_parts: &NarthexParts,
     ) -> Result<bool> {
         let mut index_ids = vec![];
         let file_pairs = removed_files
@@ -784,23 +788,20 @@ impl LocalGcWorker {
         for removed in removed_files {
             if let RemovedFile::Narthex(id) = removed {
                 match narthex_parts.get(id) {
-                    Some(parts) => {
-                        let Some(dir) = parts.first().and_then(|path| location::parent_dir(path))
-                        else {
-                            return UnexpectedSnafu {
-                                reason: format!("Missing object paths for Narthex artifact {id}"),
+                    Some(directories) => {
+                        for (dir, parts) in directories {
+                            match self
+                                .access_layer
+                                .delete_narthex_artifact_parts(dir, parts)
+                                .await?
+                            {
+                                NarthexDirCleanup::Removed => {
+                                    debug!(
+                                        "Deleted Narthex directory {dir} for region {region_id}"
+                                    );
+                                }
+                                NarthexDirCleanup::Pending => narthex_cleanup_pending = true,
                             }
-                            .fail();
-                        };
-                        match self
-                            .access_layer
-                            .delete_narthex_artifact_parts(dir, parts)
-                            .await?
-                        {
-                            NarthexDirCleanup::Removed => {
-                                debug!("Deleted Narthex artifact {id} for region {region_id}");
-                            }
-                            NarthexDirCleanup::Pending => narthex_cleanup_pending = true,
                         }
                     }
                     // Fast mode has no listing snapshot and only reclaims artifacts
@@ -1134,7 +1135,7 @@ impl LocalGcWorker {
         unknown_file_may_linger_until: chrono::DateTime<chrono::Utc>,
     ) -> DeletableFiles {
         let mut ready_for_delete = vec![];
-        let mut narthex_parts: HashMap<FileId, Vec<String>> = HashMap::new();
+        let mut narthex_parts = NarthexParts::new();
         let mut deferred_unknown = false;
         let region_dir = self.access_layer.build_region_dir(region_id);
         let index_dir = location::index_dir(&region_dir);
@@ -1162,14 +1163,14 @@ impl LocalGcWorker {
         let mut narthex_eligibility: HashMap<FileId, bool> = HashMap::new();
         for entry in entries {
             if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
-                if !is_narthex_object(&region_dir, file_id, entry.path()) {
+                let Some(dir) = narthex_object_dir(&region_dir, file_id, entry.path()) else {
                     debug!(
                         "gc: {} is not in the canonical directory of narthex artifact {}, leaving it alone",
                         entry.path(),
                         file_id
                     );
                     continue;
-                }
+                };
                 let in_manifest = in_manifest.contains_key(&file_id);
                 let in_tmp_ref = referenced_ssts.contains(&file_id);
                 let linger = may_linger_files.contains_key(&file_id);
@@ -1196,6 +1197,8 @@ impl LocalGcWorker {
                 if delete {
                     narthex_parts
                         .entry(file_id)
+                        .or_default()
+                        .entry(dir.to_string())
                         .or_default()
                         .push(entry.path().to_string());
                 }

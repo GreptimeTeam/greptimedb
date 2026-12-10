@@ -40,6 +40,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
+use crate::series_index::artifact::ArtifactFormat;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
@@ -1391,11 +1392,16 @@ pub(crate) struct UncommittedSsts {
 
 #[async_trait::async_trait]
 impl SstWriteGuard for UncommittedSsts {
-    async fn before_create_narthex(&self, file_id: RegionFileId) -> crate::error::Result<()> {
-        self.files.lock().unwrap().insert(
-            file_id.file_id(),
-            UncommittedFile::NarthexSamples { parts: None },
-        );
+    async fn before_create_narthex(
+        &self,
+        file_id: RegionFileId,
+        format: ArtifactFormat,
+    ) -> crate::error::Result<()> {
+        let file = match format {
+            ArtifactFormat::ColumnarSamples => UncommittedFile::NarthexSamples { parts: None },
+            ArtifactFormat::ColumnarSeries => UncommittedFile::NarthexSeriesIndex,
+        };
+        self.files.lock().unwrap().insert(file_id.file_id(), file);
         Ok(())
     }
 

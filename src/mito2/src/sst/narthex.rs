@@ -160,7 +160,10 @@ pub(crate) async fn write_samples(
     let region_id = request.metadata.region_id;
     if let Some(guard) = guard {
         guard
-            .before_create_narthex(RegionFileId::new(region_id, id))
+            .before_create_narthex(
+                RegionFileId::new(region_id, id),
+                ArtifactFormat::ColumnarSamples,
+            )
             .await?;
     }
     let prefix = location::narthex_samples_dir(&layer.build_region_dir(region_id), id);

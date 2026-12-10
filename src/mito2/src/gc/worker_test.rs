@@ -1047,7 +1047,9 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
         .unwrap();
     assert_eq!(files, vec![removed.clone()]);
     assert_eq!(
-        narthex_parts.get(&id).map(Vec::len),
+        narthex_parts[&id]
+            .get(dir.trim_start_matches('/'))
+            .map(Vec::len),
         Some(listed.len()),
         "every part this pass judged is reclaimed"
     );
@@ -1289,7 +1291,7 @@ async fn test_narthex_artifact_gc_keeps_unreferenced_subdirectory_of_live_artifa
         !narthex_parts.contains_key(&nested_id),
         "an unreferenced subdirectory of a live artifact is never a deletable artifact"
     );
-    let mut judged = narthex_parts[&live_id].clone();
+    let mut judged = narthex_parts[&live_id][live_dir.trim_start_matches('/')].clone();
     judged.sort();
     let mut expected = live_objects.to_vec();
     expected.sort();
@@ -1300,6 +1302,7 @@ async fn test_narthex_artifact_gc_keeps_unreferenced_subdirectory_of_live_artifa
     assert!(
         !narthex_parts
             .values()
+            .flat_map(HashMap::values)
             .flatten()
             .any(|part| *part == nested_part),
         "the nested object is never queued for deletion"
