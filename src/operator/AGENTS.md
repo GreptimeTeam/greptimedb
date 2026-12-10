@@ -32,10 +32,6 @@ accounting model (what is included and excluded, and why it estimates rather
 than measures RSS) is documented once in `src/operator/src/write_queue.rs`;
 type docs describe only their own invariant and ownership.
 
-Tests live in the module that owns the behavior (`ledger.rs`, `state.rs`,
-`settlement.rs`). Only lifecycle tests that genuinely span layers belong in
-`src/operator/src/write_queue/tests.rs`.
-
 The budget uses `parking_lot::Mutex` rather than `std::sync::Mutex`. This is
 the budget manager's own lock: it guards the retained counters and is not a
 retained-memory charge itself. The choice avoids the poisoning and
@@ -78,3 +74,10 @@ before dispatch. Their database-scoped `QueryContext` admission prevents a secon
 row debit while `do_request` still records WCU for the actual writes.
 Async table-batcher outputs carry storage completions in `OutputMeta`; keep
 them when combining submissions so callers can distinguish admission from success.
+
+### Write queue tests
+
+- Keep module-local tests alongside their implementations in `ledger.rs`,
+  `state.rs`, and `settlement.rs`.
+- Put cross-layer lifecycle tests in `write_queue/tests.rs`.
+- Keep tests close to the ownership layer they exercise.

@@ -61,7 +61,7 @@ pub(crate) enum FinalSettlement {
     /// This describes only the replay stage: the queue sent no replay, which
     /// does not mean the original first-round attempt was unsubmitted or not
     /// applied. First-round evidence is retained separately by the record's
-    /// first-round disposition and is not promoted into this settlement. In
+    /// first-round outcome and is not promoted into this settlement. In
     /// particular, a first round that may have been submitted without a
     /// resolved outcome is not [`Self::IssueUnknown`] unless a replay attempt
     /// may have been submitted.

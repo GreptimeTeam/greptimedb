@@ -72,7 +72,7 @@
 //! result does not prove that nothing was sent. If a worker panics, is
 //! cancelled, or exits after authorization and the coordinator cannot prove
 //! whether the invocation started, it must retain unresolved evidence instead
-//! of deriving `ReplayNotSent`. The record's first-round disposition is
+//! of deriving `ReplayNotSent`. The record's first-round outcome is
 //! separate evidence and never determines the settlement.
 //!
 //! The settlement owner's drop fallback and its limitations belong to the
