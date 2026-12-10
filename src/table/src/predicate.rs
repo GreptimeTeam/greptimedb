@@ -3271,21 +3271,19 @@ mod tests {
         // `test_anchored_prefix` and never reach a different path here. What this test adds is the
         // pruning-level wiring: `!~` must not synthesize a range, and an integer column has no
         // string bounds to tighten.
-        for (schema, op, pattern) in [
-            // `!~` matches texts that do not start with the prefix.
-            (&schema, Operator::RegexNotMatch, "^abc.*"),
-        ] {
-            let expr = regex_expr("host", op, pattern);
-            let pruning = Predicate::new(vec![expr.clone()])
-                .to_pruning_physical_exprs(schema)
-                .unwrap();
-            assert_eq!(1, pruning.len(), "{op:?} {pattern:?}: {pruning:?}");
-            assert_eq!(
-                arrow_regex_expr(&expr, schema).to_string(),
-                pruning[0].to_string(),
-                "{op:?} {pattern:?}"
-            );
-        }
+        // `!~` matches texts that do not start with the prefix.
+        let op = Operator::RegexNotMatch;
+        let pattern = "^abc.*";
+        let expr = regex_expr("host", op, pattern);
+        let pruning = Predicate::new(vec![expr.clone()])
+            .to_pruning_physical_exprs(&schema)
+            .unwrap();
+        assert_eq!(1, pruning.len(), "{op:?} {pattern:?}: {pruning:?}");
+        assert_eq!(
+            arrow_regex_expr(&expr, &schema).to_string(),
+            pruning[0].to_string(),
+            "{op:?} {pattern:?}"
+        );
 
         // The min/max of an integer column are not string bounds the prefix could tighten.
         let expr = regex_expr("host", Operator::RegexMatch, "^1.*");
