@@ -806,6 +806,7 @@ mod test {
 
     use super::*;
     use crate::maybe_skip_kafka_log_store_integration_test;
+    use crate::metrics::{LOGICAL_REGION_COUNT, PHYSICAL_REGION_COUNT};
     use crate::test_util::{
         TestEnv, build_rows, create_logical_region_request, row_schema_with_tags,
     };
@@ -1867,5 +1868,115 @@ mod test {
                 .get(&logical_region_id1)
                 .is_none()
         );
+    }
+
+    fn open_default_physical_region_request() -> RegionOpenRequest {
+        RegionOpenRequest {
+            engine: METRIC_ENGINE_NAME.to_string(),
+            table_dir: TestEnv::default_table_dir(),
+            path_type: PathType::Bare,
+            options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                .into_iter()
+                .collect(),
+            skip_wal_replay: false,
+            checkpoint: None,
+            requirements: Default::default(),
+        }
+    }
+
+    // The region count gauges are process-global. Nextest runs each test in its own process, so
+    // no other test moves them while these tests run.
+    #[tokio::test]
+    async fn test_region_count_gauges_after_batch_open_and_drop() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        let physical_base = PHYSICAL_REGION_COUNT.get();
+        let logical_base = LOGICAL_REGION_COUNT.get();
+        env.init_metric_region().await;
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        // Opening an opened region again must not count it twice.
+        for _ in 0..2 {
+            let responses = engine
+                .handle_batch_open_requests(
+                    1,
+                    vec![(physical_region_id, open_default_physical_region_request())],
+                )
+                .await
+                .unwrap();
+            for (_, response) in responses {
+                response.unwrap();
+            }
+        }
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical_base + 1);
+        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 1);
+
+        engine
+            .set_region_role(physical_region_id, RegionRole::Leader)
+            .unwrap();
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: true,
+                    partial_drop: false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical_base);
+        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base);
+    }
+
+    #[tokio::test]
+    async fn test_logical_region_count_after_create_drop_and_reopen() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        let logical_base = LOGICAL_REGION_COUNT.get();
+        env.init_metric_region().await;
+        let dropped_logical_region_id = RegionId::new(4, 2);
+        env.create_logical_region(physical_region_id, dropped_logical_region_id)
+            .await;
+        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 2);
+
+        engine
+            .handle_request(
+                dropped_logical_region_id,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: false,
+                    partial_drop: false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 1);
+
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base);
+
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Open(open_default_physical_region_request()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(LOGICAL_REGION_COUNT.get(), logical_base + 1);
     }
 }

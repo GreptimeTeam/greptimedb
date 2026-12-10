@@ -35,7 +35,6 @@ use crate::error::{
     BatchOpenMitoRegionSnafu, CleanUpMitoRegionSnafu, InvalidRequestSnafu, MitoReadOperationSnafu,
     NoOpenRegionResultSnafu, OpenMitoRegionSnafu, PhysicalRegionNotFoundSnafu, Result,
 };
-use crate::metrics::{LOGICAL_REGION_COUNT, PHYSICAL_REGION_COUNT};
 use crate::utils;
 
 impl MetricEngineInner {
@@ -251,7 +250,6 @@ impl MetricEngineInner {
                 .write()
                 .unwrap()
                 .remove_physical_region(region_id)?;
-            PHYSICAL_REGION_COUNT.dec();
         }
 
         Ok(data_region_response.affected_rows)
@@ -379,7 +377,6 @@ impl MetricEngineInner {
             .context(BatchOpenMitoRegionSnafu {})?;
 
         info!("Opened physical metric region {region_id}");
-        PHYSICAL_REGION_COUNT.inc();
 
         Ok(0)
     }
@@ -474,7 +471,7 @@ impl MetricEngineInner {
         }
 
         let mut opened_logical_region_ids = Vec::new();
-        // The `recover_states` may be called multiple times, we only count the logical regions
+        // The `recover_states` may be called multiple times, we only return the logical regions
         // that are opened for the first time.
         for logical_region_id in logical_regions {
             if self
@@ -485,8 +482,6 @@ impl MetricEngineInner {
                 opened_logical_region_ids.push(logical_region_id);
             }
         }
-
-        LOGICAL_REGION_COUNT.add(opened_logical_region_ids.len() as i64);
 
         Ok(opened_logical_region_ids)
     }
