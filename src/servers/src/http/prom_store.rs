@@ -31,13 +31,13 @@ use common_memory_manager::OnExhaustedPolicy;
 use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_telemetry::tracing;
 use mime_guess::mime;
-use operator::insert::EXPERIMENTAL_NARTHEX_KEY;
 use pipeline::util::to_pipeline_version;
 use pipeline::{ContextReq, PipelineDefinition};
 use prometheus::HistogramTimer;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use session::context::{Channel, QueryContext, QueryContextRef};
+use session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY;
 use snafu::IntoError;
 use snafu::prelude::*;
 use table::requests::{
@@ -99,12 +99,7 @@ pub struct RemoteWriteQuery {
     pub get_vm_proto_version: Option<String>,
     /// Writes to Narthex storage. Auto-created physical tables use Narthex, and
     /// rows that would land in an existing non-Narthex table are rejected.
-    pub experimental_narthex: Option<String>,
-}
-
-/// Parses the `experimental_narthex` URL parameter of the Prometheus endpoints.
-pub(crate) fn experimental_narthex_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    pub experimental_narthex: Option<bool>,
 }
 
 impl Default for RemoteWriteQuery {
@@ -132,23 +127,28 @@ pub async fn remote_write(
     content_encoding: TypedHeader<headers::ContentEncoding>,
     body: Bytes,
 ) -> Result<axum::response::Response> {
-    // Without the metric engine, rows go to ordinary tables in the default format.
-    if experimental_narthex_enabled(params.experimental_narthex.as_deref())
-        && !state.prom_store_with_metric_engine
-    {
-        return error::InvalidParameterSnafu {
-            reason: "experimental_narthex requires prom_store.with_metric_engine",
-        }
-        .fail();
-    }
     let is_zstd = content_encoding.contains(VM_ENCODING);
     // Read after Bytes has collected every frame, including chunked-body reservations.
     let body_reserved_bytes = extensions
         .get::<BodyMemoryAccounting>()
         .map_or(0, BodyMemoryAccounting::reserved_bytes);
 
+    // Checked after content negotiation so unsupported requests keep their 415.
+    // Without the metric engine, rows go to ordinary tables in the default format.
+    let narthex_without_metric_engine =
+        params.experimental_narthex == Some(true) && !state.prom_store_with_metric_engine;
+    let narthex_error = || {
+        error::InvalidParameterSnafu {
+            reason: "experimental_narthex requires prom_store.with_metric_engine",
+        }
+        .build()
+    };
+
     match remote_write_proto(content_type) {
         RemoteWriteProto::V1 => {
+            if narthex_without_metric_engine {
+                return Err(narthex_error());
+            }
             remote_write_v1(
                 state,
                 params,
@@ -164,6 +164,9 @@ pub async fn remote_write(
             if let Some(response) = unsupported_remote_write_v2_encoding_response(&content_encoding)
             {
                 return Ok(response);
+            }
+            if narthex_without_metric_engine {
+                return Ok(remote_write_v2_error_response(narthex_error(), 0, 0, 0));
             }
             remote_write_v2(
                 state,
@@ -631,8 +634,8 @@ fn prepare_remote_write_context(
         params.physical_table.as_deref(),
         remote_write_version,
     );
-    if experimental_narthex_enabled(params.experimental_narthex.as_deref()) {
-        query_ctx.set_extension(EXPERIMENTAL_NARTHEX_KEY, "true");
+    if params.experimental_narthex == Some(true) {
+        query_ctx.set_extension(EXPERIMENTAL_NARTHEX_EXTENSION_KEY, "true");
     }
     let timer = crate::metrics::METRIC_HTTP_PROM_STORE_WRITE_ELAPSED
         .with_label_values(&[db.as_str(), remote_write_version])
@@ -2561,6 +2564,48 @@ mod tests {
             );
             assert_eq!(dropped.get() - before_dropped, expected_dropped);
             assert_eq!(written_exemplars.get() - before_written, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_experimental_narthex_requires_metric_engine() {
+        const V1: &str = "application/x-protobuf";
+        const V2: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
+        // `test_state` disables the metric engine. Content negotiation still
+        // runs first, and a v2 rejection carries the written-count headers.
+        for (content_type, encoding, status, v2_headers) in [
+            (V1, DEFAULT_ENCODING, http::StatusCode::BAD_REQUEST, false),
+            (V2, DEFAULT_ENCODING, http::StatusCode::BAD_REQUEST, true),
+            (V2, "gzip", http::StatusCode::UNSUPPORTED_MEDIA_TYPE, false),
+            (
+                "application/json",
+                DEFAULT_ENCODING,
+                http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                false,
+            ),
+        ] {
+            let app = memory_limited_prom_write_app(ServerMemoryLimiter::default(), false);
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/write?experimental_narthex=true")
+                        .method("POST")
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::CONTENT_ENCODING, encoding)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{content_type} {encoding}");
+            for header in [
+                REMOTE_WRITE_V2_SAMPLES_WRITTEN_HEADER,
+                REMOTE_WRITE_V2_HISTOGRAMS_WRITTEN_HEADER,
+                REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER,
+            ] {
+                let value = response.headers().get(header).map(|v| v.to_str().unwrap());
+                assert_eq!(value, v2_headers.then_some("0"), "{content_type} {header}");
+            }
         }
     }
 

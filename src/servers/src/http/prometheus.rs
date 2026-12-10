@@ -83,7 +83,6 @@ use crate::error::{
 };
 use crate::http::authorize::select_database;
 use crate::http::header::collect_plan_metrics;
-use crate::http::prom_store::experimental_narthex_enabled;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
@@ -436,7 +435,7 @@ pub struct InstantQuery {
     time: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
-    experimental_narthex: Option<String>,
+    experimental_narthex: Option<bool>,
 }
 
 /// Helper macro which try to evaluate the expression and return its results.
@@ -591,11 +590,12 @@ pub async fn instant_query(
     }
 }
 
-/// Routes the query through native PromQL, the engine that reads Narthex
-/// storage, when the request sets `experimental_narthex`.
-fn request_native_promql(query_ctx: &mut QueryContext, experimental_narthex: Option<String>) {
-    if experimental_narthex_enabled(experimental_narthex.as_deref()) {
-        query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true");
+/// Applies `experimental_narthex` as the query's native PromQL option; native
+/// PromQL is the engine that reads Narthex storage. The URL value overrides a
+/// hint for the same option.
+fn request_native_promql(query_ctx: &mut QueryContext, experimental_narthex: Option<bool>) {
+    if let Some(enabled) = experimental_narthex {
+        query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, enabled.to_string());
     }
 }
 
@@ -623,7 +623,7 @@ pub struct RangeQuery {
     timeout: Option<String>,
     db: Option<String>,
     nocache: Option<String>,
-    experimental_narthex: Option<String>,
+    experimental_narthex: Option<bool>,
 }
 
 #[axum_macros::debug_handler]

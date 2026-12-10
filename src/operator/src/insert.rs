@@ -77,6 +77,7 @@ use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
+use session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY;
 use snafu::ResultExt;
 use snafu::prelude::*;
 use sql::partition::partition_rule_for_hexstring;
@@ -1085,6 +1086,12 @@ impl Inserter {
                 new_table_unit,
             )
             .await?;
+        if narthex_requested(&ctx) {
+            // Another writer may have created a destination on a non-Narthex
+            // physical table after the preflight check.
+            self.ensure_narthex_backing(&ctx, None, table_infos.values().map(|info| info.as_ref()))
+                .await?;
+        }
         let name_to_info = table_infos
             .values()
             .map(|info| (info.name.clone(), info.clone()))
@@ -2459,18 +2466,38 @@ impl Inserter {
         if !narthex_requested(ctx) {
             return Ok(());
         }
-        let catalog = ctx.current_catalog();
-        let schema = ctx.current_schema();
-        let mut physical_tables = HashSet::new();
-        physical_tables.insert(physical_table.to_string());
+        let mut destinations = Vec::new();
         for request in &requests.inserts {
-            let Some(table) = self
-                .get_table(catalog, &schema, &request.table_name)
+            if let Some(table) = self
+                .get_table(
+                    ctx.current_catalog(),
+                    &ctx.current_schema(),
+                    &request.table_name,
+                )
                 .await?
-            else {
-                continue;
-            };
-            let info = table.table_info();
+            {
+                destinations.push(table.table_info());
+            }
+        }
+        self.ensure_narthex_backing(
+            ctx,
+            Some(physical_table),
+            destinations.iter().map(|info| info.as_ref()),
+        )
+        .await
+    }
+
+    async fn ensure_narthex_backing<'a>(
+        &self,
+        ctx: &QueryContextRef,
+        selected_physical_table: Option<&str>,
+        destinations: impl IntoIterator<Item = &'a TableInfo>,
+    ) -> Result<()> {
+        let mut physical_tables = HashSet::new();
+        if let Some(physical_table) = selected_physical_table {
+            physical_tables.insert(physical_table.to_string());
+        }
+        for info in destinations {
             let physical = info
                 .meta
                 .options
@@ -2485,6 +2512,8 @@ impl Inserter {
                 })?;
             physical_tables.insert(physical.clone());
         }
+        let catalog = ctx.current_catalog();
+        let schema = ctx.current_schema();
         for physical in physical_tables {
             if let Some(table) = self.get_table(catalog, &schema, &physical).await? {
                 ensure_narthex_physical_table(&table.table_info())?;
@@ -3365,15 +3394,10 @@ pub fn build_metric_physical_create_table_expr(
     Ok(create_table_expr)
 }
 
-/// `QueryContext` extension key a Prometheus remote write sets (to `"true"`)
-/// when the request asks for Narthex storage. Auto-created physical tables then
-/// use Narthex, and a write whose rows would land in another format fails.
-pub const EXPERIMENTAL_NARTHEX_KEY: &str = "experimental_narthex";
-
 const NARTHEX_SST_FORMAT: &str = "narthex";
 
 fn narthex_requested(ctx: &QueryContextRef) -> bool {
-    ctx.extension(EXPERIMENTAL_NARTHEX_KEY) == Some("true")
+    ctx.extension(EXPERIMENTAL_NARTHEX_EXTENSION_KEY) == Some("true")
 }
 
 fn ensure_narthex_physical_table(info: &TableInfo) -> Result<()> {
