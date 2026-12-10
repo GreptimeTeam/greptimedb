@@ -32,15 +32,6 @@ accounting model (what is included and excluded, and why it estimates rather
 than measures RSS) is documented once in `src/operator/src/write_queue.rs`;
 type docs describe only their own invariant and ownership.
 
-The budget uses `parking_lot::Mutex` rather than `std::sync::Mutex`. This is
-the budget manager's own lock: it guards the retained counters and is not a
-retained-memory charge itself. The choice avoids the poisoning and
-error-recovery paths of `std::sync::Mutex`, and it avoids Darwin/macOS
-lazy-allocation behavior that would matter for locks embedded in per-record
-objects whose layout the accounting counts; this layer has no such per-record
-objects. It is a design choice for the accounting model, not style, and the
-estimate is still not an exact measure of allocator consumption.
-
 ## Change coupling
 
 - New statement kinds usually touch parser/AST handling, frontend permission
@@ -79,5 +70,4 @@ them when combining submissions so callers can distinguish admission from succes
 
 - Keep module-local tests alongside their implementations in `ledger.rs`,
   `state.rs`, and `settlement.rs`.
-- Put cross-layer lifecycle tests in `write_queue/tests.rs`.
 - Keep tests close to the ownership layer they exercise.

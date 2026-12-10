@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
-
 /// Lifecycle of the process-local queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
@@ -68,32 +66,38 @@ impl QueueState {
     }
 }
 
-impl fmt::Display for QueueStateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidTransition { from, to } => {
-                write!(f, "invalid queue state transition: {from:?} -> {to:?}")
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_queue_state_transitions() {
-        assert_eq!(
-            QueueState::Open.transition(QueueState::Draining),
-            Ok(QueueState::Draining)
-        );
-        assert_eq!(
-            QueueState::Draining.transition(QueueState::Closed),
-            Ok(QueueState::Closed)
-        );
-        assert!(QueueState::Open.transition(QueueState::Closed).is_err());
-        assert!(QueueState::Draining.transition(QueueState::Open).is_err());
-        assert!(QueueState::Closed.transition(QueueState::Draining).is_err());
+    fn test_queue_state_transition_matrix() {
+        // All nine from/to pairs, including the self-transitions and the
+        // edges back to `Open`, so a change to the predicate cannot quietly
+        // allow one of them. A legal transition must return the target state;
+        // an illegal one must return the error carrying that exact from/to
+        // pair.
+        let states = [QueueState::Open, QueueState::Draining, QueueState::Closed];
+
+        for from in states {
+            for to in states {
+                let allowed = matches!(
+                    (from, to),
+                    (QueueState::Open, QueueState::Draining)
+                        | (QueueState::Draining, QueueState::Closed)
+                );
+
+                let result = from.transition(to);
+                if allowed {
+                    assert_eq!(result, Ok(to), "{from:?} -> {to:?}");
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(QueueStateError::InvalidTransition { from, to }),
+                        "{from:?} -> {to:?}"
+                    );
+                }
+            }
+        }
     }
 }

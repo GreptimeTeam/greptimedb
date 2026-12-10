@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -24,9 +23,18 @@ use parking_lot::Mutex;
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
 )]
 pub(crate) enum RejectReason {
-    /// The record-slot budget is exhausted by already-retained reservations.
+    /// The record-slot budget cannot accommodate one additional record.
     FullRecords,
-    /// The byte budget is exhausted by already-retained charges.
+    /// The byte budget cannot satisfy this charge.
+    ///
+    /// This covers three cases: already-retained charges leave too little
+    /// budget; a single reservation is larger than the total byte capacity;
+    /// or adding the amount to the retained total overflows, so the resulting
+    /// total is not representable and cannot be satisfied.
+    ///
+    /// A multi-component reservation whose components exceed the empty budget,
+    /// or whose component sum overflows, reports [`Self::RecordTooLarge`]
+    /// instead.
     FullBytes,
     /// A multi-component reservation cannot fit the byte budget even in an
     /// empty budget, or summing its components overflowed.
@@ -58,6 +66,14 @@ pub(crate) enum RejectReason {
 pub(crate) struct MemoryBudget {
     max_bytes: u64,
     max_records: u64,
+    /// The budget manager's own lock, not a retained-memory charge. It guards
+    /// the retained counters, and the critical sections run no user code.
+    ///
+    /// `parking_lot::Mutex` is chosen over `std::sync::Mutex` to avoid the
+    /// latter's poisoning and error-recovery paths. That is not a safety
+    /// guarantee by itself: reservation correctness depends on every fallible
+    /// check finishing before any counter is committed, all inside this one
+    /// critical section.
     state: Arc<Mutex<BudgetState>>,
 }
 
@@ -76,6 +92,28 @@ pub(crate) struct MemoryBudget {
 pub(crate) struct ChargeGuard {
     budget: Arc<Mutex<BudgetState>>,
     charge: Charge,
+}
+
+/// The guards returned by one [`MemoryBudget::reserve_components`] call.
+///
+/// Each guard owns one independently committed charge. Dropping an individual
+/// guard releases only that charge; the other guards remain active until
+/// dropped.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "write-queue consumer lands in a later PR")
+)]
+pub(crate) struct ReservedComponents {
+    /// The byte charge for the retained request.
+    pub(crate) request: ChargeGuard,
+    /// The byte charge for the retained record.
+    pub(crate) record: ChargeGuard,
+    /// The byte charge for the retained completion.
+    pub(crate) completion: ChargeGuard,
+    /// The record-slot reservation. It carries no byte charge: dropping it
+    /// releases one slot of the record budget, not bytes.
+    pub(crate) record_slot: ChargeGuard,
 }
 
 #[derive(Debug)]
@@ -139,8 +177,9 @@ impl MemoryBudget {
     ///
     /// The caller owns how the amounts are derived and which object releases
     /// each guard. The budget checks the summed bytes and the record slot
-    /// together and returns one guard per independent charge, in the order
-    /// `(request, record, completion, record_slot)`.
+    /// together and returns one named guard per independent charge through
+    /// [`ReservedComponents`], so callers can refer to each charge by name
+    /// rather than relying on tuple position.
     ///
     /// A rejected reservation leaves both counters unchanged: every fallible
     /// check runs before either counter is mutated, under one lock. Overflow
@@ -151,7 +190,7 @@ impl MemoryBudget {
         request_bytes: u64,
         record_bytes: u64,
         completion_bytes: u64,
-    ) -> Result<(ChargeGuard, ChargeGuard, ChargeGuard, ChargeGuard), RejectReason> {
+    ) -> Result<ReservedComponents, RejectReason> {
         let total_bytes = request_bytes
             .checked_add(record_bytes)
             .and_then(|bytes| bytes.checked_add(completion_bytes))
@@ -185,12 +224,12 @@ impl MemoryBudget {
         state.retained_bytes = retained_bytes;
         drop(state);
 
-        Ok((
-            self.charge(Charge::Bytes(request_bytes)),
-            self.charge(Charge::Bytes(record_bytes)),
-            self.charge(Charge::Bytes(completion_bytes)),
-            self.charge(Charge::Record),
-        ))
+        Ok(ReservedComponents {
+            request: self.charge(Charge::Bytes(request_bytes)),
+            record: self.charge(Charge::Bytes(record_bytes)),
+            completion: self.charge(Charge::Bytes(completion_bytes)),
+            record_slot: self.charge(Charge::Record),
+        })
     }
 
     /// Returns the currently retained byte charge. Tests use this to assert
@@ -235,17 +274,6 @@ impl Drop for ChargeGuard {
                 state.retained_records -= 1;
             }
         }
-    }
-}
-
-impl fmt::Display for RejectReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let reason = match self {
-            Self::FullRecords => "record budget is full",
-            Self::FullBytes => "byte budget is full",
-            Self::RecordTooLarge => "reservation exceeds the byte budget",
-        };
-        f.write_str(reason)
     }
 }
 
@@ -301,21 +329,45 @@ mod tests {
     }
 
     #[test]
+    fn test_reserve_rejects_when_retained_charges_leave_too_little() {
+        let budget = MemoryBudget::new(10, 0);
+        let held = budget.reserve(4).unwrap();
+        assert_eq!(budget.retained_bytes(), 4);
+
+        // Seven more bytes fit an empty budget but not this one, so the
+        // rejection comes from retained usage rather than from the amount.
+        assert!(matches!(budget.reserve(7), Err(RejectReason::FullBytes)));
+        assert_eq!(budget.retained_bytes(), 4);
+        assert_eq!(budget.retained_records(), 0);
+
+        // Releasing the held charge restores exactly its bytes.
+        drop(held);
+        assert_eq!(budget.retained_bytes(), 0);
+
+        // The same reservation now succeeds and releases back to zero.
+        let guard = budget.reserve(7).unwrap();
+        assert_eq!(budget.retained_bytes(), 7);
+        drop(guard);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
     fn test_reserve_components_charges_sum_and_slot() {
         let budget = MemoryBudget::new(15, 1);
-        let (request, record, completion, slot) = budget.reserve_components(3, 5, 7).unwrap();
+        let reserved = budget.reserve_components(3, 5, 7).unwrap();
         assert_eq!(budget.retained_bytes(), 15);
         assert_eq!(budget.retained_records(), 1);
 
-        // Each guard releases only its own component.
-        drop(request);
+        // Each named guard releases only its own component.
+        drop(reserved.request);
         assert_eq!(budget.retained_bytes(), 12);
-        drop(record);
+        drop(reserved.record);
         assert_eq!(budget.retained_bytes(), 7);
-        drop(completion);
+        drop(reserved.completion);
         assert_eq!(budget.retained_bytes(), 0);
         assert_eq!(budget.retained_records(), 1);
-        drop(slot);
+        drop(reserved.record_slot);
         assert_eq!(budget.retained_records(), 0);
     }
 
@@ -374,14 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn test_charge_guard_releases_exactly_once() {
+    fn test_charge_guard_releases_its_own_charge() {
         let budget = MemoryBudget::new(10_000, 10);
         let guard = budget.reserve(100).unwrap();
         let retained = budget.reserve(50).unwrap();
         assert_eq!(budget.retained_bytes(), 150);
 
-        // The second reservation stays charged, so a double release would drop
-        // below it and fail the assertion.
+        // Both reservations stay charged; dropping one guard releases only
+        // its own amount and leaves the other charge intact.
         drop(guard);
         assert_eq!(budget.retained_bytes(), 50);
         drop(retained);

@@ -62,18 +62,50 @@
 //! - **Outcome**: the server confirmed the request as applied, the replay
 //!   failed observably, or the result is unresolved.
 //!
-//! Authorization does not mean the request was submitted.
-//! `FinalSettlement::ReplayNotSent` is valid when the queue can prove that no
-//! replay was submitted and that no submission uncertainty remains unresolved;
-//! an authorized attempt that was reliably cancelled before its transport
-//! invocation started still qualifies. Once the invocation may have entered
-//! the may-submit phase and no definite result exists, the settlement is
-//! `FinalSettlement::IssueUnknown`: the absence of a confirmed submission
-//! result does not prove that nothing was sent. If a worker panics, is
-//! cancelled, or exits after authorization and the coordinator cannot prove
-//! whether the invocation started, it must retain unresolved evidence instead
-//! of deriving `ReplayNotSent`. The record's first-round outcome is
-//! separate evidence and never determines the settlement.
+//! [`FinalSettlement`](settlement::FinalSettlement) has one variant per
+//! terminal result, listed in precedence order:
+//!
+//! - `Applied`: a replay attempt was confirmed applied by the server. This is
+//!   evidence that the write was applied, not proof of exactly-once.
+//! - `IssueUnknown`: at least one replay attempt may have reached the server
+//!   without a resolved outcome, so whether the write was applied is unknown.
+//!   This does not mean the write definitely failed.
+//! - `StaleTarget`: replay was refused because the retained planning state no
+//!   longer matches the current write target. It records why replay stopped,
+//!   not what an earlier attempt wrote.
+//! - `ObservedFailure`: a replay attempt was observed to fail and no replay
+//!   attempt has an unresolved outcome. It records the failure the queue saw,
+//!   not proof that an earlier attempt left no side effects.
+//! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
+//!   remains unresolved.
+//!
+//! A record has exactly one settlement, and every waiter observes it. When
+//! several facts hold at once, the earliest variant in this order is the
+//! settlement.
+//!
+//! [`SettlementEvidence`](settlement::SettlementEvidence) records those facts
+//! as typed fields, also in precedence order;
+//! `FinalSettlement::from_evidence` returns the settlement of the first set
+//! field. There is deliberately no default evidence value: a caller must
+//! construct the fields it actually means, and an evidence value with every
+//! fact unset asserts `ReplayNotSent`. This foundation neither executes nor
+//! submits a replay, so `ReplayNotSent` is the only settlement the queue
+//! derives on its own; the other variants are published by an explicit owner
+//! settlement.
+//!
+//! Authorization does not mean the request was submitted. `ReplayNotSent` is
+//! valid when the queue can prove that no replay was submitted and that no
+//! submission uncertainty remains unresolved; an authorized attempt that was
+//! reliably cancelled before its transport invocation started still qualifies.
+//! Once the invocation may have entered the may-submit phase and no definite
+//! result exists, the settlement is `IssueUnknown`: the absence of a confirmed
+//! submission result does not prove that nothing was sent. If a worker panics,
+//! is cancelled, or exits after authorization and the coordinator cannot prove
+//! whether the invocation started, it must record `issue_unknown` instead of
+//! leaving the evidence unset. `ReplayNotSent` also describes only the replay
+//! stage: it does not mean the original first-round attempt was unsubmitted or
+//! not applied, and the record's first-round outcome never determines the
+//! settlement.
 //!
 //! The settlement owner's drop fallback and its limitations belong to the
 //! admission layer, which is not part of this foundation.
