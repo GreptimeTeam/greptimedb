@@ -1613,8 +1613,9 @@ impl Waiters {
 }
 
 /// Transient execution semantics; this is never serialized into the manifest.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionEditKind {
+    Ingest { partition_expr_version: u64 },
     Import { external: bool },
 }
 

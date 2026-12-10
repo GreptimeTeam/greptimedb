@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::{ArrowIpc, Rows};
-use common_error::ext::{ErrorExt, WhateverResult};
+use common_error::ext::{ErrorExt, RetryHint, WhateverResult};
 use common_error::status_code::StatusCode;
 use common_recordbatch::DfRecordBatch;
 use common_test_util::flight::encode_to_flight_data;
@@ -738,8 +738,14 @@ async fn test_stalled_write_fails_fast_if_region_closed_during_editing() {
     assert!(edit_task.await.unwrap().is_err());
 }
 
+#[rstest::rstest]
+#[case::import(false, 0)]
+#[case::ingest(true, 60)]
 #[tokio::test]
-async fn test_raw_add_only_region_edits_are_merged() {
+async fn test_raw_add_only_region_edits_are_merged(
+    #[case] ingest: bool,
+    #[case] expected_bytes: u64,
+) {
     let mut env = TestEnv::new().await;
     let (engine, mut request_rx) = create_engine_with_request_listener(&mut env).await;
 
@@ -769,18 +775,36 @@ async fn test_raw_add_only_region_edits_are_merged() {
 
     // Both queued edits are raw add-only edits, so they should be merged into
     // a single edit and share the same committed sequence.
-    let second_file_id = FileId::random();
-    let second_edit = test_region_edit(region.region_id, second_file_id);
-    let second_edit_engine = engine.clone();
-    let second_edit_task =
-        tokio::spawn(async move { second_edit_engine.edit_region(region_id, second_edit).await });
+    let file = |file_size| FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        file_size,
+        ..Default::default()
+    };
+    let (a, b, c) = (file(10), file(20), file(30));
+    let second_file_id = a.file_id;
+    let third_file_id = c.file_id;
+    let submit = |files| {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            if ingest {
+                engine.ingest_ssts(region_id, files, 0).await
+            } else {
+                engine
+                    .edit_region(
+                        region_id,
+                        RegionEdit {
+                            files_to_add: files,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
+        })
+    };
+    let second_edit_task = submit(vec![a, b.clone()]);
     wait_worker_recv_event(&mut request_rx).await;
-
-    let third_file_id = FileId::random();
-    let third_edit = test_region_edit(region.region_id, third_file_id);
-    let third_edit_engine = engine.clone();
-    let third_edit_task =
-        tokio::spawn(async move { third_edit_engine.edit_region(region_id, third_edit).await });
+    let third_edit_task = submit(vec![b, c]);
     wait_worker_recv_event(&mut request_rx).await;
 
     drop(manifest_guard);
@@ -794,6 +818,13 @@ async fn test_raw_add_only_region_edits_are_merged() {
     assert_eq!(Some(1), region_file_sequence(&region, first_file_id));
     assert_eq!(Some(2), region_file_sequence(&region, second_file_id));
     assert_eq!(Some(2), region_file_sequence(&region, third_file_id));
+    assert_eq!(
+        engine
+            .get_region_statistic(region_id)
+            .unwrap()
+            .ingested_parquet_bytes,
+        expected_bytes
+    );
 }
 
 #[tokio::test]
@@ -1975,6 +2006,18 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
         err,
         crate::error::Error::RejectWriteInStaging { .. }
     ));
+    let err = engine
+        .ingest_ssts(
+            region_id,
+            test_region_edit(region_id, FileId::random()).files_to_add,
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::error::Error::RejectWriteInStaging { .. }
+    ));
     engine.stop().await.unwrap();
 }
 
@@ -2311,4 +2354,207 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     assert_eq!(0, tracker.num_tracked_files());
     tracker.cleanup_for_test().await.unwrap();
     assert_eq!(2, attempts.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn test_ingest_ssts_write_statistics() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let file = |size| FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        file_size: size,
+        ..Default::default()
+    };
+    let edit = |files| RegionEdit {
+        files_to_add: files,
+        ..Default::default()
+    };
+    let imported = file(100);
+    engine
+        .edit_region(region_id, edit(vec![imported.clone()]))
+        .await
+        .unwrap();
+    let statistic = || {
+        engine
+            .get_region_statistic(region_id)
+            .unwrap()
+            .ingested_parquet_bytes
+    };
+    assert_eq!(statistic(), 0, "generic imports are not new writes");
+    let stale = file(150);
+    let err = engine
+        .ingest_ssts(region_id, vec![stale.clone()], 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    assert_eq!(statistic(), 0);
+    assert!(
+        engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .all(|level| !level.files.contains_key(&stale.file_id))
+    );
+    let region = engine.get_region(region_id).unwrap();
+    let imported_id = imported.file_id;
+    let imported_sequence = region.manifest_ctx.manifest().await.files[&imported_id].sequence;
+    let first = file(200);
+    engine
+        .ingest_ssts(region_id, vec![imported, first.clone(), first.clone()], 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        statistic(),
+        200,
+        "exclude visible and in-request duplicates"
+    );
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows(0, 1),
+        },
+    )
+    .await;
+    let before = region.manifest_ctx.manifest().await;
+    assert_eq!(before.files[&imported_id].sequence, imported_sequence);
+    let sequence = region.version_control.current().last_sequence;
+    assert!(before.files[&first.file_id].sequence.unwrap().get() < sequence);
+    engine.ingest_ssts(region_id, vec![first], 0).await.unwrap();
+    assert_eq!(
+        before.manifest_version,
+        region.manifest_ctx.manifest().await.manifest_version
+    );
+    assert_eq!(sequence, region.version_control.current().last_sequence);
+    assert_eq!(statistic(), 200, "notification retry is not new ingestion");
+    let mut invalid_level = file(400);
+    invalid_level.level = 9;
+    let error = engine
+        .ingest_ssts(region_id, vec![invalid_level], 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(statistic(), 200, "worker rejection must not count");
+    engine
+        .ingest_ssts(region_id, vec![file(300)], 0)
+        .await
+        .unwrap();
+    assert_eq!(statistic(), 500);
+    engine
+        .edit_region(region_id, edit(vec![file(800)]))
+        .await
+        .unwrap();
+    assert_eq!(statistic(), 500, "file movement must not count");
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_ingest_ssts_excludes_narthex_bytes() {
+    use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
+    use crate::test_util::sparse_metric_create_request;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        file_size: 10,
+        format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+            parts: smallvec::smallvec![NarthexSamplePartMeta {
+                file_size: 10,
+                tail_size: 1,
+            }],
+        })),
+        ..Default::default()
+    };
+    let file_id = file.file_id;
+    engine.ingest_ssts(region_id, vec![file], 0).await.unwrap();
+    assert_eq!(
+        Some(1),
+        region_file_sequence(&engine.get_region(region_id).unwrap(), file_id)
+    );
+    assert_eq!(
+        0,
+        engine
+            .get_region_statistic(region_id)
+            .unwrap()
+            .ingested_parquet_bytes
+    );
+}
+
+#[tokio::test]
+async fn test_ingest_ssts_records_region_scope() {
+    use datatypes::value::Value;
+    use partition::expr::col;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let scope = col("tag_0").lt(Value::String("m".into()));
+    let json = scope.as_json_str().unwrap();
+    let version = common_base::hash::partition_expr_version(Some(&json));
+    let create = CreateRequestBuilder::new()
+        .partition_expr_json(Some(json))
+        .build();
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let file = FileMeta {
+        file_id: FileId::random(),
+        region_id: id,
+        file_size: 123,
+        ..Default::default()
+    };
+    engine
+        .ingest_ssts(id, vec![file.clone()], version)
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let visible = region.version();
+    assert_eq!(
+        visible.ssts.levels()[0].files[&file.file_id]
+            .meta_ref()
+            .partition_expr
+            .as_deref(),
+        Some(&scope)
+    );
+    assert_eq!(region.region_statistic().ingested_parquet_bytes, 123);
+    engine.stop().await.unwrap();
 }

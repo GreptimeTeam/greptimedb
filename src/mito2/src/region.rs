@@ -58,9 +58,9 @@ use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
-    InvalidPartitionExprSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
-    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
-    RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
+    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
@@ -376,7 +376,7 @@ impl StorageStatsSnapshot {
 pub(crate) struct RegionStats {
     /// The total bytes written to the region.
     pub(crate) written_bytes: Arc<AtomicU64>,
-    /// Parquet bytes committed by flushes since this region instance was opened.
+    /// Parquet bytes committed by flushes and direct ingestion since this region instance was opened.
     pub(crate) ingested_parquet_bytes: AtomicU64,
     /// The total query CPU time of the region in nanoseconds.
     pub(crate) query_cpu_time: Arc<AtomicU64>,
@@ -1674,6 +1674,22 @@ impl MitoRegion {
             }
             result => result.map(Some),
         }
+    }
+
+    /// Checks the partition version used by the writer against this region's active routing rule.
+    pub(crate) fn check_partition_expr_version(&self, request_version: Option<u64>) -> Result<()> {
+        if let Some(request_version) = request_version {
+            let expected_version = self.expected_partition_expr_version();
+            ensure!(
+                request_version == expected_version,
+                PartitionExprVersionMismatchSnafu {
+                    region_id: self.region_id,
+                    request_version,
+                    expected_version,
+                }
+            );
+        }
+        Ok(())
     }
 
     pub fn expected_partition_expr_version(&self) -> u64 {
