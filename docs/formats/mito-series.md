@@ -20,8 +20,9 @@ The caller must wait for deletion to finish before copying a retired UUID back
 into the destination region.
 
 Flush publishes samples and their series files together. Sample compaction and
-series-file merging rewrite their own files independently. Prepared scans use
-the union of series files whose time bounds overlap the assigned sample SSTs.
+series-file merging rewrite their own files independently. Prepared scans
+assume live series files contain all live sample keys and read the union of
+series files whose time bounds overlap the assigned sample SSTs.
 They discover keys from samples when no applicable series file is available or
 an applicable file fails to read. Sample reads determine row visibility.
 
@@ -61,8 +62,8 @@ may share a bound when distinct exact keys have the same TSID. The empty summary
 uses zero bounds. The part count must match the region inventory, and readers
 check the bounds against each accessed part's trailer. The per-part series count
 identifies an empty part and is checked against the block counts on a full scan.
-The region manifest supplies time bounds and certified coverage. Readers can
-skip unknown JSON fields.
+The region manifest supplies file time bounds. Readers can skip unknown JSON
+fields.
 
 Each mapping page starts with a 32-byte header. The fields are entry count
 (u64), codec (u16), six zero bytes, stored length (u64), and decoded length
