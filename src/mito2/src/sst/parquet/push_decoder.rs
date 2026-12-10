@@ -26,8 +26,9 @@ use tokio::sync::OnceCell;
 use bytes::Bytes;
 use common_recordbatch::QueryMemoryTracker;
 use datatypes::arrow::record_batch::RecordBatch;
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use object_store::ObjectStore;
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
@@ -66,6 +67,8 @@ pub struct SstParquetRangeFetcher {
     fetch_metrics: Option<ParquetFetchMetrics>,
     /// Shared quota for decoding this fetcher's row group.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Bytes of the decoder's first fetch, read ahead of it.
+    prefetched: Option<PrefetchedRanges>,
 }
 
 impl SstParquetRangeFetcher {
@@ -86,7 +89,14 @@ impl SstParquetRangeFetcher {
             file_size_hint: 0,
             fetch_metrics,
             memory_tracker: None,
+            prefetched: None,
         }
+    }
+
+    /// Serves the decoder's first fetch from `prefetched` when it covers the same ranges.
+    pub(crate) fn with_prefetched(mut self, prefetched: Option<PrefetchedRanges>) -> Self {
+        self.prefetched = prefetched;
+        self
     }
 
     /// Sets the shared quota for this decoder's projected row group.
@@ -204,14 +214,59 @@ impl SstParquetRangeFetcher {
     }
 }
 
-impl SstParquetRangeFetcher {
-    /// Loads `ranges` into the page cache and discards the bytes. Does nothing
-    /// without a page cache.
-    pub(crate) async fn warm_page_cache(&self, ranges: &[Range<u64>]) -> Result<()> {
-        if self.cache_strategy.parquet_page_cache().is_some() {
-            self.fetch_bytes_with_cache(ranges).await?;
+/// Bytes of a row group's first fetch, read ahead of its decoder. The read runs once;
+/// clones share it, and it is cancelled when every clone is dropped.
+#[derive(Clone)]
+pub(crate) struct PrefetchedRanges {
+    ranges: Arc<[Range<u64>]>,
+    bytes: Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>,
+}
+
+impl PrefetchedRanges {
+    /// Prepares a read of `ranges` through `fetcher`. Nothing is read until a clone is polled.
+    pub(crate) fn new(fetcher: SstParquetRangeFetcher, ranges: Vec<Range<u64>>) -> Self {
+        let ranges: Arc<[Range<u64>]> = ranges.into();
+        let to_fetch = ranges.clone();
+        let bytes = async move {
+            // The decoder fetches the ranges itself if this read fails, and reports the error.
+            match fetcher.fetch_bytes_with_cache(&to_fetch).await {
+                Ok(bytes) => Some(Arc::new(bytes)),
+                Err(e) => {
+                    common_telemetry::debug!("Failed to read a row group ahead: {e:?}");
+                    None
+                }
+            }
         }
-        Ok(())
+        .boxed()
+        .shared();
+        Self { ranges, bytes }
+    }
+
+    /// Total length of the ranges.
+    pub(crate) fn len(&self) -> u64 {
+        self.ranges
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum()
+    }
+
+    /// Returns true if the read has finished.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.bytes.peek().is_some()
+    }
+
+    /// Drives the read to completion.
+    pub(crate) async fn load(self) {
+        self.bytes.await;
+    }
+
+    /// Returns the bytes of `ranges`, waiting for the read, or `None` if the read
+    /// failed or covers other ranges.
+    async fn bytes_of(self, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+        if *self.ranges != *ranges {
+            return None;
+        }
+        self.bytes.await.map(|bytes| bytes.as_ref().clone())
     }
 }
 
@@ -349,7 +404,7 @@ pub fn build_sst_parquet_record_batch_stream(
     row_group_idx: usize,
     row_selection: Option<RowSelection>,
     projection: ProjectionMask,
-    fetcher: SstParquetRangeFetcher,
+    mut fetcher: SstParquetRangeFetcher,
     file_path: String,
     batch_size: usize,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
@@ -394,7 +449,14 @@ pub fn build_sst_parquet_record_batch_stream(
         loop {
             match decoder.try_decode().context(ReadParquetSnafu { path: &file_path })? {
                 DecodeResult::NeedsData(ranges) => {
-                    let data = fetcher.fetch_bytes_with_cache(&ranges).await?;
+                    let prefetched = match fetcher.prefetched.take() {
+                        Some(prefetched) => prefetched.bytes_of(&ranges).await,
+                        None => None,
+                    };
+                    let data = match prefetched {
+                        Some(data) => data,
+                        None => fetcher.fetch_bytes_with_cache(&ranges).await?,
+                    };
                     decoder.push_ranges(ranges, data)
                         .context(ReadParquetSnafu { path: &file_path })?;
                 }

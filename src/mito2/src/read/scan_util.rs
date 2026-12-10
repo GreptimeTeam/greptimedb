@@ -46,7 +46,7 @@ use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
 use crate::read::last_row::FlatLastTimestampSelector;
 use crate::read::pruner::PartitionPruner;
 use crate::read::range::{RangeMeta, RowGroupIndex};
-use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead};
+use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead, read_ahead_enabled};
 use crate::read::scan_region::StreamContext;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::sst::file::{FileTimeRange, RegionFileId};
@@ -1613,21 +1613,23 @@ pub fn build_flat_file_range_scan_stream(
             fetch_metrics: fetch_metrics.clone(),
             ..Default::default()
         };
-        let mut read_ahead = (ranges.len() > 1
-            && stream_ctx.input.cache_strategy.parquet_page_cache().is_some())
-        .then(ReadAhead::default);
-        for (i, range) in ranges.iter().enumerate() {
+        let mut ranges = ranges;
+        let mut read_ahead = (ranges.len() > 1 && read_ahead_enabled(&stream_ctx.input))
+            .then(ReadAhead::default);
+        for i in 0..ranges.len() {
+            let mut prefetched = ranges[i].take_prefetched();
             if let Some(read_ahead) = read_ahead.as_mut() {
-                read_ahead.advance(i as u64);
+                prefetched = read_ahead.take(i as u64).or(prefetched);
                 for (j, next) in ranges.iter().enumerate().skip(i + 1).take(MAX_ROW_GROUPS) {
-                    if !read_ahead.try_load(j as u64, next) {
+                    if !read_ahead.try_read(j as u64, next) {
                         break;
                     }
                 }
             }
+            let range = &ranges[i];
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
-                .flat_reader(
+                .flat_reader_with_prefetched(
                     match stream_ctx.input.series_row_selector {
                         Some(TimeSeriesRowSelector::LastRow { after_merge: false })
                             if stream_ctx.input.sequence_range.is_none() =>
@@ -1637,6 +1639,7 @@ pub fn build_flat_file_range_scan_stream(
                         _ => None,
                     },
                     fetch_metrics.as_deref(),
+                    prefetched,
                 )
                 .await?
             else {

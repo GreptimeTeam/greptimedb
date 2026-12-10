@@ -846,10 +846,6 @@ pub(crate) struct PrefilterResult {
     pub(crate) filtered_rows: usize,
 }
 
-/// Executes prefiltering on a row group.
-///
-/// Reads only the prefilter columns (currently the PK dictionary column),
-/// applies filters, and returns a refined [RowSelection].
 /// Returns the columns the prefilter pass of `row_group_idx` reads on a prefilter
 /// result cache miss, or `None` if the pass reads no columns.
 pub(crate) fn prefilter_read_projection(
@@ -1105,6 +1101,7 @@ async fn build_prefilter_masks(
             build_ctx.row_selection.clone(),
             projection,
             build_ctx.fetch_metrics,
+            build_ctx.prefetched.clone(),
         )
         .await?;
 

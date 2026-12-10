@@ -52,7 +52,7 @@ pub struct PartitionPruner {
     scan_order: Vec<RowGroupIndex>,
     /// Position in `scan_order` of the last row group built.
     scan_position: AtomicUsize,
-    /// Loads the next row groups in `scan_order` when one is built. `None` unless
+    /// Reads the next row groups in `scan_order` when one is built. `None` unless
     /// enabled by [Self::with_read_ahead].
     read_ahead: Option<Mutex<ReadAhead>>,
 }
@@ -105,9 +105,10 @@ impl PartitionPruner {
         }
     }
 
-    /// Loads the first row groups of the next indices into the page cache whenever
-    /// [Self::build_file_ranges] builds an index. Only for callers that build indices
-    /// one at a time in scan order; a file's later row groups are loaded by
+    /// Reads the first row groups of the next indices ahead whenever
+    /// [Self::build_file_ranges] builds an index, and hands each read to the first
+    /// range of its index. Indices that are built out of scan order get no read ahead.
+    /// A file's later row groups are read ahead by
     /// [build_flat_file_range_scan_stream](crate::read::scan_util::build_flat_file_range_scan_stream).
     pub(crate) fn with_read_ahead(mut self) -> Self {
         self.read_ahead = Some(Mutex::new(ReadAhead::default()));
@@ -128,7 +129,7 @@ impl PartitionPruner {
         let pre_filter_mode = self.pre_filter_mode(file_index);
 
         // Delegate to underlying Pruner
-        let ranges = self
+        let mut ranges = self
             .pruner
             .build_file_ranges(index, pre_filter_mode, partition_metrics, reader_metrics)
             .await?;
@@ -140,13 +141,14 @@ impl PartitionPruner {
                 self.prefetch_upcoming_files(pos, partition_metrics);
             }
         }
-        self.read_ahead_after(index);
+        self.read_ahead_after(index, &mut ranges);
 
         Ok(ranges)
     }
 
-    /// Loads the next row groups after `current` whose files are already pruned.
-    fn read_ahead_after(&self, current: RowGroupIndex) {
+    /// Hands the read of `current` to its first range and reads the next row groups
+    /// whose files are already pruned.
+    fn read_ahead_after(&self, current: RowGroupIndex, ranges: &mut [FileRange]) {
         let Some(read_ahead) = &self.read_ahead else {
             return;
         };
@@ -162,8 +164,12 @@ impl PartitionPruner {
 
         let num_memtables = self.pruner.inner.stream_ctx.input.num_memtables();
         let mut read_ahead = read_ahead.lock().unwrap();
-        read_ahead.advance(pos as u64);
-        let mut ranges = SmallVec::new();
+        if let Some(read) = read_ahead.take(pos as u64)
+            && let Some(first) = ranges.first_mut()
+        {
+            first.set_prefetched(read);
+        }
+        let mut next_ranges = SmallVec::new();
         for (next_pos, next) in self
             .scan_order
             .iter()
@@ -176,10 +182,10 @@ impl PartitionPruner {
             let Some(builder) = self.pruner.ready_file_builder(next.index - num_memtables) else {
                 break;
             };
-            ranges.clear();
-            builder.build_ranges(next.row_group_index, &mut ranges);
-            if let Some(first) = ranges.first()
-                && !read_ahead.try_load(next_pos as u64, first)
+            next_ranges.clear();
+            builder.build_ranges(next.row_group_index, &mut next_ranges);
+            if let Some(first) = next_ranges.first()
+                && !read_ahead.try_read(next_pos as u64, first)
             {
                 break;
             }

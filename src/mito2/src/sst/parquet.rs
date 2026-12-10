@@ -1666,7 +1666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_ahead_loads_the_pages_the_reader_fetches() {
+    async fn test_read_ahead_hands_the_reader_its_first_fetch() {
         use crate::read::range::FileRangeBuilder;
         use crate::read::read_ahead::ReadAhead;
         use crate::sst::parquet::row_group::ParquetFetchMetrics;
@@ -1677,7 +1677,7 @@ mod tests {
         let file_path = FixedPathProvider {
             region_file_id: handle.file_id(),
         };
-        // Incompressible 2 KiB values put each 64-row row group in its own cache blocks.
+        // Four row groups of 64 rows.
         let mut seed = 1u64;
         let values = (0..256)
             .map(|_| {
@@ -1712,18 +1712,14 @@ mod tests {
             .await
             .unwrap();
 
-        let cache = CacheStrategy::EnableAll(Arc::new(
-            CacheManager::builder()
-                .page_cache_size(64 * 1024 * 1024)
-                .build(),
-        ));
+        // No page cache: the reader gets the bytes read ahead only by handoff.
         let (context, selection) = ParquetReaderBuilder::new(
             FILE_DIR.to_string(),
             PathType::Bare,
             handle.clone(),
             object_store,
         )
-        .cache(cache)
+        .cache(CacheStrategy::Disabled)
         .build_reader_input(&mut ReaderMetrics::default())
         .await
         .unwrap()
@@ -1735,15 +1731,16 @@ mod tests {
         // A new read-ahead keeps one row group ahead, so a scan that stops early
         // wastes at most one row group.
         let mut read_ahead = ReadAhead::default();
-        assert!(read_ahead.try_load(2, &ranges[2]));
-        assert!(!read_ahead.try_load(3, &ranges[3]));
+        assert!(read_ahead.try_read(2, &ranges[2]));
+        assert!(!read_ahead.try_read(3, &ranges[3]));
         read_ahead.wait().await;
 
-        // The row group read ahead is served from the page cache; the others are not.
+        // The row group read ahead reads nothing more from storage; the others do.
         for (i, range) in ranges.iter().enumerate() {
+            let prefetched = if i == 2 { read_ahead.take(2) } else { None };
             let fetch_metrics = ParquetFetchMetrics::default();
             let mut reader = range
-                .flat_reader(None, Some(&fetch_metrics))
+                .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
                 .await
                 .unwrap()
                 .unwrap();

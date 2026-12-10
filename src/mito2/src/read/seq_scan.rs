@@ -43,7 +43,8 @@ use crate::read::flat_merge::FlatMergeReader;
 use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
-use crate::read::range_cache::{CachedRangeReader, build_range_cache_key};
+use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
+use crate::read::read_ahead::read_ahead_enabled;
 use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
@@ -535,7 +536,11 @@ impl SeqScan {
         // then the ref count won't be decremented.
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&partition_ranges);
-        let partition_pruner = Arc::new(PartitionPruner::new(pruner, &partition_ranges));
+        let mut partition_pruner = PartitionPruner::new(pruner, &partition_ranges);
+        if read_ahead_across_ranges(&stream_ctx) {
+            partition_pruner = partition_pruner.with_read_ahead();
+        }
+        let partition_pruner = Arc::new(partition_pruner);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();
@@ -806,6 +811,13 @@ pub(crate) fn compaction_input_channel_size() -> usize {
 
 /// Builds flat sources for the partition range and push them to the `sources` vector.
 /// Returns the estimated rows per batch after splitting if splitting is applied, or `None`.
+/// Returns whether a sequential scan reads row groups ahead across the partition
+/// ranges of a partition. Not when the range result cache may serve a range, whose
+/// row groups would be read for nothing.
+fn read_ahead_across_ranges(stream_ctx: &StreamContext) -> bool {
+    read_ahead_enabled(&stream_ctx.input) && !may_cache_range_results(stream_ctx)
+}
+
 pub(crate) async fn build_flat_sources(
     stream_ctx: &Arc<StreamContext>,
     part_range: &PartitionRange,

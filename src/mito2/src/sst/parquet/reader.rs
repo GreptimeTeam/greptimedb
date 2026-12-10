@@ -15,7 +15,6 @@
 //! Parquet reader.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,7 +85,8 @@ use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter, prefilter_read_projection,
 };
 use crate::sst::parquet::push_decoder::{
-    SstParquetRangeFetcher, build_sst_parquet_record_batch_stream, first_fetch_ranges,
+    PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
+    first_fetch_ranges,
 };
 use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
@@ -1803,6 +1803,8 @@ pub(crate) struct RowGroupBuildContext<'a> {
     pub(crate) row_selection: Option<RowSelection>,
     /// Metrics for tracking fetch operations.
     pub(crate) fetch_metrics: Option<&'a ParquetFetchMetrics>,
+    /// Bytes of the first read of the row group, read ahead of it.
+    pub(crate) prefetched: Option<PrefetchedRanges>,
 }
 
 impl RowGroupReaderBuilder {
@@ -1867,6 +1869,7 @@ impl RowGroupReaderBuilder {
                     build_ctx.row_selection,
                     self.projection.mask.clone(),
                     build_ctx.fetch_metrics,
+                    build_ctx.prefetched,
                 )
                 .await?;
             return self.make_projected_stream(stream);
@@ -1888,6 +1891,7 @@ impl RowGroupReaderBuilder {
                 refined_selection,
                 self.projection.mask.clone(),
                 build_ctx.fetch_metrics,
+                None,
             )
             .await?;
         self.make_projected_stream(stream)
@@ -1918,15 +1922,14 @@ impl RowGroupReaderBuilder {
         .boxed())
     }
 
-    /// Returns a fetcher and the ranges the first read of `row_group_idx` requests:
-    /// the prefilter columns if a prefilter applies, the projection otherwise.
-    /// `None` without a page cache, since loading pages into it is the only effect.
+    /// Prepares a read of the ranges the first read of `row_group_idx` fetches: the
+    /// prefilter columns if a prefilter applies, the projection otherwise. `None` if
+    /// that read needs no data.
     pub(crate) fn read_ahead_request(
         &self,
         row_group_idx: usize,
         row_selection: Option<RowSelection>,
-    ) -> Option<(SstParquetRangeFetcher, Vec<Range<u64>>)> {
-        self.cache_strategy.parquet_page_cache()?;
+    ) -> Option<PrefetchedRanges> {
         let projection = self
             .prefilter_builder
             .as_ref()
@@ -1952,7 +1955,7 @@ impl RowGroupReaderBuilder {
             None,
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
-        Some((fetcher, ranges))
+        Some(PrefetchedRanges::new(fetcher, ranges))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.
@@ -1962,6 +1965,7 @@ impl RowGroupReaderBuilder {
         row_selection: Option<RowSelection>,
         projection: ProjectionMask,
         fetch_metrics: Option<&ParquetFetchMetrics>,
+        prefetched: Option<PrefetchedRanges>,
     ) -> Result<ProjectedRecordBatchStream> {
         let range_fetcher = SstParquetRangeFetcher::new(
             self.file_handle.file_id(),
@@ -1971,7 +1975,8 @@ impl RowGroupReaderBuilder {
             fetch_metrics.cloned(),
         )
         .with_file_size(self.file_handle.meta_ref().file_size)
-        .with_memory_tracker(self.memory_tracker.clone());
+        .with_memory_tracker(self.memory_tracker.clone())
+        .with_prefetched(prefetched);
 
         build_sst_parquet_record_batch_stream(
             self.arrow_metadata.clone(),
@@ -2507,6 +2512,7 @@ impl ParquetReader {
                     row_group_idx,
                     Some(row_selection),
                     Some(&self.fetch_metrics),
+                    None,
                 ))
                 .await?;
             self.reader = Some(FlatPruneReader::new_with_row_group_reader(
@@ -2537,6 +2543,7 @@ impl ParquetReader {
                     row_group_idx,
                     Some(row_selection),
                     Some(&fetch_metrics),
+                    None,
                 ))
                 .await?;
             Some(FlatPruneReader::new_with_row_group_reader(
@@ -3241,6 +3248,7 @@ mod tests {
                     row_group_idx: 0,
                     row_selection: original_selection.clone(),
                     fetch_metrics: Some(&fetch_metrics),
+                    prefetched: None,
                 },
             )
             .await
@@ -3294,6 +3302,7 @@ mod tests {
                         RowSelector::skip(1),
                     ])),
                     fetch_metrics: fetch_metrics_ref,
+                    prefetched: None,
                 },
             )
             .await
@@ -3329,6 +3338,7 @@ mod tests {
                 row_group_idx: 1,
                 row_selection: None,
                 fetch_metrics: None,
+                prefetched: None,
             },
         )
         .await
@@ -3389,6 +3399,7 @@ mod tests {
                 row_group_idx,
                 row_selection: None,
                 fetch_metrics: Some(&fetch_metrics),
+                prefetched: None,
             },
         )
         .await
@@ -3475,6 +3486,7 @@ mod tests {
                 row_group_idx: 0,
                 row_selection: Some(incoming.clone()),
                 fetch_metrics: None,
+                prefetched: None,
             },
         )
         .await
@@ -3803,6 +3815,7 @@ mod tests {
                 row_selection,
                 reader_builder.projection.mask.clone(),
                 Some(&fetch_metrics),
+                None,
             )
             .await
             .unwrap();
