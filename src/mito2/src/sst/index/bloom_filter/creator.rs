@@ -40,8 +40,6 @@ use crate::error::{
     OperateAbortedIndexSnafu, PuffinAddBlobSnafu, PushBloomFilterValueSnafu, Result,
 };
 use crate::read::Batch;
-#[cfg(any(test, feature = "testing"))]
-use crate::sst::index::IndexBuildType;
 use crate::sst::index::TYPE_BLOOM_FILTER_INDEX;
 use crate::sst::index::bloom_filter::INDEX_BLOB_TYPE;
 use crate::sst::index::column::{column_index_rows, extract_json_type_hint_values};
@@ -91,7 +89,6 @@ impl BloomFilterIndexer {
         metadata: &RegionMetadataRef,
         intermediate_manager: IntermediateManager,
         memory_usage_threshold: Option<usize>,
-        _build_type: IndexBuildType,
     ) -> Result<Option<Self>> {
         let mut targets = Vec::new();
         for column in &metadata.column_metadatas {
@@ -666,15 +663,10 @@ pub(crate) mod tests {
         let memory_usage_threshold = Some(1024);
 
         let file_id = FileId::random();
-        let mut indexer = BloomFilterIndexer::new(
-            file_id,
-            &region_metadata,
-            intm_mgr,
-            memory_usage_threshold,
-            IndexBuildType::Flush,
-        )
-        .unwrap()
-        .unwrap();
+        let mut indexer =
+            BloomFilterIndexer::new(file_id, &region_metadata, intm_mgr, memory_usage_threshold)
+                .unwrap()
+                .unwrap();
 
         // push 20 rows
         let mut batch = new_batch("tag1", 0..10);
