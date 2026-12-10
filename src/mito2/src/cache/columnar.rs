@@ -424,35 +424,41 @@ impl SampleKeyFrameCache<'_> {
 }
 
 impl MetadataCache {
-    pub(crate) fn sample_discovery(
+    pub(crate) fn sample_discovery<'a>(
         &self,
         file: RegionFileId,
         generation: FileId,
         table_id: Option<u32>,
-        mut predicates: Vec<(u32, Box<str>)>,
+        predicates: impl Iterator<Item = Option<(u32, &'a str)>>,
     ) -> Option<SampleDiscoveryCache> {
         let cache = self.memory.as_ref()?.sst_decoded_meta_cache.as_ref()?;
-        if predicates.is_empty() {
+        let mut key_bytes = size_of::<SampleDiscoveryIdentity>() + 4 * size_of::<usize>();
+        let mut distinct = std::collections::BTreeSet::new();
+        for predicate in predicates {
+            let (id, value) = predicate?;
+            if !distinct.insert((id, value)) {
+                continue;
+            }
+            key_bytes = key_bytes
+                .saturating_add(size_of::<(u32, Box<str>)>())
+                .saturating_add(value.len());
+            if key_bytes > SAMPLE_DISCOVERY_MAX_BYTES {
+                return None;
+            }
+            decoded_metadata_weight(cache, key_bytes)?;
+        }
+        if distinct.is_empty() {
             return None;
         }
-        predicates.sort_unstable();
-        predicates.dedup();
-        let key_bytes = predicates
-            .iter()
-            .map(|(_, value)| size_of::<(u32, Box<str>)>() + value.len())
-            .sum::<usize>()
-            .saturating_add(size_of::<SampleDiscoveryIdentity>() + 4 * size_of::<usize>());
-        // Avoid spending time populating a key the cache cannot admit.
-        if key_bytes > SAMPLE_DISCOVERY_MAX_BYTES {
-            return None;
-        }
-        decoded_metadata_weight(cache, key_bytes)?;
         let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SampleDiscovery(Arc::new(
             SampleDiscoveryIdentity {
                 file,
                 generation,
                 table_id,
-                predicates: predicates.into_boxed_slice(),
+                predicates: distinct
+                    .into_iter()
+                    .map(|(id, value)| (id, value.into()))
+                    .collect(),
             },
         )));
         Some(SampleDiscoveryCache {
@@ -1000,6 +1006,39 @@ mod tests {
         assert!(matches!(block["tag"].as_ref(), Decoded::Null(7)));
     }
 
+    #[test]
+    fn discovery_key_admission_stops_before_reading_unused_literals() {
+        use store_api::storage::RegionId;
+
+        let file = RegionFileId::new(RegionId::new(42, 0), FileId::random());
+        let generation = FileId::random();
+        let disabled = MetadataCache {
+            memory: None,
+            disk: None,
+            download_on_miss: false,
+        };
+        let never_read = || std::iter::from_fn(|| panic!("unexpected discovery predicate"));
+        assert!(
+            disabled
+                .sample_discovery(file, generation, None, never_read())
+                .is_none()
+        );
+
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(128 * 1024)
+                .build(),
+        ));
+        let cache = strategy.columnar_metadata().unwrap();
+        let oversized = "a".repeat(SAMPLE_DISCOVERY_MAX_BYTES);
+        let predicates = std::iter::once(Some((1, oversized.as_str()))).chain(never_read());
+        assert!(
+            cache
+                .sample_discovery(file, generation, None, predicates)
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn discovery_keys_are_scoped_to_file_generation_table_and_equalities() {
         use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
@@ -1014,12 +1053,12 @@ mod tests {
         let cache = strategy.columnar_metadata().unwrap();
         let file = RegionFileId::new(RegionId::new(42, 0), FileId::random());
         let generation = FileId::random();
-        let lookup = |file, generation, table, predicates| {
+        let lookup = |file, generation, table, predicates: Vec<(u32, &str)>| {
             cache
-                .sample_discovery(file, generation, table, predicates)
+                .sample_discovery(file, generation, table, predicates.into_iter().map(Some))
                 .unwrap()
         };
-        let equalities = || vec![(1, "a".into()), (2, "b".into())];
+        let equalities = || vec![(1, "a"), (2, "b")];
         let initial = lookup(file, generation, Some(1), equalities());
         assert!(matches!(
             initial.get(&reservation).await,
@@ -1031,7 +1070,7 @@ mod tests {
             file,
             generation,
             Some(1),
-            vec![(2, "b".into()), (1, "a".into()), (1, "a".into())],
+            vec![(2, "b"), (1, "a"), (1, "a")],
         );
         assert!(
             matches!(canonical.get(&reservation).await, SampleDiscoveryLookup::Keys(keys) if keys.is_empty())
@@ -1045,12 +1084,7 @@ mod tests {
                 Some(1),
                 equalities(),
             ),
-            lookup(
-                file,
-                generation,
-                Some(1),
-                vec![(1, "b".into()), (2, "a".into())],
-            ),
+            lookup(file, generation, Some(1), vec![(1, "b"), (2, "a")]),
         ] {
             assert!(matches!(
                 miss.get(&reservation).await,
@@ -1075,7 +1109,7 @@ mod tests {
         ));
         assert!(
             cache
-                .sample_discovery(file, generation, Some(1), Vec::new())
+                .sample_discovery(file, generation, Some(1), std::iter::empty())
                 .is_none()
         );
     }
@@ -1099,7 +1133,7 @@ mod tests {
         let generation = FileId::random();
         let handle = || {
             cache
-                .sample_discovery(file, generation, Some(1), vec![(1, "a".into())])
+                .sample_discovery(file, generation, Some(1), std::iter::once(Some((1, "a"))))
                 .unwrap()
         };
         let keys = (0..256)

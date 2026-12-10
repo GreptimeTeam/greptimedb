@@ -3243,7 +3243,7 @@ async fn narthex_write_error_cleans_completed_parts_before_returning() {
 #[case::arrow_ipc_table_cached(true, true, Some(1), false)]
 #[case::arrow_ipc_filtered_cached(true, true, Some(1), true)]
 #[tokio::test]
-async fn narthex_prepared_discovery_empty_projection_skips_payload(
+async fn narthex_prepared_discovery_empty_projection_checks_bounded_ipc(
     #[case] ipc_pages: bool,
     #[case] cached: bool,
     #[case] table_id: Option<u32>,
@@ -3304,9 +3304,9 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload(
             .unwrap();
     for (attempt, (start, end, expected_rows, clips_time)) in [
         (None, None, 20, false),
+        (Some(1), Some(9), 16, true),
+        (Some(1), Some(9), 16, true),
         (Some(0), Some(10), 20, false),
-        (Some(1), Some(9), 16, true),
-        (Some(1), Some(9), 16, true),
     ]
     .into_iter()
     .enumerate()
@@ -3341,13 +3341,17 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload(
         );
         let reads = reads.lock().unwrap();
         let reached_file = reads.iter().any(|(path, _)| path.ends_with(".samples"));
-        assert_eq!(reached_file, !cached || attempt == 0 || clips_time);
+        let reads_samples = clips_time || (ipc_pages && (start.is_some() || end.is_some()));
+        assert_eq!(reached_file, !cached || attempt == 0 || reads_samples);
         let reached_payload = reads.iter().any(|(path, range)| {
             path.ends_with(".samples")
                 && range.offset() < framing.payload_end
                 && range.offset() + range.size().unwrap() > HEADER_SIZE
         });
-        assert_eq!(clips_time, reached_payload, "time range {start:?}..{end:?}");
+        assert_eq!(
+            reads_samples, reached_payload,
+            "time range {start:?}..{end:?}"
+        );
         if ipc_pages && clips_time {
             let directory = framing.root.payload;
             let reached_directory = reads.iter().any(|(path, range)| {
@@ -3357,7 +3361,7 @@ async fn narthex_prepared_discovery_empty_projection_skips_payload(
             });
             assert_eq!(
                 reached_directory,
-                !cached || (attempt == 2 && !mixed_tables)
+                !cached || (attempt == 1 && !mixed_tables)
             );
         }
     }
@@ -3710,25 +3714,29 @@ fn small_chunk_threshold_and_raw_fallback() {
 }
 
 #[tokio::test]
-async fn samples_preserve_opaque_label_suffix() {
-    let meta = metadata();
-    let store = store();
-    let format = ColumnarSamplesFormat::default();
-    let mut key = new_sparse_primary_key(&["host", "z"], &meta, 1, 7);
-    key.truncate(23);
-    let input = keyed_batch(&meta, std::slice::from_ref(&key), &[100], false);
-    let handle = build(&format, &store, meta, &[input]).await;
-    let batches = format
-        .reader(store, handle)
-        .await
-        .unwrap()
-        .read(full_request())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(batches[0].key().bytes(), key);
-    assert!(ExactSeriesKey::from_prevalidated_sparse_key(&key[..21]).is_none());
+async fn samples_reject_invalid_label_suffix_on_key_discovery() {
+    for ipc_pages in [false, true] {
+        let meta = metadata();
+        let store = store();
+        let format = ColumnarSamplesFormat {
+            ipc_pages,
+            ..Default::default()
+        };
+        let mut key = new_sparse_primary_key(&["host", "z"], &meta, 1, 7);
+        key.pop();
+        let input = keyed_batch(&meta, &[key], &[100], false);
+        let handle = build(&format, &store, meta, &[input]).await;
+        let reader = format.reader(store, handle).await.unwrap();
+        assert!(
+            reader
+                .read_series_keys(Some(1), None)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "reader accepted an invalid key with ipc_pages={ipc_pages}"
+        );
+    }
 }
 
 #[tokio::test]

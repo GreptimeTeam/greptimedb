@@ -8134,24 +8134,12 @@ fn multi_source_aggregate_scans<'a>(
     metrics: [&str; 2],
 ) -> [&'a datafusion::logical_expr::TableScan; 2] {
     let root = find_fused_series(plan).expect("the plan has a native multi-source fused root");
-    let [max, other] = root.children() else {
+    let [left, right] = root.children() else {
         panic!("expected two root segments: {plan}");
     };
-    let final_max = find_fused_series(max).expect("the max branch has a fused segment");
-    assert!(
-        matches!(&final_max.tree().root().expr, NativeExpr::Aggregate { op, .. }
-            if op.kind == AggregateKind::Max && op.stage == AggregateStage::Final),
-        "the max branch should finalize the partial aggregate: {plan}"
-    );
-    let partial_max = partial_below(final_max).expect("final max reads one partial segment");
-    assert!(
-        matches!(&partial_max.tree().root().expr, NativeExpr::Aggregate { op, .. }
-            if op.kind == AggregateKind::Max && op.stage == AggregateStage::Partial),
-        "the max branch should fold at its source: {plan}"
-    );
-    assert_eq!(Some(metrics[0]), final_max.binding().metric_name.as_deref());
-    let other = find_fused_series(other).expect("the second branch has a fused segment");
-    let sources = [partial_max, other];
+    let sources = [left, right].map(|child| {
+        find_fused_series(child).unwrap_or_else(|| panic!("expected a source segment: {plan}"))
+    });
     assert_eq!(
         metrics.map(Some),
         sources.map(|segment| segment.binding().metric_name.as_deref())
@@ -8177,7 +8165,8 @@ async fn native_fused_multi_source_aggregate_segmentation_plan() {
     )
     .await;
     let plan =
-        build_native_fused_plan_with_provider("max by (tag_0) (m) / sum(n)", true, provider).await;
+        build_native_fused_plan_with_provider("sum(max by (tag_0) (m)) / sum(n)", true, provider)
+            .await;
     let scans = multi_source_aggregate_scans(&plan, ["m", "n"]);
     for (scan, table_id) in scans.into_iter().zip([1024u32, 1025]) {
         assert_eq!("phy", scan.table_name.table());
@@ -8197,7 +8186,7 @@ async fn native_fused_multi_source_aggregate_segmentation_plan() {
 #[tokio::test]
 async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
     let plan = build_native_fused_plan_with_provider(
-        "max by (tag_0) (some_metric) / sum(other_metric)",
+        "sum(max by (tag_0) (some_metric)) / sum(other_metric)",
         true,
         native_two_table_provider(vec![]).await,
     )
@@ -8208,30 +8197,20 @@ async fn native_fused_multi_source_segments_bind_their_own_table_scan() {
 }
 
 #[tokio::test]
-async fn native_fused_multi_source_max_split_respects_the_parent_operation() {
-    let sum = build_native_fused_plan_with_provider(
-        "sum(max by (tag_0) (some_metric)) / sum(other_metric)",
-        true,
-        native_two_table_provider(vec![]).await,
-    )
-    .await;
-    assert!(find_fused_series(&sum).is_some(), "{sum}");
-    assert!(find_final_split(&sum).is_none(), "{sum}");
-
-    let ranked = build_native_fused_plan_with_provider(
-        "other_metric * on(tag_0) group_left() topk by (tag_0) (1, max by (tag_0) (some_metric))",
-        true,
-        native_two_table_provider(vec![]).await,
-    )
-    .await;
-    let final_segment = find_final_split(&ranked).unwrap_or_else(|| panic!("{ranked}"));
-    assert!(
-        final_segment.tree().root().any(&|node| {
-            matches!(&node.expr, NativeExpr::Aggregate { op, .. }
-                if op.kind == AggregateKind::Max && op.stage == AggregateStage::Final)
-        }),
-        "the ranked branch must consume the final max: {ranked}"
-    );
+async fn native_fused_multi_source_ranked_extrema_keep_complete_aggregation() {
+    for op in ["min", "max"] {
+        let query = format!(
+            "other_metric * on(tag_0) group_left() topk by (tag_0) (1, {op} by (tag_0) (some_metric))"
+        );
+        let plan = build_native_fused_plan_with_provider(
+            &query,
+            true,
+            native_two_table_provider(vec![]).await,
+        )
+        .await;
+        assert!(find_fused_series(&plan).is_some(), "{plan}");
+        assert!(find_final_split(&plan).is_none(), "{plan}");
+    }
 }
 
 /// Nested aggregates and their wrappers publish expression names, including segmented trees that

@@ -31,7 +31,6 @@ use datafusion::common::{DFSchema, DFSchemaRef};
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
-use datatypes::series::aggregate_state::AggregateStateKind;
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
 use datatypes::series::time::EvalGrid;
 use store_api::region_engine::RawLabelSource;
@@ -42,8 +41,7 @@ use crate::extension_plan::{
 };
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    AggregateKind, BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType,
-    reads_across_series,
+    BoundInput, METRIC_NAME, NativeExpr, NativeNode, NativeTree, NativeType, reads_across_series,
 };
 use crate::vector_match::Cardinality;
 
@@ -239,7 +237,7 @@ fn collect_segment<'a>(
     node: &'a NativeNode,
     sources: &mut Vec<usize>,
     cut: &mut Vec<&'a NativeNode>,
-    should_cut: &mut impl FnMut(&NativeNode, &NativeNode) -> bool,
+    canonical_segmentation: bool,
 ) {
     match &node.expr {
         NativeExpr::Input(input) => {
@@ -249,10 +247,10 @@ fn collect_segment<'a>(
         }
         expr => {
             for child in expr.children() {
-                if should_cut(node, child) {
+                if cut_as_segment(child, canonical_segmentation) {
                     cut.push(child);
                 } else {
-                    collect_segment(child, sources, cut, should_cut);
+                    collect_segment(child, sources, cut, canonical_segmentation);
                 }
             }
         }
@@ -346,18 +344,9 @@ fn rewrite_segment(
 
 /// Splits `node` into one segment and the subtrees cut out of it.
 pub fn cut_segments(node: &NativeNode, canonical_segmentation: bool) -> Segment {
-    cut_segments_where(node, |_, child| {
-        cut_as_segment(child, canonical_segmentation)
-    })
-}
-
-fn cut_segments_where(
-    node: &NativeNode,
-    mut should_cut: impl FnMut(&NativeNode, &NativeNode) -> bool,
-) -> Segment {
     let mut sources = Vec::new();
     let mut cut = Vec::new();
-    collect_segment(node, &mut sources, &mut cut, &mut should_cut);
+    collect_segment(node, &mut sources, &mut cut, canonical_segmentation);
     let mut next_cut = 0;
     let rewritten = rewrite_segment(node, &sources, &cut, &mut next_cut);
     debug_assert_eq!(next_cut, cut.len());
@@ -784,79 +773,6 @@ fn build_inner_segment(
     ))
 }
 
-/// Folds a branch under a multi-input query while its raw scan still owns complete series.
-fn build_aggregate_segment(
-    node: &NativeNode,
-    bare_scans: &[LogicalPlan],
-    per_source: &[SourceBinding],
-    split_series: &[bool],
-    source_tags: &[Vec<String>],
-    grid: &Arc<EvalGrid>,
-    output_tags_of: OutputTags,
-) -> Option<(LogicalPlan, Vec<String>)> {
-    if !contains_global_consumer(node) {
-        return None;
-    }
-    let mut sources = Vec::new();
-    collect_segment_inputs(node, &mut sources);
-    let [source] = sources.as_slice() else {
-        return None;
-    };
-    let scan = bare_scans.get(*source)?;
-    if *split_series.get(*source)? || !matches!(scan, LogicalPlan::TableScan(_)) {
-        return None;
-    }
-    let (metric, time_index, tags) = per_source.get(*source)?;
-    let tree = NativeTree::try_new(rewrite_inner_segment(node, &sources)).ok()?;
-    let (partial, final_tree) = FusedSeries::split_aggregate(&tree, time_index).ok()??;
-    let output_tags = output_tags_of(tree.root(), std::slice::from_ref(source_tags.get(*source)?))?;
-    let NativeType::AggregateState(state) = &partial.root().output else {
-        return None;
-    };
-    // Regrouping extrema preserves the choice of value across the extra exchange.
-    if !matches!(
-        state.kind,
-        AggregateStateKind::Min | AggregateStateKind::Max
-    ) {
-        return None;
-    }
-    let partial_binding = FusedSeriesBinding {
-        grid: Arc::clone(&state.grid),
-        time_index: time_index.clone(),
-        tags: tags.clone(),
-        metric_name: metric.clone(),
-    };
-    let partial = FusedSeries::try_new_state_export(
-        Arc::from("segment"),
-        partial,
-        partial_binding.clone(),
-        vec![scan.clone()],
-    )
-    .ok()?;
-    let frame = FusedSeries::series_frame_schema(&final_tree).ok()?;
-    let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
-    let final_plan = FusedSeries::try_new_with_format(
-        Arc::from("segment"),
-        final_tree,
-        FusedSeriesBinding {
-            grid: fused_publish_grid(tree.root(), grid),
-            ..partial_binding
-        },
-        vec![LogicalPlan::Extension(Extension {
-            node: Arc::new(partial),
-        })],
-        Arc::new(frame),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .ok()?;
-    Some((
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(final_plan),
-        }),
-        output_tags,
-    ))
-}
-
 /// Plans `tree` as several segments, or `None` when there is nothing to cut or a segment cannot be
 /// built; the caller then keeps the unsegmented plan.
 ///
@@ -870,7 +786,6 @@ pub fn segment_tree(
     source_tags: &[Vec<String>],
     bare_scans: &[LogicalPlan],
     per_source: &[SourceBinding],
-    split_series: &[bool],
     grid: &Arc<EvalGrid>,
     time_index: &str,
     tags: &[String],
@@ -904,34 +819,9 @@ pub fn segment_tree(
         {
             break;
         }
-        let mut aggregate_cuts = Vec::new();
-        let segment = cut_segments_where(current_tree.root(), |parent, child| {
-            // A sum over maxima can consume the complete max in its evaluated segment. A raw
-            // partial max here adds an exchange for the intermediate extrema states.
-            let max_below_sum = matches!(&parent.expr, NativeExpr::Aggregate { op, .. }
-                if op.kind == AggregateKind::Sum)
-                && matches!(&child.expr, NativeExpr::Aggregate { op, .. }
-                    if op.kind == AggregateKind::Max);
-            let aggregate = if first_iteration && bare_scans.len() > 1 && !max_below_sum {
-                build_aggregate_segment(
-                    child,
-                    bare_scans,
-                    per_source,
-                    split_series,
-                    &current_tags,
-                    grid,
-                    output_tags_of,
-                )
-            } else {
-                None
-            };
-            if aggregate.is_some() || cut_as_segment(child, canonical_segmentation) {
-                aggregate_cuts.push(aggregate);
-                true
-            } else {
-                false
-            }
-        });
+        // Multi-source extrema must retain the complete fold's tie order. Owning each
+        // series in one partition does not keep all contributions to a group together.
+        let segment = cut_segments(current_tree.root(), canonical_segmentation);
         if segment.cut.is_empty() {
             break;
         }
@@ -947,13 +837,11 @@ pub fn segment_tree(
             .iter()
             .map(|&index| current_source_ids.get(index).copied().flatten())
             .collect::<Vec<_>>();
-        for (cut, aggregate) in segment.cut.iter().zip(aggregate_cuts) {
+        for cut in &segment.cut {
             // A cut wrapping a global consumer is segmented recursively, so its inner canonical
             // boundary stays below the consumer.
             let canonical = matches!(cut.expr, NativeExpr::Merge { .. });
-            let built = if aggregate.is_some() {
-                aggregate
-            } else if first_iteration && contains_global_consumer(cut) {
+            let built = if first_iteration && contains_global_consumer(cut) {
                 let cut_tree = NativeTree::try_new(cut.clone()).ok()?;
                 let plan = segment_tree(
                     Arc::clone(&promql),
@@ -962,7 +850,6 @@ pub fn segment_tree(
                     &current_tags,
                     bare_scans,
                     per_source,
-                    split_series,
                     grid,
                     time_index,
                     tags,

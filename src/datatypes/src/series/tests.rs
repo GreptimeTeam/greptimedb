@@ -110,6 +110,23 @@ fn keep_only_and_remove_all_handle_metric_name_and_ordinary_labels() {
 }
 
 #[test]
+fn batch_without_label_columns_keeps_its_row_count_without_row_sizes() {
+    use super::SeriesLabelBatch;
+    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::record_batch::RecordBatch;
+
+    let values = Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+    let batch = Arc::new(SeriesLabelBatch::try_new(batch, Vec::new(), Arc::new(())).unwrap());
+    assert!(batch.row_sizes.is_empty());
+    let labels = SeriesLabels::from_batch(Some(Arc::from("cpu")), batch.clone(), 2).unwrap();
+    assert_eq!(labels.logical_byte_size(), 3);
+    assert_eq!(labels.tag_count(), 0);
+    assert!(labels.tags().is_empty());
+    assert!(SeriesLabels::from_batch(None, batch, 3).is_err());
+}
+
+#[test]
 fn batch_labels_borrow_values_and_retain_owner() {
     use super::{LabelStorage, SeriesLabelBatch};
     use arrow::array::{ArrayRef, Int64Array, StringArray};

@@ -99,6 +99,7 @@ impl<'de> serde::Deserialize<'de> for SeriesLabels {
 /// Columns map logical label names to UTF-8 arrays; null labels are absent.
 pub struct SeriesLabelBatch {
     columns: Vec<(Arc<str>, StringArray)>,
+    rows: usize,
     row_sizes: Box<[LabelRowSize]>,
     estimated_size: usize,
     _owner: Arc<dyn Any + Send + Sync>,
@@ -113,7 +114,7 @@ struct LabelRowSize {
 impl std::fmt::Debug for SeriesLabelBatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SeriesLabelBatch")
-            .field("rows", &self.row_sizes.len())
+            .field("rows", &self.rows)
             .field("labels", &self.columns.len())
             .finish_non_exhaustive()
     }
@@ -134,9 +135,13 @@ impl SeriesLabelBatch {
         }
 
         let mut labels = Vec::with_capacity(columns.len());
-        let mut row_sizes = vec![LabelRowSize::default(); batch.num_rows()].into_boxed_slice();
+        let rows = batch.num_rows();
+        let mut row_sizes = if columns.is_empty() {
+            Box::default()
+        } else {
+            vec![LabelRowSize::default(); rows].into_boxed_slice()
+        };
         let arc_header = 2 * std::mem::size_of::<usize>();
-        let rows = row_sizes.len();
         let mut estimated_size = (std::mem::size_of::<Self>() + arc_header)
             .saturating_add(
                 labels
@@ -176,10 +181,15 @@ impl SeriesLabelBatch {
         }
         Ok(Self {
             columns: labels,
+            rows,
             row_sizes,
             estimated_size,
             _owner: owner,
         })
+    }
+
+    fn row_size(&self, row: usize) -> LabelRowSize {
+        self.row_sizes.get(row).copied().unwrap_or_default()
     }
 
     /// Estimates retained buffers and one row view per batch row, including lazy
@@ -278,7 +288,7 @@ impl SeriesLabels {
                     .saturating_add(tag.value.len())
             }),
             LabelStorage::Batch(labels) => {
-                name_bytes.saturating_add(labels.batch.row_sizes[labels.row].text)
+                name_bytes.saturating_add(labels.batch.row_size(labels.row).text)
             }
         }
     }
@@ -287,7 +297,7 @@ impl SeriesLabels {
     pub fn tag_count(&self) -> usize {
         match &self.tags {
             LabelStorage::Owned(tags) => tags.len(),
-            LabelStorage::Batch(labels) => labels.batch.row_sizes[labels.row].tags,
+            LabelStorage::Batch(labels) => labels.batch.row_size(labels.row).tags,
         }
     }
 
@@ -330,7 +340,7 @@ impl SeriesLabels {
         batch: Arc<SeriesLabelBatch>,
         row: usize,
     ) -> Result<Self> {
-        if row >= batch.row_sizes.len() {
+        if row >= batch.rows {
             return invalid_series("series label row out of bounds");
         }
         Ok(Self {

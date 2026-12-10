@@ -32,6 +32,7 @@ use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
+use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
 use object_store::ObjectStore;
 use snafu::ResultExt;
 use store_api::storage::consts;
@@ -41,7 +42,7 @@ use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
     SampleDiscoveryCache,
 };
-use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
+use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
@@ -408,10 +409,10 @@ impl SamplesReader {
     }
 }
 impl SamplesFormatReader for SamplesReader {
-    fn sample_discovery_cache(
+    fn sample_discovery_cache<'a>(
         &self,
         table_id: Option<u32>,
-        predicates: Vec<(u32, Box<str>)>,
+        predicates: &mut dyn Iterator<Item = Option<(u32, &'a str)>>,
     ) -> Option<SampleDiscoveryCache> {
         self.cache.as_ref()?.sample_discovery(
             self.handle.file_id(),
@@ -891,6 +892,7 @@ struct GroupKeySelection<'a> {
     keys: Option<&'a BTreeSet<ExactSeriesKey>>,
     ordered: bool,
     remaining: Option<btree_set::Range<'a, ExactSeriesKey>>,
+    validator: SparsePrimaryKeyValidator,
 }
 
 impl<'a> GroupKeySelection<'a> {
@@ -898,7 +900,7 @@ impl<'a> GroupKeySelection<'a> {
         Self {
             keys,
             ordered: multiple_blocks && keys.is_some_and(|keys| keys.len() > 1),
-            remaining: None,
+            ..Default::default()
         }
     }
 
@@ -936,6 +938,7 @@ impl<'a> GroupKeySelection<'a> {
                 selected: true,
             });
         }
+        self.validator.validate(bytes).context(DecodeSnafu)?;
         let exact = ExactSeriesKey::from_prevalidated_sparse_key(bytes)
             .ok_or_else(|| invalid("truncated sample key prefix"))?;
         Ok(SelectedKey {

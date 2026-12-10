@@ -24,7 +24,6 @@ use datatypes::arrow::array::{ArrayBuilder, ArrayRef, StringBuilder, UInt32Array
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::value::Value;
 use futures::{TryStreamExt, stream::BoxStream};
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use mito_codec::row_converter::{PrimaryKeyCodec, SparseOffsetsCache, SparsePrimaryKeyCodec};
@@ -242,10 +241,10 @@ struct NarthexSamplesReader {
 }
 
 impl SamplesFormatReader for NarthexSamplesReader {
-    fn sample_discovery_cache(
+    fn sample_discovery_cache<'a>(
         &self,
         table_id: Option<u32>,
-        predicates: Vec<(u32, Box<str>)>,
+        predicates: &mut dyn Iterator<Item = Option<(u32, &'a str)>>,
     ) -> Option<SampleDiscoveryCache> {
         self.reader.sample_discovery_cache(table_id, predicates)
     }
@@ -363,22 +362,16 @@ impl NarthexSeriesReader {
             return None;
         }
         // The reader filter compiles equality according to the stored primary key column.
-        let predicates = key_filters
-            .iter()
-            .map(|filter| {
-                let column = self.metadata.column_by_name(filter.column_name())?;
-                if column.semantic_type != SemanticType::Tag {
-                    return None;
-                }
-                self.metadata.primary_key_index(column.column_id)?;
-                let Value::String(value) = filter.literal_value()? else {
-                    return None;
-                };
-                Some((column.column_id, value.as_utf8().into()))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let mut predicates = key_filters.iter().map(|filter| {
+            let column = self.metadata.column_by_name(filter.column_name())?;
+            if column.semantic_type != SemanticType::Tag {
+                return None;
+            }
+            self.metadata.primary_key_index(column.column_id)?;
+            Some((column.column_id, filter.literal_str()?))
+        });
         self.samples
-            .sample_discovery_cache(request.table_id, predicates)
+            .sample_discovery_cache(request.table_id, &mut predicates)
     }
 }
 
@@ -397,7 +390,7 @@ impl FormatReader for NarthexSeriesReader {
             .iter()
             .filter(|filter| {
                 filter.is_eq()
-                    && matches!(filter.literal_value(), Some(Value::String(_)))
+                    && filter.literal_str().is_some()
                     && self
                         .metadata
                         .column_by_name(filter.column_name())

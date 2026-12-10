@@ -320,10 +320,10 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
 
     /// Resolves a metadata cache entry when this reader pins an immutable sample file.
-    fn sample_discovery_cache(
+    fn sample_discovery_cache<'a>(
         &self,
         _table_id: Option<u32>,
-        _predicates: Vec<(u32, Box<str>)>,
+        _predicates: &mut dyn Iterator<Item = Option<(u32, &'a str)>>,
     ) -> Option<SampleDiscoveryCache> {
         None
     }
