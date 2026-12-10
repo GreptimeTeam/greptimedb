@@ -171,28 +171,40 @@ fn test_standalone_startup_loads_write_cache_and_legacy_keys() {
     assert!(mito.enable_write_cache);
     assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
     assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
+    let DatanodeWalConfig::Kafka(kafka) = &opts.component.wal else {
+        panic!("expected the Kafka WAL provider");
+    };
+    assert_eq!(kafka.max_batch_bytes, ReadableSize::kb(512));
 }
 
 #[test]
 fn test_datanode_startup_loads_quoted_source_paths() {
     let mut file = create_named_temp_file();
-    write!(
-        file,
-        r#"
+    file.write_all(
+        br#"
         node_id = 1
         "logging.level" = "warn"
         "runtime[0]" = 4
+        "runtime[1]" = 2
+        "runtime[2]" = 16
+        "runtime[3]" = 4
+        "runtime[4]" = 4
+        "runtime[5]" = { enable = true, query_weight = 9 }
         "region_engine[0].mito.write_cache_size" = "20GiB"
         "region_engine[-2].mito.write_cache_ttl" = "8h"
         "#,
     )
     .unwrap();
-
     let opts = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
         .load_options(&GlobalOptions::default())
         .unwrap();
     assert_eq!(opts.component.logging.level.as_deref(), Some("warn"));
     assert_eq!(opts.runtime.global_rt_size, 4);
+    assert!(opts.runtime.experimental_workload_scheduler.enable);
+    assert_eq!(
+        opts.runtime.experimental_workload_scheduler.query_weight,
+        NonZeroU32::new(9).unwrap()
+    );
     let mito = find_mito(&opts.component.region_engine);
     assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
     assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
@@ -221,6 +233,77 @@ fn test_datanode_startup_rejects_unknown_keys_in_quoted_array_paths() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn test_startup_rejects_positional_struct_sequences() {
+    let mut file = create_named_temp_file();
+    file.write_all(
+        br#"
+        node_id = 1
+        runtime = [4, 2, 16, 4, 4, { enable = true, scheduler_weight = 9 }]
+        "#,
+    )
+    .unwrap();
+
+    let error = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
+        .load_options(&GlobalOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("runtime (as a sequence"), "{error}");
+}
+
+#[test]
+fn test_standalone_startup_loads_enum_tables_and_rejects_unknown_variants() {
+    let mut file = create_named_temp_file();
+    file.write_all(br#""mysql.tls.mode.require" = {}"#).unwrap();
+    cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
+        .load_options(&GlobalOptions::default())
+        .unwrap();
+
+    // The variant name is checked while loading, before the key check runs.
+    let mut file = create_named_temp_file();
+    file.write_all(br#""mysql.tls.mode.unknown_mode" = {}"#)
+        .unwrap();
+    // The chain's source carries the variant error; the outermost context is the load.
+    let error = cmd::standalone::Command::parse_from(start_args("standalone", file.path()))
+        .load_options(&GlobalOptions::default())
+        .unwrap_err();
+    let mut chain = vec![error.to_string()];
+    let mut source = std::error::Error::source(&error);
+    while let Some(link) = source {
+        chain.push(link.to_string());
+        source = link.source();
+    }
+    assert!(
+        chain.iter().any(|link| link.contains("unknown variant")),
+        "{chain:?}"
+    );
+}
+
+#[test]
+fn test_startup_accepts_removed_kafka_index_options() {
+    let mut file = create_named_temp_file();
+    write!(
+        file,
+        r#"
+        [wal]
+        provider = "kafka"
+        create_index = true
+        dump_index_interval = "10s"
+        "#,
+    )
+    .unwrap();
+
+    let global = GlobalOptions::default();
+    let datanode = cmd::datanode::Command::parse_from(
+        start_args("datanode", file.path())
+            .into_iter()
+            .chain(["--node-id", "1"]),
+    );
+    let standalone = cmd::standalone::Command::parse_from(start_args("standalone", file.path()));
+    datanode.load_options(&global).unwrap();
+    standalone.load_options(&global).unwrap();
 }
 
 #[test]

@@ -206,10 +206,20 @@ fn collect_unknown_keys(input: &Value, shape: &JsonValue, path: &str, keys: &mut
                 }
             }
         }
+        // A single-key table is the other accepted spelling of an enum, e.g.
+        // `mode = { require = {} }`. The name of that one key is the variant.
+        (ValueKind::Table(fields), JsonValue::String(_)) if fields.len() == 1 => {}
         (ValueKind::Array(entries), JsonValue::Array(shapes)) => {
             for (index, (input, shape)) in entries.iter().zip(shapes).enumerate() {
                 collect_unknown_keys(input, shape, &format!("{path}[{index}]"), keys);
             }
+        }
+        // A struct also deserializes from a sequence, but its field names and their
+        // declaration order are not recoverable from the serialized table, so keys
+        // inside such a sequence cannot be checked. Reject the sequence rather than
+        // silently skipping a typo, and name the spelling so the fix is obvious.
+        (ValueKind::Array(_), JsonValue::Object(_)) => {
+            keys.push(format!("{path} (as a sequence; use a named table instead)"));
         }
         _ => {}
     }
@@ -232,11 +242,14 @@ fn shape_at_source_path<'a>(
     while !path.is_empty() && !shape.is_null() {
         if let Some(indexed) = path.strip_prefix('[') {
             let (index, tail) = indexed.split_once(']')?;
-            // A scalar assignment at an index introduces no field names. Serde can
-            // read a struct from a sequence, and sets can serialize fewer entries.
-            if tail.is_empty()
-                && (shape.is_array() || shape.is_object())
-                && !matches!(input.kind, ValueKind::Table(_) | ValueKind::Array(_))
+            // A struct read from a sequence has no checkable field names: the loader
+            // validates them and the serialized table cannot be matched by index. An
+            // index into a sequence shape is likewise opaque for a scalar, since sets
+            // can serialize fewer entries than they consume.
+            if shape.is_object()
+                || (tail.is_empty()
+                    && shape.is_array()
+                    && !matches!(input.kind, ValueKind::Table(_) | ValueKind::Array(_)))
             {
                 return Some(&JsonValue::Null);
             }
@@ -254,6 +267,11 @@ fn shape_at_source_path<'a>(
             let (key, tail) = keys.split_at(keys.find(['.', '[']).unwrap_or(keys.len()));
             shape = shape.get(key)?;
             path = tail;
+            // The remaining segments name an enum variant, the quoted spelling of
+            // `mode = { require = {} }`. The loader has already checked the variant name.
+            if shape.is_string() {
+                return Some(&JsonValue::Null);
+            }
         }
     }
     Some(shape)

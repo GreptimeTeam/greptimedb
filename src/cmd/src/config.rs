@@ -97,11 +97,6 @@ impl ServerConfig for FrontendOptions {
 
 impl ServerConfig for MetasrvOptions {
     fn include_additional_file_keys(shape: &mut Value) -> serde_json::Result<()> {
-        // The backend's unit variants also deserialize from single-key tables.
-        if let Some(variant) = shape["backend"].as_str() {
-            shape["backend"] = serde_json::json!({ variant: {} });
-        }
-
         // The example places Kafka settings under the default `raft_engine` provider.
         let wal = &mut shape["wal"];
         include_fields(wal, serde_json::to_value(MetasrvKafkaConfig::default())?);
@@ -135,6 +130,9 @@ fn include_storage_node_keys(shape: &mut Value) -> serde_json::Result<()> {
     include_fields(wal, serde_json::to_value(DatanodeKafkaConfig::default())?);
     include_fields(wal, serde_json::to_value(ObjectStoreWalConfig::default())?);
     include_kafka_security_keys(wal)?;
+    // Removed with the WAL index (#9563); both keys stay accepted as no-ops.
+    wal["create_index"] = Value::Null;
+    wal["dump_index_interval"] = Value::Null;
     wal["max_batch_size"] = Value::Null; // Legacy Kafka alias for `max_batch_bytes`.
 
     for entry in shape["region_engine"].as_array_mut().into_iter().flatten() {
