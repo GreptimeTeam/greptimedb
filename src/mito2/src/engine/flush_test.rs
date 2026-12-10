@@ -197,8 +197,10 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     let ranges = mem.ranges(None, RangesOptions::default()).unwrap();
     let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
     let file_id = encoded.sst_info.file_id;
-    let prefix =
-        crate::sst::location::narthex_file_dir(&region.access_layer.build_region_dir(id), file_id);
+    let prefix = crate::sst::location::narthex_samples_dir(
+        &region.access_layer.build_region_dir(id),
+        file_id,
+    );
     armed.store(true, Ordering::SeqCst);
     engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))

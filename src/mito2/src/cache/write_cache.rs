@@ -1017,7 +1017,7 @@ mod tests {
         let remote = new_fs_store(remote_root.path().to_str().unwrap()).layer(layer);
         let owner = RegionId::new(1, 1);
         let id = FileId::random();
-        let artifact_dir = crate::sst::location::narthex_file_dir("region", id);
+        let artifact_dir = crate::sst::location::narthex_series_index_dir("region", id);
         let mut inventory = Vec::new();
         for (part, name) in [
             (0, "part-0.series"),

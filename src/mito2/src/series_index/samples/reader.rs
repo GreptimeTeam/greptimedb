@@ -218,7 +218,7 @@ impl SamplesReader {
         require(file.valid_inventory(), "invalid sample tail inventory")?;
         let samples = samples_meta(&handle)?;
         let identity = MetadataIdentity::SamplesTails(handle.file_id());
-        let prefix: Arc<str> = location::narthex_file_dir(region_dir, file.file_id).into();
+        let prefix: Arc<str> = location::narthex_samples_dir(region_dir, file.file_id).into();
         // Object readers stay scan-local. The shared cache keeps only metadata.
         let opened_parts = Arc::new(OnceLock::new());
         let loader_parts = opened_parts.clone();

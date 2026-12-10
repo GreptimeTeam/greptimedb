@@ -47,7 +47,7 @@ use crate::error::{
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::column::fulltext_target_options;
-use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranch};
+use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::puffin_manager::{
     PuffinManagerFactory, SstPuffinBlob, SstPuffinDir, SstPuffinManager, SstPuffinReader,
@@ -491,6 +491,7 @@ impl FulltextIndexApplier {
 
         let predicates = Self::request_to_predicates(request, &config);
         if predicates.is_empty() {
+            // Nothing to prune with, so skip the bloom filter read of this column.
             return Ok(false);
         }
 
@@ -617,14 +618,18 @@ impl FulltextIndexApplier {
             }
             let mut branches = Vec::with_capacity(group.len());
             for branch in group {
-                let mut branch_probes = match branch {
-                    OrBranch::Term(term) => {
-                        probes(term.col_lowered, extract_term_probes(&term.term))
-                    }
-                    OrBranch::Like(like) => {
-                        probes(like.col_lowered, extract_like_probes(&like.pattern))
-                    }
-                };
+                let mut branch_probes = branch
+                    .leaves
+                    .iter()
+                    .flat_map(|leaf| match leaf {
+                        OrBranchLeaf::Term(term) => {
+                            probes(term.col_lowered, extract_term_probes(&term.term))
+                        }
+                        OrBranchLeaf::Like(like) => {
+                            probes(like.col_lowered, extract_like_probes(&like.pattern))
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 branch_probes.sort();
                 branch_probes.dedup();
                 // A branch without a probe could still match a row group this
@@ -938,7 +943,9 @@ mod tests {
 
     use super::*;
     use crate::cache::index::result_cache::PredicateKey;
-    use crate::sst::index::fulltext_index::applier::builder::{FulltextLike, FulltextTerm};
+    use crate::sst::index::fulltext_index::applier::builder::{
+        FulltextLike, FulltextTerm, OrBranch,
+    };
 
     #[test]
     fn test_json_fulltext_sst_compatibility() {
@@ -1312,10 +1319,12 @@ mod tests {
     }
 
     fn term_branch(term: &str, col_lowered: bool) -> OrBranch {
-        OrBranch::Term(FulltextTerm {
-            col_lowered,
-            term: term.into(),
-        })
+        OrBranch {
+            leaves: vec![OrBranchLeaf::Term(FulltextTerm {
+                col_lowered,
+                term: term.into(),
+            })],
+        }
     }
 
     /// Returns the probe lists of the predicates for `request`, sorted.
@@ -1345,6 +1354,37 @@ mod tests {
             vec![
                 BTreeSet::from([b"connection".to_vec(), b"timeout".to_vec()]),
                 BTreeSet::from([b"refused".to_vec(), b"timeout".to_vec()]),
+            ]
+        );
+
+        // A branch that is a conjunction of leaves needs every leaf's probes, so
+        // `matches_term(col, 'timeout') OR (matches_term(col, 'disk') AND
+        // col LIKE '% gamma theta')` keeps the row groups of exactly
+        // `(timeout OR disk) AND (timeout OR gamma) AND (timeout OR theta)`.
+        let conjunctive = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("timeout", false),
+                OrBranch {
+                    leaves: vec![
+                        OrBranchLeaf::Term(FulltextTerm {
+                            col_lowered: false,
+                            term: "disk".into(),
+                        }),
+                        OrBranchLeaf::Like(FulltextLike {
+                            col_lowered: false,
+                            pattern: "% gamma theta".into(),
+                        }),
+                    ],
+                },
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_lists(&conjunctive, &test_config(false)),
+            vec![
+                BTreeSet::from([b"disk".to_vec(), b"timeout".to_vec()]),
+                BTreeSet::from([b"gamma".to_vec(), b"timeout".to_vec()]),
+                BTreeSet::from([b"theta".to_vec(), b"timeout".to_vec()]),
             ]
         );
     }
@@ -1467,13 +1507,29 @@ mod tests {
             BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()])
         );
 
+        // A branch left without a leaf has no probe either, so the group is dropped
+        // rather than pruned on the branches that do have one.
+        let empty_branch = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("alpha", false),
+                OrBranch { leaves: vec![] },
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false))
+                .is_empty()
+        );
+
         // A group whose branches all have probes keeps one probe per branch.
         let usable = FulltextRequest {
             or_groups: vec![vec![
-                OrBranch::Like(FulltextLike {
-                    col_lowered: false,
-                    pattern: "flow %error".into(),
-                }),
+                OrBranch {
+                    leaves: vec![OrBranchLeaf::Like(FulltextLike {
+                        col_lowered: false,
+                        pattern: "flow %error".into(),
+                    })],
+                },
                 term_branch("disk", false),
             ]],
             ..Default::default()
