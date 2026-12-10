@@ -1,6 +1,6 @@
 create database '㊙️database';
 
-Error: 1002(Unexpected), Unexpected, violated: Invalid database name: ㊙️database
+Error: 1004(InvalidArguments), Invalid SQL, error: Invalid database name: ㊙️database
 
 create database illegal-database;
 

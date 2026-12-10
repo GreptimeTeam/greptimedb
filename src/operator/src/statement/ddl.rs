@@ -2499,15 +2499,15 @@ impl StatementExecutor {
         let catalog = query_context.current_catalog();
         ensure!(
             NAME_PATTERN_REG.is_match(catalog),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid catalog name: {}", catalog)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid catalog name: {}", catalog)
             }
         );
 
         ensure!(
             NAME_PATTERN_REG.is_match(database),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid database name: {}", database)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid database name: {}", database)
             }
         );
 
@@ -2667,8 +2667,8 @@ pub fn verify_alter(
     if let AlterKind::RenameTable { new_table_name } = alter_kind {
         ensure!(
             NAME_PATTERN_REG.is_match(new_table_name),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid table name: {}", new_table_name)
+            InvalidTableNameSnafu {
+                table_name: new_table_name,
             }
         );
         // Renaming INTO a computed graph table's name would let the overlay
@@ -4186,6 +4186,26 @@ WITH ('repartition.column.hint' = ' host ')",
             }],
         }));
         assert!(verify_alter(1, table_info, drop).unwrap());
+    }
+
+    #[test]
+    fn test_verify_alter_rejects_invalid_rename_table_name() {
+        let expr = create_expr_from_sql("CREATE TABLE t (ts TIMESTAMP TIME INDEX);");
+        let table_info = Arc::new(create_table_info(&expr, vec![]).unwrap());
+        let rename = AlterTableExpr {
+            catalog_name: "greptime".to_string(),
+            schema_name: "public".to_string(),
+            table_name: "t".to_string(),
+            kind: Some(Kind::RenameTable(api::v1::RenameTable {
+                new_table_name: "Hi👋".to_string(),
+            })),
+        };
+
+        let err = verify_alter(1, table_info, rename).unwrap_err();
+        assert_eq!(
+            common_error::ext::ErrorExt::status_code(&err),
+            common_error::status_code::StatusCode::InvalidArguments
+        );
     }
 
     #[test]
