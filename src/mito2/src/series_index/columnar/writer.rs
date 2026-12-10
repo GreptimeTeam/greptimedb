@@ -22,8 +22,9 @@ use mito_codec::row_converter::SparseOffsetsCache;
 use object_store::ObjectStore;
 use store_api::metadata::RegionMetadataRef;
 
+use crate::cache::file_cache::FileType;
 use crate::error::Result;
-use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactObject};
+use crate::series_index::artifact::{ArtifactMetadata, ArtifactObject};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integers};
 use crate::series_index::columnar::metadata::{
@@ -52,7 +53,6 @@ pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
     prefix: String,
     generation: store_api::storage::FileId,
-    time_range: crate::sst::file::FileTimeRange,
     parts: Vec<Part>,
     outputs: Outputs,
     tags: Vec<(u32, std::sync::Arc<str>)>,
@@ -100,7 +100,6 @@ impl ColumnarWriter {
             options,
             prefix,
             generation: file.file_id,
-            time_range: file.time_range,
             parts: Vec::new(),
             outputs: Outputs {
                 store,
@@ -357,13 +356,7 @@ impl ColumnarWriter {
         }
         let metadata_start = self.position;
         if final_part {
-            catalog::write_descriptor(
-                &mut self.outputs,
-                &mut self.position,
-                self.time_range,
-                &self.parts,
-            )
-            .await?;
+            catalog::write_descriptor(&mut self.outputs, &mut self.position, &self.parts).await?;
         }
         let file_length = self
             .position
@@ -381,7 +374,7 @@ impl ColumnarWriter {
             extension_size: 0,
         };
         self.outputs.write(trailer.encode()).await?;
-        self.outputs.close().await?;
+        self.outputs.close(FileType::Series(part_id)).await?;
         self.parts[part_id as usize].file_size = file_length;
         self.position = 0;
         self.part_rows = 0;
@@ -416,12 +409,7 @@ impl ColumnarWriter {
                 .ok_or_else(|| invalid("series artifact length overflow"))?;
         }
         self.outputs.commit().await;
-        Ok(ArtifactMetadata {
-            format: ArtifactFormat::ColumnarSeries,
-            generation: self.generation,
-            objects,
-            file_size,
-        })
+        Ok(ArtifactMetadata { objects, file_size })
     }
 }
 

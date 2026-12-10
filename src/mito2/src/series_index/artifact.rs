@@ -14,29 +14,16 @@
 
 //! Immutable, potentially multi-object format outputs.
 
-use serde::{Deserialize, Serialize};
-use store_api::storage::FileId;
-
 use crate::error::Error;
 use crate::series_index::columnar::invalid;
 use crate::sst::file::NarthexSamplePartMeta;
 
-/// Persisted artifact identifiers. Concrete codecs are added with their implementations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum ArtifactFormat {
-    #[serde(rename = "columnar-series")]
-    ColumnarSeries,
-    #[serde(rename = "columnar-samples")]
-    ColumnarSamples,
-}
-
 /// One immutable object produced by a backend build.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArtifactObject {
     pub(crate) path: String,
     pub(crate) file_size: u64,
     /// Encoded metadata at the end of a samples part.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tail_size: Option<u64>,
 }
 
@@ -54,12 +41,10 @@ impl TryFrom<&ArtifactObject> for NarthexSamplePartMeta {
     }
 }
 
-/// Identifies the exact bytes produced by one backend build.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Inventory of the objects produced by one writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArtifactMetadata {
-    pub(crate) format: ArtifactFormat,
-    pub(crate) generation: FileId,
-    /// Every object owned by this build, including metadata and auxiliary files.
+    /// Every object owned by this build, in part order.
     pub(crate) objects: Vec<ArtifactObject>,
     pub(crate) file_size: u64,
 }

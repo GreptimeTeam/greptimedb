@@ -35,7 +35,6 @@ use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
-use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
 use crate::series_index::format::{FormatWriter, SamplesFormatReader};
@@ -178,7 +177,6 @@ pub(crate) async fn write_samples(
         store,
         &prefix,
         id,
-        id,
     )?);
     if let Some(cache) = cache {
         writer.set_upload(NarthexUpload::new(
@@ -186,7 +184,6 @@ pub(crate) async fn write_samples(
             layer.object_store(),
             prefix,
             RegionFileId::new(region_id, id),
-            ArtifactFormat::ColumnarSamples,
             request.op_type,
             cancellation.clone(),
         ));
@@ -343,7 +340,6 @@ pub(crate) async fn write_series(
             layer.object_store(),
             location::narthex_file_dir(&region_dir, id),
             RegionFileId::new(metadata.region_id, id),
-            ArtifactFormat::ColumnarSeries,
             OperationType::Compact,
             None,
         ));

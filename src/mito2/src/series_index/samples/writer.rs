@@ -33,20 +33,21 @@ use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, consts};
 
+use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
-use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactObject};
+use crate::series_index::artifact::{ArtifactMetadata, ArtifactObject};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
     ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MemorySamplePart, MetricSeriesId, Part, SHUFFLED_FLOAT64_ENCODING, SamplesLayout,
-    TimestampColumn, TimestampUnit, ValueColumn, codec, histogram, invalid, require, valid_rows,
-    validate_narthex_metadata,
+    MemorySamplePart, MetricSeriesId, Part, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
+    SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit, ValueColumn, codec, histogram,
+    invalid, require, valid_rows, validate_narthex_metadata,
 };
 use crate::sst::file::NarthexSamplePartMeta;
 use crate::sst::location::narthex_part_path;
@@ -102,10 +103,10 @@ impl Destination {
         }
     }
 
-    async fn close(&mut self, file_size: u64, tail_size: u64) -> Result<()> {
+    async fn close(&mut self, part_id: u32, file_size: u64, tail_size: u64) -> Result<()> {
         match self {
             Self::Store { outputs, parts } => {
-                outputs.close().await?;
+                outputs.close(FileType::Samples(part_id)).await?;
                 parts.push(NarthexSamplePartMeta {
                     file_size,
                     tail_size,
@@ -268,8 +269,7 @@ impl SamplesWriter {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
+        file_id: FileId,
     ) -> Result<Self> {
         Self::with_destination(
             options,
@@ -285,8 +285,7 @@ impl SamplesWriter {
                 parts: Default::default(),
             },
             prefix,
-            source_file_id,
-            generation,
+            file_id,
         )
     }
 
@@ -295,8 +294,7 @@ impl SamplesWriter {
         metadata: RegionMetadataRef,
         outputs: Destination,
         prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
+        file_id: FileId,
     ) -> Result<Self> {
         validate_narthex_metadata(&metadata)?;
         require(
@@ -322,21 +320,20 @@ impl SamplesWriter {
             .transpose()?;
         let pending_fields = fields.iter().map(PendingField::new).collect();
         let manifest = Manifest {
-            format: ArtifactFormat::ColumnarSamples,
-            layout: if options.ipc_pages {
-                SamplesLayout::ArrowIpc
-            } else {
-                SamplesLayout::SeriesBlocks
+            file_id,
+            schema: SamplesSchema {
+                layout: if options.ipc_pages {
+                    SamplesLayout::ArrowIpc
+                } else {
+                    SamplesLayout::SeriesBlocks
+                },
+                timestamp: TimestampColumn {
+                    column_id: timestamp.column_id,
+                    name: timestamp.column_schema.name.clone(),
+                    unit: TimestampUnit::from_arrow(&unit),
+                },
+                fields,
             },
-            identity_encoding: IdentityEncoding::CURRENT_SAMPLES,
-            source_file_id,
-            generation,
-            timestamp: TimestampColumn {
-                column_id: timestamp.column_id,
-                name: timestamp.column_schema.name.clone(),
-                unit: TimestampUnit::from_arrow(&unit),
-            },
-            fields,
             files: Vec::new(),
         };
         manifest.validate_schema()?;
@@ -387,7 +384,6 @@ impl SamplesWriter {
             },
             "memory/",
             id,
-            id,
         )
     }
 
@@ -412,11 +408,11 @@ impl SamplesWriter {
             unreachable!()
         };
         Ok(NarthexBulkPart::new(MemoryArtifact {
-            file_id: self.manifest.source_file_id,
+            file_id: self.manifest.file_id,
             parts,
             keys: Bytes::from(keys.into_boxed_slice()),
             blocks,
-            fields: self.manifest.fields,
+            fields: self.manifest.schema.fields,
         }))
     }
 
@@ -498,9 +494,10 @@ impl SamplesWriter {
                 .column_by_name(name)
                 .ok_or_else(|| invalid(format!("missing sample input column {name}")))
         };
-        let time = column(&self.manifest.timestamp.name)?;
+        let time = column(&self.manifest.schema.timestamp.name)?;
         require(
-            time.data_type() == &DataType::Timestamp(self.manifest.timestamp.unit.arrow(), None)
+            time.data_type()
+                == &DataType::Timestamp(self.manifest.schema.timestamp.unit.arrow(), None)
                 && time.null_count() == 0,
             "samples timestamp type/null mismatch",
         )?;
@@ -520,6 +517,7 @@ impl SamplesWriter {
         )?;
         let fields = self
             .manifest
+            .schema
             .fields
             .iter()
             .map(|field| {
@@ -841,11 +839,12 @@ impl SamplesWriter {
         }
         let part_id = u32::try_from(self.outputs.part_count())
             .map_err(|_| invalid("too many sample parts"))?;
-        self.manifest
-            .files
-            .push(Part::from_groups(part_id, &groups)?);
-        let descriptor = serde_json::to_vec(&self.manifest).context(SerdeJsonSnafu)?;
-        self.manifest.files.clear();
+        let descriptor = PartDescriptor {
+            file_id: self.manifest.file_id,
+            schema: &self.manifest.schema,
+            part: Part::from_groups(part_id, &groups)?,
+        };
+        let descriptor = serde_json::to_vec(&descriptor).context(SerdeJsonSnafu)?;
         require(
             descriptor.len() <= MANIFEST_LIMIT,
             "sample part descriptor exceeds limit",
@@ -858,7 +857,7 @@ impl SamplesWriter {
             .ok_or_else(|| invalid("sample part length overflow"))?;
         self.output_buffer.write(&mut self.outputs, &bytes).await?;
         self.output_buffer.flush(&mut self.outputs).await?;
-        self.outputs.close(file_size, tail_size).await?;
+        self.outputs.close(part_id, file_size, tail_size).await?;
         self.position = 0;
         Ok(())
     }
@@ -886,12 +885,7 @@ impl SamplesWriter {
             });
         }
         outputs.commit().await;
-        Ok(ArtifactMetadata {
-            format: ArtifactFormat::ColumnarSamples,
-            generation: self.manifest.generation,
-            objects,
-            file_size,
-        })
+        Ok(ArtifactMetadata { objects, file_size })
     }
 }
 
@@ -1000,7 +994,7 @@ fn encode_block(
     let encoding = codec::append_time(&scratch.timestamps, out);
     push(
         1,
-        manifest.timestamp.column_id,
+        manifest.schema.timestamp.column_id,
         encoding,
         out,
         0,
@@ -1013,7 +1007,7 @@ fn encode_block(
     let start = out.len();
     let encoding = codec::append_operations(&scratch.operations, out);
     push(3, 0, encoding, out, 0, start, &mut scratch.compressed)?;
-    for (field, pending) in manifest.fields.iter().zip(fields) {
+    for (field, pending) in manifest.schema.fields.iter().zip(fields) {
         match pending {
             PendingField::Float(values) => {
                 require(
@@ -1112,7 +1106,7 @@ mod tests {
             buffer.write(&mut outputs, &bytes[split..]).await.unwrap();
             assert_eq!(buffer.bytes.len(), size % capacity);
             buffer.flush(&mut outputs).await.unwrap();
-            outputs.close(0, 0).await.unwrap();
+            outputs.close(0, 0, 0).await.unwrap();
             assert!(buffer.bytes.is_empty());
             assert_eq!(store.read(&path).await.unwrap().to_vec(), bytes);
         }
@@ -1151,7 +1145,7 @@ mod tests {
                 }
             }
             buffer.flush(&mut outputs).await.unwrap();
-            outputs.close(0, 0).await.unwrap();
+            outputs.close(0, 0, 0).await.unwrap();
             common_telemetry::info!(
                 "buffered={buffered}, elapsed={:?}, submitted_fragments={}",
                 started.elapsed(),

@@ -20,11 +20,11 @@ Region manifest
 ```
 
 - **Header** contains `GTSAMPLE` followed by eight reserved zero bytes.
-- **JSON descriptor** contains the layout (`series_blocks` or `arrow_ipc`),
-  immutable file identity, timestamp and field schemas, and one part record
-  with the part ID, inclusive series/time bounds, and row and block counts.
-- **Trailer** is 24 bytes containing `NXSAMPLE`, the directory length as
-  a little-endian u64, and the JSON length as a little-endian u64.
+- **JSON descriptor** contains the layout, immutable file UUID, schema, and
+  one part summary used for validation and pruning.
+- **Trailer** is 24 bytes containing `NXSAMPL2`, the directory length as
+  a little-endian u64, and the JSON length as a little-endian u64. This
+  marker selects the descriptor revision and its sparse-key encoding.
 - **Group directory** uses 108 bytes per entry. The first group starts after
   the header. Each following group starts at the end of the previous root page.
 
@@ -39,6 +39,37 @@ Region manifest
 The reader fetches `[file_size - tail_size, file_size)` in one range read per
 part. The three tail sections supply the schema, layout, and pruning bounds.
 Part copies preserve the immutable file ID and byte contents.
+
+## JSON descriptor
+
+```json
+{
+  "file_id": "00000000-0000-0000-0000-000000000001",
+  "layout": "series_blocks",
+  "timestamp": {"column_id": 3, "name": "ts", "unit": "millisecond"},
+  "fields": [{"column_id": 2, "name": "field_0", "type": "float64"}],
+  "part": {
+    "part_id": 0,
+    "first": {"table_id": 1, "tsid": 1},
+    "last": {"table_id": 1, "tsid": 1},
+    "min_timestamp": 0,
+    "max_timestamp": 0
+  }
+}
+```
+
+The region manifest supplies the file kind, expected UUID, part order, and
+sizes. The reader checks the descriptor UUID and ordinal against that
+inventory. The schema supplies the physical column IDs, names, timestamp unit,
+and value types. Value fields are nullable. The layout selects `series_blocks`
+or `arrow_ipc`. The part's inclusive series bounds are checked against the
+directory endpoints. Inclusive timestamp bounds permit pruning without scanning
+the directory. The directory carries row and block or run counts.
+
+The current reader rejects earlier sample tails. To move an existing
+experimental Narthex table to this layout, export its samples with the previous
+binary, recreate the table, and reingest the exported rows. Rebuild the series
+indexes from those samples.
 
 ## Group layouts
 

@@ -121,6 +121,10 @@ impl ColumnarReader {
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
             return Err(invalid("expected Narthex series file"));
         };
+        require(
+            file.time_range.0 <= file.time_range.1,
+            "invalid series SST time range",
+        )?;
         let trailer = descriptor.0.final_trailer;
         let total_size = descriptor
             .0
@@ -137,8 +141,7 @@ impl ColumnarReader {
                 .files
                 .iter()
                 .map(|part| part.file_size))
-                && trailer.file_length - trailer.catalog_start()? == index.catalog_tail_size
-                && same_time_range(descriptor.0.time_range, file.time_range),
+                && trailer.file_length - trailer.catalog_start()? == index.catalog_tail_size,
             "series catalog does not match inventory",
         )?;
         Ok(Self {
@@ -228,16 +231,10 @@ impl ColumnarReader {
         let descriptor = reader
             .descriptor(mapping_end..mapping_end + trailer.metadata_size)
             .await?;
-        require(
-            same_time_range(descriptor.time_range, file.time_range)
-                && descriptor.time_range.0 <= descriptor.time_range.1,
-            "series catalog time range mismatch",
-        )?;
         let tags = reader.mapping(start..mapping_end).await?;
         let mut manifest = Catalog {
             generation: file.file_id,
             tags,
-            time_range: descriptor.time_range,
             files: descriptor.parts,
             final_trailer: trailer,
         };
@@ -468,16 +465,6 @@ impl ColumnarReader {
             }
         })
     }
-}
-
-fn same_time_range(
-    left: crate::sst::file::FileTimeRange,
-    right: crate::sst::file::FileTimeRange,
-) -> bool {
-    left.0.value() == right.0.value()
-        && left.0.unit() == right.0.unit()
-        && left.1.value() == right.1.value()
-        && left.1.unit() == right.1.unit()
 }
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
