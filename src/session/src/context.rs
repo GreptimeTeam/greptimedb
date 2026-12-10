@@ -985,6 +985,7 @@ pub struct ConfigurationVariables {
     pg_datestyle_format: ArcSwap<(PGDateTimeStyle, PGDateOrder)>,
     pg_intervalstyle_format: ArcSwap<PGIntervalStyle>,
     query_options: RwLock<HashMap<String, String>>,
+    experimental_dist_join: ArcSwap<bool>,
 }
 
 impl Clone for ConfigurationVariables {
@@ -994,6 +995,7 @@ impl Clone for ConfigurationVariables {
             pg_datestyle_format: ArcSwap::new(self.pg_datestyle_format.load().clone()),
             pg_intervalstyle_format: ArcSwap::new(self.pg_intervalstyle_format.load().clone()),
             query_options: RwLock::new(self.query_options.read().unwrap().clone()),
+            experimental_dist_join: ArcSwap::new(self.experimental_dist_join.load().clone()),
         }
     }
 }
@@ -1065,6 +1067,16 @@ impl ConfigurationVariables {
     /// Returns the session's canonical query option overrides.
     pub fn query_options(&self) -> HashMap<String, String> {
         self.query_options.read().unwrap().clone()
+    }
+
+    /// Whether the session opted into the cost heuristic of the distributed broadcast join
+    /// (`SET experimental_dist_join = true`).
+    pub fn experimental_dist_join(&self) -> bool {
+        **self.experimental_dist_join.load()
+    }
+
+    pub fn set_experimental_dist_join(&self, enabled: bool) {
+        self.experimental_dist_join.swap(Arc::new(enabled));
     }
 }
 
