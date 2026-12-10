@@ -598,9 +598,16 @@ pub fn plan_estimated_rows_snapshot_count() -> u64 {
 /// (`child_stats_requests`, `ChildStats::Skip` placeholders, and mandatory-child
 /// error propagation) while caching both `Ok` and `Err` outcomes so pre-order
 /// projection over every node runs in `O(N)`.
+/// Marker error returned when physical plan statistics evaluation fails for a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanStatisticsEvalError;
+
 #[derive(Default)]
 pub struct MemoizedPlanStatistics {
-    cache: HashMap<(usize, Option<usize>), std::result::Result<Arc<Statistics>, ()>>,
+    cache: HashMap<
+        (usize, Option<usize>),
+        std::result::Result<Arc<Statistics>, PlanStatisticsEvalError>,
+    >,
 }
 
 impl MemoizedPlanStatistics {
@@ -614,7 +621,7 @@ impl MemoizedPlanStatistics {
         &mut self,
         plan: &dyn ExecutionPlan,
         partition: Option<usize>,
-    ) -> std::result::Result<Arc<Statistics>, ()> {
+    ) -> std::result::Result<Arc<Statistics>, PlanStatisticsEvalError> {
         let key = (
             plan as *const dyn ExecutionPlan as *const () as usize,
             partition,
@@ -626,16 +633,16 @@ impl MemoizedPlanStatistics {
         if let Some(idx) = partition {
             let partition_count = plan.properties().partitioning.partition_count();
             if idx >= partition_count {
-                self.cache.insert(key, Err(()));
-                return Err(());
+                self.cache.insert(key, Err(PlanStatisticsEvalError));
+                return Err(PlanStatisticsEvalError);
             }
         }
 
         let children = plan.children();
         let requests = plan.child_stats_requests(partition);
         if requests.len() != children.len() {
-            self.cache.insert(key, Err(()));
-            return Err(());
+            self.cache.insert(key, Err(PlanStatisticsEvalError));
+            return Err(PlanStatisticsEvalError);
         }
 
         let mut child_stats = Vec::with_capacity(children.len());
@@ -643,9 +650,9 @@ impl MemoizedPlanStatistics {
             match directive {
                 ChildStats::At(p) => match self.compute(child.as_ref(), p) {
                     Ok(stats) => child_stats.push(stats),
-                    Err(()) => {
-                        self.cache.insert(key, Err(()));
-                        return Err(());
+                    Err(PlanStatisticsEvalError) => {
+                        self.cache.insert(key, Err(PlanStatisticsEvalError));
+                        return Err(PlanStatisticsEvalError);
                     }
                 },
                 ChildStats::Skip => {
@@ -657,7 +664,7 @@ impl MemoizedPlanStatistics {
         let args = StatisticsArgs::new().with_partition(partition);
         let outcome = plan
             .statistics_from_inputs(&child_stats, &args)
-            .map_err(|_| ());
+            .map_err(|_| PlanStatisticsEvalError);
         self.cache.insert(key, outcome.clone());
         outcome
     }
@@ -679,7 +686,7 @@ fn collect_plan_estimated_rows_preorder(
 ) {
     let estimated = match memo.compute(plan, None) {
         Ok(stats) => EstimatedRows::from_precision(stats.num_rows),
-        Err(()) => None,
+        Err(PlanStatisticsEvalError) => None,
     };
     out.push(estimated);
     for child in plan.children() {
