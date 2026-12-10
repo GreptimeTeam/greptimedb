@@ -32,13 +32,16 @@ use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::test_utils::new_test_table_info;
 use common_meta::key::topic_name::TopicNameKey;
+use common_meta::kv_backend::KvBackendRef;
 use common_meta::peer::Peer;
 use common_meta::region_registry::{
     LeaderRegion, LeaderRegionManifestInfo, LeaderRegionRegistryRef,
 };
 use common_meta::rpc::router::{Region, RegionRoute};
 use common_meta::sequence::Sequence;
+use common_meta::state_store::KvStateStore;
 use common_meta::wal_provider::RegionWalOptions;
+use common_procedure::store::state_store::{KeyValueStream, StateStore};
 use common_time::util::current_time_millis;
 use common_wal::options::{KafkaWalOptions, WalOptions};
 use store_api::logstore::EntryId;
@@ -504,5 +507,48 @@ impl ContextProvider for ProcedureStateReceiverProvider {
         key: &common_procedure::StringKey,
     ) -> common_procedure::local::DynamicKeyLockGuard {
         self.inner.acquire_lock(key).await
+    }
+}
+
+/// A [`StateStore`] that holds procedure recovery until `release` is notified.
+pub struct RecoveryGate {
+    store: KvStateStore,
+    /// Notified when recovery starts loading procedures.
+    pub entered: tokio::sync::Notify,
+    /// Lets the held recovery continue.
+    pub release: tokio::sync::Notify,
+}
+
+impl RecoveryGate {
+    /// Wraps `kv_backend` and holds recovery until `release` is notified.
+    pub fn new(kv_backend: KvBackendRef) -> Self {
+        Self {
+            store: KvStateStore::new(kv_backend),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StateStore for RecoveryGate {
+    async fn put(&self, key: &str, value: Vec<u8>) -> common_procedure::Result<()> {
+        self.store.put(key, value).await
+    }
+
+    async fn walk_top_down(&self, path: &str) -> common_procedure::Result<KeyValueStream> {
+        if path == "procedure/" {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.store.walk_top_down(path).await
+    }
+
+    async fn batch_delete(&self, keys: &[String]) -> common_procedure::Result<()> {
+        self.store.batch_delete(keys).await
+    }
+
+    async fn delete(&self, key: &str) -> common_procedure::Result<()> {
+        self.store.delete(key).await
     }
 }

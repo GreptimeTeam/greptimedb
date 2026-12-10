@@ -34,7 +34,6 @@ use common_meta::rpc::router::{LeaderState, Region, RegionRoute};
 use common_meta::sequence::SequenceBuilder;
 use common_meta::state_store::KvStateStore;
 use common_procedure::local::{LocalManager, ManagerConfig};
-use common_procedure::store::state_store::{KeyValueStream, StateStore};
 use common_procedure::test_util::InMemoryPoisonStore;
 use common_procedure::{
     Context as ProcedureContext, Procedure, ProcedureId, ProcedureManagerRef, ProcedureWithId,
@@ -774,47 +773,5 @@ impl RegionFollowerMigrationProcedureFactory for TestRegionFollowerMigrationProc
             ProcedureWithId::with_random_id(Box::new(TestFollowerMigration { _guards: guards }))
                 .with_context(context),
         )
-    }
-}
-
-/// A [`StateStore`] that holds procedure recovery until `release` is notified.
-pub struct RecoveryGate {
-    store: KvStateStore,
-    /// Notified when recovery starts loading procedures.
-    pub entered: tokio::sync::Notify,
-    /// Lets the held recovery continue.
-    pub release: tokio::sync::Notify,
-}
-
-impl RecoveryGate {
-    pub fn new(kv_backend: KvBackendRef) -> Self {
-        Self {
-            store: KvStateStore::new(kv_backend),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl StateStore for RecoveryGate {
-    async fn put(&self, key: &str, value: Vec<u8>) -> common_procedure::Result<()> {
-        self.store.put(key, value).await
-    }
-
-    async fn walk_top_down(&self, path: &str) -> common_procedure::Result<KeyValueStream> {
-        if path == "procedure/" {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        self.store.walk_top_down(path).await
-    }
-
-    async fn batch_delete(&self, keys: &[String]) -> common_procedure::Result<()> {
-        self.store.batch_delete(keys).await
-    }
-
-    async fn delete(&self, key: &str) -> common_procedure::Result<()> {
-        self.store.delete(key).await
     }
 }

@@ -33,6 +33,7 @@ use crate::procedure::drain_datanode::{
     Context as DrainDatanodeContext, DEFAULT_DRAIN_TIMEOUT, DrainDatanodeProcedure,
     DrainDatanodeProcedureTask, MAX_PARALLELISM, PersistentContext,
 };
+use crate::procedure::ensure_procedure_manager_ready;
 use crate::procedure::region_migration::manager::RegionMigrationManagerRef;
 
 pub type DrainDatanodeManagerRef = Arc<DrainDatanodeManager>;
@@ -178,7 +179,7 @@ impl DrainDatanodeManager {
                 err_msg: "the timeout exceeds the supported deadline range",
             })?;
 
-        self.ensure_ready()?;
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         let Some(guard) = self.tracker.insert_running_procedure(&task) else {
             return error::DrainDatanodeRunningSnafu {
                 node_id: task.node_id,
@@ -214,7 +215,7 @@ impl DrainDatanodeManager {
     /// Restores scheduling only when no drain owns the node.
     pub async fn mark_schedulable(&self, node_id: DatanodeId) -> Result<()> {
         let _admission = self.admission.lock().await;
-        self.ensure_ready()?;
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         ensure!(
             !self.tracker.contains(node_id),
             error::DrainDatanodeRunningSnafu { node_id }
@@ -222,16 +223,6 @@ impl DrainDatanodeManager {
         self.node_scheduling_manager
             .mark_schedulable(NodeSchedulingRole::Datanode, node_id)
             .await?;
-        Ok(())
-    }
-
-    fn ensure_ready(&self) -> Result<()> {
-        ensure!(
-            self.procedure_manager.is_ready(),
-            error::RetryLaterSnafu {
-                reason: "procedure manager has not completed recovery",
-            }
-        );
         Ok(())
     }
 
@@ -410,7 +401,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_drain_admission_waits_for_recovery_and_rejects_running_task() {
-        use crate::procedure::region_migration::test_util::{RecoveryGate, TestingEnv};
+        use crate::procedure::region_migration::test_util::TestingEnv;
+        use crate::procedure::test_util::RecoveryGate;
         use common_procedure::local::{LocalManager, ManagerConfig};
         use common_procedure::store::ProcedureMessage;
         use common_procedure::test_util::InMemoryPoisonStore;

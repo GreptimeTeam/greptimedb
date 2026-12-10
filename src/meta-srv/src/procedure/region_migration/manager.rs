@@ -35,6 +35,7 @@ use table::table_name::TableName;
 
 use crate::error::{self, Result};
 use crate::metrics::{METRIC_META_REGION_MIGRATION_DATANODES, METRIC_META_REGION_MIGRATION_FAIL};
+use crate::procedure::ensure_procedure_manager_ready;
 use crate::procedure::region_migration::utils::{
     self, RegionMigrationAnalysis, RegionMigrationTaskBatch, analyze_region_migration_task,
 };
@@ -295,17 +296,6 @@ impl RegionMigrationManager {
         self.tracker.insert_running_procedure(task)
     }
 
-    /// Rejects new submissions until recovered procedures have reclaimed their regions.
-    fn ensure_ready(&self) -> Result<()> {
-        ensure!(
-            self.procedure_manager.is_ready(),
-            error::RetryLaterSnafu {
-                reason: "procedure manager has not completed recovery",
-            }
-        );
-        Ok(())
-    }
-
     fn verify_task(&self, task: &RegionMigrationProcedureTask) -> Result<()> {
         if task.to_peer.id == task.from_peer.id {
             return error::InvalidArgumentsSnafu {
@@ -452,7 +442,7 @@ impl RegionMigrationManager {
         &self,
         task: RegionMigrationTaskBatch,
     ) -> Result<SubmitRegionMigrationTaskResult> {
-        self.ensure_ready()?;
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         let procedure_context = ProcedureContext {
             actor: None,
             event_context: Some(PersistentEventContext::new(
@@ -769,7 +759,7 @@ impl RegionMigrationManager {
         procedure_context: ProcedureContext,
         mut task: RegionMigrationProcedureTask,
     ) -> Result<Option<ProcedureId>> {
-        self.ensure_ready()?;
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         if let Some(event_context) = procedure_context.event_context.as_ref() {
             task.trigger_reason =
                 RegionMigrationTriggerReason::from_trigger_reason(event_context.reason);
@@ -815,18 +805,21 @@ mod test {
 
     use common_meta::key::table_route::LogicalTableRouteValue;
     use common_meta::key::test_utils::new_test_table_info;
+    use common_meta::lock_key::RegionLock;
     use common_meta::rpc::router::Region;
     use common_meta::state_store::KvStateStore;
-    use common_procedure::ProcedureManager;
     use common_procedure::local::{LocalManager, ManagerConfig, PauseAware};
+    use common_procedure::store::ProcedureMessage;
+    use common_procedure::store::state_store::StateStore;
     use common_procedure::test_util::InMemoryPoisonStore;
+    use common_procedure::{LockKey, Procedure, ProcedureManager, Status};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::procedure::region_migration::test_util::{
-        RecoveryGate, TestRegionFollowerMigrationProcedureFactory, TestingEnv,
-        new_persistent_context,
+        TestRegionFollowerMigrationProcedureFactory, TestingEnv, new_persistent_context,
     };
+    use crate::procedure::test_util::RecoveryGate;
 
     #[tokio::test]
     async fn test_build_mixed_role_batches() {
@@ -1201,20 +1194,62 @@ mod test {
         procedure_manager.stop().await.unwrap();
     }
 
+    /// Holds a region's write lock until `release` is notified.
+    struct HoldRegionLock {
+        region_id: RegionId,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Procedure for HoldRegionLock {
+        fn type_name(&self) -> &str {
+            "test-hold-region-lock"
+        }
+
+        async fn execute(
+            &mut self,
+            _: &common_procedure::Context,
+        ) -> common_procedure::Result<Status> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Status::done())
+        }
+
+        fn dump(&self) -> common_procedure::Result<String> {
+            Ok(String::new())
+        }
+
+        fn lock_key(&self) -> LockKey {
+            LockKey::new([RegionLock::Write(self.region_id).into()])
+        }
+    }
+
     #[tokio::test]
-    async fn test_submission_waits_for_recovery() {
+    async fn test_submission_rejected_until_recovery() {
         let env = TestingEnv::new();
         let region_id = RegionId::new(1024, 1);
-        env.create_physical_table_metadata(
-            new_test_table_info(1024),
-            vec![RegionRoute {
-                region: Region::new_test(region_id),
-                leader_peer: Some(Peer::empty(1)),
-                ..Default::default()
-            }],
-        )
-        .await;
+        let recovered = RegionMigrationProcedure::new(
+            new_persistent_context(1, 2, region_id),
+            env.context_factory(),
+            vec![],
+        );
+        let message = ProcedureMessage {
+            type_name: RegionMigrationProcedure::TYPE_NAME.to_string(),
+            data: recovered.dump().unwrap(),
+            parent_id: None,
+            subprocedure_recovery: Default::default(),
+            step: 0,
+            error: None,
+            context: Default::default(),
+        };
         let gate = Arc::new(RecoveryGate::new(env.kv_backend()));
+        gate.put(
+            &format!("procedure/{}/0000000000.step", ProcedureId::random()),
+            serde_json::to_vec(&message).unwrap(),
+        )
+        .await
+        .unwrap();
         let procedure_manager: ProcedureManagerRef = Arc::new(LocalManager::new(
             ManagerConfig::default(),
             gate.clone(),
@@ -1223,13 +1258,7 @@ mod test {
             None,
         ));
         let manager = RegionMigrationManager::new(procedure_manager.clone(), env.context_factory());
-        let task = RegionMigrationProcedureTask::new(
-            region_id,
-            Peer::empty(1),
-            Peer::empty(2),
-            Duration::from_secs(10),
-            RegionMigrationTriggerReason::Manual,
-        );
+        manager.try_start().unwrap();
         let start = tokio::spawn({
             let procedure_manager = procedure_manager.clone();
             async move { procedure_manager.start().await }
@@ -1243,6 +1272,13 @@ mod test {
         // submission may take a region before recovery completes. Equal peers fail
         // validation only after the region is taken, so `RetryLater` shows the
         // submission is rejected before that.
+        let task = RegionMigrationProcedureTask::new(
+            region_id,
+            Peer::empty(1),
+            Peer::empty(2),
+            Duration::from_secs(10),
+            RegionMigrationTriggerReason::Manual,
+        );
         let mut invalid = task.clone();
         invalid.to_peer = invalid.from_peer.clone();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1261,19 +1297,34 @@ mod test {
         .expect("submissions during recovery should be rejected without waiting");
         assert!(!manager.tracker.contains(region_id));
 
+        // Hold execution so the recovered procedure keeps the guard its loader reclaimed.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        procedure_manager
+            .submit(ProcedureWithId::with_random_id(Box::new(HoldRegionLock {
+                region_id,
+                entered: entered.clone(),
+                release: release.clone(),
+            })))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
         gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), start)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(
+        assert!(manager.tracker.contains(region_id));
+        assert_matches!(
             manager
                 .submit_procedure(ProcedureContext::default(), task)
-                .await
-                .unwrap()
-                .is_some()
+                .await,
+            Err(error::Error::MigrationRunning { .. })
         );
+        release.notify_one();
         procedure_manager.stop().await.unwrap();
     }
 

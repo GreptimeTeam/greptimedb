@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use common_meta::error::{self, Result};
 use common_meta::leadership_notifier::LeadershipChangeListener;
 use common_procedure::ProcedureManagerRef;
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 
 pub mod drain_datanode;
 pub mod region_migration;
@@ -27,6 +27,21 @@ pub mod test_util;
 mod tests;
 pub mod utils;
 pub mod wal_prune;
+
+/// Rejects new work with [`RetryLater`](crate::error::Error::RetryLater) until the procedure
+/// manager is ready. [`is_ready`](common_procedure::ProcedureManager::is_ready) is false while
+/// recovery is in progress and also while the manager is stopped.
+pub(crate) fn ensure_procedure_manager_ready(
+    procedure_manager: &ProcedureManagerRef,
+) -> crate::error::Result<()> {
+    ensure!(
+        procedure_manager.is_ready(),
+        crate::error::RetryLaterSnafu {
+            reason: "procedure manager has not completed recovery",
+        }
+    );
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct ProcedureManagerListenerAdapter(pub ProcedureManagerRef);
