@@ -491,6 +491,7 @@ impl FulltextIndexApplier {
 
         let predicates = Self::request_to_predicates(request, &config);
         if predicates.is_empty() {
+            // Nothing to prune with, so skip the bloom filter read of this column.
             return Ok(false);
         }
 
