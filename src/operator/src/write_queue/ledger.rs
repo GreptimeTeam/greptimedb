@@ -433,11 +433,23 @@ mod tests {
 
     #[test]
     fn test_reserve_components_rejects_full_records_without_mutation() {
+        // The six component bytes fit an empty budget, so the rejection comes
+        // from the empty record-slot capacity alone: a reservation that is
+        // otherwise valid must leave both counters untouched.
         let budget = MemoryBudget::new(100, 0);
+        let held = budget.reserve(5).unwrap();
+        assert_eq!(budget.retained_bytes(), 5);
+        assert_eq!(budget.retained_records(), 0);
+
         assert!(matches!(
-            budget.reserve_components(0, 0, 0),
+            budget.reserve_components(1, 2, 3),
             Err(RejectReason::FullRecords)
         ));
+        assert_eq!(budget.retained_bytes(), 5);
+        assert_eq!(budget.retained_records(), 0);
+
+        // Releasing the earlier guard restores the accounting completely.
+        drop(held);
         assert_eq!(budget.retained_bytes(), 0);
         assert_eq!(budget.retained_records(), 0);
     }
