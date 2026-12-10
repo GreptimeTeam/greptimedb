@@ -182,16 +182,11 @@ impl SstParquetRangeFetcher {
             }
             output
         } else if let Some(cache) = self.cache_strategy.resident_parquet_page_cache() {
-            let (output, cached_bytes) = cache
+            cache
                 .read_resident(self.region_file_id, ranges, &reader)
                 .await
-                .map_err(page_error)?;
-            if let Some(metrics) = &self.fetch_metrics {
-                let mut data = metrics.data.lock().unwrap();
-                data.page_cache_hit += usize::from(cached_bytes > 0);
-                data.page_size_to_fetch_mem += cached_bytes;
-            }
-            output
+                .map_err(page_error)?
+                .0
         } else {
             reader.read_ranges(ranges).await?
         };
