@@ -37,10 +37,9 @@ build-time dictionary.
 
 ## Wire specification
 
-Version 2 identifies the reduced inline catalog. The header and `NXSERIES`
-trailer both carry the version. Region manifests containing series indexes
-must record `catalog_tail_size`. Rebuild older indexes from samples after
-[moving the samples to the current layout](mito-samples.md#json-descriptor).
+The header and `NXSERIES` trailer both carry version 1. Region manifests
+containing series indexes must record `catalog_tail_size`. Rebuild indexes
+after [reingesting the samples](mito-samples.md#json-descriptor).
 
 Each row represents one canonical sparse primary key. Two series that share
 `(table_id, tsid)` retain separate rows and labels. The Arrow schema consists of
@@ -116,7 +115,7 @@ order are not wire contracts. Reject trailing bytes in decoded structures.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 8 | ASCII `GTSERIES` |
-| File version | 4 | 2 |
+| File version | 4 | 1 |
 | Reserved | 4 | Zero |
 
 ### Column payloads
@@ -199,7 +198,7 @@ The metadata is a tree that maps identifier ranges to column locations:
 - The **root page** is the tree's entrypoint, referenced by the trailer. It is
   either a leaf or an internal page; there is no separate root page encoding.
 
-Version 2 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
 depth 2 for an internal root. Internal pages cannot occur below the root.
 
 Each page is encoded and compressed independently. The diagrams below show its
@@ -388,7 +387,7 @@ are distinct. Dictionary names and physical IDs must be unique.
 | Part ordinal | 4 | Zero-based ordinal |
 | Index depth | 4 | 0 for empty, 1 for leaf, 2 for internal root |
 | Flags | 4 | Zero |
-| File version | 4 | 2 |
+| File version | 4 | 1 |
 | File length | 8 | Entire part |
 | `payload_end` | 8 | End of the column area |
 | Mapping size | 8 | Zero on nonfinal parts |
@@ -405,7 +404,7 @@ frame content checksum.
 ## Codec selection and evolution
 
 Encoding IDs have separate column and metadata namespaces. IDs are explicitly
-assigned and never reused. Version 2 supports:
+assigned and never reused. Version 1 supports:
 
 | Namespace | ID | Meaning |
 | --- | ---: | --- |
@@ -428,7 +427,7 @@ A new encoding gets a new ID and its own documented payload interpretation;
 it can coexist with older encodings in the same file. A codec can define its
 own payload prefix for parameters. A new compression method likewise receives
 a new ID. Neither change requires rewriting the outer layout. Changing the outer structures or the meaning of an existing field
-requires a new file version. Reserved fields must remain zero in version 2.
+requires a new file version. Reserved fields must remain zero in version 1.
 
 Unknown versions, reserved bits, or metadata codecs fail open/read explicitly.
 An unknown column codec may be skipped when its column is neither projected nor
@@ -437,7 +436,7 @@ It must never be interpreted as null or silently decoded with a default codec.
 
 ## Format limits
 
-Version 2 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
 depth 2 for an internal root. At most 1,365 leaf references fit in the root. An
 artifact may use additional parts when that limit is reached.
 Part size and block packing choices do not alter the wire layout.

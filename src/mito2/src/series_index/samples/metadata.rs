@@ -782,7 +782,7 @@ impl Group {
     }
 }
 pub(super) const TAIL_TRAILER_SIZE: usize = 24;
-const TAIL_MAGIC: &[u8; 8] = b"NXSAMPL2";
+const TAIL_MAGIC: &[u8; 8] = b"NXSAMPLE";
 
 pub(super) fn encode_part_tail(groups: &[Group], descriptor: &[u8]) -> Vec<u8> {
     let mut bytes =
@@ -814,9 +814,10 @@ pub(super) fn decode_part_tail(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
 
 pub(super) fn decode_tail_trailer(trailer: &[u8]) -> Result<(u64, u64)> {
     let mut trailer = Cursor::new(trailer);
-    if trailer.take(8)? != TAIL_MAGIC {
-        return Err(unsupported("samples part tail format"));
-    }
+    require(
+        trailer.take(8)? == TAIL_MAGIC,
+        "invalid sample part tail magic",
+    )?;
     let index_len = trailer.u64()?;
     let descriptor_len = trailer.u64()?;
     require(

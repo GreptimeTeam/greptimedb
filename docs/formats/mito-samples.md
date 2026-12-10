@@ -22,9 +22,8 @@ Region manifest
 - **Header** contains `GTSAMPLE` followed by eight reserved zero bytes.
 - **JSON descriptor** contains the layout, immutable file UUID, schema, and
   one part summary used for validation and pruning.
-- **Trailer** is 24 bytes containing `NXSAMPL2`, the directory length as
-  a little-endian u64, and the JSON length as a little-endian u64. This
-  marker selects the descriptor revision and its sparse-key encoding.
+- **Trailer** is 24 bytes containing `NXSAMPLE`, the directory length as
+  a little-endian u64, and the JSON length as a little-endian u64.
 - **Group directory** uses 108 bytes per entry. The first group starts after
   the header. Each following group starts at the end of the previous root page.
 
@@ -62,11 +61,11 @@ The region manifest supplies the file kind, expected UUID, part order, and
 sizes. The reader checks the descriptor UUID and ordinal against that
 inventory. The schema supplies the physical column IDs, names, timestamp unit,
 and value types. Value fields are nullable. The layout selects `series_blocks`
-or `arrow_ipc`. The part's inclusive series bounds are checked against the
+or `arrow_ipc`. Both layouts store canonical sparse keys in the group key area. The part's inclusive series bounds are checked against the
 directory endpoints. Inclusive timestamp bounds permit pruning without scanning
 the directory. The directory carries row and block or run counts.
 
-The current reader rejects earlier sample tails. To move an existing
+The current reader requires the descriptor fields shown above. To move an existing
 experimental Narthex table to this layout, export its samples with the previous
 binary, recreate the table, and reingest the exported rows. Rebuild the series
 indexes from those samples.

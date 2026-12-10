@@ -873,7 +873,7 @@ async fn two_levels_rollover_and_corrupt_framing() {
             bytes.len() as u64,
         )
         .unwrap();
-        assert_eq!(&bytes[..12], b"GTSERIES\x02\0\0\0");
+        assert_eq!(&bytes[..12], b"GTSERIES\x01\0\0\0");
         assert!(bytes.ends_with(b"NXSERIES"));
         assert_eq!(trailer.generation, handle.meta_ref().file_id);
         assert_eq!(trailer.part_id, part.part_id);
@@ -1315,13 +1315,11 @@ async fn malformed_catalog_and_timestamp_independence() {
     let actual: serde_json::Value =
         serde_json::from_slice(&first_bytes[json_start..trailer_start]).unwrap();
     let expected: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/compatibility/manifest/narthex/series-v2.json"
+        "../../../../../tests/compatibility/manifest/narthex/series-catalog.json"
     ))
     .unwrap();
     assert_eq!(actual, expected);
     for (case, offset, replacement) in [
-        ("old header version", 8, 1),
-        ("old trailer version", trailer_start + 76, 1),
         ("malformed descriptor", json_start, b'['),
         ("empty mapping page", mapping_start, 0),
         (

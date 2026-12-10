@@ -92,7 +92,7 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 - **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
   [series](../../docs/formats/mito-series.md) descriptors live in part tails.
   The region manifest owns the inventory and certified series window. Verify
-  reader, writer, and byte-copy behavior when changing descriptor versions.
+  reader, writer, and byte-copy behavior when changing descriptors.
   [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
   Arrow IPC with a shared part tail. The region manifest records each part and
   tail size for reads, cache, copy, and cleanup.

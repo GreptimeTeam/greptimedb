@@ -38,7 +38,7 @@ use store_api::storage::FileId;
 use crate::error::{InvalidMetaSnafu, Result};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 1;
 
 /// Packing and compression choices are internal and do not change the wire version.
 #[derive(Debug, Clone)]

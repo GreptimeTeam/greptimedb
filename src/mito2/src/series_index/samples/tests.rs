@@ -1922,17 +1922,12 @@ async fn malformed_framing_and_payload_corruption() {
     let (_, json) = metadata::decode_part_tail(&original[end..]).unwrap();
     let actual: serde_json::Value = serde_json::from_slice(json).unwrap();
     let mut expected: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../tests/compatibility/manifest/narthex/samples-v2.json"
+        "../../../../../tests/compatibility/manifest/narthex/samples-descriptor.json"
     ))
     .unwrap();
     expected["file_id"] = serde_json::json!(handle.meta_ref().file_id);
     assert_eq!(actual, expected);
 
-    let mut old = original.clone();
-    let trailer_start = old.len() - TAIL_TRAILER_SIZE;
-    old[trailer_start..trailer_start + 8].copy_from_slice(b"NXSAMPLE");
-    store.write(&path, old).await.unwrap();
-    assert!(format.reader(store.clone(), handle.clone()).await.is_err());
     for (field, replacement) in [
         ("file_id", serde_json::json!(FileId::default())),
         ("part_id", serde_json::json!(1)),
