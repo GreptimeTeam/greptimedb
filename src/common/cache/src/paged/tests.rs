@@ -550,3 +550,46 @@ async fn test_shared_error_cancels_other_pending_batch() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn test_read_resident_reads_gaps_without_caching() {
+    let (cache, observation) = cache();
+    cache
+        .fetch(1, 10, std::slice::from_ref(&(4..8)), &Reader::default())
+        .await
+        .unwrap();
+    let reader = Reader::default();
+    let (values, cached) = cache
+        .read_resident(&1, &[2..10, 5..6, 0..2, 8..8], &reader)
+        .await
+        .unwrap();
+    assert_eq!(
+        values,
+        [
+            Bytes::from((2..10).collect::<Vec<u8>>()),
+            Bytes::from_static(&[5]),
+            Bytes::from_static(&[0, 1]),
+            Bytes::new(),
+        ]
+    );
+    assert_eq!(cached, 5);
+    assert_eq!(
+        *reader.batches.lock().unwrap(),
+        vec![vec![2..4, 8..10, 0..2]]
+    );
+
+    // Adjacent missing pages of one range are read as one range.
+    let reader = Reader::default();
+    let (values, cached) = cache
+        .read_resident(&2, std::slice::from_ref(&(1..10)), &reader)
+        .await
+        .unwrap();
+    assert_eq!(values, [Bytes::from((1..10).collect::<Vec<u8>>())]);
+    assert_eq!(cached, 0);
+    assert_eq!(*reader.batches.lock().unwrap(), vec![vec![1..10]]);
+
+    assert_eq!(observation.loaded.load(Ordering::Relaxed), 1);
+    for (file, page) in [(1, 0), (1, 2), (2, 0)] {
+        assert!(!cache.contains(&file, page).await);
+    }
+}

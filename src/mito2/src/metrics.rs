@@ -970,6 +970,17 @@ pub(crate) fn cache_page_fetch_metrics(
     }
 }
 
+/// Records the bytes compaction requested and the part served from resident pages.
+pub(crate) fn cache_page_resident_read_metrics(ranges: &[std::ops::Range<u64>], cached: u64) {
+    let requested = ranges.iter().map(|range| range.end - range.start).sum();
+    CACHE_PAGE_BYTES
+        .with_label_values(&["compaction_page", "requested"])
+        .inc_by(requested);
+    CACHE_PAGE_BYTES
+        .with_label_values(&["compaction_page", "cached"])
+        .inc_by(cached);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

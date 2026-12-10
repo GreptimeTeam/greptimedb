@@ -144,6 +144,22 @@ impl ParquetPageCache {
         Ok(result)
     }
 
+    /// Reads ranges from resident blocks and the rest through `reader`, without
+    /// inserting blocks. Returns the outputs and the requested bytes served from blocks.
+    pub(crate) async fn read_resident<R: RangeReader + ?Sized>(
+        &self,
+        file: RegionFileId,
+        ranges: &[Range<u64>],
+        reader: &R,
+    ) -> Result<(Vec<Bytes>, u64), Arc<io::Error>> {
+        let (output, cached) = self
+            .cache
+            .read_resident(&PageFile::Parquet(file), ranges, reader)
+            .await?;
+        metrics::cache_page_resident_read_metrics(ranges, cached);
+        Ok((output, cached))
+    }
+
     pub(crate) fn page_size(&self) -> u64 {
         self.page_size
     }

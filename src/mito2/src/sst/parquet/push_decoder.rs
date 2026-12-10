@@ -158,26 +158,38 @@ impl SstParquetRangeFetcher {
             local: self.fetch_metrics.as_ref().map(|_| Mutex::default()),
             remote: self.fetch_metrics.as_ref().map(|_| Mutex::default()),
         };
+        let page_error = |error: Arc<io::Error>| {
+            if let Some(source) = crate::cache::find_shared_page_source::<Error>(&error) {
+                LoadParquetPageSnafu.into_error(source)
+            } else {
+                ReadParquetSnafu {
+                    path: &self.file_path,
+                }
+                .into_error(parquet::errors::ParquetError::External(Box::new(error)))
+            }
+        };
         let output = if let Some(cache) = self.cache_strategy.parquet_page_cache() {
             let size = self.resolve_file_size(ranges).await?;
             let (output, stats) = cache
                 .fetch(self.region_file_id, size, ranges, &reader)
                 .await
-                .map_err(|error| {
-                    if let Some(source) = crate::cache::find_shared_page_source::<Error>(&error) {
-                        LoadParquetPageSnafu.into_error(source)
-                    } else {
-                        ReadParquetSnafu {
-                            path: &self.file_path,
-                        }
-                        .into_error(parquet::errors::ParquetError::External(Box::new(error)))
-                    }
-                })?;
+                .map_err(page_error)?;
             if let Some(metrics) = &self.fetch_metrics {
                 let mut data = metrics.data.lock().unwrap();
                 data.page_cache_hit += usize::from(stats.cached_bytes > 0);
                 data.pages_to_fetch_mem += stats.cached_fragments;
                 data.page_size_to_fetch_mem += stats.cached_bytes;
+            }
+            output
+        } else if let Some(cache) = self.cache_strategy.resident_parquet_page_cache() {
+            let (output, cached_bytes) = cache
+                .read_resident(self.region_file_id, ranges, &reader)
+                .await
+                .map_err(page_error)?;
+            if let Some(metrics) = &self.fetch_metrics {
+                let mut data = metrics.data.lock().unwrap();
+                data.page_cache_hit += usize::from(cached_bytes > 0);
+                data.page_size_to_fetch_mem += cached_bytes;
             }
             output
         } else {
@@ -911,13 +923,20 @@ mod tests {
         let compact = SstParquetRangeFetcher::new(
             id,
             "bytes.parquet".into(),
-            store,
-            CacheStrategy::Compaction(manager),
+            store.clone(),
+            CacheStrategy::Compaction(manager.clone()),
             None,
         );
         let ranges = vec![size - 3..size, 1..6, PAGE_SIZE - 2..PAGE_SIZE + 3, 4..8];
         let expected = disabled.fetch_bytes_with_cache(&ranges).await.unwrap();
         assert_eq!(
+            compact.fetch_bytes_with_cache(&ranges).await.unwrap(),
+            expected
+        );
+        // Compaction reads do not insert blocks.
+        let strategy = CacheStrategy::EnableAll(manager.clone());
+        assert!(!strategy.parquet_page_cache().unwrap().contains(id, 0).await);
+        assert_eq!(
             cached.fetch_bytes_with_cache(&ranges).await.unwrap(),
             expected
         );
@@ -925,6 +944,8 @@ mod tests {
             cached.fetch_bytes_with_cache(&ranges).await.unwrap(),
             expected
         );
+        // Compaction serves the blocks queries cached without reading storage.
+        store.delete("bytes.parquet").await.unwrap();
         assert_eq!(
             compact.fetch_bytes_with_cache(&ranges).await.unwrap(),
             expected

@@ -984,6 +984,16 @@ impl CacheStrategy {
         }
     }
 
+    /// Returns the Parquet byte cache that compaction reads without inserting into.
+    /// Compaction inputs are read once and deleted soon after, so caching them would
+    /// only evict query pages.
+    pub(crate) fn resident_parquet_page_cache(&self) -> Option<&Arc<ParquetPageCache>> {
+        match self {
+            Self::Compaction(manager) => manager.page_cache.as_ref(),
+            Self::EnableAll(_) | Self::Disabled => None,
+        }
+    }
+
     /// Calls [CacheManager::evict_puffin_cache()].
     pub async fn evict_puffin_cache(&self, file_id: RegionIndexId) {
         match self {
