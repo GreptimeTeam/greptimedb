@@ -280,13 +280,13 @@ impl<S> RegionWorkerLoop<S> {
                 let (copied, objects) = prepare_narthex_copy(region, index)?;
                 if let Some(existing) = target_region_manifest.series_indexes.get(&copied.file_id) {
                     ensure!(
-                        existing.as_ref() == &copied,
+                        existing.as_ref() == index.as_ref() || existing.as_ref() == &copied,
                         InvalidRequestSnafu {
                             region_id: target_region_id,
                             reason: "Copied series index disagrees with destination inventory",
                         }
                     );
-                    reused_indexes.push(copied);
+                    reused_indexes.push(existing.as_ref().clone());
                 } else {
                     copied_indexes.push(copied);
                     file_descriptors.extend(objects);

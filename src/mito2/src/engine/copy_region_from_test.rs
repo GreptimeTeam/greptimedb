@@ -706,7 +706,8 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
 #[case::copy_retry(false, true)]
 #[tokio::test]
 async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: bool) {
-    use crate::sst::file::FileFormat;
+    use crate::manifest::action::RegionEdit;
+    use crate::sst::file::{FileFormat, RegionFileId};
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
     use crate::test_util::{flush_region, reopen_region};
     use datatypes::value::Value;
@@ -749,6 +750,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         .await;
     let source = RegionId::new(2, 1);
     let target = RegionId::new(2, u32::MAX);
+    let peer = RegionId::new(2, 2);
     let mut request = CreateRequestBuilder::new()
         .tag_num(1)
         .field_num(1)
@@ -841,42 +843,51 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .set_region_role_state_gracefully(source, SettableRegionRoleState::StagingLeader)
             .await
             .unwrap();
-        let partition_expr = col("tag_0")
-            .eq(Value::String("api".into()))
-            .as_json_str()
+        engine
+            .handle_request(peer, RegionRequest::Create(request.clone()))
+            .await
             .unwrap();
+        let partitions = [(target, "api"), (peer, "worker")].map(|(id, tag)| {
+            let expression = col("tag_0")
+                .eq(Value::String(tag.into()))
+                .as_json_str()
+                .unwrap();
+            (id, expression)
+        });
         let result = engine
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
                 region_id: source,
                 input_regions: vec![source],
-                region_mapping: HashMap::from([(source, vec![target])]),
-                new_partition_exprs: HashMap::from([(target, partition_expr.clone())]),
+                region_mapping: HashMap::from([(source, vec![target, peer])]),
+                new_partition_exprs: HashMap::from(partitions.clone()),
             })
             .await
             .unwrap();
-        engine
-            .handle_request(
-                target,
-                RegionRequest::EnterStaging(EnterStagingRequest {
-                    partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
-                        partition_expr.clone(),
-                    ),
-                }),
-            )
-            .await
-            .unwrap();
-        engine
-            .handle_request(
-                target,
-                RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
-                    partition_expr,
-                    central_region_id: source,
-                    manifest_path: result.manifest_paths[&target].clone(),
-                }),
-            )
-            .await
-            .unwrap();
+        for (dest, partition_expr) in partitions {
+            engine
+                .handle_request(
+                    dest,
+                    RegionRequest::EnterStaging(EnterStagingRequest {
+                        partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                            partition_expr.clone(),
+                        ),
+                    }),
+                )
+                .await
+                .unwrap();
+            engine
+                .handle_request(
+                    dest,
+                    RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                        partition_expr,
+                        central_region_id: source,
+                        manifest_path: result.manifest_paths[&dest].clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
     } else {
         let results = futures::future::join_all((0..2).map(|_| {
             engine.copy_region_from(
@@ -929,6 +940,32 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 );
             }
         }
+    }
+    if !remap && !fail_copy {
+        let index = before.series_indexes.values().next().unwrap();
+        let error = engine
+            .edit_region(
+                target,
+                RegionEdit {
+                    series_indexes_to_add: vec![index.as_ref().clone()],
+                    series_indexes_to_remove: vec![RegionFileId::new(target, index.file_id)],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .output_msg()
+                .contains("Series index UUID already belongs to another region")
+        );
+        let manifest = destination.manifest_ctx.manifest().await;
+        assert_eq!(manifest.manifest_version, after.manifest_version);
+        assert_eq!(manifest.series_indexes[&index.file_id].region_id, target);
+        assert_eq!(
+            destination.version().ssts.series_indexes()[&index.file_id].region_id(),
+            target
+        );
     }
     let physical_owner = if remap { source } else { target };
     for meta in after.all_files() {
@@ -1045,7 +1082,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         engine
             .edit_region(
                 target,
-                crate::manifest::action::RegionEdit {
+                RegionEdit {
                     files_to_add: vec![sample],
                     ..Default::default()
                 },
@@ -1180,7 +1217,35 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         );
         for compact in [false, true] {
             if compact {
+                // The two split targets still share the original indexes. A new overlap
+                // in the first target must not force COPY to relabel those shared files.
+                let first = engine.get_region(target).unwrap();
+                let first_before = first.manifest_ctx.manifest().await;
                 flush_region(&engine, target, None).await;
+                let first_after = first.manifest_ctx.manifest().await;
+                let new_sample = first_after
+                    .files
+                    .values()
+                    .find(|file| !first_before.files.contains_key(&file.file_id))
+                    .unwrap();
+                assert!(new_sample.series_index_covered());
+
+                engine
+                    .copy_region_from(
+                        peer,
+                        MitoCopyRegionFromRequest {
+                            source_region_id: target,
+                            parallelism: 2,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let other = engine.get_region(peer).unwrap();
+                let copied = other.manifest_ctx.manifest().await;
+                assert!(copied.files[&new_sample.file_id].series_index_covered());
+                for (id, index) in &before.series_indexes {
+                    assert_eq!(copied.series_indexes[id], *index);
+                }
                 crate::engine::compaction_test::compact(&engine, target).await;
             }
             let scan = engine

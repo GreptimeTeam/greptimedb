@@ -639,23 +639,26 @@ mod tests {
         flush_sample(&engine, &region, "uncovered", 1).await;
         let version = region.version();
         let discarded = version.ssts.series_indexes().values().next().unwrap();
+        let mut uncovered = version.ssts.levels()[0]
+            .files
+            .values()
+            .next()
+            .unwrap()
+            .meta_ref()
+            .clone();
+        let uncovered_id = uncovered.file_id;
+        uncovered.set_series_index_covered(false);
         engine
             .edit_region(
                 region_id,
                 RegionEdit {
+                    files_to_add: vec![uncovered],
                     series_indexes_to_remove: vec![discarded.file_id()],
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        let uncovered_id = version.ssts.levels()[0]
-            .files
-            .values()
-            .next()
-            .unwrap()
-            .meta_ref()
-            .file_id;
         for tag in ["one", "two", "three"] {
             flush_sample(&engine, &region, tag, 1000).await;
         }
