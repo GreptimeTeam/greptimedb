@@ -39,11 +39,11 @@ on:
         default: M
         required: true
       o11ybench_ref:
-        description: Optional O11yBench commit SHA (default resolves main before provisioning)
+        description: Optional O11yBench commit SHA (default uses the runtime image revision)
         type: string
         required: false
       runtime_image:
-        description: 'Runtime image: auto builds the TSBS Dockerfile from the resolved O11yBench revision; override with a digest'
+        description: 'Runtime image: auto uses the pinned TSBS runtime; override with a registry image digest'
         type: string
         default: auto
         required: true
@@ -64,7 +64,7 @@ on:
         default: /home/runner/benchmark-data
         required: true
       system_disk_gib:
-        description: 'System disk GiB: auto (or 0) = 40 for S, 200 for M; enter 20..2048 to override'
+        description: 'System disk GiB: auto (or 0) = 40 for S, 200 for M; override with 20..2048 for S or 128..2048 for M'
         type: string
         default: auto
         required: true
@@ -123,7 +123,7 @@ env:
   RUNTIME_CPUS: ${{ inputs.runtime_cpus }}
   RUNTIME_MEMORY: ${{ inputs.runtime_memory }}
   BENCHMARK_ROOT: ${{ inputs.benchmark_root }}
-  REQUESTED_RUNTIME_IMAGE: ${{ inputs.runtime_image }}
+  REQUESTED_RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:tsbs-4ed606f6ef96@sha256:a60be3ce36553af2c0d994aed91fda443fc4573583e026580c55ae667bcbdee2' }}
   PROVIDER: ${{ inputs.provider }}
   REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
   SYSTEM_DISK_GIB: ${{ inputs.system_disk_gib }}
@@ -143,8 +143,9 @@ jobs:
       greptimedb: ${{ steps.inputs.outputs.greptimedb }}
       influxdb3: ${{ steps.inputs.outputs.influxdb3 }}
       system_disk_gib: ${{ steps.runtime.outputs.system_disk_gib }}
-      o11ybench_ref: ${{ steps.tools.outputs.revision }}
-      tsbs_ref: ${{ steps.tools.outputs.tsbs_ref }}
+      runtime_image: ${{ steps.image.outputs.runtime_image }}
+      o11ybench_ref: ${{ steps.image.outputs.revision }}
+      tsbs_ref: ${{ steps.image.outputs.tsbs_ref }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -215,35 +216,14 @@ jobs:
         ((VALIDATION_TIMEOUT_SECONDS <= 3600))
         [[ "$LOAD_WORKERS" =~ ^[1-9][0-9]{0,2}$ ]]
         ((LOAD_WORKERS <= 256))
-        if [[ "$REQUESTED_RUNTIME_IMAGE" != auto ]]; then
-          [[ "$REQUESTED_RUNTIME_IMAGE" == *.cr.aliyuncs.com/* || "$REQUESTED_RUNTIME_IMAGE" == public.ecr.aws/* ]]
-          [[ "$REQUESTED_RUNTIME_IMAGE" =~ ^[A-Za-z0-9./_:-]+@sha256:[a-f0-9]{64}$ ]]
-        fi
-        if [[ "$DATASET" == M && "$SYSTEM_DISK_GIB" -lt 100 ]]; then
-          echo "M requires at least 100 GiB free on the runner; increase system_disk_gib" >&2
+        registry=${REQUESTED_RUNTIME_IMAGE%%/*}
+        [[ "$registry" == *.cr.aliyuncs.com || "$registry" == public.ecr.aws ]]
+        [[ "$REQUESTED_RUNTIME_IMAGE" =~ ^[A-Za-z0-9./_:-]+@sha256:[a-f0-9]{64}$ ]]
+        if [[ "$DATASET" == M && "$SYSTEM_DISK_GIB" -lt 128 ]]; then
+          echo "M needs a system disk of at least 128 GiB for 100 GiB free plus swap and OS space" >&2
           exit 1
         fi
         printf 'system_disk_gib=%s\n' "$SYSTEM_DISK_GIB" >> "$GITHUB_OUTPUT"
-    - name: Validate requested benchmark tools
-      env:
-        REF: ${{ inputs.o11ybench_ref }}
-      run: '[[ -z "$REF" || "$REF" =~ ^[a-f0-9]{40}$ ]]'
-    - uses: actions/checkout@v4
-      with:
-        repository: GreptimeTeam/o11ybench
-        token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
-        ref: ${{ inputs.o11ybench_ref || 'main' }}
-        path: o11ybench
-        persist-credentials: false
-    - name: Verify TSBS tools and freeze revision
-      id: tools
-      run: |
-        test -f o11ybench/docker/tsbs-runtime/Dockerfile
-        bash -n o11ybench/scripts/tsbs/ci.sh
-        python3 o11ybench/scripts/check_tsbs_report.py
-        tsbs_ref=$(python3 o11ybench/scripts/run_tsbs.py --profile "$DATASET" --tsbs tsbs --output plan | jq -er '.revision | select(test("^[a-f0-9]{40}$"))')
-        echo "tsbs_ref=$tsbs_ref" >> "$GITHUB_OUTPUT"
-        echo "revision=$(git -C o11ybench rev-parse HEAD)" >> "$GITHUB_OUTPUT"
     - name: Configure AWS credentials for ECR Public
       if: startsWith(env.REQUESTED_RUNTIME_IMAGE, 'public.ecr.aws/')
       uses: aws-actions/configure-aws-credentials@v4
@@ -256,18 +236,34 @@ jobs:
       uses: aws-actions/amazon-ecr-login@v2
       with:
         registry-type: public
-    - name: Check explicit runtime before provisioning
-      if: inputs.runtime_image != 'auto'
+    - name: Validate runtime image and resolve benchmark revisions
+      id: image
+      env:
+        REQUESTED_REF: ${{ inputs.o11ybench_ref }}
       run: |
         set -euo pipefail
         bash greptimedb/.github/scripts/pull-benchmark-image.sh "$REQUESTED_RUNTIME_IMAGE"
-        revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$REQUESTED_RUNTIME_IMAGE")
-        test "$revision" = "$(git -C o11ybench rev-parse HEAD)"
-        docker run --rm "$REQUESTED_RUNTIME_IMAGE" scripts/run_tsbs.py --profile "$DATASET" --tsbs /tsbs --output /work/plan
+        metadata=$(docker image inspect "$REQUESTED_RUNTIME_IMAGE")
+        revision=$(jq -er '.[0].Config.Labels["org.opencontainers.image.revision"]' <<< "$metadata")
+        [[ "$revision" =~ ^[0-9a-f]{40}$ && ( -z "$REQUESTED_REF" || "$REQUESTED_REF" == "$revision" ) ]]
+        resolved=$(jq -er '.[0].RepoDigests[0]' <<< "$metadata")
+        tsbs_ref=$(docker run --rm "$resolved" scripts/run_tsbs.py --profile "$DATASET" --tsbs /tsbs --output /work/plan | jq -er '.revision | select(test("^[a-f0-9]{40}$"))')
         if [[ "$GREPTIMEDB_STORAGE" != file ]]; then
-          docker run --rm "$REQUESTED_RUNTIME_IMAGE" -c 'import boto3'
-          docker run --rm -e S3_BUCKET -e S3_REGION "$REQUESTED_RUNTIME_IMAGE" scripts/greptimedb_storage.py config --storage s3 --owner tsbs-preflight
+          docker run --rm "$resolved" -c 'import boto3'
+          docker run --rm -e S3_BUCKET -e S3_REGION "$resolved" scripts/greptimedb_storage.py config --storage s3 --owner tsbs-preflight
         fi
+        printf 'runtime_image=%s\nrevision=%s\ntsbs_ref=%s\n' "$resolved" "$revision" "$tsbs_ref" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      with:
+        repository: GreptimeTeam/o11ybench
+        token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        ref: ${{ steps.image.outputs.revision }}
+        path: o11ybench
+        persist-credentials: false
+    - name: Verify TSBS tools
+      run: |
+        bash -n o11ybench/scripts/tsbs/ci.sh
+        python3 o11ybench/scripts/check_tsbs_report.py
   provision:
     needs: validate
     runs-on: ubuntu-latest
@@ -331,6 +327,7 @@ jobs:
     env:
       TARGETS: ${{ needs.validate.outputs.targets }}
       TSBS_DIR: ${{ github.workspace }}/tsbs
+      RESOLVED_RUNTIME_IMAGE: ${{ needs.validate.outputs.runtime_image }}
       RESOLVED_O11YBENCH_REF: ${{ needs.validate.outputs.o11ybench_ref }}
       RUN_ROOT: ${{ inputs.benchmark_root }}/tsbs-${{ github.run_id }}-${{ github.run_attempt }}
       OWNER: o11ybench-tsbs-${{ github.run_id }}-${{ github.run_attempt }}
@@ -359,14 +356,14 @@ jobs:
         path: tsbs
         persist-credentials: false
     - name: Configure AWS credentials for ECR Public
-      if: startsWith(env.REQUESTED_RUNTIME_IMAGE, 'public.ecr.aws/')
+      if: startsWith(env.RESOLVED_RUNTIME_IMAGE, 'public.ecr.aws/')
       uses: aws-actions/configure-aws-credentials@v4
       with:
         aws-access-key-id: ${{ secrets.AWS_ECR_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_ECR_SECRET_ACCESS_KEY }}
         aws-region: us-east-1
     - name: Login to Amazon ECR Public
-      if: startsWith(env.REQUESTED_RUNTIME_IMAGE, 'public.ecr.aws/')
+      if: startsWith(env.RESOLVED_RUNTIME_IMAGE, 'public.ecr.aws/')
       uses: aws-actions/amazon-ecr-login@v2
       with:
         registry-type: public
@@ -384,17 +381,9 @@ jobs:
           available=$(df -Pk "$path" | awk 'NR == 2 {print $4}')
           (( available >= minimum_gib * 1024 * 1024 ))
         done
-        if [[ "$REQUESTED_RUNTIME_IMAGE" == auto ]]; then
-          image="$OWNER-runtime"
-          docker build --build-arg VCS_REF="$RESOLVED_O11YBENCH_REF" -f o11ybench/docker/tsbs-runtime/Dockerfile -t "$image" o11ybench
-        else
-          image="$REQUESTED_RUNTIME_IMAGE"
-          bash greptimedb/.github/scripts/pull-benchmark-image.sh "$image"
-        fi
-        test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$RESOLVED_O11YBENCH_REF"
-        resolved=$(docker image inspect -f '{{.Id}}' "$image")
-        docker run --rm "$resolved" scripts/run_tsbs.py --help
-        echo "RUNTIME_IMAGE=$resolved" >> "$GITHUB_ENV"
+        bash greptimedb/.github/scripts/pull-benchmark-image.sh "$RESOLVED_RUNTIME_IMAGE"
+        test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$RESOLVED_RUNTIME_IMAGE")" = "$RESOLVED_O11YBENCH_REF"
+        echo "RUNTIME_IMAGE=$RESOLVED_RUNTIME_IMAGE" >> "$GITHUB_ENV"
     - name: Resolve selected database images
       env:
         RUN_CORE: ${{ inputs.run_influxdb3 }}
