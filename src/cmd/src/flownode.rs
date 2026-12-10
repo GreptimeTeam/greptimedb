@@ -168,7 +168,11 @@ struct StartCommand {
 
 impl StartCommand {
     fn load_options(&self, global_options: &GlobalOptions) -> Result<FlownodeOptions> {
-        let mut opts = load_server_options(self.config_file.as_deref(), &self.env_prefix)?;
+        let mut opts = load_server_options(
+            self.config_file.as_deref(),
+            &self.env_prefix,
+            global_options.strict_config,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
 
@@ -253,7 +257,7 @@ impl StartCommand {
 
         common_runtime::init_global_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_warnings();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);

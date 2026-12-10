@@ -61,8 +61,16 @@ fn start_args<'a>(component: &'a str, path: &'a Path) -> [&'a str; 6] {
     ]
 }
 
+/// Global options of a startup that must fail on unknown configuration keys.
+fn strict_options() -> GlobalOptions {
+    GlobalOptions {
+        strict_config: true,
+        ..Default::default()
+    }
+}
+
 #[test]
-fn test_startup_rejects_misplaced_write_cache() {
+fn test_strict_startup_rejects_misplaced_write_cache() {
     let mut file = create_named_temp_file();
     write!(
         file,
@@ -103,7 +111,7 @@ fn test_startup_rejects_misplaced_write_cache() {
     for &args in commands {
         let output = Command::new(env!("CARGO_BIN_EXE_greptime"))
             .args(args)
-            .args(["--env-prefix", TEST_ENV_PREFIX, "-c"])
+            .args(["--strict", "--env-prefix", TEST_ENV_PREFIX, "-c"])
             .arg(file.path())
             .output()
             .unwrap();
@@ -225,7 +233,7 @@ fn test_datanode_startup_rejects_unknown_keys_in_quoted_array_paths() {
         let mut file = create_named_temp_file();
         file.write_all(input.as_bytes()).unwrap();
         let error = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
-            .load_options(&GlobalOptions::default())
+            .load_options(&strict_options())
             .unwrap_err()
             .to_string();
         assert!(
@@ -233,6 +241,39 @@ fn test_datanode_startup_rejects_unknown_keys_in_quoted_array_paths() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn test_startup_rejects_unknown_keys_only_in_strict_mode() {
+    let mut file = create_named_temp_file();
+    write!(file, "unknown_root = true").unwrap();
+
+    let frontend = cmd::frontend::Command::parse_from(start_args("frontend", file.path()));
+    let flownode = cmd::flownode::Command::parse_from(
+        start_args("flownode", file.path())
+            .into_iter()
+            .chain(["--node-id", "1"]),
+    );
+    for (component, loaded) in [
+        (
+            "frontend",
+            frontend.load_options(&strict_options()).map(drop),
+        ),
+        (
+            "flownode",
+            flownode.load_options(&strict_options()).map(drop),
+        ),
+    ] {
+        let error = loaded.unwrap_err().to_string();
+        assert!(
+            error.contains("unknown configuration keys: unknown_root"),
+            "{component}: {error}"
+        );
+    }
+    // Without the flag the keys are ignored; the error log is covered by the unit
+    // test of the startup loader, which can read the buffered message.
+    frontend.load_options(&GlobalOptions::default()).unwrap();
+    flownode.load_options(&GlobalOptions::default()).unwrap();
 }
 
 #[test]
@@ -247,7 +288,7 @@ fn test_startup_rejects_positional_struct_sequences() {
     .unwrap();
 
     let error = cmd::datanode::Command::parse_from(start_args("datanode", file.path()))
-        .load_options(&GlobalOptions::default())
+        .load_options(&strict_options())
         .unwrap_err()
         .to_string();
     assert!(error.contains("runtime (as a sequence"), "{error}");
@@ -329,7 +370,7 @@ fn test_metasrv_startup_loads_quoted_unit_variant_and_event_types() {
 
 #[test]
 fn test_startup_validates_kafka_wal_subtables_even_when_kafka_is_inactive() {
-    let global = GlobalOptions::default();
+    let global = strict_options();
     for provider in ["raft_engine", "kafka"] {
         for invalid in [false, true] {
             let mut file = create_named_temp_file();

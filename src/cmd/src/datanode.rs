@@ -283,7 +283,11 @@ pub struct StartCommand {
 
 impl StartCommand {
     pub fn load_options(&self, global_options: &GlobalOptions) -> Result<DatanodeOptions> {
-        let mut opts = load_server_options(self.config_file.as_deref(), &self.env_prefix)?;
+        let mut opts = load_server_options(
+            self.config_file.as_deref(),
+            &self.env_prefix,
+            global_options.strict_config,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
         opts.component.sanitize();
@@ -588,6 +592,7 @@ mod tests {
 
             #[cfg(feature = "tokio-console")]
             tokio_console_addr: None,
+            strict_config: false,
         });
         // Missing node_id.
         assert_matches!(result, Err(crate::error::Error::MissingConfig { .. }));
@@ -601,6 +606,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
+                strict_config: false,
             })
             .unwrap()
             .component;

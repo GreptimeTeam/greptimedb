@@ -85,8 +85,9 @@ Next: [Quickstart](https://docs.greptime.com/getting-started/quick-start), the [
 
 ### Server configuration
 
-GreptimeDB rejects unknown server settings in its TOML file at startup. The
-error lists the file and the invalid key paths without printing their values.
+Unknown server settings in the TOML file are ignored and reported as errors in
+the startup log, which lists the file and the invalid key paths without printing
+their values. Start the server with `--strict` to reject them and exit instead.
 Plugin options are handled separately by the build's plugin parser.
 
 ## Why You Might Use It

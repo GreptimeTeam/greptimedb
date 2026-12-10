@@ -72,7 +72,7 @@ impl InstanceBuilder {
 
         common_runtime::init_datanode_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_warnings();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&dn_opts.memory);
         create_resource_limit_metrics(APP_NAME);

@@ -23,16 +23,19 @@ use frontend::frontend::FrontendOptions;
 use meta_srv::metasrv::MetasrvOptions;
 use object_store::config::ObjectStoreConfig;
 use serde_json::Value;
-use snafu::{ResultExt, ensure};
+use snafu::ResultExt;
 use standalone::options::StandaloneOptions;
 
 use crate::error::{IllegalConfigSnafu, LoadLayeredConfigSnafu, Result};
 use crate::options::GreptimeOptions;
 
-/// Loads server options and rejects unrecognized TOML keys before startup.
+/// Loads server options. Keys that the TOML file places where the server does not
+/// accept them either fail the load or are logged once logging is initialized,
+/// depending on `strict_config`.
 pub(crate) fn load_server_options<T: ServerConfig>(
     config_file: Option<&str>,
     env_prefix: &str,
+    strict_config: bool,
 ) -> Result<GreptimeOptions<T>> {
     let Some(path) = config_file else {
         return GreptimeOptions::<T>::load_layered_options(None, env_prefix)
@@ -40,13 +43,16 @@ pub(crate) fn load_server_options<T: ServerConfig>(
     };
     let (opts, file) = GreptimeOptions::<T>::load_layered_options_with_file(path, env_prefix)
         .context(LoadLayeredConfigSnafu)?;
-    reject_unknown_file_keys(&file, &opts)?;
+    report_unknown_file_keys(&file, &opts, strict_config)?;
     Ok(opts)
 }
 
-fn reject_unknown_file_keys<T: ServerConfig>(
+/// Fails on unknown keys when `strict_config` is set, and otherwise defers an error
+/// log: the keys are ignored and the affected options keep their default values.
+fn report_unknown_file_keys<T: ServerConfig>(
     file: &ConfigFile,
     opts: &GreptimeOptions<T>,
+    strict_config: bool,
 ) -> Result<()> {
     let path = file.path();
     let shape = file_key_shape(opts).map_err(|_| {
@@ -56,12 +62,20 @@ fn reject_unknown_file_keys<T: ServerConfig>(
         .build()
     })?;
     let keys = file.unknown_keys(&shape);
-    ensure!(
-        keys.is_empty(),
-        IllegalConfigSnafu {
-            msg: format!("{path:?}: unknown configuration keys: {}", keys.join(", ")),
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let keys = keys.join(", ");
+    if strict_config {
+        return IllegalConfigSnafu {
+            msg: format!("{path:?}: unknown configuration keys: {keys}"),
         }
-    );
+        .fail();
+    }
+    crate::options::defer_unknown_config_warning(format!(
+        "Ignoring unknown configuration keys in {path:?}: {keys}. \
+         Start with --strict to reject them."
+    ));
     Ok(())
 }
 
@@ -236,7 +250,12 @@ fn include_fields(shape: &mut Value, additional: Value) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use common_test_util::find_workspace_path;
+    use common_test_util::temp_dir::create_named_temp_file;
+    use datanode::config::RegionEngineConfig;
+    use mito2::config::MitoConfig;
 
     use super::*;
 
@@ -244,8 +263,12 @@ mod tests {
     fn test_startup_loader_accepts_shipped_examples() {
         fn load_example<T: ServerConfig>(component: &str) {
             let path = find_workspace_path(&format!("config/{component}.example.toml"));
-            load_server_options::<T>(Some(path.to_str().unwrap()), "SERVER_CONFIG_EXAMPLE_TEST")
-                .unwrap_or_else(|error| panic!("{component}: {error:?}"));
+            load_server_options::<T>(
+                Some(path.to_str().unwrap()),
+                "SERVER_CONFIG_EXAMPLE_TEST",
+                true,
+            )
+            .unwrap_or_else(|error| panic!("{component}: {error:?}"));
         }
 
         load_example::<DatanodeOptions>("datanode");
@@ -253,5 +276,48 @@ mod tests {
         load_example::<FrontendOptions>("frontend");
         load_example::<MetasrvOptions>("metasrv");
         load_example::<StandaloneOptions>("standalone");
+    }
+
+    #[test]
+    fn test_startup_loader_defers_unknown_keys_unless_strict() {
+        let mut file = create_named_temp_file();
+        write!(file, "[storage]\nwrite_cache_size = \"20GiB\"").unwrap();
+        let path = file.path().to_str().unwrap();
+        let env_prefix = "SERVER_CONFIG_UNKNOWN_KEY_TEST";
+        crate::options::take_unknown_config_warnings();
+
+        let opts = load_server_options::<DatanodeOptions>(Some(path), env_prefix, false).unwrap();
+        // The misplaced key is ignored, so the write cache keeps its default size.
+        let mito = opts
+            .component
+            .region_engine
+            .iter()
+            .find_map(|engine| match engine {
+                RegionEngineConfig::Mito(mito) => Some(mito),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            mito.write_cache_size,
+            MitoConfig::default().write_cache_size
+        );
+        let warnings = crate::options::take_unknown_config_warnings();
+        // The error log names the keys and the flag, never the values.
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("storage.write_cache_size")
+                    && warning.contains("--strict")
+                    && !warning.contains("20GiB")
+            }),
+            "{warnings:?}"
+        );
+
+        let error = load_server_options::<DatanodeOptions>(Some(path), env_prefix, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown configuration keys: storage.write_cache_size"),
+            "{error}"
+        );
     }
 }
