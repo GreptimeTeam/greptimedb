@@ -940,7 +940,7 @@ pub struct RegionStatistic {
     /// The total bytes written of the region since region opened.
     pub written_bytes: u64,
     /// Total ingested Parquet bytes since the region opened.
-    /// Currently counts only committed flush output.
+    /// Counts committed flush output and newly ingested region-local Parquet files.
     ///
     /// Excludes index files, compaction and imported SSTs.
     /// Resets when the region instance is recreated; manifest replay does not increment it.

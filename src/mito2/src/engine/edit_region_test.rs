@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::{ArrowIpc, Rows};
-use common_error::ext::{ErrorExt, WhateverResult};
+use common_error::ext::{ErrorExt, RetryHint, WhateverResult};
 use common_error::status_code::StatusCode;
 use common_recordbatch::DfRecordBatch;
 use common_test_util::flight::encode_to_flight_data;
@@ -2317,4 +2317,141 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     assert_eq!(0, tracker.num_tracked_files());
     tracker.cleanup_for_test().await.unwrap();
     assert_eq!(2, attempts.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn test_bulk_ingestion_write_statistics() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let file = |size| FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        file_size: size,
+        ..Default::default()
+    };
+    let edit = |files| RegionEdit {
+        files_to_add: files,
+        ..Default::default()
+    };
+    let imported = file(100);
+    engine
+        .edit_region(region_id, edit(vec![imported.clone()]))
+        .await
+        .unwrap();
+    let statistic = || {
+        engine
+            .get_region_statistic(region_id)
+            .unwrap()
+            .ingested_parquet_bytes
+    };
+    assert_eq!(statistic(), 0, "generic imports are not new writes");
+    let stale = file(150);
+    let err = engine
+        .ingest_ssts(region_id, vec![stale.clone()], 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    assert_eq!(statistic(), 0);
+    assert!(
+        engine
+            .get_region(region_id)
+            .unwrap()
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .all(|level| !level.files.contains_key(&stale.file_id))
+    );
+    let first = file(200);
+    engine
+        .ingest_ssts(region_id, vec![imported, first.clone(), first.clone()], 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        statistic(),
+        200,
+        "exclude visible and in-request duplicates"
+    );
+    engine.ingest_ssts(region_id, vec![first], 0).await.unwrap();
+    assert_eq!(statistic(), 200, "notification retry is not new ingestion");
+    let mut invalid_level = file(400);
+    invalid_level.level = 9;
+    assert!(
+        engine
+            .ingest_ssts(region_id, vec![invalid_level], 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(statistic(), 200, "worker rejection must not count");
+    engine
+        .ingest_ssts(region_id, vec![file(300)], 0)
+        .await
+        .unwrap();
+    assert_eq!(statistic(), 500);
+    engine
+        .edit_region(region_id, edit(vec![file(800)]))
+        .await
+        .unwrap();
+    assert_eq!(statistic(), 500, "file movement must not count");
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_bulk_ingestion_records_region_scope() {
+    use datatypes::value::Value;
+    use partition::expr::col;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1, 1);
+    let scope = col("tag_0").lt(Value::String("m".into()));
+    let json = scope.as_json_str().unwrap();
+    let version = common_base::hash::partition_expr_version(Some(&json));
+    let create = CreateRequestBuilder::new()
+        .partition_expr_json(Some(json))
+        .build();
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let file = FileMeta {
+        file_id: FileId::random(),
+        region_id: id,
+        file_size: 123,
+        ..Default::default()
+    };
+    engine
+        .ingest_ssts(id, vec![file.clone()], version)
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let visible = region.version();
+    assert_eq!(
+        visible.ssts.levels()[0].files[&file.file_id]
+            .meta_ref()
+            .partition_expr
+            .as_deref(),
+        Some(&scope)
+    );
+    assert_eq!(region.region_statistic().ingested_parquet_bytes, 123);
+    engine.stop().await.unwrap();
 }

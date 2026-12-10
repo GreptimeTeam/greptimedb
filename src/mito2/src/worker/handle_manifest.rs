@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use common_telemetry::{debug, info, warn};
 use parquet::file::metadata::PageIndexPolicy;
@@ -103,8 +104,7 @@ impl RegionEditQueue {
     }
 
     fn dequeue(&mut self) -> Option<RegionEditRequest> {
-        fn mergeable_import(request: &RegionEditRequest) -> Option<bool> {
-            let RegionEditKind::Import { external } = request.kind;
+        fn mergeable_import(request: &RegionEditRequest) -> Option<RegionEditKind> {
             let edit = &request.edit;
             // Only the `RegionEdit`:
             // 1. contains the "raw" (file without a sequence) files to add,
@@ -125,17 +125,17 @@ impl RegionEditQueue {
                 && edit.flushed_sequence.is_none()
                 && edit.committed_sequence.is_none()
                 && edit.wal_recovery == WalRecoveryEdit::default())
-            .then_some(external)
+            .then_some(request.kind)
         }
 
         let mut merged = self.requests.pop_front()?;
-        let Some(external) = mergeable_import(&merged) else {
+        let Some(kind) = mergeable_import(&merged) else {
             return Some(merged);
         };
 
         // Merging must preserve the source and staging binding of every import.
         while let Some(request) = self.requests.pop_front_if(|request| {
-            mergeable_import(request) == Some(external)
+            mergeable_import(request) == Some(kind)
                 && request.staging_partition_expr == merged.staging_partition_expr
         }) {
             merged.edit.files_to_add.extend(request.edit.files_to_add);
@@ -343,8 +343,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     fn is_import_without_staging_binding(request: &RegionEditRequest) -> bool {
-        matches!(request.kind, RegionEditKind::Import { .. })
-            && request.staging_partition_expr.is_none()
+        request.staging_partition_expr.is_none()
     }
 
     /// Whether EnterStaging is pending in the worker, flush, or compaction queue.
@@ -449,13 +448,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             preload_sst_cache,
             staging_partition_expr: _,
         } = request;
-        let RegionEditKind::Import { external } = kind;
-        let preparation = prepare_region_edit(&region, &mut edit, external);
-        if let Err(error) = preparation {
-            let error = Arc::new(error);
-            waiters.reply_with(|| Err(error.clone()).context(EditRegionSnafu { region_id }));
-            return RegionEditDispatch::Rejected;
-        }
+        let ingested_bytes = match prepare_region_edit(&region, &mut edit, kind) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let error = Arc::new(error);
+                waiters.reply_with(|| Err(error.clone()).context(EditRegionSnafu { region_id }));
+                return RegionEditDispatch::Rejected;
+            }
+        };
 
         // Allow retrieving `is_staging` before spawn the edit region task.
         let is_staging = region.is_staging();
@@ -489,7 +489,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 preload_sst_cache,
             )
             .await
-            .map(|()| RegionEditOutcome::Written)
+            .map(|()| {
+                if ingested_bytes > 0 {
+                    region
+                        .region_stats
+                        .ingested_parquet_bytes
+                        .fetch_add(ingested_bytes, Ordering::Relaxed);
+                }
+                RegionEditOutcome::Written
+            })
             .map_err(Arc::new);
             let notify = WorkerRequest::Background {
                 region_id,
@@ -1028,8 +1036,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 fn prepare_region_edit(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
-    external: bool,
-) -> Result<()> {
+    kind: RegionEditKind,
+) -> Result<u64> {
+    let external = !matches!(kind, RegionEditKind::Import { external: false });
     let region_id = region.region_id;
     region.version().options.validate_file_formats(
         region_id,
@@ -1044,6 +1053,21 @@ fn prepare_region_edit(
         }
     );
     let current = region.version_control.current();
+    // The worker rechecks the routing fence after queueing, before publishing a new file.
+    let ingest_scope = match kind {
+        RegionEditKind::Ingest {
+            partition_expr_version,
+        } => {
+            region.check_partition_expr_version(Some(partition_expr_version))?;
+            Some(
+                crate::region::parse_partition_expr(
+                    current.version.metadata.partition_expr.as_deref(),
+                )?
+                .map(file::PartitionExprRef::from),
+            )
+        }
+        RegionEditKind::Import { .. } => None,
+    };
     snafu::ensure!(
         edit.files_to_remove
             .iter()
@@ -1067,6 +1091,9 @@ fn prepare_region_edit(
             edit.committed_sequence = Some(sequence);
             NonZeroU64::new(sequence)
         };
+    let single_file = edit.files_to_add.len() == 1;
+    let mut seen = HashSet::new();
+    let mut ingested_bytes = 0u64;
     for file in &mut edit.files_to_add {
         file.sequence = sequence;
         file.preserve_row_sequence = false;
@@ -1082,11 +1109,22 @@ fn prepare_region_edit(
             .find(|handle| handle.file_id() == file.file_id());
         if let Some(visible) = visible {
             file.row_sequence_provenance = visible.meta_ref().row_sequence_provenance;
+            if ingest_scope.is_some() {
+                file.partition_expr = visible.meta_ref().partition_expr.clone();
+            }
         } else if external {
             file.row_sequence_provenance = None;
+            if let Some(scope) = &ingest_scope {
+                file.partition_expr = scope.clone();
+                if matches!(file.format, file::FileFormat::Parquet)
+                    && (single_file || seen.insert(file.file_id()))
+                {
+                    ingested_bytes = ingested_bytes.saturating_add(file.file_size);
+                }
+            }
         }
     }
-    Ok(())
+    Ok(ingested_bytes)
 }
 
 /// Checks the edit, writes and applies it.
@@ -1299,38 +1337,46 @@ mod tests {
             (Some("a"), None),
             (Some("a"), Some("b")),
         ] {
-            for (left_external, right_external) in
-                [(true, true), (false, false), (true, false), (false, true)]
-            {
+            let external = RegionEditKind::Import { external: true };
+            let internal = RegionEditKind::Import { external: false };
+            let ingest = |partition_expr_version| RegionEditKind::Ingest {
+                partition_expr_version,
+            };
+            for (left_kind, right_kind) in [
+                (external, external),
+                (internal, internal),
+                (external, internal),
+                (internal, external),
+                (ingest(1), ingest(1)),
+                (ingest(0), ingest(1)),
+                (external, ingest(0)),
+                (ingest(0), external),
+            ] {
                 let region_id = RegionId::new(1, 1);
                 let mut queue = RegionEditQueue::new(region_id);
                 let mut receivers = Vec::new();
-                for (binding, external) in [(left, left_external), (right, right_external)] {
+                for (binding, kind) in [(left, left_kind), (right, right_kind)] {
                     let (sender, receiver) = tokio::sync::oneshot::channel();
                     let mut request =
                         RegionEditRequest::new(region_id, RegionEdit::default(), false, sender);
-                    request.kind = RegionEditKind::Import { external };
+                    request.kind = kind;
                     request.staging_partition_expr = binding.map(str::to_string);
                     assert!(matches!(queue.enqueue(request), RegionEditDispatch::Queued));
                     receivers.push(receiver);
                 }
                 let first = queue.dequeue().unwrap();
                 assert_eq!(left, first.staging_partition_expr.as_deref());
-                assert!(
-                    matches!(first.kind, RegionEditKind::Import { external } if external == left_external)
-                );
+                assert_eq!(left_kind, first.kind);
                 first.waiters.reply_with(|| Ok(()));
                 assert!(receivers[0].try_recv().unwrap().is_ok());
-                if left != right || left_external != right_external {
+                if left != right || left_kind != right_kind {
                     assert!(matches!(
                         receivers[1].try_recv(),
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                     ));
                     let second = queue.dequeue().unwrap();
                     assert_eq!(right, second.staging_partition_expr.as_deref());
-                    assert!(
-                        matches!(second.kind, RegionEditKind::Import { external } if external == right_external)
-                    );
+                    assert_eq!(right_kind, second.kind);
                     second.waiters.reply_with(|| Ok(()));
                 }
                 assert!(receivers[1].try_recv().unwrap().is_ok());
@@ -1372,14 +1418,24 @@ mod tests {
             files_to_add: vec![file()],
             ..Default::default()
         };
-        prepare_region_edit(&region, &mut external, true).unwrap();
+        prepare_region_edit(
+            &region,
+            &mut external,
+            RegionEditKind::Import { external: true },
+        )
+        .unwrap();
         assert!(!proved(&external), "an external caller proves nothing");
 
         let mut inventory = RegionEdit {
             files_to_add: vec![file()],
             ..Default::default()
         };
-        prepare_region_edit(&region, &mut inventory, false).unwrap();
+        prepare_region_edit(
+            &region,
+            &mut inventory,
+            RegionEditKind::Import { external: false },
+        )
+        .unwrap();
         assert!(
             proved(&inventory),
             "a staging or copy route keeps the proof its inventory states"

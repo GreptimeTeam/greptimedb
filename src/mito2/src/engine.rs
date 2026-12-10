@@ -180,7 +180,7 @@ use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
-use crate::request::{RegionEditRequest, WorkerRequest};
+use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -627,6 +627,38 @@ impl MitoEngine {
     /// Other region editing intention will result in an "invalid request" error.
     /// Also note that if a region is to be edited directly, we MUST not write data to it thereafter.
     pub async fn edit_region(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
+        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true })
+            .await
+    }
+
+    /// Publishes newly written, region-local SSTs and counts their Parquet bytes as write load.
+    /// The partition expression version identifies the routing rule used to write these files.
+    pub async fn ingest_ssts(
+        &self,
+        region_id: RegionId,
+        files: Vec<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let edit = RegionEdit {
+            files_to_add: files,
+            ..Default::default()
+        };
+        self.edit_region_with_kind(
+            region_id,
+            edit,
+            RegionEditKind::Ingest {
+                partition_expr_version,
+            },
+        )
+        .await
+    }
+
+    async fn edit_region_with_kind(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        kind: RegionEditKind,
+    ) -> Result<()> {
         let _timer = HANDLE_REQUEST_ELAPSED
             .with_label_values(&["edit_region"])
             .start_timer();
@@ -640,7 +672,9 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let request = WorkerRequest::EditRegion(RegionEditRequest::new(region_id, edit, true, tx));
+        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        request.kind = kind;
+        let request = WorkerRequest::EditRegion(request);
         self.inner
             .workers
             .submit_to_worker(region_id, request)
