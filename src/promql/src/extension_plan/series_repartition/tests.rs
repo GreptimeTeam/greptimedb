@@ -7615,23 +7615,33 @@ async fn histogram_state_router_dispatches_each_row_of_a_packed_batch() {
 }
 
 #[tokio::test]
-async fn evaluated_frame_output_reads_native_child_chunks() {
-    let input = node(
-        scripted(vec![vec![Step::chunk(chunk(labels("a"), 2, 3, true))]]),
-        1,
-    );
-    let outer = node(input.clone(), 1);
+async fn evaluated_output_reads_the_child_in_the_requested_format() {
     let context = task_context(&Arc::new(GreedyMemoryPool::new(usize::MAX)));
-    let chunks = output(&outer, 0, &context)
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-
-    assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].0.time.first_position(), Some(2));
-    assert_eq!(chunks[0].0.time.len(), 3);
-    assert!(chunks[0].1);
-    assert_eq!(execution(&input).read, InputRead::Chunks);
+    let expected = chunk(labels("a"), 2, 3, true);
+    for read in [InputRead::Frames, InputRead::Chunks] {
+        let input = node(scripted(vec![vec![Step::chunk(expected.clone())]]), 1);
+        let outer = node(input.clone(), 1);
+        let actual = match read {
+            InputRead::Frames => output(&outer, 0, &context)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            InputRead::Chunks => outer
+                .execute_series(0, Arc::clone(&context))
+                .unwrap()
+                .map_ok(|handed| {
+                    let (SeriesChunk::Evaluated(chunk), _) = handed.into_parts() else {
+                        panic!("expected an evaluated chunk");
+                    };
+                    (chunk.series, chunk.is_last)
+                })
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+        };
+        assert_eq!(vec![summary(&expected)], summaries(&actual));
+        assert_eq!(read, execution(&input).read);
+    }
 }
 
 /// The child is asked for its chunks when the consumer reads chunks, and for its frames when not.

@@ -14699,11 +14699,11 @@ fn exporting_a_partial_charges_the_fold_and_the_groups_it_builds() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(
-        1,
-        charges.len(),
-        "the export is admitted once, before it runs"
-    );
+    let [initial, with_group] = charges.as_slice() else {
+        panic!("expected a charge for the group vector and one for its group: {charges:?}");
+    };
+    assert!(*initial >= fold_bytes);
+    assert!(with_group > initial);
 
     // The groups it built, measured as the chunk that carries them is measured.
     let (kind, components) =
@@ -14725,9 +14725,8 @@ fn exporting_a_partial_charges_the_fold_and_the_groups_it_builds() {
     // The admitted figure covers what the export still reads *and* what it produced, because both
     // are live while it runs. Charging only the output would leave the fold's blocks unaccounted.
     assert!(
-        charges[0] >= fold_bytes.saturating_add(chunk_bytes).saturating_sub(2048),
-        "the admitted figure covers the fold ({fold_bytes}) and the exported groups ({chunk_bytes}): {}",
-        charges[0]
+        *with_group >= fold_bytes.saturating_add(chunk_bytes).saturating_sub(2048),
+        "the admitted figure covers the fold ({fold_bytes}) and the exported groups ({chunk_bytes}): {with_group}"
     );
 }
 
