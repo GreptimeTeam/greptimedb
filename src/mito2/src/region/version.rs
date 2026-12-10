@@ -37,7 +37,7 @@ use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::version::{MemtableVersion, MemtableVersionRef};
 use crate::memtable::{MemtableBuilderRef, MemtableId};
 use crate::region::options::RegionOptions;
-use crate::sst::file::{FileMeta, FileMetaRef};
+use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::version::{SstVersion, SstVersionRef};
 use crate::wal::EntryId;
@@ -258,7 +258,7 @@ impl VersionControl {
     }
 
     /// Truncate current version.
-    pub(crate) fn truncate(&self, truncate_kind: TruncateKind) {
+    pub(crate) fn truncate(&self, truncate_kind: TruncateKind, series_indexes: Vec<RegionFileId>) {
         let version = self.current().version;
 
         match truncate_kind {
@@ -287,15 +287,10 @@ impl VersionControl {
                 version_data.version = new_version;
             }
             TruncateKind::Partial { files_to_remove } => {
-                let new_version = Arc::new(
-                    VersionBuilder::from_version(version)
-                        .remove_files(files_to_remove.into_iter())
-                        .build(),
-                );
-
-                let mut version_data = self.data.write().unwrap();
-                // notice since it's partial, no need to mark all files as deleted
-                version_data.version = new_version;
+                let mut builder =
+                    VersionBuilder::from_version(version).remove_files(files_to_remove.into_iter());
+                Arc::make_mut(&mut builder.ssts).remove_series_indexes(series_indexes.into_iter());
+                self.data.write().unwrap().version = Arc::new(builder.build());
             }
         };
     }

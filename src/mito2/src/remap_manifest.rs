@@ -252,28 +252,38 @@ impl RemapManifest {
                     }
                 );
             }
-            let mut file_meta_clone = file_meta.as_ref().clone();
-            file_meta_clone.set_series_index_covered(false);
-            let file_meta_clone = file_meta_clone.into();
-
             // Insert or merge into target manifest
             // Same file might be added from multiple overlapping old regions
             use std::collections::hash_map::Entry;
             match target_manifest.files.entry(*file_id) {
                 Entry::Vacant(e) => {
-                    e.insert(file_meta_clone);
+                    e.insert(file_meta.clone());
                 }
-                #[cfg(debug_assertions)]
-                Entry::Occupied(e) => {
-                    // File already exists - verify it's the same physical file
-                    Self::verify_file_consistency(e.get(), &file_meta_clone)?;
+                Entry::Occupied(mut e) => {
+                    #[cfg(debug_assertions)]
+                    Self::verify_file_consistency(e.get(), file_meta)?;
+                    if e.get().series_index_covered() && !file_meta.series_index_covered() {
+                        let mut file = e.get().as_ref().clone();
+                        file.set_series_index_covered(false);
+                        e.insert(file.into());
+                    }
                 }
-                #[cfg(not(debug_assertions))]
-                Entry::Occupied(_) => {}
             }
         }
 
-        // The destination builds its own series coverage after admitting the samples.
+        for (file_id, index) in &source_manifest.series_indexes {
+            let existing = target_manifest
+                .series_indexes
+                .entry(*file_id)
+                .or_insert_with(|| index.clone());
+            ensure!(
+                existing == index,
+                error::InconsistentFileSnafu {
+                    file_id: *file_id,
+                    reason: "narthex series index identity mismatch",
+                }
+            );
+        }
         Ok(())
     }
 

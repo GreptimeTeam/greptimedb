@@ -35,7 +35,6 @@ use store_api::storage::FileId;
 use super::codec::{self, Compression};
 use super::metadata::{self, PayloadReference, Trailer};
 use super::{Catalog, ColumnarSeriesFormat};
-use crate::series_index::artifact::ArtifactMetadata;
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
@@ -78,6 +77,7 @@ fn metadata() -> RegionMetadataRef {
 fn store() -> ObjectStore {
     ObjectStore::new(object_store::services::Memory::default()).unwrap()
 }
+
 fn entry() -> FileMeta {
     FileMeta {
         region_id: metadata().region_id,
@@ -86,10 +86,6 @@ fn entry() -> FileMeta {
             common_time::Timestamp::new_second(0),
             common_time::Timestamp::new_second(100),
         ),
-        format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            catalog_tail_size: 0,
-            parts: Default::default(),
-        })),
         ..Default::default()
     }
 }
@@ -104,8 +100,8 @@ impl ColumnarSeriesFormat {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         file: &FileMeta,
-    ) -> crate::error::Result<Box<dyn FormatWriter>> {
-        Ok(self.narthex_writer(metadata, store, file, &region_dir())?)
+    ) -> crate::error::Result<Box<dyn FormatWriter<Output = (u64, NarthexSeriesIndexMeta)>>> {
+        Ok(self.narthex_writer(metadata, store, file.file_id, &region_dir())?)
     }
 
     async fn reader(
@@ -126,18 +122,12 @@ fn index_meta(file: &mut FileMeta) -> &mut NarthexSeriesIndexMeta {
     index
 }
 
-fn finished_file(mut file: FileMeta, artifact: ArtifactMetadata) -> FileHandle {
-    file.file_size = artifact.file_size;
-    let final_part = artifact.objects.last().unwrap();
-    let index = index_meta(&mut file);
-    index.catalog_tail_size = final_part.tail_size.unwrap();
-    index.parts = artifact
-        .objects
-        .iter()
-        .map(|p| NarthexPartMeta {
-            file_size: p.file_size,
-        })
-        .collect();
+fn finished_file(
+    mut file: FileMeta,
+    (file_size, index): (u64, NarthexSeriesIndexMeta),
+) -> FileHandle {
+    file.file_size = file_size;
+    file.format = FileFormat::NarthexSeriesIndex(Box::new(index));
     FileHandle::new(file, new_noop_file_purger())
 }
 fn batch(keys: &[Vec<u8>], dictionary: bool, timestamp: i64) -> RecordBatch {
@@ -202,7 +192,7 @@ fn part_path(handle: &FileHandle, ordinal: u32) -> String {
         .narthex_objects(&region_dir())
         .unwrap()
         .swap_remove(ordinal as usize)
-        .path
+        .0
 }
 
 fn request(names: &[&str]) -> SeriesReadRequest {
@@ -463,7 +453,7 @@ async fn read_rows(
 /// Publishes a writer that was created from the returned `entry`.
 async fn handle_of(
     entry: FileMeta,
-    writer: Box<dyn crate::series_index::format::FormatWriter>,
+    writer: Box<dyn FormatWriter<Output = (u64, NarthexSeriesIndexMeta)>>,
 ) -> FileHandle {
     let artifact = writer.finish().await.unwrap();
     finished_file(entry, artifact)
@@ -724,10 +714,10 @@ async fn truncated_objects_are_rejected() {
     )
     .await;
     let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
-    let part = &objects[0];
-    let bytes = store.read(&part.path).await.unwrap().to_bytes();
+    let (path, _) = &objects[0];
+    let bytes = store.read(path).await.unwrap().to_bytes();
     store
-        .write(&part.path, bytes.slice(..bytes.len() - 1))
+        .write(path, bytes.slice(..bytes.len() - 1))
         .await
         .unwrap();
     assert!(format.reader(store, handle).await.is_err());
@@ -930,7 +920,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .collect();
     for drop_writer in [false, true] {
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let mut writer = format
             .writer(meta.clone(), store.clone(), &entry)
             .await
@@ -966,7 +956,7 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
         .unwrap();
     }
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let mut writer = format.writer(meta, store.clone(), &entry).await.unwrap();
     writer.write(&batch(&keys, false, 0)).await.unwrap();
     assert!(writer.write(&batch(&keys, false, 0)).await.is_err());
@@ -1159,7 +1149,7 @@ async fn opendal_write_and_close_failures() {
             .build()
             .unwrap();
         let entry = entry();
-        let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
         let format = ColumnarSeriesFormat {
             block_rows: 1,
             part_bytes: 1,
@@ -1209,7 +1199,11 @@ async fn filesystem_drop_cleans_only_owned_atomic_output() {
         .writer(meta.clone(), store.clone(), &entry())
         .await
         .unwrap();
-    let mut second = format.writer(meta, store.clone(), &entry()).await.unwrap();
+    let second_file = entry();
+    let mut second = format
+        .writer(meta, store.clone(), &second_file)
+        .await
+        .unwrap();
     first.write(&batch(&keys, false, 0)).await.unwrap();
     second.write(&batch(&keys, false, 0)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1233,9 +1227,9 @@ async fn filesystem_drop_cleans_only_owned_atomic_output() {
     })
     .await
     .unwrap();
-    let artifact = second.finish().await.unwrap();
-    for object in artifact.objects {
-        assert!(store.exists(&object.path).await.unwrap());
+    let handle = finished_file(second_file, second.finish().await.unwrap());
+    for (path, _) in handle.meta_ref().narthex_objects(&region_dir()).unwrap() {
+        assert!(store.exists(&path).await.unwrap());
     }
     assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0);
 }
@@ -1305,6 +1299,13 @@ async fn malformed_catalog_and_timestamp_independence() {
     );
     let mapping_start = trailer.catalog_start().unwrap() as usize;
     let json_start = mapping_start + trailer.mapping_size as usize;
+    let actual: serde_json::Value =
+        serde_json::from_slice(&first_bytes[json_start..trailer_start]).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/compatibility/manifest/narthex/series-catalog.json"
+    ))
+    .unwrap();
+    assert_eq!(actual, expected);
     for (case, offset, replacement) in [
         ("malformed descriptor", json_start, b'['),
         ("empty mapping page", mapping_start, 0),
@@ -1378,7 +1379,7 @@ async fn cancelled_finish_aborts_live_writer() {
     let store = store();
     let meta = metadata();
     let entry = entry();
-    let prefix = format!("{}/series/{}/", meta.region_id.as_u64(), entry.file_id);
+    let prefix = crate::sst::location::narthex_series_index_dir(&region_dir(), entry.file_id);
     let closing = Arc::new(tokio::sync::Notify::new());
     let observed = closing.clone();
     let layer = MockLayerBuilder::default()
@@ -1890,7 +1891,10 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
     let handle = finished_file(file, writer.finish().await.unwrap());
     let objects = handle.meta_ref().narthex_objects(&region_dir()).unwrap();
     assert_eq!(objects.len(), 1);
-    assert!(objects[0].tail_size.unwrap() > bytes as u64);
+    let FileFormat::NarthexSeriesIndex(index) = &handle.meta_ref().format else {
+        panic!("expected series index");
+    };
+    assert!(index.catalog_tail_size > bytes as u64);
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
     let layer = MockLayerBuilder::default()
@@ -1913,7 +1917,7 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
     let trailer = catalog.final_trailer;
     let payload = trailer.root.payload;
     let root = store
-        .read_with(&objects[0].path)
+        .read_with(&objects[0].0)
         .range(payload.offset..payload.end().unwrap())
         .await
         .unwrap()

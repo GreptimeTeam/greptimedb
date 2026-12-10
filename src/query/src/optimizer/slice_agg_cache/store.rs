@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::record_batch::RecordBatch;
+use common_telemetry::warn;
 use moka::sync::Cache;
 use sha2::{Digest, Sha256};
 use store_api::region_engine::TimeRangeFingerprint;
@@ -58,13 +59,15 @@ pub(super) struct SliceCacheStore {
     /// Plans whose states exceeded `max_collect_bytes`, which are not rewritten until the
     /// idle timeout passes: they would pay for the extra grouping without being cached.
     pub(super) oversized: Cache<PlanDigest, ()>,
-    /// Plans seen once. A plan is rewritten only when it comes again, so a query that runs
-    /// once does not pay for the extra slice grouping. Each lookup renews the entry, so a
+    /// Plans seen once. A plan that needs an extra slice group is rewritten only when it
+    /// comes again, so a query that runs once does not pay for that grouping. Each lookup renews the entry, so a
     /// plan that keeps coming is never taken for a first run again.
     pub(super) seen: Cache<PlanDigest, ()>,
     /// An aggregation stops collecting states for the cache once they exceed this size, a
     /// quarter of the cache, so one plan cannot fill it.
     pub(super) max_collect_bytes: usize,
+    /// Slice width in nanoseconds for every plan, instead of one chosen by window span.
+    pub(super) fixed_width: Option<i64>,
     /// The size of `entries` last added to [SLICE_AGG_CACHE_BYTES], which sums the
     /// caches of all engines in the process.
     reported_bytes: AtomicU64,
@@ -79,6 +82,7 @@ impl fmt::Debug for SliceCacheStore {
             .field("entries", &self.entries.entry_count())
             .field("idle_timeout", &entries.time_to_idle())
             .field("max_collect_bytes", &self.max_collect_bytes)
+            .field("fixed_width", &self.fixed_width)
             .field("seen_plans", &self.seen.entry_count())
             .field("seen_capacity", &SEEN_PLANS_CAPACITY)
             .field("oversized_plans", &self.oversized.entry_count())
@@ -114,6 +118,17 @@ impl SliceCacheStore {
                 .time_to_idle(idle_timeout)
                 .build(),
             max_collect_bytes: (options.experimental_slice_agg_cache_size / 4).as_bytes() as usize,
+            fixed_width: options.experimental_slice_agg_cache_slice_width.and_then(|width| {
+                let nanos = i64::try_from(width.as_nanos())
+                    .ok()
+                    .filter(|nanos| *nanos > 0);
+                if nanos.is_none() {
+                    warn!(
+                        "Ignoring slice aggregate cache slice width {width:?}, choosing it by window span"
+                    );
+                }
+                nanos
+            }),
             reported_bytes: AtomicU64::new(0),
         }
     }
@@ -128,5 +143,33 @@ impl SliceCacheStore {
 impl Drop for SliceCacheStore {
     fn drop(&mut self) {
         SLICE_AGG_CACHE_BYTES.sub(*self.reported_bytes.get_mut() as i64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn test_fixed_width() {
+        // A zero width would divide by zero when splitting the window into slices.
+        for (width, expected) in [
+            (None, None),
+            (Some(Duration::from_secs(900)), Some(900_000_000_000)),
+            (Some(Duration::ZERO), None),
+            (Some(Duration::MAX), None),
+        ] {
+            let options = QueryOptions {
+                experimental_slice_agg_cache_slice_width: width,
+                ..Default::default()
+            };
+            assert_eq!(
+                expected,
+                SliceCacheStore::new(&options).fixed_width,
+                "{width:?}"
+            );
+        }
     }
 }

@@ -613,60 +613,56 @@ impl FileMeta {
 
     /// Returns the authoritative object path, using the first part for Narthex files.
     pub fn file_path(&self, table_dir: &str, path_type: PathType) -> String {
+        let region_dir =
+            || location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
         match &self.format {
+            FileFormat::NarthexSamples(_) => {
+                let dir = location::narthex_samples_dir(&region_dir(), self.file_id);
+                location::narthex_part_path(&dir, 0, "samples")
+            }
+            FileFormat::NarthexSeriesIndex(_) => {
+                let dir = location::narthex_series_index_dir(&region_dir(), self.file_id);
+                location::narthex_part_path(&dir, 0, "series")
+            }
             FileFormat::Parquet => location::sst_file_path(table_dir, self.file_id(), path_type),
-            format => {
-                let region_dir =
-                    location::region_dir_from_table_dir(table_dir, self.region_id, path_type);
-                let file_dir = location::narthex_file_dir(&region_dir, self.file_id);
-                if matches!(format, FileFormat::NarthexSamples(_)) {
-                    location::narthex_part_path(&file_dir, 0, "samples")
-                } else {
-                    location::narthex_part_path(&file_dir, 0, "series")
-                }
+        }
+    }
+
+    /// Resolves a Narthex artifact directory against the physical owner's region.
+    pub(crate) fn narthex_dir(&self, region_dir: &str) -> Option<String> {
+        match self.format {
+            FileFormat::Parquet => None,
+            FileFormat::NarthexSamples(_) => {
+                Some(location::narthex_samples_dir(region_dir, self.file_id))
+            }
+            FileFormat::NarthexSeriesIndex(_) => {
+                Some(location::narthex_series_index_dir(region_dir, self.file_id))
             }
         }
     }
 
-    /// Resolves the ordered part inventory against the physical owner's directory.
-    pub(crate) fn narthex_objects(
-        &self,
-        region_dir: &str,
-    ) -> Option<Vec<crate::series_index::artifact::ArtifactObject>> {
-        use crate::series_index::artifact::ArtifactObject;
-        let part_object = |dir: &str, extension, id, file_size, tail_size| ArtifactObject {
-            path: location::narthex_part_path(dir, id, extension),
-            file_size,
-            tail_size,
+    /// Returns part paths and sizes in part-ID order for the physical owner's directory.
+    pub(crate) fn narthex_objects(&self, region_dir: &str) -> Option<Vec<(String, u64)>> {
+        let dir = self.narthex_dir(region_dir)?;
+        let part_object = |extension, id, file_size| {
+            (location::narthex_part_path(&dir, id, extension), file_size)
         };
         match &self.format {
             FileFormat::Parquet => None,
-            FileFormat::NarthexSamples(meta) => {
-                let dir = location::narthex_file_dir(region_dir, self.file_id);
-                Some(
-                    meta.parts
-                        .iter()
-                        .enumerate()
-                        .map(|(id, part)| {
-                            part_object(&dir, "samples", id, part.file_size, Some(part.tail_size))
-                        })
-                        .collect(),
-                )
-            }
-            FileFormat::NarthexSeriesIndex(meta) => {
-                let dir = location::narthex_file_dir(region_dir, self.file_id);
-                Some(
-                    meta.parts
-                        .iter()
-                        .enumerate()
-                        .map(|(id, part)| {
-                            let tail =
-                                (id + 1 == meta.parts.len()).then_some(meta.catalog_tail_size);
-                            part_object(&dir, "series", id, part.file_size, tail)
-                        })
-                        .collect(),
-                )
-            }
+            FileFormat::NarthexSamples(meta) => Some(
+                meta.parts
+                    .iter()
+                    .enumerate()
+                    .map(|(id, part)| part_object("samples", id, part.file_size))
+                    .collect(),
+            ),
+            FileFormat::NarthexSeriesIndex(meta) => Some(
+                meta.parts
+                    .iter()
+                    .enumerate()
+                    .map(|(id, part)| part_object("series", id, part.file_size))
+                    .collect(),
+            ),
         }
     }
 
@@ -1389,7 +1385,14 @@ pub async fn delete_files(
 #[derive(Clone, Copy)]
 enum UncommittedFile {
     Parquet { index_version: u64, has_index: bool },
-    Narthex { parts: usize, samples: bool },
+    Narthex { kind: NarthexFileKind, parts: usize },
+}
+
+/// The type of Narthex output registered before its manifest metadata is available.
+#[derive(Clone, Copy)]
+pub(crate) enum NarthexFileKind {
+    Samples,
+    SeriesIndex,
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1406,13 +1409,14 @@ pub(crate) struct UncommittedSsts {
 
 #[async_trait::async_trait]
 impl SstWriteGuard for UncommittedSsts {
-    async fn before_create_narthex(&self, file_id: RegionFileId) -> crate::error::Result<()> {
+    async fn before_create_narthex(
+        &self,
+        file_id: RegionFileId,
+        kind: NarthexFileKind,
+    ) -> crate::error::Result<()> {
         self.files.lock().unwrap().insert(
             file_id.file_id(),
-            UncommittedFile::Narthex {
-                parts: 0,
-                samples: false,
-            },
+            UncommittedFile::Narthex { kind, parts: 0 },
         );
         Ok(())
     }
@@ -1454,12 +1458,12 @@ impl UncommittedSsts {
                         has_index: sst.index_metadata.file_size > 0,
                     },
                     FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
+                        kind: NarthexFileKind::Samples,
                         parts: samples.parts.len(),
-                        samples: true,
                     },
                     FileFormat::NarthexSeriesIndex(index) => UncommittedFile::Narthex {
+                        kind: NarthexFileKind::SeriesIndex,
                         parts: index.parts.len(),
-                        samples: false,
                     },
                 },
             );
@@ -1473,7 +1477,7 @@ impl UncommittedSsts {
                 file.file_id,
                 UncommittedFile::Narthex {
                     parts: index.parts.len(),
-                    samples: false,
+                    kind: NarthexFileKind::SeriesIndex,
                 },
             );
         }
@@ -1520,39 +1524,43 @@ impl UncommittedSsts {
         let mut delete_index = false;
         let mut file_ids = Vec::new();
         let mut failure = None;
+        let region_dir = self.access_layer.build_region_dir(self.region_id);
         for (id, file) in files {
-            match file {
+            let dir = match file {
                 UncommittedFile::Parquet {
                     index_version,
                     has_index,
                 } => {
                     file_ids.push((id, index_version));
                     delete_index |= has_index;
+                    continue;
                 }
-                UncommittedFile::Narthex { parts, samples } => {
+                UncommittedFile::Narthex { kind, parts } => {
                     if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
                         for part in 0..parts as u32 {
-                            let kind = if samples {
-                                FileType::Samples(part)
-                            } else {
-                                FileType::Series(part)
+                            let file_type = match kind {
+                                NarthexFileKind::Samples => FileType::Samples(part),
+                                NarthexFileKind::SeriesIndex => FileType::Series(part),
                             };
-                            cache.remove(IndexKey::new(self.region_id, id, kind)).await;
+                            cache
+                                .remove(IndexKey::new(self.region_id, id, file_type))
+                                .await;
                         }
                     }
-
-                    if let Err(error) = self
-                        .access_layer
-                        .delete_narthex_artifact(self.region_id, id)
-                        .await
-                    {
-                        debug!(
-                            "Failed to clean uncommitted Narthex artifact {id} for region {}: {error}",
-                            self.region_id
-                        );
-                        failure = Some(error);
+                    match kind {
+                        NarthexFileKind::Samples => location::narthex_samples_dir(&region_dir, id),
+                        NarthexFileKind::SeriesIndex => {
+                            location::narthex_series_index_dir(&region_dir, id)
+                        }
                     }
                 }
+            };
+            if let Err(error) = self.access_layer.delete_narthex_dir(&dir).await {
+                debug!(
+                    "Failed to clean uncommitted Narthex artifact {id} for region {}: {error}",
+                    self.region_id
+                );
+                failure = Some(error);
             }
         }
         delete_files(
@@ -1727,12 +1735,12 @@ mod tests {
                 ..Default::default()
             };
             assert!(meta.valid_inventory());
-            let dir = format!("owner/{}/", meta.file_id);
-            let objects = meta.narthex_objects("owner/").unwrap();
-            let entries: Vec<_> = objects
-                .into_iter()
-                .map(|object| (object.path, object.file_size))
-                .collect();
+            let dir = if extension == "series" {
+                format!("owner/index/{}/", meta.file_id)
+            } else {
+                format!("owner/{}/", meta.file_id)
+            };
+            let entries = meta.narthex_objects("owner/").unwrap();
             let expected = vec![
                 (format!("{dir}part-0.{extension}"), sizes[0]),
                 (format!("{dir}part-1.{extension}"), sizes[1]),

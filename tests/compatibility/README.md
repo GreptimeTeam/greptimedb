@@ -66,6 +66,19 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+### Schema mismatch status metadata
+
+The status encoder test checks that a schema mismatch sends code 1011 in
+`x-greptime-err-code`. The Flight test checks that the client receives code
+1011 and the column diagnostic after reading the first result batch.
+
+```shell
+cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
+```
+
+During a rolling upgrade, an older metasrv that does not recognize code 1011
+can forward the error as Internal (1003) and mask the column diagnostic.
+
 ## Region option fixtures
 
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
@@ -99,6 +112,9 @@ that predate the new index types. Upgrade all manifest readers before enabling a
 writer that emits these descriptors; downgrade only to readers that recognize them.
 The OSS build does not generate sketch payloads, so SQL restart cases cannot create
 these descriptors through an OSS writer.
+
+The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
+series JSON written by mito2. The samples tests also verify descriptor ownership.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).

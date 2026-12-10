@@ -719,12 +719,27 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         StagingPartitionDirective,
     };
 
-    let mut env = TestEnv::new().await.with_file_ref_manager(Arc::new(
-        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
-    ));
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = reads.clone();
+    let layer = object_store::layers::mock::MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".series") {
+                captured.lock().unwrap().push(path.to_owned());
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new()
+        .await
+        .with_mock_layer(layer)
+        .with_file_ref_manager(Arc::new(
+            crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+        ));
     let engine = env
         .create_engine(MitoConfig {
             schedule_compaction_after_edit: false,
+            sst_meta_cache_size: common_base::readable_size::ReadableSize(0),
             gc: crate::gc::GcConfig {
                 enable: true,
                 ..Default::default()
@@ -779,7 +794,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .unwrap()
             .narthex_objects(&source_dir)
             .unwrap()[0]
-            .path
+            .0
             .clone();
         let store = owner.access_layer.object_store();
         let saved = store.read(&missing).await.unwrap().to_bytes();
@@ -802,18 +817,18 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         assert!(failed.series_indexes.is_empty());
         let from = owner.access_layer.build_region_dir(source);
         let to = owner.access_layer.build_region_dir(target);
-        for object in before
+        for (path, _) in before
             .all_files()
             .flat_map(|file| file.narthex_objects(&source_dir).unwrap())
         {
-            let target_path = format!("{to}{}", object.path.strip_prefix(&from).unwrap());
+            let target_path = format!("{to}{}", path.strip_prefix(&from).unwrap());
             assert!(
                 !store.exists(&target_path).await.unwrap(),
                 "partial copy leaked {target_path}"
             );
         }
         for file in before.all_files() {
-            let dir = crate::sst::location::narthex_file_dir(&to, file.file_id);
+            let dir = file.narthex_dir(&to).unwrap();
             assert!(
                 !store.exists(&dir).await.unwrap(),
                 "partial copy leaked {dir}"
@@ -891,29 +906,14 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         assert_eq!(file.is_effective_target_sequence_trusted(target), remap);
     }
 
+    assert!(after.files.values().all(|file| file.series_index_covered()));
     assert_eq!(
-        after.series_indexes.len(),
-        if remap {
-            0
-        } else {
-            before.series_indexes.len()
-        }
+        before
+            .series_indexes
+            .keys()
+            .collect::<std::collections::HashSet<_>>(),
+        after.series_indexes.keys().collect()
     );
-    assert!(
-        after
-            .files
-            .values()
-            .all(|file| file.series_index_covered() != remap)
-    );
-    if !remap {
-        assert_eq!(
-            before
-                .series_indexes
-                .keys()
-                .collect::<std::collections::HashSet<_>>(),
-            after.series_indexes.keys().collect()
-        );
-    }
     if !remap {
         let store = destination.access_layer.object_store();
         let target_dir = destination.access_layer.build_region_dir(target);
@@ -922,10 +922,10 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             let copies = after.series_indexes[id]
                 .narthex_objects(&target_dir)
                 .unwrap();
-            for (origin, copy) in origins.iter().zip(copies) {
+            for ((origin, _), (copy, _)) in origins.iter().zip(copies) {
                 assert_eq!(
-                    store.read(&origin.path).await.unwrap().to_bytes(),
-                    store.read(&copy.path).await.unwrap().to_bytes()
+                    store.read(origin).await.unwrap().to_bytes(),
+                    store.read(&copy).await.unwrap().to_bytes()
                 );
             }
         }
@@ -933,27 +933,25 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
     let physical_owner = if remap { source } else { target };
     for meta in after.all_files() {
         assert_eq!(meta.region_id, physical_owner);
-        let prefix = crate::sst::location::narthex_file_dir(
-            &destination.access_layer.build_region_dir(physical_owner),
-            meta.file_id,
-        );
+        let region_dir = destination.access_layer.build_region_dir(physical_owner);
+        let prefix = meta.narthex_dir(&region_dir).unwrap();
         assert!(
             meta.narthex_objects(&destination.access_layer.build_region_dir(physical_owner))
                 .unwrap()
                 .iter()
-                .all(|object| object.path.starts_with(&prefix))
+                .all(|(path, _)| path.starts_with(&prefix))
         );
-        for object in meta
+        for (path, size) in meta
             .narthex_objects(&destination.access_layer.build_region_dir(physical_owner))
             .unwrap()
         {
             let actual = destination
                 .access_layer
                 .object_store()
-                .stat(&object.path)
+                .stat(&path)
                 .await
                 .unwrap();
-            assert_eq!(actual.content_length(), object.file_size);
+            assert_eq!(actual.content_length(), size);
         }
     }
     // Physical copies survive complete deletion of their source. Remaps retain
@@ -974,7 +972,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         let paths: Vec<_> = before
             .all_files()
             .flat_map(|file| file.narthex_objects(&source_dir).unwrap())
-            .map(|object| object.path.clone())
+            .map(|(path, _)| path)
             .collect();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -1004,17 +1002,14 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         request.options.clone(),
     )
     .await;
-    let exact = engine
-        .scan_to_stream(
-            target,
-            ScanRequest {
-                memtable_min_sequence: Some(0),
-                memtable_max_sequence: Some(1),
-                exact_sequence_range: true,
-                ..Default::default()
-            },
-        )
-        .await;
+    reads.lock().unwrap().clear();
+    let exact_request = ScanRequest {
+        memtable_min_sequence: Some(0),
+        memtable_max_sequence: Some(1),
+        exact_sequence_range: true,
+        ..Default::default()
+    };
+    let exact = engine.scan_to_stream(target, exact_request.clone()).await;
     let stream = if remap {
         exact.unwrap()
     } else {
@@ -1032,6 +1027,44 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
     let text = batches.pretty_print().unwrap();
     assert!(text.contains("api"));
     assert_eq!(text.contains("worker"), !remap);
+    if remap {
+        let source_index_dir = format!("{source_dir}index/");
+        assert!(
+            reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| { path.trim_start_matches('/').starts_with(&source_index_dir) })
+        );
+    }
+    if remap {
+        let mut sample = after.files.values().next().unwrap().as_ref().clone();
+        let sample_id = sample.file_id;
+        let sequence = sample.sequence;
+        sample.set_series_index_covered(false);
+        engine
+            .edit_region(
+                target,
+                crate::manifest::action::RegionEdit {
+                    files_to_add: vec![sample],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let manifest = engine
+            .get_region(target)
+            .unwrap()
+            .manifest_ctx
+            .manifest()
+            .await;
+        assert_eq!(manifest.files[&sample_id].sequence, sequence);
+        assert!(!manifest.files[&sample_id].series_index_covered());
+        assert_eq!(manifest.committed_sequence, after.committed_sequence);
+        let stream = engine.scan_to_stream(target, exact_request).await.unwrap();
+        let rows = RecordBatches::try_collect(stream).await.unwrap();
+        assert_eq!(rows.pretty_print().unwrap(), text);
+    }
     if !remap {
         use futures::TryStreamExt;
         let region = engine.get_region(target).unwrap();
@@ -1060,10 +1093,10 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         let version = region.version();
         assert_eq!(
             version.ssts.series_indexes().len(),
-            if remap { 0 } else { 2 }
+            before.series_indexes.len()
         );
         for (id, file) in version.ssts.series_indexes() {
-            assert_eq!(file.region_id(), target);
+            assert_eq!(file.region_id(), physical_owner);
             assert!(before.series_indexes.contains_key(id));
         }
     };

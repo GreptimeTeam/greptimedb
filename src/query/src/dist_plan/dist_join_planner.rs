@@ -1,0 +1,822 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Statistics of the candidate tables of a distributed broadcast join.
+//!
+//! The cost heuristic is enabled per query when the session sets `experimental_dist_join`:
+//! [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) then fetches the
+//! approximate disk sizes of the candidate tables of the analyzed plan as [`DistJoinStats`],
+//! returns them to the rewrite layer, and [`DistJoinStats::favors_right_build`] compares a
+//! candidate pair of tables.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use common_meta::datanode::RegionStat;
+use common_meta::rpc::router::RegionRoute;
+use datafusion::datasource::DefaultTableSource;
+use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair, split_conjunction};
+use datafusion_expr::{
+    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, TableScan,
+};
+use store_api::region_engine::RegionRole;
+use store_api::storage::RegionId;
+use table::metadata::{TableId, TableType};
+use table::table::adapter::DfTableProviderAdapter;
+
+use crate::dist_plan::MergeScanLogicalPlan;
+
+/// Region count and total disk size of a table, as the cost heuristic compares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DistJoinTableStats {
+    /// Total approximate disk bytes of all regions of the table.
+    pub total_bytes: u64,
+    /// Number of regions of the table.
+    pub region_count: usize,
+}
+
+/// Per-table statistics fetched for the cost heuristic of one query.
+///
+/// Built by
+/// [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) from its `dist_join_stats`
+/// when the session opted in (`SET experimental_dist_join = true`) and the plan has a candidate
+/// join, then handed to the materialized broadcast join rewrite.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DistJoinStats {
+    /// Statistics per table id of the candidate tables of the query. A table is only usable as
+    /// a probe or build side when its statistics are present here.
+    pub tables: BTreeMap<TableId, DistJoinTableStats>,
+}
+
+impl DistJoinStats {
+    /// Whether `build` should be the broadcast build side of a join whose probe side is `probe`.
+    ///
+    /// The probe side selects the regions the join runs on, and the build side is read from
+    /// every one of them. The heuristic compares the disk bytes of the build table per probe
+    /// region, `N_probe * B_build`, with the disk bytes of the probe table itself, `P_probe`, and
+    /// only favors the right build side when the product is strictly smaller. Those sizes are the
+    /// approximate disk sizes the regions report, not a measured or predicted amount of network
+    /// traffic.
+    ///
+    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets here:
+    /// a table with a zero-sized region has no statistics at all.
+    // Consumed by the materialized broadcast join in the next PR.
+    #[allow(dead_code)]
+    pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
+        let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
+            return false;
+        };
+        let Some(per_probe_region_bytes) =
+            (probe.region_count as u64).checked_mul(build.total_bytes)
+        else {
+            return false;
+        };
+
+        per_probe_region_bytes < probe.total_bytes
+    }
+}
+
+/// The base tables of one plausible candidate join of the cost heuristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CandidateJoin {
+    /// The base table of the left side, used as the candidate region-driving side.
+    pub probe: TableId,
+    /// The base table of the right side, considered as the candidate small build side.
+    pub build: TableId,
+}
+
+/// Returns the candidate joins of the analyzed `plan`: the `INNER` joins whose condition
+/// compares two sides that each resolve to a single physical base table, with two different
+/// tables on the two sides.
+///
+/// A join of one table with itself, e.g. under two aliases, can never satisfy `N * B < B`, so it
+/// is left out and its statistics are never fetched.
+///
+/// The plan is the one the analyzer leaves: `EXISTS`/`IN` subqueries are decorrelated into the
+/// tree, so the joins they carry are part of the traversal, and the condition of a comma join or
+/// of an `ON` clause is pushed into the join, so it is in `on` or in `filter`. Both shapes count.
+/// A `USING` join is left out, because the rewrite only accepts `JoinConstraint::On`. This only
+/// decides whose statistics are worth fetching.
+pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
+    fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
+        if let LogicalPlan::Join(join) = plan
+            && join.join_type == JoinType::Inner
+            && join.join_constraint != JoinConstraint::Using
+            && has_join_equality(join)
+            && let (Some(probe), Some(build)) = (
+                side_base_table_id(&join.left),
+                side_base_table_id(&join.right),
+            )
+            && probe != build
+        {
+            candidates.push(CandidateJoin { probe, build });
+        }
+
+        for input in plan.inputs() {
+            collect(input, candidates);
+        }
+    }
+
+    let plan = match plan {
+        LogicalPlan::Explain(explain) => explain.plan.as_ref(),
+        LogicalPlan::Analyze(analyze) => analyze.input.as_ref(),
+        plan => plan,
+    };
+    let mut candidates = Vec::new();
+    collect(plan, &mut candidates);
+    candidates
+}
+
+/// Whether the join compares its two inputs with a hashable equality, in `on` or in `filter`.
+///
+/// Mirrors the rules that shape an analyzed join: `ExtractEquijoinPredicate` fills `on`, and
+/// `PushDownFilter` leaves the residual predicates in `filter`.
+/// [`find_valid_equijoin_key_pair`] rejects top-level equalities that do not compare the two
+/// inputs (constants, same-side columns), and `can_hash` rejects operand types a hash join
+/// cannot use.
+fn has_join_equality(join: &Join) -> bool {
+    let is_equijoin_key = |left: &Expr, right: &Expr| {
+        let Ok(Some((left, right))) =
+            find_valid_equijoin_key_pair(left, right, join.left.schema(), join.right.schema())
+        else {
+            return false;
+        };
+        let (Ok(left_type), Ok(right_type)) = (
+            left.get_type(join.left.schema()),
+            right.get_type(join.right.schema()),
+        ) else {
+            return false;
+        };
+
+        can_hash(&left_type) && can_hash(&right_type)
+    };
+
+    if join
+        .on
+        .iter()
+        .any(|(left, right)| is_equijoin_key(left, right))
+    {
+        return true;
+    }
+
+    join.filter.as_ref().is_some_and(|filter| {
+        split_conjunction(filter).into_iter().any(|expr| {
+            matches!(
+                expr,
+                Expr::BinaryExpr(binary)
+                    if binary.op == Operator::Eq && is_equijoin_key(&binary.left, &binary.right)
+            )
+        })
+    })
+}
+
+/// The physical base table of a join side, which may be aliased, filtered or projected.
+pub(crate) fn side_base_table_id(plan: &LogicalPlan) -> Option<TableId> {
+    match plan {
+        LogicalPlan::TableScan(scan) => physical_base_table_id(scan),
+        LogicalPlan::Projection(projection) => side_base_table_id(&projection.input),
+        LogicalPlan::Filter(filter) => side_base_table_id(&filter.input),
+        LogicalPlan::SubqueryAlias(alias) => side_base_table_id(&alias.input),
+        // The analyzed plan of a distributed query reads each side of a join through a merge
+        // scan, which keeps its input out of `LogicalPlan::inputs`.
+        LogicalPlan::Extension(extension) => extension
+            .node
+            .as_any()
+            .downcast_ref::<MergeScanLogicalPlan>()
+            .and_then(|merge_scan| side_base_table_id(merge_scan.input())),
+        _ => None,
+    }
+}
+
+/// The table id of a scan of a physical base table, the only tables the statistics describe.
+fn physical_base_table_id(scan: &TableScan) -> Option<TableId> {
+    let source = scan.source.downcast_ref::<DefaultTableSource>()?;
+    let provider = source
+        .table_provider
+        .downcast_ref::<DfTableProviderAdapter>()?;
+    let table = provider.table();
+
+    (table.table_type() == TableType::Base).then(|| table.table_info().table_id())
+}
+
+/// Totals the `approximate_bytes` of the `expected_regions` from the `reports` of their table.
+///
+/// Returns `None`, i.e. no usable statistics, unless every expected region has exactly one
+/// ordinary leader report with a known, non-zero size: a missing or duplicate leader report, a
+/// zero size, or an overflowing sum does not describe the table well enough to compare it with
+/// another one.
+///
+/// A zero size means "unknown", not "empty": an external `file` table's engine reports no
+/// statistic and the datanode heartbeat substitutes `0`, and a `metric` table whose sub-region
+/// statistics are missing does the same. Such a table must not pass as a free build side.
+pub(crate) fn aggregate_region_stats(
+    expected_regions: &[RegionId],
+    reports: &[&RegionStat],
+) -> Option<DistJoinTableStats> {
+    let expected = expected_regions.iter().copied().collect::<BTreeSet<_>>();
+    if expected.is_empty() {
+        return None;
+    }
+
+    let mut sizes = BTreeMap::new();
+    for report in reports {
+        if !expected.contains(&report.id) || report.role != RegionRole::Leader {
+            continue;
+        }
+        // A second leader report leaves the size of the region unknown.
+        if sizes.insert(report.id, report.approximate_bytes).is_some() {
+            return None;
+        }
+        if report.approximate_bytes == 0 {
+            return None;
+        }
+    }
+    if sizes.len() != expected.len() {
+        return None;
+    }
+
+    let mut total_bytes = 0u64;
+    for bytes in sizes.values() {
+        total_bytes = total_bytes.checked_add(*bytes)?;
+    }
+
+    Some(DistJoinTableStats {
+        total_bytes,
+        region_count: expected.len(),
+    })
+}
+
+/// The expected region ids of a physical table route.
+///
+/// Returns `None` when the route lists no region: the heuristic compares the complete region list
+/// of one table with another table.
+pub(crate) fn expected_region_ids(routes: &[RegionRoute]) -> Option<Vec<RegionId>> {
+    let regions = routes
+        .iter()
+        .map(|route| route.region.id)
+        .collect::<Vec<_>>();
+
+    (!regions.is_empty()).then_some(regions)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+    use common_meta::datanode::RegionManifestInfo;
+    use common_meta::rpc::router::Region;
+    use datafusion::datasource::DefaultTableSource;
+    use datafusion_common::{Column, DFSchemaRef, NullEquality};
+    use datafusion_expr::JoinConstraint;
+    use datafusion_expr::{Expr, LogicalPlanBuilder, build_join_schema, col, lit};
+    use datatypes::data_type::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, SchemaBuilder, SchemaRef};
+    use pretty_assertions::assert_eq;
+    use table::TableRef;
+    use table::metadata::TableId;
+    use table::table::adapter::DfTableProviderAdapter;
+    use table::test_util::EmptyTable;
+    use table::test_util::table_info::test_table_info;
+
+    use super::*;
+
+    /// Two-column schema (`number`, `host`) shared by the test tables.
+    fn test_schema() -> SchemaRef {
+        let schema = SchemaBuilder::try_from_columns(vec![
+            ColumnSchema::new("number", ConcreteDataType::uint32_datatype(), true),
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+        ])
+        .unwrap()
+        .build()
+        .unwrap();
+        Arc::new(schema)
+    }
+
+    /// Base table named `name`.
+    fn test_table(table_id: TableId, name: &str) -> TableRef {
+        let info = test_table_info(
+            table_id,
+            name,
+            DEFAULT_SCHEMA_NAME,
+            DEFAULT_CATALOG_NAME,
+            test_schema(),
+        );
+        EmptyTable::from_table_info(&info)
+    }
+
+    /// Scan plan whose alias and base table name may differ.
+    fn table_scan(alias: &str, table_id: TableId, table_name: &str) -> LogicalPlan {
+        let source = Arc::new(DefaultTableSource::new(Arc::new(
+            DfTableProviderAdapter::new(test_table(table_id, table_name)),
+        )));
+        LogicalPlanBuilder::scan_with_filters(alias, source, None, vec![])
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    /// `t1 <join_type> JOIN t2` on `number`, with the whole `ON` clause in `filter` as
+    /// `LogicalPlanBuilder::join_on` builds it.
+    fn join_plan(join_type: JoinType) -> LogicalPlan {
+        LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+            .join_on(
+                table_scan("t2", 2, "t2"),
+                join_type,
+                vec![col("t1.number").eq(col("t2.number"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    /// One read of the analyzed plan of a distributed query: the table under a merge scan.
+    fn merge_scan(input: LogicalPlan) -> LogicalPlan {
+        MergeScanLogicalPlan::new(input, false).into_logical_plan()
+    }
+
+    /// Builds an inner equi-join with the join keys in `on`, as the analyzer leaves them.
+    fn inner_join(
+        left: LogicalPlan,
+        right: LogicalPlan,
+        left_key: Expr,
+        right_key: Expr,
+    ) -> LogicalPlan {
+        let schema = build_join_schema(left.schema(), right.schema(), &JoinType::Inner).unwrap();
+        LogicalPlan::Join(Join {
+            left: Arc::new(left),
+            right: Arc::new(right),
+            on: vec![(left_key, right_key)],
+            filter: None,
+            join_type: JoinType::Inner,
+            join_constraint: JoinConstraint::On,
+            schema: DFSchemaRef::new(schema),
+            null_equality: NullEquality::NullEqualsNothing,
+            null_aware: false,
+        })
+    }
+
+    /// A region report of the tests: one ordinary leader with `bytes` approximate disk bytes.
+    fn region_stat(region_id: RegionId, bytes: u64, role: RegionRole) -> RegionStat {
+        RegionStat {
+            id: region_id,
+            rcus: 0,
+            wcus: 0,
+            approximate_bytes: bytes,
+            engine: "mito".to_string(),
+            role,
+            num_rows: 0,
+            memtable_size: 0,
+            manifest_size: 0,
+            sst_size: 0,
+            sst_num: 0,
+            index_size: 0,
+            region_manifest: RegionManifestInfo::Mito {
+                manifest_version: 0,
+                flushed_entry_id: 0,
+                file_removed_cnt: 0,
+            },
+            written_bytes: 0,
+            ingested_parquet_bytes: 0,
+            query_cpu_time: 0,
+            query_scanned_bytes: 0,
+            data_topic_latest_entry_id: 0,
+            metadata_topic_latest_entry_id: 0,
+            min_timestamp: None,
+            max_timestamp: None,
+            has_pending_tails: false,
+        }
+    }
+
+    /// Statistics of one table, as [`DistJoinStats`] reads them.
+    fn table_stats(total_bytes: u64, region_count: usize) -> DistJoinTableStats {
+        DistJoinTableStats {
+            total_bytes,
+            region_count,
+        }
+    }
+
+    /// Statistics of the given tables.
+    fn stats(tables: &[(TableId, DistJoinTableStats)]) -> DistJoinStats {
+        DistJoinStats {
+            tables: tables.iter().copied().collect(),
+        }
+    }
+
+    /// A region route of the tests.
+    fn region_route(region_id: RegionId) -> RegionRoute {
+        RegionRoute {
+            region: Region {
+                id: region_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The heuristic favors the build side only when the product of the build bytes per probe
+    /// region is strictly smaller than the probe bytes, and never with a missing table or an
+    /// overflowing product.
+    #[test]
+    fn favors_right_build_compares_product_with_probe_bytes() {
+        let cases = [
+            // 2 probe regions * 1_000 bytes of build = 2_000 < 10_000.
+            (
+                Some(table_stats(10_000, 2)),
+                Some(table_stats(1_000, 1)),
+                true,
+            ),
+            // 10 * 1_000 == 10_000: not strictly smaller.
+            (
+                Some(table_stats(10_000, 10)),
+                Some(table_stats(1_000, 1)),
+                false,
+            ),
+            // 10 * 1_001 > 10_000.
+            (
+                Some(table_stats(10_000, 10)),
+                Some(table_stats(1_001, 1)),
+                false,
+            ),
+            // 2 * u64::MAX overflows.
+            (
+                Some(table_stats(u64::MAX, 2)),
+                Some(table_stats(u64::MAX, 1)),
+                false,
+            ),
+        ];
+
+        for (probe, build, expected) in cases {
+            let mut tables = BTreeMap::new();
+            if let Some(probe) = probe {
+                tables.insert(1, probe);
+            }
+            if let Some(build) = build {
+                tables.insert(2, build);
+            }
+
+            assert_eq!(
+                expected,
+                DistJoinStats { tables }.favors_right_build(1, 2),
+                "probe: {probe:?}, build: {build:?}"
+            );
+        }
+    }
+
+    /// A table without statistics selects neither side.
+    #[test]
+    fn favors_right_build_requires_both_tables() {
+        let stats = stats(&[(1, table_stats(10_000, 2))]);
+
+        assert!(!stats.favors_right_build(1, 2));
+        assert!(!stats.favors_right_build(2, 1));
+        assert!(!stats.favors_right_build(3, 4));
+    }
+
+    /// The reports of one table, as [`aggregate_region_stats`] takes them.
+    fn reports_of_table(reports: &[RegionStat]) -> Vec<&RegionStat> {
+        reports.iter().collect()
+    }
+
+    /// The aggregation needs exactly one ordinary leader report per expected region, and ignores
+    /// the reports of other tables.
+    #[test]
+    fn aggregate_region_stats_requires_one_leader_per_region() {
+        let regions = vec![RegionId::new(1, 1), RegionId::new(1, 2)];
+        let reports = vec![
+            region_stat(RegionId::new(1, 1), 100, RegionRole::Leader),
+            region_stat(RegionId::new(1, 2), 200, RegionRole::Leader),
+            // Reports of other tables and of non-leaders are ignored.
+            region_stat(RegionId::new(2, 1), 1_000, RegionRole::Leader),
+            region_stat(RegionId::new(1, 3), 7, RegionRole::Follower),
+        ];
+
+        assert_eq!(
+            Some(table_stats(300, 2)),
+            aggregate_region_stats(&regions, &reports_of_table(&reports))
+        );
+    }
+
+    /// An incomplete or unusable description of the expected regions is not compared with another
+    /// table.
+    #[test]
+    fn aggregate_region_stats_rejects_incomplete_or_unusable_reports() {
+        let regions = vec![RegionId::new(1, 1), RegionId::new(1, 2)];
+        let leader = |number: u32, bytes: u64| {
+            region_stat(RegionId::new(1, number), bytes, RegionRole::Leader)
+        };
+        let cases = [
+            ("missing report", regions.clone(), vec![leader(1, 100)]),
+            (
+                "duplicate report",
+                regions.clone(),
+                vec![leader(1, 100), leader(1, 100), leader(2, 200)],
+            ),
+            (
+                "follower instead of leader",
+                regions.clone(),
+                vec![
+                    region_stat(RegionId::new(1, 1), 100, RegionRole::Follower),
+                    leader(2, 200),
+                ],
+            ),
+            (
+                "staging leader instead of leader",
+                regions.clone(),
+                vec![
+                    region_stat(RegionId::new(1, 1), 100, RegionRole::StagingLeader),
+                    leader(2, 200),
+                ],
+            ),
+            (
+                "zero bytes",
+                regions.clone(),
+                vec![leader(1, 0), leader(2, 200)],
+            ),
+            (
+                "overflowing sum",
+                regions.clone(),
+                vec![leader(1, u64::MAX), leader(2, 1)],
+            ),
+            ("no expected region", vec![], vec![leader(1, 100)]),
+        ];
+
+        for (name, regions, reports) in cases {
+            assert_eq!(
+                None,
+                aggregate_region_stats(&regions, &reports_of_table(&reports)),
+                "case: {name}"
+            );
+        }
+    }
+
+    /// A physical table route provides the expected regions, and only when it lists one.
+    #[test]
+    fn expected_region_ids_of_physical_route() {
+        let routes = vec![
+            region_route(RegionId::new(7, 1)),
+            region_route(RegionId::new(7, 2)),
+        ];
+
+        assert_eq!(
+            Some(vec![RegionId::new(7, 1), RegionId::new(7, 2)]),
+            expected_region_ids(&routes)
+        );
+        assert_eq!(None, expected_region_ids(&[]));
+    }
+
+    /// Both shapes of a join condition are covered: the equality in `on`, and the `join_on` shape,
+    /// whose whole `ON` clause is still in `filter`, including the input of an `EXPLAIN`.
+    #[test]
+    fn candidate_joins_of_both_plan_shapes() {
+        // The equality in `on`.
+        let on_shape = inner_join(
+            table_scan("t1", 1, "t1"),
+            table_scan("t2", 2, "t2"),
+            col("t1.number"),
+            col("t2.number"),
+        );
+        assert!(
+            matches!(&on_shape, LogicalPlan::Join(join) if !join.on.is_empty()),
+            "expected the equality in `on`, got: {on_shape}"
+        );
+        assert_eq!(
+            vec![CandidateJoin { probe: 1, build: 2 }],
+            candidate_joins(&on_shape)
+        );
+
+        // The plan of `LogicalPlanBuilder::join_on`, as the SQL planner leaves it: the whole `ON`
+        // clause is the `filter`.
+        let filter_shape = join_plan(JoinType::Inner);
+        assert!(
+            matches!(&filter_shape, LogicalPlan::Join(join) if join.on.is_empty() && join.filter.is_some()),
+            "expected the join to carry its condition in `filter`, got: {filter_shape}"
+        );
+        assert_eq!(
+            vec![CandidateJoin { probe: 1, build: 2 }],
+            candidate_joins(&filter_shape)
+        );
+
+        // The input of an EXPLAIN.
+        let explain = LogicalPlanBuilder::from(filter_shape.clone())
+            .explain(false, false)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(candidate_joins(&filter_shape), candidate_joins(&explain));
+
+        // A join without an equality is not a candidate, in either shape.
+        let cross = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+            .join_on(
+                table_scan("t2", 2, "t2"),
+                JoinType::Inner,
+                vec![col("t1.number").gt(col("t2.number"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(candidate_joins(&cross).is_empty());
+
+        // Only `INNER` joins are candidates.
+        let left = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+            .join_on(
+                table_scan("t2", 2, "t2"),
+                JoinType::Left,
+                vec![col("t1.number").eq(col("t2.number"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(candidate_joins(&left).is_empty());
+
+        // The join of two joins is no candidate itself (its sides are not base tables), while the
+        // candidates of its inputs are collected: every join node is inspected.
+        let other = inner_join(
+            table_scan("t3", 3, "t3"),
+            table_scan("t4", 4, "t4"),
+            col("t3.number"),
+            col("t4.number"),
+        );
+        let nested = inner_join(
+            join_plan(JoinType::Inner),
+            other,
+            col("t1.number"),
+            col("t3.number"),
+        );
+        assert_eq!(
+            vec![
+                CandidateJoin { probe: 1, build: 2 },
+                CandidateJoin { probe: 3, build: 4 }
+            ],
+            candidate_joins(&nested)
+        );
+    }
+
+    /// The analyzed plan of a distributed query reads each side of a join through the merge scan
+    /// that keeps its input out of `LogicalPlan::inputs`: the side still resolves to its base
+    /// table, including below the filters a merge scan carries.
+    #[test]
+    fn candidate_joins_of_analyzed_plan() {
+        let analyzed = inner_join(
+            merge_scan(
+                LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                    .filter(col("t1.number").gt(lit(0u32)))
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            ),
+            merge_scan(table_scan("t2", 2, "t2")),
+            col("t1.number"),
+            col("t2.number"),
+        );
+
+        assert_eq!(
+            vec![CandidateJoin { probe: 1, build: 2 }],
+            candidate_joins(&analyzed)
+        );
+    }
+
+    /// Candidate joins need a real cross-input equijoin: constants, same-side equalities and
+    /// non-equality conditions are no candidates, while a cross-input equality stays one next to
+    /// residual predicates.
+    #[test]
+    fn candidate_joins_require_cross_input_equijoin() {
+        let candidates_of = |on: Vec<Expr>| {
+            let plan = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                .join_on(table_scan("t2", 2, "t2"), JoinType::Inner, on)
+                .unwrap()
+                .build()
+                .unwrap();
+
+            candidate_joins(&plan)
+        };
+        let cases = [
+            (
+                "cross-input equality",
+                vec![col("t1.number").eq(col("t2.number"))],
+                true,
+            ),
+            (
+                "reversed cross-input equality",
+                vec![col("t2.number").eq(col("t1.number"))],
+                true,
+            ),
+            (
+                "cross-input equality with residual predicate",
+                vec![
+                    col("t1.number").eq(col("t2.number")),
+                    col("t1.number").gt(lit(1u32)),
+                ],
+                true,
+            ),
+            ("constants", vec![lit(1u32).eq(lit(1u32))], false),
+            (
+                "same-side equality",
+                vec![col("t1.number").eq(col("t1.number"))],
+                false,
+            ),
+            (
+                "column against constant",
+                vec![col("t1.number").eq(lit(1u32))],
+                false,
+            ),
+            (
+                "cross-input non-equality",
+                vec![col("t1.number").gt(col("t2.number"))],
+                false,
+            ),
+        ];
+
+        for (name, on, expected) in cases {
+            let expected = if expected {
+                vec![CandidateJoin { probe: 1, build: 2 }]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(expected, candidates_of(on), "case: {name}");
+        }
+    }
+
+    /// The two sides of a candidate join must be two different physical tables: the aliased
+    /// self-join `logs AS l JOIN logs AS r` can never satisfy `N * B < B`, so it is no candidate,
+    /// while the same shape over two tables stays one. Rejecting a self-join keeps the candidates
+    /// of its inputs.
+    #[test]
+    fn candidate_joins_reject_same_physical_table() {
+        let self_join = inner_join(
+            table_scan("l", 7, "logs"),
+            table_scan("r", 7, "logs"),
+            col("l.number"),
+            col("r.number"),
+        );
+        let aliased_tables = inner_join(
+            table_scan("l", 7, "logs"),
+            table_scan("r", 8, "archive"),
+            col("l.number"),
+            col("r.number"),
+        );
+        let legitimate = inner_join(
+            table_scan("t1", 1, "t1"),
+            table_scan("t2", 2, "t2"),
+            col("t1.number"),
+            col("t2.number"),
+        );
+        let mixed = inner_join(
+            self_join.clone(),
+            legitimate,
+            col("l.number"),
+            col("t1.number"),
+        );
+
+        let cases = [
+            ("aliased self-join", self_join, vec![]),
+            (
+                "aliased different tables",
+                aliased_tables,
+                vec![CandidateJoin { probe: 7, build: 8 }],
+            ),
+            (
+                "self-join next to a legitimate join",
+                mixed,
+                vec![CandidateJoin { probe: 1, build: 2 }],
+            ),
+        ];
+
+        for (name, plan, expected) in cases {
+            assert_eq!(expected, candidate_joins(&plan), "case: {name}");
+        }
+    }
+
+    /// `JOIN ... USING (number)` carries its key as a `USING` constraint, which the rewrite does
+    /// not accept: the join is no candidate, so a query whose only join is a `USING` join never
+    /// fetches the cluster-wide statistics.
+    #[test]
+    fn candidate_joins_reject_using_constraint() {
+        let using = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+            .join_using(
+                table_scan("t2", 2, "t2"),
+                JoinType::Inner,
+                vec![Column::new_unqualified("number")],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(
+            matches!(&using, LogicalPlan::Join(join)
+                if join.join_constraint == JoinConstraint::Using && !join.on.is_empty()),
+            "expected the join keys of a USING join in `on`, got: {using}"
+        );
+
+        assert!(candidate_joins(&using).is_empty());
+    }
+}

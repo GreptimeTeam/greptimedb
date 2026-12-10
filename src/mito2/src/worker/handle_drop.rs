@@ -464,11 +464,14 @@ mod tests {
         let marker = format!("{region}{DROPPING_MARKER_FILE}");
         let samples = format!(
             "{}part-0.samples",
-            crate::sst::location::narthex_file_dir(region, id)
+            crate::sst::location::narthex_samples_dir(region, id)
         );
         let series = format!(
             "{}part-0.series",
-            crate::sst::location::narthex_file_dir(region, id)
+            crate::sst::location::narthex_series_index_dir(
+                region,
+                store_api::storage::FileId::random()
+            )
         );
         store.write(&marker, Bytes::new()).await.unwrap();
         for path in [&samples, &series] {

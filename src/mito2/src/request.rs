@@ -1527,8 +1527,8 @@ pub(crate) struct TruncateResult {
     pub(crate) region_id: RegionId,
     /// Result sender.
     pub(crate) sender: OptionOutputTx,
-    /// Truncate result.
-    pub(crate) result: Result<()>,
+    /// Series indexes retired by a successful partial truncate.
+    pub(crate) result: Result<Vec<crate::sst::file::RegionFileId>>,
     pub(crate) kind: TruncateKind,
 }
 
@@ -1613,8 +1613,9 @@ impl Waiters {
 }
 
 /// Transient execution semantics; this is never serialized into the manifest.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionEditKind {
+    Ingest { partition_expr_version: u64 },
     Import { external: bool },
 }
 

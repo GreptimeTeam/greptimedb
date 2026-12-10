@@ -234,23 +234,29 @@ impl AccessLayer {
         Ok(())
     }
 
-    /// Deletes objects belonging to a fenced artifact in its canonical directory.
-    ///
-    /// Only for a caller that owns the artifact exclusively; a GC pass holding a
-    /// listing snapshot uses [`Self::delete_narthex_artifact_parts`] instead.
+    /// Reclaims a fenced generation when the caller only knows its unique file ID.
     pub(crate) async fn delete_narthex_artifact(
         &self,
         region_id: RegionId,
         file_id: FileId,
     ) -> Result<()> {
         let region_dir = self.build_region_dir(region_id);
-        let dir = location::narthex_file_dir(&region_dir, file_id);
-        self.object_store
-            .delete_with(&dir)
-            .recursive(true)
-            .await
-            .context(OpenDalSnafu)?;
-        Ok(())
+        let samples_dir = location::narthex_samples_dir(&region_dir, file_id);
+        let index_dir = location::narthex_series_index_dir(&region_dir, file_id);
+        let (samples, index) = tokio::join!(
+            self.delete_narthex_dir(&samples_dir),
+            self.delete_narthex_dir(&index_dir)
+        );
+        samples.and(index)
+    }
+
+    /// Deletes the directory of an exclusively owned or fenced artifact.
+    pub(crate) async fn delete_narthex_dir(&self, dir: &str) -> Result<()> {
+        match self.object_store.delete_with(dir).recursive(true).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context(OpenDalSnafu),
+        }
     }
 
     /// Deletes `parts`, the objects one GC pass listed and judged, and then the
@@ -259,8 +265,7 @@ impl AccessLayer {
     /// [`NarthexDirCleanup::Pending`] to retry the cleanup in a later pass.
     pub(crate) async fn delete_narthex_artifact_parts(
         &self,
-        region_id: RegionId,
-        file_id: FileId,
+        dir: &str,
         parts: &[String],
     ) -> Result<NarthexDirCleanup> {
         if !parts.is_empty() {
@@ -274,15 +279,13 @@ impl AccessLayer {
             deleter.close().await.context(OpenDalSnafu)?;
         }
 
-        let region_dir = self.build_region_dir(region_id);
-        let dir = location::narthex_file_dir(&region_dir, file_id);
-        if let Some(remaining) = self.first_narthex_object(&dir).await? {
+        if let Some(remaining) = self.first_narthex_object(dir).await? {
             debug!(
                 "Narthex artifact directory {dir} still holds {remaining}, left for a later GC pass"
             );
             return Ok(NarthexDirCleanup::Pending);
         }
-        self.object_store.delete(&dir).await.context(OpenDalSnafu)?;
+        self.object_store.delete(dir).await.context(OpenDalSnafu)?;
         Ok(NarthexDirCleanup::Removed)
     }
 
@@ -605,7 +608,7 @@ impl AccessLayer {
         artifact: &NarthexBulkPart,
         cache_manager: &CacheManagerRef,
     ) -> Result<()> {
-        let prefix = crate::sst::location::narthex_file_dir(
+        let prefix = crate::sst::location::narthex_samples_dir(
             &self.build_region_dir(region),
             artifact.file_id(),
         );

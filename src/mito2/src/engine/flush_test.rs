@@ -137,23 +137,23 @@ async fn narthex_flush_sequence_override(
 }
 
 #[rstest]
-#[case::rejected(ManifestWriteFailure::BeforeWrite, false, false)]
-#[case::lost_reply(ManifestWriteFailure::AfterWrite, false, false)]
-#[case::lost_reply_then_upload_failure(ManifestWriteFailure::AfterWrite, false, true)]
-#[case::series_upload(ManifestWriteFailure::BeforeWrite, true, false)]
+#[case::rejected(ManifestWriteFailure::BeforeWrite, false)]
+#[case::lost_reply(ManifestWriteFailure::AfterWrite, false)]
+#[case::series_upload(ManifestWriteFailure::BeforeWrite, true)]
 #[tokio::test]
 async fn direct_narthex_flush_manifest_failure(
     #[case] failure: ManifestWriteFailure,
     #[case] fail_index: bool,
-    #[case] fail_retry: bool,
 ) {
     let armed = Arc::new(AtomicBool::new(false));
     let inject = armed.clone();
-    let fail_index_upload = Arc::new(AtomicBool::new(fail_index));
-    let inject_index_upload = fail_index_upload.clone();
+    let series_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let uploaded_series = series_paths.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _, inner| {
-            let fail_index = inject_index_upload.load(Ordering::SeqCst);
+            if path.ends_with(".series") {
+                uploaded_series.lock().unwrap().push(path.to_owned());
+            }
             let matching_object = if fail_index {
                 path.ends_with(".series")
             } else {
@@ -212,8 +212,10 @@ async fn direct_narthex_flush_manifest_failure(
     let ranges = mem.ranges(None, RangesOptions::default()).unwrap();
     let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
     let file_id = encoded.sst_info.file_id;
-    let prefix =
-        crate::sst::location::narthex_file_dir(&region.access_layer.build_region_dir(id), file_id);
+    let prefix = crate::sst::location::narthex_samples_dir(
+        &region.access_layer.build_region_dir(id),
+        file_id,
+    );
     let before = region.manifest_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
     let result = engine
@@ -249,29 +251,33 @@ async fn direct_narthex_flush_manifest_failure(
             .unwrap(),
         landed
     );
-    if fail_retry {
-        let new_key = new_sparse_primary_key(&["new"], &region.metadata(), 42, 8);
-        engine
-            .handle_request(id, sparse_metric_put(new_key, 3000, Some(1.0)))
-            .await
-            .unwrap();
-        fail_index_upload.store(true, Ordering::SeqCst);
-        armed.store(true, Ordering::SeqCst);
-        engine
-            .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
-            .await
-            .unwrap_err();
-        assert!(!armed.load(Ordering::SeqCst));
-        assert!(
-            store
-                .exists(&format!("{prefix}part-0.samples"))
-                .await
-                .unwrap()
+    let series_paths = std::mem::take(&mut *series_paths.lock().unwrap());
+    assert!(!series_paths.is_empty());
+    for path in series_paths {
+        let id_of_index = crate::sst::location::parse_narthex_file_id(&path).unwrap();
+        let index_dir = crate::sst::location::narthex_series_index_dir(
+            &region.access_layer.build_region_dir(id),
+            id_of_index,
         );
-        assert!(disk.get(key).await.is_some());
-    } else {
+        assert!(path.trim_start_matches('/').starts_with(&index_dir));
+        assert_eq!(store.exists(&path).await.unwrap(), landed);
+        assert_eq!(store.exists(&index_dir).await.unwrap(), landed);
+        let key = crate::cache::file_cache::IndexKey::new(
+            id,
+            id_of_index,
+            crate::cache::file_cache::FileType::Series(0),
+        );
+        assert_eq!(disk.get(key).await.is_some(), landed);
+        assert_eq!(
+            disk.local_store()
+                .exists(&disk.cache_file_path(key))
+                .await
+                .unwrap(),
+            landed
+        );
+    }
+    if !landed {
         flush_region(&engine, id, None).await;
-        assert!(disk.get(key).await.is_some());
     }
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
     let region = engine.get_region(id).unwrap();
@@ -285,10 +291,7 @@ async fn direct_narthex_flush_manifest_failure(
         .await
         .unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
-    assert_eq!(
-        2 + usize::from(fail_retry),
-        batches.iter().map(|b| b.num_rows()).sum::<usize>()
-    );
+    assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
     engine.stop().await.unwrap();
 }
 

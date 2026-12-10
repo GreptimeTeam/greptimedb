@@ -27,7 +27,6 @@ use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
-use crate::sst::file::{FileHandle, FileMeta};
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
@@ -111,19 +110,6 @@ impl NarthexBulkPart {
 
     pub(crate) fn file_id(&self) -> FileId {
         self.0.file_id
-    }
-
-    /// Pins both uploaded objects while this memtable can retry a possibly committed flush.
-    pub(crate) fn retain_flush(&self, samples: FileHandle, index: FileHandle) {
-        let _ = self.0.retained_flush.set((samples, index));
-    }
-
-    /// Returns the original index so a retry can publish the same immutable objects.
-    pub(crate) fn retained_index(&self) -> Option<&FileMeta> {
-        self.0
-            .retained_flush
-            .get()
-            .map(|(_, index)| index.meta_ref())
     }
 
     pub(crate) fn parts(&self) -> &[MemorySamplePart] {

@@ -58,13 +58,14 @@ use crate::compaction::CompactionStateRef;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, EndStagingSnafu, Error, FlushableRegionStateSnafu,
-    InvalidPartitionExprSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
-    RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
-    RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
+    InvalidPartitionExprSnafu, PartitionExprVersionMismatchSnafu, RegionBusySnafu,
+    RegionLeaseExpiredSnafu, RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RegionStoppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu, UpdateManifestSnafu,
 };
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::manifest::action::{
     PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
+    RegionTruncate, TruncateKind,
 };
 use crate::manifest::manager::RegionManifestManager;
 use crate::memtable::MemtableId;
@@ -72,7 +73,7 @@ use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
-use crate::sst::file::{FileHandle, FileMeta, FileTimeRange};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::location::index_file_path;
 use crate::sst::version::{SstStatistics, SstVersion};
@@ -376,7 +377,7 @@ impl StorageStatsSnapshot {
 pub(crate) struct RegionStats {
     /// The total bytes written to the region.
     pub(crate) written_bytes: Arc<AtomicU64>,
-    /// Parquet bytes committed by flushes since this region instance was opened.
+    /// Parquet bytes committed by flushes and direct ingestion since this region instance was opened.
     pub(crate) ingested_parquet_bytes: AtomicU64,
     /// The total query CPU time of the region in nanoseconds.
     pub(crate) query_cpu_time: Arc<AtomicU64>,
@@ -1703,6 +1704,22 @@ impl MitoRegion {
         }
     }
 
+    /// Checks the partition version used by the writer against this region's active routing rule.
+    pub(crate) fn check_partition_expr_version(&self, request_version: Option<u64>) -> Result<()> {
+        if let Some(request_version) = request_version {
+            let expected_version = self.expected_partition_expr_version();
+            ensure!(
+                request_version == expected_version,
+                PartitionExprVersionMismatchSnafu {
+                    region_id: self.region_id,
+                    request_version,
+                    expected_version,
+                }
+            );
+        }
+        Ok(())
+    }
+
     pub fn expected_partition_expr_version(&self) -> u64 {
         if self.is_staging() {
             self.manifest_ctx
@@ -2143,6 +2160,67 @@ impl ManifestContext {
         .await
     }
 
+    /// Retires unused indexes in the same manifest version as the sample range truncate.
+    pub(crate) async fn update_manifest_for_partial_truncate(
+        &self,
+        truncate: RegionTruncate,
+        ranges: &[FileTimeRange],
+    ) -> Result<Vec<RegionFileId>> {
+        let manager = self.manifest_manager.write().await;
+        let manifest = manager.manifest();
+        let region_id = truncate.region_id;
+        let state = self.state.load();
+        ensure!(
+            matches!(
+                state,
+                RegionRoleState::Leader(
+                    RegionLeaderState::Truncating | RegionLeaderState::Downgrading
+                )
+            ),
+            UpdateManifestSnafu { region_id, state }
+        );
+        let TruncateKind::Partial { files_to_remove } = &truncate.kind else {
+            return UnexpectedSnafu {
+                reason: "expected a partial truncate",
+            }
+            .fail();
+        };
+        let removed: HashSet<_> = files_to_remove.iter().map(|file| file.file_id).collect();
+        let surviving_ranges: Vec<_> = manifest
+            .files
+            .values()
+            .filter(|sample| !removed.contains(&sample.file_id))
+            .map(|sample| sample.time_range)
+            .collect();
+        let indexes: Vec<_> = manifest
+            .series_indexes
+            .values()
+            .filter(|index| {
+                ranges
+                    .iter()
+                    .any(|(start, end)| index.time_range.0 >= *start && index.time_range.1 <= *end)
+                    && !surviving_ranges
+                        .iter()
+                        .any(|range| overlaps(&index.time_range, range))
+            })
+            .map(|index| index.file_id())
+            .collect();
+        if removed.is_empty() && indexes.is_empty() {
+            return Ok(indexes);
+        }
+        let timestamp_ms = truncate.timestamp_ms;
+        let mut actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(truncate));
+        if !indexes.is_empty() {
+            actions.actions.push(RegionMetaAction::Edit(RegionEdit {
+                series_indexes_to_remove: indexes.clone(),
+                timestamp_ms,
+                ..Default::default()
+            }));
+        }
+        self.update_and_fire(manager, actions, false).await?;
+        Ok(indexes)
+    }
+
     /// Updates the manifest for compaction.
     ///
     /// Compaction may finish while a direct external region edit is in the transient
@@ -2320,51 +2398,6 @@ impl ManifestContext {
             }
         }
         Ok(())
-    }
-
-    /// Clears sample coverage in the same edit that invalidates a series index.
-    pub(crate) async fn invalidate_series_indexes(
-        &self,
-        edit: &mut RegionEdit,
-        is_staging: bool,
-    ) -> Result<ManifestVersion> {
-        let mut manager = self.manifest_manager.write().await;
-        let manifest = if is_staging {
-            manager
-                .staging_manifest()
-                .unwrap_or_else(|| manager.manifest())
-        } else {
-            manager.manifest()
-        };
-        let region_id = manifest.metadata.region_id;
-        ensure!(
-            matches!(
-                self.state.load(),
-                RegionRoleState::Leader(
-                    RegionLeaderState::Editing | RegionLeaderState::Downgrading
-                )
-            ),
-            RegionBusySnafu { region_id }
-        );
-        let affected = edit
-            .series_indexes_to_remove
-            .iter()
-            .map(|id| {
-                manifest
-                    .series_indexes
-                    .get(&id.file_id())
-                    .filter(|file| file.file_id() == *id)
-                    .map(|file| file.time_range)
-                    .context(RegionBusySnafu { region_id })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Self::clear_coverage_for_removed_indexes(&manifest, edit, &affected);
-        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        Self::validate_edit_actions(&manifest, &actions)?;
-        let pending = self
-            .update_locked(&mut manager, actions, is_staging)
-            .await?;
-        Ok(self.unlock_and_fire(manager, pending).await)
     }
 
     fn clear_coverage_for_removed_indexes(
@@ -4006,7 +4039,7 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let id = FileId::random();
-        let dir = crate::sst::location::narthex_file_dir(
+        let dir = crate::sst::location::narthex_samples_dir(
             &region.access_layer.build_region_dir(region.region_id),
             id,
         );

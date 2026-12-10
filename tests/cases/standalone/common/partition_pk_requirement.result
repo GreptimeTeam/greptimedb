@@ -1,0 +1,136 @@
+-- A deduplicating table (append_mode = 'false', the default) keys a row by its primary
+-- keys plus its time index and deduplicates within a region. A partition expression may
+-- therefore only read those columns: otherwise two writes of the same key can land in
+-- different regions and both survive.
+-- Rejected: a value column as the partition column.
+CREATE TABLE region_dedup_probe (
+    job STRING,
+    ts TIMESTAMP(3) TIME INDEX,
+    val DOUBLE,
+    PRIMARY KEY (job)
+)
+PARTITION ON COLUMNS (val) (
+    val < 0,
+    val >= 0
+);
+
+Error: 1004(InvalidArguments), Invalid partition columns for table 'region_dedup_probe', reason: partition column must belong to primary keys or be the time index, unless the table is append-only (append_mode = 'true')
+
+-- Rejected: without primary keys, only the time index may be a partition column.
+CREATE TABLE no_pk_probe (
+    val DOUBLE,
+    ts TIMESTAMP(3) TIME INDEX
+)
+PARTITION ON COLUMNS (val) (
+    val < 0,
+    val >= 0
+);
+
+Error: 1004(InvalidArguments), Invalid partition columns for table 'no_pk_probe', reason: partition column must belong to primary keys or be the time index, unless the table is append-only (append_mode = 'true')
+
+-- Accepted: partition on a primary key column, so both writes share a region and the
+-- second one replaces the first.
+CREATE TABLE pk_partitioned (
+    job STRING,
+    ts TIMESTAMP(3) TIME INDEX,
+    val DOUBLE,
+    PRIMARY KEY (job)
+)
+PARTITION ON COLUMNS (job) (
+    job < 'm',
+    job >= 'm'
+);
+
+Affected Rows: 0
+
+INSERT INTO pk_partitioned (job, ts, val) VALUES ('api', 60000, -1);
+
+Affected Rows: 1
+
+INSERT INTO pk_partitioned (job, ts, val) VALUES ('api', 60000, 1);
+
+Affected Rows: 1
+
+SELECT job, ts, val FROM pk_partitioned;
+
++-----+---------------------+-----+
+| job | ts                  | val |
++-----+---------------------+-----+
+| api | 1970-01-01T00:01:00 | 1.0 |
++-----+---------------------+-----+
+
+DROP TABLE pk_partitioned;
+
+Affected Rows: 0
+
+-- Accepted: partition on the time index.
+CREATE TABLE ts_partitioned (
+    job STRING,
+    ts TIMESTAMP(3) TIME INDEX,
+    val DOUBLE,
+    PRIMARY KEY (job)
+)
+PARTITION ON COLUMNS (ts) (
+    ts < '1970-01-02 00:00:00',
+    ts >= '1970-01-02 00:00:00'
+);
+
+Affected Rows: 0
+
+INSERT INTO ts_partitioned (job, ts, val) VALUES ('api', 60000, -1);
+
+Affected Rows: 1
+
+INSERT INTO ts_partitioned (job, ts, val) VALUES ('api', 60000, 1);
+
+Affected Rows: 1
+
+SELECT job, ts, val FROM ts_partitioned;
+
++-----+---------------------+-----+
+| job | ts                  | val |
++-----+---------------------+-----+
+| api | 1970-01-01T00:01:00 | 1.0 |
++-----+---------------------+-----+
+
+DROP TABLE ts_partitioned;
+
+Affected Rows: 0
+
+-- Accepted: an append-only table keeps duplicate rows, so it may partition on any column.
+CREATE TABLE append_partitioned (
+    job STRING,
+    ts TIMESTAMP(3) TIME INDEX,
+    val DOUBLE,
+    PRIMARY KEY (job)
+)
+PARTITION ON COLUMNS (val) (
+    val < 0,
+    val >= 0
+)
+WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+INSERT INTO append_partitioned (job, ts, val) VALUES ('api', 60000, -1);
+
+Affected Rows: 1
+
+INSERT INTO append_partitioned (job, ts, val) VALUES ('api', 60000, 1);
+
+Affected Rows: 1
+
+-- SQLNESS SORT_RESULT 2 1
+SELECT job, ts, val FROM append_partitioned;
+
++-----+---------------------+------+
+| job | ts                  | val  |
++-----+---------------------+------+
+| api | 1970-01-01T00:01:00 | -1.0 |
+| api | 1970-01-01T00:01:00 | 1.0  |
++-----+---------------------+------+
+
+DROP TABLE append_partitioned;
+
+Affected Rows: 0
+

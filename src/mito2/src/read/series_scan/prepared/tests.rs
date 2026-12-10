@@ -1901,17 +1901,20 @@ async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: 
     let version = region.version();
     let index = version.ssts.series_indexes().values().next().unwrap();
     let dir = region.access_layer.build_region_dir(id);
-    let object = index
+    let (path, size) = index
         .meta_ref()
         .narthex_objects(&dir)
         .unwrap()
         .pop()
         .unwrap();
+    let crate::sst::file::FileFormat::NarthexSeriesIndex(meta) = &index.meta_ref().format else {
+        panic!("expected series index");
+    };
     catalog_start.store(
-        object.file_size - object.tail_size.unwrap(),
+        size - meta.catalog_tail_size,
         std::sync::atomic::Ordering::Relaxed,
     );
-    *failed_path.lock().unwrap() = object.path;
+    *failed_path.lock().unwrap() = path;
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await

@@ -27,7 +27,6 @@ use crate::error::{JoinSnafu, OpenDalSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::codec::{self, Compression, Cursor, put_u64, put_varint};
 use crate::series_index::columnar::{Descriptor, Part, Tag, invalid, require};
-use crate::sst::file::FileTimeRange;
 
 pub(crate) const IO_CHUNK: u64 = 256 * 1024;
 const TARGET: usize = 1024 * 1024;
@@ -141,12 +140,9 @@ pub(crate) async fn write_mapping(
 pub(crate) async fn write_descriptor(
     outputs: &mut Outputs,
     position: &mut u64,
-    time_range: FileTimeRange,
     parts: &[Part],
 ) -> Result<()> {
-    let mut chunk = b"{\"time_range\":".to_vec();
-    serde_json::to_writer(&mut chunk, &time_range).context(SerdeJsonSnafu)?;
-    chunk.extend_from_slice(b",\"parts\":[");
+    let mut chunk = b"{\"parts\":[".to_vec();
     for (ordinal, part) in parts.iter().enumerate() {
         if ordinal != 0 {
             chunk.push(b',');

@@ -22,7 +22,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
 use crate::error::Result;
 use crate::schedule::scheduler::SchedulerRef;
-use crate::sst::file::{self, FileMeta, delete_files};
+use crate::sst::file::{FileMeta, delete_files};
 use crate::sst::file_ref::FileReferenceManagerRef;
 
 /// A worker to delete files in background.
@@ -159,19 +159,16 @@ impl LocalFilePurger {
         let sst_layer = self.sst_layer.clone();
         let cache_manager = self.cache_manager.clone();
         if let Err(e) = self.scheduler.schedule(Box::pin(async move {
-            if !matches!(file_meta.format, file::FileFormat::Parquet) {
+            let region_dir = sst_layer.build_region_dir(file_meta.region_id);
+            if let Some(dir) = file_meta.narthex_dir(&region_dir) {
                 if let Some(write_cache) = cache_manager.as_ref().and_then(|c| c.write_cache()) {
-                    let dir = sst_layer.build_region_dir(file_meta.region_id);
-                    for (key, _) in
-                        crate::cache::file_cache::IndexKey::narthex_objects(&file_meta, &dir)
+                    for (key, _, _) in
+                        crate::cache::file_cache::IndexKey::narthex_objects(&file_meta, &region_dir)
                     {
                         write_cache.remove(key).await;
                     }
                 }
-                if let Err(error) = sst_layer
-                    .delete_narthex_artifact(file_meta.region_id, file_meta.file_id)
-                    .await
-                {
+                if let Err(error) = sst_layer.delete_narthex_dir(&dir).await {
                     error!(error; "Failed to delete Narthex artifact {}", file_meta.file_id());
                 }
                 return;
@@ -349,7 +346,7 @@ mod tests {
                 .narthex_objects(&env.layer.build_region_dir(file.region_id))
                 .unwrap()
                 .into_iter()
-                .map(|object| object.path)
+                .map(|(path, _)| path)
                 .collect();
             for path in &paths {
                 env.layer

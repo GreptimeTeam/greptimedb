@@ -293,7 +293,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             request_sender: self.sender.clone(),
             listener: self.listener.clone(),
             manifest_ctx: region.manifest_ctx.clone(),
-            file_purger: region.file_purger.clone(),
             sst_writer: MemtableSstWriter::new_flush(
                 region,
                 reason,

@@ -111,13 +111,10 @@ pub(crate) async fn open_sources(
     let mut failed_ranges = Vec::new();
     for file in &context.input.narthex_series_indexes {
         let index_range = file.time_range();
-        if file.region_id() != context.input.region_metadata().region_id
-            || !indices.iter().any(|i| {
-                let sample = &context.input.files[*i];
-                sample.meta_ref().series_index_covered()
-                    && overlaps(&index_range, &sample.time_range())
-            })
-        {
+        if !indices.iter().any(|i| {
+            let sample = &context.input.files[*i];
+            sample.meta_ref().series_index_covered() && overlaps(&index_range, &sample.time_range())
+        }) {
             continue;
         }
         let opened = async {

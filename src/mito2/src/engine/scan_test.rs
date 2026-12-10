@@ -333,9 +333,9 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
         .narthex_objects(&region.access_layer.build_region_dir(id))
         .unwrap()
         .into_iter()
-        .find(|o| o.path.ends_with(".series"))
+        .find(|(path, _)| path.ends_with(".series"))
         .unwrap()
-        .path;
+        .0;
     engine
         .handle_request(
             id,
@@ -482,7 +482,7 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
         let file = version.ssts.levels()[0].files.values().next().unwrap();
         assert_eq!(file.meta_ref().file_id, encoded.file_id());
         let layer = &region.access_layer;
-        let prefix = crate::sst::location::narthex_file_dir(
+        let prefix = crate::sst::location::narthex_samples_dir(
             &layer.build_region_dir(region_id),
             encoded.file_id(),
         );
@@ -629,8 +629,8 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
             handle.meta_ref(),
             &region.access_layer.build_region_dir(id),
         );
-        for (i, (key, object)) in objects.into_iter().enumerate() {
-            let range = 0..object.file_size;
+        for (i, (key, path, size)) in objects.into_iter().enumerate() {
+            let range = 0..size;
             let cached = disk
                 .read_ranges(key, std::slice::from_ref(&range))
                 .await
@@ -644,7 +644,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
                 region
                     .access_layer
                     .object_store()
-                    .read(&object.path)
+                    .read(&path)
                     .await
                     .unwrap()
                     .to_bytes()
@@ -711,11 +711,10 @@ async fn test_narthex_coverage_survives_sample_compaction() -> WhateverResult<()
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let table_dir = request.table_dir.clone();
     engine
-        .handle_request(
-            id,
-            RegionRequest::Create(sparse_metric_create_request("narthex")),
-        )
+        .handle_request(id, RegionRequest::Create(request))
         .await?;
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
@@ -745,10 +744,19 @@ async fn test_narthex_coverage_survives_sample_compaction() -> WhateverResult<()
     assert_eq!(current.ssts.series_indexes().len(), 2);
 
     let index = snapshot.ssts.series_indexes().values().next().unwrap();
+    let mut sample = current.ssts.levels()[1]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .meta_ref()
+        .clone();
+    sample.set_series_index_covered(false);
     engine
         .edit_region(
             id,
             RegionEdit {
+                files_to_add: vec![sample],
                 series_indexes_to_remove: vec![index.file_id()],
                 ..Default::default()
             },
@@ -763,6 +771,7 @@ async fn test_narthex_coverage_survives_sample_compaction() -> WhateverResult<()
             .meta_ref()
             .series_index_covered()
     );
+    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
     let batches =
         RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
             .await?;

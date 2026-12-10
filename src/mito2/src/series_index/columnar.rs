@@ -28,7 +28,6 @@ pub(crate) mod writer;
 
 use std::sync::Arc;
 
-use crate::sst::file::{FileMeta, FileTimeRange};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -71,14 +70,14 @@ impl ColumnarSeriesFormat {
         &self,
         metadata: RegionMetadataRef,
         store: ObjectStore,
-        file: &FileMeta,
+        file_id: FileId,
         region_dir: &str,
     ) -> Result<Box<writer::ColumnarWriter>> {
         Ok(Box::new(writer::ColumnarWriter::new(
             self.clone(),
             metadata,
             store,
-            file,
+            file_id,
             region_dir,
         )?))
     }
@@ -103,7 +102,6 @@ pub(crate) struct Part {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Descriptor {
-    pub(crate) time_range: FileTimeRange,
     pub(crate) parts: Vec<Part>,
 }
 
@@ -111,7 +109,6 @@ pub(crate) struct Descriptor {
 pub(crate) struct Catalog {
     pub(crate) generation: FileId,
     pub(crate) tags: Vec<Tag>,
-    pub(crate) time_range: FileTimeRange,
     pub(crate) files: Vec<Part>,
     pub(crate) final_trailer: Trailer,
 }

@@ -15,6 +15,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use common_telemetry::debug;
 use common_time::Timezone;
 use lazy_static::lazy_static;
 use regex::Regex;
@@ -298,6 +299,36 @@ pub fn set_query_option(variable: &str, exprs: Vec<Expr>, ctx: QueryContextRef) 
     Ok(true)
 }
 
+/// Sets the session `experimental_dist_join` configuration parameter (disabled by default).
+pub fn set_experimental_dist_join(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
+    let Some((dist_join_expr, [])) = exprs.split_first() else {
+        return NotSupportedSnafu {
+            feat: "Set variable value must have one and only one value for experimental_dist_join",
+        }
+        .fail();
+    };
+    match dist_join_expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::Boolean(enabled),
+            span: _,
+        }) => {
+            if *enabled {
+                debug!("Experimental distributed broadcast join enabled");
+            }
+            ctx.configuration_parameter()
+                .set_experimental_dist_join(*enabled);
+            Ok(())
+        }
+        expr => NotSupportedSnafu {
+            feat: format!(
+                "Unsupported experimental dist join expr {} in set variable statement",
+                expr
+            ),
+        }
+        .fail(),
+    }
+}
+
 pub fn set_intervalstyle(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
     let Some((var_value, [])) = exprs.split_first() else {
         return NotSupportedSnafu {
@@ -435,7 +466,7 @@ mod test {
     use sql::ast::{Expr, Value};
 
     use super::set_skip_wal;
-    use crate::statement::set::parse_pg_query_timeout_input;
+    use crate::statement::set::{parse_pg_query_timeout_input, set_experimental_dist_join};
 
     #[test]
     fn test_set_skip_wal() {
@@ -480,6 +511,31 @@ mod test {
             assert!(session.new_query_context().skip_wal());
             assert!(!other.new_query_context().skip_wal());
         }
+    }
+
+    #[test]
+    fn test_set_experimental_dist_join() {
+        let session = Session::new(None, Channel::Mysql, Default::default(), 0);
+        let set = |value: Value| {
+            set_experimental_dist_join(vec![Expr::Value(value.into())], session.new_query_context())
+        };
+        let enabled = || {
+            session
+                .new_query_context()
+                .configuration_parameter()
+                .experimental_dist_join()
+        };
+        assert!(!enabled());
+
+        set(Value::Boolean(true)).unwrap();
+        assert!(enabled());
+        set(Value::Boolean(false)).unwrap();
+        assert!(!enabled());
+
+        assert!(set(Value::Number("1".to_string(), false)).is_err());
+        assert!(set(Value::SingleQuotedString("true".to_string())).is_err());
+        assert!(set_experimental_dist_join(vec![], session.new_query_context()).is_err());
+        assert!(!enabled());
     }
 
     #[test]

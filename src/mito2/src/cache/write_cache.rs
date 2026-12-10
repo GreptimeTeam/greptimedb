@@ -34,7 +34,6 @@ use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
 use crate::region::opener::RegionLoadCacheTask;
-use crate::series_index::artifact::ArtifactFormat;
 use crate::sst::file::RegionFileId;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
@@ -595,7 +594,6 @@ pub(crate) struct NarthexUpload {
     remote: ObjectStore,
     artifact_dir: String,
     file: crate::sst::file::RegionFileId,
-    format: ArtifactFormat,
     op_type: OperationType,
     cancellation: Option<CancellationToken>,
     uploaded: Vec<IndexKey>,
@@ -607,7 +605,6 @@ impl NarthexUpload {
         remote: &ObjectStore,
         artifact_dir: String,
         file: crate::sst::file::RegionFileId,
-        format: ArtifactFormat,
         op_type: OperationType,
         cancellation: Option<CancellationToken>,
     ) -> Self {
@@ -616,21 +613,14 @@ impl NarthexUpload {
             remote: remote.clone(),
             artifact_dir,
             file,
-            format,
             op_type,
             cancellation,
             uploaded: Vec::new(),
         }
     }
 
-    /// Each codec closes parts in ID order.
-    pub(crate) async fn upload_closed(&mut self, path: &str) -> Result<()> {
-        let part = u32::try_from(self.uploaded.len())
-            .map_err(|_| crate::series_index::columnar::invalid("too many Narthex parts"))?;
-        let kind = match self.format {
-            ArtifactFormat::ColumnarSamples => FileType::Samples(part),
-            ArtifactFormat::ColumnarSeries => FileType::Series(part),
-        };
+    /// Uploads the closed part under the cache key supplied by its writer.
+    pub(crate) async fn upload_closed(&mut self, path: &str, kind: FileType) -> Result<()> {
         let key = IndexKey::new(self.file.region_id(), self.file.file_id(), kind);
         self.uploaded.push(key);
         let disk = self.cache.file_cache();
@@ -986,7 +976,6 @@ mod tests {
     #[case::cancelled_final_part(true)]
     #[tokio::test]
     async fn narthex_upload_cleans_staged_and_uploaded_parts(#[case] cancel: bool) {
-        use crate::series_index::artifact::ArtifactObject;
         use object_store::layers::mock::MockLayerBuilder;
         let env = TestEnv::new().await;
         let root = create_temp_dir("narthex-upload");
@@ -1017,7 +1006,7 @@ mod tests {
         let remote = new_fs_store(remote_root.path().to_str().unwrap()).layer(layer);
         let owner = RegionId::new(1, 1);
         let id = FileId::random();
-        let artifact_dir = crate::sst::location::narthex_file_dir("region", id);
+        let artifact_dir = crate::sst::location::narthex_series_index_dir("region", id);
         let mut inventory = Vec::new();
         for (part, name) in [
             (0, "part-0.series"),
@@ -1029,36 +1018,31 @@ mod tests {
                 .write(&WriteCache::narthex_stage(&path), vec![42; 16])
                 .await
                 .unwrap();
-            inventory.push((
-                IndexKey::new(owner, id, FileType::Series(part)),
-                ArtifactObject {
-                    path,
-                    file_size: 16,
-                    tail_size: None,
-                },
-            ));
+            inventory.push((IndexKey::new(owner, id, FileType::Series(part)), path));
         }
         let mut upload = NarthexUpload::new(
             &cache,
             &remote,
             artifact_dir.clone(),
             crate::sst::file::RegionFileId::new(owner, id),
-            ArtifactFormat::ColumnarSeries,
             OperationType::Compact,
             Some(signal),
         );
-        for (_, object) in &inventory[..2] {
-            upload.upload_closed(&object.path).await.unwrap();
-            assert!(remote.exists(&object.path).await.unwrap());
+        for (part, (_, path)) in inventory[..2].iter().enumerate() {
+            upload
+                .upload_closed(path, FileType::Series(part as u32))
+                .await
+                .unwrap();
+            assert!(remote.exists(path).await.unwrap());
             assert!(
                 !local
-                    .exists(&WriteCache::narthex_stage(&object.path))
+                    .exists(&WriteCache::narthex_stage(path))
                     .await
                     .unwrap()
             );
         }
         let error = upload
-            .upload_closed(&inventory[2].1.path)
+            .upload_closed(&inventory[2].1, FileType::Series(2))
             .await
             .unwrap_err();
         let directory = remote_root.path().join(&artifact_dir);
@@ -1069,11 +1053,11 @@ mod tests {
             matches!(error, error::Error::SstWriteCancelled { .. }),
             cancel
         );
-        for (key, object) in inventory {
-            assert!(!remote.exists(&object.path).await.unwrap());
+        for (key, path) in inventory {
+            assert!(!remote.exists(&path).await.unwrap());
             assert!(
                 !local
-                    .exists(&WriteCache::narthex_stage(&object.path))
+                    .exists(&WriteCache::narthex_stage(&path))
                     .await
                     .unwrap()
             );

@@ -76,6 +76,90 @@ impl EventListener for FlushCommitListener {
 }
 
 #[tokio::test]
+async fn test_partial_truncate_retires_only_unused_narthex_indexes() {
+    use common_time::Timestamp;
+
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{
+        flush_region, reopen_region, sparse_metric_create_request, sparse_metric_put,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1, 1);
+    let mut request = sparse_metric_create_request("narthex");
+    request
+        .options
+        .insert("ttl".to_string(), "forever".to_string());
+    let dir = request.table_dir.clone();
+    let options = request.options.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    for (times, tag, tsid) in [
+        (&[1000][..], "expired", 7),
+        (&[3000][..], "overlap", 8),
+        (&[2000, 4000][..], "surviving", 9),
+    ] {
+        let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, tsid);
+        for &time in times {
+            engine
+                .handle_request(id, sparse_metric_put(key.clone(), time, Some(1.0)))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, id, None).await;
+    }
+    let before = region.manifest_ctx.manifest().await;
+    assert_eq!(before.series_indexes.len(), 3);
+    let retired = before
+        .series_indexes
+        .values()
+        .find(|index| index.time_range.0 == Timestamp::new_millisecond(1000))
+        .unwrap()
+        .file_id;
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Truncate(RegionTruncateRequest::ByTimeRanges {
+                time_ranges: vec![(
+                    Timestamp::new_millisecond(1000),
+                    Timestamp::new_millisecond(3000),
+                )],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(region.version().ssts.series_indexes().len(), 2);
+    assert!(
+        !region
+            .version()
+            .ssts
+            .series_indexes()
+            .contains_key(&retired)
+    );
+
+    reopen_region(&engine, id, dir, true, options).await;
+    let reopened = engine.get_region(id).unwrap().manifest_ctx.manifest().await;
+    assert_eq!(reopened.files.len(), 1);
+    assert_eq!(reopened.series_indexes.len(), 2);
+    assert!(!reopened.series_indexes.contains_key(&retired));
+    let rows = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
+    assert!(rows.pretty_print().unwrap().contains("surviving"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_engine_truncate_region_basic() {
     test_engine_truncate_region_basic_with_format(false).await;
     test_engine_truncate_region_basic_with_format(true).await;
