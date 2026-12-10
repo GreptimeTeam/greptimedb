@@ -433,29 +433,25 @@ pub fn set_query_timeout(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
 fn parse_pg_query_timeout_input(input: &str) -> Result<u64> {
     match input.parse::<u64>() {
         Ok(timeout) => Ok(timeout),
-        Err(_) => {
-            if let Some(captures) = PG_TIME_INPUT_REGEX.captures(input) {
-                let value = captures[1].parse::<u64>().expect("regex failed");
-                let unit = &captures[2];
-
-                match unit {
-                    "ms" => Ok(value),
-                    "s" => Ok(value * 1000),
-                    "min" => Ok(value * 60 * 1000),
-                    "h" => Ok(value * 60 * 60 * 1000),
-                    "d" => Ok(value * 24 * 60 * 60 * 1000),
+        Err(_) => PG_TIME_INPUT_REGEX
+            .captures(input)
+            .and_then(|captures| {
+                let unit_millis = match &captures[2] {
+                    "ms" => 1,
+                    "s" => 1000,
+                    "min" => 60 * 1000,
+                    "h" => 60 * 60 * 1000,
+                    "d" => 24 * 60 * 60 * 1000,
                     _ => unreachable!("regex failed"),
-                }
-            } else {
-                NotSupportedSnafu {
-                    feat: format!(
-                        "Unsupported timeout expr {} in set variable statement",
-                        input
-                    ),
-                }
-                .fail()
-            }
-        }
+                };
+                captures[1].parse::<u64>().ok()?.checked_mul(unit_millis)
+            })
+            .with_context(|| NotSupportedSnafu {
+                feat: format!(
+                    "Unsupported timeout expr {} in set variable statement",
+                    input
+                ),
+            }),
     }
 }
 
@@ -553,5 +549,23 @@ mod test {
         assert_eq!(12, parse_pg_query_timeout_input("12ms").unwrap());
         assert_eq!(2000, parse_pg_query_timeout_input("2s").unwrap());
         assert_eq!(60000, parse_pg_query_timeout_input("1min").unwrap());
+    }
+
+    #[test]
+    fn test_parse_pg_query_timeout_input_overflow() {
+        assert!(parse_pg_query_timeout_input("99999999999999999999999ms").is_err());
+        assert!(parse_pg_query_timeout_input(&format!("{}s", u64::MAX)).is_err());
+        assert_eq!(
+            u64::MAX,
+            parse_pg_query_timeout_input(&format!("{}ms", u64::MAX)).unwrap()
+        );
+
+        let day_millis = 24 * 60 * 60 * 1000;
+        let max_days = u64::MAX / day_millis;
+        assert_eq!(
+            max_days * day_millis,
+            parse_pg_query_timeout_input(&format!("{max_days}d")).unwrap()
+        );
+        assert!(parse_pg_query_timeout_input(&format!("{}d", max_days + 1)).is_err());
     }
 }
