@@ -778,14 +778,18 @@ impl TablePartitioner {
         ) {
             return Ok(None);
         }
+        let has_primary_key = batch
+            .column_by_name(consts::PRIMARY_KEY_COLUMN_NAME)
+            .is_some();
         let mut fields = Vec::new();
         let mut columns = Vec::new();
         for name in self.rule.partition_columns() {
             if batch.column_by_name(name).is_some()
-                || self
-                    .sparse_partition_columns
-                    .iter()
-                    .any(|c| &c.name == name)
+                || (has_primary_key
+                    && self
+                        .sparse_partition_columns
+                        .iter()
+                        .any(|c| &c.name == name))
             {
                 continue;
             }
