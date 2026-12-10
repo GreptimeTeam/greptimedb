@@ -25,7 +25,9 @@ use arrow_schema::{DataType, Field};
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
-use crate::arrow_array::{binary_array_value, string_array_value};
+use crate::arrow_array::{
+    binary_array_value, is_string_dictionary, string_array_value, string_array_value_at_index,
+};
 use crate::data_type::{ConcreteDataType, DataType as _};
 use crate::error::{
     AlignJsonArraySnafu, ArrowComputeSnafu, InvalidJsonSnafu, InvalidJsonbSnafu, Result,
@@ -93,6 +95,7 @@ impl JsonArray<'_> {
                 }
                 Value::Array(values)
             }
+            ty if is_string_dictionary(ty) => Value::from(string_array_value_at_index(array, i)),
             t => {
                 return InvalidJsonSnafu {
                     value: format!("unknown JSON type {t}"),
@@ -324,6 +327,10 @@ fn remove_null_object_fields(value: &mut Value) {
 /// Returns whether Arrow can cast between the types without JSON-aware projection.
 /// Binary and nested types require JSONB decoding or recursive projection.
 fn can_fast_cast_types(from_type: &DataType, to_type: &DataType) -> bool {
+    if to_type.is_string() && is_string_dictionary(from_type) {
+        return true;
+    }
+
     let is_scalar = |data_type: &DataType| {
         data_type.is_numeric() || data_type.is_string() || data_type == &DataType::Boolean
     };
@@ -362,7 +369,30 @@ mod test {
     use super::*;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::{JsonSettings, JsonTypeHint};
+    use crate::types::json_type::JsonNativeType;
     use crate::vectors::json::variant::{json_values_to_variant, variant_field};
+
+    #[test]
+    fn string_dictionary_layouts() -> Result<()> {
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("post"), None]));
+        for value in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let ty = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(value));
+            assert_eq!(JsonNativeType::try_from(&ty)?, JsonNativeType::String);
+            let encoded = cast(&strings, &ty).context(ArrowComputeSnafu)?;
+            let json = JsonArray::from(&encoded);
+            assert!(Arc::ptr_eq(&encoded, &json.project_to(&ty)?));
+            assert_eq!(json.try_get_value(0)?, json!("post"));
+            assert_eq!(json.try_get_value(1)?, Value::Null);
+            let decoded = json.project_to(&DataType::Utf8View)?;
+            assert_eq!(
+                decoded.as_string_view().iter().collect::<Vec<_>>(),
+                [Some("post"), None]
+            );
+        }
+        let numbers = DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Int64));
+        assert!(!is_string_dictionary(&numbers));
+        Ok(())
+    }
 
     #[test]
     fn test_try_get_value() -> Result<()> {

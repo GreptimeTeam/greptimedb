@@ -272,6 +272,14 @@ impl Predicate {
         }
     }
 
+    /// Shares the static expressions and current filters, isolating subsequent filter updates.
+    pub fn fork(&self) -> Self {
+        Self {
+            exprs: Arc::clone(&self.exprs),
+            dyn_filters: Arc::new(ArcSwap::new(self.dyn_filters.load_full())),
+        }
+    }
+
     pub fn with_dyn_filters(
         exprs: Vec<Expr>,
         dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>,
@@ -2347,7 +2355,9 @@ mod tests {
         let predicate =
             Predicate::with_dyn_filters(static_exprs.clone(), vec![dynamic_filter.clone()]);
 
+        let fork = predicate.fork();
         predicate.clear_dyn_filters();
+        assert_eq!(fork.dyn_filters().len(), 1);
         // An update from the old producer must not put its wrapper back into this execution.
         dynamic_filter.update(physical_lit(false)).unwrap();
 

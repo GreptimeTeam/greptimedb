@@ -61,7 +61,7 @@ use datafusion_physical_expr::expressions::{
 use datafusion_physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, conjunction,
 };
-use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, SchemaRef as ArrowSchemaRef};
 use datatypes::compute::SortOptions;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
@@ -76,7 +76,7 @@ use store_api::region_engine::{
     BoundTag, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream,
     RegionScannerRef, SendableRawSeriesStream, TimeRangeRows,
 };
-use store_api::storage::{ScanRequest, TimeSeriesDistribution};
+use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
 use crate::table::metrics::StreamMetrics;
 
@@ -487,6 +487,32 @@ impl RegionScanExec {
 
     pub fn set_explain_verbose(&mut self, explain_verbose: bool) {
         self.explain_verbose = explain_verbose;
+    }
+
+    pub fn with_output_field_type(
+        &self,
+        column_id: ColumnId,
+        ty: &ArrowDataType,
+    ) -> DfResult<Option<Self>> {
+        if self.is_partition_set || self.has_pushed_dyn_filters() {
+            return Ok(None);
+        }
+        let scanner = self
+            .scanner
+            .lock()
+            .expect("scanner lock poisoned")
+            .with_output_field_type(column_id, ty);
+        let Some(scanner) = scanner else {
+            return Ok(None);
+        };
+        let mut scan = Self::new(
+            scanner,
+            self.request().clone(),
+            self.query_memory_tracker.clone(),
+        )?;
+        scan.output_ordering = self.output_ordering.clone();
+        scan.explain_verbose = self.explain_verbose;
+        Ok(Some(scan))
     }
 
     /// Takes the statistics split the scanner prepared for a scalar COUNT.

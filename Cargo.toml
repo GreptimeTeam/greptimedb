@@ -392,28 +392,45 @@ git = "https://github.com/GreptimeTeam/greptime-meter.git"
 rev = "f743c3a5fe8c1f57363eac5866c356b7d91f9b39"
 
 [patch.crates-io]
+# Use one source for Parquet and its Arrow workspace dependencies so their Rust types match.
+arrow = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-arith = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-array = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-buffer = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-cast = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-data = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-ipc = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-ord = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-row = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-schema = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-select = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+arrow-string = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+parquet = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+parquet-variant = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+parquet-variant-compute = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
+parquet-variant-json = { git = "https://github.com/GreptimeTeam/arrow-rs.git", rev = "5ed1172e6dba59145000a8094a9bbb6ed4b7c87d" }
 # Temporary: raft-engine 0.4.2 hard-depends on protobuf 2 (RUSTSEC-2024-0437, no patched 2.x)
 # and pins prometheus 0.13. The GreptimeTeam fork (branch v0.4.2-prost-0.14, tag 0.4.2 plus one
 # commit) switches its entry/message bound to prost and bumps prometheus to 0.14. Remove once
 # tikv/raft-engine ships a release without protobuf 2.
 raft-engine = { git = "https://github.com/GreptimeTeam/raft-engine.git", rev = "a049cf52bd6597417b60f4f6d9447e3f3839a5b7" }
 substrait = { git = "https://github.com/GreptimeTeam/substrait-rs.git", rev = "91ec978b0649417ad3da8390e7a515baec723b1b" }
-datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-datasource = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-execution = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-functions = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-functions-aggregate-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
-datafusion-substrait = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-datasource = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-execution = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-functions = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-functions-aggregate-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
+datafusion-substrait = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "bb29b3265e09f7f66330eb74687c046a3e005942" }
 datafusion-pg-catalog = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
 arrow-pg = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
 sqlparser = { git = "https://github.com/GreptimeTeam/sqlparser-rs.git", rev = "9e9019bb1c7040ed956f654e39378dd42ab17884" }

@@ -14,6 +14,7 @@
 
 //! Utilities for projection on flat format.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
@@ -21,10 +22,10 @@ use common_recordbatch::error::{ArrowComputeSnafu, NewDfRecordBatchSnafu};
 use common_recordbatch::recordbatch::ensure_column_type;
 use common_recordbatch::{DfRecordBatch, RecordBatch};
 use datatypes::arrow::array::{Array, AsArray};
-use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, FieldRef};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::{ConcreteDataType, DataType};
-use datatypes::schema::{Schema, SchemaRef};
+use datatypes::schema::{Schema, SchemaRef, set_arrow_field_type};
 use datatypes::value::Value;
 use datatypes::vectors::json::json2_physical_data_type;
 use snafu::{OptionExt, ResultExt};
@@ -43,6 +44,9 @@ use crate::sst::{
     with_field_id,
 };
 
+/// Fields whose physical types override the default scan output types, sorted by column ID.
+pub(crate) type PhysicalFieldOverrides = Arc<BTreeMap<ColumnId, FieldRef>>;
+
 /// Handles projection and converts batches in flat format with correct schema.
 ///
 /// This mapper support duplicate and unsorted projection indices.
@@ -52,6 +56,7 @@ use crate::sst::{
 /// `input_arrow_schema(true)` without expanded tags and bypasses query output
 /// conversion. Sparse compaction retains encoded keys through filtering and
 /// passes batches directly to compatibility; predicate tags stay temporary.
+#[derive(Clone)]
 pub struct FlatProjectionMapper {
     /// Metadata of the region.
     metadata: RegionMetadataRef,
@@ -71,6 +76,8 @@ pub struct FlatProjectionMapper {
     is_empty_projection: bool,
     /// The index in flat format [RecordBatch] for each column in the output [RecordBatch].
     batch_indices: Vec<usize>,
+    /// Query-requested layouts shared by the SST readers.
+    physical_field_overrides: PhysicalFieldOverrides,
     /// Precomputed Arrow schema for input batches.
     input_arrow_schema: datatypes::arrow::datatypes::SchemaRef,
 }
@@ -197,6 +204,7 @@ impl FlatProjectionMapper {
             is_empty_projection,
             batch_indices,
             input_arrow_schema,
+            physical_field_overrides: Default::default(),
         })
     }
 
@@ -236,6 +244,26 @@ impl FlatProjectionMapper {
             ));
         }
         self
+    }
+
+    pub(crate) fn with_output_field_type(&self, name: &str, ty: &ArrowDataType) -> Option<Self> {
+        let mut mapper = self.clone();
+        Arc::make_mut(&mut mapper.output_schema).set_arrow_field_type(name, ty)?;
+        set_arrow_field_type(Arc::make_mut(&mut mapper.input_arrow_schema), name, ty)?;
+
+        let (index, field) = mapper.input_arrow_schema.fields().find(name)?;
+        let (id, logical_type) = mapper.batch_schema.get(index)?;
+        let overrides = Arc::make_mut(&mut mapper.physical_field_overrides);
+        if ty == &logical_type.as_arrow_type() {
+            overrides.remove(id);
+        } else {
+            overrides.insert(*id, Arc::clone(field));
+        }
+        Some(mapper)
+    }
+
+    pub(crate) fn physical_field_overrides(&self) -> &PhysicalFieldOverrides {
+        &self.physical_field_overrides
     }
 
     /// Returns the metadata that created the mapper.
@@ -485,13 +513,111 @@ mod tests {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use datatypes::arrow::array::{StringArray, TimestampMillisecondArray};
-    use datatypes::schema::ColumnSchema;
+    use datatypes::schema::{ColumnSchema, STRING_DICTIONARY_TYPE, dictionary_string_type};
     use datatypes::vectors::Helper;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::storage::RegionId;
 
     use super::*;
     use datatypes::types::json_type::JsonNativeType;
+
+    use crate::sst::parquet::flat_format::FlatReadFormat;
+
+    #[test]
+    fn json_layout_overrides_are_sparse_and_sorted()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        let target = JsonNativeType::Object(
+            [
+                ("kind".into(), JsonNativeType::String),
+                ("collection".into(), JsonNativeType::String),
+            ]
+            .into(),
+        );
+        for (id, name) in [(0, "attrs"), (1, "data"), (2, "other")] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    name,
+                    ConcreteDataType::json2(JsonNativeType::object()),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: id,
+            });
+        }
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 3,
+        });
+        let metadata = Arc::new(builder.build()?);
+        let read_cols = ReadColumns::new([0, 1, 2, 3])
+            .with_json_target_types((0..3).map(|id| (id, target.clone())).collect());
+        let mut mapper =
+            FlatProjectionMapper::new_with_read_columns(&metadata, vec![1, 0], read_cols.clone())?;
+        let default_schema = mapper.output_schema();
+        assert!(mapper.physical_field_overrides().is_empty());
+        for (root, leaf) in [("data", "kind"), ("attrs", "kind"), ("data", "collection")] {
+            let output = mapper.output_schema();
+            let ty = dictionary_string_type(
+                output.arrow_schema().field_with_name(root)?.data_type(),
+                &[leaf.into()],
+            )
+            .ok_or("expected string leaf")?;
+            mapper = mapper
+                .with_output_field_type(root, &ty)
+                .ok_or("expected projected string leaf")?;
+        }
+        let overrides = mapper.physical_field_overrides();
+        let ids: Vec<_> = overrides.keys().copied().collect();
+        assert_eq!(ids, [0, 1]);
+        let default_field = default_schema.arrow_schema().field_with_name("data")?;
+        let restored = mapper
+            .with_output_field_type("data", default_field.data_type())
+            .ok_or("missing projected data field")?;
+        assert_eq!(
+            restored
+                .physical_field_overrides()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [0]
+        );
+
+        let schema = FlatReadFormat::new_with_physical_field_overrides(
+            metadata,
+            read_cols,
+            Arc::clone(overrides),
+            None,
+            "test",
+            false,
+        )?
+        .output_arrow_schema()?;
+        for (root, leaf, expected) in [
+            ("data", "kind", &*STRING_DICTIONARY_TYPE),
+            ("data", "collection", &*STRING_DICTIONARY_TYPE),
+            ("attrs", "kind", &*STRING_DICTIONARY_TYPE),
+            ("attrs", "collection", &ArrowDataType::Utf8View),
+            ("other", "kind", &ArrowDataType::Utf8View),
+        ] {
+            let ArrowDataType::Struct(fields) = schema.field_with_name(root)?.data_type() else {
+                return Err("expected projected JSON object".into());
+            };
+            assert_eq!(
+                fields
+                    .find(leaf)
+                    .ok_or("missing projected leaf")?
+                    .1
+                    .data_type(),
+                expected
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_json2_root_hint_uses_output_type_before_merge()

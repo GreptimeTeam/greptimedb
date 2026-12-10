@@ -62,6 +62,7 @@ use crate::error::{
     UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
+use crate::read::flat_projection::PhysicalFieldOverrides;
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -198,6 +199,7 @@ pub struct ParquetReaderBuilder {
     /// `None` reads all columns. Due to schema change, the projection
     /// can contain columns not in the parquet file.
     read_cols: Option<ReadColumns>,
+    physical_field_overrides: PhysicalFieldOverrides,
     /// Compaction-only JSON2 physical rewrite targets.
     json2_rewrite_targets: Json2RewriteTargets,
     /// Strategy to cache SST data.
@@ -250,6 +252,7 @@ impl ParquetReaderBuilder {
             object_store,
             predicate: None,
             read_cols: None,
+            physical_field_overrides: Default::default(),
             json2_rewrite_targets: Arc::default(),
             cache_strategy: CacheStrategy::Disabled,
             inverted_index_appliers: [None, None],
@@ -287,6 +290,11 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub fn projection(mut self, read_cols: Option<ReadColumns>) -> ParquetReaderBuilder {
         self.read_cols = read_cols;
+        self
+    }
+
+    pub(crate) fn physical_field_overrides(mut self, fields: PhysicalFieldOverrides) -> Self {
+        self.physical_field_overrides = fields;
         self
     }
 
@@ -480,9 +488,10 @@ impl ParquetReaderBuilder {
             parquet_to_arrow_schema(parquet_schema_desc, file_metadata.key_value_metadata())
                 .context(ParquetToArrowSchemaSnafu { file: &file_path })?,
         );
-        let mut read_format = FlatReadFormat::new(
+        let mut read_format = FlatReadFormat::new_with_physical_field_overrides(
             region_meta.clone(),
             read_cols,
+            Arc::clone(&self.physical_field_overrides),
             Some(file_schema.clone()),
             &file_path,
             skip_auto_convert,
@@ -595,21 +604,22 @@ impl ParquetReaderBuilder {
 
         // Create ArrowReaderMetadata for async stream building.
         let mut arrow_reader_options = ArrowReaderOptions::new();
+        let mut hint = read_format.dictionary_read_schema(&file_schema, &output_schema);
         if !read_format
             .arrow_schema()
             .fields()
             .iter()
             .any(is_json2_extension_type)
         {
-            // Read `__primary_key` as Binary when it's too large for dictionary
-            // encoding; convert_batch wraps it back to a DictionaryArray.
-            let schema_for_reader = if should_read_pk_as_binary(&parquet_meta) {
-                read_format.set_pk_as_binary(output_schema.clone());
-                override_pk_field_to_binary(read_format.arrow_schema())
-            } else {
-                read_format.arrow_schema().clone()
-            };
-            arrow_reader_options = arrow_reader_options.with_schema(schema_for_reader);
+            let mut schema = hint.unwrap_or_else(|| Arc::clone(read_format.arrow_schema()));
+            if should_read_pk_as_binary(&parquet_meta) {
+                read_format.set_pk_as_binary(Arc::clone(&output_schema));
+                schema = override_pk_field_to_binary(&schema);
+            }
+            hint = Some(schema);
+        }
+        if let Some(schema) = hint {
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
         }
         let arrow_metadata =
             ArrowReaderMetadata::try_new(parquet_meta.clone(), arrow_reader_options)

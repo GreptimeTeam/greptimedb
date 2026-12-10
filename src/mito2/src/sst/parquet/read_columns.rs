@@ -15,13 +15,19 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use datatypes::arrow::datatypes::Schema as ArrowSchema;
+use datatypes::arrow::datatypes::{DataType as ArrowType, Schema as ArrowSchema};
 use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, is_json2_extension_type};
+use datatypes::schema::STRING_DICTIONARY_TYPE;
 use parquet::arrow::ProjectionMask;
-use parquet::basic::{ConvertedType, Type as PhysicalType};
+use parquet::basic::{ConvertedType, Encoding, EncodingMask, PageType, Type as PhysicalType};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 
+use store_api::storage::ColumnId;
+
 use crate::error::Result as MitoResult;
+use crate::read::read_columns::ReadColumns;
+use crate::sst::parquet::format::json_nested_paths;
 
 /// A nested field access path inside one parquet root column.
 pub type ParquetNestedPath = Vec<String>;
@@ -173,7 +179,13 @@ impl NestedSelectionPolicy {
         col: &ParquetReadColumn,
         selected: &mut HashSet<usize>,
     ) {
-        select_json2_leaves(schema, leaf_range, col, selected);
+        select_json2_leaves(
+            schema,
+            leaf_range,
+            col.root_index,
+            &col.nested_paths,
+            selected,
+        );
     }
 }
 
@@ -275,7 +287,12 @@ fn build_parquet_leaves_indices(
                 &mut matched_leaves,
             );
         } else {
-            select_prefix_leaves(parquet_schema_desc, leaf_range, col, &mut matched_leaves);
+            select_prefix_leaves(
+                parquet_schema_desc,
+                leaf_range,
+                &col.nested_paths,
+                &mut matched_leaves,
+            );
         }
 
         // Requested roots are unique, and leaves belong to exactly one root.
@@ -316,26 +333,165 @@ fn group_requested_leaf_ranges(
     ranges
 }
 
+/// The chunk-wide encoding list includes the dictionary page and levels.
+fn all_data_pages_dictionary(chunk: &ColumnChunkMetaData) -> bool {
+    let mask = chunk.page_encoding_stats_mask().copied().or_else(|| {
+        let stats = chunk.page_encoding_stats()?;
+        Some(EncodingMask::new_from_encodings(
+            stats
+                .iter()
+                .filter(|s| matches!(s.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2))
+                .map(|s| &s.encoding),
+        ))
+    });
+    chunk.dictionary_page_offset().is_some()
+        && mask.is_some_and(|mask| {
+            mask.as_i32() != 0
+                && mask
+                    .encodings()
+                    .all(|e| matches!(e, Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY))
+        })
+}
+
+/// Whether the projected SST can supply this change of physical type.
+pub(crate) fn supports_output_field_type(
+    meta: &ParquetMetaData,
+    column_id: ColumnId,
+    root: &str,
+    current: &ArrowType,
+    requested: &ArrowType,
+    read_cols: &ReadColumns,
+) -> bool {
+    let mut path = vec![root];
+    let Some((source, target)) = changed_leaf_types(current, requested, &mut path) else {
+        return false;
+    };
+    let schema = meta.file_metadata().schema_descr();
+    let Some(index) = schema
+        .columns()
+        .iter()
+        .position(|c| c.path().parts() == path)
+    else {
+        return false;
+    };
+    projection_preserves_leaf(schema, index, column_id, read_cols)
+        && supports_leaf_output_type(meta, index, source, target)
+}
+
+/// Locate the single changed field. Its ancestors must preserve all sibling fields
+/// and the changed field's name, position, nullability and metadata.
+fn changed_leaf_types<'a>(
+    mut current: &'a ArrowType,
+    mut requested: &'a ArrowType,
+    path: &mut Vec<&'a str>,
+) -> Option<(&'a ArrowType, &'a ArrowType)> {
+    while let (ArrowType::Struct(source), ArrowType::Struct(target)) = (current, requested) {
+        if source.len() != target.len() {
+            return None;
+        }
+        let mut changed = source.iter().zip(target).filter(|(a, b)| a != b);
+        let (a, b) = changed.next()?;
+        if changed.next().is_some()
+            || a.as_ref().clone().with_data_type(b.data_type().clone()) != **b
+        {
+            return None;
+        }
+        path.push(a.name());
+        current = a.data_type();
+        requested = b.data_type();
+    }
+    (current != requested).then_some((current, requested))
+}
+
+/// Each supported type change must be guaranteed by the decoder for every row group.
+fn supports_leaf_output_type(
+    meta: &ParquetMetaData,
+    index: usize,
+    source: &ArrowType,
+    target: &ArrowType,
+) -> bool {
+    match target {
+        ArrowType::Dictionary(_, _) if source.is_string() && target == &*STRING_DICTIONARY_TYPE => {
+            meta.file_metadata().schema_descr().columns()[index].converted_type()
+                == ConvertedType::UTF8
+                && meta.num_row_groups() > 0
+                && meta
+                    .row_groups()
+                    .iter()
+                    .all(|rg| all_data_pages_dictionary(rg.column(index)))
+        }
+        _ => false,
+    }
+}
+
+/// Checks the stored column identity and whether projection can pass its leaf through.
+fn projection_preserves_leaf(
+    schema: &SchemaDescriptor,
+    leaf: usize,
+    column_id: ColumnId,
+    read_cols: &ReadColumns,
+) -> bool {
+    let root = schema.get_column_root(leaf);
+    let stored = root.get_basic_info();
+    let target = read_cols.json_target_type(column_id);
+    if stored.has_id() {
+        if stored.id() as ColumnId != column_id {
+            return false;
+        }
+    } else if target.is_none() {
+        return false;
+    }
+    let Some(target) = target else {
+        return true;
+    };
+    // Reconstructing siblings from the JSON2 remainder can also change this leaf's layout.
+    let paths = json_nested_paths(root.name(), target);
+    paths.len() <= 1
+        || !json2_projection_reads_remainder(schema, schema.get_column_root_idx(leaf), &paths)
+}
+
+/// Uses the reader's leaf selection to detect JSON2 roots that require row-wise reconstruction.
+fn json2_projection_reads_remainder(
+    schema: &SchemaDescriptor,
+    root_index: usize,
+    paths: &[ParquetNestedPath],
+) -> bool {
+    let remainder = find_remainder_leaves(schema, root_index);
+    if remainder.is_empty() {
+        return false;
+    }
+    let mut selected = HashSet::new();
+    select_json2_leaves(
+        schema,
+        0..schema.num_columns(),
+        root_index,
+        paths,
+        &mut selected,
+    );
+    remainder.iter().any(|index| selected.contains(index))
+}
+
 /// V2 can additionally store missing paths and object children in the remainder.
 fn select_json2_leaves(
     schema: &SchemaDescriptor,
     leaf_range: Range<usize>,
-    col: &ParquetReadColumn,
+    root_index: usize,
+    paths: &[ParquetNestedPath],
     selected: &mut HashSet<usize>,
 ) {
-    let prefix_matched = select_prefix_leaves(schema, leaf_range, col, selected);
+    let prefix_matched = select_prefix_leaves(schema, leaf_range, paths, selected);
     let mut needs_remainder = false;
-    for (matched, path) in prefix_matched.iter().zip(&col.nested_paths) {
+    for (matched, path) in prefix_matched.iter().zip(paths) {
         if *matched {
-            needs_remainder |= path_points_to_struct(schema, col.root_index, path);
-        } else if let Some(idx) = find_nearest_variant_parent(schema, col.root_index, path) {
+            needs_remainder |= path_points_to_struct(schema, root_index, path);
+        } else if let Some(idx) = find_nearest_variant_parent(schema, root_index, path) {
             selected.insert(idx);
         } else {
             needs_remainder = true;
         }
     }
     if needs_remainder {
-        selected.extend(find_remainder_leaves(schema, col.root_index));
+        selected.extend(find_remainder_leaves(schema, root_index));
     }
 }
 
@@ -343,14 +499,14 @@ fn select_json2_leaves(
 fn select_prefix_leaves(
     schema: &SchemaDescriptor,
     leaf_range: Range<usize>,
-    col: &ParquetReadColumn,
+    paths: &[ParquetNestedPath],
     selected: &mut HashSet<usize>,
 ) -> Vec<bool> {
-    let mut prefix_matched = vec![false; col.nested_paths().len()];
+    let mut prefix_matched = vec![false; paths.len()];
     for leaf_idx in leaf_range {
         let leaf_path = schema.columns()[leaf_idx].path().parts();
         let mut matched_leaf = false;
-        for (path, matched) in col.nested_paths().iter().zip(&mut prefix_matched) {
+        for (path, matched) in paths.iter().zip(&mut prefix_matched) {
             if leaf_path.starts_with(path) {
                 *matched = true;
                 matched_leaf = true;
@@ -455,6 +611,52 @@ mod tests {
     use parquet::schema::types::Type;
 
     use super::*;
+
+    #[test]
+    fn test_changed_leaf_types_preserves_siblings() {
+        let fields = |a, b| {
+            ArrowType::Struct(vec![Field::new("a", a, true), Field::new("b", b, false)].into())
+        };
+        let source = fields(ArrowType::Int32, ArrowType::Boolean);
+        let target = fields(ArrowType::Int64, ArrowType::Boolean);
+        let mut path = vec!["root"];
+        assert_eq!(
+            changed_leaf_types(&source, &target, &mut path),
+            Some((&ArrowType::Int32, &ArrowType::Int64))
+        );
+        assert_eq!(path, ["root", "a"]);
+
+        let two_changes = fields(ArrowType::Int64, ArrowType::Utf8);
+        assert!(changed_leaf_types(&source, &two_changes, &mut vec!["root"]).is_none());
+    }
+
+    #[test]
+    fn test_all_data_pages_dictionary() -> Result<(), ParquetError> {
+        let chunk = ColumnChunkMetaData::builder(build_test_nested_parquet_schema().column(0))
+            .set_dictionary_page_offset(Some(0))
+            .build()?;
+        assert!(!all_data_pages_dictionary(
+            &chunk
+                .clone()
+                .into_builder()
+                .clear_page_encoding_stats()
+                .build()?
+        ));
+        for (encodings, expected) in [
+            (vec![Encoding::RLE_DICTIONARY], true),
+            (vec![Encoding::PLAIN, Encoding::RLE_DICTIONARY], false),
+            (vec![Encoding::PLAIN_DICTIONARY], true),
+            (vec![Encoding::PLAIN, Encoding::RLE], false),
+        ] {
+            let chunk = chunk
+                .clone()
+                .into_builder()
+                .set_page_encoding_stats_mask(EncodingMask::new_from_encodings(encodings.iter()))
+                .build()?;
+            assert_eq!(all_data_pages_dictionary(&chunk), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_build_projection_mask_without_nested_paths() {
@@ -577,6 +779,23 @@ mod tests {
             ProjectionMask::leaves(&parquet_schema_desc, vec![3]),
             plan.mask
         );
+    }
+
+    #[test]
+    fn test_group_key_with_sibling_projection() -> Result<(), ParquetError> {
+        let schema = build_test_v2_schema()?;
+        let group = vec!["j".into(), "hot".into()];
+        for (sibling, needs_remainder) in [
+            (vec!["j".into(), "commit".into(), "operation".into()], false),
+            (vec!["j".into(), "cold".into()], true),
+            (vec!["j".into(), "commit".into()], true),
+        ] {
+            assert_eq!(
+                json2_projection_reads_remainder(&schema, 0, &[group.clone(), sibling]),
+                needs_remainder
+            );
+        }
+        Ok(())
     }
 
     #[test]

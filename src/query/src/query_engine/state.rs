@@ -74,6 +74,7 @@ use crate::optimizer::factorized_join_agg::FactorizedJoinAggRule;
 use crate::optimizer::global_limit::EnsureGlobalLimitForFetch;
 use crate::optimizer::global_topk::GlobalTopKOverFilteredScan;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
+use crate::optimizer::json_group_physical::JsonGroupPhysicalRule;
 use crate::optimizer::json_schema_concretize::JsonSchemaConcretizeRule;
 use crate::optimizer::json_type_concretize::JsonTypeConcretizeRule;
 use crate::optimizer::merge_scan_projection::MergeScanProjection;
@@ -341,6 +342,9 @@ impl QueryEngineState {
             &mut physical_optimizer.rules,
             SanityCheckPlan {}.name(),
         );
+        physical_optimizer
+            .rules
+            .insert(0, Arc::new(JsonGroupPhysicalRule));
         physical_optimizer.rules.push(Arc::new(SeriesFrameOutput));
         physical_optimizer.rules.push(Arc::new(SanityCheckPlan {}));
 
