@@ -439,6 +439,7 @@ mod tests {
 
         // Enter staging region
         let instruction = Instruction::EnterStagingRegions(vec![EnterStagingRegion {
+            requirements: store_api::region_request::RegionRequirements::empty(),
             region_id,
             partition_directive: StagingPartitionDirective::UpdatePartitionExpr("".to_string()),
         }]);

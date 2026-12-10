@@ -53,6 +53,7 @@ impl EnterStagingRegionsHandler {
         EnterStagingRegion {
             region_id,
             partition_directive,
+            requirements,
         }: EnterStagingRegion,
     ) -> EnterStagingRegionReply {
         let Some(writable) = ctx.region_server.is_region_leader(region_id) else {
@@ -93,6 +94,7 @@ impl EnterStagingRegionsHandler {
                 region_id,
                 RegionRequest::EnterStaging(EnterStagingRequest {
                     partition_directive,
+                    requirements,
                 }),
             )
             .await
@@ -151,6 +153,7 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         "".to_string(),
@@ -182,6 +185,7 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         "".to_string(),
@@ -223,6 +227,7 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         PARTITION_EXPR.to_string(),
@@ -242,6 +247,7 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         PARTITION_EXPR.to_string(),
@@ -261,6 +267,7 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::UpdatePartitionExpr(
                         "".to_string(),
@@ -291,6 +298,7 @@ mod tests {
             .handle(
                 &handler_context,
                 vec![EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::empty(),
                     region_id,
                     partition_directive: InstructionStagingPartitionDirective::RejectAllWrites,
                 }],

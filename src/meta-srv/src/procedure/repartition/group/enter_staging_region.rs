@@ -100,6 +100,7 @@ impl EnterStagingRegion {
             let enter_staging_regions = region_ids
                 .into_iter()
                 .map(|region_id| common_meta::instruction::EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::object_storage(),
                     region_id,
                     // Safety: the target_routes is constructed from the targets, so the region_id is always present in the map.
                     partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
@@ -124,6 +125,7 @@ impl EnterStagingRegion {
                 .entry(peer.clone())
                 .or_insert_with(Vec::new)
                 .push(common_meta::instruction::EnterStagingRegion {
+                    requirements: store_api::region_request::RegionRequirements::object_storage(),
                     region_id: *region_id,
                     partition_directive: StagingPartitionDirective::RejectAllWrites,
                 });
@@ -513,6 +515,7 @@ mod tests {
         assert_eq!(
             instruction_1,
             vec![common_meta::instruction::EnterStagingRegion {
+                requirements: store_api::region_request::RegionRequirements::object_storage(),
                 region_id: RegionId::new(table_id, 1),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     range_expr("x", 0, 10).as_json_str().unwrap(),
@@ -523,6 +526,7 @@ mod tests {
         assert_eq!(
             instruction_2,
             vec![common_meta::instruction::EnterStagingRegion {
+                requirements: store_api::region_request::RegionRequirements::object_storage(),
                 region_id: RegionId::new(table_id, 2),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     range_expr("x", 10, 20).as_json_str().unwrap(),
@@ -537,6 +541,7 @@ mod tests {
         let server_addr = "localhost";
         let peer = Peer::empty(1);
         let enter_staging_regions = vec![common_meta::instruction::EnterStagingRegion {
+            requirements: store_api::region_request::RegionRequirements::object_storage(),
             region_id: RegionId::new(1024, 1),
             partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                 range_expr("x", 0, 10).as_json_str().unwrap(),
@@ -568,6 +573,7 @@ mod tests {
         let server_addr = "localhost";
         let peer = Peer::empty(1);
         let enter_staging_regions = vec![common_meta::instruction::EnterStagingRegion {
+            requirements: store_api::region_request::RegionRequirements::object_storage(),
             region_id: RegionId::new(1024, 1),
             partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                 range_expr("x", 0, 10).as_json_str().unwrap(),
@@ -601,6 +607,7 @@ mod tests {
         let server_addr = "localhost";
         let peer = Peer::empty(1);
         let enter_staging_regions = vec![common_meta::instruction::EnterStagingRegion {
+            requirements: store_api::region_request::RegionRequirements::object_storage(),
             region_id: RegionId::new(1024, 1),
             partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                 range_expr("x", 0, 10).as_json_str().unwrap(),
@@ -639,6 +646,7 @@ mod tests {
         let server_addr = "localhost";
         let peer = Peer::empty(1);
         let enter_staging_regions = vec![common_meta::instruction::EnterStagingRegion {
+            requirements: store_api::region_request::RegionRequirements::object_storage(),
             region_id: RegionId::new(1024, 1),
             partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                 range_expr("x", 0, 10).as_json_str().unwrap(),

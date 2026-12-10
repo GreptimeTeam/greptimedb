@@ -2300,6 +2300,9 @@ impl StagingPartitionDirective {
 pub struct EnterStagingRequest {
     /// The staging partition directive of the region.
     pub partition_directive: StagingPartitionDirective,
+    /// Storage requirement for this staging transition.
+    /// Empty requirements do not demand object storage.
+    pub requirements: RegionRequirements,
 }
 
 impl EnterStagingRequest {
@@ -2307,6 +2310,7 @@ impl EnterStagingRequest {
     pub fn with_partition_expr(partition_expr: String) -> Self {
         Self {
             partition_directive: StagingPartitionDirective::UpdatePartitionExpr(partition_expr),
+            requirements: RegionRequirements::empty(),
         }
     }
 }
