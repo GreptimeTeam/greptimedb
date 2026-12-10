@@ -1,0 +1,44 @@
+src/mito2/src/region/opener.rs
+  s_9b843e2b1a64bd::t_fbd9a07c97d51a 499
+  s_5a35534c9e6de0::t_a10fdc50896977 79,472-473,635-642,818-820,825-828,836-853
+src/mito2/src/test_util.rs
+  s_9b843e2b1a64bd::t_b047e9cfdecb61 817
+src/mito2/src/engine/sync_test.rs
+  s_9b843e2b1a64bd::t_5b5e02a5c8b92f 106-109,172-183
+src/mito2/src/region.rs
+  s_9b843e2b1a64bd::t_fbd9a07c97d51a 1187
+  s_9b843e2b1a64bd::t_2c165d7df9cd96 3605-3607,3609,3625-3627
+  s_9b843e2b1a64bd::t_aa166fa44da549 3619
+  s_9b843e2b1a64bd::t_5b5e02a5c8b92f 1189-1190,3597-3604,3608,3610-3618,3620-3624,3628-3633
+  s_5a35534c9e6de0::t_5b68c45a042445 352,1181-1186,1188,1191
+src/datanode/src/heartbeat.rs
+  s_9b843e2b1a64bd::t_14452b377fa4d8 674-680,729-733,842,849-884,888-895,898-904,906-979
+  s_9b843e2b1a64bd::t_b047e9cfdecb61 896-897,905
+  s_9b843e2b1a64bd::t_89b7f66cbfeef7 980
+src/mito2/src/worker/handle_manifest.rs
+  s_9b843e2b1a64bd::t_2229954a5f258b 44,325-333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f8a01bade96c482ef65d037bf2e6aa766081e0c0",
+  "prompts": {},
+  "sessions": {
+    "s_5a35534c9e6de0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25478-1796-78d0-a315-327bfcd7579d",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_9b843e2b1a64bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25089-ebbf-73b3-af35-3d73200358a4",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
