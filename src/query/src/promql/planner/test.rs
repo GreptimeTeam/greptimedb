@@ -13849,6 +13849,61 @@ async fn native_histogram_value_sort_is_empty_but_label_sort_preserves_samples()
 }
 
 #[tokio::test]
+async fn date_functions_silently_ignore_histograms() {
+    let state = build_query_engine_state();
+    for function in [
+        "minute",
+        "hour",
+        "month",
+        "year",
+        "day_of_month",
+        "day_of_week",
+        "day_of_year",
+        "days_in_month",
+    ] {
+        let collector = PromqlAnnotationCollector::default();
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            operator_table_provider(),
+            &operator_eval_stmt(&format!("{function}(lh)")),
+            &state,
+            Some(collector.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_, batches) = execute(plan, &state).await;
+        assert_eq!(batch_rows(&batches), 0, "{function}");
+        let mut warnings = vec![];
+        let mut infos = vec![];
+        collector.append_to(&mut warnings, &mut infos);
+        assert!(
+            warnings.is_empty() && infos.is_empty(),
+            "{function}: {warnings:?} {infos:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn date_functions_skip_native_histogram_columns_with_float_alternative() {
+    // A table storing float and native histogram samples in alternative columns gives
+    // every date function a float column to read. The native histogram column must be
+    // skipped: converting it to a timestamp would read histogram bytes as a value.
+    let (mut planner, input) = mixed_direct_or(false).await;
+    let PromExpr::Call(call) = parser::parse("minute(lhs)").unwrap() else {
+        unreachable!()
+    };
+    let state = build_query_engine_state();
+    let (exprs, _) = planner
+        .create_function_expr(&call.func, vec![], input.schema(), &state, None, true)
+        .unwrap();
+
+    assert_eq!(exprs.len(), 1, "{exprs:?}");
+    let expr = exprs[0].to_string();
+    assert!(expr.contains("minute("), "{expr}");
+    assert!(expr.contains(OR_FLOAT_FIELD_PREFIX), "{expr}");
+}
+
+#[tokio::test]
 async fn native_histogram_all_function_arms_route_correctly() {
     // Every native-histogram match arm in `create_function_expr` must route to the
     // expected UDF when all field columns are native histograms. `holt_winters` shares
@@ -14123,7 +14178,7 @@ async fn mixed_native_histogram_rate_executes_real_ranges() {
     );
     let state = build_query_engine_state();
     let (mut exprs, _) = planner
-        .create_function_expr(&call.func, vec![], input.schema(), &state, None)
+        .create_function_expr(&call.func, vec![], input.schema(), &state, None, true)
         .unwrap();
     exprs.insert(0, planner.create_time_index_column_expr().unwrap());
     let plan = LogicalPlanBuilder::from(input)
@@ -17540,7 +17595,7 @@ async fn test_mixed_or_routes_float_histogram_and_label_functions() {
         };
         let state = build_query_engine_state();
         let (mut exprs, _) = planner
-            .create_function_expr(&call.func, vec![], input.schema(), &state, None)
+            .create_function_expr(&call.func, vec![], input.schema(), &state, None, true)
             .unwrap();
         exprs.insert(0, planner.create_time_index_column_expr().unwrap());
         exprs.extend(planner.create_tag_column_exprs().unwrap());
@@ -17593,7 +17648,14 @@ async fn test_mixed_or_routes_float_histogram_and_label_functions() {
     let args = planner.create_function_args(&call.args.args).unwrap();
     let state = build_query_engine_state();
     let (mut exprs, _) = planner
-        .create_function_expr(&call.func, args.literals, input.schema(), &state, None)
+        .create_function_expr(
+            &call.func,
+            args.literals,
+            input.schema(),
+            &state,
+            None,
+            true,
+        )
         .unwrap();
     exprs.insert(0, planner.create_time_index_column_expr().unwrap());
     exprs.extend(planner.create_tag_column_exprs().unwrap());
