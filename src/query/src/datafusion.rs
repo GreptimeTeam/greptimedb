@@ -493,6 +493,26 @@ impl DatafusionQueryEngine {
                 .collect()
         }
 
+        /// The fields of either side that the bare column keys of `join` name, as their positions
+        /// in the schema of that side. An expression key is skipped: the producer moves its
+        /// equality into the `filter`, where it no longer names a key of the decoded join.
+        fn bare_join_key_fields(join: &Join) -> Vec<(usize, usize)> {
+            join.on
+                .iter()
+                .filter_map(|(left, right)| {
+                    let (datafusion_expr::Expr::Column(left), datafusion_expr::Expr::Column(right)) =
+                        (left, right)
+                    else {
+                        return None;
+                    };
+                    Some((
+                        join.left.schema().index_of_column(left).ok()?,
+                        join.right.schema().index_of_column(right).ok()?,
+                    ))
+                })
+                .collect()
+        }
+
         /// Whether the pinned Substrait consumer of the regions decodes `plan` into a join that
         /// keeps the keys and the `null_equality` of the join `plan` holds.
         ///
@@ -500,6 +520,12 @@ impl DatafusionQueryEngine {
         /// the consumer rebuilds the join condition - the `on` keys, the `filter` and the
         /// `null_equality` - from the kinds of condition it promotes, so the keys are compared as
         /// the positions they name rather than as the qualified columns of the decoded plan.
+        ///
+        /// The consumer promotes only the equalities whose sides are both bare columns and leaves
+        /// the others in the `filter`, where the optimizer of the region promotes them again as
+        /// keys of the same null semantics. Only the bare keys of `plan` are therefore compared,
+        /// and `null_equality` only when the decoded join has keys at all: without keys the flag
+        /// of the decoded join carries nothing, and the region derives it from the `filter`.
         async fn remote_join_round_trips(plan: &LogicalPlan, ctx: &QueryEngineContext) -> bool {
             use catalog::table_source::dummy_catalog::DummyCatalogList;
             use common_query::logical_plan::SubstraitPlanDecoder;
@@ -544,8 +570,16 @@ impl DatafusionQueryEngine {
                 return false;
             };
 
-            join_key_fields(join) == join_key_fields(decoded_join)
-                && join.null_equality == decoded_join.null_equality
+            // A key the decoded join promotes on a column that is not part of the side it names
+            // fails `type_coercion` on the region, so a decoded key that does not resolve rejects
+            // the candidate.
+            let Some(decoded_keys) = join_key_fields(decoded_join) else {
+                return false;
+            };
+            if !decoded_keys.is_empty() && bare_join_key_fields(join) != decoded_keys {
+                return false;
+            }
+            decoded_keys.is_empty() || join.null_equality == decoded_join.null_equality
         }
 
         if !ctx
@@ -5478,6 +5512,16 @@ mod tests {
             ))
         };
 
+        // `probe.number = probe.number`: a pair both sides of which resolve in the same input, so
+        // it stays in `filter` and the regions would read it as a join key of one side only.
+        let same_side_pair = || {
+            datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+                Box::new(col("probe.number")),
+                datafusion_expr::Operator::Eq,
+                Box::new(col("probe.number")),
+            ))
+        };
+
         let null_safe = datafusion_expr::Operator::IsNotDistinctFrom;
         let equality = datafusion_expr::Operator::Eq;
         for (name, plan, rewritten) in [
@@ -5522,11 +5566,20 @@ mod tests {
                     JoinType::Inner,
                     NullEquality::NullEqualsNothing,
                     true,
-                    datafusion_expr::Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
-                        Box::new(col("probe.number")),
-                        equality,
-                        Box::new(col("probe.number")),
-                    )),
+                    same_side_pair(),
+                ),
+                false,
+            ),
+            // An expression key leaves nothing to promote in `on`, so the same-side pair below is
+            // the only pair left to promote: the regions would key the join on
+            // `probe.number = probe.number`, which `type_coercion` fails on.
+            (
+                "expression key with a same-side pair",
+                plan_of(
+                    JoinType::Left,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                    same_side_pair(),
                 ),
                 false,
             ),
@@ -5559,6 +5612,97 @@ mod tests {
                 );
                 assert_eq!(plan, materialized, "{name} must keep the plan unchanged");
             }
+        }
+    }
+
+    /// The regions recover the equalities the Substrait round trip moves into `filter` as join keys
+    /// of their own, so a join keyed by an expression, by a cast or by a mix of a bare and an
+    /// expression key keeps its broadcast - including an inner join that was broadcast before the
+    /// round trip check existed.
+    ///
+    /// A join whose keys are all expressions decodes to a join without keys at all, so the round
+    /// trip check has no key to compare there: these cases pin that such a join is still rewritten.
+    #[tokio::test]
+    async fn test_materialize_broadcast_rewrites_expression_join_keys() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+
+        type Keys = Vec<(datafusion_expr::Expr, datafusion_expr::Expr)>;
+
+        // `probe <join_type> build ON <keys>`, where each key names `probe.number` or an
+        // expression of it against `build.number`.
+        let plan_of = |join_type: JoinType, on: Keys| {
+            // An outer join keeps the rows of the probe side, so the swapped `RIGHT` form puts
+            // the probe table on the right of the join.
+            let (left, left_table, right, right_table) = match join_type {
+                JoinType::Right => ("build", BUILD_TABLE_ID, "probe", PROBE_TABLE_ID),
+                _ => ("probe", PROBE_TABLE_ID, "build", BUILD_TABLE_ID),
+            };
+            let boundary = |alias: &str, table_id: TableId| {
+                MergeScanLogicalPlan::new(dist_join_test_scan(alias, table_id, alias), false)
+                    .into_logical_plan()
+            };
+            LogicalPlan::Join(
+                datafusion_expr::Join::try_new(
+                    Arc::new(boundary(left, left_table)),
+                    Arc::new(boundary(right, right_table)),
+                    on,
+                    None,
+                    join_type,
+                    datafusion_expr::JoinConstraint::On,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+        let key = || col("probe.number");
+        let cast_key = || {
+            datafusion_expr::Expr::Cast(datafusion_expr::Cast::new(
+                Box::new(col("probe.number")),
+                ArrowDataType::Int64,
+            ))
+        };
+        let expression_key = || col("probe.number") + lit(1u32);
+        let build_key = || col("build.number");
+
+        for (name, plan) in [
+            // The implicit cast of an `INT` key joined to a `BIGINT` one.
+            (
+                "cast key",
+                plan_of(JoinType::Inner, vec![(cast_key(), build_key())]),
+            ),
+            // A bare key and an expression key of the same join.
+            (
+                "bare key with an expression key",
+                plan_of(
+                    JoinType::Inner,
+                    vec![(key(), build_key()), (expression_key(), build_key())],
+                ),
+            ),
+            // No bare key at all, on the outer join whose unmatched rows the regions extend.
+            (
+                "expression key of a left join",
+                plan_of(JoinType::Left, vec![(expression_key(), build_key())]),
+            ),
+        ] {
+            let (ctx, stats) = broadcast_ctx(query_engine);
+            let materialized = query_engine
+                .maybe_materialize_broadcast(&plan, &ctx, Some(&stats))
+                .await
+                .unwrap();
+            assert!(
+                find_broadcast_join(&materialized).is_some(),
+                "{name}: a join whose keys the round trip keeps must be rewritten, got:\n{}",
+                materialized.display_indent()
+            );
+            assert_materialized_broadcast(&materialized);
         }
     }
 
