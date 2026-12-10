@@ -26,7 +26,7 @@ use serde_json::Value;
 use snafu::ResultExt;
 use standalone::options::StandaloneOptions;
 
-use crate::error::{IllegalConfigSnafu, LoadLayeredConfigSnafu, Result};
+use crate::error::{ConfigKeyCheckSnafu, IllegalConfigSnafu, LoadLayeredConfigSnafu, Result};
 use crate::options::GreptimeOptions;
 
 /// Loads server options. Keys that the TOML file places where the server does not
@@ -55,11 +55,10 @@ fn report_unknown_file_keys<T: ServerConfig>(
     strict: bool,
 ) -> Result<()> {
     let path = file.path();
-    let shape = file_key_shape(opts).map_err(|_| {
-        IllegalConfigSnafu {
-            msg: format!("{path:?}: could not check for unknown configuration keys"),
-        }
-        .build()
+    // Keep the serialization failure as the source: it names the component that could
+    // not be checked, which the key list alone cannot.
+    let shape = file_key_shape(opts).with_context(|_| ConfigKeyCheckSnafu {
+        path: path.to_string(),
     })?;
     let keys = file.unknown_keys(&shape);
     if keys.is_empty() {
