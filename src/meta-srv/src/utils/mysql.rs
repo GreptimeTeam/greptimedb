@@ -246,6 +246,21 @@ mod tests {
         assert_eq!(opts.get_max_lifetime(), None);
     }
 
+    #[test]
+    fn test_default_pool_options_follow_sqlx_defaults() {
+        let opts = sqlx::mysql::MySqlPoolOptions::from(&MysqlPoolOptions::default());
+        let defaults = sqlx::mysql::MySqlPoolOptions::new();
+        assert_eq!(opts.get_max_connections(), defaults.get_max_connections());
+        assert_eq!(opts.get_min_connections(), defaults.get_min_connections());
+        assert_eq!(opts.get_acquire_timeout(), defaults.get_acquire_timeout());
+        assert_eq!(opts.get_idle_timeout(), defaults.get_idle_timeout());
+        assert_eq!(opts.get_max_lifetime(), defaults.get_max_lifetime());
+        assert_eq!(
+            opts.get_test_before_acquire(),
+            defaults.get_test_before_acquire()
+        );
+    }
+
     /// Builds the pool from invalid options and returns the error message.
     async fn rejection_message(cfg: &MysqlPoolOptions) -> String {
         let addrs = ["mysql://127.0.0.1:1/unused".to_string()];
