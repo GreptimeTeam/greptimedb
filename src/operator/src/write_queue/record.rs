@@ -25,8 +25,8 @@ use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::{ColumnId, RegionId};
 use table::metadata::TableIdent;
 
-use crate::write_dispatcher::WriteAttribution;
 use crate::write_queue::ledger::ChargeGuard;
+use crate::write_request::{WriteAttribution, WriteRequestTargetError, write_request_target};
 
 /// Identifies one queued record for the lifetime of the admission that
 /// assigned it and that admission's clones.
@@ -156,6 +156,12 @@ pub(crate) struct ColumnCompatibility {
 /// This is the record's copy of the planning metadata. It is never
 /// rebuilt from refreshed routing state: replay compares against these values
 /// to decide whether the retained request still targets the same write target.
+///
+/// The partition-expression version is not duplicated here. The retained
+/// request was routed with a version (or without one) and keeps it; that copy
+/// is the authority replay reads. A record does not decide queue eligibility:
+/// the capture layer admits only the supported subset, and this type preserves
+/// whatever version the request carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
@@ -168,8 +174,6 @@ pub(crate) struct PlanMeta {
     pub(crate) table: TableIdent,
     /// The route version used to build the original region request.
     pub(crate) route_version: u64,
-    /// The partition-expression version used at planning time.
-    pub(crate) partition_expr_version: u64,
     /// Planning-time column compatibility in the table schema's natural order.
     /// The column name is stored once, in [`ColumnCompatibility::schema`].
     pub(crate) columns: Vec<ColumnCompatibility>,
@@ -241,9 +245,10 @@ pub(crate) enum RecordCharge {
         /// [`Record::new`] moves these guards into the record's request
         /// ownership, and [`Record::retain_request`] transfers them to the
         /// retained-request handle. A charge returned by
-        /// [`Record::take_charge`] therefore has an empty list. Admission moves
-        /// every guard conservatively, including guards covering record
-        /// metadata, because it cannot tell what the request can reach.
+        /// [`Record::take_exclusive_estimate`] therefore has an empty list.
+        /// Admission moves every guard conservatively, including guards
+        /// covering record metadata, because it cannot tell what the request
+        /// can reach.
         shared: Vec<SharedCharge>,
     },
     /// The caller cannot provide a safe estimate for the retained charge;
@@ -292,13 +297,10 @@ struct RecordRequest {
 ///
 /// The handle is not a settlement owner. The admitted-record owner added by
 /// the admission layer is; it must stay alive across the whole replay
-/// lifecycle, and `settle` publishes the terminal result and consumes it.
-/// This layer starts no replay from a retained request, and callers must not
-/// start one either. A future replay runtime must settle an unresolved
-/// submission as
-/// [`FinalSettlement::IssueUnknown`](crate::write_queue::settlement::FinalSettlement::IssueUnknown)
-/// and design its own invocation/evidence guard so a worker panic,
-/// cancellation or exit cannot fall back to `ReplayNotSent`.
+/// lifecycle and publish the terminal result. The settlement model, including
+/// how an unresolved submission must be settled, is defined in the
+/// [`write_queue`](crate::write_queue) module documentation. This layer starts
+/// no replay from a retained request, and callers must not start one either.
 ///
 /// The charge this handle holds is the record's whole exclusive estimate, not
 /// only the retained request allocation: admission creates the guard for the
@@ -451,10 +453,10 @@ pub(crate) struct Record {
     /// it together with the window.
     deadline: Instant,
     /// The record's whole exclusive-charge estimate; taken by
-    /// [`Record::take_charge`] at settlement. Admission bills this estimate
-    /// together with the flat request-handle allowance, and the resulting
-    /// guard lives on the request ownership. The estimate itself never carries
-    /// shared guards; [`Record::new`] moved those there.
+    /// [`Record::take_exclusive_estimate`] at settlement. Admission bills this
+    /// estimate together with the flat request-handle allowance, and the
+    /// resulting guard lives on the request ownership. The estimate itself
+    /// never carries shared guards; [`Record::new`] moved those there.
     charge: Option<RecordCharge>,
     /// Assigned at admission; `None` before.
     entry_id: Option<EntryId>,
@@ -542,6 +544,13 @@ pub(crate) enum RecordInitError {
     /// A retryable failure or an unknown submission is paired with
     /// [`RetryHint::NonRetryable`].
     InconsistentRetryEvidence,
+    /// The request is not an insert, delete or bulk-insert request.
+    UnsupportedRequest,
+    /// An insert or delete body does not contain exactly one region request. A
+    /// batch that still holds several regions must be split first.
+    NotSingleRegionRequest,
+    /// The request targets a different region than [`RecordInit::region_id`].
+    RegionMismatch,
 }
 
 /// A record cannot transfer its request allocation to a retained-request
@@ -566,12 +575,21 @@ impl Record {
     /// Creates a record before it is admitted. The retry window written here
     /// is provisional until admission restarts it.
     ///
+    /// The record is built only from a request that targets its own region: the
+    /// request must be a single-region insert, delete or bulk insert, and the
+    /// region it carries must equal [`RecordInit::region_id`]. A batch that
+    /// still contains several regions must be split before it can become a
+    /// record.
+    ///
     /// Returns [`RecordInitError::InconsistentRetryEvidence`] when the
     /// first-round outcome requires a retryable hint but `retry_hint` is
-    /// [`RetryHint::NonRetryable`], and
-    /// [`RecordInitError::DeadlineOverflow`] when `now + retry_budget` is not
-    /// representable. Neither path creates a record; the consumed inputs,
-    /// including any shared guards, are dropped.
+    /// [`RetryHint::NonRetryable`], one of
+    /// [`RecordInitError::UnsupportedRequest`],
+    /// [`RecordInitError::NotSingleRegionRequest`] or
+    /// [`RecordInitError::RegionMismatch`] when the request does not belong to
+    /// the record, and [`RecordInitError::DeadlineOverflow`] when
+    /// `now + retry_budget` is not representable. No path creates a record;
+    /// the consumed inputs, including any shared guards, are dropped.
     pub(crate) fn new(init: RecordInit) -> Result<Self, RecordInitError> {
         let RecordInit {
             region_id,
@@ -589,6 +607,13 @@ impl Record {
         } = init;
         if !first_round_outcome.is_compatible_with(retry_hint) {
             return Err(RecordInitError::InconsistentRetryEvidence);
+        }
+        let target = write_request_target(&request).map_err(|error| match error {
+            WriteRequestTargetError::UnsupportedBody => RecordInitError::UnsupportedRequest,
+            WriteRequestTargetError::NotSingleRegion => RecordInitError::NotSingleRegionRequest,
+        })?;
+        if target.region_id != region_id {
+            return Err(RecordInitError::RegionMismatch);
         }
         let deadline = Instant::now()
             .checked_add(retry_budget)
@@ -724,8 +749,9 @@ impl Record {
     /// guard is admission's billing of the record's whole exclusive estimate
     /// plus the flat request-handle allowance; the handle keeps it, so the
     /// record metadata stays billed even after the record is dropped. The
-    /// record keeps its copy of the estimate for [`Self::take_charge`]; that
-    /// copy is not a guard and releases nothing.
+    /// record keeps its copy of the estimate for
+    /// [`Self::take_exclusive_estimate`]; that copy is not a guard and releases
+    /// nothing.
     ///
     /// A record transfers its request at most once. A second call returns
     /// [`RetainRequestError::RequestAlreadyRetained`] and leaves the record
@@ -778,24 +804,32 @@ impl Record {
     /// it, and it does not change the billing: the guard supplied to
     /// [`Self::retain_request`] stays with the handle until the last handle
     /// drops.
-    pub(crate) fn take_charge(&mut self) -> Option<RecordCharge> {
+    pub(crate) fn take_exclusive_estimate(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use api::v1::ArrowIpc;
     use api::v1::region::region_request::Body;
-    use api::v1::region::{BulkInsertRequest, InsertRequest, InsertRequests, bulk_insert_request};
+    use api::v1::region::{
+        BulkInsertRequest, FlushRequest, InsertRequest, InsertRequests, bulk_insert_request,
+    };
+    use api::v1::{ArrowIpc, PartitionExprVersion};
     use bytes::Bytes;
 
     use super::*;
     use crate::write_queue::ledger::MemoryBudget;
     use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{COMMENT_KEY, ColumnDefaultConstraint, Metadata};
+    use datatypes::value::Value;
     use session::write_progress::WriteProgress;
 
     const TEST_TABLE_ID: u32 = 1024;
+
+    /// Partition-expression version the standard fixture routes with, as
+    /// partitioned production routing does. The request is the only copy.
+    const TEST_PARTITION_EXPR_VERSION: u64 = 2;
 
     /// Flat per-record allowance the admission layer would pass with the
     /// request charge. Its value is the admission layer's decision; the record
@@ -803,6 +837,10 @@ pub(crate) mod tests {
     const TEST_REQUEST_ALLOWANCE: u64 = 24;
 
     fn insert_request(region_ids: &[RegionId]) -> RegionRequest {
+        insert_request_at_version(region_ids, Some(TEST_PARTITION_EXPR_VERSION))
+    }
+
+    fn insert_request_at_version(region_ids: &[RegionId], version: Option<u64>) -> RegionRequest {
         RegionRequest {
             header: None,
             body: Some(Body::Inserts(InsertRequests {
@@ -811,7 +849,7 @@ pub(crate) mod tests {
                     .map(|region_id| InsertRequest {
                         region_id: region_id.as_u64(),
                         rows: None,
-                        partition_expr_version: None,
+                        partition_expr_version: version.map(|value| PartitionExprVersion { value }),
                         skip_wal: false,
                     })
                     .collect(),
@@ -830,7 +868,9 @@ pub(crate) mod tests {
             header: None,
             body: Some(Body::BulkInsert(BulkInsertRequest {
                 region_id: region_id.as_u64(),
-                partition_expr_version: None,
+                partition_expr_version: Some(PartitionExprVersion {
+                    value: TEST_PARTITION_EXPR_VERSION,
+                }),
                 aligned_schema_version: None,
                 skip_wal: false,
                 body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
@@ -857,6 +897,15 @@ pub(crate) mod tests {
         vec![Arc::clone(shared)]
     }
 
+    fn insert_version(request: &RegionRequest) -> Option<u64> {
+        match &request.body {
+            Some(Body::Inserts(inserts)) => inserts.requests[0]
+                .partition_expr_version
+                .map(|version| version.value),
+            _ => panic!("expected an insert request"),
+        }
+    }
+
     fn record_init_for(
         request: RegionRequest,
         charge: RecordCharge,
@@ -881,7 +930,6 @@ pub(crate) mod tests {
                     version: 0,
                 },
                 route_version: 1,
-                partition_expr_version: 2,
                 columns: Vec::new(),
             },
             replay_policy: ReplayPolicy {
@@ -1023,6 +1071,130 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_record_new_accepts_matching_request_target() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 9);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.region_id = region_id;
+        // The request targets the record's region and carries the version it
+        // was routed with.
+        init.request = insert_request(&[region_id]);
+
+        let mut record = Record::new(init).unwrap();
+
+        assert_eq!(record.region_id(), region_id);
+        // The request keeps the version it was routed with; the record stores
+        // no second copy that could disagree with it.
+        let stored = record.request.as_ref().expect("record owns the request");
+        assert_eq!(
+            insert_version(&stored.request),
+            Some(TEST_PARTITION_EXPR_VERSION)
+        );
+
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let retained = record.retain_request(ledger.reserve(1).unwrap()).unwrap();
+        assert_eq!(
+            insert_version(retained.request()),
+            Some(TEST_PARTITION_EXPR_VERSION)
+        );
+    }
+
+    #[test]
+    fn test_record_new_preserves_absent_partition_expr_version() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_at_version(&[region_id], None);
+
+        // A versionless request is legitimate at construction: queue
+        // eligibility belongs to capture, and the record preserves the absence
+        // through the retained-request transfer.
+        let mut record = Record::new(init).unwrap();
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let retained = record.retain_request(ledger.reserve(1).unwrap()).unwrap();
+        assert_eq!(insert_version(retained.request()), None);
+    }
+
+    #[test]
+    fn test_record_new_failure_releases_shared_charge() {
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let shared = Arc::new(ledger.reserve(50).unwrap());
+        let mut init = record_init(
+            RecordCharge::Estimated {
+                exclusive_bytes: 10,
+                shared: shared_guard_vec(&shared),
+            },
+            Duration::from_secs(60),
+        );
+        init.request = insert_request(&[RegionId::new(TEST_TABLE_ID, 2)]);
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(ledger.retained_bytes(), 50);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::RegionMismatch
+        );
+
+        // Rejection happens before the record takes ownership, so the shared
+        // guard and its reservation are dropped with the inputs.
+        assert_eq!(Arc::strong_count(&shared), 1);
+        assert_eq!(ledger.retained_bytes(), 50);
+        drop(shared);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+    }
+
+    #[test]
+    fn test_record_new_rejects_request_for_other_region() {
+        // Same table, different region: comparing table ids alone would accept
+        // this request, but it targets a region the record does not own.
+        let other_region = RegionId::new(TEST_TABLE_ID, 2);
+        let init = record_init_for(
+            insert_request(&[other_region]),
+            RecordCharge::Unmeasurable,
+            Duration::from_secs(60),
+        );
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::RegionMismatch
+        );
+    }
+
+    #[test]
+    fn test_record_new_rejects_multi_region_request() {
+        let regions = [
+            RegionId::new(TEST_TABLE_ID, 1),
+            RegionId::new(TEST_TABLE_ID, 2),
+        ];
+        let init = record_init_for(
+            insert_request(&regions),
+            RecordCharge::Unmeasurable,
+            Duration::from_secs(60),
+        );
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::NotSingleRegionRequest
+        );
+    }
+
+    #[test]
+    fn test_record_new_rejects_unsupported_request() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let request = RegionRequest {
+            header: None,
+            body: Some(Body::Flush(FlushRequest {
+                region_id: region_id.as_u64(),
+            })),
+        };
+        let init = record_init_for(request, RecordCharge::Unmeasurable, Duration::from_secs(60));
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::UnsupportedRequest
+        );
+    }
+
+    #[test]
     fn test_admission_window_restarts_the_deadline() {
         let budget = Duration::from_secs(5);
         let init = record_init(
@@ -1061,22 +1233,40 @@ pub(crate) mod tests {
             id: 9,
             addr: "127.0.0.1:4011".to_string(),
         };
+        let partition_expr_version = 13;
         let plan_meta = PlanMeta {
             table: TableIdent {
                 table_id: 2048,
                 version: 42,
             },
             route_version: 11,
-            partition_expr_version: 13,
             columns: vec![
                 ColumnCompatibility {
                     column_id: 3,
-                    schema: ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+                    schema: ColumnSchema::new("host", ConcreteDataType::string_datatype(), false)
+                        .with_metadata(Metadata::from([(
+                            COMMENT_KEY.to_string(),
+                            "host tag".to_string(),
+                        )])),
                     semantic_type: SemanticType::Tag,
                 },
                 ColumnCompatibility {
+                    column_id: 4,
+                    schema: ColumnSchema::new(
+                        "ts",
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        false,
+                    )
+                    .with_time_index(true),
+                    semantic_type: SemanticType::Timestamp,
+                },
+                ColumnCompatibility {
                     column_id: 7,
-                    schema: ColumnSchema::new("value", ConcreteDataType::float64_datatype(), true),
+                    schema: ColumnSchema::new("value", ConcreteDataType::float64_datatype(), true)
+                        .with_default_constraint(Some(ColumnDefaultConstraint::Value(Value::from(
+                            0.0_f64,
+                        ))))
+                        .unwrap(),
                     semantic_type: SemanticType::Field,
                 },
             ],
@@ -1101,7 +1291,9 @@ pub(crate) mod tests {
             first_round_outcome: FirstRoundOutcome::RetryableFailure,
             retry_hint: RetryHint::Retryable,
             attribution,
-            request: insert_request(&[region_id]),
+            // A non-default routed version, as partitioned production routing
+            // produces. The record preserves it with the request.
+            request: insert_request_at_version(&[region_id], Some(partition_expr_version)),
             plan_meta: plan_meta.clone(),
             replay_policy: replay_policy.clone(),
             retry_budget: Duration::from_secs(60),
@@ -1185,7 +1377,7 @@ pub(crate) mod tests {
         // The record-only estimate stays retrievable and never carries shared
         // guards.
         match record
-            .take_charge()
+            .take_exclusive_estimate()
             .expect("record still owns its record-only charge")
         {
             RecordCharge::Estimated {
@@ -1197,7 +1389,7 @@ pub(crate) mod tests {
             }
             RecordCharge::Unmeasurable => panic!("fixture retained a measurable charge"),
         }
-        assert!(record.take_charge().is_none());
+        assert!(record.take_exclusive_estimate().is_none());
 
         let rpc_copy = Arc::clone(&retained);
         assert_eq!(request_weak.strong_count(), 1);
@@ -1230,14 +1422,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_take_charge_keeps_the_request_ownership_unit_intact() {
+    fn test_take_exclusive_estimate_keeps_the_request_ownership_unit_intact() {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let shared = Arc::new(ledger.reserve(50).unwrap());
         let mut record = record_with_shared(10, shared_guard_vec(&shared));
 
         // Taking the record-only charge first must not move the shared guards:
         // they belong to the request ownership unit.
-        match record.take_charge().expect("record owns its charge") {
+        match record
+            .take_exclusive_estimate()
+            .expect("record owns its charge")
+        {
             RecordCharge::Estimated {
                 exclusive_bytes,
                 shared: charge_shared,
