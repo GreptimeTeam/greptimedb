@@ -19,7 +19,6 @@ api.workspace = true
 async-trait.workspace = true
 auth.workspace = true
 axum.workspace = true
-axum-macros.workspace = true
 chrono.workspace = true
 clap.workspace = true
 client.workspace = true
