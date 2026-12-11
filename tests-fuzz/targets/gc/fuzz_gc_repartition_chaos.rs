@@ -216,7 +216,17 @@ fn generate_create_expr<R: Rng + 'static>(
         .ts_column_type_generator(Box::new(MySQLTsColumnTypeGenerator))
         .build()
         .unwrap();
-    create_table_generator.generate(rng)
+    let mut expr = create_table_generator.generate(rng)?;
+    for column in &mut expr.columns {
+        // Defaults are stripped because the insert generator emits a bare `DEFAULT` literal for
+        // defaulted columns and the server rejects it inside VALUES; this target asserts on data
+        // integrity, not on default-value coverage. (`ColumnOption` is crate-private in
+        // `tests_fuzz`, so defaults are recognised by the SQL they render to.)
+        column
+            .options
+            .retain(|option| !option.to_string().starts_with("DEFAULT"));
+    }
+    Ok(expr)
 }
 
 fn build_insert_expr<R: Rng + 'static>(
@@ -302,6 +312,10 @@ async fn insert_initial_rows<R: Rng + 'static>(
     let inserted_rows = insert_expr.values_list.len() as u64;
     let translator = InsertIntoExprTranslator;
     let sql = translator.translate(&insert_expr)?;
+    debug_assert!(
+        !sql.contains("DEFAULT"),
+        "generated insert must not carry a DEFAULT literal: {sql}"
+    );
     execute_insert_with_retry(ctx, &sql).await?;
     info!("Insert initial rows: {sql}");
     Ok(inserted_rows)
