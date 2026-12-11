@@ -662,6 +662,22 @@ impl QueryMemoryTracker {
         Ok(tracker.guard)
     }
 
+    /// Reserves `bytes` only if `headroom` bytes stay free after the reservation.
+    /// Returns `None` without counting a rejection otherwise. For optional work that
+    /// must not take the memory required work needs.
+    pub fn try_reserve_with_headroom(
+        &self,
+        bytes: usize,
+        headroom: usize,
+    ) -> Option<QueryMemoryReservation> {
+        let mut reservation = self.new_stream_tracker().guard;
+        if !reservation.try_acquire_additional(bytes.saturating_add(headroom) as u64) {
+            return None;
+        }
+        reservation.release_partial(headroom as u64);
+        Some(reservation)
+    }
+
     fn reject_error(
         &self,
         current: usize,
@@ -1369,5 +1385,27 @@ mod tests {
         ));
         assert_eq!(exhausted.load(Ordering::Relaxed), 1);
         assert_eq!(rejected.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_reserve_with_headroom_leaves_room_for_required_work() {
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let rejected_counter = rejected.clone();
+        let tracker = QueryMemoryTracker::builder(10 * MB)
+            .on_reject(move || {
+                rejected_counter.fetch_add(1, Ordering::Relaxed);
+            })
+            .build();
+
+        // 4 MiB of optional work would leave 6 MiB, less than the 8 MiB required work needs.
+        assert!(tracker.try_reserve_with_headroom(4 * MB, 8 * MB).is_none());
+        assert_eq!(tracker.current(), 0);
+        assert_eq!(rejected.load(Ordering::Relaxed), 0);
+
+        let optional = tracker.try_reserve_with_headroom(2 * MB, 8 * MB).unwrap();
+        assert_eq!(tracker.current(), 2 * MB);
+        let _required = tracker.reserve(8 * MB).unwrap();
+        drop(optional);
+        assert_eq!(tracker.current(), 8 * MB);
     }
 }

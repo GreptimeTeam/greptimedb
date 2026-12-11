@@ -34,6 +34,7 @@ use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, RowSelection};
 use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
+use parquet::file::metadata::RowGroupMetaData;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 
 use crate::cache::CacheStrategy;
@@ -220,6 +221,8 @@ impl SstParquetRangeFetcher {
 pub(crate) struct PrefetchedRanges {
     ranges: Arc<[Range<u64>]>,
     bytes: Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>,
+    /// Metrics of the read, added to the metrics of the reader that uses the bytes.
+    fetch_metrics: ParquetFetchMetrics,
     /// Scan memory held until every clone, and so the bytes, is dropped.
     _reservation: Option<Arc<QueryMemoryReservation>>,
 }
@@ -227,16 +230,25 @@ pub(crate) struct PrefetchedRanges {
 impl PrefetchedRanges {
     /// Prepares a read of `ranges` through `fetcher`. Nothing is read until a clone is polled.
     pub(crate) fn new(
-        fetcher: SstParquetRangeFetcher,
+        mut fetcher: SstParquetRangeFetcher,
         ranges: Vec<Range<u64>>,
         reservation: Option<QueryMemoryReservation>,
     ) -> Self {
+        let fetch_metrics = ParquetFetchMetrics::default();
+        fetcher.fetch_metrics = Some(fetch_metrics.clone());
         let ranges: Arc<[Range<u64>]> = ranges.into();
         let to_fetch = ranges.clone();
         let bytes = async move {
             // The decoder fetches the ranges itself if this read fails, and reports the error.
             match fetcher.fetch_bytes_with_cache(&to_fetch).await {
-                Ok(bytes) => Some(Arc::new(bytes)),
+                // Copies, so the memory held matches the memory reserved: a slice can
+                // keep a whole cache page or merged read alive.
+                Ok(bytes) => Some(Arc::new(
+                    bytes
+                        .iter()
+                        .map(|bytes| Bytes::copy_from_slice(bytes))
+                        .collect(),
+                )),
                 Err(e) => {
                     common_telemetry::debug!("Failed to read a row group ahead: {e:?}");
                     None
@@ -248,6 +260,7 @@ impl PrefetchedRanges {
         Self {
             ranges,
             bytes,
+            fetch_metrics,
             _reservation: reservation.map(Arc::new),
         }
     }
@@ -273,12 +286,21 @@ impl PrefetchedRanges {
     }
 
     /// Returns the bytes of `ranges`, waiting for the read, or `None` if the read
-    /// failed or covers other ranges.
-    async fn bytes_of(self, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+    /// failed or covers other ranges. Adds the metrics of the read to `fetch_metrics`
+    /// when it returns the bytes.
+    async fn bytes_of(
+        self,
+        ranges: &[Range<u64>],
+        fetch_metrics: Option<&ParquetFetchMetrics>,
+    ) -> Option<Vec<Bytes>> {
         if *self.ranges != *ranges {
             return None;
         }
-        self.bytes.await.map(|bytes| bytes.as_ref().clone())
+        let bytes = self.bytes.await?.as_ref().clone();
+        if let Some(fetch_metrics) = fetch_metrics {
+            fetch_metrics.merge_from(&self.fetch_metrics);
+        }
+        Some(bytes)
     }
 }
 
@@ -410,6 +432,24 @@ impl RangeReader for ParquetRangeReader<'_> {
     }
 }
 
+/// Returns the uncompressed size of the projected columns of `row_group`, the memory
+/// decoding it reserves. `None` if the size overflows.
+pub(crate) fn projected_uncompressed_size(
+    row_group: &RowGroupMetaData,
+    projection: &ProjectionMask,
+) -> Option<usize> {
+    row_group
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| projection.leaf_included(*index))
+        .try_fold(0usize, |total, (_, column)| {
+            usize::try_from(column.uncompressed_size())
+                .ok()
+                .and_then(|size| total.checked_add(size))
+        })
+}
+
 /// Builds a parquet record batch stream driven directly by [ParquetPushDecoderBuilder].
 pub fn build_sst_parquet_record_batch_stream(
     arrow_metadata: ArrowReaderMetadata,
@@ -421,20 +461,13 @@ pub fn build_sst_parquet_record_batch_stream(
     batch_size: usize,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let uncompressed_bytes = if fetcher.memory_tracker.is_some() {
-        let row_group = arrow_metadata.metadata().row_group(row_group_idx);
-        row_group
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| projection.leaf_included(*index))
-            .try_fold(0usize, |total, (_, column)| {
-                usize::try_from(column.uncompressed_size())
-                    .ok()
-                    .and_then(|size| total.checked_add(size))
-            })
-            .context(UnexpectedSnafu {
-                reason: "Invalid projected row-group uncompressed size",
-            })?
+        projected_uncompressed_size(
+            arrow_metadata.metadata().row_group(row_group_idx),
+            &projection,
+        )
+        .context(UnexpectedSnafu {
+            reason: "Invalid projected row-group uncompressed size",
+        })?
     } else {
         0
     };
@@ -462,7 +495,11 @@ pub fn build_sst_parquet_record_batch_stream(
             match decoder.try_decode().context(ReadParquetSnafu { path: &file_path })? {
                 DecodeResult::NeedsData(ranges) => {
                     let prefetched = match fetcher.prefetched.take() {
-                        Some(prefetched) => prefetched.bytes_of(&ranges).await,
+                        Some(prefetched) => {
+                            prefetched
+                                .bytes_of(&ranges, fetcher.fetch_metrics.as_ref())
+                                .await
+                        }
                         None => None,
                     };
                     let data = match prefetched {

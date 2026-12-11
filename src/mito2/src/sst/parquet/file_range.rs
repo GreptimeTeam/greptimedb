@@ -166,15 +166,18 @@ impl FileRange {
             .unwrap_or(true) // unexpected, not skip just in case
     }
 
-    /// Prepares a read of the bytes reading this range fetches first, or `None` if the
-    /// latest dynamic filters prune it or there is nothing to read.
-    pub(crate) fn read_ahead_request(&self) -> Option<PrefetchedRanges> {
+    /// Prepares a read of at most `max_len` bytes that reading this range fetches
+    /// first. `None` if the latest dynamic filters prune the range or
+    /// [RowGroupReaderBuilder::read_ahead_request] declines.
+    pub(crate) fn read_ahead_request(&self, max_len: u64) -> Option<PrefetchedRanges> {
         if !self.in_dynamic_filter_range() {
             return None;
         }
-        self.context
-            .reader_builder
-            .read_ahead_request(self.row_group_idx, self.row_selection.clone())
+        self.context.reader_builder.read_ahead_request(
+            self.row_group_idx,
+            self.row_selection.clone(),
+            max_len,
+        )
     }
 
     /// Creates a flat reader that returns RecordBatch.

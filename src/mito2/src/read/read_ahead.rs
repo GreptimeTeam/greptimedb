@@ -111,8 +111,8 @@ impl ReadAhead {
         taken
     }
 
-    /// Starts reading `range` ahead if the window has room. Returns false if the
-    /// window is full, so later row groups must wait too.
+    /// Starts reading `range` ahead if the window has room. Returns false if it does
+    /// not read `range`, so later row groups must wait too.
     pub(crate) fn try_read(&mut self, key: u64, range: &FileRange) -> bool {
         if self.ahead.back().is_some_and(|(last, _)| *last >= key) {
             return true;
@@ -120,14 +120,10 @@ impl ReadAhead {
         if self.ahead.len() >= self.distance {
             return false;
         }
-        let Some(read) = range.read_ahead_request() else {
-            return true;
+        let Some(read) = range.read_ahead_request(MAX_BYTES - self.bytes) else {
+            return false;
         };
         let len = read.len();
-        // The first row group ahead is read at any size: the scan reads it next anyway.
-        if !self.ahead.is_empty() && self.bytes + len > MAX_BYTES {
-            return false;
-        }
         READ_AHEAD_BYTES.with_label_values(&["read"]).inc_by(len);
         self.reads.spawn(read.clone().load());
         self.ahead.push_back((key, read));

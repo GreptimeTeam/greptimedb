@@ -846,19 +846,17 @@ pub(crate) struct PrefilterResult {
     pub(crate) filtered_rows: usize,
 }
 
-/// Returns the columns the prefilter pass of `row_group_idx` reads on a prefilter
-/// result cache miss, or `None` if the pass reads no columns.
+/// Returns the columns the prefilter pass reads when no result is cached, or `None`
+/// if the pass reads no columns.
 pub(crate) fn prefilter_read_projection(
-    builder: &PrefilterContextBuilder,
+    prefilter_ctx: &PrefilterContext,
     parquet_schema: &SchemaDescriptor,
-    row_group_idx: usize,
 ) -> Option<ProjectionMask> {
-    let prefilter_ctx = builder.build(row_group_idx);
-    let entries = all_prefilter_entries(&prefilter_ctx);
+    let entries = all_prefilter_entries(prefilter_ctx);
     if entries.is_empty() {
         return None;
     }
-    let column_names = prefilter_column_names_for_entries(&prefilter_ctx, &entries);
+    let column_names = prefilter_column_names_for_entries(prefilter_ctx, &entries);
     Some(compute_projection_mask(
         &column_names,
         &prefilter_ctx.arrow_schema,
@@ -914,12 +912,35 @@ fn should_use_prefilter(
     ratio <= PREFILTER_COLUMN_RATIO_THRESHOLD
 }
 
+/// Returns whether a prefilter result of the row group is cached, in which case the
+/// prefilter pass reads fewer columns, or none.
+pub(crate) fn has_cached_prefilter_result(
+    prefilter_ctx: &PrefilterContext,
+    reader_builder: &RowGroupReaderBuilder,
+    row_group_idx: usize,
+    row_selection: Option<&RowSelection>,
+) -> bool {
+    build_prefilter_cache_entries(prefilter_ctx, reader_builder, row_group_idx, row_selection)
+        .iter()
+        .filter_map(|entry| entry.key.as_ref())
+        .any(|key| {
+            reader_builder
+                .cache_strategy()
+                .contains_prefilter_result(key)
+        })
+}
+
 pub(crate) async fn execute_prefilter(
     prefilter_ctx: &mut PrefilterContext,
     reader_builder: &RowGroupReaderBuilder,
     build_ctx: &RowGroupBuildContext<'_>,
 ) -> Result<PrefilterResult> {
-    let entries = build_prefilter_cache_entries(prefilter_ctx, reader_builder, build_ctx);
+    let entries = build_prefilter_cache_entries(
+        prefilter_ctx,
+        reader_builder,
+        build_ctx.row_group_idx,
+        build_ctx.row_selection.as_ref(),
+    );
 
     if entries.is_empty() {
         return execute_prefilter_by_reading_columns(prefilter_ctx, reader_builder, build_ctx)
@@ -1276,11 +1297,12 @@ impl PrefilterEntry {
 fn build_prefilter_cache_entries(
     prefilter_ctx: &PrefilterContext,
     reader_builder: &RowGroupReaderBuilder,
-    build_ctx: &RowGroupBuildContext<'_>,
+    row_group_idx: usize,
+    row_selection: Option<&RowSelection>,
 ) -> Vec<PrefilterEntry> {
-    let row_selection = PrefilterKey::row_selection_snapshot(build_ctx.row_selection.as_ref());
+    let row_selection = PrefilterKey::row_selection_snapshot(row_selection);
     let file_id = reader_builder.file_handle().file_id().file_id();
-    let row_group_idx = build_ctx.row_group_idx as u32;
+    let row_group_idx = row_group_idx as u32;
     let mut entries = Vec::new();
 
     for (idx, filter_ctx) in prefilter_ctx.filters.iter().enumerate() {

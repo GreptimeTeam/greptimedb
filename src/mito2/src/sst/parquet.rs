@@ -1672,7 +1672,17 @@ mod tests {
         use crate::sst::parquet::file_range::FileRange;
         use crate::sst::parquet::row_group::ParquetFetchMetrics;
 
-        let mut env = TestEnv::new().await;
+        // Counts storage reads independently of the fetch metrics under test.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let layer = object_store::layers::mock::MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, inner| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                inner
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
         let object_store = env.init_object_store_manager();
         let handle = sst_file_handle(0, 1000);
         let file_path = FixedPathProvider {
@@ -1736,10 +1746,16 @@ mod tests {
         assert!(!read_ahead.try_read(3, &ranges[3]));
 
         // The row group read ahead reads nothing more from storage; the others do.
+        // The read ahead still shows in the metrics of the reader that uses it.
         async fn read(
             range: &FileRange,
             prefetched: Option<crate::sst::parquet::push_decoder::PrefetchedRanges>,
-        ) -> (Vec<RecordBatch>, usize) {
+            reads: &std::sync::atomic::AtomicUsize,
+        ) -> (Vec<RecordBatch>, usize, usize) {
+            if let Some(prefetched) = &prefetched {
+                prefetched.clone().load().await;
+            }
+            let reads_before = reads.load(std::sync::atomic::Ordering::Relaxed);
             let fetch_metrics = ParquetFetchMetrics::default();
             let mut reader = range
                 .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
@@ -1751,20 +1767,22 @@ mod tests {
                 batches.push(batch);
             }
             let store_pages = fetch_metrics.data.lock().unwrap().pages_to_fetch_store;
-            (batches, store_pages)
+            let reads = reads.load(std::sync::atomic::Ordering::Relaxed) - reads_before;
+            (batches, reads, store_pages)
         }
         for (i, range) in ranges.iter().enumerate() {
             let prefetched = if i == 2 { read_ahead.take(2) } else { None };
-            let (_, store_pages) = read(range, prefetched).await;
-            assert_eq!(store_pages == 0, i == 2, "row group {i}");
+            let (_, storage_reads, store_pages) = read(range, prefetched, &reads).await;
+            assert_eq!(storage_reads == 0, i == 2, "row group {i}");
+            assert!(store_pages > 0, "row group {i}");
         }
 
         // Bytes read ahead for another row group are not used.
         let mut read_ahead = ReadAhead::default();
         assert!(read_ahead.try_read(2, &ranges[2]));
-        let (batches, store_pages) = read(&ranges[3], read_ahead.take(2)).await;
-        assert!(store_pages > 0);
-        assert_eq!(batches, read(&ranges[3], None).await.0);
+        let (batches, storage_reads, _) = read(&ranges[3], read_ahead.take(2), &reads).await;
+        assert!(storage_reads > 0);
+        assert_eq!(batches, read(&ranges[3], None, &reads).await.0);
     }
 
     #[tokio::test]
