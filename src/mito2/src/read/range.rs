@@ -68,6 +68,8 @@ pub(crate) struct RangeMeta {
     pub(crate) row_group_indices: SmallVec<[RowGroupIndex; 2]>,
     /// Estimated number of rows in the range. This can be 0 if the statistics are not available.
     pub(crate) num_rows: usize,
+    /// Whether any source in this range has an unknown physical row count (legacy `num_rows == 0` SST).
+    pub(crate) num_rows_unknown: bool,
 }
 
 impl RangeMeta {
@@ -101,20 +103,26 @@ impl RangeMeta {
                 })
             })
             .collect();
-        let num_rows = if indices.len() == self.indices.len() {
-            self.num_rows
+        let (num_rows, num_rows_unknown) = if indices.len() == self.indices.len() {
+            (self.num_rows, self.num_rows_unknown)
         } else {
             // A multi-source sequential range contains all row groups of each source.
             indices
                 .iter()
                 .map(|source| {
                     if source.index < input.num_memtables() {
-                        input.memtables[source.index].stats().num_rows()
+                        (input.memtables[source.index].stats().num_rows(), false)
                     } else {
-                        input.files[source.index - input.num_memtables()].num_rows()
+                        let rows = input.files[source.index - input.num_memtables()].num_rows();
+                        (rows, rows == 0)
                     }
                 })
-                .fold(0, usize::saturating_add)
+                .fold(
+                    (0usize, false),
+                    |(acc_rows, acc_unknown), (rows, unknown)| {
+                        (acc_rows.saturating_add(rows), acc_unknown || unknown)
+                    },
+                )
         };
         Some(Self {
             // Keep the original bounds used for time filtering.
@@ -122,6 +130,7 @@ impl RangeMeta {
             indices,
             row_group_indices,
             num_rows,
+            num_rows_unknown,
         })
     }
 
@@ -142,6 +151,7 @@ impl RangeMeta {
             ),
             num_rows: self.num_rows,
             identifier,
+            num_rows_unknown: self.num_rows_unknown,
         }
     }
 
@@ -226,6 +236,7 @@ impl RangeMeta {
         self.indices.append(&mut other.indices);
         self.row_group_indices.append(&mut other.row_group_indices);
         self.num_rows = self.num_rows.saturating_add(other.num_rows);
+        self.num_rows_unknown |= other.num_rows_unknown;
     }
 
     /// Returns true if we can split the range into multiple smaller ranges and
@@ -253,6 +264,7 @@ impl RangeMeta {
                         row_group_index: row_group_index as i64,
                     }],
                     num_rows,
+                    num_rows_unknown: self.num_rows_unknown,
                 });
             }
         } else {
@@ -280,6 +292,7 @@ impl RangeMeta {
                         row_group_index: row_group_index as i64,
                     }],
                     num_rows,
+                    num_rows_unknown: false,
                 });
             }
         }
@@ -318,11 +331,27 @@ impl RangeMeta {
                             row_group_index: row_group_index as i64,
                         }],
                         num_rows: num_rows as usize,
+                        num_rows_unknown: false,
                     });
                 }
             } else if file.meta_ref().num_row_groups > 0 {
+                // Spread known manifest file row counts across row groups without cold footer I/O
+                // while preserving the exact file row total; only legacy `num_rows == 0` SSTs keep
+                // the unknown sentinel.
+                let num_row_groups = file.meta_ref().num_row_groups as usize;
+                let file_rows = file.meta_ref().num_rows as usize;
+                let (base_rows, remainder, num_rows_unknown) = if file_rows > 0 {
+                    (
+                        file_rows / num_row_groups,
+                        file_rows % num_row_groups,
+                        false,
+                    )
+                } else {
+                    (DEFAULT_ROW_GROUP_SIZE, 0, true)
+                };
                 // Scans each row group.
-                for row_group_index in 0..file.meta_ref().num_row_groups {
+                for row_group_index in 0..num_row_groups {
+                    let num_rows = base_rows + usize::from(row_group_index < remainder);
                     ranges.push(RangeMeta {
                         time_range: file.time_range(),
                         indices: smallvec![SourceIndex {
@@ -333,11 +362,13 @@ impl RangeMeta {
                             index: file_index,
                             row_group_index: row_group_index as i64,
                         }],
-                        num_rows: DEFAULT_ROW_GROUP_SIZE,
+                        num_rows,
+                        num_rows_unknown,
                     });
                 }
             } else {
                 // If we don't known the number of row groups in advance, scan all row groups.
+                let file_rows = file.meta_ref().num_rows as usize;
                 ranges.push(RangeMeta {
                     time_range: file.time_range(),
                     indices: smallvec![SourceIndex {
@@ -349,7 +380,8 @@ impl RangeMeta {
                         row_group_index: ALL_ROW_GROUPS,
                     }],
                     // This may be 0.
-                    num_rows: file.meta_ref().num_rows as usize,
+                    num_rows: file_rows,
+                    num_rows_unknown: file_rows == 0,
                 });
             }
         }
@@ -373,6 +405,7 @@ impl RangeMeta {
                     row_group_index: ALL_ROW_GROUPS,
                 }],
                 num_rows: stats.num_rows(),
+                num_rows_unknown: false,
             });
         }
     }
@@ -385,6 +418,7 @@ impl RangeMeta {
         // For non append-only mode, each range only contains one file.
         for (i, file) in files.iter().enumerate() {
             let file_index = num_memtables + i;
+            let file_rows = file.meta_ref().num_rows as usize;
             ranges.push(RangeMeta {
                 time_range: file.time_range(),
                 indices: smallvec![SourceIndex {
@@ -395,7 +429,8 @@ impl RangeMeta {
                     index: file_index,
                     row_group_index: ALL_ROW_GROUPS,
                 }],
-                num_rows: file.meta_ref().num_rows as usize,
+                num_rows: file_rows,
+                num_rows_unknown: file_rows == 0,
             });
         }
     }
@@ -404,6 +439,7 @@ impl RangeMeta {
     fn push_extension_ranges(input: &ScanInput, metas: &mut Vec<RangeMeta>) {
         for (i, range) in input.extension_ranges().iter().enumerate() {
             let index = input.num_memtables() + input.num_files() + i;
+            let num_rows = range.num_rows() as usize;
             metas.push(RangeMeta {
                 time_range: range.time_range(),
                 indices: smallvec![SourceIndex {
@@ -414,7 +450,8 @@ impl RangeMeta {
                     index,
                     row_group_index: ALL_ROW_GROUPS,
                 }],
-                num_rows: range.num_rows() as usize,
+                num_rows,
+                num_rows_unknown: num_rows == 0,
             });
         }
     }
@@ -659,6 +696,7 @@ mod tests {
                         row_group_index: 0
                     }],
                     num_rows: 1,
+                    num_rows_unknown: false,
                 };
                 (range, None)
             })
@@ -733,6 +771,7 @@ mod tests {
                         row_group_index: 0
                     }],
                     num_rows: 1,
+                    num_rows_unknown: false,
                 };
                 let keys = keys.map(|(min, max)| {
                     (
@@ -863,6 +902,7 @@ mod tests {
                 }
             ],
             num_rows: 5,
+            num_rows_unknown: false,
         };
         let right = RangeMeta {
             time_range: (Timestamp::new_second(800), Timestamp::new_second(1200)),
@@ -881,6 +921,7 @@ mod tests {
                 }
             ],
             num_rows: 4,
+            num_rows_unknown: false,
         };
         left.merge(right);
 
@@ -917,6 +958,7 @@ mod tests {
                     },
                 ],
                 num_rows: 9,
+                num_rows_unknown: false,
             }
         );
     }
@@ -934,6 +976,7 @@ mod tests {
                 row_group_index: ALL_ROW_GROUPS,
             }],
             num_rows: 5,
+            num_rows_unknown: false,
         };
 
         assert!(range.can_split_preserve_order());
@@ -954,6 +997,7 @@ mod tests {
                         row_group_index: 0
                     },],
                     num_rows: 2,
+                    num_rows_unknown: false,
                 },
                 RangeMeta {
                     time_range: (Timestamp::new_second(1000), Timestamp::new_second(2000)),
@@ -966,6 +1010,7 @@ mod tests {
                         row_group_index: 1
                     }],
                     num_rows: 2,
+                    num_rows_unknown: false,
                 }
             ]
         );
@@ -996,6 +1041,7 @@ mod tests {
                 }
             ],
             num_rows: 5,
+            num_rows_unknown: false,
         };
 
         assert!(!range.can_split_preserve_order());
@@ -1018,6 +1064,7 @@ mod tests {
                     row_group_index: 0,
                 },],
                 num_rows: 4,
+                num_rows_unknown: false,
             },
             RangeMeta {
                 time_range: (Timestamp::new_second(1000), Timestamp::new_second(2000)),
@@ -1030,6 +1077,7 @@ mod tests {
                     row_group_index: ALL_ROW_GROUPS,
                 },],
                 num_rows: 4,
+                num_rows_unknown: false,
             },
             RangeMeta {
                 time_range: (Timestamp::new_second(3000), Timestamp::new_second(4000)),
@@ -1054,6 +1102,7 @@ mod tests {
                     }
                 ],
                 num_rows: 5,
+                num_rows_unknown: false,
             },
         ];
         let output = maybe_split_ranges_for_seq_scan(ranges);
@@ -1071,6 +1120,7 @@ mod tests {
                         row_group_index: 0
                     },],
                     num_rows: 4,
+                    num_rows_unknown: false,
                 },
                 RangeMeta {
                     time_range: (Timestamp::new_second(1000), Timestamp::new_second(2000)),
@@ -1083,6 +1133,7 @@ mod tests {
                         row_group_index: 0
                     },],
                     num_rows: 2,
+                    num_rows_unknown: false,
                 },
                 RangeMeta {
                     time_range: (Timestamp::new_second(1000), Timestamp::new_second(2000)),
@@ -1095,6 +1146,7 @@ mod tests {
                         row_group_index: 1
                     }],
                     num_rows: 2,
+                    num_rows_unknown: false,
                 },
                 RangeMeta {
                     time_range: (Timestamp::new_second(3000), Timestamp::new_second(4000)),
@@ -1119,8 +1171,399 @@ mod tests {
                         }
                     ],
                     num_rows: 5,
+                    num_rows_unknown: false,
                 },
             ]
         )
+    }
+
+    #[test]
+    fn test_unknown_rows_propagation_across_merge_and_split() {
+        let mut unknown_legacy = RangeMeta {
+            time_range: (Timestamp::new_second(0), Timestamp::new_second(100)),
+            indices: smallvec![SourceIndex {
+                index: 0,
+                num_row_groups: 4,
+            }],
+            row_group_indices: smallvec![RowGroupIndex {
+                index: 0,
+                row_group_index: ALL_ROW_GROUPS,
+            }],
+            num_rows: 0,
+            num_rows_unknown: true,
+        };
+        let mut split_out = Vec::new();
+        unknown_legacy.clone().maybe_split(&mut split_out);
+        assert_eq!(split_out.len(), 4);
+        assert!(
+            split_out
+                .iter()
+                .all(|r| r.num_rows_unknown && r.new_partition_range(0).has_unknown_rows())
+        );
+
+        let known_100 = RangeMeta {
+            time_range: (Timestamp::new_second(50), Timestamp::new_second(150)),
+            indices: smallvec![SourceIndex {
+                index: 1,
+                num_row_groups: 1,
+            }],
+            row_group_indices: smallvec![RowGroupIndex {
+                index: 1,
+                row_group_index: ALL_ROW_GROUPS,
+            }],
+            num_rows: 100,
+            num_rows_unknown: false,
+        };
+        unknown_legacy.merge(known_100);
+        assert_eq!(unknown_legacy.num_rows, 100);
+        assert!(
+            unknown_legacy.num_rows_unknown,
+            "merging unknown 0 with known 100 must preserve num_rows_unknown"
+        );
+        assert!(unknown_legacy.new_partition_range(0).has_unknown_rows());
+    }
+
+    #[tokio::test]
+    async fn test_unordered_scan_cold_hot_cache_parity_and_series_scan_variants() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use common_base::readable_size::ReadableSize;
+        use common_recordbatch::util;
+        use object_store::layers::mock::MockLayerBuilder;
+        use store_api::region_engine::{QueryScanContext, RegionEngine};
+        use store_api::region_request::RegionRequest;
+        use store_api::storage::{FileId, RegionId, ScanRequest, TimeSeriesDistribution};
+
+        use crate::config::MitoConfig;
+        use crate::read::flat_projection::FlatProjectionMapper;
+        use crate::sst::file::{FileHandle, FileMeta};
+        use crate::test_util::{self, CreateRequestBuilder, TestEnv, new_noop_file_purger};
+
+        let parquet_reads = Arc::new(AtomicUsize::new(0));
+        let observed = parquet_reads.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(".parquet") {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                inner
+            }))
+            .build()
+            .unwrap();
+
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let engine = env
+            .create_engine(MitoConfig {
+                sst_meta_cache_size: ReadableSize::mb(16),
+                ..Default::default()
+            })
+            .await;
+
+        // 1. Append-mode SST with 8,192 rows across 4 RowGroups (2,048 rows each).
+        let region_id = RegionId::new(100, 1);
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", "true")
+            .insert_option("max_row_group_row_count", "2048")
+            .build();
+        let rows_schema = test_util::rows_schema(&create);
+        let table_dir = create.table_dir.clone();
+        let options = create.options.clone();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let rows = test_util::build_rows(0, 8_192);
+        test_util::put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: rows_schema,
+                rows,
+            },
+        )
+        .await;
+        test_util::flush_region(&engine, region_id, Some(2_048)).await;
+
+        // Warm the Parquet footer cache by executing one scan partition.
+        {
+            let mut warm_scanner = engine
+                .handle_query(region_id, ScanRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(warm_scanner.name(), "UnorderedScan");
+            let all_ranges = warm_scanner.properties().partitions.clone();
+            warm_scanner
+                .prepare(
+                    store_api::region_engine::PrepareRequest::default()
+                        .with_ranges(vec![all_ranges.into_iter().flatten().collect()]),
+                )
+                .unwrap();
+            let stream = warm_scanner
+                .scan_partition(
+                    &QueryScanContext::default(),
+                    &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+                    0,
+                )
+                .unwrap();
+            let batches = util::collect(stream).await.unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 8_192);
+        }
+
+        // Hot-cache UnorderedScan: 4 row groups of 2,048 known rows (total 8,192).
+        let hot_scanner = engine
+            .handle_query(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let hot_ranges: Vec<PartitionRange> = hot_scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(hot_ranges.len(), 4);
+        assert!(
+            hot_ranges
+                .iter()
+                .all(|r| r.num_rows == 2_048 && !r.has_unknown_rows())
+        );
+
+        // Cold-cache engine (sst_meta_cache_size = 0) reopened on the same manifest:
+        // zero `.parquet` reads during handle_query and identical 4 x 2,048 known row counts!
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Close(store_api::region_request::RegionCloseRequest {
+                    flush_on_close: false,
+                }),
+            )
+            .await
+            .unwrap();
+        let cold_engine = env
+            .open_engine(MitoConfig {
+                sst_meta_cache_size: ReadableSize(0),
+                ..Default::default()
+            })
+            .await;
+        cold_engine
+            .handle_request(
+                region_id,
+                RegionRequest::Open(store_api::region_request::RegionOpenRequest {
+                    engine: String::new(),
+                    table_dir,
+                    path_type: store_api::region_request::PathType::Bare,
+                    options,
+                    skip_wal_replay: false,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+        parquet_reads.store(0, Ordering::Relaxed);
+        let cold_scanner = cold_engine
+            .handle_query(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            parquet_reads.load(Ordering::Relaxed),
+            0,
+            "cold UnorderedScan range construction must perform zero footer reads"
+        );
+        let cold_ranges: Vec<PartitionRange> = cold_scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(cold_ranges.len(), 4);
+        assert!(
+            cold_ranges
+                .iter()
+                .all(|r| r.num_rows == 2_048 && !r.has_unknown_rows()),
+            "cold UnorderedScan must spread manifest 8,192 rows evenly across 4 row groups: {cold_ranges:?}"
+        );
+
+        // Legacy cold 4-RowGroup SST (`file.num_rows == 0`) marks all 4 ranges unknown.
+        let region = cold_engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let mapper = FlatProjectionMapper::new(&version.metadata, [0, 1, 2]).unwrap();
+        let legacy_file = FileHandle::new(
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                time_range: (
+                    Timestamp::new_millisecond(0),
+                    Timestamp::new_millisecond(1_000),
+                ),
+                num_row_groups: 4,
+                num_rows: 0,
+                level: 0,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let legacy_input = ScanInput::builder(region.access_layer.clone(), mapper)
+            .with_files(vec![legacy_file])
+            .with_append_mode(true)
+            .build();
+        let legacy_ranges = RangeMeta::unordered_scan_ranges(&legacy_input).await;
+        assert_eq!(legacy_ranges.len(), 4);
+        assert!(
+            legacy_ranges
+                .iter()
+                .all(|r| r.num_rows == DEFAULT_ROW_GROUP_SIZE && r.num_rows_unknown)
+        );
+        drop(version);
+        drop(region);
+
+        // 2. Both PerSeries Parquet scans and non-PerSeries FormatType::Narthex scans use `SeriesScan`.
+        let per_series_scanner = cold_engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    distribution: Some(TimeSeriesDistribution::PerSeries),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(per_series_scanner.name(), "SeriesScan");
+
+        let narthex_region_id = RegionId::new(100, 2);
+        let mut narthex_create = test_util::sparse_metric_create_request("narthex");
+        narthex_create.table_dir = "narthex_series_scan_test".to_string();
+        cold_engine
+            .handle_request(narthex_region_id, RegionRequest::Create(narthex_create))
+            .await
+            .unwrap();
+        let narthex_scanner = cold_engine
+            .handle_query(narthex_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(narthex_scanner.name(), "SeriesScan");
+
+        // 3. Non-divisible 8,192-row SST across 3 row groups (3,000 + 3,000 + 2,192):
+        //    cold-cache weights must sum strictly to 8,192 (not 8,193 from per-RG ceil),
+        //    with zero footer reads and num_sst_files() == 1.
+        let non_div_region_id = RegionId::new(100, 3);
+        let mut non_div_create = CreateRequestBuilder::new()
+            .insert_option("append_mode", "true")
+            .insert_option("max_row_group_row_count", "3000")
+            .build();
+        non_div_create.table_dir = "non_div_unordered_scan_test".to_string();
+        let non_div_schema = test_util::rows_schema(&non_div_create);
+        let non_div_dir = non_div_create.table_dir.clone();
+        let non_div_opts = non_div_create.options.clone();
+        cold_engine
+            .handle_request(non_div_region_id, RegionRequest::Create(non_div_create))
+            .await
+            .unwrap();
+        test_util::put_rows(
+            &cold_engine,
+            non_div_region_id,
+            api::v1::Rows {
+                schema: non_div_schema,
+                rows: test_util::build_rows(0, 8_192),
+            },
+        )
+        .await;
+        test_util::flush_region(&cold_engine, non_div_region_id, Some(3_000)).await;
+
+        parquet_reads.store(0, Ordering::Relaxed);
+        let cold_non_div_scanner = cold_engine
+            .handle_query(non_div_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(cold_non_div_scanner.name(), "UnorderedScan");
+        assert_eq!(
+            parquet_reads.load(Ordering::Relaxed),
+            0,
+            "cold non-divisible UnorderedScan must perform zero footer reads"
+        );
+        assert_eq!(cold_non_div_scanner.properties().num_sst_files(), 1);
+        let cold_non_div_ranges: Vec<PartitionRange> = cold_non_div_scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let cold_non_div_rows: Vec<usize> =
+            cold_non_div_ranges.iter().map(|r| r.num_rows).collect();
+        assert_eq!(cold_non_div_rows, vec![2_731, 2_731, 2_730]);
+        assert_eq!(cold_non_div_rows.iter().sum::<usize>(), 8_192);
+        assert!(cold_non_div_ranges.iter().all(|r| !r.has_unknown_rows()));
+
+        // Reopen with warm footer cache and confirm warm row groups [3000, 3000, 2192]
+        // share the exact same 8,192 row total.
+        cold_engine
+            .handle_request(
+                non_div_region_id,
+                RegionRequest::Close(store_api::region_request::RegionCloseRequest {
+                    flush_on_close: false,
+                }),
+            )
+            .await
+            .unwrap();
+        let warm_engine = env
+            .open_engine(MitoConfig {
+                sst_meta_cache_size: ReadableSize::mb(16),
+                ..Default::default()
+            })
+            .await;
+        warm_engine
+            .handle_request(
+                non_div_region_id,
+                RegionRequest::Open(store_api::region_request::RegionOpenRequest {
+                    engine: String::new(),
+                    table_dir: non_div_dir,
+                    path_type: store_api::region_request::PathType::Bare,
+                    options: non_div_opts,
+                    skip_wal_replay: false,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+        {
+            let mut primer = warm_engine
+                .handle_query(non_div_region_id, ScanRequest::default())
+                .await
+                .unwrap();
+            let all = primer.properties().partitions.clone();
+            primer
+                .prepare(
+                    store_api::region_engine::PrepareRequest::default()
+                        .with_ranges(vec![all.into_iter().flatten().collect()]),
+                )
+                .unwrap();
+            let stream = primer
+                .scan_partition(
+                    &QueryScanContext::default(),
+                    &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+                    0,
+                )
+                .unwrap();
+            let batches = util::collect(stream).await.unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 8_192);
+        }
+        let warm_non_div_scanner = warm_engine
+            .handle_query(non_div_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(warm_non_div_scanner.properties().num_sst_files(), 1);
+        let warm_non_div_rows: Vec<usize> = warm_non_div_scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .map(|r| r.num_rows)
+            .collect();
+        assert_eq!(warm_non_div_rows, vec![3_000, 3_000, 2_192]);
+        assert_eq!(warm_non_div_rows.iter().sum::<usize>(), 8_192);
     }
 }

@@ -126,16 +126,63 @@ impl std::fmt::Debug for RegionScanExec {
     }
 }
 
+/// Default minimum row count required before opening an additional scan output partition.
+pub const DEFAULT_MIN_ROWS_PER_SCAN_PARTITION: usize = 8_192;
+
+/// Computes the effective balancing weight for a [`PartitionRange`], substituting
+/// `max(range.num_rows, unknown_fallback_weight)` for ranges with unknown row counts
+/// so mixed ranges preserve at least their known row subtotal.
+pub fn effective_partition_range_weight(
+    range: &PartitionRange,
+    unknown_fallback_weight: usize,
+) -> usize {
+    if range.has_unknown_rows() {
+        range.num_rows.max(unknown_fallback_weight)
+    } else {
+        range.num_rows
+    }
+}
+
+/// Computes the fallback balancing weight for unknown-row [`PartitionRange`]s in `ranges`.
+pub fn unknown_partition_range_weight(
+    ranges: &[PartitionRange],
+    min_rows_per_partition: usize,
+) -> usize {
+    let max_known = ranges
+        .iter()
+        .filter(|range| !range.has_unknown_rows())
+        .map(|range| range.num_rows)
+        .max()
+        .unwrap_or(0);
+    max_known.max(min_rows_per_partition).max(1)
+}
+
 /// Distribute [`PartitionRange`]s to each partition.
 ///
 /// Currently we assign ranges to partitions according to their rows so each partition
 /// has similar number of rows. This method always return `expected_partition_num` partitions.
 pub fn assign_partition_ranges(
-    mut ranges: Vec<PartitionRange>,
+    ranges: Vec<PartitionRange>,
     expected_partition_num: usize,
 ) -> Vec<Vec<PartitionRange>> {
+    assign_partition_ranges_with_min_rows(
+        ranges,
+        expected_partition_num,
+        DEFAULT_MIN_ROWS_PER_SCAN_PARTITION,
+    )
+}
+
+/// Distributes [`PartitionRange`]s across `expected_partition_num` partitions using
+/// `(accumulated_weight, partition_range_count, partition_idx)` min-heap ordering so
+/// `ranges.len() >= expected_partition_num` never produces an empty partition.
+pub fn assign_partition_ranges_with_min_rows(
+    mut ranges: Vec<PartitionRange>,
+    expected_partition_num: usize,
+    min_rows_per_partition: usize,
+) -> Vec<Vec<PartitionRange>> {
+    let expected_partition_num = expected_partition_num.max(1);
     if ranges.is_empty() {
-        // Returns a single partition with no range.
+        // Returns empty partitions.
         return vec![vec![]; expected_partition_num];
     }
 
@@ -145,20 +192,32 @@ pub fn assign_partition_ranges(
         return vec;
     }
 
-    // Sort ranges by number of rows in descending order.
-    ranges.sort_by_key(|b| std::cmp::Reverse(b.num_rows));
+    let unknown_weight = unknown_partition_range_weight(&ranges, min_rows_per_partition);
+    // Sort ranges by effective weight in descending order (stable to keep input tie order).
+    ranges.sort_by_key(|b| std::cmp::Reverse(effective_partition_range_weight(b, unknown_weight)));
     let mut partition_ranges = vec![vec![]; expected_partition_num];
 
     #[derive(Eq, PartialEq)]
     struct HeapNode {
-        num_rows: usize,
+        accumulated_weight: usize,
+        range_count: usize,
         partition_idx: usize,
     }
 
     impl Ord for HeapNode {
         fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            // Reverse for min-heap.
-            self.num_rows.cmp(&other.num_rows).reverse()
+            // Reverse for min-heap over `(accumulated_weight, range_count, partition_idx)`.
+            (
+                self.accumulated_weight,
+                self.range_count,
+                self.partition_idx,
+            )
+                .cmp(&(
+                    other.accumulated_weight,
+                    other.range_count,
+                    other.partition_idx,
+                ))
+                .reverse()
         }
     }
 
@@ -170,15 +229,18 @@ pub fn assign_partition_ranges(
 
     let mut part_heap =
         BinaryHeap::from_iter((0..expected_partition_num).map(|partition_idx| HeapNode {
-            num_rows: 0,
+            accumulated_weight: 0,
+            range_count: 0,
             partition_idx,
         }));
 
-    // Assigns the range to the partition with the smallest number of rows.
+    // Assigns each range to the partition with the smallest `(weight, count, idx)`.
     for range in ranges {
         let mut node = part_heap.pop().unwrap();
         let partition_idx = node.partition_idx;
-        node.num_rows = node.num_rows.saturating_add(range.num_rows);
+        let weight = effective_partition_range_weight(&range, unknown_weight);
+        node.accumulated_weight = node.accumulated_weight.saturating_add(weight);
+        node.range_count += 1;
         partition_ranges[partition_idx].push(range);
         part_heap.push(node);
     }
@@ -373,6 +435,11 @@ impl RegionScanExec {
         self.is_partition_set
     }
 
+    /// Returns the number of distinct SST files scanned by this scanner.
+    pub fn num_sst_files(&self) -> usize {
+        self.scanner.lock().unwrap().properties().num_sst_files()
+    }
+
     pub fn request(&self) -> &ScanRequest {
         &self.request
     }
@@ -405,6 +472,80 @@ impl RegionScanExec {
     pub fn scanner_type(&self) -> String {
         let scanner = self.scanner.lock().unwrap();
         scanner.name().to_string()
+    }
+
+    /// Returns the internal concurrency target configured on the underlying scanner.
+    pub fn scanner_target_partitions(&self) -> usize {
+        self.scanner
+            .lock()
+            .unwrap()
+            .properties()
+            .target_partitions()
+    }
+
+    /// Returns true if static scanner statistics prove this scan produces 0 rows.
+    pub fn is_proven_empty(&self) -> bool {
+        if self.has_pushed_dyn_filters() {
+            return false;
+        }
+        let scanner = self.scanner.lock().unwrap();
+        let rows = scanner.properties().exact_num_rows().or_else(|| {
+            (self.append_mode
+                && scanner.properties().total_rows_is_exact()
+                && !scanner.has_predicate_without_region())
+            .then_some(self.total_rows)
+        });
+        rows == Some(0)
+    }
+
+    /// Updates partition ranges while decoupling DataFusion's output partition count
+    /// (`partitions.len().max(1)`) from the scanner's internal concurrency budget
+    /// (`scanner_target_partitions`).
+    pub fn with_adaptive_partitions(
+        &self,
+        partitions: Vec<Vec<PartitionRange>>,
+        scanner_target_partitions: usize,
+    ) -> Result<Self, BoxedError> {
+        if self.is_partition_set {
+            warn!("Setting partition ranges more than once for RegionScanExec");
+        }
+
+        let output_partitions = partitions.len().max(1);
+        let scanner_target_partitions = scanner_target_partitions.max(output_partitions);
+
+        let mut properties = self.properties.as_ref().clone();
+        let new_partitioning = match properties.partitioning {
+            Partitioning::Hash(ref columns, _) => {
+                Partitioning::Hash(columns.clone(), output_partitions)
+            }
+            _ => Partitioning::UnknownPartitioning(output_partitions),
+        };
+        properties.partitioning = new_partitioning;
+
+        {
+            let mut scanner = self.scanner.lock().unwrap();
+            scanner.prepare(
+                PrepareRequest::default()
+                    .with_ranges(partitions)
+                    .with_target_partitions(scanner_target_partitions),
+            )?;
+        }
+
+        Ok(Self {
+            scanner: self.scanner.clone(),
+            arrow_schema: self.arrow_schema.clone(),
+            output_ordering: self.output_ordering.clone(),
+            metric: self.metric.clone(),
+            properties: Arc::new(properties),
+            append_mode: self.append_mode,
+            total_rows: self.total_rows,
+            is_partition_set: true,
+            distribution: self.distribution,
+            explain_verbose: self.explain_verbose,
+            query_memory_tracker: self.query_memory_tracker.clone(),
+            pushed_dyn_filters: self.pushed_dyn_filters.clone(),
+            request: self.request.clone(),
+        })
     }
 
     /// Update the partition ranges of underlying scanner.
@@ -1616,6 +1757,7 @@ mod test {
                 ),
                 num_rows,
                 identifier: identifier + 1,
+                num_rows_unknown: false,
             })
             .collect();
         let assigned = assign_partition_ranges(ranges.clone(), 2);
@@ -1650,7 +1792,7 @@ mod test {
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>(),
-            vec![vec![4], vec![1], vec![2], vec![], vec![3]]
+            vec![vec![4], vec![2], vec![3], vec![1], vec![]]
         );
         let mut assigned_identifiers = assigned
             .iter()
@@ -1660,7 +1802,82 @@ mod test {
         assigned_identifiers.sort_unstable();
         assert_eq!(assigned_identifiers, vec![1, 2, 3, 4]);
 
+        // Zero-row and unknown-row ranges with R == P must fill all P partitions (`[1, 1, 1, 1]`).
+        for unknown in [false, true] {
+            let zero_ranges: Vec<_> = (0..4)
+                .map(|id| PartitionRange {
+                    start: common_time::Timestamp::new_second(id as i64),
+                    end: common_time::Timestamp::new_second(id as i64 + 1),
+                    num_rows: 0,
+                    identifier: id,
+                    num_rows_unknown: unknown,
+                })
+                .collect();
+            let assigned = assign_partition_ranges(zero_ranges, 4);
+            assert_eq!(
+                assigned.iter().map(Vec::len).collect::<Vec<_>>(),
+                vec![1, 1, 1, 1],
+                "unknown={unknown} must produce 0 empty partitions"
+            );
+        }
+
         assert_eq!(assign_partition_ranges(vec![], 5), vec![vec![]; 5]);
+    }
+
+    #[test]
+    fn test_mixed_unknown_range_preserves_known_subtotal_weight() {
+        let ranges = vec![
+            PartitionRange {
+                start: common_time::Timestamp::new_second(0),
+                end: common_time::Timestamp::new_second(10),
+                num_rows: 8_192,
+                identifier: 0,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(10),
+                end: common_time::Timestamp::new_second(20),
+                num_rows: 1_000_000,
+                identifier: 1,
+                num_rows_unknown: true,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(20),
+                end: common_time::Timestamp::new_second(30),
+                num_rows: 8_192,
+                identifier: 2,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(30),
+                end: common_time::Timestamp::new_second(40),
+                num_rows: 1_000_000,
+                identifier: 3,
+                num_rows_unknown: true,
+            },
+        ];
+
+        let fallback = unknown_partition_range_weight(&ranges, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION);
+        assert_eq!(fallback, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION);
+        assert_eq!(
+            effective_partition_range_weight(&ranges[1], fallback),
+            1_000_000
+        );
+        assert_eq!(
+            effective_partition_range_weight(&ranges[0], fallback),
+            8_192
+        );
+
+        let assigned = assign_partition_ranges(ranges, 2);
+        let big_per_partition: Vec<usize> = assigned
+            .iter()
+            .map(|p| p.iter().filter(|r| r.num_rows == 1_000_000).count())
+            .collect();
+        assert_eq!(
+            big_per_partition,
+            vec![1, 1],
+            "two 1M-row mixed unknown ranges must be placed in separate partitions: {assigned:?}"
+        );
     }
 
     #[test]

@@ -483,7 +483,10 @@ impl Pruner {
         pre_filter_mode: PreFilterMode,
         partition_metrics: Option<PartitionMetrics>,
     ) {
-        // Fast path: checks cache
+        // Fast path: skip already manifest-pruned files and cached builders.
+        if self.inner.manifest_pruned_files[file_index].load(Ordering::Relaxed) {
+            return;
+        }
         {
             let entry = self.inner.file_entries[file_index].lock().unwrap();
             if entry.builder.is_some() {
@@ -582,7 +585,7 @@ impl Pruner {
                 partition_metrics,
             } = request;
 
-            // Check if already cached or in-progress
+            // Check if already cached or already fully skipped (for background prefetch)
             {
                 let entry = inner.file_entries[file_index].lock().unwrap();
                 if let Some(builder) = &entry.builder {
@@ -591,6 +594,9 @@ impl Pruner {
                         let _ = response_tx.send(Ok(builder.clone()));
                     }
                     worker_cache_hit += 1;
+                    continue;
+                }
+                if response_tx.is_none() && entry.remaining_ranges == 0 {
                     continue;
                 }
             }
@@ -627,18 +633,19 @@ impl Pruner {
                 Ok(builder) => {
                     let arc_builder = Arc::new(builder);
                     let is_background = response_tx.is_none();
+                    let is_manifest_pruned =
+                        inner.manifest_pruned_files[file_index].load(Ordering::Relaxed);
 
                     // Cache only if the file still has remaining ranges. If
                     // remaining_ranges == 0, a concurrent `skip_file_range` already consumed
                     // all ranges and may have cleared a previously cached builder. Retaining
                     // mode only preserves builders that were cached before the count reached 0.
                     // Skip caching manifest-pruned empty builders; the cache flag is enough.
-                    let did_cache =
-                        if inner.manifest_pruned_files[file_index].load(Ordering::Relaxed) {
-                            false
-                        } else {
-                            cache_builder_if_needed(&mut entry, &arc_builder, &mut metrics)
-                        };
+                    let did_cache = if is_manifest_pruned {
+                        false
+                    } else {
+                        cache_builder_if_needed(&mut entry, &arc_builder, &mut metrics)
+                    };
 
                     // Notify all waiters
                     for waiter in entry.waiters.drain(..) {
@@ -657,27 +664,32 @@ impl Pruner {
                         metrics
                     );
 
-                    // Merge metrics if this is a foreground request, or if the builder
-                    // was cached. Skip stale per-file metrics
-                    // for background requests that completed after the file was already
-                    // fully skipped.
-                    if (!is_background || did_cache)
+                    // Merge metrics if this is a foreground request, if the builder was
+                    // cached, or if this background request won the manifest-prune CAS
+                    // (manifest-pruned empty builders are not cached, so subsequent
+                    // foreground skips will not recount `files_manifest_pruned`). Skip
+                    // stale per-file metrics for background requests that completed after
+                    // the file was already fully skipped.
+                    let won_manifest_prune =
+                        is_manifest_pruned && metrics.filter_metrics.files_manifest_pruned > 0;
+                    if (!is_background || did_cache || won_manifest_prune)
                         && let Some(part_metrics) = &partition_metrics
                     {
-                        let per_file_metrics = if part_metrics.explain_verbose() {
-                            let file_id = file.file_id();
-                            let mut map = HashMap::new();
-                            map.insert(
-                                file_id,
-                                FileScanMetrics {
-                                    build_part_cost: metrics.build_cost,
-                                    ..Default::default()
-                                },
-                            );
-                            Some(map)
-                        } else {
-                            None
-                        };
+                        let per_file_metrics =
+                            if part_metrics.explain_verbose() && !is_manifest_pruned {
+                                let file_id = file.file_id();
+                                let mut map = HashMap::new();
+                                map.insert(
+                                    file_id,
+                                    FileScanMetrics {
+                                        build_part_cost: metrics.build_cost,
+                                        ..Default::default()
+                                    },
+                                );
+                                Some(map)
+                            } else {
+                                None
+                            };
                         part_metrics.merge_reader_metrics(&metrics, per_file_metrics.as_ref());
                     }
                 }
@@ -825,6 +837,7 @@ mod tests {
             end: Timestamp::new_millisecond(1001),
             num_rows: 1024,
             identifier: file_index,
+            num_rows_unknown: false,
         }
     }
 
@@ -1179,5 +1192,48 @@ mod tests {
         pruner.add_partition_ranges(&ranges);
         assert!(!pruner.inner.try_mark_manifest_pruned(0, &mut metrics));
         assert_eq!(pruner.inner.manifest_check_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn background_prefetch_manifest_pruned_records_metric() {
+        let predicate_exprs: Vec<Expr> =
+            vec![col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(10_000), None)))];
+        let (_env, pruner) = make_test_pruner_with_predicate(1, 1, &predicate_exprs).await;
+
+        let ranges = pruner.inner.stream_ctx.partition_ranges();
+        pruner.add_partition_ranges(&ranges);
+        let partition_pruner = Arc::new(PartitionPruner::new(pruner.clone(), &ranges));
+        let partition_metrics = make_partition_metrics();
+
+        // Trigger background prefetch for file 0 and wait for the worker to mark it manifest-pruned.
+        pruner.get_file_builder_background(
+            0,
+            PreFilterMode::SkipFields,
+            Some(partition_metrics.clone()),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !pruner.test_is_manifest_pruned(0) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background worker should mark file 0 manifest-pruned");
+
+        // Foreground skip observes the manifest-pruned flag set by the background worker.
+        let index = RowGroupIndex {
+            index: 0,
+            row_group_index: 0,
+        };
+        assert!(partition_pruner.try_skip_manifest_pruned_file_range(index, &partition_metrics));
+        assert_eq!(pruner.test_remaining_ranges(0), 0);
+
+        // Ensure the background worker's post-CAS metric merge is visible before checking.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !format!("{partition_metrics:?}").contains("\"files_manifest_pruned\":1") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background manifest-pruned metric must be merged into partition_metrics");
     }
 }

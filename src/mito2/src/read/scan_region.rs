@@ -1943,7 +1943,8 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_exact_num_rows(self.exact_num_rows);
+            .with_exact_num_rows(self.exact_num_rows)
+            .with_num_sst_files(self.num_files());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }

@@ -128,7 +128,13 @@ impl WindowedSortPhysicalRule {
                         new_input,
                     )?;
 
-                    if !preserve_partitioning {
+                    if !preserve_partitioning
+                        && windowed_sort_exec
+                            .properties()
+                            .output_partitioning()
+                            .partition_count()
+                            > 1
+                    {
                         let order_preserving_merge = SortPreservingMergeExec::new(
                             sort_exec.expr().clone(),
                             Arc::new(windowed_sort_exec),
