@@ -65,4 +65,17 @@ SELECT ts, k, count(DISTINCT 1) RANGE '4ms' FROM count_distinct_literal ALIGN '4
 
 SELECT ts, k, count(DISTINCT *) RANGE '4ms' FROM count_distinct_literal ALIGN '4ms' BY (k) ORDER BY k, ts;
 
+-- A view stores its plan before analysis.
+CREATE VIEW count_distinct_star_view AS SELECT k, count(DISTINCT *) AS c FROM count_distinct_literal GROUP BY k;
+
+SELECT * FROM count_distinct_star_view ORDER BY k;
+
+CREATE VIEW count_distinct_one_view AS SELECT count(DISTINCT 1) AS c FROM count_distinct_literal;
+
+SELECT * FROM count_distinct_one_view;
+
+DROP VIEW count_distinct_star_view;
+
+DROP VIEW count_distinct_one_view;
+
 DROP TABLE count_distinct_literal;

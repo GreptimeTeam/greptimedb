@@ -22,7 +22,6 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeVisitor,
 };
 use datafusion_common::{Column, Result as DataFusionResult, ScalarValue, TableReference};
-use datafusion_expr::expr::{AggregateFunction, WindowFunction};
 use datafusion_expr::planner::{ExprPlanner, PlannerResult, RawAggregateExpr, RawWindowExpr};
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
 use datafusion_expr::{AggregateUDF, Expr, LogicalPlan, WindowFunctionDefinition, col, lit};
@@ -51,13 +50,28 @@ impl AnalyzerRule for CountWildcardToTimeIndexRule {
         plan: LogicalPlan,
         _config: &datafusion::config::ConfigOptions,
     ) -> DataFusionResult<LogicalPlan> {
-        plan.transform_down_with_subqueries(&Self::analyze_internal)
+        plan.transform_down_with_subqueries(|plan| Self::rewrite(plan, Self::is_count_star))
             .data()
     }
 }
 
 impl CountWildcardToTimeIndexRule {
-    fn analyze_internal(plan: LogicalPlan) -> DataFusionResult<Transformed<LogicalPlan>> {
+    /// Resolves every `count(DISTINCT *)` marked by [`CountDistinctWildcardPlanner`].
+    /// SQL planning calls this before returning the plan: `CREATE VIEW` encodes the plan
+    /// to substrait before analysis, and the encoding keeps only the function name.
+    pub fn resolve_count_distinct_wildcard(plan: LogicalPlan) -> DataFusionResult<LogicalPlan> {
+        plan.transform_down_with_subqueries(|plan| {
+            Self::rewrite(plan, |func, _, _| {
+                func.aliases().iter().any(|a| a == COUNT_DISTINCT_WILDCARD)
+            })
+        })
+        .data()
+    }
+
+    fn rewrite(
+        plan: LogicalPlan,
+        is_target: fn(&AggregateUDF, &[Expr], bool) -> bool,
+    ) -> DataFusionResult<Transformed<LogicalPlan>> {
         let name_preserver = NamePreserver::new(&plan);
         let (time_index, counts_filtered_rows) = Self::try_find_time_index_col(&plan);
         let new_arg = if let Some(time_index) = time_index {
@@ -74,14 +88,20 @@ impl CountWildcardToTimeIndexRule {
             let original_name = name_preserver.save(&expr);
             let transformed_expr = expr.transform_up(|expr| match expr {
                 Expr::WindowFunction(mut window_function)
-                    if Self::is_count_star_window_aggregate(&window_function) =>
+                    if matches!(&window_function.fun,
+                        WindowFunctionDefinition::AggregateUDF(udaf)
+                            if is_target(udaf, &window_function.params.args, window_function.params.distinct)) =>
                 {
                     window_function.fun = WindowFunctionDefinition::AggregateUDF(count_udaf());
                     window_function.params.args.clone_from(&new_arg);
                     Ok(Transformed::yes(Expr::WindowFunction(window_function)))
                 }
                 Expr::AggregateFunction(mut aggregate_function)
-                    if Self::is_count_star_aggregate(&aggregate_function) =>
+                    if is_target(
+                        &aggregate_function.func,
+                        &aggregate_function.params.args,
+                        aggregate_function.params.distinct,
+                    ) =>
                 {
                     // `count(DISTINCT *)` counts distinct time index values.
                     let arg = if aggregate_function.params.distinct {
@@ -142,15 +162,12 @@ impl CountWildcardToTimeIndexRule {
 /// Utility functions from the original rule.
 impl CountWildcardToTimeIndexRule {
     /// `count(1)` counts the same rows as `count(*)`, but `count(DISTINCT 1)` is at
-    /// most 1, so a distinct count only matches a `count(DISTINCT *)` planned by
-    /// [`CountDistinctWildcardPlanner`].
+    /// most 1. A `count(DISTINCT *)` planned from SQL is resolved earlier by
+    /// [`Self::resolve_count_distinct_wildcard`].
     #[expect(deprecated)]
     fn is_count_star(func: &AggregateUDF, args: &[Expr], distinct: bool) -> bool {
         if func.name() != "count" {
             return false;
-        }
-        if func.aliases().iter().any(|a| a == COUNT_DISTINCT_WILDCARD) {
-            return true;
         }
         match args {
             [] => true,
@@ -159,28 +176,16 @@ impl CountWildcardToTimeIndexRule {
             _ => false,
         }
     }
-
-    fn is_count_star_aggregate(aggregate_function: &AggregateFunction) -> bool {
-        let params = &aggregate_function.params;
-        Self::is_count_star(&aggregate_function.func, &params.args, params.distinct)
-    }
-
-    fn is_count_star_window_aggregate(window_function: &WindowFunction) -> bool {
-        let params = &window_function.params;
-        matches!(&window_function.fun,
-            WindowFunctionDefinition::AggregateUDF(udaf)
-                if Self::is_count_star(udaf, &params.args, params.distinct))
-    }
 }
 
-/// Alias of the `count` UDAF in a `count(DISTINCT *)`. An alias changes neither the
-/// function's name nor its behavior, so the expression keeps the name and result
-/// DataFusion gives it while comparing unequal to a `count(DISTINCT 1)`.
+/// Alias of the `count` UDAF in a planned `count(DISTINCT *)`. The alias keeps the
+/// function and column names, but the expression compares unequal to a
+/// `count(DISTINCT 1)` written by the user.
 const COUNT_DISTINCT_WILDCARD: &str = "__greptime_count_distinct_wildcard";
 
 /// Plans `count(DISTINCT *)` as DataFusion does, but calls `count` through an alias so
 /// that [`CountWildcardToTimeIndexRule`] can tell it from a `count(DISTINCT 1)` written
-/// by the user. The rule swaps the plain `count` back in.
+/// by the user.
 #[derive(Debug)]
 pub struct CountDistinctWildcardPlanner;
 
@@ -333,6 +338,7 @@ mod test {
     use datafusion::functions_aggregate::min_max::max;
     use datafusion_common::{Column, TableReference};
     use datafusion_expr::LogicalPlanBuilder;
+    use datafusion_expr::expr::{AggregateFunction, WindowFunction};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema, SchemaBuilder};
     use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
@@ -574,25 +580,23 @@ mod test {
                 .unwrap()
         };
         for input in [source_plan("source"), filtered_source()] {
-            let distinct_star = CountWildcardToTimeIndexRule
-                .analyze(count_distinct_star(input), &config)
-                .unwrap();
-            assert_count_argument_column(&distinct_star, "source", "ts");
-        }
-        let multi_input_distinct_star = CountWildcardToTimeIndexRule
-            .analyze(
-                count_distinct_star(
-                    LogicalPlanBuilder::from(source_plan("left"))
-                        .cross_join(source_plan("right"))
-                        .unwrap()
-                        .build()
-                        .unwrap(),
-                ),
-                &config,
+            let distinct_star = CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(
+                count_distinct_star(input),
             )
             .unwrap();
+            assert_count_argument_column(&distinct_star, "source", "ts");
+        }
+        let multi_input_distinct_star =
+            CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(count_distinct_star(
+                LogicalPlanBuilder::from(source_plan("left"))
+                    .cross_join(source_plan("right"))
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            ))
+            .unwrap();
         assert_count_argument_literal_one(&multi_input_distinct_star);
-        // The alias must not outlive the analyzer.
+        // The alias must not outlive SQL planning.
         assert_eq!(
             count_aggregate(&multi_input_distinct_star).func.as_ref(),
             count_udaf().as_ref()
