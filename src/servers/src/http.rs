@@ -848,6 +848,7 @@ impl HttpServerBuilder {
             &format!("/{HTTP_API_VERSION}/elasticsearch/"),
             Router::new()
                 .route("/", routing::get(elasticsearch::handle_get_version))
+                .route_layer(middleware::from_fn(authorize::bind_schema_scope))
                 .with_state(log_state.clone()),
         );
 
@@ -897,6 +898,20 @@ impl HttpServerBuilder {
     }
 
     pub fn with_extra_router(self, router: Router) -> Self {
+        let router = if router.has_routes() {
+            router.route_layer(middleware::from_fn(authorize::bind_schema_scope))
+        } else {
+            router
+        };
+        Self {
+            router: self.router.merge(router),
+            ..self
+        }
+    }
+
+    /// Merges a catalog-scoped router that requires authentication (when enabled)
+    /// without binding or authorizing a single default schema.
+    pub fn with_catalog_router(self, router: Router) -> Self {
         Self {
             router: self.router.merge(router),
             ..self
@@ -1237,6 +1252,7 @@ impl HttpServer {
                 BatchingProtocol::Loki,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
@@ -1280,6 +1296,7 @@ impl HttpServer {
                 BatchingProtocol::Splunk,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
@@ -1367,6 +1384,7 @@ impl HttpServer {
                 BatchingProtocol::Elasticsearch,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
@@ -1402,6 +1420,7 @@ impl HttpServer {
                 BatchingProtocol::Logs,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
@@ -1437,6 +1456,7 @@ impl HttpServer {
                 BatchingProtocol::Logs,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_state)
     }
 
@@ -1477,7 +1497,9 @@ impl HttpServer {
             )
             .route(
                 "/promql",
-                routing::get(handler::promql).post(handler::promql),
+                routing::get(handler::promql)
+                    .post(handler::promql)
+                    .route_layer(middleware::from_fn(authorize::bind_schema_scope)),
             )
             .route(
                 "/sql/analyze/stream",
@@ -1489,6 +1511,7 @@ impl HttpServer {
     fn route_logs<S>(log_handler: LogQueryHandlerRef) -> Router<S> {
         Router::new()
             .route("/logs", routing::get(logs::logs).post(logs::logs))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(log_handler)
     }
 
@@ -1538,6 +1561,7 @@ impl HttpServer {
         Router::new()
             .route("/read", routing::post(prom_store::remote_read))
             .route("/write", write)
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(state)
     }
 
@@ -1562,6 +1586,7 @@ impl HttpServer {
                 BatchingProtocol::Influxdb,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(influxdb_handler)
     }
 
@@ -1572,6 +1597,7 @@ impl HttpServer {
                 BatchingProtocol::Opentsdb,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(opentsdb_handler)
     }
 
@@ -1596,6 +1622,7 @@ impl HttpServer {
                 BatchingProtocol::Otlp,
                 set_http_write_batching,
             ))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(OtlpState {
                 with_metric_engine,
                 handler: otlp_handler,
@@ -1644,6 +1671,7 @@ impl HttpServer {
                 "/api/v3/traces/{trace_id}",
                 routing::get(jaeger::v3::handle_get_trace),
             )
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
             .with_state(handler)
     }
 

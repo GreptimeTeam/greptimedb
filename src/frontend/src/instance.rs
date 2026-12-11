@@ -782,8 +782,7 @@ impl Instance {
         stmt: &Statement,
         query_ctx: &QueryContextRef,
     ) -> Result<QueryContextRef> {
-        self.check_unselected_mysql_database(stmt, query_ctx)
-            .await?;
+        self.check_unselected_database(stmt, query_ctx).await?;
         self.plugins
             .get::<PermissionCheckerRef>()
             .as_ref()
@@ -999,6 +998,7 @@ impl Instance {
 
     #[tracing::instrument(skip_all, name = "SqlQueryHandler::do_query")]
     async fn do_query_inner(&self, query: &str, query_ctx: QueryContextRef) -> Vec<Result<Output>> {
+        let allow_default_fallback = query_ctx.take_allow_default_schema_fallback();
         if self.is_suspended() {
             return vec![error::SuspendedSnafu {}.fail()];
         }
@@ -1019,9 +1019,18 @@ impl Instance {
             Err(e) => return vec![Err(e)],
         };
 
-        match parse_stmt(query.as_ref(), query_ctx.sql_dialect())
-            .and_then(|stmts| query_interceptor.post_parsing(stmts, query_ctx.clone()))
+        let stmts = match parse_stmt(query.as_ref(), query_ctx.sql_dialect()) {
+            Ok(stmts) => stmts,
+            Err(e) => return vec![Err(e)],
+        };
+        if let Err(e) = self
+            .maybe_bind_default_schema(&stmts, allow_default_fallback, &query_ctx)
+            .await
         {
+            return vec![Err(e)];
+        }
+
+        match query_interceptor.post_parsing(stmts, query_ctx.clone()) {
             Ok(stmts) => {
                 if stmts.is_empty() {
                     return vec![
@@ -1085,9 +1094,12 @@ impl Instance {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         if let Some(stmt) = &stmt {
-            self.check_unselected_mysql_database(stmt, &query_ctx)
-                .await?;
-        } else if query_ctx.channel() == Channel::Mysql && query_ctx.current_schema().is_empty() {
+            self.check_unselected_database(stmt, &query_ctx).await?;
+        } else if matches!(
+            query_ctx.channel(),
+            Channel::Mysql | Channel::HttpSql | Channel::Grpc
+        ) && query_ctx.current_schema().is_empty()
+        {
             return Err(BoxedError::new(
                 session::SessionError::NoDatabaseSelected {},
             ))
@@ -1227,8 +1239,7 @@ impl Instance {
         query_ctx: QueryContextRef,
     ) -> Result<Option<DescribeResult>> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
-        self.check_unselected_mysql_database(&stmt, &query_ctx)
-            .await?;
+        self.check_unselected_database(&stmt, &query_ctx).await?;
 
         let query_interceptor_opt = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
         let query_interceptor = query_interceptor_opt.as_ref();
@@ -1303,7 +1314,7 @@ impl Instance {
         }
     }
 
-    async fn is_valid_schema_inner(&self, catalog: &str, schema: &str) -> Result<bool> {
+    pub(crate) async fn is_valid_schema_inner(&self, catalog: &str, schema: &str) -> Result<bool> {
         self.catalog_manager
             .schema_exists(catalog, schema, None)
             .await
@@ -5968,7 +5979,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mysql_without_selected_database() -> TestResult<()> {
+    async fn test_unselected_database_across_mysql_http_and_grpc_channels() -> TestResult<()> {
         let plugins = Plugins::new();
         plugins.insert::<auth::UserProviderRef>(Arc::new(auth::tests::MockUserProvider::default()));
         let instance = test_instance_with_plugins(
@@ -5977,124 +5988,129 @@ mod tests {
             plugins,
         )
         .await?;
-        let ctx = Arc::new(QueryContext::with_channel("greptime", "", Channel::Mysql));
-        for sql in [
-            "SELECT * FROM source",
-            "INSERT INTO source VALUES (1, 0)",
-            "CREATE TABLE t (ts TIMESTAMP TIME INDEX)",
-            "SHOW TABLES",
-            "TRUNCATE TABLE source",
-            "SHOW CREATE TABLE source",
-            "COPY source TO '/tmp/out'",
-            "SELECT flush_table('public.source')",
-        ] {
-            let result = instance.do_query_inner(sql, ctx.clone()).await.remove(0);
-            let error = match result {
-                Err(error) => Err::<(), _>(BoxedError::new(error))
-                    .context(servers::error::ExecuteQuerySnafu)
-                    .unwrap_err(),
-                Ok(output) => {
-                    let OutputData::Stream(stream) = output.data else {
-                        panic!("Expected a query stream: {sql}");
-                    };
-                    common_recordbatch::util::collect(stream)
-                        .await
-                        .context(servers::error::CollectRecordbatchSnafu)
-                        .unwrap_err()
-                }
-            };
-            let (kind, message) = servers::mysql::writer::handle_err(error, ctx.clone());
-            assert_eq!(1046, kind as u16, "{sql}: {message}");
-            assert!(message.contains("No database selected"), "{message}");
-        }
-        let output = instance
-            .do_query_inner(
-                "SELECT 1, DATABASE() IS NULL AS no_database, SCHEMA() IS NULL AS no_schema",
-                ctx.clone(),
-            )
-            .await
-            .remove(0)
-            .unwrap();
-        assert_eq!(2, output.data.pretty_print().await.matches("true").count());
-        for sql in [
-            "SELECT * FROM denied.source",
-            "SHOW TABLES FROM denied",
-            "USE denied",
-        ] {
-            let error = instance
-                .do_query_inner(sql, ctx.clone())
+        for channel in [Channel::Mysql, Channel::HttpSql, Channel::Grpc] {
+            let ctx = Arc::new(QueryContext::with_channel("greptime", "", channel));
+            for sql in [
+                "SELECT * FROM source",
+                "INSERT INTO source VALUES (1, 0)",
+                "CREATE TABLE t (ts TIMESTAMP TIME INDEX)",
+                "SHOW TABLES",
+                "TRUNCATE TABLE source",
+                "SHOW CREATE TABLE source",
+                "COPY source TO '/tmp/out'",
+                "SELECT flush_table('public.source')",
+            ] {
+                let result = instance.do_query_inner(sql, ctx.clone()).await.remove(0);
+                let error = match result {
+                    Err(error) => Err::<(), _>(BoxedError::new(error))
+                        .context(servers::error::ExecuteQuerySnafu)
+                        .unwrap_err(),
+                    Ok(output) => {
+                        let OutputData::Stream(stream) = output.data else {
+                            panic!("Expected a query stream: {sql}");
+                        };
+                        common_recordbatch::util::collect(stream)
+                            .await
+                            .context(servers::error::CollectRecordbatchSnafu)
+                            .unwrap_err()
+                    }
+                };
+                let (kind, message) = servers::mysql::writer::handle_err(error, ctx.clone());
+                assert_eq!(1046, kind as u16, "{channel:?} {sql}: {message}");
+                assert!(
+                    message.contains("No database selected"),
+                    "{channel:?} {message}"
+                );
+            }
+            let output = instance
+                .do_query_inner(
+                    "SELECT 1, DATABASE() IS NULL AS no_database, SCHEMA() IS NULL AS no_schema",
+                    ctx.clone(),
+                )
                 .await
                 .remove(0)
-                .unwrap_err();
-            assert_eq!(
-                StatusCode::AccessDenied,
-                error.status_code(),
-                "{sql}: {error}"
-            );
-            assert!(ctx.current_schema().is_empty());
-        }
-        for sql in [
-            "SELECT * FROM public.source",
-            "SHOW TABLES FROM public",
-            "SET time_zone = '+00:00'",
-        ] {
-            assert!(
-                instance
+                .unwrap();
+            assert_eq!(2, output.data.pretty_print().await.matches("true").count());
+            for sql in [
+                "SELECT * FROM denied.source",
+                "SHOW TABLES FROM denied",
+                "USE denied",
+            ] {
+                let error = instance
                     .do_query_inner(sql, ctx.clone())
                     .await
                     .remove(0)
-                    .is_ok(),
-                "{sql}"
-            );
+                    .unwrap_err();
+                assert_eq!(
+                    StatusCode::AccessDenied,
+                    error.status_code(),
+                    "{channel:?} {sql}: {error}"
+                );
+                assert!(ctx.current_schema().is_empty());
+            }
+            for sql in [
+                "SELECT * FROM public.source",
+                "SHOW TABLES FROM public",
+                "SET time_zone = '+00:00'",
+            ] {
+                assert!(
+                    instance
+                        .do_query_inner(sql, ctx.clone())
+                        .await
+                        .remove(0)
+                        .is_ok(),
+                    "{channel:?} {sql}"
+                );
+            }
+            let plan = instance
+                .do_describe_inner(parse_one_sql("SELECT * FROM public.source"), ctx.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .logical_plan;
+            instance
+                .do_exec_plan_inner(
+                    plan.clone(),
+                    Some(parse_one_sql("SELECT * FROM public.source")),
+                    ctx.clone(),
+                )
+                .await
+                .unwrap();
+            let error = instance
+                .do_describe_inner(parse_one_sql("SELECT * FROM denied.source"), ctx.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::AccessDenied, error.status_code());
+            assert!(ctx.current_schema().is_empty());
+            let error = instance
+                .do_exec_plan_inner(plan.clone(), None, ctx.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::DatabaseNotFound, error.status_code());
+            let current_user = ctx.current_user();
+            ctx.set_current_user(Arc::new(AdminUserInfo));
+            let error = instance
+                .do_exec_plan_inner(
+                    plan,
+                    Some(parse_one_sql("SELECT * FROM public.source")),
+                    ctx.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::AccessDenied, error.status_code());
+            ctx.set_current_user(current_user);
+            instance
+                .do_query_inner("USE public", ctx.clone())
+                .await
+                .remove(0)
+                .unwrap();
+            assert_eq!("public", ctx.current_schema());
+            instance
+                .do_query_inner("SELECT * FROM source", ctx)
+                .await
+                .remove(0)
+                .unwrap();
         }
-        let plan = instance
-            .do_describe_inner(parse_one_sql("SELECT * FROM public.source"), ctx.clone())
-            .await
-            .unwrap()
-            .unwrap()
-            .logical_plan;
-        instance
-            .do_exec_plan_inner(
-                plan.clone(),
-                Some(parse_one_sql("SELECT * FROM public.source")),
-                ctx.clone(),
-            )
-            .await
-            .unwrap();
-        let error = instance
-            .do_describe_inner(parse_one_sql("SELECT * FROM denied.source"), ctx.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(StatusCode::AccessDenied, error.status_code());
-        assert!(ctx.current_schema().is_empty());
-        let error = instance
-            .do_exec_plan_inner(plan.clone(), None, ctx.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(StatusCode::DatabaseNotFound, error.status_code());
-        let current_user = ctx.current_user();
-        ctx.set_current_user(Arc::new(AdminUserInfo));
-        let error = instance
-            .do_exec_plan_inner(
-                plan,
-                Some(parse_one_sql("SELECT * FROM public.source")),
-                ctx.clone(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(StatusCode::AccessDenied, error.status_code());
-        ctx.set_current_user(current_user);
-        instance
-            .do_query_inner("USE public", ctx.clone())
-            .await
-            .remove(0)
-            .unwrap();
-        assert_eq!("public", ctx.current_schema());
-        instance
-            .do_query_inner("SELECT * FROM source", ctx)
-            .await
-            .remove(0)
-            .unwrap();
         Ok(())
     }
 
@@ -8246,6 +8262,7 @@ mod tests {
 
     struct CountingCatalogManager {
         inner: Arc<catalog::memory::MemoryCatalogManager>,
+        schema_exists_calls: atomic::AtomicUsize,
         table_calls: atomic::AtomicUsize,
         table_id_calls: atomic::AtomicUsize,
         table_info_by_id_calls: atomic::AtomicUsize,
@@ -8255,6 +8272,7 @@ mod tests {
         fn new(inner: Arc<catalog::memory::MemoryCatalogManager>) -> Self {
             Self {
                 inner,
+                schema_exists_calls: atomic::AtomicUsize::new(0),
                 table_calls: atomic::AtomicUsize::new(0),
                 table_id_calls: atomic::AtomicUsize::new(0),
                 table_info_by_id_calls: atomic::AtomicUsize::new(0),
@@ -8262,10 +8280,15 @@ mod tests {
         }
 
         fn reset_counts(&self) {
+            self.schema_exists_calls.store(0, atomic::Ordering::Relaxed);
             self.table_calls.store(0, atomic::Ordering::Relaxed);
             self.table_id_calls.store(0, atomic::Ordering::Relaxed);
             self.table_info_by_id_calls
                 .store(0, atomic::Ordering::Relaxed);
+        }
+
+        fn schema_exists_calls(&self) -> usize {
+            self.schema_exists_calls.load(atomic::Ordering::Relaxed)
         }
 
         fn table_calls(&self) -> usize {
@@ -8322,6 +8345,8 @@ mod tests {
             schema: &str,
             query_ctx: Option<&QueryContext>,
         ) -> catalog::error::Result<bool> {
+            self.schema_exists_calls
+                .fetch_add(1, atomic::Ordering::Relaxed);
             self.inner.schema_exists(catalog, schema, query_ctx).await
         }
 
@@ -9768,6 +9793,181 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_grpc_sql_lazy_default_schema_resolution() -> TestResult<()> {
+        use api::v1::greptime_request::Request as GrpcRequest;
+        use api::v1::query_request::Query as GrpcQuery;
+        use api::v1::{GreptimeRequest, QueryRequest as ApiQueryRequest};
+        use arrow_flight::Ticket;
+        use prost::Message;
+        use servers::grpc::FlightCompression;
+        use servers::grpc::flight::FlightCraft;
+        use servers::grpc::greptime_handler::GreptimeRequestHandler;
+
+        struct RecordingPostParseInterceptor {
+            seen_schemas: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl SqlQueryInterceptor for RecordingPostParseInterceptor {
+            type Error = Error;
+
+            fn post_parsing(
+                &self,
+                statements: Vec<Statement>,
+                query_ctx: QueryContextRef,
+            ) -> Result<Vec<Statement>> {
+                self.seen_schemas
+                    .lock()
+                    .unwrap()
+                    .push(query_ctx.current_schema());
+                Ok(statements)
+            }
+        }
+
+        let interceptor = Arc::new(RecordingPostParseInterceptor {
+            seen_schemas: std::sync::Mutex::new(Vec::new()),
+        });
+        let plugins = Plugins::new();
+        plugins.insert::<SqlQueryInterceptorRef<Error>>(interceptor.clone());
+
+        let catalog =
+            catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "source")?);
+        let counting_catalog = Arc::new(CountingCatalogManager::new(catalog.clone()));
+        // Re-bind `information_schema.schemata` to the live `counting_catalog` because
+        // `MemoryCatalogManager::register_catalog_sync` downgrades a temporary `Arc` clone.
+        {
+            use catalog::system_schema::SystemSchemaProvider;
+
+            let info_backend = Arc::new(MemoryKvBackend::new());
+            let info_provider = catalog::information_schema::InformationSchemaProvider::new(
+                "greptime".to_string(),
+                Arc::downgrade(&(counting_catalog.clone() as catalog::CatalogManagerRef)),
+                Arc::new(common_meta::key::flow::FlowMetadataManager::new(
+                    info_backend.clone(),
+                )),
+                None,
+                info_backend,
+            );
+            let schemata_table = info_provider
+                .table(catalog::information_schema::SCHEMATA)
+                .unwrap();
+            catalog
+                .deregister_table_sync(catalog::DeregisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "information_schema".to_string(),
+                    table_name: catalog::information_schema::SCHEMATA.to_string(),
+                })
+                .unwrap();
+            catalog
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "information_schema".to_string(),
+                    table_name: catalog::information_schema::SCHEMATA.to_string(),
+                    table_id: schemata_table.table_info().table_id(),
+                    table: schemata_table,
+                })
+                .unwrap();
+        }
+        let instance =
+            Arc::new(test_instance_with_counting_catalog(counting_catalog.clone(), plugins).await?);
+        let grpc_handler =
+            GreptimeRequestHandler::new(instance.clone(), None, None, FlightCompression::default());
+        counting_catalog.reset_counts();
+
+        let run_flight_sql = |sql: &str| {
+            let grpc_handler = grpc_handler.clone();
+            let req = GreptimeRequest {
+                header: None,
+                request: Some(GrpcRequest::Query(ApiQueryRequest {
+                    query: Some(GrpcQuery::Sql(sql.to_string())),
+                })),
+            };
+            async move {
+                let resp = grpc_handler
+                    .do_get(tonic::Request::new(Ticket::new(req.encode_to_vec())))
+                    .await?;
+                let mut stream = resp.into_inner();
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item?);
+                }
+                Ok::<_, tonic::Status>(items)
+            }
+        };
+
+        // 1. Schema-independent statements and invalid SQL trigger 0 `schema_exists` calls.
+        run_flight_sql("SELECT 1").await.unwrap();
+        run_flight_sql("SHOW DATABASES").await.unwrap();
+        assert!(run_flight_sql("SELEC broken").await.is_err());
+        assert_eq!(0, counting_catalog.schema_exists_calls());
+        assert_eq!(vec!["", ""], *interceptor.seen_schemas.lock().unwrap());
+
+        // 2. Statements needing or observing the default schema resolve `public`
+        // BEFORE `SqlQueryInterceptor::post_parsing`.
+        run_flight_sql("SELECT DATABASE()").await.unwrap();
+        run_flight_sql("SELECT * FROM source").await.unwrap();
+        assert_eq!(2, counting_catalog.schema_exists_calls());
+        assert_eq!(
+            vec!["", "", "public", "public"],
+            *interceptor.seen_schemas.lock().unwrap()
+        );
+
+        // Verify `SELECT DATABASE()` actually returns "public" when `public` exists,
+        // and `NULL` (with `SELECT * FROM source` returning NoDatabaseSelected) when `public` is absent.
+        let ctx_with_public = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
+        ctx_with_public.set_allow_default_schema_fallback(true);
+        let output = instance
+            .do_query_inner("SELECT DATABASE()", ctx_with_public)
+            .await
+            .remove(0)
+            .unwrap();
+        assert!(output.data.pretty_print().await.contains("public"));
+
+        let missing_catalog = catalog::memory::MemoryCatalogManager::new();
+        missing_catalog.register_catalog_sync("greptime").unwrap();
+        missing_catalog
+            .register_schema_sync(catalog::RegisterSchemaRequest {
+                catalog: "greptime".to_string(),
+                schema: "information_schema".to_string(),
+            })
+            .unwrap();
+        let counting_missing = Arc::new(CountingCatalogManager::new(missing_catalog));
+        let missing_instance = Arc::new(
+            test_instance_with_counting_catalog(counting_missing.clone(), Plugins::new()).await?,
+        );
+        counting_missing.reset_counts();
+
+        let ctx_select_1 = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
+        ctx_select_1.set_allow_default_schema_fallback(true);
+        missing_instance
+            .do_query_inner("SELECT 1", ctx_select_1)
+            .await
+            .remove(0)
+            .unwrap();
+        assert_eq!(0, counting_missing.schema_exists_calls());
+
+        let ctx_db = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
+        ctx_db.set_allow_default_schema_fallback(true);
+        let db_out = missing_instance
+            .do_query_inner("SELECT DATABASE() IS NULL", ctx_db)
+            .await
+            .remove(0)
+            .unwrap();
+        assert!(db_out.data.pretty_print().await.contains("true"));
+        assert_eq!(1, counting_missing.schema_exists_calls());
+
+        let ctx_table = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
+        ctx_table.set_allow_default_schema_fallback(true);
+        let err = missing_instance
+            .do_query_inner("SELECT * FROM source", ctx_table)
+            .await
+            .remove(0)
+            .unwrap_err();
+        assert_eq!(StatusCode::DatabaseNotFound, err.status_code());
+        assert_eq!(2, counting_missing.schema_exists_calls());
         Ok(())
     }
 }

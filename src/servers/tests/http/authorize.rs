@@ -92,20 +92,63 @@ async fn check_schema_validating(header: &str) {
     let default = auth::userinfo_by_name(None);
     assert_eq!(default.username(), user_info.username());
 
-    // wrong database
+    // Stage 1 (`inner_auth`) verifies credentials only and records the requested schema
+    // without checking schema authorization yet.
     let req = mock_http_request(
         header,
         Some(&basic_auth("greptime", "greptime")),
         Some(format!("http://localhost/{version}/sql?db=wrong").as_str()),
     )
     .unwrap();
-    let result = inner_auth(mock_user_provider, req).await;
-    assert!(result.is_err());
-    let resp = result.unwrap_err();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let req = inner_auth(mock_user_provider.clone(), req).await.unwrap();
+    let ctx: &QueryContext = req.extensions().get().unwrap();
+    assert_eq!("wrong", ctx.current_schema());
+
+    // Stage 2 (`bind_schema_scope`) enforces schema authorization and returns 403 Forbidden.
+    let app = axum::Router::new()
+        .route(
+            &format!("/{version}/metrics"),
+            axum::routing::get(|| async { StatusCode::OK }),
+        )
+        .route_layer(axum::middleware::from_fn(
+            servers::http::authorize::bind_schema_scope,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            servers::http::authorize::AuthState::new(mock_user_provider),
+            servers::http::authorize::check_http_auth,
+        ));
+
+    use tower::ServiceExt;
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/{version}/metrics?db=public"))
+                .header(header, basic_auth("greptime", "greptime"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    let denied_resp = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/{version}/metrics?db=wrong"))
+                .header(header, basic_auth("greptime", "greptime"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         b"{\"code\":7005,\"error\":\"Access denied for user 'greptime' to database 'greptime-wrong'\",\"execution_time_ms\":0}",
-        axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().as_ref()
+        axum::body::to_bytes(denied_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref()
     );
 }
 
