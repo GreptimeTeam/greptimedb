@@ -270,12 +270,6 @@ impl SchedulerCtx for MockSchedulerCtx {
         &self,
         table_ids: &[TableId],
     ) -> Result<HashMap<TableId, PhysicalTableRouteValue>> {
-        // The injected error models a failing route read in general, so the batch
-        // accessor reports it as well: the scheduler may read routes through either.
-        if let Some(error) = self.get_table_route_error.lock().unwrap().take() {
-            return Err(error);
-        }
-
         let mut result = HashMap::new();
         for &table_id in table_ids {
             let route = self

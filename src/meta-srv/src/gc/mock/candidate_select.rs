@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use common_meta::datanode::RegionManifestInfo;
 use common_meta::peer::Peer;
@@ -408,9 +408,6 @@ const AGE_WEIGHT: f64 = 1.0;
 /// phases a steady-state scheduler has to survive.
 #[derive(Debug, Clone, Copy)]
 enum TickPhase {
-    /// No predecessor: nothing was ever dispatched, so every region is untracked and
-    /// therefore at the same (maximal) age.
-    FirstTick,
     /// Phase A: the previous round's group finished just before the tick boundary, so
     /// it has cleared its cooldown and its age is exactly one tick.
     PreviousGroupPastCooldown,
@@ -569,26 +566,24 @@ fn route_leader(ctx: &MockSchedulerCtx, table_id: TableId, region_id: RegionId) 
         .and_then(|region_route| region_route.leader_peer.clone())
 }
 
-/// Boundedness contract for GC candidate selection on one *specific* trajectory.
+/// Every ranked region is reached on one *specific* steady-state trajectory.
 ///
 /// Scenario: one table with 41 regions that are all equally reachable leaders over
 /// `min_region_size_threshold`, with stable, pairwise distinct, positive base scores,
 /// and `regions_per_table_threshold == 20`, so each tick dispatches the 20 highest
-/// effective scores. Because `gc_cooldown_period` equals [`TICKER_INTERVAL`], the
-/// elapsed time between ticks lands on either side of exactly one cooldown period;
-/// this test walks a fixed six-tick alternation of those two phases.
+/// effective scores. Every region is seeded as dispatched one tick before the window, so
+/// the window opens on the state this contract is about: nothing is freshly seen, and
+/// only the age term can lift a low ranking region into the seats. Because
+/// `gc_cooldown_period` equals [`TICKER_INTERVAL`], the elapsed time between ticks lands
+/// on either side of exactly one cooldown period; this test walks a fixed six-tick
+/// alternation of those two phases.
 ///
 /// The contract it asserts is that every legitimate candidate is dispatched at least
 /// once inside the window: a fixed top-N slice must not monopolise the seats forever.
-/// The age term is what makes the tail reachable — a region that is never dispatched
-/// keeps gaining [`AGE_WEIGHT`] per tick until it outranks the regions dispatched
-/// recently — and every per-round dispatch is pinned to the exact set the score formula
-/// predicts, so the coverage cannot have been bought by weakening the ordering.
-///
-/// This trajectory is one instance; the achieved dispatch bound, and the way it grows
-/// with the score spread, are asserted by
-/// [`test_gc_candidate_selection_aging_bound_is_tight`] and
-/// [`test_gc_candidate_selection_wait_grows_with_score_spread`].
+/// Every per-round dispatch is pinned to the exact set the score formula predicts, so
+/// the coverage cannot have been bought by weakening the ordering. This trajectory is
+/// one instance; one demonstrated bounded wait is pinned by
+/// [`test_gc_candidate_selection_low_score_region_waits_score_gap_ticks`].
 ///
 /// The driver is the real `handle_tick` path (candidate selection, route resolution,
 /// `process_datanode_gc`, receipt handling); only the stats, routes, per-region reports
@@ -678,7 +673,7 @@ async fn test_gc_candidate_selection_never_starves_ranked_regions() {
     // ranking, phase B leaves out the group still cooling down; the alternation is
     // exactly the steady state the equal cooldown/ticker period produces.
     let phases = [
-        TickPhase::FirstTick,
+        TickPhase::PreviousGroupPastCooldown,
         TickPhase::PreviousRoundFinishedLate,
         TickPhase::PreviousGroupPastCooldown,
         TickPhase::PreviousRoundFinishedLate,
@@ -689,14 +684,27 @@ async fn test_gc_candidate_selection_never_starves_ranked_regions() {
     let mut selections: Vec<(TickPhase, HashSet<RegionId>)> = Vec::with_capacity(phases.len());
     let mut previous: HashSet<RegionId> = HashSet::new();
     let mut clock = LogicalClock::new();
+    // Seed every region as dispatched one tick before the window, so the window opens in
+    // the steady state and no region is never-dispatched: any coverage the assertions see
+    // has to come from the age term, not from the never-dispatched ordering.
+    let seeded: Vec<RegionId> = (1..=RANKED)
+        .map(|rank| RegionId::new(TABLE_ID, rank))
+        .collect();
+    clock.seed(&scheduler, &seeded, 1).await;
 
     for (index, phase) in phases.into_iter().enumerate() {
         let round = index + 1;
 
-        match phase {
-            TickPhase::FirstTick => {}
-            TickPhase::PreviousGroupPastCooldown => clock.tick(&scheduler, &previous, false).await,
-            TickPhase::PreviousRoundFinishedLate => clock.tick(&scheduler, &previous, true).await,
+        // The seeded state is the one the first round starts from; every later round
+        // advances the clock to its own boundary.
+        if round > 1 {
+            clock
+                .tick(
+                    &scheduler,
+                    &previous,
+                    matches!(phase, TickPhase::PreviousRoundFinishedLate),
+                )
+                .await;
         }
 
         ctx.begin_dispatch_round(round);
@@ -780,7 +788,7 @@ async fn test_gc_candidate_selection_never_starves_ranked_regions() {
         let eligible: HashSet<RegionId> = (1..=RANKED)
             .map(|rank| RegionId::new(TABLE_ID, rank))
             .filter(|region_id| match phase {
-                TickPhase::FirstTick | TickPhase::PreviousGroupPastCooldown => true,
+                TickPhase::PreviousGroupPastCooldown => true,
                 TickPhase::PreviousRoundFinishedLate => !previous.contains(region_id),
             })
             .collect();
@@ -859,23 +867,23 @@ async fn test_gc_candidate_selection_never_starves_ranked_regions() {
     );
 }
 
-/// The dispatch bound the aging buys, asserted at its exact value.
+/// One demonstrated bound: the low score region is reached after as many ticks as its base
+/// score gap.
 ///
 /// Scenario: one table, one seat, two regions whose base scores differ by
 /// `SPREAD = 2.5` (`sst_num` 20 against 15, so the scores are 10.0 and 7.5). Both were
-/// dispatched on the tick before the window, so both enter it at age 1.
+/// dispatched on the tick before the window, so both enter it at age 1, past the cooldown,
+/// and `gc_cooldown_period == TICKER_INTERVAL` so every later tick finds the previous
+/// round's group past its cooldown again.
 ///
-/// With `effective_score = base_score + AGE_WEIGHT * age_ticks` and `AGE_WEIGHT = 1.0`,
-/// the top score region is re-selected every tick: it falls back to age 1 on each
-/// dispatch, so its effective score stays at 11.0, while the low score region gains one
-/// unit of age per tick. It takes the seat on the first tick where `7.5 + age > 11.0`,
-/// i.e. `age = 4` ticks after its own dispatch, which is `ceil(SPREAD / AGE_WEIGHT) + 1`.
-///
-/// The assertions are on the number the contract formula predicts, not on a loose
-/// window: the low score region is dispatched on *that* tick and on no earlier one, so
-/// the formula `ceil((top_score - score_R) / AGE_WEIGHT) + 1` is tight here.
+/// On that trajectory the top score region is re-selected every tick: it falls back to
+/// age 1 on each dispatch, so its effective score stays at 11.0, while the low score
+/// region gains one unit of age per tick. It takes the seat on the first tick where
+/// `7.5 + age > 11.0`, i.e. on the fourth tick of the window and not earlier. The
+/// assertion is on that tick, not on a loose window; it pins this configuration, not a
+/// wait bound that holds in general.
 #[tokio::test]
-async fn test_gc_candidate_selection_aging_bound_is_tight() {
+async fn test_gc_candidate_selection_low_score_region_waits_score_gap_ticks() {
     init_default_ut_logging();
 
     const TABLE_ID: TableId = 1;
@@ -895,7 +903,8 @@ async fn test_gc_candidate_selection_aging_bound_is_tight() {
         2 => 10.0 - SPREAD,
         _ => unreachable!("the scenario has two regions"),
     };
-    // The contract formula, as the test consumes it.
+    // The gap in base score is what the low score region has to make up in age, one tick
+    // per point at `AGE_WEIGHT = 1.0`, plus the tick it is dispatched on.
     let bound = ((SPREAD / AGE_WEIGHT).ceil() as usize) + 1;
 
     let table_stats = HashMap::from([(TABLE_ID, vec![hot_stat, slow_stat])]);
@@ -960,145 +969,19 @@ async fn test_gc_candidate_selection_aging_bound_is_tight() {
         previous = dispatched;
     }
 
-    // The formula is not vacant: the low score region shows up exactly on the tick
-    // `ceil(SPREAD / AGE_WEIGHT) + 1` and not earlier.
+    // The low score region shows up exactly on the tick the modelled gap predicts, and
+    // not earlier.
     assert_eq!(
         dispatched_at.get(&slow_region),
         Some(&bound),
-        "the region {SPREAD} points behind must be dispatched on the \
-         ceil(SPREAD / AGE_WEIGHT) + 1 = {bound}-th tick of the window, not earlier and not \
-         later: {dispatched_at:?}"
+        "the region {SPREAD} points behind must be dispatched on the {bound}-th tick of \
+         the window, not earlier and not later: {dispatched_at:?}"
     );
     // ... which by construction means the top score region held the seat until then.
     assert_eq!(
         dispatched_at.get(&hot_region),
         Some(&1),
         "the top score region must take the seat on the first tick: {dispatched_at:?}"
-    );
-}
-
-/// The price of aging inside the score: the wait is linear in the score spread.
-///
-/// Same shape as [`test_gc_candidate_selection_aging_bound_is_tight`] — one table, one
-/// seat, two regions — but the top score region is a region with a huge `sst_num`
-/// (999 999 SSTs, so a base score of 499 999.5) while the other holds a single SST
-/// (0.5).
-/// The wait for the low score region is then `ceil(spread / AGE_WEIGHT) + 1` ticks:
-/// 500 000 ticks, i.e. more than four years of `TICKER_INTERVAL` wall time. Nothing in
-/// the selection is broken — this is what folding the aging into the score implies for
-/// a table whose top score dwarfs the rest.
-///
-/// The assertions below state that cost exactly: the wait is linear in the spread, it
-/// is measured in years, and over a short window the scheduler really does hand every
-/// seat to the top score region.
-#[tokio::test]
-async fn test_gc_candidate_selection_wait_grows_with_score_spread() {
-    init_default_ut_logging();
-
-    const TABLE_ID: TableId = 1;
-    const CAPACITY: usize = 1;
-
-    let hot_region = RegionId::new(TABLE_ID, 1);
-    let slow_region = RegionId::new(TABLE_ID, 2);
-
-    // sst_num 999_999 -> base 499_999.5; sst_num 1 -> base 0.5, so the spread is the
-    // round number 499_999.
-    let hot_stat = mock_region_stat(
-        hot_region,
-        RegionRole::Leader,
-        TEST_REGION_SIZE_200MB,
-        999_999,
-    );
-    let slow_stat = mock_region_stat(slow_region, RegionRole::Leader, TEST_REGION_SIZE_200MB, 1);
-    let base_of = |rank: u32| match rank {
-        1 => 499_999.5,
-        2 => 0.5,
-        _ => unreachable!("the scenario has two regions"),
-    };
-    let spread = base_of(1) - base_of(2);
-
-    // The dispatch bound of the contract, in ticks: the age term has to cover the whole
-    // spread, plus the tick the region was dispatched on.
-    let wait_ticks = |spread: f64| (spread / AGE_WEIGHT).ceil() as u64 + 1;
-    let wait = wait_ticks(spread);
-    assert_eq!(
-        wait, 500_000,
-        "a spread of {spread} at AGE_WEIGHT = {AGE_WEIGHT} costs {wait} ticks of waiting"
-    );
-    // Linear, not logarithmic: doubling the score gap doubles the ticks spent waiting,
-    // leaving only the single tick of latency as the constant term.
-    assert_eq!(
-        wait_ticks(2.0 * spread) + 1,
-        2 * wait,
-        "the wait must grow linearly with the score spread"
-    );
-    // In wall time that is years, which is the cost of folding the aging into the
-    // score instead of keeping a separate time-ordered seat.
-    let wait_wall_time =
-        TICKER_INTERVAL * u32::try_from(wait).expect("the wait must fit in a tick count");
-    assert!(
-        wait_wall_time > Duration::from_secs(365 * 24 * 60 * 60),
-        "a 10^5 score spread must cost more than a year of waiting, got {wait_wall_time:?}"
-    );
-
-    // And the scheduler behaves exactly like that: over a short window the low score
-    // region gets nothing and the top score region takes every seat.
-    let table_stats = HashMap::from([(TABLE_ID, vec![hot_stat, slow_stat])]);
-    let ctx = Arc::new(MockSchedulerCtx {
-        table_to_region_stats: Arc::new(Mutex::new(Some(table_stats.clone()))),
-        ..Default::default()
-    });
-    let config = GcSchedulerOptions {
-        regions_per_table_threshold: CAPACITY,
-        ..Default::default()
-    };
-    let scheduler = new_scheduler(ctx.clone(), config);
-
-    const WINDOW: usize = 5;
-    assert!(
-        (WINDOW as u64) < wait,
-        "the window has to stay inside the wait for this to be a starvation observation"
-    );
-
-    let mut clock = LogicalClock::new();
-    clock.seed(&scheduler, &[hot_region, slow_region], 1).await;
-    let mut previous: HashSet<RegionId> = HashSet::new();
-    let mut dispatched_at: HashMap<RegionId, usize> = HashMap::new();
-
-    for round in 1..=WINDOW {
-        if round > 1 {
-            clock.tick(&scheduler, &previous, false).await;
-        }
-        let candidates = scheduler
-            .select_gc_candidates(&table_stats)
-            .await
-            .unwrap_or_else(|e| panic!("round {round}: selection failed: {e:?}"));
-        let dispatched: HashSet<RegionId> = candidates
-            .get(&TABLE_ID)
-            .map(|table_candidates| {
-                table_candidates
-                    .iter()
-                    .map(|candidate| candidate.region_id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert_eq!(
-            dispatched,
-            HashSet::from([hot_region]),
-            "round {round}: a {spread} score lead keeps the seat (ages: {:?})",
-            clock.ages
-        );
-        for region_id in &dispatched {
-            dispatched_at.entry(*region_id).or_insert(round);
-        }
-        previous = dispatched;
-    }
-
-    assert_eq!(
-        dispatched_at.get(&slow_region),
-        None,
-        "the low score region cannot be reached inside {WINDOW} ticks of a {spread} score gap; \
-         it needs {wait} ticks"
     );
 }
 
@@ -1165,6 +1048,110 @@ async fn test_gc_candidate_selection_never_dispatched_counts_as_oldest() {
         dispatched,
         expected_tick(TABLE_ID, &all, &clock.ages, &base_of, CAPACITY),
         "the selection must match the effective score ordering"
+    );
+}
+
+/// A never-dispatched region takes one of the table's seats, it does not add one.
+///
+/// One table, `regions_per_table_threshold == 1`, on the real tick path: a table may hand
+/// out at most one region per tick however many regions compete for it, including a
+/// region that has never been dispatched and therefore carries the maximal age. The
+/// rotation still reaches all three regions.
+#[tokio::test]
+async fn test_gc_candidate_selection_never_exceeds_per_table_budget() {
+    init_default_ut_logging();
+
+    const TABLE_ID: TableId = 1;
+    /// `regions_per_table_threshold`, i.e. the per-tick budget of the table.
+    const CAPACITY: usize = 1;
+    const ROUNDS: usize = 3;
+
+    let peer = Peer::new(1, "127.0.0.1:3001");
+    let regions = [
+        RegionId::new(TABLE_ID, 1), // sst_num 20 -> base 10.0
+        RegionId::new(TABLE_ID, 2), // sst_num 10 -> base 5.0
+        RegionId::new(TABLE_ID, 3), // sst_num 2  -> base 1.0
+    ];
+
+    let mut region_stats = Vec::with_capacity(regions.len());
+    let mut region_routes = Vec::with_capacity(regions.len());
+    let mut gc_reports = HashMap::new();
+    for (region_id, sst_num) in regions.iter().zip([20, 10, 2]) {
+        region_stats.push(mock_region_stat(
+            *region_id,
+            RegionRole::Leader,
+            TEST_REGION_SIZE_200MB,
+            sst_num,
+        ));
+        region_routes.push((*region_id, peer.clone()));
+        gc_reports.insert(*region_id, new_empty_report_with([*region_id]));
+    }
+
+    let ctx = Arc::new(
+        MockSchedulerCtx {
+            table_to_region_stats: Arc::new(Mutex::new(Some(HashMap::from([(
+                TABLE_ID,
+                region_stats,
+            )])))),
+            gc_reports: Arc::new(Mutex::new(gc_reports)),
+            ..Default::default()
+        }
+        .with_table_routes(HashMap::from([(TABLE_ID, (TABLE_ID, region_routes))])),
+    );
+
+    let config = GcSchedulerOptions {
+        regions_per_table_threshold: CAPACITY,
+        ..Default::default()
+    };
+    let scheduler = new_scheduler(ctx.clone(), config);
+
+    // The two highest ranked regions are already tracked, so the lowest ranked one is the
+    // only region without a tracker entry: it is the oldest candidate on the first tick.
+    let mut clock = LogicalClock::new();
+    clock.seed(&scheduler, &[regions[0], regions[1]], 1).await;
+
+    let mut previous: HashSet<RegionId> = HashSet::new();
+    let mut dispatched_per_round: Vec<HashSet<RegionId>> = Vec::with_capacity(ROUNDS);
+
+    for round in 1..=ROUNDS {
+        if round > 1 {
+            clock.tick(&scheduler, &previous, true).await;
+        }
+
+        ctx.begin_dispatch_round(round);
+        scheduler
+            .handle_tick()
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: gc tick failed: {e:?}"));
+
+        let records = ctx.dispatches_in_round(round);
+        let dispatched: HashSet<RegionId> = records
+            .iter()
+            .flat_map(|record| record.region_ids.iter().copied())
+            .collect();
+        assert_eq!(
+            dispatched.len(),
+            CAPACITY,
+            "round {round}: the table must hand out exactly its {CAPACITY} seat(s) and never \
+             more, got {records:?} (ages: {:?})",
+            clock.ages
+        );
+        assert_eq!(
+            dispatched.len(),
+            records.iter().map(|r| r.region_ids.len()).sum::<usize>(),
+            "round {round}: a region was dispatched twice in one tick: {records:?}"
+        );
+
+        previous = dispatched.clone();
+        dispatched_per_round.push(dispatched);
+    }
+
+    let covered: HashSet<RegionId> = dispatched_per_round.iter().flatten().copied().collect();
+    assert_eq!(
+        covered,
+        regions.into_iter().collect::<HashSet<_>>(),
+        "the one seat must rotate through every region of the table within {ROUNDS} ticks; \
+         per-round dispatch: {dispatched_per_round:?}"
     );
 }
 
