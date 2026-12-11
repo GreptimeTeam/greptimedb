@@ -64,7 +64,8 @@ use crate::test_util::{
     build_delete_rows_for_key, build_rows, build_rows_for_key, build_rows_with_fields, delete_rows,
     delete_rows_schema, flush_region, kafka_log_store_factory, multiple_log_store_factories,
     prepare_test_for_kafka_log_store, put_rows, raft_engine_log_store_factory, reopen_region,
-    rows_schema, single_kafka_log_store_factory, sparse_metric_create_request, sparse_metric_put,
+    reopen_region_with, rows_schema, single_kafka_log_store_factory, sparse_metric_create_request,
+    sparse_metric_put,
 };
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -252,6 +253,185 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
         .unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
     assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await.unwrap();
+}
+
+#[rstest]
+#[case::parquet("flat", ".parquet")]
+#[case::write_cache("flat", ".puffin")]
+#[case::narthex("narthex", ".samples")]
+#[tokio::test]
+async fn encoded_flush_retry_preserves_committed_sst(
+    #[case] format: &str,
+    #[case] failure_suffix: &'static str,
+) {
+    use object_store::config::FileConfig;
+    use object_store::factory::new_fs_object_store;
+    use object_store::layers::mock::MockLayerBuilder;
+    use object_store::manager::ObjectStoreManager;
+
+    use crate::sst::file::{RegionFileId, RegionIndexId};
+    use crate::sst::location;
+
+    let fail_manifest = Arc::new(AtomicBool::new(false));
+    let fail_retry = Arc::new(AtomicBool::new(false));
+    let (manifest, retry) = (fail_manifest.clone(), fail_retry.clone());
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/")
+                && path.contains(".json")
+                && manifest.swap(false, Ordering::SeqCst)
+            {
+                ManifestWriteFailure::AfterWrite.writer(inner)
+            } else if path.ends_with(failure_suffix) && retry.swap(false, Ordering::SeqCst) {
+                ManifestWriteFailure::BeforeWrite.writer(inner)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+
+    let mut env = TestEnv::new().await;
+    // Use production filesystem semantics so a failed upload leaves the existing
+    // destination intact unless the flush or uploader deletes it.
+    let data_home = env.data_home().join("data");
+    let store = new_fs_object_store(data_home.to_str().unwrap(), &FileConfig::default())
+        .unwrap()
+        .layer(layer);
+    env.object_store_manager = Some(Arc::new(ObjectStoreManager::new("default", store)));
+    env.log_store = Some(env.create_log_store().await);
+    let mut config = MitoConfig {
+        enable_refill_cache_on_read: false,
+        ..Default::default()
+    };
+    let write_cache = failure_suffix == ".puffin";
+    if write_cache {
+        config = config.enable_write_cache(
+            env.data_home().join("write-cache").display().to_string(),
+            ReadableSize::mb(64),
+            None,
+        );
+    }
+    let engine = env.new_mito_engine(config).await;
+    let region_id = RegionId::new(1024, 0);
+    let narthex = format == "narthex";
+    let request = if narthex {
+        sparse_metric_create_request(format)
+    } else {
+        CreateRequestBuilder::new()
+            .insert_option("sst_format", format)
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1")
+            .build_with_index()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    if narthex {
+        let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+        for ts in [1000, 2000] {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+                .await
+                .unwrap();
+        }
+    } else {
+        for start in [0, 1024] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: rows_schema(&request),
+                    rows: build_rows_for_key("api", start, start + 1024, 0),
+                },
+            )
+            .await;
+        }
+    }
+    compact_bulk_memtables(&engine, region_id);
+    let version = region.version();
+    let memtables = version.memtables.list_memtables();
+    let ranges = memtables[0]
+        .ranges(None, RangesOptions::for_flush())
+        .unwrap();
+    assert_eq!(1, ranges.ranges.len());
+    let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
+    let file_id = encoded.sst_info.file_id;
+    let region_file_id = RegionFileId::new(region_id, file_id);
+    let mut paths = if narthex {
+        let prefix = location::narthex_samples_dir(
+            &region.access_layer.build_region_dir(region_id),
+            file_id,
+        );
+        vec![location::narthex_part_path(&prefix, 0, "samples")]
+    } else {
+        vec![location::sst_file_path(
+            region.table_dir(),
+            region_file_id,
+            region.path_type(),
+        )]
+    };
+    if write_cache {
+        paths.push(location::index_file_path(
+            region.table_dir(),
+            RegionIndexId::new(region_file_id, 0),
+            region.path_type(),
+        ));
+    }
+
+    let flush = || {
+        engine.handle_request(
+            region_id,
+            RegionRequest::Flush(RegionFlushRequest::default()),
+        )
+    };
+    fail_manifest.store(true, Ordering::SeqCst);
+    flush().await.unwrap_err();
+    assert!(!fail_manifest.load(Ordering::SeqCst));
+
+    let store = region.access_layer.object_store();
+    let mut original_objects = Vec::new();
+    for path in &paths {
+        original_objects.push(store.read(path).await.unwrap().to_bytes());
+    }
+    fail_retry.store(true, Ordering::SeqCst);
+    flush().await.unwrap_err();
+    assert!(!fail_retry.load(Ordering::SeqCst));
+    for (path, original) in paths.iter().zip(original_objects) {
+        assert_eq!(
+            original,
+            store.read(path).await.unwrap().to_bytes(),
+            "{path}"
+        );
+    }
+
+    reopen_region_with(
+        &engine,
+        region_id,
+        request.table_dir,
+        request.path_type,
+        false,
+        request.options,
+        true,
+    )
+    .await;
+    let reopened = engine.get_region(region_id).unwrap().version();
+    assert!(reopened.memtables.is_empty());
+    assert!(reopened.ssts.levels()[0].files.contains_key(&file_id));
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected_rows = if narthex { 2 } else { 2048 };
+    assert_eq!(
+        expected_rows,
+        batches.iter().map(|b| b.num_rows()).sum::<usize>()
+    );
     engine.stop().await.unwrap();
 }
 

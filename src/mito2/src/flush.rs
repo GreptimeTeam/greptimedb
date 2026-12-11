@@ -552,6 +552,7 @@ impl RegionFlushTask {
             }
             Err(e) => {
                 if e.may_have_persisted_manifest_update() {
+                    version_data.version.memtables.mark_possibly_flushed();
                     uncommitted.disarm_cleanup();
                 } else {
                     info!(
@@ -820,7 +821,14 @@ impl MemtableSstWriter {
                 num_sources,
                 results,
             } = self
-                .flush_flat_mem_ranges(version, &mem_write_opts, mem_ranges, state, uncommitted)
+                .flush_flat_mem_ranges(
+                    version,
+                    &mem_write_opts,
+                    mem_ranges,
+                    state,
+                    uncommitted,
+                    version.memtables.is_possibly_flushed(memtable_id),
+                )
                 .await?;
             encoded_part_count += num_encoded;
             for (source_idx, result) in results.into_iter().enumerate() {
@@ -898,6 +906,7 @@ impl MemtableSstWriter {
         mem_ranges: MemtableRanges,
         state: &CancellableTaskState,
         uncommitted: &UncommittedSsts,
+        preserve_encoded_ssts: bool,
     ) -> Result<FlushFlatMemResult> {
         let batch_schema = to_flat_sst_arrow_schema(
             &version.metadata,
@@ -967,13 +976,17 @@ impl MemtableSstWriter {
             // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
             // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
             let original_row_sequences = matches!(&encoded.data, EncodedData::Parquet(_));
-            // Index creation runs after the SST is uploaded, so cancellation can land after the
-            // upload. Own the files before uploading them.
-            match &encoded.data {
-                EncodedData::Parquet(_) => uncommitted
-                    .track_before_upload(encoded.sst_info.file_id, index_build_params.is_some()),
-                EncodedData::Narthex(..) => {
-                    uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+            // Encoded parts reuse their file IDs across retries. An earlier edit may already
+            // reference these files. Otherwise track them before upload in case it is cancelled.
+            if !preserve_encoded_ssts {
+                match &encoded.data {
+                    EncodedData::Parquet(_) => uncommitted.track_before_upload(
+                        encoded.sst_info.file_id,
+                        index_build_params.is_some(),
+                    ),
+                    EncodedData::Narthex(..) => {
+                        uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+                    }
                 }
             }
             let task = common_runtime::spawn_global(async move {
@@ -983,7 +996,12 @@ impl MemtableSstWriter {
                     EncodedData::Narthex(part) => {
                         let start = Instant::now();
                         access_layer
-                            .put_narthex_part(region_id, part, &cache_manager)
+                            .put_narthex_part(
+                                region_id,
+                                part,
+                                &cache_manager,
+                                preserve_encoded_ssts,
+                            )
                             .await?;
                         metrics.write_batch = start.elapsed();
                     }
@@ -996,12 +1014,15 @@ impl MemtableSstWriter {
                                 &cache_manager,
                                 write_buffer_size,
                                 index_build_params,
+                                preserve_encoded_ssts,
                                 &mut metrics,
                             )
                             .await?
                     }
                 }
-                uncommitted.track(std::slice::from_ref(&encoded.sst_info));
+                if !preserve_encoded_ssts {
+                    uncommitted.track(std::slice::from_ref(&encoded.sst_info));
+                }
                 file_total.inc();
                 Ok((
                     max_sequence,

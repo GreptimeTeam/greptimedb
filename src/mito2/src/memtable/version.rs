@@ -14,8 +14,9 @@
 
 //! Memtable version.
 
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common_time::Timestamp;
@@ -42,6 +43,9 @@ pub(crate) struct MemtableVersion {
     /// Whether immutable memtables may contain skip-WAL writes.
     /// Flushes are serialized per region and cover all immutable memtables.
     immutable_has_skip_wal_writes: bool,
+    /// Memtables whose encoded SSTs may already be referenced by a persisted flush edit.
+    /// Shared across version snapshots so freezing more memtables preserves this state.
+    possibly_flushed: Arc<Mutex<HashSet<MemtableId>>>,
 }
 
 pub(crate) type MemtableVersionRef = Arc<MemtableVersion>;
@@ -53,6 +57,7 @@ impl MemtableVersion {
             mutable: Arc::new(MutableMemtables::new(mutable)),
             immutables: SmallVec::new(),
             immutable_has_skip_wal_writes: false,
+            possibly_flushed: Arc::default(),
         }
     }
 
@@ -67,6 +72,19 @@ impl MemtableVersion {
     /// Immutable memtables and their original partition time ranges.
     pub(crate) fn immutables(&self) -> &[(MemtableRef, PartTimeRange)] {
         &self.immutables
+    }
+
+    /// Marks this flush snapshot's immutable memtables after an ambiguous manifest update.
+    pub(crate) fn mark_possibly_flushed(&self) {
+        self.possibly_flushed
+            .lock()
+            .unwrap()
+            .extend(self.immutables.iter().map(|(mem, _)| mem.id()));
+    }
+
+    /// Returns whether a previous flush may have published this memtable's encoded SSTs.
+    pub(crate) fn is_possibly_flushed(&self, id: MemtableId) -> bool {
+        self.possibly_flushed.lock().unwrap().contains(&id)
     }
 
     /// Lists mutable and immutable memtables.
@@ -131,6 +149,7 @@ impl MemtableVersion {
                 mutable: Arc::new(MutableMemtables::new(mutable)),
                 immutables: self.immutables.clone(),
                 immutable_has_skip_wal_writes: self.immutable_has_skip_wal_writes,
+                possibly_flushed: self.possibly_flushed.clone(),
             }));
         }
 
@@ -162,12 +181,17 @@ impl MemtableVersion {
             immutables,
             immutable_has_skip_wal_writes: self.immutable_has_skip_wal_writes
                 || self.mutable.has_skip_wal_writes(),
+            possibly_flushed: self.possibly_flushed.clone(),
         }))
     }
 
     /// Removes memtables by ids from immutable memtables.
     pub(crate) fn remove_memtables(&mut self, ids: &[MemtableId]) {
         self.immutables.retain(|(mem, _)| !ids.contains(&mem.id()));
+        self.possibly_flushed
+            .lock()
+            .unwrap()
+            .retain(|id| !ids.contains(id));
         if self.immutables.is_empty() {
             self.immutable_has_skip_wal_writes = false;
         }
