@@ -18,7 +18,7 @@ use common_time::timestamp::div_mod_units;
 use datafusion::logical_expr::Operator;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
-use datatypes::arrow::datatypes::TimeUnit;
+use datatypes::arrow::datatypes::{DataType, TimeUnit};
 
 use crate::filter::predicate::{EqChain, SimplePredicate};
 
@@ -85,7 +85,10 @@ impl SimplePredicate {
                 if converted.is_empty() {
                     return Some(Self::Constant(Some(false)));
                 }
-                Some(Self::OrEqChain(EqChain::new(converted)))
+                Some(Self::OrEqChain(EqChain::new(
+                    converted,
+                    Some(&DataType::Timestamp(target_unit, None)),
+                )))
             }
             Self::Comparison { literal, op, .. } => {
                 let scalar = ScalarValue::try_from_array(literal.get().0, 0).ok()?;
