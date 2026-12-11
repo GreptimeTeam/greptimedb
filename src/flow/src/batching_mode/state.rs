@@ -663,13 +663,18 @@ impl DirtyTimeWindows {
             window_size * window_cnt as i32
         };
 
+        let std_window_size = window_size.to_std().map_err(|e| {
+            InternalSnafu {
+                reason: e.to_string(),
+            }
+            .build()
+        })?;
+
         let mut to_be_query = BTreeMap::new();
         let mut new_windows = self.windows.clone();
         let mut cur_time_range = chrono::Duration::zero();
         for (idx, (start, end)) in self.windows.iter().enumerate() {
-            let first_end = start
-                .add_duration(window_size.to_std().unwrap())
-                .context(TimeSnafu)?;
+            let first_end = start.add_duration(std_window_size).context(TimeSnafu)?;
             let end = end.unwrap_or(first_end);
 
             // if time range is too long, stop
@@ -697,9 +702,14 @@ impl DirtyTimeWindows {
                     // Skip splitting if surplus is smaller than window_size
                     break;
                 }
-                // Both are positive here; whole seconds would overshoot a fractional window.
-                let times =
-                    surplus.to_std().unwrap().as_nanos() / window_size.to_std().unwrap().as_nanos();
+                // Whole seconds would overshoot a fractional window.
+                let surplus = surplus.to_std().map_err(|e| {
+                    InternalSnafu {
+                        reason: e.to_string(),
+                    }
+                    .build()
+                })?;
+                let times = surplus.as_nanos() / std_window_size.as_nanos();
 
                 let split_offset = window_size * times as i32;
                 let split_at = start
@@ -749,13 +759,6 @@ impl DirtyTimeWindows {
         METRIC_FLOW_BATCHING_ENGINE_STALLED_WINDOW_SIZE
             .with_label_values(&[flow_id.to_string().as_str()])
             .observe(stalled_time_range.num_seconds() as f64);
-
-        let std_window_size = window_size.to_std().map_err(|e| {
-            InternalSnafu {
-                reason: e.to_string(),
-            }
-            .build()
-        })?;
 
         let mut expr_lst = vec![];
         let mut time_ranges = vec![];

@@ -169,13 +169,11 @@ impl GcScheduler {
                 continue;
             }
 
-            // Skip the table, e.g. one dropped since its regions last reported.
+            // The table may have been dropped after its regions last reported stats.
             let (phy_table_id, table_peer) = match self.ctx.get_table_route(table_id).await {
                 Ok(route) => route,
                 Err(e) => {
-                    warn!(
-                        "Skipping GC candidates of table {table_id}: failed to get table route: {e}"
-                    );
+                    warn!(e; "Skipping GC candidates of table {table_id}: failed to get table route");
                     continue;
                 }
             };
