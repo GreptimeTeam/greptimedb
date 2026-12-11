@@ -157,6 +157,10 @@ fn write_operators(
             let _ = writeln!(s, "projection={:?}", projection.expr());
         } else if node.is::<CooperativeExec>() {
             let _ = writeln!(s, "coop");
+        } else if crate::optimizer::slice_agg_cache::is_round_robin_repartition(&node) {
+            // RoundRobinBatch only redistributes rows across partitions without
+            // changing them; omit it so cached slices are shared across adaptive
+            // scan partition counts.
         } else if node.is::<RegionScanExec>() {
             break;
         } else {
