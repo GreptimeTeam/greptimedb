@@ -19,7 +19,7 @@
 //! A slice is served from the cache when the scanner reports the same
 //! [TimeRangeFingerprint](store_api::region_engine::TimeRangeFingerprint) for it as the cached entry, and is pruned from the scan. The
 //! other slices are computed by the same scan and cached once every partition has
-//! finished. All states therefore come from the data the scanner was built on. The final
+//! finished, except those the scanner reports to have no rows. All states therefore come from the data the scanner was built on. The final
 //! aggregation merges states regardless of how rows were split, so the result does not
 //! change.
 
@@ -63,8 +63,29 @@ use self::exec::{SliceAggExec, SliceColumn, SliceStartExpr};
 use self::identity::{has_non_immutable_expr, plan_exprs, plan_identity};
 use self::store::SliceCacheStore;
 
-const SLICE_SECONDS: i64 = 3600;
-const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+const NANOS_PER_MINUTE: i64 = 60_000_000_000;
+const NANOS_PER_HOUR: i64 = 60 * NANOS_PER_MINUTE;
+const NANOS_PER_DAY: i64 = 24 * NANOS_PER_HOUR;
+/// Slice widths by the shortest window span they apply to. On sliding dashboard windows
+/// with an unflushed head, these widths were the fastest of 1m to 6h for windows of 1h,
+/// 6h, 24h and 7d. Shorter windows gained nothing, as most of their rows are unflushed.
+const WIDTH_TIERS: [(i64, i64); 3] = [
+    (72 * NANOS_PER_HOUR, 30 * NANOS_PER_MINUTE),
+    (6 * NANOS_PER_HOUR, 15 * NANOS_PER_MINUTE),
+    (NANOS_PER_HOUR, 5 * NANOS_PER_MINUTE),
+];
+/// Slice widths in nanoseconds wider than the tiers, tried in order when a window holds
+/// more than `MAX_SLICES` tier slices, or when the tier width is not a multiple of any
+/// bucket stride.
+const WIDER_WIDTHS: [i64; 7] = [
+    15 * NANOS_PER_MINUTE,
+    30 * NANOS_PER_MINUTE,
+    NANOS_PER_HOUR,
+    2 * NANOS_PER_HOUR,
+    6 * NANOS_PER_HOUR,
+    12 * NANOS_PER_HOUR,
+    24 * NANOS_PER_HOUR,
+];
 const MAX_SLICES: i64 = 10_000;
 const SLICE_COLUMN: &str = "__slice_start";
 const SLICE_TS_COLUMN: &str = "__slice_ts";
@@ -280,7 +301,44 @@ fn rewrite(
     let Some((start, end, implied)) = slicing_range(&request.filters, &ts_name, ts_unit) else {
         return skip("no_time_range");
     };
-    let width = SLICE_SECONDS * (1_000_000_000 / ts_unit.factor() as i64);
+    let Ok(scan_ts) = scan.schema().index_of(&ts_name) else {
+        return skip("unsupported_plan");
+    };
+    let Some((input, input_ts)) = carry_scan_column(agg.input(), scan_ts)? else {
+        return skip("unsupported_plan");
+    };
+    // A group key that falls in one slice per group gives the slice of each group, so the
+    // aggregation stays as planned. An extra key column doubles the cost of grouping
+    // even when it adds no groups.
+    let mut buckets = Vec::new();
+    for (index, (expr, _)) in agg.group_expr().expr().iter().enumerate() {
+        if let Some((scale, stride)) =
+            bucket_below(expr, agg.input(), scan_ts, ts_unit, (start, end))?
+        {
+            buckets.push((index, scale, stride));
+        }
+    }
+    let factor = ts_unit.factor() as i64;
+    let Some(span) = end
+        .checked_sub(start)
+        .and_then(|span| span.checked_mul(factor))
+    else {
+        return skip("too_many_slices");
+    };
+    let strides: Vec<_> = buckets.iter().map(|(_, _, stride)| *stride).collect();
+    let Some((width, bucket)) = slice_width(span, &strides, store.fixed_width) else {
+        return skip(if span < NANOS_PER_HOUR {
+            "short_window"
+        } else {
+            "too_many_slices"
+        });
+    };
+    let bucket = bucket.map(|i| buckets[i]);
+    // Only a fixed width can be finer than the time index unit.
+    if width % factor != 0 {
+        return skip("width_not_aligned");
+    }
+    let width = width / factor;
     let slices = match split_slices(start, end, width) {
         Ok(slices) => slices,
         Err(reason) => return skip(reason),
@@ -293,24 +351,8 @@ fn rewrite(
     if store.oversized.contains_key(&identity) {
         return skip("oversized");
     }
-    let Ok(scan_ts) = scan.schema().index_of(&ts_name) else {
-        return skip("unsupported_plan");
-    };
-    let Some((input, input_ts)) = carry_scan_column(agg.input(), scan_ts)? else {
-        return skip("unsupported_plan");
-    };
-    // A group key that falls in one slice per group gives the slice of each group, so the
-    // aggregation stays as planned. An extra key column doubles the cost of grouping
-    // even when it adds no groups.
-    let mut bucket = None;
-    for (index, (expr, _)) in agg.group_expr().expr().iter().enumerate() {
-        if let Some(scale) = bucket_below(expr, agg.input(), scan_ts, ts_unit, (start, end))? {
-            bucket = Some((index, scale));
-            break;
-        }
-    }
     let (partial, slice_column) = match bucket {
-        Some((index, scale)) => (
+        Some((index, scale, _)) => (
             node.clone(),
             SliceColumn {
                 index,
@@ -462,23 +504,25 @@ fn split_slices(
     Ok(slices)
 }
 
-/// If every group of `expr` lies within one slice, returns how many units of `expr` make
-/// one unit of the time index. That holds for the time index itself and for `date_bin`
-/// from the epoch whose stride divides the slice width and is a whole number of time
-/// units. An interval given as a string makes `date_bin` cast the time index to
-/// nanoseconds; with an origin, `date_bin` is not accepted.
+/// If `expr` buckets the time index, returns how many units of `expr` make one unit of
+/// the time index and the bucket stride in nanoseconds; every group then lies within one
+/// slice whose width is a multiple of the stride. That holds for the time index itself and
+/// for `date_bin` from the epoch whose stride is a whole number of time units. An interval
+/// given as a string makes `date_bin` cast the time index to nanoseconds; with an origin,
+/// `date_bin` is not accepted.
 fn bucket_within_slice(
     expr: &Arc<dyn PhysicalExpr>,
     ts_index: usize,
     ts_unit: TimeUnit,
     (start, end): (i64, i64),
-) -> Option<i64> {
+) -> Option<(i64, i64)> {
     let is_ts = |e: &Arc<dyn PhysicalExpr>| {
         e.downcast_ref::<Column>()
             .is_some_and(|c| c.index() == ts_index)
     };
+    let factor = ts_unit.factor() as i64;
     if is_ts(expr) {
-        return Some(1);
+        return Some((1, factor));
     }
     let func = expr.downcast_ref::<ScalarFunctionExpr>()?;
     let args = func.args();
@@ -511,21 +555,43 @@ fn bucket_within_slice(
     };
     // `date_bin` bins in nanoseconds and returns null for a timestamp whose nanoseconds or
     // bin overflow i64, so every row in `[start, end)` must convert and round down.
-    let factor = ts_unit.factor() as i64;
     let in_range = start
         .checked_mul(factor)
         .zip(stride)
         .and_then(|(start, stride)| start.checked_sub(stride))
         .is_some()
         && (end - 1).checked_mul(factor).is_some();
-    stride
-        .is_some_and(|stride| {
-            in_range
-                && stride > 0
-                && (SLICE_SECONDS * 1_000_000_000) % stride == 0
-                && stride % factor == 0
-        })
-        .then_some(scale)
+    let stride = stride.filter(|stride| in_range && *stride > 0 && stride % factor == 0)?;
+    Some((scale, stride))
+}
+
+/// Chooses the slice width in nanoseconds for a window of `span` nanoseconds, and the
+/// first of `strides`, the strides of the buckets the aggregation groups by, that divides
+/// it. Returns `None` for windows too short to gain from caching or too long for any width.
+fn slice_width(span: i64, strides: &[i64], fixed: Option<i64>) -> Option<(i64, Option<usize>)> {
+    let fit = |width: i64| strides.iter().position(|stride| width % stride == 0);
+    if let Some(width) = fixed {
+        return Some((width, fit(width)));
+    }
+    let tier = WIDTH_TIERS
+        .iter()
+        .find(|(min_span, _)| span >= *min_span)
+        .map(|(_, width)| *width)?;
+    // Windows too long for `MAX_SLICES` tier slices take the first wider width that fits.
+    let width = std::iter::once(tier)
+        .chain(WIDER_WIDTHS.into_iter().filter(|wider| *wider > tier))
+        .find(|width| span / width <= MAX_SLICES)?;
+    if let Some(bucket) = fit(width) {
+        return Some((width, Some(bucket)));
+    }
+    // A wider slice still keeps a bucket path while the window holds a few of them.
+    Some(
+        WIDER_WIDTHS
+            .into_iter()
+            .filter(|wider| *wider > width && *wider <= span / 4)
+            .find_map(|wider| fit(wider).map(|bucket| (wider, Some(bucket))))
+            .unwrap_or((width, None)),
+    )
 }
 
 /// Applies [bucket_within_slice] to `expr` over the output of `plan`, following a column
@@ -537,12 +603,12 @@ fn bucket_below(
     scan_ts: usize,
     ts_unit: TimeUnit,
     range: (i64, i64),
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, i64)>> {
     if let Some((carried, ts_index)) = carry_scan_column(plan, scan_ts)?
         && Arc::ptr_eq(&carried, plan)
-        && let Some(scale) = bucket_within_slice(expr, ts_index, ts_unit, range)
+        && let Some(bucket) = bucket_within_slice(expr, ts_index, ts_unit, range)
     {
-        return Ok(Some(scale));
+        return Ok(Some(bucket));
     }
     let Some(column) = expr.downcast_ref::<Column>() else {
         return Ok(None);
@@ -604,7 +670,7 @@ mod tests {
             filters: vec![
                 col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(0), None))),
                 col("ts").lt(lit(ScalarValue::TimestampMillisecond(
-                    Some(2 * SLICE_SECONDS * 1_000),
+                    Some(2 * (NANOS_PER_HOUR / 1_000_000)),
                     None,
                 ))),
             ],
@@ -792,5 +858,48 @@ mod tests {
             .expect("bucket_below must look through RoundRobinBatch and rewrite immediately");
         assert!(!slice_exec.slice_column.added);
         assert_eq!(slice_exec.slice_column.index, 0);
+    }
+
+    #[test]
+    fn test_slice_width() {
+        const M: i64 = NANOS_PER_MINUTE;
+        const H: i64 = NANOS_PER_HOUR;
+        type Case = (
+            i64,
+            &'static [i64],
+            Option<i64>,
+            Option<(i64, Option<usize>)>,
+        );
+        let cases: [Case; 15] = [
+            // Too short to gain, unless the width is fixed.
+            (30 * M, &[], None, None),
+            (30 * M, &[M], Some(5 * M), Some((5 * M, Some(0)))),
+            // Tiers by span, keeping the bucket path for strides that divide them.
+            (H, &[15_000_000_000], None, Some((5 * M, Some(0)))),
+            (6 * H, &[20_000_000_000], None, Some((15 * M, Some(0)))),
+            (24 * H, &[], None, Some((15 * M, None))),
+            (7 * 24 * H, &[10 * M], None, Some((30 * M, Some(0)))),
+            // A window too long for 10,000 slices of its tier gets wider slices.
+            (365 * 24 * H, &[], None, Some((H, None))),
+            (365 * 24 * H, &[24 * H], None, Some((24 * H, Some(0)))),
+            // A stride that does not divide the tier widens the slice while the window holds
+            // at least four of them.
+            (24 * H, &[10 * M], None, Some((30 * M, Some(0)))),
+            (24 * H, &[20 * M], None, Some((H, Some(0)))),
+            (2 * H, &[20 * M], None, Some((5 * M, None))),
+            (24 * H, &[25 * M], None, Some((15 * M, None))),
+            // Any bucket that divides the tier keeps it, whatever the key order.
+            (6 * H, &[25 * M, 5 * M], None, Some((15 * M, Some(1)))),
+            // A fixed width is used as given.
+            (24 * H, &[25 * M, 10 * M], Some(H), Some((H, Some(1)))),
+            (24 * H, &[25 * M], Some(H), Some((H, None))),
+        ];
+        for (span, strides, fixed, expected) in cases {
+            assert_eq!(
+                expected,
+                slice_width(span, strides, fixed),
+                "span={span} strides={strides:?} fixed={fixed:?}"
+            );
+        }
     }
 }

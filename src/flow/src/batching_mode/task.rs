@@ -2174,10 +2174,10 @@ impl BatchingTask {
         let low_bound = self
             .config
             .expire_after
-            .map(|e| since_the_epoch.as_secs() - e as u64)
-            .unwrap_or(u64::MIN);
+            .map(|e| (since_the_epoch.as_secs() as i64).saturating_sub(e))
+            .unwrap_or(0);
 
-        let low_bound = Timestamp::new_second(low_bound as i64);
+        let low_bound = Timestamp::new_second(low_bound);
 
         let expire_time_window_bound = self
             .config

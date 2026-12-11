@@ -2961,7 +2961,7 @@ fn validate_and_normalize_annotations(
             err_msg: e.to_string(),
         }
         .build(),
-        e @ (CheckError::NotSingleColumn
+        e @ (CheckError::InvalidColumnList
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
@@ -4425,7 +4425,7 @@ WITH ('repartition.column.hint' = '')",
         let err = create_table_info(&expr, vec![]).unwrap_err();
         assert!(
             err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+                .contains("expects distinct, non-empty column names")
         );
     }
 
@@ -4440,13 +4440,13 @@ CREATE TABLE metrics (
   cpu DOUBLE,
   PRIMARY KEY(host)
 )
-WITH ('repartition.column.hint' = 'host,region_id')",
+WITH ('repartition.column.hint' = ' region_id, host ')",
         );
 
-        let err = create_table_info(&expr, vec![]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options[REPARTITION_COLUMN_HINT_KEY],
+            "region_id,host"
         );
     }
 

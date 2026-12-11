@@ -31,7 +31,7 @@ use mito_codec::row_converter::sparse::{
 };
 use partition::manager::PartitionRuleManager;
 use partition::multi_dim::MultiDimPartitionRule;
-use partition::partition::RegionMask;
+use partition::partition::{PartitionEvalContext, RegionMask};
 use partition::splitter::RowSplitter;
 use partition::{PartitionRule, PartitionRuleRef};
 use snafu::{OptionExt, ResultExt, ensure};
@@ -729,7 +729,7 @@ impl TablePartitioner {
             && self.versions.get(&region_id.region_number()) == Some(&version)
     }
 
-    fn version(&self, region: RegionNumber) -> Option<PartitionExprVersion> {
+    pub(crate) fn version(&self, region: RegionNumber) -> Option<PartitionExprVersion> {
         self.versions.get(&region).copied().flatten()
     }
 
@@ -758,6 +758,76 @@ impl TablePartitioner {
             }
         }
         Ok(())
+    }
+
+    /// Bulk counterpart of [`Self::fill_partition_defaults`]: appends omitted partition
+    /// columns with their default (NULL for a nullable column without one), matching
+    /// how row inserts route them. Returns `None` when nothing is appended.
+    ///
+    /// An omitted `NOT NULL` partition column without a default is rejected here, since
+    /// splitting the batch would fail as an internal error. Logical metric tables and
+    /// tags restored from a sparse primary key are left to the routing rule.
+    pub(crate) fn fill_bulk_partition_columns(
+        &self,
+        batch: &RecordBatch,
+        table_info: &TableInfo,
+    ) -> Result<Option<RecordBatch>> {
+        if matches!(
+            self.rule.eval_context(),
+            PartitionEvalContext::WithTableId { .. }
+        ) {
+            return Ok(None);
+        }
+        let has_primary_key = batch
+            .column_by_name(consts::PRIMARY_KEY_COLUMN_NAME)
+            .is_some();
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for name in self.rule.partition_columns() {
+            if batch.column_by_name(name).is_some()
+                || (has_primary_key
+                    && self
+                        .sparse_partition_columns
+                        .iter()
+                        .any(|c| &c.name == name))
+            {
+                continue;
+            }
+            let Some(column) = table_info.meta.schema.column_schema_by_name(name) else {
+                continue;
+            };
+            let vector = column
+                .create_default_vector(batch.num_rows())
+                .context(error::ColumnDefaultValueSnafu { column: name })?
+                .with_context(|| error::InvalidInsertRequestSnafu {
+                    reason: format!(
+                        "Partition column '{name}' is missing and has no default value"
+                    ),
+                })?;
+            let array = vector.to_arrow_array();
+            fields.push(Arc::new(
+                Field::new(name, array.data_type().clone(), column.is_nullable())
+                    .with_metadata(column.metadata().clone()),
+            ));
+            columns.push(array);
+        }
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let schema = batch.schema();
+        let fields = schema
+            .fields()
+            .iter()
+            .cloned()
+            .chain(fields)
+            .collect::<Vec<_>>();
+        let columns = batch.columns().iter().cloned().chain(columns).collect();
+        RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            columns,
+        )
+        .context(error::ComputeArrowSnafu)
+        .map(Some)
     }
 }
 

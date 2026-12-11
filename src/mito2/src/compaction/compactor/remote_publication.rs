@@ -250,9 +250,22 @@ impl RemotePublication {
     ) -> Result<()> {
         let region_id = region.region_id;
         let options = &region.current_version.options;
+        let captured = &region.region_metadata;
+        let current = &manifest.metadata;
+        // Compaction can materialize a cast. Publishing after another type change
+        // could make the output read differently from the original inputs.
+        let same_column_types = Arc::ptr_eq(captured, current)
+            || captured.column_metadatas.iter().all(|column| {
+                current
+                    .column_by_id(column.column_id)
+                    .is_none_or(|other| column.is_same_datatype(other))
+            });
         ensure!(
-            manifest.metadata.region_id == region_id
-                && manifest.metadata == region.region_metadata
+            current.region_id == region_id
+                && captured.region_id == current.region_id
+                && captured.partition_expr_version == current.partition_expr_version
+                && captured.partition_expr == current.partition_expr
+                && same_column_types
                 && manifest.pending_tails.is_empty()
                 && manifest
                     .append_mode
@@ -263,7 +276,7 @@ impl RemotePublication {
                     manifest
                         .files
                         .get(&f.file_id)
-                        .is_some_and(|current| same_data_file(f, current))
+                        .is_some_and(|current| f.same_compaction_data(current))
                 }),
             StaleCompactionExecutionSnafu { region_id }
         );
@@ -281,23 +294,4 @@ impl RemotePublication {
         );
         Ok(())
     }
-}
-
-/// Returns whether two entries describe the same data file.
-///
-/// Async index builds republish an existing SST with only index metadata changed,
-/// and that publication can land between the pick and this unit's commit. The
-/// merge and its removal depend on the data file, so compare everything except
-/// the index generation the pick cannot freeze.
-fn same_data_file(picked: &FileMeta, current: &FileMeta) -> bool {
-    let mut picked = picked.clone();
-    let mut current = current.clone();
-    for meta in [&mut picked, &mut current] {
-        meta.available_indexes = Default::default();
-        meta.indexes = Default::default();
-        meta.json_path_index_skips.clear();
-        meta.index_file_size = 0;
-        meta.index_version = 0;
-    }
-    picked == current
 }

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use chrono::{Datelike, Months, NaiveDate};
+use common_base::term_token::extract_anchored_prefix;
 use common_recordbatch::DfRecordBatch;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_telemetry::{debug, warn};
@@ -469,12 +470,78 @@ impl Predicate {
             .context(error::DatafusionSnafu)?;
         let dyn_filters = self.dyn_filter_phy_exprs()?;
 
-        Ok(self
-            .exprs
-            .iter()
-            .filter_map(|expr| Self::to_plain_physical_expr(expr, df_schema.as_ref()).ok())
-            .chain(dyn_filters)
-            .collect::<Vec<_>>())
+        let mut physical_exprs = Vec::with_capacity(self.exprs.len() + dyn_filters.len());
+        for expr in self.exprs.iter() {
+            if let Ok(physical) = Self::to_plain_physical_expr(expr, df_schema.as_ref()) {
+                physical_exprs.push(physical);
+            }
+            physical_exprs.extend(Self::regex_prefix_pruning_exprs(
+                expr,
+                schema,
+                df_schema.as_ref(),
+            ));
+        }
+        physical_exprs.extend(dyn_filters);
+
+        Ok(physical_exprs)
+    }
+
+    /// Builds the range an anchored-prefix regex implies for the column it matches, so min/max
+    /// statistics can prune with it.
+    ///
+    /// `col =~ '^abcd.*'` only matches texts starting with `abcd`, i.e. `abcd <= col < abce`,
+    /// which is what `LIKE 'abcd%'` already implies today. The original predicate keeps its own
+    /// physical expr, so these only ever add pruning. Nothing is returned when the shape is not a
+    /// regex comparison of a string column to a literal prefix: a missing prefix, `!~`, a
+    /// non-column left operand, another column type, or a comparison the physical planner rejects.
+    fn regex_prefix_pruning_exprs(
+        expr: &Expr,
+        schema: &arrow::datatypes::SchemaRef,
+        df_schema: &DFSchema,
+    ) -> Vec<Arc<dyn PhysicalExpr>> {
+        let Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::RegexMatch,
+            right,
+        }) = expr
+        else {
+            return Vec::new();
+        };
+        let Expr::Column(column) = left.as_ref() else {
+            return Vec::new();
+        };
+        let Expr::Literal(pattern, _) = right.as_ref() else {
+            return Vec::new();
+        };
+        let Some(prefix) = pattern
+            .try_as_str()
+            .flatten()
+            .and_then(extract_anchored_prefix)
+        else {
+            return Vec::new();
+        };
+        let Ok(field) = schema.field_with_name(&column.name) else {
+            return Vec::new();
+        };
+        if !is_string_type(field.data_type()) {
+            return Vec::new();
+        }
+        let mut bounds = vec![(Operator::GtEq, prefix.clone())];
+        if let Some(successor) = prefix_successor(&prefix) {
+            bounds.push((Operator::Lt, successor));
+        }
+
+        bounds
+            .into_iter()
+            .filter_map(|(op, bound)| {
+                let comparison = Expr::BinaryExpr(BinaryExpr {
+                    left: Box::new(Expr::Column(column.clone())),
+                    op,
+                    right: Box::new(Expr::Literal(string_scalar(bound, field.data_type()), None)),
+                });
+                Self::to_plain_physical_expr(&comparison, df_schema).ok()
+            })
+            .collect()
     }
 
     /// Evaluates the predicate against the `stats`.
@@ -516,6 +583,42 @@ impl Predicate {
         }
         res
     }
+}
+
+/// Returns whether `data_type` is a string layout whose min/max statistics an ordering comparison
+/// can bound.
+fn is_string_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+    )
+}
+
+/// Wraps `value` in the literal of the string type `data_type`, so comparing it to the column needs
+/// no cast.
+fn string_scalar(value: String, data_type: &ArrowDataType) -> ScalarValue {
+    match data_type {
+        ArrowDataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(value)),
+        ArrowDataType::Utf8View => ScalarValue::Utf8View(Some(value)),
+        _ => ScalarValue::Utf8(Some(value)),
+    }
+}
+
+/// Returns the smallest string greater than every string starting with `prefix`.
+///
+/// The successor increments the last scalar and drops what it cannot increment when that carries:
+/// `ab\u{ff}` becomes `ab\u{100}`, and `ab\u{10ffff}` becomes `ac`. Returns `None` if there is no
+/// such string, i.e. for an empty prefix or one made only of `char::MAX`.
+fn prefix_successor(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        // Surrogates are not `char`s, so a `\u{d7ff}` tail carries into `\u{e000}`.
+        if let Some(next) = (u32::from(last) + 1..=u32::from(char::MAX)).find_map(char::from_u32) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 /// Returns whether `data_type` is a string layout [`SimpleFilterEvaluator`] can evaluate.
@@ -3093,6 +3196,119 @@ mod tests {
             evaluated.downcast_ref::<PrecompiledRegexExpr>().is_some(),
             "evaluation must precompile the pattern: {evaluated}"
         );
+    }
+
+    /// Returns the `(operator, literal)` pairs of the string range bounds in `physical`.
+    fn string_bounds(physical: &Arc<dyn PhysicalExpr>) -> Vec<(Operator, String)> {
+        let mut bounds = Vec::new();
+        physical
+            .apply(|node| {
+                if let Some(binary) = node.downcast_ref::<PhysicalBinaryExpr>()
+                    && matches!(binary.op(), Operator::GtEq | Operator::Lt)
+                    && let Some(literal) = binary
+                        .right()
+                        .downcast_ref::<datafusion_physical_expr::expressions::Literal>(
+                    )
+                    && let Some(value) = literal.value().try_as_str().flatten()
+                {
+                    bounds.push((*binary.op(), value.to_string()));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        bounds
+    }
+
+    /// An anchored-prefix regex proves a range on the column it matches, so pruning gets that range
+    /// as extra conjuncts next to the original predicate.
+    #[test]
+    fn test_pruning_adds_anchored_regex_prefix_range() {
+        let (schema, _) = regex_batch(
+            DataType::Utf8,
+            Arc::new(StringArray::from(vec![Some("abcd"), None])) as ArrayRef,
+            true,
+        );
+        let expr = regex_expr("host", Operator::RegexMatch, "^abcd.*");
+
+        let pruning = Predicate::new(vec![expr.clone()])
+            .to_pruning_physical_exprs(&schema)
+            .unwrap();
+        assert_eq!(3, pruning.len(), "{pruning:?}");
+        // The original predicate still runs, unchanged.
+        assert_eq!(
+            arrow_regex_expr(&expr, &schema).to_string(),
+            pruning[0].to_string()
+        );
+        // `^abcd.*` only matches texts starting with `abcd`, i.e. `abcd <= col < abce`.
+        assert_eq!(
+            vec![
+                (Operator::GtEq, "abcd".to_string()),
+                (Operator::Lt, "abce".to_string()),
+            ],
+            string_bounds(&pruning[1])
+                .into_iter()
+                .chain(string_bounds(&pruning[2]))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A prefix the pattern does not prove, an unparsable pattern, `!~`, or a column no string
+    /// statistics describe leaves pruning with the original predicate alone.
+    #[test]
+    fn test_pruning_skips_regex_without_a_usable_prefix() {
+        let (schema, _) = regex_batch(
+            DataType::Utf8,
+            Arc::new(StringArray::from(vec![Some("abcd")])) as ArrayRef,
+            false,
+        );
+        let (numeric_schema, _) = regex_batch(
+            DataType::Int32,
+            Arc::new(Int32Array::from(vec![123])) as ArrayRef,
+            false,
+        );
+
+        // The unanchored, `^`, `(?m)`, `(?i)`, alternation and invalid-pattern cases are covered by
+        // `test_anchored_prefix` and never reach a different path here. What this test adds is the
+        // pruning-level wiring: `!~` must not synthesize a range, and an integer column has no
+        // string bounds to tighten.
+        // `!~` matches texts that do not start with the prefix.
+        let op = Operator::RegexNotMatch;
+        let pattern = "^abc.*";
+        let expr = regex_expr("host", op, pattern);
+        let pruning = Predicate::new(vec![expr.clone()])
+            .to_pruning_physical_exprs(&schema)
+            .unwrap();
+        assert_eq!(1, pruning.len(), "{op:?} {pattern:?}: {pruning:?}");
+        assert_eq!(
+            arrow_regex_expr(&expr, &schema).to_string(),
+            pruning[0].to_string(),
+            "{op:?} {pattern:?}"
+        );
+
+        // The min/max of an integer column are not string bounds the prefix could tighten.
+        let expr = regex_expr("host", Operator::RegexMatch, "^1.*");
+        let pruning = Predicate::new(vec![expr])
+            .to_pruning_physical_exprs(&numeric_schema)
+            .unwrap();
+        assert!(
+            pruning
+                .iter()
+                .all(|physical| string_bounds(physical).is_empty()),
+            "{pruning:?}"
+        );
+    }
+
+    #[test]
+    fn test_prefix_successor() {
+        assert_eq!(Some("abce".to_string()), prefix_successor("abcd"));
+        // The last scalar carries into the one before it.
+        assert_eq!(Some("ab\u{100}".to_string()), prefix_successor("ab\u{ff}"));
+        assert_eq!(Some("ac".to_string()), prefix_successor("ab\u{10ffff}"));
+        // A surrogate is not a `char`, so the tail carries past it.
+        assert_eq!(Some("a\u{e000}".to_string()), prefix_successor("a\u{d7ff}"));
+        // Nothing sorts after every string starting with the maximum scalar.
+        assert_eq!(None, prefix_successor("\u{10ffff}"));
+        assert_eq!(None, prefix_successor(""));
     }
 
     /// Pruning still applies the numeric conjunct of a predicate that also holds a regex, so

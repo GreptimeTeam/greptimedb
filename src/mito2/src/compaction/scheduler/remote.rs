@@ -27,7 +27,7 @@ use crate::compaction::compactor::{CompactionRegion, RemotePublication};
 use crate::compaction::format_panic_reason;
 use crate::compaction::picker::PickerOutput;
 use crate::compaction::scheduler::local::InflightCompaction;
-use crate::compaction::task::CompactionTask;
+use crate::compaction::task::{CompactionLocation, CompactionTask};
 use crate::compaction::unit::CompactionUnit;
 use crate::error::{CompactionCancelledSnafu, RemoteCompactionSnafu, Result, UnexpectedSnafu};
 use crate::manifest::action::RegionEdit;
@@ -140,7 +140,8 @@ impl RemoteUnitScheduler {
         let Some(result) = outcome.transpose() else {
             return Some(task);
         };
-        task.complete(result, self.start_time, "remote").await;
+        task.complete(result, self.start_time, CompactionLocation::Remote)
+            .await;
         None
     }
 

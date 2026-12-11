@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use common_telemetry::{info, warn};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
@@ -27,12 +27,13 @@ use crate::error::{
     self, MissingRequiredParameterSnafu, ParseBoolSnafu, Result, RuntimeSwitchManagerSnafu,
     UnsupportedSnafu,
 };
+use crate::metasrv::Metasrv;
 use crate::service::admin::HttpHandler;
-use crate::service::admin::util::{ErrorHandler, to_json_response, to_not_found_response};
+use crate::service::admin::util::{self, ErrorHandler, to_json_response, to_not_found_response};
 
 #[derive(Clone)]
 pub struct MaintenanceHandler {
-    pub manager: RuntimeSwitchManagerRef,
+    pub metasrv: Arc<Metasrv>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,7 +87,8 @@ impl TryFrom<MaintenanceResponse> for String {
 impl MaintenanceHandler {
     pub(crate) async fn get_maintenance(&self) -> crate::Result<MaintenanceResponse> {
         let enabled = self
-            .manager
+            .metasrv
+            .runtime_switch_manager()
             .maintenance_mode()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -94,7 +96,9 @@ impl MaintenanceHandler {
     }
 
     pub(crate) async fn set_maintenance(&self) -> crate::Result<MaintenanceResponse> {
-        self.manager
+        util::ensure_leader(&self.metasrv)?;
+        self.metasrv
+            .runtime_switch_manager()
             .set_maintenance_mode()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -104,7 +108,9 @@ impl MaintenanceHandler {
     }
 
     pub(crate) async fn unset_maintenance(&self) -> crate::Result<MaintenanceResponse> {
-        self.manager
+        util::ensure_leader(&self.metasrv)?;
+        self.metasrv
+            .runtime_switch_manager()
             .unset_maintenance_mode()
             .await
             .context(RuntimeSwitchManagerSnafu)?;

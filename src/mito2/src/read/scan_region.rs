@@ -57,6 +57,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
     PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties, TimeRangeFingerprint,
+    TimeRangeRows,
 };
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
@@ -2280,23 +2281,29 @@ pub struct StreamContext {
 }
 
 impl StreamContext {
-    /// See [RegionScanner::time_range_fingerprint].
+    /// See [RegionScanner::time_range_fingerprints].
     ///
     /// A memtable read yields no rows outside the time range of the scan range that holds
     /// it, even rows written while the scan runs: bulk memtables read the parts captured
     /// when the scan was built, and other memtables are cut to that time range. The time
     /// range can be wider than the memtable, as a sequential scan merges overlapping
     /// memtable and file ranges. So every range with a memtable source makes its whole
-    /// time range unfingerprintable, and no other range gets rows from memtables.
-    pub(crate) fn time_range_fingerprint(
+    /// time range unfingerprintable, and no other range gets rows from memtables. A time
+    /// range that no such range and no file overlaps has no rows.
+    ///
+    /// Each file and memtable range is matched to the time ranges it overlaps by binary
+    /// search, so the cost grows with the sources and their overlaps, not with the number
+    /// of time ranges times the number of sources.
+    pub(crate) fn time_range_fingerprints(
         &self,
-        start: Timestamp,
-        end: Timestamp,
-    ) -> Option<TimeRangeFingerprint> {
+        ranges: &[(Timestamp, Timestamp)],
+    ) -> Vec<TimeRangeRows> {
+        debug_assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0));
+        let unknown = || vec![TimeRangeRows::Unknown; ranges.len()];
         let input = &self.input;
         #[cfg(feature = "enterprise")]
         if !input.extension_ranges.is_empty() {
-            return None;
+            return unknown();
         }
         // A snapshot bound hides rows of files that keep their source sequences, and two
         // scans of the same files can bind different bounds. A series row selector picks
@@ -2308,62 +2315,83 @@ impl StreamContext {
             || !input.filter_deleted
             || input.series_row_selector.is_some()
         {
-            return None;
+            return unknown();
         }
-        let overlaps = |(min, max): (Timestamp, Timestamp)| min < end && max >= start;
-        let reads_memtable = |range: &RangeMeta| {
-            range
+        // The time ranges overlapping the inclusive `[min, max]`.
+        let overlapping = |(min, max): (Timestamp, Timestamp)| {
+            ranges.partition_point(|(_, end)| *end <= min)
+                ..ranges.partition_point(|(start, _)| *start <= max)
+        };
+
+        let mut reads_memtable = vec![false; ranges.len()];
+        for range in &self.ranges {
+            if range
                 .row_group_indices
                 .iter()
                 .any(|index| self.is_mem_range_index(*index))
-        };
-        if self
-            .ranges
-            .iter()
-            .any(|range| reads_memtable(range) && overlaps(range.time_range))
-        {
-            return None;
+            {
+                for i in overlapping(range.time_range) {
+                    reads_memtable[i] = true;
+                }
+            }
+        }
+        let mut files = vec![Vec::new(); ranges.len()];
+        for file in &input.files {
+            let meta = file.meta_ref();
+            let key = (
+                file.file_id().file_id(),
+                file.region_id().as_u64(),
+                meta.index_version,
+                meta.sequence.map_or(0, |s| s.get()),
+                meta.preserve_row_sequence,
+            );
+            for i in overlapping(file.time_range()) {
+                if !reads_memtable[i] {
+                    files[i].push(key);
+                }
+            }
         }
 
         let metadata = input.region_metadata();
-        let mut files: Vec<_> = input
-            .files
-            .iter()
-            .filter(|file| overlaps(file.time_range()))
-            .map(|file| {
-                let meta = file.meta_ref();
-                (
-                    file.file_id().file_id(),
-                    file.region_id().as_u64(),
-                    meta.index_version,
-                    meta.sequence.map_or(0, |s| s.get()),
-                    meta.preserve_row_sequence,
-                )
-            })
-            .collect();
-        files.sort_unstable();
-
-        let mut bytes = Vec::with_capacity(32 + files.len() * 41);
-        bytes.extend_from_slice(&metadata.region_id.as_u64().to_le_bytes());
-        bytes.extend_from_slice(&metadata.schema_version.to_le_bytes());
-        bytes.extend_from_slice(&metadata.partition_expr_version.to_le_bytes());
+        let mut header = Vec::with_capacity(32);
+        header.extend_from_slice(&metadata.region_id.as_u64().to_le_bytes());
+        header.extend_from_slice(&metadata.schema_version.to_le_bytes());
+        header.extend_from_slice(&metadata.partition_expr_version.to_le_bytes());
         // The version decides most comparisons; the expression itself makes equality exact.
         let partition_expr = metadata.partition_expr.as_deref().unwrap_or_default();
-        bytes.extend_from_slice(&(partition_expr.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(partition_expr.as_bytes());
-        bytes.push(input.append_mode as u8);
-        bytes.push(match input.merge_mode {
+        header.extend_from_slice(&(partition_expr.len() as u64).to_le_bytes());
+        header.extend_from_slice(partition_expr.as_bytes());
+        header.push(input.append_mode as u8);
+        header.push(match input.merge_mode {
             MergeMode::LastRow => 0,
             MergeMode::LastNonNull => 1,
         });
-        for (file_id, source_region, index_version, sequence, preserve_row_sequence) in files {
-            bytes.extend_from_slice(file_id.as_bytes());
-            bytes.extend_from_slice(&source_region.to_le_bytes());
-            bytes.extend_from_slice(&index_version.to_le_bytes());
-            bytes.extend_from_slice(&sequence.to_le_bytes());
-            bytes.push(preserve_row_sequence as u8);
-        }
-        Some(TimeRangeFingerprint::new(bytes))
+
+        reads_memtable
+            .into_iter()
+            .zip(files)
+            .map(|(reads_memtable, mut files)| {
+                if reads_memtable {
+                    return TimeRangeRows::Unknown;
+                }
+                if files.is_empty() {
+                    return TimeRangeRows::Empty;
+                }
+                files.sort_unstable();
+                let mut bytes = Vec::with_capacity(header.len() + files.len() * 41);
+                bytes.extend_from_slice(&header);
+                for (file_id, source_region, index_version, sequence, preserve_row_sequence) in
+                    files
+                {
+                    bytes.extend_from_slice(file_id.as_bytes());
+                    bytes.extend_from_slice(&source_region.to_le_bytes());
+                    bytes.extend_from_slice(&index_version.to_le_bytes());
+                    bytes.extend_from_slice(&sequence.to_le_bytes());
+                    bytes.push(preserve_row_sequence as u8);
+                }
+                TimeRangeRows::Fingerprint(TimeRangeFingerprint::new(bytes))
+            })
+            .collect()
     }
 
     /// Creates a new [StreamContext] for [SeqScan].

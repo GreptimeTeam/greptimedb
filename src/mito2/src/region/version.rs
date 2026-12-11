@@ -37,7 +37,7 @@ use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::version::{MemtableVersion, MemtableVersionRef};
 use crate::memtable::{MemtableBuilderRef, MemtableId};
 use crate::region::options::RegionOptions;
-use crate::sst::file::{FileMeta, FileMetaRef};
+use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::version::{SstVersion, SstVersionRef};
 use crate::wal::EntryId;
@@ -258,7 +258,7 @@ impl VersionControl {
     }
 
     /// Truncate current version.
-    pub(crate) fn truncate(&self, truncate_kind: TruncateKind) {
+    pub(crate) fn truncate(&self, truncate_kind: TruncateKind, series_indexes: Vec<RegionFileId>) {
         let version = self.current().version;
 
         match truncate_kind {
@@ -287,15 +287,10 @@ impl VersionControl {
                 version_data.version = new_version;
             }
             TruncateKind::Partial { files_to_remove } => {
-                let new_version = Arc::new(
-                    VersionBuilder::from_version(version)
-                        .remove_files(files_to_remove.into_iter())
-                        .build(),
-                );
-
-                let mut version_data = self.data.write().unwrap();
-                // notice since it's partial, no need to mark all files as deleted
-                version_data.version = new_version;
+                let mut builder =
+                    VersionBuilder::from_version(version).remove_files(files_to_remove.into_iter());
+                Arc::make_mut(&mut builder.ssts).remove_series_indexes(series_indexes.into_iter());
+                self.data.write().unwrap().version = Arc::new(builder.build());
             }
         };
     }
@@ -402,8 +397,6 @@ pub(crate) struct Version {
     /// If compaction options contain a time window, it will overwrite this value
     /// when creating a new version from the [VersionBuilder].
     pub(crate) compaction_time_window: Option<Duration>,
-    /// Fixed native series index window width, retained after index removal.
-    pub(crate) series_window_seconds: Option<i64>,
     /// Options of the region.
     pub(crate) options: RegionOptions,
     /// WAL ranges the region still has to recover.
@@ -437,7 +430,6 @@ pub(crate) struct VersionBuilder {
     flushed_sequence: SequenceNumber,
     truncated_entry_id: Option<EntryId>,
     compaction_time_window: Option<Duration>,
-    series_window_seconds: Option<i64>,
     options: RegionOptions,
     pending_tails: Vec<PendingTail>,
 }
@@ -453,7 +445,6 @@ impl VersionBuilder {
             flushed_sequence: 0,
             truncated_entry_id: None,
             compaction_time_window: None,
-            series_window_seconds: None,
             options: RegionOptions::default(),
             pending_tails: Vec::new(),
         }
@@ -469,7 +460,6 @@ impl VersionBuilder {
             flushed_sequence: version.flushed_sequence,
             truncated_entry_id: version.truncated_entry_id,
             compaction_time_window: version.compaction_time_window,
-            series_window_seconds: version.series_window_seconds,
             options: version.options.clone(),
             pending_tails: version.pending_tails.clone(),
         }
@@ -525,11 +515,6 @@ impl VersionBuilder {
         self
     }
 
-    pub(crate) fn series_window_seconds(mut self, width: Option<i64>) -> Self {
-        self.series_window_seconds = width;
-        self
-    }
-
     /// Apply edit to the builder.
     pub(crate) fn apply_edit(mut self, edit: RegionEdit, file_purger: FilePurgerRef) -> Self {
         if let Some(entry_id) = edit.flushed_entry_id {
@@ -541,9 +526,6 @@ impl VersionBuilder {
         if let Some(window) = edit.compaction_time_window {
             self.compaction_time_window = Some(window);
         }
-        self.series_window_seconds = self
-            .series_window_seconds
-            .or_else(|| edit.series_window_seconds());
         if edit.has_file_changes() {
             let mut ssts = (*self.ssts).clone();
             ssts.add_series_indexes(file_purger.clone(), edit.series_indexes_to_add.into_iter());
@@ -630,7 +612,6 @@ impl VersionBuilder {
             flushed_sequence: self.flushed_sequence,
             truncated_entry_id: self.truncated_entry_id,
             compaction_time_window,
-            series_window_seconds: self.series_window_seconds,
             options: self.options,
             pending_tails: self.pending_tails,
         }

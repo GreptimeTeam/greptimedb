@@ -26,6 +26,11 @@ pub trait DataSource {
     /// Retrieves a stream of record batches based on the provided scan request.
     fn get_stream(&self, request: ScanRequest) -> Result<SendableRecordBatchStream, BoxedError>;
 
+    /// Whether a scan must stay on the frontend rather than be rebuilt on a datanode.
+    fn requires_frontend_scan(&self) -> bool {
+        false
+    }
+
     /// Builds a physical plan for the scan request if the data source needs to
     /// expose its execution semantics to DataFusion.
     fn get_physical_plan(
