@@ -17,7 +17,7 @@ mod test_only;
 
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,7 @@ pub struct SimpleBulkMemtable {
     dedup: bool,
     merge_mode: MergeMode,
     num_rows: AtomicUsize,
+    possibly_flushed: AtomicBool,
     series: RwLock<Series>,
 }
 
@@ -85,6 +86,7 @@ impl SimpleBulkMemtable {
             dedup,
             merge_mode,
             num_rows: AtomicUsize::new(0),
+            possibly_flushed: AtomicBool::new(false),
             series,
         }
     }
@@ -147,6 +149,14 @@ impl Debug for SimpleBulkMemtable {
 impl Memtable for SimpleBulkMemtable {
     fn id(&self) -> MemtableId {
         self.id
+    }
+
+    fn mark_possibly_flushed(&self) {
+        self.possibly_flushed.store(true, Ordering::Relaxed);
+    }
+
+    fn is_possibly_flushed(&self) -> bool {
+        self.possibly_flushed.load(Ordering::Relaxed)
     }
 
     fn write(&self, kvs: &KeyValues) -> error::Result<()> {

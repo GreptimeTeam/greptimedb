@@ -2879,27 +2879,6 @@ mod tests {
     }
 
     #[test]
-    fn test_possibly_flushed_state_is_shared_by_clones() {
-        let metadata = metadata_for_test();
-        let memtable: MemtableRef = Arc::new(BulkMemtable::new(
-            0,
-            BulkMemtableConfig::default(),
-            metadata.clone(),
-            None,
-            None,
-            false,
-            MergeMode::LastRow,
-        ));
-        let snapshot = memtable.clone();
-        memtable.freeze().unwrap();
-
-        assert!(!snapshot.is_possibly_flushed());
-        memtable.mark_possibly_flushed();
-        assert!(snapshot.is_possibly_flushed());
-        assert!(!memtable.fork(1, &metadata).is_possibly_flushed());
-    }
-
-    #[test]
     fn test_bulk_memtable_fork() {
         let metadata = metadata_for_test();
         let original_memtable = BulkMemtable::new_with_row_group_size_and_encoding(

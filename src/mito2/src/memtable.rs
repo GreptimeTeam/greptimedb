@@ -322,14 +322,12 @@ pub trait Memtable: Send + Sync + fmt::Debug {
 
     /// Marks that a flush may have published this memtable's encoded SSTs.
     ///
-    /// Implementations that return encoded SSTs with reusable file IDs must
-    /// override this method and [Self::is_possibly_flushed].
-    fn mark_possibly_flushed(&self) {}
+    /// The mark is shared by references to this memtable and lasts for its lifetime.
+    fn mark_possibly_flushed(&self);
 
-    /// Returns whether retry cleanup must preserve this memtable's encoded SSTs.
-    fn is_possibly_flushed(&self) -> bool {
-        false
-    }
+    /// Returns whether a previous flush may have published this memtable.
+    /// New and forked memtables start unmarked.
+    fn is_possibly_flushed(&self) -> bool;
 
     /// Returns the [MemtableStats] info of Memtable.
     fn stats(&self) -> MemtableStats;
@@ -1004,8 +1002,51 @@ mod tests {
 
     use super::*;
     use crate::flush::{WriteBufferManager, WriteBufferManagerImpl};
-    use crate::memtable::bulk::BulkMemtableConfig;
+    use crate::memtable::bulk::{BulkMemtable, BulkMemtableConfig};
+    use crate::memtable::simple_bulk_memtable::SimpleBulkMemtable;
+    use crate::memtable::time_series::TimeSeriesMemtable;
+    use crate::test_util::memtable_util::{EmptyMemtable, metadata_for_test};
     use crate::test_util::sst_util::sst_region_metadata;
+
+    #[test]
+    fn test_possibly_flushed_state_is_shared_by_clones() {
+        let metadata = metadata_for_test();
+        let memtables: [MemtableRef; 4] = [
+            Arc::new(BulkMemtable::new(
+                0,
+                BulkMemtableConfig::default(),
+                metadata.clone(),
+                None,
+                None,
+                false,
+                MergeMode::LastRow,
+            )),
+            Arc::new(TimeSeriesMemtable::new(
+                metadata.clone(),
+                0,
+                None,
+                false,
+                MergeMode::LastRow,
+            )),
+            Arc::new(SimpleBulkMemtable::new(
+                0,
+                metadata.clone(),
+                None,
+                false,
+                MergeMode::LastRow,
+            )),
+            Arc::new(EmptyMemtable::new(0)),
+        ];
+        for memtable in memtables {
+            let snapshot = memtable.clone();
+            memtable.freeze().unwrap();
+
+            assert!(!snapshot.is_possibly_flushed());
+            memtable.mark_possibly_flushed();
+            assert!(snapshot.is_possibly_flushed());
+            assert!(!memtable.fork(1, &metadata).is_possibly_flushed());
+        }
+    }
 
     #[test]
     fn test_alloc_tracker_without_manager() {
