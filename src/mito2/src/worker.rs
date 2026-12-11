@@ -39,8 +39,8 @@ pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use common_base::Plugins;
@@ -77,8 +77,8 @@ use crate::memtable::{MemtableBuilderProvider, MemtableId};
 use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::{
-    CatchupRegions, CatchupRegionsRef, MitoRegionRef, OpeningRegions, OpeningRegionsRef, RegionMap,
-    RegionMapRef,
+    CatchupRegions, CatchupRegionsRef, MitoRegion, MitoRegionRef, OpeningRegions,
+    OpeningRegionsRef, RegionMap, RegionMapRef,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, BulkInsertRequest, DdlRequest, OptionOutputTx,
@@ -87,8 +87,7 @@ use crate::request::{
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{LocalScheduler, SchedulerRef};
 use crate::series_index::{SeriesIndexTaskState, spawn_series_index_tasks};
-use crate::sst::FormatType;
-use crate::sst::file::{FileFormat, RegionFileId};
+use crate::sst::file::RegionFileId;
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildScheduler;
 use crate::sst::index::handler::IndexKindProviderRef;
@@ -483,6 +482,12 @@ impl WorkerGroup {
             .flat_map(|worker| worker.regions.list_regions())
     }
 
+    pub(crate) fn region_weak_refs(&self) -> impl Iterator<Item = Weak<MitoRegion>> + use<'_> {
+        self.workers
+            .iter()
+            .flat_map(|worker| worker.regions.region_weak_refs())
+    }
+
     pub(crate) fn object_store_manager(&self) -> &ObjectStoreManagerRef {
         &self.object_store_manager
     }
@@ -791,33 +796,20 @@ impl<S: LogStore> WorkerStarter<S> {
         let (sender, receiver) = mpsc::channel(self.config.worker_channel_size);
 
         let running = Arc::new(AtomicBool::new(true));
-        let (series_index_task_state, series_index_receiver) =
-            if self.config.experimental_enable_series_index {
-                let (mut state, receiver) =
-                    SeriesIndexTaskState::new(self.id, self.config.worker_channel_size);
-                state.worker = Some(sender.clone());
-                (Some(Arc::new(state)), Some(receiver))
-            } else {
-                (None, None)
-            };
-        let series_index_handle = series_index_task_state
-            .clone()
-            .zip(series_index_receiver)
-            .map(|(state, receiver)| {
-                spawn_series_index_tasks(
-                    self.id,
-                    self.cache_manager.write_cache().cloned(),
-                    self.schema_metadata_manager.clone(),
-                    regions.clone(),
-                    state,
-                    receiver,
-                    self.config.experimental_series_index_bucket_width,
-                    self.config.experimental_series_index_min_files,
-                    self.config.experimental_series_index_grace_period,
-                    self.config.experimental_series_index_maintenance_interval,
-                    self.time_provider.clone(),
-                )
-            });
+        let (mut state, series_index_receiver) =
+            SeriesIndexTaskState::new(self.id, self.config.worker_channel_size);
+        state.worker = Some(sender.clone());
+        let series_index_task_state = Arc::new(state);
+        let series_index_handle = spawn_series_index_tasks(
+            self.id,
+            self.cache_manager.write_cache().cloned(),
+            regions.clone(),
+            self.schema_metadata_manager.clone(),
+            series_index_task_state.clone(),
+            series_index_receiver,
+            self.config.experimental_series_index_maintenance_interval,
+            self.time_provider.clone(),
+        );
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
         #[cfg(test)]
@@ -898,7 +890,7 @@ impl<S: LogStore> WorkerStarter<S> {
             catchup_regions,
             sender,
             handle: Mutex::new(Some(handle)),
-            series_index_handle: Mutex::new(series_index_handle),
+            series_index_handle: Mutex::new(Some(series_index_handle)),
             series_index_task_state,
             running,
             #[cfg(test)]
@@ -926,7 +918,7 @@ pub(crate) struct RegionWorker {
     /// Handle to the sequential series-index task.
     series_index_handle: Mutex<Option<JoinHandle<()>>>,
     /// Controls the worker-owned series-index task.
-    series_index_task_state: Option<Arc<SeriesIndexTaskState>>,
+    series_index_task_state: Arc<SeriesIndexTaskState>,
     /// Whether to run the worker thread.
     running: Arc<AtomicBool>,
     #[cfg(test)]
@@ -963,9 +955,7 @@ impl RegionWorker {
             );
             // Manually set the running flag to false to avoid printing more warning logs.
             self.set_running(false);
-            if let Some(state) = &self.series_index_task_state {
-                state.stop();
-            }
+            self.series_index_task_state.stop();
             return Err(request_with_time.request);
         }
 
@@ -978,9 +968,7 @@ impl RegionWorker {
     async fn stop(&self) -> Result<()> {
         let handle = self.handle.lock().await.take();
         self.set_running(false);
-        if let Some(state) = &self.series_index_task_state {
-            state.stop();
-        }
+        self.series_index_task_state.stop();
 
         let mut worker_result = Ok(());
         if let Some(handle) = handle {
@@ -1055,20 +1043,11 @@ impl RegionWorker {
     pub(crate) fn regions(&self) -> &RegionMapRef {
         &self.regions
     }
-
-    #[cfg(test)]
-    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
-        self.series_index_task_state
-            .as_ref()
-            .is_some_and(|state| state.has_pending_wake(region_id))
-    }
 }
 
 impl Drop for RegionWorker {
     fn drop(&mut self) {
-        if let Some(state) = &self.series_index_task_state {
-            state.stop();
-        }
+        self.series_index_task_state.stop();
         if self.is_running() {
             self.set_running(false);
             // Once we drop the sender, the worker thread will receive a disconnected error.
@@ -1313,7 +1292,7 @@ struct RegionWorkerLoop<S> {
     /// Scheduler for index build task.
     index_build_scheduler: IndexBuildScheduler,
     /// Controls the worker-owned series-index task.
-    series_index_task_state: Option<Arc<SeriesIndexTaskState>>,
+    series_index_task_state: Arc<SeriesIndexTaskState>,
     /// Schedules background flush requests.
     flush_scheduler: FlushScheduler,
     /// Scheduler for compaction tasks.
@@ -1642,6 +1621,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 WorkerRequest::EditRegion(request) => {
                     self.handle_incoming_region_edit(request);
                 }
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender } => {
+                    self.finalize_lease_promotion(region_id, sender);
+                }
                 WorkerRequest::PauseCompaction { region_id, sender } => {
                     self.compaction_scheduler
                         .pause_compaction(region_id, sender);
@@ -1830,9 +1812,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // Finish this opening batch before the worker can process a close/reopen,
                 // without waiting for the background opener to resume after the ACK.
                 let senders = self.opening_regions.remove_sender(region_id);
-                if let Some(state) = &self.series_index_task_state {
-                    state.wake(region_id);
-                }
                 let _ = registered.send(());
                 for sender in senders {
                     sender.send(Ok(0));
@@ -1880,14 +1859,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             BackgroundNotify::StagingEnded(drained) => {
                 self.stalled_requests.remove_staging_drain(&region_id);
                 self.handle_region_stalled_requests(&region_id, true).await;
-                if let Some(state) = &self.series_index_task_state
-                    && self.regions.get_region(region_id).is_some_and(|region| {
-                        region.is_writable()
-                            && region.version().options.sst_format == Some(FormatType::Narthex)
-                    })
-                {
-                    state.wake(region_id);
-                }
                 let _ = drained.send(());
             }
             BackgroundNotify::RegionEdit(req) => self.handle_region_edit_result(req).await,
@@ -1948,6 +1919,39 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if !is_reload_result {
             self.maybe_reload_region(region_id);
         }
+    }
+
+    /// Saves the metadata the opener backfilled for a region a Leader lease promoted, like the
+    /// Leader case of `set_role_state_gracefully` but without its role change, which would end
+    /// a staging session entered since the lease.
+    fn finalize_lease_promotion(&mut self, region_id: RegionId, sender: oneshot::Sender<()>) {
+        let Some(region) = self.regions.get_region(region_id) else {
+            let _ = sender.send(());
+            return;
+        };
+        #[cfg(feature = "hdfs-object-store")]
+        let sweep_older_than = self.config.gc.unknown_file_lingering_time;
+        #[cfg(feature = "hdfs-object-store")]
+        let sweep_limiter = self.sweep_limiter.clone();
+        let request_sender = self.sender.clone();
+        common_runtime::spawn_global(async move {
+            handle_catchup::persist_backfilled_metadata_and_notify_if_fenced(
+                &request_sender,
+                &region,
+            )
+            .await;
+            // A staging session may still be writing its staging files.
+            #[cfg(feature = "hdfs-object-store")]
+            if region.may_finish_deferred_lease_work() {
+                temp_file_sweeper::spawn_region_sweep(
+                    region.access_layer(),
+                    region_id,
+                    sweep_older_than,
+                    sweep_limiter,
+                );
+            }
+            let _ = sender.send(());
+        });
     }
 
     /// Handles `set_region_role_gracefully`.
@@ -2071,14 +2075,10 @@ impl<S> RegionWorkerLoop<S> {
         edit: RegionEdit,
         memtables_to_remove: &[MemtableId],
     ) {
-        let wake = self.series_index_task_state.as_ref().filter(|_| {
-            edit.files_to_add
-                .iter()
-                .any(|file| matches!(file.format, FileFormat::NarthexSamples(_)))
-        });
+        let published_indexes = !edit.series_indexes_to_add.is_empty();
         region.apply_published_edit(edit, memtables_to_remove).await;
-        if let Some(state) = wake {
-            state.wake(region.region_id);
+        if published_indexes {
+            self.series_index_task_state.wake(region.region_id);
         }
     }
 
@@ -2560,7 +2560,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_worker_group_start_stop() {
-        for (enabled, existing_index) in [(false, false), (true, false), (false, true)] {
+        for existing_index in [false, true] {
             // Use a fresh WAL directory for each case: stopping workers does not stop the log store.
             let env = TestEnv::with_prefix("group-stop").await;
             let root = env.data_home().join("series_index");
@@ -2573,15 +2573,14 @@ mod tests {
             let group = env
                 .create_worker_group(MitoConfig {
                     num_workers: 4,
-                    experimental_enable_series_index: enabled,
+
                     experimental_series_index_maintenance_interval: Duration::from_secs(3600),
                     ..Default::default()
                 })
                 .await;
 
             for worker in &group.workers {
-                assert_eq!(worker.series_index_task_state.is_some(), enabled);
-                assert_eq!(worker.series_index_handle.lock().await.is_some(), enabled);
+                assert!(worker.series_index_handle.lock().await.is_some());
             }
             assert_eq!(root.is_dir(), existing_index);
             if existing_index {

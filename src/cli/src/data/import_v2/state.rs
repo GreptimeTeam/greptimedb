@@ -187,6 +187,42 @@ where
         })
 }
 
+/// Default checkpoint path for the legacy identity of `schemas`: the path the
+/// CLI derived while it folded schema names. Earlier releases wrote their
+/// checkpoints here.
+pub(crate) fn legacy_default_state_path(
+    snapshot_id: &str,
+    target_addr: &str,
+    catalog: &str,
+    schemas: &[String],
+) -> Option<PathBuf> {
+    let home = default_home_dir_with(|key| std::env::var_os(key));
+    let cwd = std::env::current_dir().ok();
+    legacy_default_state_path_with(
+        home.as_deref(),
+        cwd.as_deref(),
+        snapshot_id,
+        target_addr,
+        catalog,
+        schemas,
+    )
+}
+
+fn legacy_default_state_path_with(
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+    snapshot_id: &str,
+    target_addr: &str,
+    catalog: &str,
+    schemas: &[String],
+) -> Option<PathBuf> {
+    default_state_path_for_file_with(
+        home,
+        cwd,
+        legacy_import_state_file_name(snapshot_id, target_addr, catalog, schemas),
+    )
+}
+
 fn default_state_path_with(
     home: Option<&Path>,
     cwd: Option<&Path>,
@@ -195,7 +231,18 @@ fn default_state_path_with(
     catalog: &str,
     schemas: &[String],
 ) -> Option<PathBuf> {
-    let file_name = import_state_file_name(snapshot_id, target_addr, catalog, schemas);
+    default_state_path_for_file_with(
+        home,
+        cwd,
+        import_state_file_name(snapshot_id, target_addr, catalog, schemas),
+    )
+}
+
+fn default_state_path_for_file_with(
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+    file_name: String,
+) -> Option<PathBuf> {
     match (home, cwd) {
         (Some(home), _) => Some(
             home.join(IMPORT_STATE_ROOT)
@@ -213,15 +260,48 @@ fn import_state_file_name(
     catalog: &str,
     schemas: &[String],
 ) -> String {
+    import_state_file_name_for_hash(
+        snapshot_id,
+        target_addr,
+        import_identity_hash(catalog, schemas),
+    )
+}
+
+fn legacy_import_state_file_name(
+    snapshot_id: &str,
+    target_addr: &str,
+    catalog: &str,
+    schemas: &[String],
+) -> String {
+    import_state_file_name_for_hash(
+        snapshot_id,
+        target_addr,
+        import_identity_hash_for(catalog, &legacy_canonical_schema_selection(schemas)),
+    )
+}
+
+fn import_state_file_name_for_hash(snapshot_id: &str, target_addr: &str, hash: String) -> String {
     format!(
         ".import_state_{}_{}_{}.json",
         encode_path_segment(snapshot_id),
         encode_path_segment(target_addr),
-        import_identity_hash(catalog, schemas)
+        hash
     )
 }
 
 pub(crate) fn canonical_schema_selection(schemas: &[String]) -> Vec<String> {
+    let mut canonicalized = schemas.to_vec();
+    canonicalized.sort();
+    canonicalized.dedup();
+    canonicalized
+}
+
+/// The selection as the folding CLI derived it: each selected schema
+/// ASCII-lowercased, then sorted and deduped.
+///
+/// Only used to locate - and refuse - a checkpoint written by that CLI. It
+/// never identifies a selection we import, and never a task.
+pub(crate) fn legacy_canonical_schema_selection(schemas: &[String]) -> Vec<String> {
     let mut canonicalized = schemas
         .iter()
         .map(|schema| schema.to_ascii_lowercase())
@@ -236,6 +316,10 @@ pub(crate) fn canonical_schema_selection(schemas: &[String]) -> Vec<String> {
 /// Rust does not guarantee its algorithm across releases, which would make a
 /// state file written by one toolchain undiscoverable by another.
 fn import_identity_hash(catalog: &str, schemas: &[String]) -> String {
+    import_identity_hash_for(catalog, &canonical_schema_selection(schemas))
+}
+
+fn import_identity_hash_for(catalog: &str, selection: &[String]) -> String {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
 
@@ -252,7 +336,7 @@ fn import_identity_hash(catalog: &str, schemas: &[String]) -> String {
     // 0xff cannot appear in valid UTF-8, so it works as an unambiguous
     // field separator between adjacent identifiers.
     hash = hash_bytes(hash, &[0xff]);
-    for schema in canonical_schema_selection(schemas) {
+    for schema in selection {
         hash = hash_bytes(hash, schema.as_bytes());
         hash = hash_bytes(hash, &[0xff]);
     }
@@ -768,6 +852,77 @@ mod tests {
 
         assert_ne!(first, second);
         assert_ne!(first, third);
+    }
+
+    #[test]
+    fn test_legacy_default_state_path_is_the_folded_identity() {
+        let home = tempdir().unwrap();
+        let schemas = vec!["Prod".to_string()];
+
+        let legacy = legacy_default_state_path_with(
+            Some(home.path()),
+            None,
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &schemas,
+        )
+        .unwrap();
+        let exact = default_state_path_with(
+            Some(home.path()),
+            None,
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &schemas,
+        )
+        .unwrap();
+        // The folding CLI wrote the checkpoint of the folded selection, which
+        // is exactly the `prod` selection below.
+        let folded = default_state_path_with(
+            Some(home.path()),
+            None,
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &["prod".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            vec!["prod".to_string()],
+            legacy_canonical_schema_selection(&schemas)
+        );
+        assert_eq!(legacy, folded);
+        assert_ne!(legacy, exact);
+    }
+
+    #[test]
+    fn test_default_state_path_isolated_by_schema_case() {
+        let cwd = tempdir().unwrap();
+        let upper = vec!["Prod".to_string()];
+        let lower = vec!["prod".to_string()];
+
+        let first = default_state_path_with(
+            None,
+            Some(cwd.path()),
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &upper,
+        )
+        .unwrap();
+        let second = default_state_path_with(
+            None,
+            Some(cwd.path()),
+            "snapshot-1",
+            "127.0.0.1:4000",
+            "greptime",
+            &lower,
+        )
+        .unwrap();
+
+        assert_ne!(first, second);
     }
 
     #[test]

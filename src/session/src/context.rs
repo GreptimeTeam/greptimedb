@@ -165,6 +165,11 @@ pub struct QueryContext {
     /// Local-only opt-in for logical metric writes, independent of ordinary-table batching.
     #[builder(default)]
     logical_batching_enabled: bool,
+    /// Local-only switch of the broadcast fallback: the retry replans the query without the
+    /// broadcast materialization. Never transported in protobuf extensions, as no datanode reads
+    /// it.
+    #[builder(default)]
+    disable_broadcast_materialize: bool,
     /// Track which protocol the query comes from.
     #[builder(default)]
     channel: Channel,
@@ -650,6 +655,19 @@ impl QueryContext {
             .is_some_and(|(remote_query_id, value)| value == remote_query_id)
     }
 
+    /// Turns off the broadcast materialization of the distributed join rewrite for this query.
+    ///
+    /// The query level fallback of a failed broadcast materialization replans with this switch, so
+    /// the second plan is the frontend join the default planner produces.
+    pub fn set_disable_broadcast_materialize(&mut self) {
+        self.disable_broadcast_materialize = true;
+    }
+
+    /// Whether this query must keep the frontend join instead of materializing a broadcast side.
+    pub fn disable_broadcast_materialize(&self) -> bool {
+        self.disable_broadcast_materialize
+    }
+
     pub fn extensions(&self) -> HashMap<String, String> {
         self.extensions.clone()
     }
@@ -927,6 +945,7 @@ impl QueryContextBuilder {
             confirmed_writes: false,
             memory_scope: self.memory_scope.unwrap_or_default(),
             logical_batching_enabled: self.logical_batching_enabled.unwrap_or_default(),
+            disable_broadcast_materialize: self.disable_broadcast_materialize.unwrap_or_default(),
             process_id: self.process_id.unwrap_or_default(),
             conn_info: self.conn_info.unwrap_or_default(),
             protocol_ctx: self.protocol_ctx.unwrap_or_default(),
@@ -985,6 +1004,7 @@ pub struct ConfigurationVariables {
     pg_datestyle_format: ArcSwap<(PGDateTimeStyle, PGDateOrder)>,
     pg_intervalstyle_format: ArcSwap<PGIntervalStyle>,
     query_options: RwLock<HashMap<String, String>>,
+    experimental_dist_join: ArcSwap<bool>,
 }
 
 impl Clone for ConfigurationVariables {
@@ -994,6 +1014,7 @@ impl Clone for ConfigurationVariables {
             pg_datestyle_format: ArcSwap::new(self.pg_datestyle_format.load().clone()),
             pg_intervalstyle_format: ArcSwap::new(self.pg_intervalstyle_format.load().clone()),
             query_options: RwLock::new(self.query_options.read().unwrap().clone()),
+            experimental_dist_join: ArcSwap::new(self.experimental_dist_join.load().clone()),
         }
     }
 }
@@ -1065,6 +1086,16 @@ impl ConfigurationVariables {
     /// Returns the session's canonical query option overrides.
     pub fn query_options(&self) -> HashMap<String, String> {
         self.query_options.read().unwrap().clone()
+    }
+
+    /// Whether the session opted into the cost heuristic of the materialized broadcast join
+    /// rewrite (`SET experimental_dist_join = true`).
+    pub fn experimental_dist_join(&self) -> bool {
+        **self.experimental_dist_join.load()
+    }
+
+    pub fn set_experimental_dist_join(&self, enabled: bool) {
+        self.experimental_dist_join.swap(Arc::new(enabled));
     }
 }
 

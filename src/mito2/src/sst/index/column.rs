@@ -38,7 +38,7 @@ use crate::sst::parquet::format::PrimaryKeyArray;
 ///
 /// # Details
 ///
-/// The caller guarantees that the materialized leaf type matches the type hint.
+/// The returned vector retains the SST's physical leaf type, including when a hint has changed.
 ///
 /// JSON2 builders propagate ancestor nulls to child arrays. SST reads and schema
 /// adaptation preserve this invariant, so no ancestor null bitmap merging is needed.

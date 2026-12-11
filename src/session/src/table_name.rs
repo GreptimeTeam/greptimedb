@@ -198,4 +198,64 @@ mod tests {
             table_idents_to_full_name(&tql_table, &query_ctx).unwrap()
         );
     }
+
+    /// Ingestion stores the names it receives verbatim, so a lookup must not fold
+    /// non-ASCII characters: `Датчик` only resolves to a table named `Датчик`.
+    #[test]
+    fn test_table_idents_to_full_name_keeps_non_ascii_names() {
+        let query_ctx = Arc::new(QueryContext::with("greptime", "public"));
+
+        let extract_single = |sql: &str| -> ObjectName {
+            let stmt = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            let mut tables = extract_tables_from_statement_checked(&stmt).unwrap();
+            let table = tables.next().unwrap();
+            assert!(tables.next().is_none());
+            table
+        };
+
+        for sql in [
+            "SELECT * FROM Датчик",
+            r#"SELECT * FROM "Датчик""#,
+            "SELECT * FROM `Датчик`",
+        ] {
+            assert_eq!(
+                (
+                    "greptime".to_string(),
+                    "public".to_string(),
+                    "Датчик".to_string()
+                ),
+                table_idents_to_full_name(&extract_single(sql), &query_ctx).unwrap(),
+                "{sql}"
+            );
+        }
+
+        // ASCII letters still fold, so the ASCII part of a mixed name is lowered.
+        assert_eq!(
+            (
+                "greptime".to_string(),
+                "public".to_string(),
+                "Датчик_prod".to_string()
+            ),
+            table_idents_to_full_name(&extract_single("SELECT * FROM Датчик_PROD"), &query_ctx)
+                .unwrap()
+        );
+        assert_eq!(
+            (
+                "greptime".to_string(),
+                "public".to_string(),
+                "Датчик_Prod".to_string()
+            ),
+            table_idents_to_full_name(
+                &extract_single(r#"SELECT * FROM "Датчик_Prod""#),
+                &query_ctx
+            )
+            .unwrap()
+        );
+    }
 }

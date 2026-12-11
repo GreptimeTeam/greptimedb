@@ -34,12 +34,15 @@ use common_meta::instruction::CacheIdent;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::{Peer, PeerRef};
 use common_meta::rpc::router;
+use datatypes::arrow::record_batch::RecordBatch;
 use futures::future;
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
+use partition::partition::RegionMask;
 use prometheus::Histogram;
 use session::write_progress::WriteProgress;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, RegionNumber};
+use table::metadata::TableInfo;
 use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
@@ -48,6 +51,43 @@ pub use self::options::WriteRetryOptions;
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
 use crate::req_convert::TablePartitioner;
+
+/// Best-effort markers a follow-up (a Flow dirty-window notification) needs for
+/// one write entry.
+///
+/// The dispatcher reports an entry only once storage acknowledged exactly the
+/// rows it carries, so a rejected or short acknowledgement never produces a
+/// marker. An entry keeps its own identity through batching, splitting and
+/// retries, which a region id cannot: one request may hold several entries for
+/// the same region, and a route refresh may move an entry to other regions.
+/// Implementations must never affect the write itself.
+pub(crate) trait EntryNotification: Send + Sync {
+    /// Rows this entry is expected to acknowledge.
+    fn expected_rows(&self) -> usize;
+
+    /// Records that storage acknowledged this entry.
+    fn acknowledge(&self);
+
+    /// Rebuilds this entry's markers from the borrowed payload of a rebuilt
+    /// single-entry request, so a repartitioned entry never keeps the timestamps of
+    /// the region it came from. `table_info` is the refreshed metadata the rebuilt
+    /// payload will be stored with, never the metadata of the original request.
+    /// `None` skips the follow-up for this entry.
+    fn rebuild(&self, body: &Body, table_info: &TableInfo) -> Option<Arc<dyn EntryNotification>>;
+
+    /// Observes the decoded batch and exact masks of a changed bulk route. The
+    /// partitioner owns the rebuild; this only replaces process-local markers.
+    fn rebuild_bulk(
+        &self,
+        _batch: &RecordBatch,
+        _masks: &HashMap<RegionNumber, RegionMask>,
+    ) -> Option<HashMap<RegionNumber, Arc<dyn EntryNotification>>> {
+        None
+    }
+}
+
+/// One optional notification per request entry, in payload order.
+pub(crate) type EntryNotifications = Vec<Option<Arc<dyn EntryNotification>>>;
 
 /// Dispatches already partitioned writes, retaining only failed payloads for retries.
 pub struct WriteDispatcher {
@@ -148,68 +188,30 @@ impl WriteDispatcher {
     pub(crate) async fn prepare(
         &self,
         requests: Vec<RegionRequest>,
-    ) -> error::Result<Vec<(PeerRef, RegionRequest)>> {
-        let requests = requests
-            .into_iter()
-            .map(|mut request| {
-                let header = request.header.take();
-                (header, split_request(request))
-            })
-            .collect::<Vec<_>>();
-        let regions = requests
-            .iter()
-            .flat_map(|(_, requests)| requests)
-            .map(write_region_id)
-            .collect::<Result<Vec<_>>>()
-            .context(RequestRegionSnafu)?;
-        let peers = self
-            .resolve_peers(&regions)
-            .await
-            .context(FindRegionLeaderSnafu)?;
-        let mut writes = Vec::new();
-        // Preserve each original envelope and peer batching when retries are disabled.
-        for (header, requests) in requests {
-            let mut by_peer: HashMap<PeerRef, RegionRequest> = HashMap::new();
-            for request in requests {
-                let peer = get_peer(
-                    &peers,
-                    write_region_id(&request).context(RequestRegionSnafu)?,
-                )
-                .context(RequestRegionSnafu)?;
-                match by_peer.entry(peer) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(request);
-                    }
-                    Entry::Occupied(mut entry) => match (&mut entry.get_mut().body, request.body) {
-                        (Some(Body::Inserts(existing)), Some(Body::Inserts(next))) => {
-                            existing.requests.extend(next.requests)
-                        }
-                        (Some(Body::Deletes(existing)), Some(Body::Deletes(next))) => {
-                            existing.requests.extend(next.requests)
-                        }
-                        _ => {
-                            return UnexpectedSnafu {
-                                err_msg: "Cannot combine different write kinds",
-                            }
-                            .fail()
-                            .context(RequestRegionSnafu);
-                        }
-                    },
-                }
-            }
-            for (peer, mut request) in by_peer {
-                request.header = header.clone();
-                writes.push((peer, request));
-            }
-        }
-        Ok(writes)
+    ) -> error::Result<Vec<(PeerRef, RegionRequest, EntryNotifications)>> {
+        self.prepare_with(
+            requests
+                .into_iter()
+                .map(|request| (request, EntryNotifications::new()))
+                .collect(),
+        )
+        .await
+    }
+
+    /// Resolves routes, keeping each request's entry notifications aligned with the
+    /// entries this write will actually send.
+    pub(crate) async fn prepare_with(
+        &self,
+        requests: Vec<(RegionRequest, EntryNotifications)>,
+    ) -> error::Result<Vec<(PeerRef, RegionRequest, EntryNotifications)>> {
+        prepare_with_notifications(&self.partition_manager, requests).await
     }
 
     /// Sends requests using routes already resolved by the caller.
     /// Cancellation stops future retries while allowing in-flight requests to complete.
     pub(crate) async fn execute(
         &self,
-        writes: Vec<(PeerRef, RegionRequest)>,
+        writes: Vec<(PeerRef, RegionRequest, EntryNotifications)>,
         histogram: Option<Histogram>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<RegionResponse> {
@@ -219,21 +221,30 @@ impl WriteDispatcher {
 
     pub(crate) async fn execute_with_progress(
         &self,
-        writes: Vec<(PeerRef, RegionRequest)>,
+        writes: Vec<(PeerRef, RegionRequest, EntryNotifications)>,
         histogram: Option<Histogram>,
         cancellation: Option<&CancellationToken>,
         progress: Option<Arc<WriteProgress>>,
     ) -> Result<RegionResponse> {
         let histogram = histogram.as_ref();
         let progress = progress.as_ref();
-        let attempts = future::join_all(writes.into_iter().map(|(peer, request)| async move {
-            if self.retry.is_some() || progress.is_some() {
-                self.send_batch(peer, request, Vec::new(), histogram, progress)
+        let attempts = future::join_all(writes.into_iter().map(
+            |(peer, request, notifications)| async move {
+                if self.retry.is_some() || progress.is_some() || !notifications.is_empty() {
+                    self.send_batch(
+                        peer,
+                        request,
+                        Vec::new(),
+                        histogram,
+                        progress,
+                        notifications,
+                    )
                     .await
-            } else {
-                vec![(Vec::new(), self.send(peer, request, histogram).await)]
-            }
-        }))
+                } else {
+                    vec![(Vec::new(), self.send(peer, request, histogram).await)]
+                }
+            },
+        ))
         .await
         .into_iter()
         .flatten()
@@ -271,6 +282,7 @@ impl WriteDispatcher {
                         request: Arc::new(request),
                         attribution,
                         owners: None,
+                        notification: None,
                     },
                     histogram,
                 )
@@ -331,12 +343,38 @@ impl WriteDispatcher {
         owners: Vec<Vec<usize>>,
         histogram: Option<&Histogram>,
         progress: Option<&Arc<WriteProgress>>,
+        notifications: EntryNotifications,
     ) -> Vec<(Vec<usize>, WriteAttempt)> {
         if !matches!(&request.body, Some(Body::Inserts(_) | Body::Deletes(_))) {
-            return vec![(
-                owners.into_iter().flatten().collect(),
-                self.send(peer, request, histogram).await,
-            )];
+            let notification = notifications.first().cloned().flatten();
+            let write = RoutedWrite {
+                peer,
+                request: Arc::new(request),
+                attribution: WriteAttribution::default(),
+                owners: None,
+                notification,
+            };
+            let attempt = if let Some(retry) = &self.retry {
+                retry.send(write, histogram).await
+            } else {
+                let _timer = histogram.map(Histogram::start_timer);
+                let datanode = self.node_manager.datanode(&write.peer).await;
+                match datanode.handle(write.request).await {
+                    Ok(response) => {
+                        if let Some(notification) = &write.notification
+                            && notification.expected_rows() == response.affected_rows
+                        {
+                            notification.acknowledge();
+                        }
+                        WriteAttempt::Success(response)
+                    }
+                    Err(error) => WriteAttempt::Failed {
+                        error,
+                        request: None,
+                    },
+                }
+            };
+            return vec![(owners.into_iter().flatten().collect(), attempt)];
         }
         // Upgrade datanodes first and roll back frontends first: old datanodes
         // cannot report which entries succeeded, so retrying a batch may replay writes.
@@ -350,17 +388,28 @@ impl WriteDispatcher {
                     if let Some(progress) = progress {
                         progress.add_written(response.affected_rows);
                     }
+                    record_entry_notifications(&notifications, None, response.affected_rows);
                     vec![WriteAttempt::Success(response)]
                 }
-                Err(Error::PartialRegion { response }) => {
+                Err(Error::PartialRegion { mut response }) => {
                     if let Some(progress) = progress {
                         progress.add_written(response.affected_rows);
                     }
+                    record_entry_notifications(
+                        &notifications,
+                        Some(&response.failures),
+                        response.affected_rows,
+                    );
                     let mut attempts = vec![WriteAttempt::Success(RegionResponse {
                         affected_rows: response.affected_rows,
                         extensions: response.extensions,
                         metadata: Vec::new(),
+                        sketch: None,
                     })];
+                    // Without retries the caller receives the first failed entry's
+                    // error, as it does from a legacy server: keep that entry's error
+                    // even when storage reports its failures out of order.
+                    response.failures.sort_unstable_by_key(|(index, _)| *index);
                     attempts.extend(response.failures.into_iter().map(|(_, error)| {
                         WriteAttempt::Failed {
                             error,
@@ -389,6 +438,7 @@ impl WriteDispatcher {
                 if let Some(progress) = progress {
                     progress.add_written(response.affected_rows);
                 }
+                record_entry_notifications(&notifications, None, response.affected_rows);
                 return vec![(
                     owners.into_iter().flatten().collect(),
                     WriteAttempt::Success(response),
@@ -418,6 +468,11 @@ impl WriteDispatcher {
                 if let Some(progress) = progress {
                     progress.add_written(response.affected_rows);
                 }
+                record_entry_notifications(
+                    &notifications,
+                    Some(&response.failures),
+                    response.affected_rows,
+                );
                 let mut failures: HashMap<_, _> = response.failures.into_iter().collect();
                 let mut attempts = Vec::new();
                 let mut success_owners = Vec::new();
@@ -425,11 +480,13 @@ impl WriteDispatcher {
                     let owners = owners.next();
                     if let Some(error) = failures.remove(&index) {
                         let failed_owners = owners.clone().unwrap_or_default();
+                        let notification = notifications.get(index).cloned().flatten();
                         let request = error.retry_hint().is_retryable().then(|| RoutedWrite {
                             peer: Arc::clone(&peer),
                             attribution: direct_attribution(&request, progress.cloned()),
                             request: Arc::new(request),
                             owners,
+                            notification,
                         });
                         attempts.push((failed_owners, WriteAttempt::Failed { error, request }));
                     } else {
@@ -444,6 +501,7 @@ impl WriteDispatcher {
                             affected_rows: response.affected_rows,
                             extensions: response.extensions,
                             metadata: Vec::new(),
+                            sketch: None,
                         }),
                     ),
                 );
@@ -454,14 +512,17 @@ impl WriteDispatcher {
                 let error = Arc::new(error);
                 requests
                     .into_iter()
-                    .map(|request| {
+                    .enumerate()
+                    .map(|(index, request)| {
                         let owners = owners.next();
                         let failed_owners = owners.clone().unwrap_or_default();
+                        let notification = notifications.get(index).cloned().flatten();
                         let request = error.retry_hint().is_retryable().then(|| RoutedWrite {
                             peer: Arc::clone(&peer),
                             attribution: direct_attribution(&request, progress.cloned()),
                             request: Arc::new(request),
                             owners,
+                            notification,
                         });
                         (
                             failed_owners,
@@ -490,6 +551,79 @@ impl WriteDispatcher {
     }
 }
 
+async fn prepare_with_notifications(
+    partition_manager: &PartitionRuleManagerRef,
+    requests: Vec<(RegionRequest, EntryNotifications)>,
+) -> error::Result<Vec<(PeerRef, RegionRequest, EntryNotifications)>> {
+    let requests = requests
+        .into_iter()
+        .map(|(mut request, notifications)| {
+            let header = request.header.take();
+            (header, split_request(request), notifications)
+        })
+        .collect::<Vec<_>>();
+    let regions = requests
+        .iter()
+        .flat_map(|(_, requests, _)| requests)
+        .map(write_region_id)
+        .collect::<Result<Vec<_>>>()
+        .context(RequestRegionSnafu)?;
+    let peers = resolve_peers(partition_manager, &regions)
+        .await
+        .context(FindRegionLeaderSnafu)?;
+    let mut writes = Vec::new();
+    // Preserve each original envelope and peer batching when retries are disabled.
+    for (header, requests, notifications) in requests {
+        // A caller that requested no follow-up keeps the plain path: no placeholder
+        // entry, so the dispatcher does not switch this write to a notification send.
+        let wants_notifications = !notifications.is_empty();
+        let mut by_peer: HashMap<PeerRef, (RegionRequest, EntryNotifications)> = HashMap::new();
+        for (index, request) in requests.into_iter().enumerate() {
+            let notification = notifications.get(index).cloned().flatten();
+            let peer = get_peer(
+                &peers,
+                write_region_id(&request).context(RequestRegionSnafu)?,
+            )
+            .context(RequestRegionSnafu)?;
+            match by_peer.entry(peer) {
+                Entry::Vacant(entry) => {
+                    let mut entry_notifications = EntryNotifications::new();
+                    if wants_notifications {
+                        entry_notifications.push(notification);
+                    }
+                    entry.insert((request, entry_notifications));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (existing, existing_notifications) = entry.get_mut();
+                    match (&mut existing.body, request.body) {
+                        (Some(Body::Inserts(existing)), Some(Body::Inserts(next))) => {
+                            existing.requests.extend(next.requests)
+                        }
+                        (Some(Body::Deletes(existing)), Some(Body::Deletes(next))) => {
+                            existing.requests.extend(next.requests)
+                        }
+                        _ => {
+                            return UnexpectedSnafu {
+                                err_msg: "Cannot combine different write kinds",
+                            }
+                            .fail()
+                            .context(RequestRegionSnafu);
+                        }
+                    }
+                    if wants_notifications {
+                        existing_notifications.push(notification);
+                    }
+                }
+            }
+        }
+        for (peer, (mut request, notifications)) in by_peer {
+            request.header = header.clone();
+            writes.push((peer, request, notifications));
+        }
+    }
+    Ok(writes)
+}
+
 /// Sends shared requests and coordinates retries with refreshed routes.
 struct WriteRetry {
     node_manager: NodeManagerRef,
@@ -505,6 +639,8 @@ pub(crate) struct RoutedWrite {
     request: Arc<RegionRequest>,
     attribution: WriteAttribution,
     owners: Option<Vec<usize>>,
+    /// One entry: its notification survives requeue and is rebuilt on route refresh.
+    notification: Option<Arc<dyn EntryNotification>>,
 }
 
 impl WriteRetry {
@@ -512,7 +648,9 @@ impl WriteRetry {
         let _timer = histogram.map(Histogram::start_timer);
         let requester = self.node_manager.datanode(&write.peer).await;
         match requester.handle(Arc::clone(&write.request)).await {
-            Ok(response) => acknowledged(response, &write.attribution),
+            Ok(response) => {
+                acknowledged_response(response, &write.attribution, write.notification.as_deref())
+            }
             Err(error) => {
                 let request = error.retry_hint().is_retryable().then_some(write);
                 WriteAttempt::Failed { error, request }
@@ -673,7 +811,10 @@ impl WriteRetry {
             partitioners.insert(table_id, (table_info, partitioner));
         }
         let mut rebuilt_requests = Vec::new();
+        let mut rebuilt_owners = Vec::new();
+        let mut rebuilt_notifications = Vec::new();
         for write in writes {
+            let notification = write.notification.as_ref();
             let request = Arc::try_unwrap(write.request).map_err(|_| {
                 UnexpectedSnafu {
                     err_msg: "Write request is still shared after its RPC completed",
@@ -687,26 +828,44 @@ impl WriteRetry {
                 })?;
             if let Some(owners) = write.owners {
                 let requests = partitioner
-                    .rebuild_tracked_write_requests(request, table_info, Some(owners))
+                    .rebuild_tracked_write_requests_with_notification(
+                        request,
+                        table_info,
+                        Some(owners),
+                        notification,
+                    )
                     .map_err(BoxedError::new)
                     .context(ExternalSnafu)?;
-                rebuilt_requests.extend(
-                    requests
-                        .into_iter()
-                        .map(|(request, owners)| ((request, WriteAttribution::default()), owners)),
-                );
+                for (request, owners, notification) in requests {
+                    rebuilt_notifications.push(notification);
+                    rebuilt_owners.push(owners);
+                    rebuilt_requests.push((request, WriteAttribution::default()));
+                }
             } else {
                 let requests = partitioner
-                    .rebuild_attributed_write(request, table_info, write.attribution)
+                    .rebuild_attributed_write_with_notification(
+                        request,
+                        table_info,
+                        write.attribution,
+                        notification,
+                    )
                     .map_err(BoxedError::new)
                     .context(ExternalSnafu)?;
-                rebuilt_requests.extend(requests.into_iter().map(|request| (request, None)));
+                for (request, attribution, notification) in requests {
+                    rebuilt_notifications.push(notification);
+                    rebuilt_owners.push(None);
+                    rebuilt_requests.push((request, attribution));
+                }
             }
         }
-        let (requests, owners): (Vec<_>, Vec<_>) = rebuilt_requests.into_iter().unzip();
-        let mut writes = self.prepare(requests).await?;
-        for (write, owners) in writes.iter_mut().zip(owners) {
+        let mut writes = self.prepare(rebuilt_requests).await?;
+        for ((write, owners), notification) in writes
+            .iter_mut()
+            .zip(rebuilt_owners)
+            .zip(rebuilt_notifications)
+        {
             write.owners = owners;
+            write.notification = notification;
         }
         Ok(writes)
     }
@@ -732,6 +891,7 @@ impl WriteRetry {
                     request: Arc::new(request),
                     attribution,
                     owners: None,
+                    notification: None,
                 })
             })
             .collect()
@@ -761,6 +921,63 @@ impl WriteRetry {
             .invalidate(&Context::default(), &caches)
             .await
     }
+}
+
+/// Records the entries storage acknowledged.
+///
+/// A whole response only confirms its entries when it acknowledged exactly the rows
+/// they carry; a partial response names its failed entries by payload index, so the
+/// remaining ones are validated as a group and recorded individually. A missing
+/// notification on any non-failed entry aborts recording for the whole group rather
+/// than contributing its size, which is why callers attach one notification per entry
+/// whenever a follow-up is active.
+fn record_entry_notifications(
+    notifications: &EntryNotifications,
+    failures: Option<&[(usize, Error)]>,
+    acknowledged_rows: usize,
+) {
+    if notifications.is_empty() {
+        return;
+    }
+    let failed =
+        |index: usize| failures.is_some_and(|failures| failures.iter().any(|(i, _)| *i == index));
+    let mut expected = 0usize;
+    let mut acknowledged = Vec::new();
+    for (index, notification) in notifications.iter().enumerate() {
+        if failed(index) {
+            continue;
+        }
+        let Some(notification) = notification else {
+            return;
+        };
+        let Some(total) = expected.checked_add(notification.expected_rows()) else {
+            return;
+        };
+        expected = total;
+        acknowledged.push(notification);
+    }
+    if expected != acknowledged_rows {
+        return;
+    }
+    for notification in acknowledged {
+        notification.acknowledge();
+    }
+}
+
+/// Acknowledges a single-entry response and keeps its notification.
+fn acknowledged_response(
+    response: RegionResponse,
+    attribution: &WriteAttribution,
+    notification: Option<&dyn EntryNotification>,
+) -> WriteAttempt {
+    let attempt = acknowledged(response, attribution);
+    if let WriteAttempt::Success(response) = &attempt
+        && let Some(notification) = notification
+        && notification.expected_rows() == response.affected_rows
+    {
+        notification.acknowledge();
+    }
+    attempt
 }
 
 fn acknowledged(response: RegionResponse, attribution: &WriteAttribution) -> WriteAttempt {

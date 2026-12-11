@@ -1,7 +1,3 @@
-mode = 'standalone'
-enable_memory_catalog = false
-require_lease_before_startup = true
-
 [query]
 parallelism = 4
 

@@ -18,7 +18,7 @@ use ::auth::{
 };
 use api::v1::Basic;
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{self, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -92,11 +92,24 @@ pub(crate) async fn auth_config(State(auth_state): State<AuthState>) -> Json<Aut
     })
 }
 
+/// Catalog-only handlers do not use the request's schema for database operations.
+fn is_catalog_scoped_route<B>(req: &Request<B>) -> bool {
+    let Some(path) = req.extensions().get::<MatchedPath>() else {
+        return false;
+    };
+    // Use Axum's matched route template, not a URL prefix or client-selected scope.
+    // Axum dispatches HEAD to the corresponding GET handler by default.
+    matches!(
+        (req.method().as_str(), path.as_str()),
+        ("GET" | "HEAD", "/v1/dashboards" | "/v1/users/current")
+            | ("POST" | "DELETE", "/v1/dashboards/{dashboard_name}")
+    )
+}
+
 pub async fn inner_auth<B>(
     user_provider: Option<UserProviderRef>,
     mut req: Request<B>,
 ) -> std::result::Result<Request<B>, Response> {
-    // 1. prepare
     let (catalog, schema) = extract_catalog_and_schema(&req);
     // TODO(ruihang): move this out of auth module
     let timezone = extract_timezone(&req);
@@ -108,7 +121,6 @@ pub async fn inner_auth<B>(
     let query_ctx = query_ctx_builder.build();
     let need_auth = need_auth(&req);
 
-    // 2. check if auth is needed
     let user_provider = if let Some(user_provider) = user_provider.filter(|_| need_auth) {
         user_provider
     } else {
@@ -117,66 +129,48 @@ pub async fn inner_auth<B>(
         return Ok(req);
     };
 
-    // 3. bearer token auth (JWT / OAuth2). When an `Authorization: Bearer
-    //    <token>` header is present, authenticate via
-    //    [`UserProvider::auth_bearer_token`]; otherwise fall through to the
-    //    username/password path (Basic / influxdb / splunk) below.
-    if let Some(token) = extract_bearer_token(&req) {
-        match user_provider
-            .auth_bearer_token(token, &catalog, &schema)
-            .await
-        {
-            Ok(userinfo) => {
-                query_ctx.set_current_user(userinfo);
-                req.extensions_mut().insert(user_provider);
-                let _ = req.extensions_mut().insert(query_ctx);
-                return Ok(req);
-            }
+    // A Bearer header selects token authentication, with no password fallback.
+    let catalog_only = is_catalog_scoped_route(&req);
+    let (authenticated, failure_message) = if let Some(token) = extract_bearer_token(&req) {
+        let result = if catalog_only {
+            user_provider
+                .auth_bearer_token_catalog(token, &catalog)
+                .await
+        } else {
+            user_provider
+                .auth_bearer_token(token, &catalog, &schema)
+                .await
+        };
+        (result, "bearer token authentication failed")
+    } else {
+        let (username, password) = match extract_username_and_password(&req) {
+            Ok(credentials) => credentials,
             Err(e) => {
-                warn!(e; "bearer token authentication failed");
+                warn!(e; "extract username and password failed");
                 crate::metrics::METRIC_AUTH_FAILURE
                     .with_label_values(&[e.status_code().as_ref()])
                     .inc();
-                // Splunk HEC clients expect `{"text":"Invalid token","code":4}`
-                // (FORBIDDEN), not the generic 401 `ErrorResponse`.
                 if is_splunk_request(&req) {
-                    return Err(splunk_hec_err(StatusCode::FORBIDDEN, 4));
+                    // HEC: missing header -> 2 ("token is required"), else 4 ("invalid token").
+                    let (status, code) = match &e {
+                        error::Error::NotFoundAuthHeader { .. } => (StatusCode::UNAUTHORIZED, 2),
+                        _ => (StatusCode::FORBIDDEN, 4),
+                    };
+                    return Err(splunk_hec_err(status, code));
                 }
                 return Err(err_response(e));
             }
-        }
-    }
-
-    // 4. get username and pwd
-    let (username, password) = match extract_username_and_password(&req) {
-        Ok((username, password)) => (username, password),
-        Err(e) => {
-            warn!(e; "extract username and password failed");
-            crate::metrics::METRIC_AUTH_FAILURE
-                .with_label_values(&[e.status_code().as_ref()])
-                .inc();
-            if is_splunk_request(&req) {
-                // HEC: missing header -> 2 ("token is required"), else 4 ("invalid token").
-                let (status, code) = match &e {
-                    error::Error::NotFoundAuthHeader { .. } => (StatusCode::UNAUTHORIZED, 2),
-                    _ => (StatusCode::FORBIDDEN, 4),
-                };
-                return Err(splunk_hec_err(status, code));
-            }
-            return Err(err_response(e));
-        }
+        };
+        let id = auth::Identity::UserId(&username, None);
+        let password = auth::Password::PlainText(password);
+        let result = if catalog_only {
+            user_provider.auth_catalog(id, password, &catalog).await
+        } else {
+            user_provider.auth(id, password, &catalog, &schema).await
+        };
+        (result, "authenticate failed")
     };
-
-    // 5. auth
-    match user_provider
-        .auth(
-            auth::Identity::UserId(&username, None),
-            auth::Password::PlainText(password),
-            &catalog,
-            &schema,
-        )
-        .await
-    {
+    match authenticated {
         Ok(userinfo) => {
             query_ctx.set_current_user(userinfo);
             req.extensions_mut().insert(user_provider);
@@ -184,7 +178,7 @@ pub async fn inner_auth<B>(
             Ok(req)
         }
         Err(e) => {
-            warn!(e; "authenticate failed");
+            warn!(e; "{failure_message}");
             crate::metrics::METRIC_AUTH_FAILURE
                 .with_label_values(&[e.status_code().as_ref()])
                 .inc();
@@ -591,6 +585,167 @@ pub(crate) mod tests {
 
     pub(crate) struct ScopedUserProvider;
 
+    /// A provider that admits users to a catalog but to no schema, as a user
+    /// holding only catalog-scoped grants would be.
+    struct CatalogOnlyUserProvider;
+
+    #[async_trait::async_trait]
+    impl auth::UserProvider for CatalogOnlyUserProvider {
+        fn name(&self) -> &str {
+            "catalog-only-test"
+        }
+
+        async fn authenticate(
+            &self,
+            _: auth::Identity<'_>,
+            _: auth::Password<'_>,
+        ) -> auth::error::Result<auth::UserInfoRef> {
+            Ok(auth::userinfo_by_name(Some("reader".to_string())))
+        }
+
+        async fn authorize(
+            &self,
+            _: &str,
+            _: &str,
+            _: &auth::UserInfoRef,
+        ) -> auth::error::Result<()> {
+            auth::error::PermissionDeniedSnafu.fail()
+        }
+
+        async fn authorize_catalog(
+            &self,
+            catalog: &str,
+            _: &auth::UserInfoRef,
+        ) -> auth::error::Result<()> {
+            if catalog == "greptime" {
+                Ok(())
+            } else {
+                auth::error::AccessDeniedSnafu {
+                    catalog,
+                    schema: "*",
+                    username: "reader".to_string(),
+                }
+                .fail()
+            }
+        }
+
+        async fn authenticate_bearer_token(
+            &self,
+            token: &str,
+            _: &str,
+        ) -> auth::error::Result<auth::UserInfoRef> {
+            if token == "valid" {
+                Ok(auth::userinfo_by_name(Some("reader".to_string())))
+            } else {
+                auth::error::UserPasswordMismatchSnafu { username: "reader" }.fail()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_scoped_routes_skip_schema_authorization() {
+        use axum::body::Body;
+        use axum::http::Method;
+        use axum::{Extension, Router, routing};
+        use tower::ServiceExt;
+
+        use crate::http::{HttpOptions, HttpServerBuilder};
+
+        async fn authenticated(Extension(ctx): Extension<QueryContext>) -> StatusCode {
+            assert_eq!(ctx.current_user().username(), "reader");
+            StatusCode::OK
+        }
+
+        // Supply the dashboard route templates even when the dashboard feature is off.
+        let routes = Router::new()
+            .nest(
+                "/v1/dashboards",
+                Router::new()
+                    .route("/", routing::get(authenticated))
+                    .route(
+                        "/{dashboard_name}",
+                        routing::post(authenticated).delete(authenticated),
+                    )
+                    .route("/tools", routing::get(authenticated)),
+            )
+            .nest(
+                "/v1",
+                Router::new()
+                    .route("/users/current", routing::get(authenticated))
+                    .route("/sql", routing::get(authenticated).post(authenticated)),
+            );
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_user_provider(std::sync::Arc::new(CatalogOnlyUserProvider))
+            .with_extra_router(routes)
+            .build();
+        let app = server.build(server.make_app()).unwrap();
+
+        for (method, path, status) in [
+            (Method::GET, "/v1/dashboards", StatusCode::OK),
+            (Method::HEAD, "/v1/dashboards", StatusCode::OK),
+            (Method::POST, "/v1/dashboards/d1", StatusCode::OK),
+            (Method::DELETE, "/v1/dashboards/d1", StatusCode::OK),
+            (Method::GET, "/v1/users/current", StatusCode::OK),
+            (Method::HEAD, "/v1/users/current", StatusCode::OK),
+            (Method::GET, "/v1/sql", StatusCode::UNAUTHORIZED),
+            (Method::POST, "/v1/sql", StatusCode::UNAUTHORIZED),
+            (Method::POST, "/v1/users/current", StatusCode::UNAUTHORIZED),
+            (Method::GET, "/v1/dashboards/d1", StatusCode::UNAUTHORIZED),
+            (
+                Method::GET,
+                "/v1/dashboards/tools",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (Method::GET, "/v1/dashboards/", StatusCode::UNAUTHORIZED),
+            (
+                Method::GET,
+                "/v1/dashboards?db=other-public",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            for (header, value) in [
+                (http::header::AUTHORIZATION.as_str(), "Basic cmVhZGVyOng="),
+                (AUTHORIZATION_HEADER, "Bearer valid"),
+            ] {
+                let req = Request::builder()
+                    .method(&method)
+                    .uri(path)
+                    .header(header, value)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(response.status(), status, "{method} {path} via {header}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_catalog_auth_requires_provider_opt_in() {
+        use auth::UserProvider;
+
+        let id = auth::Identity::UserId("reader", None);
+        let password = || auth::Password::PlainText("x".to_string().into());
+        let provider = ScopedUserProvider;
+        provider
+            .auth(id.clone(), password(), "greptime", "public")
+            .await
+            .unwrap();
+        provider
+            .auth_bearer_token("valid", "greptime", "public")
+            .await
+            .unwrap();
+        assert_matches!(
+            provider.auth_catalog(id, password(), "greptime").await,
+            Err(auth::error::Error::PermissionDenied { .. })
+        );
+        assert_matches!(
+            provider
+                .auth_bearer_token_catalog("valid", "greptime")
+                .await,
+            Err(auth::error::Error::PermissionDenied { .. })
+        );
+    }
+
     #[async_trait::async_trait]
     impl auth::UserProvider for ScopedUserProvider {
         fn name(&self) -> &str {
@@ -618,15 +773,12 @@ pub(crate) mod tests {
             }
         }
 
-        async fn auth_bearer_token(
+        async fn authenticate_bearer_token(
             &self,
             _: &str,
-            catalog: &str,
-            schema: &str,
+            _: &str,
         ) -> auth::error::Result<auth::UserInfoRef> {
-            let user = auth::userinfo_by_name(Some("reader".to_string()));
-            self.authorize(catalog, schema, &user).await?;
-            Ok(user)
+            Ok(auth::userinfo_by_name(Some("reader".to_string())))
         }
     }
 

@@ -14,7 +14,17 @@
 
 use crate::session_config::{Error, InvalidConfigValueSnafu};
 
-/// Returns a canonical query option alias or a DataFusion optimizer option name.
+/// DataFusion optimizer options accepted as query options. Each one is part of the public
+/// contract, so a DataFusion upgrade that renames or drops one must keep accepting it here.
+const DATAFUSION_OPTIMIZER_OPTIONS: &[&str] = &[
+    "datafusion.optimizer.enable_dynamic_filter_pushdown",
+    "datafusion.optimizer.enable_join_dynamic_filter_pushdown",
+    "datafusion.optimizer.enable_topk_dynamic_filter_pushdown",
+    "datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown",
+    "datafusion.optimizer.filter_null_join_keys",
+];
+
+/// Returns a canonical query option alias or a supported DataFusion optimizer option name.
 pub fn canonical_query_option_name(key: &str) -> Option<String> {
     let key = key.to_ascii_lowercase();
     match key.as_str() {
@@ -34,7 +44,10 @@ pub fn canonical_query_option_name(key: &str) -> Option<String> {
         // rejects it as an unknown `query.` option, which silently disables the route.
         // TODO(narthex-merge): drop the public alias once the native route is GA.
         "query.experimental_native_promql" => Some("query.experimental_native_promql".to_string()),
-        _ if key.starts_with("datafusion.optimizer.") => Some(key),
+        "query.experimental_slice_agg_cache" => {
+            Some("query.experimental_slice_agg_cache".to_string())
+        }
+        _ if DATAFUSION_OPTIMIZER_OPTIONS.contains(&key.as_str()) => Some(key),
         _ => None,
     }
 }
@@ -122,4 +135,33 @@ pub fn parse_query_option(
         }
     };
     Ok(Some((canonical, normalized)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_listed_datafusion_optimizer_options_are_accepted() {
+        assert_eq!(
+            Some((
+                "datafusion.optimizer.enable_topk_dynamic_filter_pushdown".to_string(),
+                "false".to_string()
+            )),
+            parse_query_option(
+                "DATAFUSION.OPTIMIZER.ENABLE_TOPK_DYNAMIC_FILTER_PUSHDOWN",
+                "FALSE",
+                MAX_PUBLIC_PARALLELISM
+            )
+            .unwrap()
+        );
+        assert!(
+            parse_query_option(
+                "datafusion.optimizer.max_passes",
+                "7",
+                MAX_PUBLIC_PARALLELISM
+            )
+            .is_err()
+        );
+    }
 }

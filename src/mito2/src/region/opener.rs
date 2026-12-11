@@ -69,14 +69,14 @@ use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
     ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
-    RegionStats,
+    RegionStats, StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileHandle};
-use crate::sst::file_purger::{FilePurgerRef, create_file_purger};
+use crate::sst::file_purger::create_file_purger;
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
@@ -86,6 +86,7 @@ use crate::sst::index::registry::IndexRegistryRef;
 use crate::sst::location::{self, region_dir_from_table_dir};
 use crate::sst::parquet::metadata::{MetadataLoader, extract_primary_key_range};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::entry_reader::WalEntryReader;
 use crate::wal::{EntryId, Wal};
@@ -493,6 +494,7 @@ impl RegionOpener {
             last_schedule_compaction_millis: AtomicI64::new(now),
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(flushed_entry_id),
+            storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             stats: self.stats,
         }))
@@ -629,14 +631,26 @@ impl RegionOpener {
             TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
 
         // Updates region options by manifest before creating version.
-        let version_builder = version_builder_from_manifest(
-            &manifest,
-            metadata,
-            file_purger.clone(),
-            mutable,
-            region_options,
-        );
-        let version = version_builder.build();
+        let mut sst_stats = SstStatistics::default();
+        let version =
+            version_builder_from_manifest_fields(&manifest, metadata, mutable, region_options)
+                .add_series_indexes(
+                    file_purger.clone(),
+                    manifest
+                        .series_indexes
+                        .values()
+                        .cloned()
+                        .inspect(|meta| sst_stats.add_series_index(region_id, meta)),
+                )
+                .add_files(
+                    file_purger.clone(),
+                    manifest
+                        .files
+                        .values()
+                        .cloned()
+                        .inspect(|meta| sst_stats.add_file(region_id, meta)),
+                )
+                .build();
         let flushed_entry_id = version.flushed_entry_id;
         let version_control = Arc::new(VersionControl::new(version));
 
@@ -730,6 +744,8 @@ impl RegionOpener {
             last_schedule_compaction_millis: AtomicI64::new(now),
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(topic_latest_entry_id),
+            storage_stats: StorageStatsSnapshot::new(&version_control.current().version, sst_stats)
+                .into(),
             region_stats: RegionStats::new(),
             stats: self.stats.clone(),
         };
@@ -810,25 +826,18 @@ fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -
         || object_store.info().scheme() == object_store::services::FS_SCHEME
 }
 
-/// Creates a version builder from a region manifest.
-pub(crate) fn version_builder_from_manifest(
+/// Restores the version fields other than files and series indexes.
+pub(crate) fn version_builder_from_manifest_fields(
     manifest: &RegionManifest,
     metadata: RegionMetadataRef,
-    file_purger: FilePurgerRef,
     mutable: TimePartitions,
     region_options: RegionOptions,
 ) -> VersionBuilder {
     VersionBuilder::new(metadata, mutable)
-        .add_series_indexes(
-            file_purger.clone(),
-            manifest.series_indexes.values().cloned(),
-        )
-        .add_files(file_purger, manifest.files.values().cloned())
         .flushed_entry_id(manifest.flushed_entry_id)
         .flushed_sequence(manifest.flushed_sequence)
         .truncated_entry_id(manifest.truncated_entry_id)
         .compaction_time_window(manifest.compaction_time_window)
-        .series_window_seconds(manifest.series_window_seconds)
         .options(region_options)
         .pending_tails(manifest.pending_tails.clone())
 }
@@ -1158,22 +1167,17 @@ impl RegionLoadCacheTask {
                         IndexKey::narthex_objects(file, &layer.build_region_dir(file.region_id));
                     WRITE_CACHE_INFLIGHT_DOWNLOAD.inc();
                     let mut downloaded = false;
-                    for (key, object) in &inventory {
-                        if !file_cache.can_retain(*key, object.file_size) {
+                    for (key, path, size) in &inventory {
+                        if !file_cache.can_retain(*key, *size) {
                             continue;
                         }
                         match file_cache
-                            .download_if_absent(
-                                *key,
-                                &object.path,
-                                layer.object_store(),
-                                object.file_size,
-                            )
+                            .download_if_absent(*key, path, layer.object_store(), *size)
                             .await
                         {
                             Ok(new) => downloaded |= new,
                             Err(error) => {
-                                warn!(error; "Failed to preload Narthex object {}", object.path);
+                                warn!(error; "Failed to preload Narthex object {}", path);
                                 downloaded = false;
                                 break;
                             }
@@ -1183,7 +1187,7 @@ impl RegionLoadCacheTask {
                     if downloaded
                         && inventory
                             .iter()
-                            .all(|(key, _)| file_cache.contains_key(key))
+                            .all(|(key, _, _)| file_cache.contains_key(key))
                     {
                         listener.on_file_cache_filled(file.file_id);
                     }
@@ -1236,15 +1240,15 @@ impl RegionLoadCacheTask {
             for handle in version.ssts.series_indexes().values() {
                 let meta = handle.meta_ref();
                 let dir = region.access_layer.build_region_dir(meta.region_id);
-                for (key, object) in IndexKey::narthex_objects(meta, &dir) {
+                for (key, path, size) in IndexKey::narthex_objects(meta, &dir) {
                     if file_cache.contains_key(&key) {
                         files_already_cached += 1;
                     } else {
                         files_to_download.push((
                             key,
-                            object.file_size,
+                            size,
                             meta.time_range.1,
-                            object.path,
+                            path,
                             Some(handle.clone()),
                         ));
                     }
@@ -1367,7 +1371,7 @@ async fn preload_narthex_descriptor(
     let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
         return Ok(false);
     };
-    let series = file.meta_ref().series_window().is_some();
+    let series = matches!(&file.meta_ref().format, FileFormat::NarthexSeriesIndex(_));
     let source = if let Some(store) = local_store {
         store.clone()
     } else if let Some(write) = manager.write_cache() {
@@ -1377,9 +1381,13 @@ async fn preload_narthex_descriptor(
             |kind| disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind));
         let resident = match &file.meta_ref().format {
             FileFormat::NarthexSamples(meta) => {
-                (0..meta.parts.len()).all(|part| is_resident(FileType::Samples(Some(part as u32))))
+                (0..meta.parts.len()).all(|part| is_resident(FileType::Samples(part as u32)))
             }
-            FileFormat::NarthexSeriesIndex(_) => is_resident(FileType::Series(None)),
+            FileFormat::NarthexSeriesIndex(meta) => meta
+                .parts
+                .len()
+                .checked_sub(1)
+                .is_some_and(|part| is_resident(FileType::Series(part as u32))),
             FileFormat::Parquet => false,
         };
         if !resident {
@@ -1725,7 +1733,6 @@ mod tests {
             append_mode: None,
             pending_tails: Default::default(),
             series_indexes: Default::default(),
-            series_window_seconds: None,
             handoff_floors: Default::default(),
         }
     }

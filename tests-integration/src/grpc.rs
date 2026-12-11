@@ -1527,6 +1527,67 @@ CREATE TABLE {table_name} (
         assert!(msg.contains("auto_create_table"), "unexpected error: {msg}");
     }
 
+    /// With the `physical_table` hint, only protocol-generated sample columns are
+    /// renamed to an existing table's columns; an explicit unknown field is not
+    /// redirected to the table's single field.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_metric_row_inserts_reject_unknown_field_without_auto_create() {
+        use api::v1::value::ValueData;
+
+        common_telemetry::init_default_ut_logging();
+        let standalone =
+            GreptimeDbStandaloneBuilder::new("test_metric_unknown_field_no_auto_create")
+                .build()
+                .await;
+        let instance = standalone.fe_instance();
+        create_table(
+            instance,
+            r#"CREATE TABLE usage_physical (ts TIMESTAMP TIME INDEX, cpu_usage DOUBLE) ENGINE = metric WITH ("physical_metric_table" = "")"#.to_string(),
+        )
+        .await;
+        create_table(
+            instance,
+            r#"CREATE TABLE usage_metric (ts TIMESTAMP TIME INDEX, cpu_usage DOUBLE, host STRING PRIMARY KEY) ENGINE = metric WITH ("on_physical_table" = "usage_physical")"#.to_string(),
+        )
+        .await;
+
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "usage_physical");
+        ctx.set_extension(table::requests::AUTO_CREATE_TABLE_KEY, "false");
+        let request = row_inserts(vec![api::v1::RowInsertRequest {
+            table_name: "usage_metric".to_string(),
+            rows: Some(api::v1::Rows {
+                schema: vec![
+                    time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+                    field_column_schema("memory_usage", ColumnDataType::Float64),
+                    tag_column_schema("host", ColumnDataType::String),
+                ],
+                rows: vec![row(vec![
+                    ValueData::TimestampMillisecondValue(1000),
+                    ValueData::F64Value(1.0),
+                    ValueData::StringValue("a".to_string()),
+                ])],
+            }),
+        }]);
+        let err = GrpcQueryHandler::do_query(instance.as_ref(), request, Arc::new(ctx))
+            .await
+            .unwrap_err();
+        let msg = common_error::ext::ErrorExt::output_msg(&err);
+        assert!(msg.contains("memory_usage"), "unexpected error: {msg}");
+
+        execute_sql_and_expect(
+            instance,
+            "SELECT count(*) AS n FROM usage_metric",
+            "\
++---+
+| n |
++---+
+| 0 |
++---+",
+        )
+        .await;
+    }
+
     /// One row of `table` with a nanosecond timestamp, a value and string tags.
     fn metric_row_insert(
         table: &str,

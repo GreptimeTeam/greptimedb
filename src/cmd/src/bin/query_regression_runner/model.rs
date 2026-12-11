@@ -143,7 +143,6 @@ pub(super) struct PromStore {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct PromqlRollupCache {
     pub(super) max_bytes: Option<String>,
-    pub(super) chunk: Option<String>,
     pub(super) tail: Option<String>,
     pub(super) ttl: Option<String>,
 }

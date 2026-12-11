@@ -89,7 +89,7 @@ pub(crate) fn append<'a>(
     if exemplars.peek().is_none() {
         return;
     }
-    if !ctx.with_metric_engine {
+    if !ctx.store_exemplars || !ctx.with_metric_engine {
         crate::metrics::EXEMPLARS_DROPPED_TOTAL
             .with_label_values(&["otlp"])
             .inc_by(exemplars.count() as u64);
@@ -171,6 +171,12 @@ mod tests {
 
     #[test]
     fn test_exemplars_require_metric_engine() {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplars_require_metric_engine",
+        ) {
+            return;
+        }
         let exemplar = Exemplar {
             time_unix_nano: 1,
             value: Some(exemplar::Value::AsDouble(0.5)),
@@ -187,12 +193,30 @@ mod tests {
                 0,
                 &OtlpMetricCtx {
                     with_metric_engine: enabled,
+                    store_exemplars: true,
                     ..Default::default()
                 },
             );
             assert_eq!(output.len(), usize::from(enabled));
             assert_eq!(dropped.get() - before, u64::from(!enabled));
         }
+
+        // Disabled exemplar storage skips and counts exemplars even with metric engine enabled.
+        let before = dropped.get();
+        let mut output = Vec::new();
+        append(
+            &mut output,
+            [&exemplar, &exemplar],
+            "latency",
+            0,
+            &OtlpMetricCtx {
+                with_metric_engine: true,
+                store_exemplars: false,
+                ..Default::default()
+            },
+        );
+        assert!(output.is_empty());
+        assert_eq!(dropped.get() - before, 2);
     }
 
     #[test]
@@ -236,6 +260,7 @@ mod tests {
                     None,
                     &OtlpMetricCtx {
                         with_metric_engine: true,
+                        store_exemplars: true,
                         metric_translation_strategy: strategy,
                         ..Default::default()
                     },
@@ -287,6 +312,7 @@ mod tests {
         };
         let ctx = OtlpMetricCtx {
             with_metric_engine: true,
+            store_exemplars: true,
             ..Default::default()
         };
         let mut output = Vec::new();

@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use config::{Environment, File, FileFormat};
+use config::{Config, ConfigError, Environment, File, FileFormat, Source, Value, ValueKind};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde_json::Value as JsonValue;
 use snafu::ResultExt;
 
 use crate::error::{
@@ -38,70 +39,21 @@ pub trait Configurable: Serialize + DeserializeOwned + Default + Sized {
     /// `list_keys` is the list of keys that should be parsed as a list, for example, you can pass `Some(&["meta_client_options.metasrv_addrs"]` to parse `GREPTIMEDB_METASRV__META_CLIENT_OPTIONS__METASRV_ADDRS` as a list.
     /// The function will use comma `,` as the separator for list values, for example: `127.0.0.1:3001,127.0.0.1:3002,127.0.0.1:3003`.
     fn load_layered_options(config_file: Option<&str>, env_prefix: &str) -> Result<Self> {
-        let default_opts = Self::default();
+        load_options(
+            config_file.map(|path| File::new(path, FileFormat::Toml)),
+            env_prefix,
+        )
+    }
 
-        let env_source = {
-            let mut env = Environment::default();
-
-            if !env_prefix.is_empty() {
-                env = env.prefix(env_prefix);
-            }
-
-            if let Some(list_keys) = Self::env_list_keys() {
-                env = env.list_separator(ENV_LIST_SEP);
-                for key in list_keys {
-                    env = env.with_list_parse_key(key);
-                }
-            }
-
-            env.try_parsing(true)
-                .separator(ENV_VAR_SEP)
-                .ignore_empty(false)
-        };
-
-        // Workaround: Replacement for `Config::try_from(&default_opts)` due to
-        // `ConfigSerializer` cannot handle the case of an empty struct contained
-        // within an iterative structure.
-        // See: https://github.com/mehcode/config-rs/issues/461
-        let json_str = serde_json::to_string(&default_opts).context(SerdeJsonSnafu)?;
-        let default_config = File::from_str(&json_str, FileFormat::Json);
-
-        // Add default values and environment variables as the sources of the configuration.
-        let mut layered_config = config::Config::builder().add_source(default_config);
-
-        // A sequence of tagged tables cannot be addressed by plain dotted env keys: the path
-        // walk of `config` drops the default sequence. Such keys are merged onto the default
-        // entries by tag name instead.
-        layered_config = match Self::env_tagged_seq_keys() {
-            Some(keys) if !keys.is_empty() => {
-                // The default entries are looked up by literal key, so a dotted key would find
-                // none of them. Reject it instead of silently dropping the defaults.
-                if let Some(key) = keys.iter().find(|key| key.contains('.')) {
-                    return TaggedSeqNotTopLevelSnafu {
-                        key: (*key).to_string(),
-                    }
-                    .fail();
-                }
-
-                let defaults = serde_json::to_value(&default_opts).context(SerdeJsonSnafu)?;
-                layered_config.add_source(TaggedSeqEnvSource::new(env_source, keys, &defaults))
-            }
-            _ => layered_config.add_source(env_source),
-        };
-
-        // Add config file as the source of the configuration if it is specified.
-        if let Some(config_file) = config_file {
-            layered_config = layered_config.add_source(File::new(config_file, FileFormat::Toml));
-        }
-
-        let mut opts: Self = layered_config
-            .build()
-            .and_then(|x| x.try_deserialize())
-            .context(LoadLayeredConfigSnafu)?;
-
-        opts.validate_sanitize()?;
-
-        Ok(opts)
+    /// Loads options from a TOML file and retains that source for diagnostics. The file is
+    /// read once, so diagnostics reflect the same input as the loaded options.
+    fn load_layered_options_with_file(
+        config_file: &str,
+        env_prefix: &str,
+    ) -> Result<(Self, ConfigFile)> {
+        let file = ConfigFile::read(config_file)?;
+        let options = load_options(Some(file.source.clone()), env_prefix)?;
+        Ok((options, file))
     }
 
     /// Validate(and possibly sanitize) the configuration.
@@ -133,6 +85,210 @@ pub trait Configurable: Serialize + DeserializeOwned + Default + Sized {
     /// Serialize the configuration to a TOML string.
     fn to_toml(&self) -> Result<String> {
         toml::to_string(&self).context(TomlFormatSnafu)
+    }
+}
+
+/// The TOML source used to load a configuration, without defaults or environment variables.
+pub struct ConfigFile {
+    path: String,
+    source: Config,
+}
+
+impl ConfigFile {
+    fn read(path: &str) -> Result<Self> {
+        let fields = File::new(path, FileFormat::Toml)
+            .collect()
+            .context(LoadLayeredConfigSnafu)?;
+        let mut source = Config::default();
+        source.cache = Value::new(None, ValueKind::Table(fields));
+        Ok(Self {
+            path: path.to_string(),
+            source,
+        })
+    }
+
+    /// The file path supplied when loading the configuration.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// After deserialization succeeds, checks the file against the recognized shape and
+    /// returns the sorted unknown key paths. Scalars in the shape (including `null`) are
+    /// opaque; arrays of tables are checked entry by entry.
+    pub fn unknown_keys(&self, shape: &JsonValue) -> Vec<String> {
+        let mut keys = Vec::new();
+        collect_unknown_keys(&self.source.cache, shape, "", &mut keys);
+        keys.sort_unstable();
+        keys
+    }
+}
+
+fn load_options<T: Configurable>(
+    file: Option<impl Source + Send + Sync + 'static>,
+    env_prefix: &str,
+) -> Result<T> {
+    let default_opts = T::default();
+
+    let env_source = {
+        let mut env = Environment::default();
+
+        if !env_prefix.is_empty() {
+            env = env.prefix(env_prefix);
+        }
+
+        if let Some(list_keys) = T::env_list_keys() {
+            env = env.list_separator(ENV_LIST_SEP);
+            for key in list_keys {
+                env = env.with_list_parse_key(key);
+            }
+        }
+
+        env.try_parsing(true)
+            .separator(ENV_VAR_SEP)
+            .ignore_empty(false)
+    };
+
+    // Workaround: replacement for `Config::try_from(&default_opts)` because
+    // `ConfigSerializer` cannot handle empty structs contained in a sequence.
+    // See: https://github.com/mehcode/config-rs/issues/461
+    let json_str = serde_json::to_string(&default_opts).context(SerdeJsonSnafu)?;
+    let default_config = File::from_str(&json_str, FileFormat::Json);
+    let mut layered_config = Config::builder().add_source(default_config);
+
+    // A sequence of tagged tables cannot be addressed by plain dotted env keys: the path
+    // walk of `config` drops the default sequence. Such keys are merged onto the default
+    // entries by tag name instead.
+    layered_config = match T::env_tagged_seq_keys() {
+        Some(keys) if !keys.is_empty() => {
+            // A dotted key cannot match the literal keys in the serialized defaults.
+            if let Some(key) = keys.iter().find(|key| key.contains('.')) {
+                return TaggedSeqNotTopLevelSnafu {
+                    key: (*key).to_string(),
+                }
+                .fail();
+            }
+
+            let defaults = serde_json::to_value(&default_opts).context(SerdeJsonSnafu)?;
+            layered_config.add_source(TaggedSeqEnvSource::new(env_source, keys, &defaults))
+        }
+        _ => layered_config.add_source(env_source),
+    };
+
+    if let Some(file) = file {
+        layered_config = layered_config.add_source(file);
+    }
+
+    let mut opts: T = layered_config
+        .build()
+        .and_then(|layered| layered.try_deserialize())
+        .context(LoadLayeredConfigSnafu)?;
+    opts.validate_sanitize()?;
+    Ok(opts)
+}
+
+fn collect_unknown_keys(input: &Value, shape: &JsonValue, path: &str, keys: &mut Vec<String>) {
+    match (&input.kind, shape) {
+        (ValueKind::Table(fields), JsonValue::Object(known)) => {
+            for (key, input) in fields {
+                let field_shape = known.get(key).or_else(|| {
+                    // config-rs parses root source keys as paths but keeps nested keys literal.
+                    if path.is_empty() && key.contains(['.', '[']) {
+                        shape_at_source_path(shape, key, input)
+                    } else {
+                        None
+                    }
+                });
+                let path = field_path(path, key);
+                if let Some(shape) = field_shape {
+                    collect_unknown_keys(input, shape, &path, keys);
+                } else {
+                    keys.push(path);
+                }
+            }
+        }
+        // A single-key table is the other accepted spelling of an enum, e.g.
+        // `mode = { require = {} }`. The name of that one key is the variant.
+        (ValueKind::Table(fields), JsonValue::String(_)) if fields.len() == 1 => {}
+        (ValueKind::Array(entries), JsonValue::Array(shapes)) => {
+            for (index, (input, shape)) in entries.iter().zip(shapes).enumerate() {
+                collect_unknown_keys(input, shape, &format!("{path}[{index}]"), keys);
+            }
+        }
+        // A struct also deserializes from a sequence, but its field names and their
+        // declaration order are not recoverable from the serialized table, so keys
+        // inside such a sequence cannot be checked. Reject the sequence rather than
+        // silently skipping a typo, and name the spelling so the fix is obvious.
+        (ValueKind::Array(_), JsonValue::Object(_)) => {
+            keys.push(format!("{path} (as a sequence; use a named table instead)"));
+        }
+        _ => {}
+    }
+}
+
+fn shape_at_source_path<'a>(
+    mut shape: &'a JsonValue,
+    mut path: &str,
+    input: &Value,
+) -> Option<&'a JsonValue> {
+    // A lookup on empty config distinguishes a parsed path from a literal root key.
+    // Resolve it against the shape with bounds checks for relative array indices.
+    if !matches!(
+        Config::default().get::<IgnoredAny>(path),
+        Err(ConfigError::NotFound(_))
+    ) {
+        return None;
+    }
+
+    while !path.is_empty() && !shape.is_null() {
+        if let Some(indexed) = path.strip_prefix('[') {
+            let (index, tail) = indexed.split_once(']')?;
+            // A struct also deserializes from a sequence by position, but a serialized
+            // table does not record the declaration order an index would map to, so the
+            // contents cannot be checked. Reject the positional spelling instead of
+            // accepting its fields unchecked. Returning `None` reports the key.
+            let entries = shape.as_array()?;
+            // An index into a real sequence introduces no field name, and a set can
+            // serialize fewer entries than the input has.
+            if tail.is_empty() && !matches!(input.kind, ValueKind::Table(_) | ValueKind::Array(_)) {
+                return Some(&JsonValue::Null);
+            }
+            let index = index.trim().parse::<isize>().ok()?;
+            let index = if index.is_negative() {
+                entries.len().checked_sub(index.unsigned_abs())?
+            } else {
+                index as usize
+            };
+            shape = entries.get(index)?;
+            path = tail;
+        } else {
+            let keys = path.strip_prefix('.').unwrap_or(path);
+            let (key, tail) = keys.split_at(keys.find(['.', '[']).unwrap_or(keys.len()));
+            shape = shape.get(key)?;
+            path = tail;
+            // The remaining segments name an enum variant, the quoted spelling of
+            // `mode = { require = {} }`. The loader has already checked the variant name.
+            if shape.is_string() {
+                return Some(&JsonValue::Null);
+            }
+        }
+    }
+    Some(shape)
+}
+
+fn field_path(parent: &str, key: &str) -> String {
+    let key = if !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        key.to_string()
+    } else {
+        format!("{key:?}")
+    };
+    if parent.is_empty() {
+        key
+    } else {
+        format!("{parent}.{key}")
     }
 }
 
@@ -656,5 +812,113 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("region_engine.mito"), "{text}");
         assert!(text.contains("top-level"), "{text}");
+    }
+
+    /// The expected `unknown_keys` result for `keys`.
+    fn expected(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_string()).collect()
+    }
+
+    /// Reports the unknown keys of `toml` against `shape`.
+    fn unknown_keys(toml: &str, shape: serde_json::Value) -> Vec<String> {
+        let mut file = create_named_temp_file();
+        file.write_all(toml.as_bytes()).unwrap();
+        ConfigFile::read(file.path().to_str().unwrap())
+            .unwrap()
+            .unknown_keys(&shape)
+    }
+
+    #[test]
+    fn test_root_key_is_read_as_a_path_only_at_the_root() {
+        let shape = serde_json::json!({"logging": {"level": null}});
+        // A root key with a dot is a path, so it names the nested field.
+        assert_eq!(
+            unknown_keys(r#""logging.level" = "warn""#, shape.clone()),
+            expected(&[])
+        );
+
+        // Nested keys stay literal, so a quoted dotted key is one key, not a path.
+        let nested = serde_json::json!({"logging": {"level": {"dot": null}}});
+        assert_eq!(
+            unknown_keys("[logging]\n\"level.dot\" = 1", nested),
+            expected(&["logging.\"level.dot\""])
+        );
+    }
+
+    #[test]
+    fn test_root_path_with_unknown_field_is_reported() {
+        let shape = serde_json::json!({"logging": {"level": null}});
+        assert_eq!(
+            unknown_keys(r#""logging.level_override" = "warn""#, shape),
+            expected(&["\"logging.level_override\""])
+        );
+    }
+
+    #[test]
+    fn test_root_key_that_is_not_a_path_is_reported() {
+        // `+1` is not a path config-rs can parse, so the key stays literal.
+        let shape = serde_json::json!({"items": [{"name": null}]});
+        assert_eq!(
+            unknown_keys(r#""items[+1].name" = 1"#, shape),
+            expected(&["\"items[+1].name\""])
+        );
+    }
+
+    #[test]
+    fn test_path_index_is_resolved_against_the_sequence() {
+        let shape = serde_json::json!({"items": [{"name": null}, {"name": null}]});
+        assert_eq!(
+            unknown_keys(r#""items[-1].name" = 1"#, shape.clone()),
+            expected(&[])
+        );
+        assert_eq!(
+            unknown_keys(r#""items[1].name" = 1"#, shape.clone()),
+            expected(&[])
+        );
+        // Out of range.
+        assert_eq!(
+            unknown_keys(r#""items[2].name" = 1"#, shape.clone()),
+            expected(&["\"items[2].name\""])
+        );
+        // Known index, unknown field.
+        assert_eq!(
+            unknown_keys(r#""items[0].label" = 1"#, shape),
+            expected(&["\"items[0].label\""])
+        );
+    }
+
+    #[test]
+    fn test_single_key_table_is_an_enum_variant() {
+        let shape = serde_json::json!({"mysql": {"tls": {"mode": "disable"}}});
+        assert_eq!(
+            unknown_keys("[mysql.tls]\nmode = { require = {} }", shape.clone()),
+            expected(&[])
+        );
+        assert_eq!(
+            unknown_keys(r#""mysql.tls.mode.require" = {}"#, shape),
+            expected(&[])
+        );
+    }
+
+    #[test]
+    fn test_positional_struct_is_reported_in_both_spellings() {
+        let shape = serde_json::json!({"runtime": {"global_rt_size": 4}});
+        assert_eq!(
+            unknown_keys("runtime = [4]", shape.clone()),
+            expected(&["runtime (as a sequence; use a named table instead)"])
+        );
+        assert_eq!(
+            unknown_keys(r#""runtime[0]" = 4"#, shape),
+            expected(&["\"runtime[0]\""])
+        );
+    }
+
+    #[test]
+    fn test_unknown_keys_are_sorted_and_quoted() {
+        let shape = serde_json::json!({"logging": {}});
+        assert_eq!(
+            unknown_keys("[logging]\nzeta = 1\nalpha_key = 2", shape),
+            expected(&["logging.alpha_key", "logging.zeta"])
+        );
     }
 }

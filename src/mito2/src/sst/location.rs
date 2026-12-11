@@ -43,21 +43,19 @@ pub fn index_dir(region_dir: &str) -> String {
     util::join_dir(region_dir, "index")
 }
 
-/// Directory containing one authoritative narthex artifact.
-pub(crate) fn narthex_file_dir(region_dir: &str, file_id: FileId) -> String {
+/// Directory containing one authoritative Narthex samples artifact.
+pub(crate) fn narthex_samples_dir(region_dir: &str, file_id: FileId) -> String {
     util::join_dir(region_dir, &file_id.to_string())
 }
 
-pub(crate) const NARTHEX_MANIFEST_NAME: &str = "manifest.json";
+/// Directory containing one authoritative Narthex series index.
+pub(crate) fn narthex_series_index_dir(region_dir: &str, file_id: FileId) -> String {
+    util::join_dir(&index_dir(region_dir), &file_id.to_string())
+}
 
 /// Object-store path of a part in a Narthex file directory.
 pub(crate) fn narthex_part_path(dir: &str, id: usize, extension: &str) -> String {
     format!("{dir}part-{id}.{extension}")
-}
-
-/// Object-store path of the manifest in a Narthex file directory.
-pub(crate) fn narthex_manifest_path(file_dir: &str) -> String {
-    util::join_path(file_dir, NARTHEX_MANIFEST_NAME)
 }
 
 /// Parent directory of an object-store key, including the trailing separator.
@@ -214,26 +212,22 @@ mod tests {
     #[test]
     fn test_narthex_locations() {
         let id = FileId::random();
-        let dir = narthex_file_dir("table/region/", id);
+        let dir = narthex_samples_dir("table/region/", id);
         assert_eq!(dir, format!("table/region/{id}/"));
-        assert_eq!(
-            narthex_manifest_path(&dir),
-            format!("table/region/{id}/manifest.json")
-        );
-        {
-            assert!(is_narthex_file_dir(&dir));
-            for name in ["manifest.json", "part-0.samples", "part-0.series"] {
-                let path = format!("{dir}{name}");
-                assert_eq!(parse_narthex_file_id(&path), Some(id));
-            }
-            assert_eq!(parse_narthex_file_id(&dir), None);
+        let series_dir = narthex_series_index_dir("table/region/", id);
+        assert_eq!(series_dir, format!("table/region/index/{id}/"));
+        for (dir, extension) in [(&dir, "samples"), (&series_dir, "series")] {
+            assert!(is_narthex_file_dir(dir));
+            let path = narthex_part_path(dir, 0, extension);
+            assert_eq!(parse_narthex_file_id(&path), Some(id));
+            assert_eq!(parse_narthex_file_id(dir), None);
         }
         assert_eq!(
-            parse_narthex_file_id("table/region/index/manifest.json"),
+            parse_narthex_file_id("table/region/index/part-0.series"),
             None
         );
         assert_eq!(
-            parse_narthex_file_id(&format!("{dir}../manifest.json")),
+            parse_narthex_file_id(&format!("{dir}../part-0.series")),
             None
         );
         assert!(!is_narthex_file_dir("table/region/index/"));

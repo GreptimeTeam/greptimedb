@@ -51,6 +51,7 @@ pub struct TablesBuilder<'a> {
     pub tables: HashMap<PromCtx, HashMap<String, TableBuilder<'a>>>,
     pub(crate) raw_data: Vec<u8>,
     pub(crate) exemplars: crate::exemplar::ExemplarRequests,
+    pub(crate) dropped_exemplars: u64,
 }
 
 impl<'a> Clear for TablesBuilder<'a> {
@@ -58,6 +59,7 @@ impl<'a> Clear for TablesBuilder<'a> {
         self.tables.clear();
         self.raw_data.clear();
         self.exemplars.clear();
+        self.dropped_exemplars = 0;
     }
 }
 
