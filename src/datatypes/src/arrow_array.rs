@@ -135,6 +135,11 @@ pub fn duration_array_value(array: &ArrayRef, i: usize) -> Duration {
     Duration::new(v, time_unit.into())
 }
 
+/// Whether an Arrow dictionary has integer keys and UTF-8 string values.
+pub(crate) fn is_string_dictionary(ty: &DataType) -> bool {
+    matches!(ty, DataType::Dictionary(key, value) if key.is_dictionary_key_type() && value.is_string())
+}
+
 /// Get the string value at index `i` for string or dictionary-encoded string arrays.
 ///
 /// Returns `None` when the array type is not a string type or the value is null.
@@ -156,9 +161,7 @@ pub fn string_array_value_at_index(array: &ArrayRef, i: usize) -> Option<&str> {
             let array = array.as_string_view();
             array.is_valid(i).then(|| array.value(i))
         }
-        DataType::Dictionary(key_type, value_type)
-            if key_type.is_integer() && value_type.is_string() =>
-        {
+        ty if is_string_dictionary(ty) => {
             downcast_dictionary_array! {
                 array => string_array_value_at_index(array.values(), array.key(i)?),
                 _ => None,
@@ -191,9 +194,7 @@ pub fn is_string_null_at(array: &ArrayRef, i: usize) -> bool {
             let array = array.as_string_view();
             !array.is_valid(i)
         }
-        DataType::Dictionary(key_type, value_type)
-            if key_type.is_integer() && value_type.is_string() =>
-        {
+        ty if is_string_dictionary(ty) => {
             downcast_dictionary_array! {
                 array => array
                     .key(i)
