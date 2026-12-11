@@ -1133,8 +1133,9 @@ struct Group {
 pub(crate) struct HistogramAccumulator {
     /// The running sum; once an average switched to mean mode, the sum at the switch.
     value: FloatHistogram,
-    /// The compensation of the live value, with its bucket layout. `None` only while
-    /// [`FloatHistogram::kahan_add`] owns it, and once the position is poisoned.
+    /// The compensation of the live value, with its bucket layout. `None` until an add produced
+    /// one, as Prometheus leaves `histogramKahanC` nil, so a fold of one sample answers that sample
+    /// bit for bit; also `None` while [`FloatHistogram::kahan_add`] owns it and once poisoned.
     compensation: Option<FloatHistogram>,
     /// The running mean an average switched to once its sum overflowed; `None` while it still sums.
     mean: Option<FloatHistogram>,
@@ -1426,12 +1427,11 @@ impl Group {
 }
 
 impl HistogramAccumulator {
-    /// A fold of `sample` alone. The compensation must come from `new_compensation`: an
-    /// `empty_like` histogram has no bucket indices for the compensated add.
+    /// A fold of `sample` alone. No add has run, so there is no compensation yet.
     pub(crate) fn from_sample(sample: &FloatHistogram) -> Self {
         Self {
             value: sample.clone(),
-            compensation: Some(sample.new_compensation()),
+            compensation: None,
             mean: None,
             count: 1.0,
             evidence: HistogramEvidence::default(),
@@ -1525,10 +1525,11 @@ impl HistogramAccumulator {
             AggregateOp::Avg => &self.value,
             op => unreachable!("{op:?} does not fold a histogram payload"),
         };
+        // A fold no add reached exports the additive identity, so `Final` adds nothing either.
         let compensation = self
             .compensation
             .clone()
-            .unwrap_or_else(|| value.new_compensation());
+            .unwrap_or_else(|| value.identity_compensation());
         Ok(StatePayload::Histogram(Box::new(HistogramState {
             value: histogram_batch(value)?,
             compensation: histogram_batch(&compensation)?,
@@ -1607,11 +1608,8 @@ impl HistogramAccumulator {
         right: FloatHistogram,
         right_compensation: FloatHistogram,
     ) -> Result<()> {
-        let left_compensation = self
-            .compensation
-            .take()
-            .expect("a folding position keeps its compensation");
-        let (compensation, first) = self.value.kahan_add(&right, Some(left_compensation))?;
+        let left_compensation = self.compensation.take();
+        let (compensation, first) = self.value.kahan_add(&right, left_compensation)?;
         let (compensation, second) = self
             .value
             .kahan_add(&right_compensation, Some(compensation))?;

@@ -2587,11 +2587,11 @@ impl DfAccumulator for NativeHistogramAggregateAccumulator {
                 }
             };
             // The incoming side carries what its frame could: its answer, its count and its
-            // evidence. It has no compensation component, so the compensation it brings is the
-            // layout-carrying zero -- the residual it exported is already inside its answer.
+            // evidence. It has no compensation component -- the residual it exported is already
+            // inside its answer -- so it brings the layout-carrying identity, which changes no bit.
             let payload = HistogramState {
                 value: histogram_batch(&sample)?,
-                compensation: histogram_batch(&sample.new_compensation())?,
+                compensation: histogram_batch(&sample.identity_compensation())?,
                 count: count as f64,
                 // A legacy average exports the mean of its `count` samples, because its frame has
                 // no mean mode to export instead; a sum exports a sum.
