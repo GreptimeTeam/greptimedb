@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
+use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
@@ -1597,6 +1598,59 @@ pub struct MitoCopyRegionFromResponse {
     pub copied_file_ids: Vec<FileId>,
 }
 
+/// Identity and semantic role of a column bound by the Frontend planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanColumnBinding {
+    /// Physical column identifier expected in the region metadata.
+    pub column_id: ColumnId,
+    /// Expected semantic role (tag, field, or timestamp) of the column.
+    pub semantic_type: SemanticType,
+}
+
+/// Expected schema binding for one column referenced by a scan or filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedScanColumn {
+    /// Column name referenced by the scan plan.
+    pub name: String,
+    /// Physical column identifier and semantic role expected by the caller.
+    pub binding: ScanColumnBinding,
+    /// Expected Arrow data type observed by the caller.
+    pub data_type: datatypes::arrow::datatypes::DataType,
+    /// Expected nullability of the column.
+    pub is_nullable: bool,
+}
+
+/// Conservative upper bounds over non-disjoint sources in a region's current read view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionScanBounds {
+    /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
+    pub max_rows: u64,
+    /// Upper bound on compressed storage bytes across non-disjoint SSTs and time-intersecting memtables.
+    pub max_storage_bytes: u64,
+}
+
+/// Outcome of a bounded memory-only scan-bound inspection on one region.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegionScanBoundsOutcome {
+    /// Conservative upper bounds when all covered sources are bounded within the budget.
+    pub bounds: Option<RegionScanBounds>,
+    /// Metadata work units consumed by this inspection.
+    pub consumed_work_units: usize,
+}
+
+/// Memory-only request for conservative scan upper bounds on one region.
+#[derive(Debug, Clone, Default)]
+pub struct RegionScanBoundsRequest {
+    /// Referenced columns validated against the region's current metadata.
+    pub expected_columns: Vec<ExpectedScanColumn>,
+    /// Static top-level conjunction of scan predicates ([`ScanRequest::filters`] convention).
+    pub filters: Vec<datafusion_expr::Expr>,
+    /// Optional monotonic planning deadline; returns `bounds = None` if exceeded.
+    pub deadline: Option<Instant>,
+    /// Optional cap on metadata work units (memtables, SSTs, and resident footer row groups).
+    pub max_work_units: Option<usize>,
+}
+
 #[async_trait]
 pub trait RegionEngine: Send + Sync {
     /// Name of this engine
@@ -1737,6 +1791,21 @@ pub trait RegionEngine: Send + Sync {
         region_id: RegionId,
         request: ScanRequest,
     ) -> Result<RegionScannerRef, BoxedError>;
+
+    /// Computes conservative upper bounds on physical rows and compressed storage
+    /// bytes for a static scan against resident in-memory metadata without
+    /// performing compact-footer decodes, disk reads, or object-store I/O.
+    ///
+    /// Returns `bounds = None` in [`RegionScanBoundsOutcome`] when the engine does
+    /// not support memory-only scan bounds or when the region's current read view,
+    /// schema bindings, or metadata budget cannot bound all sources safely.
+    async fn scan_bounds(
+        &self,
+        _region_id: RegionId,
+        _request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(RegionScanBoundsOutcome::default())
+    }
 
     /// Returns the query memory tracker for scan execution.
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {

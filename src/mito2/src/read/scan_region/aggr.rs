@@ -403,7 +403,7 @@ impl AggrFilters {
 }
 
 /// The column `PrimaryKeyCodec::decode_leftmost` decodes.
-fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
+pub(crate) fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
     match metadata.primary_key_encoding {
         // Sparse keys always start with the metric engine table id, so the
         // table-id filter of a logical region scan can be absorbed.
@@ -412,7 +412,7 @@ fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
     }
 }
 
-fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(crate) fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             split_and(&binary.left, out);
@@ -423,7 +423,7 @@ fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 /// Returns the literal of a non-null, same-type `column = literal` equality.
-fn eq_literal<'a>(
+pub(crate) fn eq_literal<'a>(
     expr: &'a Expr,
     name: &str,
     data_type: &datatypes::arrow::datatypes::DataType,

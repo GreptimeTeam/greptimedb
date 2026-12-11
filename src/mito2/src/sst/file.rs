@@ -241,7 +241,7 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    fn is_parquet(&self) -> bool {
+    pub(crate) fn is_parquet(&self) -> bool {
         matches!(self, Self::Parquet)
     }
 }

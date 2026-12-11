@@ -78,6 +78,8 @@ mod row_selector_test;
 #[cfg(test)]
 mod scan_corrupt;
 #[cfg(test)]
+mod scan_estimate_test;
+#[cfg(test)]
 mod scan_test;
 #[cfg(test)]
 mod sequence_test;
@@ -142,9 +144,10 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BatchPutResponse, BatchResponses, MitoCopyRegionFromRequest, MitoCopyRegionFromResponse,
-    RegionEngine, RegionManifestInfo, RegionRole, RegionScannerRef, RegionStatistic,
-    RemapManifestsRequest, RemapManifestsResponse, SetRegionRoleStateResponse,
-    SettableRegionRoleState, SyncRegionFromRequest, SyncRegionFromResponse,
+    RegionEngine, RegionManifestInfo, RegionRole, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
+    SetRegionRoleStateResponse, SettableRegionRoleState, SyncRegionFromRequest,
+    SyncRegionFromResponse,
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
@@ -1602,6 +1605,31 @@ impl EngineInner {
         Ok(scan_region)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> RegionScanBoundsOutcome {
+        let Some(region) = self.workers.get_region(region_id) else {
+            return RegionScanBoundsOutcome::default();
+        };
+        #[cfg(feature = "enterprise")]
+        if region.is_follower() && self.extension_range_provider_factory.is_some() {
+            return RegionScanBoundsOutcome::default();
+        }
+        let version_data = region.version_control.current();
+        if version_data.is_dropped {
+            return RegionScanBoundsOutcome::default();
+        }
+        let cache_strategy = CacheStrategy::EnableAll(self.workers.cache_manager());
+        crate::read::scan_region::estimate::scan_version_bounds(
+            &version_data.version,
+            &cache_strategy,
+            request,
+        )
+        .await
+    }
+
     #[cfg(feature = "enterprise")]
     fn maybe_fill_extension_range_provider(
         &self,
@@ -1992,6 +2020,14 @@ impl RegionEngine for MitoEngine {
             .map_err(BoxedError::new)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(self.inner.scan_bounds(region_id, request).await)
+    }
+
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {
         (self.inner.config.scan_memory_mode == ScanMemoryMode::Extended)
             .then(|| self.inner.scan_memory_tracker.clone())
@@ -2283,6 +2319,20 @@ impl MitoEngine {
     /// Returns the purge scheduler.
     pub fn purge_scheduler(&self) -> &crate::schedule::scheduler::SchedulerRef {
         self.inner.workers.purge_scheduler()
+    }
+
+    /// Returns cloned SST file metadata entries currently tracked in `region_id`'s version.
+    pub fn region_file_metas(&self, region_id: RegionId) -> Vec<crate::sst::file::FileMeta> {
+        let Some(region) = self.find_region(region_id) else {
+            return Vec::new();
+        };
+        let version = region.version();
+        version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values().map(|file| file.meta_ref().clone()))
+            .collect()
     }
 }
 
