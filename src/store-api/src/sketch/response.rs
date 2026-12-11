@@ -16,9 +16,9 @@ use api::v1::region as pb;
 use common_error::ext::BoxedError;
 use datatypes::value::Value;
 
-use super::invalid;
-use super::request::{SketchQuery, SketchTimeRange};
-use super::scalar::{decode_optional_value, decode_value, encode_value};
+use crate::sketch::invalid;
+use crate::sketch::request::{SketchQuery, SketchTimeRange};
+use crate::sketch::scalar::{decode_optional_value, decode_value, encode_value};
 use crate::storage::{ColumnId, FileId, IndexVersion, RegionId};
 
 /// File sample identity and unscaled row diagnostics for the requested window.

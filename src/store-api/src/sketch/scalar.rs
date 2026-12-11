@@ -19,7 +19,7 @@ use common_time::duration::Duration;
 use datatypes::types::Decimal128Type;
 use datatypes::value::Value;
 
-use super::invalid;
+use crate::sketch::invalid;
 
 type EncodedValue = (Option<v1::Value>, Option<pb::SketchTypedValue>);
 

@@ -18,8 +18,8 @@ use common_error::ext::BoxedError;
 use common_time::Timestamp;
 use datatypes::value::Value;
 
-use super::invalid;
-use super::scalar::{decode_value, encode_value};
+use crate::sketch::invalid;
+use crate::sketch::scalar::{decode_value, encode_value};
 use crate::storage::RegionId;
 
 /// Maximum number of quantile operations in a request.
