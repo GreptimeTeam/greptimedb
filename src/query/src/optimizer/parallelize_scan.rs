@@ -153,7 +153,8 @@ pub fn plan_region_scan_parallelism(
         .iter()
         .map(|range| range.num_rows)
         .fold(0usize, usize::saturating_add);
-    let c = total_rows.div_ceil(m).clamp(1, t);
+    let num_sst_files = region_scan_exec.num_sst_files();
+    let c = total_rows.div_ceil(m).max(num_sst_files).clamp(1, t);
     let p = r.min(c).max(1);
     Some((
         ranges,
@@ -440,6 +441,46 @@ mod test {
             .map(Vec::len)
             .collect();
         assert_eq!(vec![2, 2], counts);
+
+        // Mixed ranges (large known subtotal + unknown legacy SST) keep their known row subtotal
+        // as weight floor, so two 1M-row mixed ranges are separated across partitions even when
+        // interleaved with 8,192-row known ranges in time order.
+        let mixed_ranges = vec![
+            PartitionRange {
+                start: Timestamp::new(0, TimeUnit::Second),
+                end: Timestamp::new(10, TimeUnit::Second),
+                num_rows: 1_000_000,
+                identifier: 0,
+                num_rows_unknown: true,
+            },
+            PartitionRange {
+                start: Timestamp::new(10, TimeUnit::Second),
+                end: Timestamp::new(20, TimeUnit::Second),
+                num_rows: 8_192,
+                identifier: 1,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new(20, TimeUnit::Second),
+                end: Timestamp::new(30, TimeUnit::Second),
+                num_rows: 8_192,
+                identifier: 2,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: Timestamp::new(30, TimeUnit::Second),
+                end: Timestamp::new(40, TimeUnit::Second),
+                num_rows: 1_000_000,
+                identifier: 3,
+                num_rows_unknown: true,
+            },
+        ];
+        let assigned = assign_partition_ranges_by_time(mixed_ranges, 2, false);
+        let big_per_partition: Vec<usize> = assigned
+            .iter()
+            .map(|p| p.iter().filter(|r| r.num_rows == 1_000_000).count())
+            .collect();
+        assert_eq!(big_per_partition, vec![1, 1]);
     }
 
     #[test]
@@ -658,12 +699,14 @@ mod test {
                          ranges: Vec<PartitionRange>,
                          append_mode: bool,
                          exact_rows: Option<usize>,
-                         total_rows_exact: bool| {
+                         total_rows_exact: bool,
+                         num_sst_files: usize| {
             let total_rows = ranges.iter().map(|r| r.num_rows).sum();
             let metadata = log_region_metadata();
             let properties = ScannerProperties::new(vec![ranges], append_mode, total_rows)
                 .with_exact_num_rows(exact_rows)
-                .with_total_rows_is_exact(total_rows_exact);
+                .with_total_rows_is_exact(total_rows_exact)
+                .with_num_sst_files(num_sst_files);
             let scanner = Box::new(StrictPartitionScanner {
                 name,
                 metadata,
@@ -680,7 +723,7 @@ mod test {
         // -> C = 8, P = 4; execute(0..4) all succeed.
         let plan_4_large = ParallelizeScan
             .optimize(
-                make_scan("SeqScan", time_ranges(&[20_000; 4]), false, None, false),
+                make_scan("SeqScan", time_ranges(&[20_000; 4]), false, None, false, 4),
                 &config,
             )
             .unwrap();
@@ -708,7 +751,10 @@ mod test {
             })
             .collect();
         let plan_3_unknown = ParallelizeScan
-            .optimize(make_scan("SeqScan", unknown_3, false, None, false), &config)
+            .optimize(
+                make_scan("SeqScan", unknown_3, false, None, false, 3),
+                &config,
+            )
             .unwrap();
         let scan_3_unknown = plan_3_unknown.downcast_ref::<RegionScanExec>().unwrap();
         assert_eq!(
@@ -738,7 +784,7 @@ mod test {
         }];
         let plan_1_merged = ParallelizeScan
             .optimize(
-                make_scan("SeqScan", merged_unknown, false, None, false),
+                make_scan("SeqScan", merged_unknown, false, None, false, 2),
                 &config,
             )
             .unwrap();
@@ -753,12 +799,12 @@ mod test {
         assert_eq!(scan_1_merged.scanner_target_partitions(), 8);
         let _ = scan_1_merged.execute(0, task_ctx.clone()).unwrap();
 
-        // Case 4: Cold/hot UnorderedScan 8,192 rows across 4 RowGroups (4 x 2,048, M = 8,192, T = 8)
-        // -> P = 1, C = 1, Exact(8,192) preserved!
+        // Case 4: Cold/hot UnorderedScan 8,192 rows across 4 RowGroups in 1 SST
+        // (4 x 2,048, num_sst_files = 1, M = 8,192, T = 8) -> P = 1, C = 1, Exact(8,192) preserved!
         let four_rg = time_ranges(&[2_048; 4]);
         let plan_small_sst = ParallelizeScan
             .optimize(
-                make_scan("UnorderedScan", four_rg.clone(), true, None, true),
+                make_scan("UnorderedScan", four_rg.clone(), true, None, true, 1),
                 &config,
             )
             .unwrap();
@@ -783,12 +829,73 @@ mod test {
             Precision::Exact(8_192)
         );
 
+        // Case 4b: Non-divisible 8,192-row single SST across 3 row groups:
+        // warm ([3_000, 3_000, 2_192]) and cold ([2_731, 2_731, 2_730]) both sum to 8,192
+        // and both choose P = 1, C = 1 at M = 8,192, T = 8.
+        for rg_rows in [&[3_000, 3_000, 2_192][..], &[2_731, 2_731, 2_730][..]] {
+            let plan = ParallelizeScan
+                .optimize(
+                    make_scan("UnorderedScan", time_ranges(rg_rows), true, None, true, 1),
+                    &config,
+                )
+                .unwrap();
+            let scan = plan.downcast_ref::<RegionScanExec>().unwrap();
+            assert_eq!(scan.properties().output_partitioning().partition_count(), 1);
+            assert_eq!(scan.scanner_target_partitions(), 1);
+        }
+
+        // Case 4c: Many small SSTs (64 x 100 = 6,400 rows, M = 8,192, T = 8) must NOT serialize
+        // remote object-store reads: UnorderedScan (R=64) keeps P=8, C=8; merged SeqScan (R=1)
+        // keeps P=1, C=8.
+        let plan_many_ssts_unordered = ParallelizeScan
+            .optimize(
+                make_scan(
+                    "UnorderedScan",
+                    time_ranges(&[100; 64]),
+                    true,
+                    None,
+                    true,
+                    64,
+                ),
+                &config,
+            )
+            .unwrap();
+        let scan_many_ssts_unordered = plan_many_ssts_unordered
+            .downcast_ref::<RegionScanExec>()
+            .unwrap();
+        assert_eq!(
+            scan_many_ssts_unordered
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            8
+        );
+        assert_eq!(scan_many_ssts_unordered.scanner_target_partitions(), 8);
+
+        let plan_many_ssts_merged = ParallelizeScan
+            .optimize(
+                make_scan("SeqScan", time_ranges(&[6_400]), false, None, false, 64),
+                &config,
+            )
+            .unwrap();
+        let scan_many_ssts_merged = plan_many_ssts_merged
+            .downcast_ref::<RegionScanExec>()
+            .unwrap();
+        assert_eq!(
+            scan_many_ssts_merged
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            1
+        );
+        assert_eq!(scan_many_ssts_merged.scanner_target_partitions(), 8);
+
         // Case 5: Non-empty ranges with proven `Exact(0)` -> shrinks to P = 1, C = 1 while
         // preserving `vec![ranges]` (not `vec![vec![]]`) so `Exact(0)` is never cleared!
         let nonempty_zero = time_ranges(&[100, 200]);
         let plan_exact_zero = ParallelizeScan
             .optimize(
-                make_scan("SeqScan", nonempty_zero.clone(), false, Some(0), false),
+                make_scan("SeqScan", nonempty_zero.clone(), false, Some(0), false, 2),
                 &config,
             )
             .unwrap();
@@ -816,7 +923,7 @@ mod test {
         // Case 6: SeriesScan (both PerSeries and FormatType::Narthex) is exempted and keeps P = T, C = T.
         let plan_series = ParallelizeScan
             .optimize(
-                make_scan("SeriesScan", time_ranges(&[100]), false, None, false),
+                make_scan("SeriesScan", time_ranges(&[100]), false, None, false, 1),
                 &config,
             )
             .unwrap();

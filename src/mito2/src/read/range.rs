@@ -335,19 +335,23 @@ impl RangeMeta {
                     });
                 }
             } else if file.meta_ref().num_row_groups > 0 {
-                // Spread known manifest file row counts across row groups without cold footer I/O;
-                // only legacy `num_rows == 0` SSTs keep the unknown sentinel.
-                let (num_rows, num_rows_unknown) = if file.meta_ref().num_rows > 0 {
+                // Spread known manifest file row counts across row groups without cold footer I/O
+                // while preserving the exact file row total; only legacy `num_rows == 0` SSTs keep
+                // the unknown sentinel.
+                let num_row_groups = file.meta_ref().num_row_groups as usize;
+                let file_rows = file.meta_ref().num_rows as usize;
+                let (base_rows, remainder, num_rows_unknown) = if file_rows > 0 {
                     (
-                        (file.meta_ref().num_rows as usize)
-                            .div_ceil(file.meta_ref().num_row_groups as usize),
+                        file_rows / num_row_groups,
+                        file_rows % num_row_groups,
                         false,
                     )
                 } else {
-                    (DEFAULT_ROW_GROUP_SIZE, true)
+                    (DEFAULT_ROW_GROUP_SIZE, 0, true)
                 };
                 // Scans each row group.
-                for row_group_index in 0..file.meta_ref().num_row_groups {
+                for row_group_index in 0..num_row_groups {
+                    let num_rows = base_rows + usize::from(row_group_index < remainder);
                     ranges.push(RangeMeta {
                         time_range: file.time_range(),
                         indices: smallvec![SourceIndex {
@@ -1440,5 +1444,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(narthex_scanner.name(), "SeriesScan");
+
+        // 3. Non-divisible 8,192-row SST across 3 row groups (3,000 + 3,000 + 2,192):
+        //    cold-cache weights must sum strictly to 8,192 (not 8,193 from per-RG ceil),
+        //    with zero footer reads and num_sst_files() == 1.
+        let non_div_region_id = RegionId::new(100, 3);
+        let mut non_div_create = CreateRequestBuilder::new()
+            .insert_option("append_mode", "true")
+            .insert_option("max_row_group_row_count", "3000")
+            .build();
+        non_div_create.table_dir = "non_div_unordered_scan_test".to_string();
+        let non_div_schema = test_util::rows_schema(&non_div_create);
+        let non_div_dir = non_div_create.table_dir.clone();
+        let non_div_opts = non_div_create.options.clone();
+        cold_engine
+            .handle_request(non_div_region_id, RegionRequest::Create(non_div_create))
+            .await
+            .unwrap();
+        test_util::put_rows(
+            &cold_engine,
+            non_div_region_id,
+            api::v1::Rows {
+                schema: non_div_schema,
+                rows: test_util::build_rows(0, 8_192),
+            },
+        )
+        .await;
+        test_util::flush_region(&cold_engine, non_div_region_id, Some(3_000)).await;
+
+        parquet_reads.store(0, Ordering::Relaxed);
+        let cold_non_div_scanner = cold_engine
+            .handle_query(non_div_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(cold_non_div_scanner.name(), "UnorderedScan");
+        assert_eq!(
+            parquet_reads.load(Ordering::Relaxed),
+            0,
+            "cold non-divisible UnorderedScan must perform zero footer reads"
+        );
+        assert_eq!(cold_non_div_scanner.properties().num_sst_files(), 1);
+        let cold_non_div_ranges: Vec<PartitionRange> = cold_non_div_scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let cold_non_div_rows: Vec<usize> =
+            cold_non_div_ranges.iter().map(|r| r.num_rows).collect();
+        assert_eq!(cold_non_div_rows, vec![2_731, 2_731, 2_730]);
+        assert_eq!(cold_non_div_rows.iter().sum::<usize>(), 8_192);
+        assert!(cold_non_div_ranges.iter().all(|r| !r.has_unknown_rows()));
+
+        // Reopen with warm footer cache and confirm warm row groups [3000, 3000, 2192]
+        // share the exact same 8,192 row total.
+        cold_engine
+            .handle_request(
+                non_div_region_id,
+                RegionRequest::Close(store_api::region_request::RegionCloseRequest {
+                    flush_on_close: false,
+                }),
+            )
+            .await
+            .unwrap();
+        let warm_engine = env
+            .open_engine(MitoConfig {
+                sst_meta_cache_size: ReadableSize::mb(16),
+                ..Default::default()
+            })
+            .await;
+        warm_engine
+            .handle_request(
+                non_div_region_id,
+                RegionRequest::Open(store_api::region_request::RegionOpenRequest {
+                    engine: String::new(),
+                    table_dir: non_div_dir,
+                    path_type: store_api::region_request::PathType::Bare,
+                    options: non_div_opts,
+                    skip_wal_replay: false,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+        {
+            let mut primer = warm_engine
+                .handle_query(non_div_region_id, ScanRequest::default())
+                .await
+                .unwrap();
+            let all = primer.properties().partitions.clone();
+            primer
+                .prepare(
+                    store_api::region_engine::PrepareRequest::default()
+                        .with_ranges(vec![all.into_iter().flatten().collect()]),
+                )
+                .unwrap();
+            let stream = primer
+                .scan_partition(
+                    &QueryScanContext::default(),
+                    &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+                    0,
+                )
+                .unwrap();
+            let batches = util::collect(stream).await.unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 8_192);
+        }
+        let warm_non_div_scanner = warm_engine
+            .handle_query(non_div_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(warm_non_div_scanner.properties().num_sst_files(), 1);
+        let warm_non_div_rows: Vec<usize> = warm_non_div_scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .map(|r| r.num_rows)
+            .collect();
+        assert_eq!(warm_non_div_rows, vec![3_000, 3_000, 2_192]);
+        assert_eq!(warm_non_div_rows.iter().sum::<usize>(), 8_192);
     }
 }

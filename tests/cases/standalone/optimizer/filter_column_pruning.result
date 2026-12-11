@@ -1038,10 +1038,11 @@ EXPLAIN ANALYZE VERBOSE SELECT field1 FROM filter_prune_files WHERE tag_key = 'a
 | 0_| 0_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_ProjectionExec: expr=[field1@1 as field1] REDACTED
+| 1_| 0_|_ProjectionExec: expr=[field1@0 as field1] REDACTED
+|_|_|_SortPreservingMergeExec: [ts@1 ASC NULLS LAST] REDACTED
+|_|_|_ProjectionExec: expr=[field1@1 as field1, ts@0 as ts] REDACTED
 |_|_|_WindowedSortExec: expr=ts@0 ASC NULLS LAST num_ranges=REDACTED REDACTED
 |_|_|_PartSortExec: expr=ts@0 ASC NULLS LAST num_ranges=REDACTED REDACTED
-|_|_|_CooperativeExec REDACTED
 |_|_|_SeqScan: region=REDACTED, {"partition_count":{"count":3, "mem_ranges":1, "files":2, "file_ranges":2}, "projection": ["ts", "field1"], "filters": ["tag_key = Dictionary(UInt32, Utf8(\"a\"))"], "time_range":REDACTED
 |_|_|_|
 |_|_| Total rows: 2_|

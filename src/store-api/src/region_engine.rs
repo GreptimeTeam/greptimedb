@@ -362,6 +362,9 @@ pub struct ScannerProperties {
     /// The target partitions of the scanner. 0 indicates using the number of partitions as target partitions.
     target_partitions: usize,
 
+    /// Number of distinct SST files scanned by this scanner.
+    num_sst_files: usize,
+
     /// Whether the scanner reads one logical metric region, including a physical
     /// metric region constrained by a table-ID filter.
     logical_region: bool,
@@ -397,6 +400,17 @@ impl ScannerProperties {
         self
     }
 
+    /// Sets the number of distinct SST files scanned by this scanner.
+    pub fn with_num_sst_files(mut self, num_sst_files: usize) -> Self {
+        self.num_sst_files = num_sst_files;
+        self
+    }
+
+    /// Returns the number of distinct SST files scanned by this scanner.
+    pub const fn num_sst_files(&self) -> usize {
+        self.num_sst_files
+    }
+
     /// Returns the prepared exact count after all static scan predicates.
     pub fn exact_num_rows(&self) -> Option<usize> {
         self.exact_num_rows
@@ -417,6 +431,7 @@ impl ScannerProperties {
             exact_num_rows: None,
             distinguish_partition_range: false,
             target_partitions: 0,
+            num_sst_files: 0,
             logical_region: false,
             query_load_region_id: None,
             query_stat_counters: None,

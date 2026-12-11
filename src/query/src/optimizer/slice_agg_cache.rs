@@ -43,6 +43,7 @@ use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, InputOrderMode, Partitioning, PlanProperties,
     replace_children_if_necessary,
@@ -156,6 +157,13 @@ pub(crate) fn slicing_range(
     ))
 }
 
+/// Returns true if `plan` is a round-robin batch repartition, which only redistributes
+/// rows across partitions without changing their content.
+pub(super) fn is_round_robin_repartition(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<RepartitionExec>()
+        .is_some_and(|r| matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)))
+}
+
 /// Returns the region scan below a chain of row-wise operators, if any.
 fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&RegionScanExec> {
     if let Some(scan) = plan.downcast_ref::<RegionScanExec>() {
@@ -167,7 +175,8 @@ fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&RegionScanExec> {
         .downcast_ref::<FilterExec>()
         .is_some_and(|f| f.fetch().is_none())
         || plan.is::<ProjectionExec>()
-        || plan.is::<CooperativeExec>();
+        || plan.is::<CooperativeExec>()
+        || is_round_robin_repartition(plan);
     if row_wise {
         return find_scan(plan.children().first()?);
     }
@@ -192,7 +201,7 @@ fn carry_scan_column(
     };
     let unchanged = Arc::ptr_eq(&new_child, &child);
 
-    if plan.is::<CooperativeExec>() {
+    if plan.is::<CooperativeExec>() || is_round_robin_repartition(plan) {
         let plan = replace_children_if_necessary(plan.clone(), vec![new_child])?;
         return Ok(Some((plan, index)));
     }
@@ -553,7 +562,7 @@ fn bucket_below(
                 Arc::new(Column::new(column.name(), index)),
                 filter.input().clone(),
             )
-        } else if plan.is::<CooperativeExec>() {
+        } else if plan.is::<CooperativeExec>() || is_round_robin_repartition(plan) {
             (expr.clone(), plan.children()[0].clone())
         } else {
             return Ok(None);
@@ -566,4 +575,222 @@ fn skip(reason: &str) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         .with_label_values(&[reason])
         .inc();
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use common_recordbatch::RecordBatches;
+    use common_time::Timestamp;
+    use datafusion::arrow::datatypes::{Field, IntervalMonthDayNano};
+    use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::physical_expr::expressions::lit as physical_lit;
+    use datafusion::physical_plan::coop::CooperativeExec;
+    use datafusion::physical_plan::projection::ProjectionExpr;
+    use datafusion_expr::{ScalarUDF, col, lit};
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use store_api::region_engine::{PartitionRange, SinglePartitionScanner};
+    use store_api::storage::ScanRequest;
+
+    use super::*;
+    use crate::optimizer::test_util::log_region_metadata;
+
+    fn make_bounded_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
+        let metadata = log_region_metadata();
+        let stream = RecordBatches::try_new(metadata.schema.clone(), vec![])
+            .unwrap()
+            .as_stream();
+        let scanner = Box::new(SinglePartitionScanner::new(stream, false, metadata, None));
+        let request = ScanRequest {
+            filters: vec![
+                col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(0), None))),
+                col("ts").lt(lit(ScalarValue::TimestampMillisecond(
+                    Some(2 * SLICE_SECONDS * 1_000),
+                    None,
+                ))),
+            ],
+            ..Default::default()
+        };
+        let scan = RegionScanExec::new(scanner, request, None).unwrap();
+        let ranges: Vec<Vec<PartitionRange>> = (0..partitions)
+            .map(|id| {
+                vec![PartitionRange {
+                    start: Timestamp::new_millisecond(id as i64 * 1_000),
+                    end: Timestamp::new_millisecond((id as i64 + 1) * 1_000),
+                    num_rows: 10,
+                    identifier: id,
+                    num_rows_unknown: false,
+                }]
+            })
+            .collect();
+        Arc::new(scan.with_new_partitions(ranges, partitions).unwrap())
+    }
+
+    fn count_partial_agg(
+        input: Arc<dyn ExecutionPlan>,
+        group_by: PhysicalGroupBy,
+    ) -> Arc<dyn ExecutionPlan> {
+        let schema = input.schema();
+        let aggr = AggregateExprBuilder::new(count_udaf(), vec![physical_lit(1_i64)])
+            .schema(schema.clone())
+            .alias("count(Int64(1))")
+            .build()
+            .unwrap();
+        Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by,
+                vec![Arc::new(aggr)],
+                vec![None],
+                input,
+                schema,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_round_robin_repartition_preserves_slice_agg_cache_and_identity() {
+        let mut config = ConfigOptions::default();
+        config
+            .extensions
+            .insert(SliceAggCacheExtension { enabled: true });
+        let rule = SliceAggCache::new(&QueryOptions::default());
+
+        // Plan A: adaptive P=1 scan with ProjectionExec dropping `ts` below RoundRobinBatch(8).
+        let build_repartitioned = || -> Arc<dyn ExecutionPlan> {
+            let scan =
+                Arc::new(CooperativeExec::new(make_bounded_scan(1))) as Arc<dyn ExecutionPlan>;
+            let proj = Arc::new(
+                ProjectionExec::try_new(
+                    vec![ProjectionExpr {
+                        expr: Arc::new(Column::new("body", 0)),
+                        alias: "body".to_string(),
+                    }],
+                    scan,
+                )
+                .unwrap(),
+            ) as Arc<dyn ExecutionPlan>;
+            let repart =
+                Arc::new(RepartitionExec::try_new(proj, Partitioning::RoundRobinBatch(8)).unwrap())
+                    as Arc<dyn ExecutionPlan>;
+            count_partial_agg(repart, PhysicalGroupBy::new_single(vec![]))
+        };
+
+        // Plan B: P=8 scan without RoundRobinBatch(8).
+        let build_direct = || -> Arc<dyn ExecutionPlan> {
+            let scan =
+                Arc::new(CooperativeExec::new(make_bounded_scan(8))) as Arc<dyn ExecutionPlan>;
+            let proj = Arc::new(
+                ProjectionExec::try_new(
+                    vec![ProjectionExpr {
+                        expr: Arc::new(Column::new("body", 0)),
+                        alias: "body".to_string(),
+                    }],
+                    scan,
+                )
+                .unwrap(),
+            ) as Arc<dyn ExecutionPlan>;
+            count_partial_agg(proj, PhysicalGroupBy::new_single(vec![]))
+        };
+
+        // First run records `seen` (first_run skip) for the unbucketed query.
+        let first = rule.optimize(build_repartitioned(), &config).unwrap();
+        assert!(first.is::<AggregateExec>());
+
+        // Second run rewrites to SliceAggExec and carries `__slice_ts` through RepartitionExec.
+        let second = rule.optimize(build_repartitioned(), &config).unwrap();
+        let slice_exec_repart = second
+            .downcast_ref::<SliceAggExec>()
+            .expect("RoundRobinBatch above P=1 scan must rewrite to SliceAggExec");
+        assert!(slice_exec_repart.slice_column.added);
+        let inner_agg = slice_exec_repart
+            .input
+            .downcast_ref::<AggregateExec>()
+            .unwrap();
+        let inner_repart = inner_agg.input().downcast_ref::<RepartitionExec>().unwrap();
+        assert_eq!(inner_repart.schema().fields().len(), 2);
+        assert_eq!(inner_repart.schema().field(1).name(), SLICE_TS_COLUMN);
+
+        // Direct P=8 plan shares the exact same PlanDigest and rewrites immediately without first_run.
+        let direct = rule.optimize(build_direct(), &config).unwrap();
+        let slice_exec_direct = direct
+            .downcast_ref::<SliceAggExec>()
+            .expect("direct P=8 plan must share seen entry and rewrite immediately");
+        assert_eq!(slice_exec_repart.identity, slice_exec_direct.identity);
+
+        // Hash repartition is NOT accepted by SliceAggCache.
+        let hash_repart = Arc::new(
+            RepartitionExec::try_new(
+                make_bounded_scan(1),
+                Partitioning::Hash(vec![Arc::new(Column::new("body", 0))], 8),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        assert!(find_scan(&hash_repart).is_none());
+    }
+
+    #[test]
+    fn test_bucket_below_through_round_robin_repartition() {
+        let mut config = ConfigOptions::default();
+        config
+            .extensions
+            .insert(SliceAggCacheExtension { enabled: true });
+        let rule = SliceAggCache::new(&QueryOptions::default());
+
+        let scan = Arc::new(CooperativeExec::new(make_bounded_scan(1))) as Arc<dyn ExecutionPlan>;
+        let date_bin_udf = Arc::new(ScalarUDF::new_from_impl(DateBinFunc::new()));
+        let stride = ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+            0,
+            0,
+            300 * 1_000_000_000,
+        )));
+        let return_field = Arc::new(Field::new(
+            "bucket",
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Millisecond, None),
+            false,
+        ));
+        let date_bin_expr = Arc::new(ScalarFunctionExpr::new(
+            "date_bin",
+            date_bin_udf,
+            vec![
+                Arc::new(Literal::new(stride)),
+                Arc::new(Column::new("ts", 1)),
+            ],
+            return_field,
+            Arc::new(config.clone()),
+        )) as Arc<dyn PhysicalExpr>;
+
+        let proj = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    ProjectionExpr {
+                        expr: date_bin_expr,
+                        alias: "bucket".to_string(),
+                    },
+                    ProjectionExpr {
+                        expr: Arc::new(Column::new("body", 0)),
+                        alias: "body".to_string(),
+                    },
+                ],
+                scan,
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let repart =
+            Arc::new(RepartitionExec::try_new(proj, Partitioning::RoundRobinBatch(8)).unwrap())
+                as Arc<dyn ExecutionPlan>;
+        let group_by = PhysicalGroupBy::new_single(vec![(
+            Arc::new(Column::new("bucket", 0)) as Arc<dyn PhysicalExpr>,
+            "bucket".to_string(),
+        )]);
+        let agg = count_partial_agg(repart, group_by);
+
+        // Bucketed aggregates rewrite on the very first run with `added == false`.
+        let optimized = rule.optimize(agg, &config).unwrap();
+        let slice_exec = optimized
+            .downcast_ref::<SliceAggExec>()
+            .expect("bucket_below must look through RoundRobinBatch and rewrite immediately");
+        assert!(!slice_exec.slice_column.added);
+        assert_eq!(slice_exec.slice_column.index, 0);
+    }
 }

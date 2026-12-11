@@ -130,13 +130,14 @@ impl std::fmt::Debug for RegionScanExec {
 pub const DEFAULT_MIN_ROWS_PER_SCAN_PARTITION: usize = 8_192;
 
 /// Computes the effective balancing weight for a [`PartitionRange`], substituting
-/// `max(max_known_rows, min_rows_per_partition, 1)` for ranges with unknown row counts.
+/// `max(range.num_rows, unknown_fallback_weight)` for ranges with unknown row counts
+/// so mixed ranges preserve at least their known row subtotal.
 pub fn effective_partition_range_weight(
     range: &PartitionRange,
     unknown_fallback_weight: usize,
 ) -> usize {
     if range.has_unknown_rows() {
-        unknown_fallback_weight
+        range.num_rows.max(unknown_fallback_weight)
     } else {
         range.num_rows
     }
@@ -432,6 +433,11 @@ impl RegionScanExec {
 
     pub fn is_partition_set(&self) -> bool {
         self.is_partition_set
+    }
+
+    /// Returns the number of distinct SST files scanned by this scanner.
+    pub fn num_sst_files(&self) -> usize {
+        self.scanner.lock().unwrap().properties().num_sst_files()
     }
 
     pub fn request(&self) -> &ScanRequest {
@@ -1823,6 +1829,62 @@ mod test {
         }
 
         assert_eq!(assign_partition_ranges(vec![], 5), vec![vec![]; 5]);
+    }
+
+    #[test]
+    fn test_mixed_unknown_range_preserves_known_subtotal_weight() {
+        let ranges = vec![
+            PartitionRange {
+                start: common_time::Timestamp::new_second(0),
+                end: common_time::Timestamp::new_second(10),
+                num_rows: 8_192,
+                identifier: 0,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(10),
+                end: common_time::Timestamp::new_second(20),
+                num_rows: 1_000_000,
+                identifier: 1,
+                num_rows_unknown: true,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(20),
+                end: common_time::Timestamp::new_second(30),
+                num_rows: 8_192,
+                identifier: 2,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(30),
+                end: common_time::Timestamp::new_second(40),
+                num_rows: 1_000_000,
+                identifier: 3,
+                num_rows_unknown: true,
+            },
+        ];
+
+        let fallback = unknown_partition_range_weight(&ranges, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION);
+        assert_eq!(fallback, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION);
+        assert_eq!(
+            effective_partition_range_weight(&ranges[1], fallback),
+            1_000_000
+        );
+        assert_eq!(
+            effective_partition_range_weight(&ranges[0], fallback),
+            8_192
+        );
+
+        let assigned = assign_partition_ranges(ranges, 2);
+        let big_per_partition: Vec<usize> = assigned
+            .iter()
+            .map(|p| p.iter().filter(|r| r.num_rows == 1_000_000).count())
+            .collect();
+        assert_eq!(
+            big_per_partition,
+            vec![1, 1],
+            "two 1M-row mixed unknown ranges must be placed in separate partitions: {assigned:?}"
+        );
     }
 
     #[test]
