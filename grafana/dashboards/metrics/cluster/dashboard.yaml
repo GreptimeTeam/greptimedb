@@ -2376,7 +2376,7 @@ groups:
               legendFormat: '[{{instance}}]-[{{pod}}]-seal-to-durable-p99'
         - title: Upload Queue
           type: timeseries
-          description: Creates holding an upload slot and sealed batches not indexed yet, with the unpersisted bytes of the enqueued mode on the right axis. Appends stall when a store nears its limit of sealed batches or its unpersisted bytes reach max_unpersisted_bytes.
+          description: Creates holding an upload slot and sealed batches not indexed yet, with the unpersisted bytes of the enqueued mode on the right axis. Appends stall when a store nears its limit of sealed batches, or when its unpersisted backlog reaches max_unpersisted_bytes or max_unpersisted_age.
           unit: short
           queries:
             - expr: sum by(instance, pod) (greptime_logstore_object_store_wal_creates_in_flight{instance=~"$datanode"})

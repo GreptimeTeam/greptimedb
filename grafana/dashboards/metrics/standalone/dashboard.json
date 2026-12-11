@@ -18124,7 +18124,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "description": "Creates holding an upload slot and sealed batches not indexed yet, with the unpersisted bytes of the enqueued mode on the right axis. Appends stall when a store nears its limit of sealed batches or its unpersisted bytes reach max_unpersisted_bytes.",
+          "description": "Creates holding an upload slot and sealed batches not indexed yet, with the unpersisted bytes of the enqueued mode on the right axis. Appends stall when a store nears its limit of sealed batches, or when its unpersisted backlog reaches max_unpersisted_bytes or max_unpersisted_age.",
           "fieldConfig": {
             "defaults": {
               "color": {

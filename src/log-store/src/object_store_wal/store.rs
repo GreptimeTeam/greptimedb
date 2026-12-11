@@ -8277,6 +8277,12 @@ mod tests {
             "greptime_logstore_object_store_wal_seal_to_durable_seconds",
             "greptime_logstore_object_store_wal_object_bytes",
             "greptime_logstore_object_store_wal_stalled_append_seconds",
+            "greptime_logstore_object_store_wal_indexed_bytes",
+            "greptime_logstore_object_store_wal_indexed_objects",
+            "greptime_logstore_object_store_wal_creates_in_flight",
+            "greptime_logstore_object_store_wal_sealed_batches",
+            "greptime_logstore_object_store_wal_unpersisted_bytes",
+            "greptime_logstore_object_store_wal_failing",
         ]) {
             assert!(
                 abandoned.iter().any(|family| family.name() == name),
@@ -12293,8 +12299,7 @@ mod tests {
         parked: mpsc::UnboundedSender<(u64, oneshot::Sender<bool>)>,
         park_creates: bool,
         creates_refused: AtomicBool,
-        /// Whether creates park now, for a fixture built with `park_creates`;
-        /// a test sets it when the creates it holds begin.
+        /// Whether creates park yet; set once the store opened.
         creates_parked: AtomicBool,
         /// Whether deletes park.
         deletes_parked: AtomicBool,
