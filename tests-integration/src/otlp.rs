@@ -1809,7 +1809,11 @@ WITH(
             .build()
             .await;
         let instance = standalone.fe_instance();
-        for (count, compressed) in [(64, false), (64, true), (1, true)] {
+        for (count, compressed, status) in [
+            (64, false, StatusCode::TOO_MANY_REQUESTS),
+            (64, true, StatusCode::TOO_MANY_REQUESTS),
+            (1, true, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
             let request = exemplar_metric_request(count);
             let limit = if count == 1 {
                 let conversion = servers::otlp::metrics::to_grpc_insert_requests(
@@ -1859,7 +1863,7 @@ WITH(
             .await
             .expect("requests must not wait for their own body permits")
             .unwrap();
-            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.status(), status);
             assert_eq!(limiter.used_bytes(), 0);
         }
         let limiter = ServerMemoryLimiter::new(64 * 1024, OnExhaustedPolicy::Fail);

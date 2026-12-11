@@ -3977,7 +3977,7 @@ pub async fn test_prom_remote_write_decoded_body_charged(store_type: StorageType
     let body = res.text().await;
     assert_eq!(
         status,
-        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::PAYLOAD_TOO_LARGE,
         "decoded body larger than the aggregate quota must be rejected, got body: {body}"
     );
 

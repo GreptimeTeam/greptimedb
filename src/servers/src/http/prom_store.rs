@@ -339,11 +339,7 @@ async fn ingest_remote_write_v1_inner(
                 })
                 .map_err(no_progress)?
         } else {
-            memory_limiter
-                .acquire(bytes)
-                .await
-                .map_err(prom_remote_write::map_memory_acquire_timeout)
-                .map_err(no_progress)?
+            memory_limiter.acquire(bytes).await.map_err(no_progress)?
         });
         let mut ctx = query_ctx.fork();
         ctx.set_write_progress(Arc::new(

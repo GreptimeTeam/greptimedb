@@ -820,6 +820,7 @@ impl ErrorExt for Error {
             Suspended { .. } => StatusCode::Suspended,
 
             MemoryLimitExceeded { source, .. } => match source {
+                source if source.is_request_too_large() => source.status_code(),
                 common_memory_manager::Error::MemoryAcquireTimeout { .. } => {
                     StatusCode::RuntimeResourcesExhausted
                 }
@@ -915,16 +916,21 @@ impl IntoResponse for Error {
 /// for retryable errors that would otherwise map to a non-retryable status (such as `400` or `500`),
 /// and `413 Payload Too Large` when a request's own size exceeds the memory limit.
 pub(crate) fn error_to_http_status(error: &dyn ErrorExt) -> HttpStatusCode {
-    if let Some(Error::MemoryLimitExceeded {
-        source:
-            common_memory_manager::Error::MemoryLimitExceeded {
-                requested_bytes,
-                limit_bytes,
-            },
-        ..
-    }) = error.as_any().downcast_ref::<Error>()
-        && *limit_bytes > 0
-        && *requested_bytes > *limit_bytes
+    let is_too_large = |cause: &dyn Any| {
+        cause
+            .downcast_ref::<common_memory_manager::Error>()
+            .is_some_and(common_memory_manager::Error::is_request_too_large)
+    };
+    let mut sources = std::iter::successors(error.source(), |&cause| cause.source());
+    if is_too_large(error.as_any())
+        || sources.any(|cause| {
+            cause
+                .downcast_ref::<common_memory_manager::Error>()
+                .is_some_and(common_memory_manager::Error::is_request_too_large)
+                || cause
+                    .downcast_ref::<BoxedError>()
+                    .is_some_and(|boxed| is_too_large(boxed.as_any()))
+        })
     {
         return HttpStatusCode::PAYLOAD_TOO_LARGE;
     }
@@ -1068,6 +1074,29 @@ mod tests {
                 hint.as_str()
             );
         }
+    }
+
+    #[test]
+    fn error_to_http_status_preserves_oversized_requests_through_inserter_wrappers() {
+        let error = Error::ExecuteGrpcQuery {
+            source: BoxedError::new(operator::error::Error::External {
+                source: BoxedError::new(Error::MemoryLimitExceeded {
+                    source: common_memory_manager::Error::MemoryLimitExceeded {
+                        requested_bytes: 2048,
+                        limit_bytes: 1024,
+                    },
+                    location: Location::default(),
+                }),
+                location: Location::default(),
+            }),
+            location: Location::default(),
+        };
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+        assert_eq!(
+            error_to_http_status(&error),
+            HttpStatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     #[test]

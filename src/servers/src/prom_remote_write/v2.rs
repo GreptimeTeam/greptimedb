@@ -50,7 +50,7 @@ use table::requests::{
 
 use crate::error::{self, Result};
 use crate::prom_remote_write::row_builder::PromCtx;
-use crate::prom_remote_write::{self, REMOTE_WRITE_V2_VERSION, decompress_remote_write_body};
+use crate::prom_remote_write::{REMOTE_WRITE_V2_VERSION, decompress_remote_write_body};
 #[allow(deprecated)]
 use crate::prom_store::{
     DATABASE_LABEL, DATABASE_LABEL_ALT, METRIC_NAME_LABEL, PHYSICAL_TABLE_LABEL,
@@ -222,7 +222,7 @@ pub(crate) async fn decode_remote_write_v2(
             }
         }
     };
-    let result = match limiter.policy() {
+    match limiter.policy() {
         OnExhaustedPolicy::Wait { timeout } => {
             // Another request can take the released permits before our next attempt.
             tokio::time::timeout(timeout, decode)
@@ -237,8 +237,7 @@ pub(crate) async fn decode_remote_write_v2(
                 })
         }
         OnExhaustedPolicy::Fail => decode.await,
-    };
-    result.map_err(prom_remote_write::map_memory_acquire_timeout)
+    }
 }
 
 async fn decode_remote_write_v2_once(

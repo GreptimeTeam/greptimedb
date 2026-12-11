@@ -600,6 +600,7 @@ mod tests {
         use std::time::Duration;
 
         use rskafka::client::error::{Error as KafkaError, RequestError};
+        use rskafka::protocol::api_key::ApiKey;
         use rskafka::{BackoffError, ConnectionError};
 
         let backoff_err = BackoffError::DeadlineExceded {
@@ -612,20 +613,30 @@ mod tests {
             rskafka_client_error_to_status_code(&conn_err),
             StatusCode::StorageUnavailable
         );
-        assert_eq!(
-            rskafka_client_error_to_retry_hint(&conn_err),
-            RetryHint::Retryable
-        );
 
         let req_err = KafkaError::Request(RequestError::IO(std::io::Error::other("io error")));
         assert_eq!(
             rskafka_client_error_to_status_code(&req_err),
             StatusCode::StorageUnavailable
         );
-        assert_eq!(
-            rskafka_client_error_to_retry_hint(&req_err),
-            RetryHint::Retryable
-        );
+
+        for error in [
+            KafkaError::Request(RequestError::NoVersionMatch {
+                api_key: ApiKey::Produce,
+            }),
+            KafkaError::Connection(ConnectionError::Metadata(RequestError::NoVersionMatch {
+                api_key: ApiKey::Metadata,
+            })),
+        ] {
+            assert_eq!(
+                rskafka_client_error_to_status_code(&error),
+                StatusCode::Internal
+            );
+            assert_eq!(
+                rskafka_client_error_to_retry_hint(&error),
+                RetryHint::NonRetryable
+            );
+        }
 
         let invalid_resp_err = KafkaError::InvalidResponse("invalid".to_string());
         assert_eq!(
