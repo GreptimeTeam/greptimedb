@@ -3431,6 +3431,31 @@ fn avg_answers_a_single_histogram_divided_by_one() {
     );
 }
 
+/// A fold of one sample is that sample, so a negative-zero sum keeps its sign, as Prometheus does by
+/// adding a compensation only once an add produced one. The `Partial`/`Final` path answers the same.
+/// <https://github.com/GreptimeTeam/greptimedb/issues/10530>
+#[test]
+fn a_single_histogram_keeps_its_negative_zero_sum() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let sample = || histogram_sample(0, &[(0, 1.0)], &[], 1.0, -0.0, CounterResetHint::Unknown);
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let input = [histogram_series(&schema, "a", vec![(0, sample())])];
+        let answer = aggregate_answer(&schema, &input, op);
+        let value = answered_histogram(&answer, 0, 0);
+        assert_eq!(value.sum.to_bits(), (-0.0f64).to_bits(), "{op:?}");
+
+        let GridSample::Histogram(histogram) = sample() else {
+            unreachable!("a histogram sample")
+        };
+        let partial = HistogramAccumulator::from_sample(&histogram);
+        let StatePayload::Histogram(payload) = partial.payload(op).unwrap() else {
+            unreachable!("a histogram payload")
+        };
+        let merged = accumulated_answer(op, &[&payload]).expect("an answer");
+        assert_eq!(merged.sum.to_bits(), (-0.0f64).to_bits(), "{op:?} merged");
+    }
+}
+
 /// A histogram that observed nothing still counts in the average's divisor: the divisor is the
 /// number of samples, not the number of observations.
 #[test]
