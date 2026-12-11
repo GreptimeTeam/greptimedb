@@ -27,10 +27,11 @@ use headers::ContentType;
 use once_cell::sync::Lazy;
 use pipeline::util::to_pipeline_version;
 use pipeline::{
-    GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams, PipelineDefinition,
+    GREPTIME_INTERNAL_IDENTITY_PIPELINE_NAME, GreptimePipelineParams, PipelineContext,
+    PipelineDefinition,
 };
 use serde_json::{Deserializer, Value, json};
-use session::context::{Channel, QueryContext};
+use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::{ResultExt, ensure};
 use table::requests::{
     SEMANTIC_SIGNAL_TYPE, SEMANTIC_SOURCE, SIGNAL_TYPE_LOG, SOURCE_ELASTICSEARCH,
@@ -43,7 +44,7 @@ use crate::error::{
 };
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest,
-    extract_pipeline_params_map_from_headers, ingest_logs_inner,
+    extract_pipeline_params_map_from_headers,
 };
 use crate::http::extractor::string_value_from_header;
 use crate::http::header::constants::{
@@ -52,6 +53,8 @@ use crate::http::header::constants::{
 use crate::metrics::{
     METRIC_ELASTICSEARCH_LOGS_DOCS_COUNT, METRIC_ELASTICSEARCH_LOGS_INGESTION_ELAPSED,
 };
+use crate::pipeline::run_pipeline;
+use crate::query_handler::PipelineHandlerRef;
 
 // The headers for every response of Elasticsearch API.
 static ELASTICSEARCH_HEADERS: Lazy<HeaderMap> = Lazy::new(|| {
@@ -201,8 +204,6 @@ async fn do_handle_bulk_api(
             );
         }
     };
-    let log_num = requests.len();
-
     let pipeline_result = to_pipeline_version(pipeline_version)
         .and_then(|version| PipelineDefinition::from_name(pipeline_name, version, None));
     let pipeline = match pipeline_result {
@@ -226,7 +227,7 @@ async fn do_handle_bulk_api(
     };
     let pipeline_params =
         GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(&headers));
-    if let Err(e) = ingest_logs_inner(
+    let outcomes = match ingest_bulk_actions(
         log_state.log_handler,
         pipeline,
         requests,
@@ -235,35 +236,181 @@ async fn do_handle_bulk_api(
     )
     .await
     {
-        error!(e; "Failed to ingest logs");
-        let http_status = status_code_to_http_status(&e.status_code());
-        return (
-            http_status,
-            elasticsearch_headers(),
-            axum::Json(write_bulk_response(
-                start.elapsed().as_millis() as i64,
-                0,
-                http_status.as_u16() as u32,
-                e.to_string().as_str(),
-            )),
-        );
-    }
+        Ok(outcomes) => outcomes,
+        Err(e) => {
+            // The request never reached the write path: a malformed request or a
+            // failed permission/admission check keeps the request-level error.
+            error!(e; "Failed to ingest logs");
+            let http_status = status_code_to_http_status(&e.status_code());
+            return (
+                http_status,
+                elasticsearch_headers(),
+                axum::Json(write_bulk_response(
+                    start.elapsed().as_millis() as i64,
+                    0,
+                    http_status.as_u16() as u32,
+                    e.to_string().as_str(),
+                )),
+            );
+        }
+    };
 
     // Record the number of documents ingested.
-    METRIC_ELASTICSEARCH_LOGS_DOCS_COUNT
-        .with_label_values(&[&db])
-        .inc_by(log_num as u64);
+    let created = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, BulkActionOutcome::Created))
+        .count();
+    if created > 0 {
+        METRIC_ELASTICSEARCH_LOGS_DOCS_COUNT
+            .with_label_values(&[&db])
+            .inc_by(created as u64);
+    }
 
+    // Elasticsearch clients apply their retry and dead-letter policy per item, so a
+    // processed bulk request answers `200` with one item per action in request order.
+    // Answering with the status of the first failed write would make them retry the
+    // whole batch, including the documents that already committed.
     (
         StatusCode::OK,
         elasticsearch_headers(),
-        axum::Json(write_bulk_response(
+        axum::Json(write_bulk_actions_response(
             start.elapsed().as_millis() as i64,
-            log_num,
-            StatusCode::CREATED.as_u16() as u32,
-            "",
+            &outcomes,
         )),
     )
+}
+
+/// One bulk action's result, held in request order so each document is reported.
+enum BulkActionOutcome {
+    /// Every row this action produced was written.
+    Created,
+    /// The action or one of its rows failed; the status and reason go into the item.
+    Failed { status: StatusCode, reason: String },
+}
+
+/// The confirmed storage result of one produced batch.
+enum BatchWriteOutcome {
+    /// Storage reported the rows as written.
+    Written,
+    /// The write failed, before or after it was accepted.
+    Failed { status: StatusCode, reason: String },
+}
+
+/// Runs the pipeline for every action, writes the batches they produce and reports one
+/// outcome per action.
+///
+/// The pipeline is run per action so a document it rejects is that action's own
+/// failure, and the batches keep the action they came from, so a failed write is
+/// attributed to the documents it affected instead of to the whole request.
+///
+/// `Err` is reserved for a request that never reached the write path: malformed
+/// input, or a failed permission or admission check.
+async fn ingest_bulk_actions(
+    handler: PipelineHandlerRef,
+    pipeline: PipelineDefinition,
+    log_ingest_requests: Vec<PipelineIngestRequest>,
+    query_ctx: QueryContextRef,
+    pipeline_params: GreptimePipelineParams,
+) -> ServersResult<Vec<BulkActionOutcome>> {
+    let pipeline_ctx = PipelineContext::new(&pipeline, &pipeline_params, query_ctx.channel());
+
+    // `outcomes[i]` is action i's final result; `owners[i]` are the write batches
+    // action i produced, which is more than one when it routes rows to several tables.
+    let mut outcomes: Vec<Option<BulkActionOutcome>> =
+        Vec::with_capacity(log_ingest_requests.len());
+    let mut owners: Vec<Vec<usize>> = Vec::with_capacity(log_ingest_requests.len());
+    let mut batches = Vec::new();
+
+    for action in log_ingest_requests {
+        match run_pipeline(&handler, &pipeline_ctx, action, &query_ctx, true).await {
+            Ok(context_req) => {
+                let mut owned = Vec::new();
+                for batch in context_req.as_req_iter(query_ctx.clone()) {
+                    owned.push(batches.len());
+                    batches.push(batch);
+                }
+                owners.push(owned);
+                outcomes.push(None);
+            }
+            Err(e) => {
+                // Only this document failed to go through the pipeline. Keep the
+                // status of the error so a client still retries an internal one.
+                outcomes.push(Some(BulkActionOutcome::Failed {
+                    status: status_code_to_http_status(&e.status_code()),
+                    reason: e.to_string(),
+                }));
+                owners.push(Vec::new());
+            }
+        }
+    }
+
+    // Checks every batch before inserting any of them, so a rejected request leaves
+    // nothing written and stays a request-level error.
+    let raw_results = if batches.is_empty() {
+        Vec::new()
+    } else {
+        handler.insert_all(batches).await?
+    };
+
+    // A batch insert can return before storage confirms it when the table batches
+    // writes: the completion then carries the outcome. Wait for it, so a document
+    // whose write fails later is reported failed instead of created.
+    let mut results = Vec::with_capacity(raw_results.len());
+    for result in raw_results {
+        results.push(match result {
+            Ok(output) => match output.write_progress().await.into_result() {
+                Ok(_) => BatchWriteOutcome::Written,
+                Err(e) => BatchWriteOutcome::Failed {
+                    status: status_code_to_http_status(&e.status_code()),
+                    reason: e.to_string(),
+                },
+            },
+            Err(e) => BatchWriteOutcome::Failed {
+                status: status_code_to_http_status(&e.status_code()),
+                reason: e.to_string(),
+            },
+        });
+    }
+
+    let outcomes = outcomes
+        .into_iter()
+        .zip(owners)
+        .map(|(outcome, owned)| {
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
+            // An action that produced no rows (filtered out by the pipeline) wrote
+            // everything it had to write.
+            match owned.iter().copied().find(|index| {
+                !results
+                    .get(*index)
+                    .is_some_and(BatchWriteOutcome::is_written)
+            }) {
+                None => BulkActionOutcome::Created,
+                // An action whose rows only partly succeed must not be reported as
+                // created: its caller has to see the failure.
+                Some(index) => match results.get(index) {
+                    Some(BatchWriteOutcome::Failed { status, reason }) => {
+                        BulkActionOutcome::Failed {
+                            status: *status,
+                            reason: reason.clone(),
+                        }
+                    }
+                    _ => BulkActionOutcome::Failed {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        reason: "the write did not report the rows it stored".to_string(),
+                    },
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(outcomes)
+}
+
+impl BatchWriteOutcome {
+    fn is_written(&self) -> bool {
+        matches!(self, BatchWriteOutcome::Written)
+    }
 }
 
 // It will generate the following response when write _bulk request to GreptimeDB successfully:
@@ -310,6 +457,41 @@ fn write_bulk_response(took_ms: i64, n: usize, status_code: u32, error_reason: &
             ]
         })
     }
+}
+
+/// Builds the response of a processed bulk request: one item per action, in request
+/// order, with `errors` set when any of them failed.
+///
+/// Reference: <https://www.elastic.co/guide/en/elasticsearch/reference/current/docs-bulk.html#docs-bulk-api-response-body>.
+fn write_bulk_actions_response(took_ms: i64, outcomes: &[BulkActionOutcome]) -> Value {
+    let mut failed = false;
+    let items: Vec<Value> = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            BulkActionOutcome::Created => json!({
+                "create": {
+                    "status": StatusCode::CREATED.as_u16()
+                }
+            }),
+            BulkActionOutcome::Failed { status, reason } => {
+                failed = true;
+                json!({
+                    "create": {
+                        "status": status.as_u16(),
+                        "error": {
+                            "type": "document_parsing_exception",
+                            "reason": reason,
+                        }
+                    }
+                })
+            }
+        })
+        .collect();
+    json!({
+        "took": took_ms,
+        "errors": failed,
+        "items": items,
+    })
 }
 
 /// Returns the headers for every response of Elasticsearch API.
@@ -449,7 +631,286 @@ fn get_log_value_from_msg_field(v: VrlValue, msg_field: &str) -> VrlValue {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use api::v1::RowInsertRequests;
+    use async_trait::async_trait;
+    use common_error::ext::BoxedError;
+    use common_query::{Output, WriteCompletion};
+    use datatypes::timestamp::TimestampNanosecond;
+    use pipeline::{Pipeline, PipelineInfo, PipelineOptions, PipelineVersion};
+    use session::context::QueryContextRef;
+    use snafu::Location;
+
     use super::*;
+    use crate::error::Error as ServersError;
+    use crate::http::HttpResponse;
+    use crate::http::result::error_result::ErrorResponse;
+    use crate::http::result::greptime_result_v1::GreptimedbV1Response;
+    use crate::query_handler::{PipelineHandler, PipelineHandlerRef};
+
+    /// A pipeline handler whose inserts report the outcome chosen per batch.
+    struct MockPipelineHandler {
+        options: PipelineOptions,
+        /// Indexes of the batches whose insert fails; every other batch succeeds.
+        failing_batches: Vec<usize>,
+        /// Indexes of the batches whose insert is accepted but whose storage result
+        /// fails later, as the table batcher reports it.
+        late_failing_batches: Vec<usize>,
+        /// Number of batches handed to `insert_all`, so a test can check that the
+        /// documents of one request are still written in one call.
+        batches_inserted: AtomicUsize,
+    }
+
+    impl MockPipelineHandler {
+        fn new(failing_batches: &[usize]) -> Self {
+            Self::with_late_failures(failing_batches, &[])
+        }
+
+        fn with_late_failures(failing_batches: &[usize], late_failing_batches: &[usize]) -> Self {
+            Self {
+                options: PipelineOptions::default(),
+                failing_batches: failing_batches.to_vec(),
+                late_failing_batches: late_failing_batches.to_vec(),
+                batches_inserted: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PipelineHandler for MockPipelineHandler {
+        async fn insert(
+            &self,
+            _input: RowInsertRequests,
+            _ctx: QueryContextRef,
+        ) -> ServersResult<Output> {
+            unimplemented!()
+        }
+
+        async fn insert_all(
+            &self,
+            inputs: Vec<(QueryContextRef, RowInsertRequests)>,
+        ) -> ServersResult<Vec<ServersResult<Output>>> {
+            self.batches_inserted
+                .fetch_add(inputs.len(), Ordering::Relaxed);
+            let outputs = (0..inputs.len())
+                .map(|index| {
+                    if self.failing_batches.contains(&index) {
+                        // The insert of a batch failed, e.g. because a value does not
+                        // match the type of an existing column (case 1 in #10471).
+                        Err(ServersError::InvalidParameter {
+                            reason: "column age expect type Int64, given: STRING".to_string(),
+                            location: Location::default(),
+                        })
+                    } else if self.late_failing_batches.contains(&index) {
+                        // The insert was accepted with affected rows, but storage
+                        // reports the failure through its write completion.
+                        let mut output = Output::new_with_affected_rows(1);
+                        output
+                            .meta
+                            .write_completions
+                            .push(WriteCompletion::new(async move {
+                                Err(BoxedError::new(ServersError::Internal {
+                                    err_msg: "region is unavailable".to_string(),
+                                }))
+                            }));
+                        Ok(output)
+                    } else {
+                        Ok(Output::new_with_affected_rows(1))
+                    }
+                })
+                .collect();
+            Ok(outputs)
+        }
+
+        fn check_pipeline_query_permission(
+            &self,
+            _query_ctx: &QueryContextRef,
+        ) -> ServersResult<()> {
+            Ok(())
+        }
+
+        async fn get_pipeline(
+            &self,
+            _name: &str,
+            _version: PipelineVersion,
+            _query_ctx: QueryContextRef,
+        ) -> ServersResult<Arc<Pipeline>> {
+            unimplemented!()
+        }
+
+        async fn insert_pipeline(
+            &self,
+            _name: &str,
+            _content_type: &str,
+            _pipeline: &str,
+            _query_ctx: QueryContextRef,
+        ) -> ServersResult<PipelineInfo> {
+            unimplemented!()
+        }
+
+        async fn delete_pipeline(
+            &self,
+            _name: &str,
+            _version: PipelineVersion,
+            _query_ctx: QueryContextRef,
+        ) -> ServersResult<Option<()>> {
+            unimplemented!()
+        }
+
+        async fn get_table(
+            &self,
+            _table: &str,
+            _query_ctx: &QueryContext,
+        ) -> std::result::Result<Option<Arc<table::Table>>, catalog::error::Error> {
+            // No existing table, so the identity pipeline infers the schema from
+            // the documents themselves.
+            Ok(None)
+        }
+
+        fn pipeline_options(&self) -> &PipelineOptions {
+            &self.options
+        }
+
+        fn build_pipeline(&self, _pipeline: &str) -> ServersResult<Pipeline> {
+            unimplemented!()
+        }
+
+        async fn get_pipeline_str(
+            &self,
+            _name: &str,
+            _version: PipelineVersion,
+            _query_ctx: QueryContextRef,
+        ) -> ServersResult<(String, TimestampNanosecond)> {
+            unimplemented!()
+        }
+    }
+
+    async fn bulk_request(log_handler: PipelineHandlerRef, payload: &str) -> (StatusCode, Value) {
+        let log_state = LogState {
+            log_handler,
+            log_validator: None,
+            ingest_interceptor: None,
+        };
+        let response = do_handle_bulk_api(
+            log_state,
+            None,
+            LogIngesterQueryParams::default(),
+            QueryContext::with("greptime", "public"),
+            HeaderMap::new(),
+            payload.to_string(),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("Failed to read the bulk response body");
+        let body = serde_json::from_slice(&body).expect("Failed to parse the bulk response body");
+        (status, body)
+    }
+
+    /// A document the write rejects is reported as its own item, and the request is
+    /// still a `200`: Elasticsearch clients read `errors` and `items[].create.status`
+    /// and would otherwise treat the dropped document as written, or retry the whole
+    /// batch and duplicate the documents that did commit. See #10471.
+    #[tokio::test]
+    async fn test_bulk_insert_failure_is_reported_per_item() {
+        let payload = "{\"create\":{\"_index\":\"test\",\"_id\":\"1\"}}\n{\"age\":\"adult\"}";
+        let handler = Arc::new(MockPipelineHandler::new(&[0]));
+        let (status, body) = bulk_request(handler, payload).await;
+
+        assert_eq!(StatusCode::OK, status);
+        assert_eq!(Some(true), body["errors"].as_bool());
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(1, items.len());
+        let item = &items[0]["create"];
+        assert_eq!(Some(400), item["status"].as_u64());
+        let reason = item["error"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("column age expect type Int64, given: STRING"),
+            "unexpected reason: {reason}"
+        );
+    }
+
+    /// One accepted and one rejected document in the same request: the accepted one
+    /// is reported created, the rejected one carries the reason, in request order.
+    #[tokio::test]
+    async fn test_bulk_insert_reports_each_item_in_request_order() {
+        let payload = "{\"create\":{\"_index\":\"test\",\"_id\":\"1\"}}\n{\"age\":30}\n{\"create\":{\"_index\":\"test\",\"_id\":\"2\"}}\n{\"age\":\"adult\"}";
+        let handler = Arc::new(MockPipelineHandler::new(&[1]));
+        let (status, body) = bulk_request(handler.clone(), payload).await;
+
+        assert_eq!(StatusCode::OK, status);
+        assert_eq!(Some(true), body["errors"].as_bool());
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(2, items.len());
+        assert_eq!(Some(201), items[0]["create"]["status"].as_u64());
+        assert_eq!(Some(400), items[1]["create"]["status"].as_u64());
+        assert!(items[1]["create"]["error"]["reason"].is_string());
+        // The documents of one request are still written by one call.
+        assert_eq!(2, handler.batches_inserted.load(Ordering::Relaxed));
+    }
+
+    /// A write that storage only rejects after the insert returned must not be
+    /// reported as created: Elasticsearch clients would keep a document that never
+    /// committed. See the `pending_rows_batcher` path in #10473.
+    #[tokio::test]
+    async fn test_bulk_insert_reports_a_late_storage_failure() {
+        let payload = "{\"create\":{\"_index\":\"test\",\"_id\":\"1\"}}\n{\"age\":30}\n{\"create\":{\"_index\":\"test\",\"_id\":\"2\"}}\n{\"age\":31}";
+        let handler = Arc::new(MockPipelineHandler::with_late_failures(&[], &[1]));
+        let (status, body) = bulk_request(handler, payload).await;
+
+        assert_eq!(StatusCode::OK, status);
+        assert_eq!(Some(true), body["errors"].as_bool());
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(2, items.len());
+        assert_eq!(Some(201), items[0]["create"]["status"].as_u64());
+        assert_eq!(Some(500), items[1]["create"]["status"].as_u64());
+        assert!(items[1]["create"]["error"]["reason"].is_string());
+    }
+
+    /// The successful path is unchanged: one `201` item per document.
+    #[tokio::test]
+    async fn test_bulk_insert_success_is_unchanged() {
+        let payload = "{\"create\":{\"_index\":\"test\",\"_id\":\"1\"}}\n{\"age\":30}\n{\"create\":{\"_index\":\"test\",\"_id\":\"2\"}}\n{\"age\":31}";
+        let (status, body) = bulk_request(Arc::new(MockPipelineHandler::new(&[])), payload).await;
+
+        assert_eq!(StatusCode::OK, status);
+        assert_eq!(Some(false), body["errors"].as_bool());
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(2, items.len());
+        for item in items {
+            assert_eq!(Some(201), item["create"]["status"].as_u64());
+        }
+    }
+
+    #[test]
+    fn test_ingest_failure() {
+        // A failed insert is returned as an `Ok` error response and must be reported.
+        let response = HttpResponse::Error(ErrorResponse::from_error_message(
+            common_error::status_code::StatusCode::InvalidArguments,
+            "column age expect type Int64, given: STRING".to_string(),
+        ));
+        let (status, reason) = response.error_details().unwrap();
+        assert_eq!(StatusCode::BAD_REQUEST, status);
+        assert_eq!("column age expect type Int64, given: STRING", reason);
+
+        let response = HttpResponse::Error(ErrorResponse::from_error_message(
+            common_error::status_code::StatusCode::Internal,
+            "region unavailable".to_string(),
+        ));
+        let (status, _) = response.error_details().unwrap();
+        assert_eq!(StatusCode::INTERNAL_SERVER_ERROR, status);
+
+        let response = HttpResponse::GreptimedbV1(GreptimedbV1Response {
+            output: vec![],
+            execution_time_ms: 0,
+            resp_metrics: Default::default(),
+        });
+        assert!(response.error_details().is_none());
+    }
 
     #[test]
     fn test_parse_bulk_request() {

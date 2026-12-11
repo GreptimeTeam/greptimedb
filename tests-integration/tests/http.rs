@@ -270,6 +270,7 @@ macro_rules! http_tests {
                 test_loki_json_logs,
                 test_loki_json_logs_with_pipeline,
                 test_elasticsearch_logs,
+                test_elasticsearch_logs_reports_failed_insert,
                 test_elasticsearch_logs_with_index,
                 test_elasticsearch_logs_with_new_field,
                 test_elasticsearch_pipeline_version,
@@ -17137,6 +17138,78 @@ pub async fn test_elasticsearch_logs(store_type: StorageType) {
         &client,
         "select foo, bar from test;",
         expected,
+    )
+    .await;
+
+    guard.remove_all().await;
+}
+
+/// A document the write rejects is reported as its own `_bulk` item instead of failing
+/// the whole request, so Elasticsearch clients keep the documents that were stored and
+/// apply their retry policy only to the rejected one. See #10471.
+pub async fn test_elasticsearch_logs_reports_failed_insert(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let (app, mut guard) = setup_test_http_app_with_frontend(
+        store_type,
+        "test_elasticsearch_logs_reports_failed_insert",
+    )
+    .await;
+
+    let client = TestClient::new(app).await;
+
+    // The first request creates `mixed` with an Int64 `age` column.
+    let body = r#"
+        {"create":{"_index":"mixed","_id":"1"}}
+        {"age":30}
+    "#;
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk",
+        body.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+
+    assert_eq!(StatusCode::OK, res.status());
+
+    // One document can be written, the next cannot (a string into the Int64 column).
+    // The request is still a `200` with one item per document in request order.
+    let body = r#"
+        {"create":{"_index":"mixed","_id":"2"}}
+        {"age":31}
+        {"create":{"_index":"mixed","_id":"3"}}
+        {"age":"abc"}
+    "#;
+
+    let res = send_req(
+        &client,
+        vec![(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        )],
+        "/v1/elasticsearch/_bulk",
+        body.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+
+    assert_eq!(StatusCode::OK, res.status());
+    let content: Value = serde_json::from_str(&res.text().await).unwrap();
+    assert_eq!(content["errors"], json!(true));
+    assert_eq!(content["items"][0]["create"]["status"], json!(201));
+    assert_eq!(content["items"][1]["create"]["status"], json!(400));
+
+    // The accepted document is stored and the rejected one is not.
+    validate_data(
+        "test_elasticsearch_logs_reports_failed_insert",
+        &client,
+        "select age from mixed;",
+        "[[30],[31]]",
     )
     .await;
 
