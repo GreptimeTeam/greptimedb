@@ -491,6 +491,7 @@ pub struct BulkMemtable {
     /// Max number of rows in a parquet row group for encoded parts.
     row_group_size: usize,
     float_field_encoding: FloatFieldEncoding,
+    narthex_format: bool,
 }
 
 impl std::fmt::Debug for BulkMemtable {
@@ -852,7 +853,7 @@ impl BulkMemtable {
                     self.row_group_size,
                     self.float_field_encoding,
                 )
-                .with_narthex_format(self.compactor.lock().unwrap().narthex_format),
+                .with_narthex_format(self.narthex_format),
             )),
             compact_dispatcher: self.compact_dispatcher.clone(),
             compacting: Arc::new(AtomicBool::new(false)),
@@ -861,6 +862,7 @@ impl BulkMemtable {
             merge_mode: self.merge_mode,
             row_group_size: self.row_group_size,
             float_field_encoding: self.float_field_encoding,
+            narthex_format: self.narthex_format,
         })
     }
 
@@ -908,10 +910,12 @@ impl BulkMemtable {
             merge_mode,
             row_group_size,
             FloatFieldEncoding::default(),
+            false,
         )
     }
 
-    /// Creates a new BulkMemtable with the given row group size and float encoding.
+    /// Creates a new BulkMemtable with the given row group size, float encoding and
+    /// Narthex format flag.
     #[allow(clippy::too_many_arguments)]
     fn new_with_row_group_size_and_encoding(
         id: MemtableId,
@@ -923,6 +927,7 @@ impl BulkMemtable {
         merge_mode: MergeMode,
         row_group_size: usize,
         float_field_encoding: FloatFieldEncoding,
+        narthex_format: bool,
     ) -> Self {
         let config = config.sanitize();
         let region_id = metadata.region_id;
@@ -938,13 +943,10 @@ impl BulkMemtable {
             min_sequence: AtomicU64::new(u64::MAX),
             num_rows: AtomicUsize::new(0),
             written_bytes: AtomicUsize::new(0),
-            compactor: Arc::new(Mutex::new(MemtableCompactor::new(
-                region_id,
-                id,
-                config,
-                row_group_size,
-                float_field_encoding,
-            ))),
+            compactor: Arc::new(Mutex::new(
+                MemtableCompactor::new(region_id, id, config, row_group_size, float_field_encoding)
+                    .with_narthex_format(narthex_format),
+            )),
             compact_dispatcher,
             compacting: Arc::new(AtomicBool::new(false)),
             possibly_flushed: AtomicBool::new(false),
@@ -952,6 +954,7 @@ impl BulkMemtable {
             merge_mode,
             row_group_size,
             float_field_encoding,
+            narthex_format,
         }
     }
 
@@ -1909,7 +1912,7 @@ impl BulkMemtableBuilder {
 
 impl MemtableBuilder for BulkMemtableBuilder {
     fn build(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
-        let memtable = BulkMemtable::new_with_row_group_size_and_encoding(
+        Arc::new(BulkMemtable::new_with_row_group_size_and_encoding(
             id,
             self.config.clone(),
             metadata.clone(),
@@ -1919,9 +1922,8 @@ impl MemtableBuilder for BulkMemtableBuilder {
             self.merge_mode,
             self.row_group_size,
             self.float_field_encoding,
-        );
-        memtable.compactor.lock().unwrap().narthex_format = self.narthex_format;
-        Arc::new(memtable)
+            self.narthex_format,
+        ))
     }
 
     fn use_bulk_insert(&self, _metadata: &RegionMetadataRef) -> bool {
@@ -2963,6 +2965,7 @@ mod tests {
             MergeMode::LastRow,
             DEFAULT_ROW_GROUP_SIZE,
             FloatFieldEncoding::ByteStreamSplit,
+            false,
         );
 
         let bulk_part =
@@ -2995,6 +2998,38 @@ mod tests {
 
         assert!(!original_memtable.is_empty());
         assert_eq!(1, original_memtable.stats().num_rows);
+    }
+
+    #[test]
+    fn test_bulk_memtable_fork_does_not_wait_for_merge() {
+        let metadata = metadata_for_test();
+        let memtable = Arc::new(BulkMemtable::new_with_row_group_size_and_encoding(
+            333,
+            BulkMemtableConfig::default(),
+            metadata.clone(),
+            None,
+            None,
+            false,
+            MergeMode::LastRow,
+            DEFAULT_ROW_GROUP_SIZE,
+            FloatFieldEncoding::default(),
+            true,
+        ));
+
+        // A running merge holds the compactor lock until it finishes.
+        let merge_guard = memtable.compactor.lock().unwrap();
+        assert!(merge_guard.narthex_format);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let forking = memtable.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(forking.fork_inner(444, &metadata));
+        });
+        let forked = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(merge_guard);
+
+        let forked = forked.expect("fork waited for the running merge");
+        assert!(forked.narthex_format);
+        assert!(forked.compactor.lock().unwrap().narthex_format);
     }
 
     #[test]
