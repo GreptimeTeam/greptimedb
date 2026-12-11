@@ -49,6 +49,8 @@ pub enum StatusCode {
     PartialFailure = 1010,
     /// A column's actual data type differs from the type required by its schema.
     SchemaTypeMismatch = 1011,
+    /// The requested node is not the leader; retry against the current leader.
+    NotLeader = 1012,
     // ====== End of common status code ================
 
     // ====== Begin of SQL related status code =========
@@ -186,6 +188,7 @@ impl StatusCode {
             | StatusCode::AccessDenied
             | StatusCode::PermissionDenied
             | StatusCode::RequestOutdated
+            | StatusCode::NotLeader
             | StatusCode::Suspended => false,
         }
     }
@@ -340,6 +343,7 @@ pub fn status_to_tonic_code(status_code: StatusCode) -> Code {
         StatusCode::TableUnavailable
         | StatusCode::StorageUnavailable
         | StatusCode::RegionNotReady => Code::Unavailable,
+        StatusCode::NotLeader => Code::Unavailable,
         StatusCode::RuntimeResourcesExhausted
         | StatusCode::RateLimited
         | StatusCode::RegionBusy
@@ -387,5 +391,13 @@ mod tests {
         assert!(!StatusCode::is_success(1));
         assert!(!StatusCode::is_success(2));
         assert!(!StatusCode::is_success(3));
+    }
+
+    #[test]
+    fn test_not_leader_maps_to_unavailable() {
+        assert_eq!(
+            tonic::Code::Unavailable,
+            status_to_tonic_code(StatusCode::NotLeader)
+        );
     }
 }

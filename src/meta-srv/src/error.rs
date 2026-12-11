@@ -1109,8 +1109,10 @@ impl ErrorExt for Error {
             Error::PruneTaskAlreadyRunning { .. }
             | Error::DrainDatanodeRunning { .. }
             | Error::RetryLater { .. }
-            | Error::MailboxChannelClosed { .. }
-            | Error::IsNotLeader { .. } => StatusCode::IllegalState,
+            | Error::MailboxChannelClosed { .. } => StatusCode::IllegalState,
+            // A transient rejection from an HA follower; clients should retry
+            // against the current leader instead of treating it as a conflict.
+            Error::IsNotLeader { .. } => StatusCode::NotLeader,
             Error::RetryLaterWithSource { source, .. } => source.status_code(),
             Error::SerializePartitionExpr { source, .. }
             | Error::DeserializePartitionExpr { source, .. } => source.status_code(),
@@ -1226,6 +1228,7 @@ impl ErrorExt for Error {
             | Error::MailboxTimeout { .. }
             | Error::NoEnoughAvailableNode { .. }
             | Error::NoLeader { .. }
+            | Error::IsNotLeader { .. }
             | Error::PeerUnavailable { .. } => RetryHint::Retryable,
 
             Error::ConnectEtcd { error, .. } => {

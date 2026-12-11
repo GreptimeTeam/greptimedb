@@ -438,7 +438,8 @@ mod tests {
             ),
         ] {
             let (status, body) = request(app.clone(), method, uri, body).await;
-            assert_eq!(StatusCode::INTERNAL_SERVER_ERROR, status, "{body}");
+            assert_eq!(StatusCode::SERVICE_UNAVAILABLE, status, "{body}");
+            assert_eq!(Some(1012), body["code"].as_u64(), "{body}");
             assert!(body["error"].as_str().unwrap().contains("not leader"));
         }
         assert!(
@@ -509,7 +510,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                if uri == "/admin/sequence/table/set-next-id" {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
                 response.status(),
                 "{uri}"
             );
