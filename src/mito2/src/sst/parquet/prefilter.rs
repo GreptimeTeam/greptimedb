@@ -855,10 +855,24 @@ pub(crate) struct PrefilterResult {
     pub(crate) filtered_rows: usize,
 }
 
-/// Executes prefiltering on a row group.
-///
-/// Reads only the prefilter columns (currently the PK dictionary column),
-/// applies filters, and returns a refined [RowSelection].
+/// Returns the columns the prefilter pass reads when no result is cached, or `None`
+/// if the pass reads no columns.
+pub(crate) fn prefilter_read_projection(
+    prefilter_ctx: &PrefilterContext,
+    parquet_schema: &SchemaDescriptor,
+) -> Option<ProjectionMask> {
+    let entries = all_prefilter_entries(prefilter_ctx);
+    if entries.is_empty() {
+        return None;
+    }
+    let column_names = prefilter_column_names_for_entries(prefilter_ctx, &entries);
+    Some(compute_projection_mask(
+        &column_names,
+        &prefilter_ctx.arrow_schema,
+        parquet_schema,
+    ))
+}
+
 fn compute_projection_mask(
     column_names: &HashSet<String>,
     arrow_schema: &datatypes::arrow::datatypes::SchemaRef,
@@ -907,12 +921,35 @@ fn should_use_prefilter(
     ratio <= PREFILTER_COLUMN_RATIO_THRESHOLD
 }
 
+/// Returns whether a prefilter result of the row group is cached, in which case the
+/// prefilter pass reads fewer columns, or none.
+pub(crate) fn has_cached_prefilter_result(
+    prefilter_ctx: &PrefilterContext,
+    reader_builder: &RowGroupReaderBuilder,
+    row_group_idx: usize,
+    row_selection: Option<&RowSelection>,
+) -> bool {
+    let cache = reader_builder.cache_strategy();
+    if !cache.has_prefilter_result_cache() {
+        return false;
+    }
+    prefilter_cache_entries(prefilter_ctx, reader_builder, row_group_idx, row_selection)
+        .filter_map(|entry| entry.key)
+        .any(|key| cache.contains_prefilter_result(&key))
+}
+
 pub(crate) async fn execute_prefilter(
     prefilter_ctx: &mut PrefilterContext,
     reader_builder: &RowGroupReaderBuilder,
     build_ctx: &RowGroupBuildContext<'_>,
 ) -> Result<PrefilterResult> {
-    let entries = build_prefilter_cache_entries(prefilter_ctx, reader_builder, build_ctx);
+    let entries: Vec<_> = prefilter_cache_entries(
+        prefilter_ctx,
+        reader_builder,
+        build_ctx.row_group_idx,
+        build_ctx.row_selection.as_ref(),
+    )
+    .collect();
 
     if entries.is_empty() {
         return execute_prefilter_by_reading_columns(prefilter_ctx, reader_builder, build_ctx)
@@ -1094,6 +1131,7 @@ async fn build_prefilter_masks(
             build_ctx.row_selection.clone(),
             projection,
             build_ctx.fetch_metrics,
+            build_ctx.prefetched.clone(),
         )
         .await?;
 
@@ -1265,69 +1303,65 @@ impl PrefilterEntry {
     }
 }
 
-fn build_prefilter_cache_entries(
-    prefilter_ctx: &PrefilterContext,
+fn prefilter_cache_entries<'a>(
+    prefilter_ctx: &'a PrefilterContext,
     reader_builder: &RowGroupReaderBuilder,
-    build_ctx: &RowGroupBuildContext<'_>,
-) -> Vec<PrefilterEntry> {
-    let row_selection = PrefilterKey::row_selection_snapshot(build_ctx.row_selection.as_ref());
+    row_group_idx: usize,
+    row_selection: Option<&RowSelection>,
+) -> impl Iterator<Item = PrefilterEntry> + 'a {
+    let row_selection = PrefilterKey::row_selection_snapshot(row_selection);
     let file_id = reader_builder.file_handle().file_id().file_id();
-    let row_group_idx = build_ctx.row_group_idx as u32;
-    let mut entries = Vec::new();
+    let row_group_idx = row_group_idx as u32;
+    let schema_version = prefilter_ctx.schema_version;
 
-    for (idx, filter_ctx) in prefilter_ctx.filters.iter().enumerate() {
-        if prefilter_ctx
-            .proven_simple_filters
-            .get(idx)
-            .copied()
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        entries.push(PrefilterEntry {
-            kind: PrefilterEntryKind::Simple(idx),
+    let simple = prefilter_ctx
+        .filters
+        .iter()
+        .enumerate()
+        .filter(move |(idx, _)| {
+            !prefilter_ctx
+                .proven_simple_filters
+                .get(*idx)
+                .copied()
+                .unwrap_or(false)
+        })
+        .map(|(idx, filter_ctx)| {
+            (
+                PrefilterEntryKind::Simple(idx),
+                smallvec![filter_ctx.expr_str().to_string()],
+            )
+        });
+    let physical = prefilter_ctx
+        .physical_filters
+        .iter()
+        .enumerate()
+        .filter(|(_, filter_ctx)| filter_ctx.is_immutable())
+        .map(|(idx, filter_ctx)| {
+            (
+                PrefilterEntryKind::Physical(idx),
+                smallvec![filter_ctx.expr_str().to_string()],
+            )
+        });
+    let pk_group = prefilter_ctx
+        .pk_filter
+        .is_some()
+        .then(|| prefilter_ctx.pk_filter_expr_strs.clone())
+        .flatten()
+        .map(|exprs| (PrefilterEntryKind::PkGroup, exprs));
+
+    simple
+        .chain(physical)
+        .chain(pk_group)
+        .map(move |(kind, exprs)| PrefilterEntry {
+            kind,
             key: Some(PrefilterKey::new(
                 file_id,
                 row_group_idx,
                 row_selection.clone(),
-                prefilter_ctx.schema_version,
-                smallvec![filter_ctx.expr_str().to_string()],
+                schema_version,
+                exprs,
             )),
-        });
-    }
-
-    for (idx, filter_ctx) in prefilter_ctx.physical_filters.iter().enumerate() {
-        if !filter_ctx.is_immutable() {
-            continue;
-        }
-        entries.push(PrefilterEntry {
-            kind: PrefilterEntryKind::Physical(idx),
-            key: Some(PrefilterKey::new(
-                file_id,
-                row_group_idx,
-                row_selection.clone(),
-                prefilter_ctx.schema_version,
-                smallvec![filter_ctx.expr_str().to_string()],
-            )),
-        });
-    }
-
-    if prefilter_ctx.pk_filter.is_some()
-        && let Some(exprs) = &prefilter_ctx.pk_filter_expr_strs
-    {
-        entries.push(PrefilterEntry {
-            kind: PrefilterEntryKind::PkGroup,
-            key: Some(PrefilterKey::new(
-                file_id,
-                row_group_idx,
-                row_selection,
-                prefilter_ctx.schema_version,
-                exprs.clone(),
-            )),
-        });
-    }
-
-    entries
+        })
 }
 
 fn identity_prefilter_result(
@@ -1344,7 +1378,7 @@ fn identity_prefilter_result(
     }
 }
 
-fn identity_row_selection(
+pub(crate) fn identity_row_selection(
     original_selection: &Option<RowSelection>,
     row_count: usize,
 ) -> RowSelection {

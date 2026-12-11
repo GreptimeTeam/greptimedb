@@ -578,6 +578,7 @@ mod tests {
     use common_function::function_factory::ScalarFunctionFactory;
     use common_function::scalars::matches::MatchesFunction;
     use common_function::scalars::matches_term::MatchesTermFunction;
+    use common_recordbatch::QueryMemoryTracker;
     use common_time::Timestamp;
     use datafusion_common::{Column, ScalarValue};
     use datafusion_expr::expr::ScalarFunction;
@@ -1663,6 +1664,168 @@ mod tests {
             pk_stats.max_bytes_opt().unwrap(),
             new_primary_key(&[&tag]).as_slice()
         );
+    }
+
+    async fn read_ahead_test_ranges(
+        object_store: ObjectStore,
+        value_bytes: usize,
+        tracker: Option<QueryMemoryTracker>,
+    ) -> smallvec::SmallVec<[file_range::FileRange; 2]> {
+        use crate::read::range::FileRangeBuilder;
+
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let mut seed = 1u64;
+        let values = (0..256)
+            .map(|_| {
+                (0..value_bytes)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 56) as u8
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let batch = new_record_batch_with_binary_values("a", &values);
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            build_test_binary_test_region_metadata(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch]),
+                None,
+                &WriteOptions {
+                    row_group_size: 64,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // No page cache: the reader gets the bytes read ahead only by handoff.
+        let (context, selection) =
+            ParquetReaderBuilder::new(FILE_DIR.to_string(), PathType::Bare, handle, object_store)
+                .memory_tracker(tracker)
+                .cache(CacheStrategy::Disabled)
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut ranges = smallvec::SmallVec::new();
+        FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ranges);
+        ranges
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_hands_the_reader_its_first_fetch() {
+        use crate::read::read_ahead::ReadAhead;
+        use crate::sst::parquet::file_range::FileRange;
+        use crate::sst::parquet::row_group::ParquetFetchMetrics;
+
+        // Counts storage reads independently of the fetch metrics under test.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let layer = object_store::layers::mock::MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, inner| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                inner
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let object_store = env.init_object_store_manager();
+        let ranges = read_ahead_test_ranges(object_store, 2048, None).await;
+        assert_eq!(ranges.len(), 4);
+
+        // A new read-ahead keeps one row group ahead, so a scan that stops early
+        // wastes at most one row group.
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(2, &ranges[2]));
+        assert!(!read_ahead.try_read(3, &ranges[3]));
+
+        // The row group read ahead reads nothing more from storage; the others do.
+        // The read ahead still shows in the metrics of the reader that uses it.
+        async fn read(
+            range: &FileRange,
+            prefetched: Option<crate::sst::parquet::push_decoder::PrefetchedRanges>,
+            reads: &std::sync::atomic::AtomicUsize,
+        ) -> (Vec<RecordBatch>, usize, usize) {
+            if let Some(prefetched) = &prefetched {
+                prefetched.clone().load().await;
+            }
+            let reads_before = reads.load(std::sync::atomic::Ordering::Relaxed);
+            let fetch_metrics = ParquetFetchMetrics::default();
+            let mut reader = range
+                .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut batches = Vec::new();
+            while let Some(batch) = reader.next_batch().await.unwrap() {
+                batches.push(batch);
+            }
+            let store_pages = fetch_metrics.data.lock().unwrap().pages_to_fetch_store;
+            let reads = reads.load(std::sync::atomic::Ordering::Relaxed) - reads_before;
+            (batches, reads, store_pages)
+        }
+        for (i, range) in ranges.iter().enumerate() {
+            let prefetched = if i == 2 { read_ahead.take(2) } else { None };
+            let (_, storage_reads, store_pages) = read(range, prefetched, &reads).await;
+            assert_eq!(storage_reads == 0, i == 2, "row group {i}");
+            assert!(store_pages > 0, "row group {i}");
+        }
+
+        // Bytes read ahead for another row group are not used.
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(2, &ranges[2]));
+        let (batches, storage_reads, _) = read(&ranges[3], read_ahead.take(2), &reads).await;
+        assert!(storage_reads > 0);
+        assert_eq!(batches, read(&ranges[3], None, &reads).await.0);
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_uses_its_own_memory_share() {
+        use crate::read::read_ahead::ReadAhead;
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let tracker = QueryMemoryTracker::builder(4 * 1024 * 1024)
+            .optional_percent(50)
+            .build();
+        let ranges = read_ahead_test_ranges(store, 2048, Some(tracker.clone())).await;
+
+        // Required work holding its whole share doesn't stop reading ahead.
+        let required = tracker.reserve(tracker.limit()).unwrap();
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(1, &ranges[1]));
+        let charged = tracker.optional_current();
+        assert!(charged > 0);
+        drop(required);
+
+        // A finished read handed to its reader stays charged to the window until the
+        // reader drops it; then its memory is released.
+        let read = read_ahead.take(1).unwrap();
+        read.clone().load().await;
+        assert!(read_ahead.live_bytes() >= read.len());
+        drop(read);
+        drop(read_ahead);
+        assert_eq!(tracker.optional_current(), 0);
+
+        // A used-up share declines the read.
+        let optional = tracker
+            .try_reserve_optional(2 * 1024 * 1024 - charged / 2)
+            .unwrap();
+        assert!(!ReadAhead::default().try_read(2, &ranges[2]));
+        drop(optional);
     }
 
     #[tokio::test]

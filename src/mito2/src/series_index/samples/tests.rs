@@ -1558,6 +1558,113 @@ async fn failed_writer_and_abort_remove_outputs() {
     assert!(format.writer(m, store, "wrong", FileId::random()).is_err());
 }
 
+// Neither read can complete until the other one starts.
+struct PairedRead {
+    inner: oio::Reader,
+    offsets: [u64; 2],
+    barrier: Arc<tokio::sync::Barrier>,
+    seen: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl PairedRead {
+    async fn rendezvous(&self, range: mock::BytesRange) {
+        if let Some(i) = self
+            .offsets
+            .iter()
+            .position(|&offset| offset == range.offset())
+        {
+            let bit = 1 << i;
+            let previous = self
+                .seen
+                .fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(previous & bit, 0, "duplicate read at {}", range.offset());
+            self.barrier.wait().await;
+        }
+    }
+}
+
+impl mock::Read for PairedRead {
+    async fn open(
+        &self,
+        range: mock::BytesRange,
+    ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        self.rendezvous(range).await;
+        self.inner.open(range).await
+    }
+
+    async fn read(&self, range: mock::BytesRange) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+        self.rendezvous(range).await;
+        self.inner.read(range).await
+    }
+}
+
+#[rstest::rstest]
+#[case::group_roots(false)]
+#[case::ipc_samples_and_keys(true)]
+#[tokio::test]
+async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        block_rows: 1,
+        metadata_bytes: 256,
+        ..Default::default()
+    };
+    let rows = [
+        (1, 7, 10, 1, 0, Some(7)),
+        (1, 8, 20, 1, 0, Some(8)),
+        (1, 9, 30, 1, 0, Some(9)),
+    ];
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let path = sample_part_path(&handle, 0);
+    let groups = part_groups(&store.read(&path).await.unwrap().to_bytes());
+    let mut request = full_request();
+    let (offsets, expected) = if ipc_pages {
+        assert_eq!(groups.len(), 1);
+        request.start = Some(10);
+        request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
+            &meta,
+            &["a", "b"],
+            1,
+            7,
+        )])));
+        ([groups[0].start, groups[0].payload_end], vec![rows[0]])
+    } else {
+        assert_eq!(groups.len(), 3);
+        request.keys = Some(Arc::new(SampleKeySelection::from_iter([
+            exact(&meta, &["a", "b"], 1, 7),
+            exact(&meta, &["a", "b"], 1, 9),
+        ])));
+        (
+            [groups[0].root.payload.offset, groups[2].root.payload.offset],
+            vec![rows[0], rows[2]],
+        )
+    };
+    let seen = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let observed = seen.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |_, _, inner| {
+            Box::new(PairedRead {
+                inner,
+                offsets,
+                barrier: barrier.clone(),
+                seen: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = format.reader(store.layer(layer), handle).await.unwrap();
+    let stream = reader.read(request).unwrap();
+    let batches = tokio::time::timeout(Duration::from_secs(5), stream.try_collect::<Vec<_>>())
+        .await
+        .expect("selected reads must overlap")
+        .unwrap();
+    assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 3);
+    assert_eq!(collect_rows(&batches), expected);
+}
+
 struct RecordingRead {
     inner: oio::Reader,
     path: String,

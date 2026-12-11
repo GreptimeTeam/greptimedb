@@ -173,7 +173,8 @@ pub struct MitoConfig {
     pub max_concurrent_scan_files: usize,
     /// Whether to allow stale entries read during replay.
     pub allow_stale_entries: bool,
-    /// Memory limit for table scans across all queries (default: 25% of system memory).
+    /// Memory limit for table scans across all queries (default: 30% of system memory).
+    /// 15% of it is set aside for reading row groups ahead of scans.
     /// Setting it to 0 or "unlimited" disables the limit.
     /// Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "50%").
     pub scan_memory_limit: MemoryLimit,
@@ -258,7 +259,7 @@ impl Default for MitoConfig {
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
             allow_stale_entries: false,
-            scan_memory_limit: MemoryLimit::Percentage(25),
+            scan_memory_limit: MemoryLimit::Percentage(30),
             scan_memory_mode: ScanMemoryMode::Basic,
             scan_memory_on_exhausted: OnExhaustedPolicy::Fail,
             index: IndexConfig::default(),

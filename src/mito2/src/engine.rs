@@ -271,6 +271,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -2244,6 +2245,7 @@ impl MitoEngine {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
