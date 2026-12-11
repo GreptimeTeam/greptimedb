@@ -273,8 +273,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .map(Some)
         };
 
-        if merge_scan.is_placeholder() {
-            // ignore placeholder
+        if merge_scan.is_placeholder() || Self::requires_frontend_scan(input_plan)? {
+            // Region plans resolve table names again and would lose a visibility-checked provider.
             return fallback(input_plan).await;
         }
 
@@ -353,6 +353,24 @@ impl ExtensionPlanner for DistExtensionPlanner {
 }
 
 impl DistExtensionPlanner {
+    fn requires_frontend_scan(plan: &LogicalPlan) -> Result<bool> {
+        let mut frontend_only = false;
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Some(source) = scan.source.downcast_ref::<DefaultTableSource>()
+                && let Some(provider) = source
+                    .table_provider
+                    .downcast_ref::<DfTableProviderAdapter>()
+                && provider.table().requires_frontend_scan()
+            {
+                frontend_only = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(frontend_only)
+    }
+
     /// Extract fully resolved table name from logical plan
     fn extract_full_table_name(plan: &LogicalPlan) -> Result<Option<TableName>> {
         let mut extractor = TableScanExtractor::default();
@@ -387,6 +405,11 @@ impl DistExtensionPlanner {
                 })?,
         };
 
+        if table.requires_frontend_scan() {
+            return Err(DataFusionError::Plan(
+                "Scan must execute on the frontend".into(),
+            ));
+        }
         let table_info = table.table_info();
         let (physical_table_id, physical_table_route) = self
             .partition_rule_manager
