@@ -47,6 +47,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::analyze::AnalyzeExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion_common::format::ExplainFormat;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, ResolvedTableReference};
 use datafusion_expr::{
@@ -1274,8 +1275,11 @@ impl DatafusionQueryEngine {
 
         // skip optimize AnalyzeExec plan
         let optimized_plan = if let Some(analyze_plan) = plan.downcast_ref::<AnalyzeExec>() {
-            let format = if let Some(format) = ctx.query_ctx().explain_format()
-                && format.to_lowercase() == "json"
+            let format = if matches!(analyze_plan.format(), ExplainFormat::PostgresJSON)
+                || ctx
+                    .query_ctx()
+                    .explain_format()
+                    .is_some_and(|format| format.eq_ignore_ascii_case("json"))
             {
                 AnalyzeFormat::JSON
             } else {
