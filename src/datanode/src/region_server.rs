@@ -15,7 +15,6 @@
 mod catalog;
 mod registrations;
 mod remote_dyn_filter;
-mod sketch;
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -95,8 +94,6 @@ use store_api::storage::RegionId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, timeout};
 use tonic::{Request, Response, Result as TonicResult};
-
-pub use crate::region_server::sketch::RegionSketchReader;
 
 use crate::datanode::record_shutdown_error;
 use crate::error::{
@@ -644,15 +641,6 @@ impl RegionServer {
 
     pub fn runtime(&self) -> Runtime {
         self.inner.runtime.clone()
-    }
-
-    /// Returns a Region-bound sketch reader without reading files or taking a snapshot.
-    /// Returns `None` if the engine does not support sketch reading; Region lookup failures remain errors.
-    pub fn sketch_reader(&self, region_id: RegionId) -> Result<Option<RegionSketchReader>> {
-        let engine = self
-            .find_engine(region_id)?
-            .context(RegionNotFoundSnafu { region_id })?;
-        Ok(RegionSketchReader::new(engine, region_id))
     }
 
     pub fn region_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
@@ -2740,32 +2728,13 @@ mod tests {
             .as_stream()
     }
 
-    #[test]
-    fn test_sketch_reader_optional_capability() {
-        let server = mock_region_server();
-        let region_id = RegionId::new(1, 1);
-        assert!(matches!(
-            server.sketch_reader(region_id),
-            Err(crate::error::Error::RegionNotFound { .. })
-        ));
-
-        let (engine, _receiver) = MockRegionEngine::new("no-sketch");
-        server.register_test_region(region_id, engine);
-        assert!(server.sketch_reader(region_id).unwrap().is_none());
-    }
-
     #[tokio::test]
-    async fn test_remote_sketch_rejects_unconfirmed_leader() {
+    async fn test_sketch_request_checks_region_leadership_and_capability() {
         use common_time::Timestamp;
         use store_api::sketch::{SketchQuery, SketchRequest, SketchTimeRange};
 
         let server = mock_region_server();
         let region_id = RegionId::new(1, 1);
-        let (engine, _receiver) =
-            MockRegionEngine::with_custom_apply_fn("awaiting-leader-lease", |engine| {
-                engine.mock_confirmed_leader = Some(false);
-            });
-        server.register_test_region(region_id, engine);
         let request = SketchRequest {
             time_range: SketchTimeRange {
                 start: Timestamp::new_millisecond(0),
@@ -2774,13 +2743,32 @@ mod tests {
             columns: vec!["v".into()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
-        };
+        }
+        .into_proto(region_id)
+        .unwrap();
         assert!(matches!(
-            server
-                .handle_sketch_request(request.into_proto(region_id).unwrap())
-                .await,
-            Err(crate::error::Error::RegionNotReady { .. })
+            server.handle_sketch_request(request.clone()).await,
+            Err(error::Error::RegionNotFound { .. })
         ));
+        for confirmed in [false, true] {
+            let (engine, _receiver) =
+                MockRegionEngine::with_custom_apply_fn("no-sketch", |engine| {
+                    engine.mock_confirmed_leader = Some(confirmed);
+                });
+            server.register_test_region(region_id, engine);
+            let error = server
+                .handle_sketch_request(request.clone())
+                .await
+                .unwrap_err();
+            if confirmed {
+                assert!(matches!(
+                    error,
+                    error::Error::SketchReaderUnavailable { .. }
+                ));
+            } else {
+                assert!(matches!(error, error::Error::RegionNotReady { .. }));
+            }
+        }
     }
 
     #[tokio::test]
