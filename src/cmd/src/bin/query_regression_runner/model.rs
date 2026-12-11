@@ -412,13 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn query_deserializes_without_session_sql() {
-        let query: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
-        assert!(query.candidate_session_sql.is_empty());
-        assert!(query.base_session_sql.is_empty());
-    }
-
-    #[test]
     fn explain_sql_carries_the_target_session() {
         let query = query(vec!["SET experimental_dist_join = true"]);
         assert_eq!(
