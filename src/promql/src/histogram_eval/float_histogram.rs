@@ -717,8 +717,8 @@ impl FloatHistogram {
     }
 
     /// The layout check a compensated add runs on its addend: the first bucket of each
-    /// exponential side must have a bound, which rejects a schema Go does not define. A fold
-    /// seeded from one sample runs no add, so it runs this check instead.
+    /// exponential side must have a bound, which rejects a schema Go does not define. A fold no
+    /// add reached skips its compensation add, so it runs this check when it finishes.
     pub(crate) fn check_layout(&self) -> Result<()> {
         if self.uses_custom_buckets() {
             return Ok(());

@@ -1052,10 +1052,9 @@ impl NativeHistogramAggregateAccumulator {
         let recorded = self.evidence;
         // The first sample of a position *is* the fold's value, so it is not added into it.
         let vacant = self.fold.is_none();
-        let fold = match &mut self.fold {
-            Some(fold) => fold,
-            empty => empty.insert(HistogramAccumulator::from_sample(&sample)?),
-        };
+        let fold = self
+            .fold
+            .get_or_insert_with(|| HistogramAccumulator::from_sample(&sample));
         // The bits this accumulator already recorded go in beside the sample, so the fold exports
         // the merge-time evidence along with its own.
         fold.evidence = recorded;
@@ -4653,7 +4652,7 @@ mod tests {
     /// them: reset evidence per sample, and a layout disagreement poisoning the position instead of
     /// failing it.
     fn canonical_fold(op: AggregateOp, samples: &[FloatHistogram]) -> HistogramAccumulator {
-        let mut fold = HistogramAccumulator::from_sample(&samples[0]).unwrap();
+        let mut fold = HistogramAccumulator::from_sample(&samples[0]);
         for sample in samples {
             fold.evidence.counter_reset_seen |= sample.reset_hint == CounterResetHint::CounterReset;
             fold.evidence.not_counter_reset_seen |=

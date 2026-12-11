@@ -3447,7 +3447,7 @@ fn a_single_histogram_keeps_its_negative_zero_sum() {
         let GridSample::Histogram(histogram) = sample() else {
             unreachable!("a histogram sample")
         };
-        let partial = HistogramAccumulator::from_sample(&histogram).unwrap();
+        let partial = HistogramAccumulator::from_sample(&histogram);
         let StatePayload::Histogram(payload) = partial.payload(op).unwrap() else {
             unreachable!("a histogram payload")
         };
@@ -3456,39 +3456,95 @@ fn a_single_histogram_keeps_its_negative_zero_sum() {
     }
 }
 
-/// A single sample whose exponential schema has no bucket bounds is refused, although no add runs
-/// on it: the fold that seeds a `Complete` answer and the one that seeds a `Partial` state both
-/// run the layout check the add would have run.
+/// The answer of `samples` folded as `Final` folds them: one `Partial` state per sample, merged in
+/// order.
+fn final_histogram_answer(
+    op: AggregateOp,
+    samples: &[FloatHistogram],
+) -> Result<Option<FloatHistogram>> {
+    let payloads: Vec<Box<HistogramState>> = samples
+        .iter()
+        .map(|sample| {
+            let StatePayload::Histogram(payload) = HistogramAccumulator::from_sample(sample)
+                .payload(op)
+                .unwrap()
+            else {
+                unreachable!("a histogram payload")
+            };
+            payload
+        })
+        .collect();
+    let mut accumulator = HistogramAccumulator::from_payload(op, &payloads[0])?;
+    for payload in &payloads[1..] {
+        accumulator.merge_state(op, payload)?;
+    }
+    finished_histogram(op, &accumulator)
+}
+
+/// A fold no add reached still runs the layout check that adding its compensation used to run: a
+/// single sample of an exponential schema without bucket bounds is refused by `Complete` and by
+/// `Final` alike. Once an add reduced such a sample to a defined schema, both answer.
 #[test]
-fn a_single_histogram_with_an_undefined_schema_is_refused() {
+fn a_fold_no_add_reached_keeps_the_layout_check() {
     let schema = schema_with_grid_len(&["value"], 1);
-    for undefined_schema in [-5, 9] {
-        let sample = || {
-            histogram_sample(
-                undefined_schema,
-                &[(0, 1.0)],
-                &[],
-                1.0,
-                1.0,
-                CounterResetHint::Unknown,
-            )
-        };
+    let sample = |histogram_schema: i32| {
+        histogram_sample(
+            histogram_schema,
+            &[(0, 1.0)],
+            &[],
+            1.0,
+            1.0,
+            CounterResetHint::Unknown,
+        )
+    };
+    let cases: [(&[i32], bool); 4] = [
+        (&[-5], false),
+        (&[9], false),
+        (&[9, 0], true),
+        (&[0, 9], true),
+    ];
+    for (schemas, answers) in cases {
         for op in [AggregateOp::Sum, AggregateOp::Avg] {
-            let input = [histogram_series(&schema, "a", vec![(0, sample())])];
-            let error = aggregate_float(&schema, &input, op, Grouping::By(&[])).unwrap_err();
-            assert!(
-                error.to_string().contains("invalid bucket layout"),
-                "schema {undefined_schema} {op:?}: {error}"
-            );
+            let input: Vec<Series> = schemas
+                .iter()
+                .enumerate()
+                .map(|(index, &histogram_schema)| {
+                    histogram_series(
+                        &schema,
+                        &index.to_string(),
+                        vec![(0, sample(histogram_schema))],
+                    )
+                })
+                .collect();
+            let complete = aggregate_float(&schema, &input, op, Grouping::By(&[]));
+            let samples: Vec<FloatHistogram> = schemas
+                .iter()
+                .map(|&histogram_schema| {
+                    let GridSample::Histogram(histogram) = sample(histogram_schema) else {
+                        unreachable!("a histogram sample")
+                    };
+                    *histogram
+                })
+                .collect();
+            let merged = final_histogram_answer(op, &samples);
+            if answers {
+                let complete = complete.unwrap();
+                assert_eq!(
+                    answered_histogram(&complete[0], 0, 0).schema,
+                    0,
+                    "{schemas:?}"
+                );
+                let merged = merged.unwrap().expect("an answer");
+                assert_eq!(merged.schema, 0, "{schemas:?} {op:?} merged");
+            } else {
+                for error in [complete.unwrap_err(), merged.unwrap_err()] {
+                    assert!(
+                        error.to_string().contains("invalid bucket layout"),
+                        "{schemas:?} {op:?}: {error}"
+                    );
+                }
+            }
         }
-        let GridSample::Histogram(histogram) = sample() else {
-            unreachable!("a histogram sample")
-        };
-        let error = HistogramAccumulator::from_sample(&histogram).unwrap_err();
-        assert!(
-            error.to_string().contains("invalid bucket layout"),
-            "schema {undefined_schema}: {error}"
-        );
     }
 }
 
