@@ -19,10 +19,10 @@ use std::time::Duration;
 use common_telemetry::{error, info, warn};
 use common_time::Timestamp;
 use snafu::{OptionExt, ResultExt, ensure};
-use sqlx::mysql::{MySqlArguments, MySqlRow};
+use sqlx::mysql::{MySqlArguments, MySqlDatabaseError, MySqlRow};
 use sqlx::pool::PoolConnection;
 use sqlx::query::Query;
-use sqlx::{AssertSqlSafe, MySql, MySqlPool, MySqlTransaction, Row};
+use sqlx::{AssertSqlSafe, Connection, MySql, MySqlConnection, MySqlPool, MySqlTransaction, Row};
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 use tokio::time::MissedTickBehavior;
 
@@ -270,13 +270,9 @@ impl ElectionMysqlClient {
         )
     }
 
-    fn check_version_sql(&self) -> String {
-        "SELECT @@version;".to_string()
-    }
-
-    async fn reset_client(&mut self) -> Result<()> {
+    /// Discards the cached connection. The next operation acquires a replacement.
+    fn reset_client(&mut self) {
         self.current = None;
-        self.maybe_init_client().await
     }
 
     async fn ensure_table_exists(&mut self) -> Result<()> {
@@ -290,66 +286,112 @@ impl ElectionMysqlClient {
         Ok(())
     }
 
-    async fn maybe_init_client(&mut self) -> Result<()> {
-        if self.current.is_none() {
-            let client = self.pool.acquire().await.context(AcquireMySqlClientSnafu)?;
-
-            self.current = Some(client);
-            let (query, sql) = if !self.wait_timeout.is_zero() {
-                let sql = "SET SESSION wait_timeout = ?, innodb_lock_wait_timeout = ?, max_execution_time = ?;";
-                (
-                    sqlx::query(sql)
-                        .bind(self.wait_timeout.as_secs())
-                        .bind(self.innode_lock_wait_timeout.as_secs())
-                        .bind(self.max_execution_time.as_millis() as u64),
-                    sql,
+    /// Takes the connection out of the cache until the caller finishes its operation.
+    async fn session(&mut self) -> Result<Session<'_>> {
+        let mut session = Session {
+            connection: self.current.take(),
+            cache: &mut self.current,
+            execution_timeout: self.execution_timeout,
+        };
+        if session.connection.is_none() {
+            let mut connection = self.pool.acquire().await.context(AcquireMySqlClientSnafu)?;
+            // The pool must not ping a possibly partial response on release, even if
+            // the caller cancels this future during session initialization.
+            connection.close_on_drop();
+            session.connection = Some(connection);
+            session
+                .init(
+                    self.wait_timeout,
+                    self.innode_lock_wait_timeout,
+                    self.max_execution_time,
                 )
-            } else {
-                let sql = "SET SESSION innodb_lock_wait_timeout = ?, max_execution_time = ?;";
-                (
-                    sqlx::query(sql)
-                        .bind(self.innode_lock_wait_timeout.as_secs())
-                        .bind(self.max_execution_time.as_millis() as u64),
-                    sql,
-                )
-            };
-            self.set_session_isolation_level().await?;
-            self.execute(query, sql).await?;
-            self.check_version(&self.check_version_sql()).await?;
+                .await?;
         }
-        Ok(())
+        Ok(session)
     }
 
-    /// Set session isolation level to serializable.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
-    async fn set_session_isolation_level(&mut self) -> Result<()> {
-        let sql = "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE";
-        let query = sqlx::query(sql);
+    async fn execute(&mut self, query: Query<'_, MySql, MySqlArguments>, sql: &str) -> Result<u64> {
+        let mut session = self.session().await?;
+        let result = session.execute(query, sql).await;
+        session.restore();
+        result
+    }
+
+    async fn query(
+        &mut self,
+        query: Query<'_, MySql, MySqlArguments>,
+        sql: &str,
+    ) -> Result<Vec<MySqlRow>> {
+        let mut session = self.session().await?;
+        let result = session.query(query, sql).await;
+        session.restore();
+        result
+    }
+}
+
+/// A checked-out election session. An unfinished transaction closes the connection
+/// (rolling back on the server); only a successful commit puts it back in the cache.
+struct Session<'a> {
+    connection: Option<PoolConnection<MySql>>,
+    cache: &'a mut Option<PoolConnection<MySql>>,
+    execution_timeout: Duration,
+}
+
+impl Session<'_> {
+    async fn locked_executor(&mut self, lock_sql: &str) -> Result<Executor<'_>> {
+        let conn = self.connection.as_deref_mut().context(UnexpectedSnafu {
+            err_msg: "Election session is no longer usable",
+        })?;
+        let transaction = timed_sql(self.execution_timeout, "BEGIN", conn.begin()).await?;
+        let mut executor = Executor::Txn(TransactionWithExecutionTimeout {
+            transaction,
+            execution_timeout: self.execution_timeout,
+        });
+        executor.query(template_query(lock_sql), lock_sql).await?;
+        Ok(executor)
+    }
+
+    fn restore(self) {
+        *self.cache = self.connection;
+    }
+
+    async fn init(
+        &mut self,
+        wait_timeout: Duration,
+        innodb_lock_wait_timeout: Duration,
+        max_execution_time: Duration,
+    ) -> Result<()> {
+        let (query, sql) = if !wait_timeout.is_zero() {
+            let sql = "SET SESSION wait_timeout = ?, innodb_lock_wait_timeout = ?, max_execution_time = ?;";
+            (
+                sqlx::query(sql)
+                    .bind(wait_timeout.as_secs())
+                    .bind(innodb_lock_wait_timeout.as_secs())
+                    .bind(max_execution_time.as_millis() as u64),
+                sql,
+            )
+        } else {
+            let sql = "SET SESSION innodb_lock_wait_timeout = ?, max_execution_time = ?;";
+            (
+                sqlx::query(sql)
+                    .bind(innodb_lock_wait_timeout.as_secs())
+                    .bind(max_execution_time.as_millis() as u64),
+                sql,
+            )
+        };
+        let isolation_sql = "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+        self.execute(sqlx::query(isolation_sql), isolation_sql)
+            .await?;
         self.execute(query, sql).await?;
-        Ok(())
+        self.check_version().await
     }
 
-    /// Check if the MySQL version is supported.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
-    async fn check_version(&mut self, sql: &str) -> Result<()> {
-        // Check if the MySQL version is supported.
-        let query = template_query(sql);
-        // Safety: `maybe_init_client` ensures `current` is not `None`.
-        let client = self.current.as_mut().unwrap();
-        let row = tokio::time::timeout(self.execution_timeout, query.fetch_one(&mut **client))
+    async fn check_version(&mut self) -> Result<()> {
+        let sql = "SELECT @@version;";
+        match self
+            .run(sql, async |conn| sqlx::query(sql).fetch_one(conn).await)
             .await
-            .map_err(|_| {
-                SqlExecutionTimeoutSnafu {
-                    sql,
-                    duration: self.execution_timeout,
-                }
-                .build()
-            })?;
-        match row {
+        {
             Ok(row) => {
                 let version: String = row.try_get(0).context(DecodeSqlValueSnafu {})?;
                 if !version.starts_with("8.0") && !version.starts_with("5.7") {
@@ -359,71 +401,52 @@ impl ElectionMysqlClient {
                     );
                 }
             }
-            Err(e) => {
+            Err(e) if self.connection.is_some() => {
+                // A server that does not support this probe can still run the election.
                 warn!(e; "Failed to check MySQL version through sql: {}", sql);
             }
+            Err(e) => return Err(e),
         }
         Ok(())
     }
 
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
-    async fn execute(&mut self, query: Query<'_, MySql, MySqlArguments>, sql: &str) -> Result<u64> {
-        // Safety: `maybe_init_client` ensures `current` is not `None`.
-        let client = self.current.as_mut().unwrap();
-        let future = query.execute(&mut **client);
-        let rows_affected = tokio::time::timeout(self.execution_timeout, future)
-            .await
-            .map_err(|_| {
-                SqlExecutionTimeoutSnafu {
-                    sql,
-                    duration: self.execution_timeout,
-                }
-                .build()
-            })?
-            .context(MySqlExecutionSnafu { sql })?
-            .rows_affected();
-        Ok(rows_affected)
-    }
-
-    /// Returns the result of the query.
-    ///
-    /// # Panics
-    /// if `current` is `None`.
     async fn query(
         &mut self,
         query: Query<'_, MySql, MySqlArguments>,
         sql: &str,
     ) -> Result<Vec<MySqlRow>> {
-        // Safety: `maybe_init_client` ensures `current` is not `None`.
-        let client = self.current.as_mut().unwrap();
-        let future = query.fetch_all(&mut **client);
-        tokio::time::timeout(self.execution_timeout, future)
+        self.run(sql, async move |conn| query.fetch_all(conn).await)
             .await
-            .map_err(|_| {
-                SqlExecutionTimeoutSnafu {
-                    sql,
-                    duration: self.execution_timeout,
-                }
-                .build()
-            })?
-            .context(MySqlExecutionSnafu { sql })
     }
 
-    async fn transaction(&mut self) -> Result<TransactionWithExecutionTimeout<'_>> {
-        use sqlx::Acquire;
-        let client = self.current.as_mut().unwrap();
-        let transaction = client
-            .begin()
-            .await
-            .context(MySqlExecutionSnafu { sql: "BEGIN" })?;
+    async fn execute(&mut self, query: Query<'_, MySql, MySqlArguments>, sql: &str) -> Result<u64> {
+        let result = self
+            .run(sql, async move |conn| query.execute(conn).await)
+            .await?;
+        Ok(result.rows_affected())
+    }
 
-        Ok(TransactionWithExecutionTimeout {
-            transaction,
-            execution_timeout: self.execution_timeout,
-        })
+    async fn run<T>(
+        &mut self,
+        sql: &str,
+        operation: impl AsyncFnOnce(&mut MySqlConnection) -> sqlx::Result<T>,
+    ) -> Result<T> {
+        let conn = self.connection.as_deref_mut().context(UnexpectedSnafu {
+            err_msg: "Election session is no longer usable",
+        })?;
+        let result = timed_sql(self.execution_timeout, sql, operation(conn)).await;
+        match &result {
+            Err(crate::error::Error::SqlExecutionTimeout { .. }) => {
+                self.connection.take();
+            }
+            Err(crate::error::Error::MySqlExecution { error, .. })
+                if is_broken_connection(error) =>
+            {
+                self.connection.take();
+            }
+            _ => (),
+        }
+        result
     }
 }
 
@@ -486,6 +509,28 @@ impl TransactionWithExecutionTimeout<'_> {
     }
 }
 
+async fn timed_sql<T>(
+    duration: Duration,
+    sql: &str,
+    operation: impl Future<Output = sqlx::Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(duration, operation)
+        .await
+        .map_err(|_| SqlExecutionTimeoutSnafu { sql, duration }.build())?
+        .context(MySqlExecutionSnafu { sql })
+}
+
+fn is_broken_connection(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
+        // ER_CLIENT_INTERACTION_TIMEOUT is an ERR packet followed by a disconnect.
+        sqlx::Error::Database(err) => err
+            .try_downcast_ref::<MySqlDatabaseError>()
+            .is_some_and(|err| err.number() == 4031),
+        _ => false,
+    }
+}
+
 /// MySQL implementation of Election.
 pub struct MySqlElection {
     leader_value: String,
@@ -509,7 +554,6 @@ impl MySqlElection {
         table_name: &str,
     ) -> Result<ElectionRef> {
         let sql_factory = ElectionSqlFactory::new(table_name);
-        client.maybe_init_client().await?;
         client.ensure_table_exists().await?;
         let tx = listen_leader_change(leader_value.clone());
         Ok(Arc::new(Self {
@@ -536,12 +580,6 @@ impl MySqlElection {
     fn candidate_key(&self) -> String {
         format!("{}{}", self.candidate_root(), self.leader_value)
     }
-
-    async fn maybe_init_client(&self) -> Result<()> {
-        let mut client = self.client.lock().await;
-        client.maybe_init_client().await?;
-        Ok(())
-    }
 }
 
 #[async_trait::async_trait]
@@ -559,7 +597,6 @@ impl Election for MySqlElection {
     }
 
     async fn register_candidate(&self, node_info: &MetasrvNodeInfo) -> Result<()> {
-        self.maybe_init_client().await?;
         let key = self.candidate_key();
         let node_info =
             serde_json::to_string(node_info).with_context(|_| SerializeToJsonSnafu {
@@ -627,7 +664,6 @@ impl Election for MySqlElection {
     }
 
     async fn all_candidates(&self) -> Result<Vec<MetasrvNodeInfo>> {
-        self.maybe_init_client().await?;
         let key_prefix = self.candidate_root();
         let client = self.client.lock().await;
         let mut executor = Executor::Default(client);
@@ -648,7 +684,6 @@ impl Election for MySqlElection {
     }
 
     async fn campaign(&self) -> Result<()> {
-        self.maybe_init_client().await?;
         let mut keep_alive_interval = tokio::time::interval(self.meta_lease_ttl / 2);
         keep_alive_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -665,13 +700,10 @@ impl Election for MySqlElection {
             }
             info!("Step down without lock successfully, due to reset campaign");
         }
-        if let Err(err) = self.client.lock().await.reset_client().await {
-            error!(err; "Failed to reset client");
-        }
+        self.client.lock().await.reset_client();
     }
 
     async fn leader(&self) -> Result<Self::Leader> {
-        self.maybe_init_client().await?;
         if self.is_leader.load(Ordering::Relaxed) {
             Ok(self.leader_value.as_bytes().into())
         } else {
@@ -855,12 +887,11 @@ impl MySqlElection {
             // If the leader lease is valid and I'm the leader, renew the lease.
             (Ok(_), true, true) => {
                 let mut client = self.client.lock().await;
-                let txn = client.transaction().await?;
-                let mut executor = Executor::Txn(txn);
-                let query = template_query(&self.sql_set.campaign);
-                executor.query(query, &self.sql_set.campaign).await?;
+                let mut session = client.session().await?;
+                let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
                 self.renew_lease(executor, lease.unwrap()).await?;
+                session.restore();
             }
             // If the leader lease expires and I'm the leader, notify the leader watcher and step down.
             // Another instance should be elected as the leader in this case.
@@ -876,23 +907,21 @@ impl MySqlElection {
             (Err(err), false, _) => {
                 warn!(err; "Leader lease expired, elect myself.");
                 let mut client = self.client.lock().await;
-                let txn = client.transaction().await?;
-                let mut executor = Executor::Txn(txn);
-                let query = template_query(&self.sql_set.campaign);
-                executor.query(query, &self.sql_set.campaign).await?;
+                let mut session = client.session().await?;
+                let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 self.elected(executor, lease).await?;
+                session.restore();
             }
             // If the leader lease is valid and I'm the leader, but I don't think I'm the leader.
             // Just re-elect myself.
             (Ok(_), false, true) => {
                 warn!("I should be the leader, but I don't think so. Something went wrong.");
                 let mut client = self.client.lock().await;
-                let txn = client.transaction().await?;
-                let mut executor = Executor::Txn(txn);
-                let query = template_query(&self.sql_set.campaign);
-                executor.query(query, &self.sql_set.campaign).await?;
+                let mut session = client.session().await?;
+                let executor = session.locked_executor(&self.sql_set.campaign).await?;
                 // Safety: Checked if lease is not None above.
                 self.renew_lease(executor, lease.unwrap()).await?;
+                session.restore();
             }
             // If the leader lease is valid and I'm not the leader, do nothing.
             (Ok(_), false, false) => {}
@@ -1006,14 +1035,49 @@ impl MySqlElection {
 }
 
 #[cfg(test)]
+impl MySqlElection {
+    async fn elect_for_test(&self, expected_lease: Option<Lease>) -> Result<()> {
+        let mut client = self.client.lock().await;
+        let mut session = client.session().await?;
+        let executor = session.locked_executor(&self.sql_set.campaign).await?;
+        self.elected(executor, expected_lease).await?;
+        session.restore();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::{assert_matches, env};
 
     use common_telemetry::init_default_ut_logging;
-    use sqlx::MySqlPool;
+    use sqlx::mysql::MySqlPoolOptions;
 
     use super::*;
     use crate::{error, maybe_skip_mysql_integration_test};
+
+    const CONNECTION_ID: &str = "SELECT CAST(CONNECTION_ID() AS UNSIGNED)";
+    const SLOW_QUERY: &str = "SELECT SLEEP(3)";
+
+    async fn connection_id(client: &mut ElectionMysqlClient) -> u64 {
+        client
+            .query(sqlx::query(CONNECTION_ID), CONNECTION_ID)
+            .await
+            .unwrap()[0]
+            .get(0)
+    }
+
+    #[test]
+    fn test_is_broken_connection() {
+        assert!(is_broken_connection(&sqlx::Error::Protocol(
+            "invalid packet".to_string()
+        )));
+        assert!(is_broken_connection(&sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof"
+        ))));
+        assert!(!is_broken_connection(&sqlx::Error::RowNotFound));
+    }
 
     async fn create_mysql_client(
         table_name: Option<&str>,
@@ -1028,7 +1092,11 @@ mod tests {
             }
             .fail();
         }
-        let pool = MySqlPool::connect(&endpoint).await.unwrap();
+        let pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect(&endpoint)
+            .await
+            .unwrap();
         let mut client = ElectionMysqlClient::new(
             pool,
             execution_timeout,
@@ -1037,7 +1105,6 @@ mod tests {
             wait_timeout,
             table_name.unwrap_or("default_greptime_metakv-election"),
         );
-        client.maybe_init_client().await?;
         if table_name.is_some() {
             client.ensure_table_exists().await?;
         }
@@ -1069,11 +1136,27 @@ mod tests {
 
         {
             let mut a = client.lock().await;
-            let txn = a.transaction().await.unwrap();
-            let mut executor = Executor::Txn(txn);
-            let raw_query = format!("SELECT * FROM `{}` FOR UPDATE;", table_name);
-            let query = template_query(&raw_query);
-            let _ = executor.query(query, &raw_query).await.unwrap();
+            let id = connection_id(&mut a).await;
+            let lock_sql = format!("SELECT * FROM `{}` FOR UPDATE;", table_name);
+            let mut session = a.session().await.unwrap();
+            let executor = session.locked_executor(&lock_sql).await.unwrap();
+            executor.commit().await.unwrap();
+            session.restore();
+            assert_eq!(connection_id(&mut a).await, id);
+
+            // Kill the transaction after its last statement, so only COMMIT can fail.
+            let killer = MySqlPool::connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+                .await
+                .unwrap();
+            let kill_sql = format!("KILL CONNECTION {id}");
+            let err = {
+                let mut session = a.session().await.unwrap();
+                let executor = session.locked_executor(&lock_sql).await.unwrap();
+                template_query(&kill_sql).execute(&killer).await.unwrap();
+                executor.commit().await.unwrap_err()
+            };
+            assert_matches!(err, error::Error::MySqlExecution { sql, .. } if sql == "COMMIT");
+            assert_ne!(connection_id(&mut a).await, id);
         }
 
         let (tx, _) = broadcast::channel(100);
@@ -1276,20 +1359,6 @@ mod tests {
         drop_table(&mysql_election.client, table_name).await;
     }
 
-    async fn elected(
-        election: &MySqlElection,
-        table_name: &str,
-        expected_lease: Option<Lease>,
-    ) -> Result<()> {
-        let mut client = election.client.lock().await;
-        let txn = client.transaction().await.unwrap();
-        let mut executor = Executor::Txn(txn);
-        let raw_query = format!("SELECT * FROM `{}` FOR UPDATE;", table_name);
-        let query = template_query(&raw_query);
-        let _ = executor.query(query, &raw_query).await.unwrap();
-        election.elected(executor, expected_lease).await
-    }
-
     async fn get_lease(election: &MySqlElection) -> Option<Lease> {
         let client = election.client.lock().await;
         let mut executor = Executor::Default(client);
@@ -1327,10 +1396,12 @@ mod tests {
         };
 
         let incorrect_lease = Lease::default();
-        let err = elected(&leader_mysql_election, table_name, Some(incorrect_lease))
+        let err = leader_mysql_election
+            .elect_for_test(Some(incorrect_lease))
             .await
             .unwrap_err();
         assert_matches!(err, error::Error::ElectionLeaderLeaseChanged { .. });
+        assert!(!leader_mysql_election.is_leader());
         let lease = get_lease(&leader_mysql_election).await;
         assert!(lease.is_none());
         drop_table(&leader_mysql_election.client, table_name).await;
@@ -1363,34 +1434,27 @@ mod tests {
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };
 
-        elected(&leader_mysql_election, table_name, None)
-            .await
-            .unwrap();
+        leader_mysql_election.elect_for_test(None).await.unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
         assert_eq!(lease.leader_value, leader_value);
         assert!(lease.expire_time > lease.current);
         assert!(leader_mysql_election.is_leader());
         // Wait for mysql server close the inactive connection.
         tokio::time::sleep(Duration::from_millis(2100)).await;
-        // Should be failed.
-        leader_mysql_election
+        // The server closed the idle connection, so the failed query must
+        // discard it automatically.
+        let err = leader_mysql_election
             .client
             .lock()
             .await
             .query(sqlx::query("SELECT 1"), "SELECT 1")
             .await
             .unwrap_err();
-        // Reset the client.
-        leader_mysql_election
-            .client
-            .lock()
-            .await
-            .reset_client()
-            .await
-            .unwrap();
+        assert_matches!(err, error::Error::MySqlExecution { .. });
 
         // Should able to re-elected.
-        elected(&leader_mysql_election, table_name, Some(lease.clone()))
+        leader_mysql_election
+            .elect_for_test(Some(lease.clone()))
             .await
             .unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
@@ -1427,9 +1491,7 @@ mod tests {
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };
 
-        elected(&leader_mysql_election, table_name, None)
-            .await
-            .unwrap();
+        leader_mysql_election.elect_for_test(None).await.unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
         assert_eq!(lease.leader_value, leader_value);
         assert!(lease.expire_time > lease.current);
@@ -1469,7 +1531,8 @@ mod tests {
             _ => panic!("Expected LeaderChangeMessage::StepDown"),
         }
 
-        elected(&leader_mysql_election, table_name, Some(lease.clone()))
+        leader_mysql_election
+            .elect_for_test(Some(lease.clone()))
             .await
             .unwrap();
         let lease = get_lease(&leader_mysql_election).await.unwrap();
@@ -1706,11 +1769,17 @@ mod tests {
             meta_lease_ttl,
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };
-        leader_mysql_election
-            .is_leader
-            .store(true, Ordering::Relaxed);
-        leader_mysql_election.reset_campaign().await;
-        assert!(!leader_mysql_election.is_leader());
+        for is_leader in [true, false] {
+            leader_mysql_election
+                .is_leader
+                .store(is_leader, Ordering::Relaxed);
+            let id = connection_id(&mut *leader_mysql_election.client.lock().await).await;
+            leader_mysql_election.reset_campaign().await;
+            assert!(!leader_mysql_election.is_leader());
+            let mut client = leader_mysql_election.client.lock().await;
+            assert!(client.current.is_none());
+            assert_ne!(connection_id(&mut client).await, id);
+        }
         drop_table(&leader_mysql_election.client, table_name).await;
     }
 
@@ -1786,31 +1855,163 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_timeout() {
+    async fn test_version_probe_reports_idle_disconnect() {
         maybe_skip_mysql_integration_test!();
-        common_telemetry::init_default_ut_logging();
         let execution_timeout = Duration::from_secs(10);
         let idle_session_timeout = Duration::from_secs(1);
 
         let client = create_mysql_client(None, execution_timeout, idle_session_timeout)
             .await
             .unwrap();
+        let mut client = client.into_inner();
+        let id = connection_id(&mut client).await;
+        let mut session = client.session().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        // Wait for the idle session timeout.
-        let err = client
-            .lock()
+        let err = session.check_version().await.unwrap_err();
+        assert_matches!(err, error::Error::MySqlExecution { .. });
+        session.restore();
+        assert_ne!(connection_id(&mut client).await, id);
+    }
+
+    #[tokio::test]
+    async fn test_query_reconnects_after_client_deadline() {
+        maybe_skip_mysql_integration_test!();
+        let mut client = create_mysql_client(None, Duration::from_secs(10), Duration::ZERO)
             .await
-            .query(sqlx::query("SELECT 1"), "SELECT 1")
+            .unwrap()
+            .into_inner();
+        let id = connection_id(&mut client).await;
+        let invalid = "SELECT unknown_election_column";
+        assert_matches!(
+            client.query(sqlx::query(invalid), invalid).await,
+            Err(error::Error::MySqlExecution { .. })
+        );
+        assert_eq!(connection_id(&mut client).await, id);
+
+        // Only shorten the client's deadline, not MySQL's max_execution_time.
+        client.execution_timeout = Duration::from_millis(100);
+        let err = client
+            .query(sqlx::query(SLOW_QUERY), SLOW_QUERY)
             .await
             .unwrap_err();
-        assert_matches!(err, error::Error::MySqlExecution { .. });
-        // Reset the client and try again.
-        client.lock().await.reset_client().await.unwrap();
-        let _ = client
-            .lock()
+        assert_matches!(err, error::Error::SqlExecutionTimeout { .. });
+        client.execution_timeout = Duration::from_secs(10);
+        assert_ne!(connection_id(&mut client).await, id);
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_execute_reconnects() {
+        maybe_skip_mysql_integration_test!();
+        let mut client = create_mysql_client(None, Duration::from_secs(10), Duration::ZERO)
             .await
-            .query(sqlx::query("SELECT 1"), "SELECT 1")
+            .unwrap()
+            .into_inner();
+        let id = connection_id(&mut client).await;
+        let execute = client.execute(sqlx::query(SLOW_QUERY), SLOW_QUERY);
+        tokio::time::timeout(Duration::from_millis(100), execute)
+            .await
+            .unwrap_err();
+        assert_ne!(connection_id(&mut client).await, id);
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_transaction_reconnects_waiting_caller() {
+        maybe_skip_mysql_integration_test!();
+        let client = create_mysql_client(None, Duration::from_secs(10), Duration::ZERO)
             .await
             .unwrap();
+        for caller_cancels in [false, true] {
+            let mut guard = client.lock().await;
+            let id = connection_id(&mut guard).await;
+            if !caller_cancels {
+                guard.execution_timeout = Duration::from_millis(100);
+            }
+            let mut waiter = std::pin::pin!(client.lock());
+            assert!(futures::poll!(&mut waiter).is_pending());
+            let query = async {
+                let mut session = guard.session().await?;
+                let mut executor = session.locked_executor("SELECT 1").await?;
+                executor.query(sqlx::query(SLOW_QUERY), SLOW_QUERY).await?;
+                executor.commit().await?;
+                session.restore();
+                Ok::<_, error::Error>(())
+            };
+            if caller_cancels {
+                tokio::time::timeout(Duration::from_millis(100), query)
+                    .await
+                    .unwrap_err();
+            } else {
+                assert_matches!(query.await, Err(error::Error::SqlExecutionTimeout { .. }));
+            }
+            guard.execution_timeout = Duration::from_secs(10);
+            drop(guard);
+            let mut next = waiter.await;
+            assert_ne!(connection_id(&mut next).await, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_idle_disconnect_error_number() {
+        maybe_skip_mysql_integration_test!();
+        let pool = MySqlPool::connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+            .await
+            .unwrap();
+        // On an actual idle disconnect the transport can report EOF before the ERR packet.
+        let err = sqlx::raw_sql("SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = 4031")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_matches!(&err, sqlx::Error::Database(_));
+        assert!(is_broken_connection(&err));
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_session_setup_does_not_publish_connection() {
+        maybe_skip_mysql_integration_test!();
+        let pool = MySqlPoolOptions::new()
+            .max_connections(1)
+            .test_before_acquire(false)
+            .connect(&env::var("GT_MYSQL_ENDPOINTS").unwrap())
+            .await
+            .unwrap();
+        let mut client = ElectionMysqlClient::new(
+            pool.clone(),
+            Duration::from_secs(10),
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(37),
+            "unused",
+        );
+        // Bypass the acquire ping so that the first SET observes the idle disconnect.
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("SET SESSION wait_timeout = 1")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let stale_id: u64 = sqlx::query_scalar(CONNECTION_ID)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        conn.return_to_pool().await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_matches!(client.query(sqlx::query(CONNECTION_ID), CONNECTION_ID).await,
+            Err(error::Error::MySqlExecution { sql, .. }) if sql.starts_with("SET "));
+
+        let mut conn = pool.acquire().await.unwrap();
+        let id: u64 = sqlx::query_scalar(CONNECTION_ID)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_ne!(id, stale_id);
+        conn.return_to_pool().await;
+        // With an idle connection and no acquire ping, the first I/O is session setup.
+        {
+            let mut setup = std::pin::pin!(client.session());
+            assert!(futures::poll!(&mut setup).is_pending());
+        }
+        assert_ne!(connection_id(&mut client).await, id);
+        let sql = "SELECT CAST(@@session.wait_timeout AS UNSIGNED)";
+        let rows = client.query(sqlx::query(sql), sql).await.unwrap();
+        assert_eq!(rows[0].get::<u64, _>(0), 37);
     }
 }
