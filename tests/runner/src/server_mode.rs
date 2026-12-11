@@ -886,10 +886,11 @@ mod tests {
         assert!(!baseline.contains("old_only"));
         assert!(old.contains("old_only = \"applied\""));
         assert!(!current.contains("old_only"));
-        assert_eq!(
-            toml::from_str::<toml::Value>(&old).unwrap()["mode"].as_str(),
-            toml::from_str::<toml::Value>(&baseline).unwrap()["mode"].as_str()
-        );
+        // The old-stage overlay must not reintroduce the retired `mode` key.
+        for rendered in [baseline, old, current] {
+            let config: toml::Table = toml::from_str(&rendered).unwrap();
+            assert!(!config.contains_key("mode"));
+        }
     }
 
     #[test]

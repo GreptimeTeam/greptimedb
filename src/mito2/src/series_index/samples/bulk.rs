@@ -68,7 +68,7 @@ impl NarthexBulkPart {
         for (index, sample_part) in self.parts().iter().enumerate() {
             let bytes = &sample_part.bytes;
             let path = narthex_part_path(prefix, index, "samples");
-            let part = Some(index as u32);
+            let part = index as u32;
             if let Some(cache) = cache {
                 let key = IndexKey::new(region_id, self.file_id(), FileType::Samples(part));
                 let files = cache.file_cache();

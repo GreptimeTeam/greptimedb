@@ -163,7 +163,9 @@ pub(crate) fn takeover_source(request: &RegionCatchupRequest, region: &MitoRegio
 ///
 /// Fails before the log store handoff if there are entries to recover and the request names
 /// no source, if the replay fails, or, without `replay`, if the region has no sequences left for
-/// another handover.
+/// another handover. Commits nothing if `abandoned` reports, right before the commit, that nobody
+/// waits for the catchup any more.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn hand_over<S: LogStore>(
     region: &MitoRegion,
     wal: &Wal<S>,
@@ -172,6 +174,7 @@ pub(crate) async fn hand_over<S: LogStore>(
     upto: EntryId,
     candidate: Option<CandidateLease<'_>>,
     replay: Option<&TailReplayTask<S>>,
+    abandoned: impl FnOnce() -> bool,
 ) -> Result<(PendingManifestHook, RegionEdit)> {
     let region_id = region.region_id;
     let node_id = node_id.with_context(|| error::UnexpectedSnafu {
@@ -275,7 +278,7 @@ pub(crate) async fn hand_over<S: LogStore>(
     };
     let committed = region
         .manifest_ctx
-        .commit_catchup_locked(&mut manager, edit.clone())
+        .commit_catchup_locked(&mut manager, edit.clone(), abandoned)
         .await;
     drop(manager);
     if let Some(uncommitted) = uncommitted
@@ -507,6 +510,8 @@ impl<S: LogStore> RegionCatchupTask<S> {
                 ),
             }
         );
+        // A catchup can replay into an open follower or a replacement awaiting registration.
+        self.region.refresh_memtable_stats_after_replay();
         Ok(())
     }
 

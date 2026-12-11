@@ -364,41 +364,57 @@ impl IndexBuildPlan {
 
     /// Whether every handler considers the published file current.
     pub fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {
-        let has_removed_extensions = matches!(
+        let rebuilding = matches!(
             context.build_type,
             IndexBuildType::Manual | IndexBuildType::SchemaChange
-        ) && ExtensionIndexKind::ALL.iter().any(|kind| {
-            let index_type = IndexKind::Extension(*kind).index_type();
-            let configured = |column_id| {
-                context
-                    .metadata
-                    .column_by_id(column_id)
-                    .is_some_and(|column| {
+        );
+        // After the last JSON path index is disabled, the SST may still contain it.
+        // With no built-in plan to check the file, rebuild checks it here.
+        if rebuilding
+            && !self
+                .planned
+                .iter()
+                .any(|plan| plan.kinds().iter().any(|kind| kind.is_builtin()))
+            && !file.is_index_consistent_with_region(
+                &context.metadata.column_metadatas,
+                context.index_options,
+            )
+        {
+            return false;
+        }
+        let has_removed_extensions = rebuilding
+            && ExtensionIndexKind::ALL.iter().any(|kind| {
+                let index_type = IndexKind::Extension(*kind).index_type();
+                let configured = |column_id| {
+                    context
+                        .metadata
+                        .column_by_id(column_id)
+                        .is_some_and(|column| {
+                            column
+                                .column_schema
+                                .metadata()
+                                .contains_key(kind.required_metadata_key())
+                        })
+                };
+                let mut has_column_descriptor = false;
+                for column in &file.indexes {
+                    if column.created_indexes.contains(&index_type) {
+                        has_column_descriptor = true;
+                        if !configured(column.column_id) {
+                            return true;
+                        }
+                    }
+                }
+                // Legacy file-level descriptors cannot identify individual columns.
+                !has_column_descriptor
+                    && file.available_indexes.contains(&index_type)
+                    && !context.metadata.column_metadatas.iter().any(|column| {
                         column
                             .column_schema
                             .metadata()
                             .contains_key(kind.required_metadata_key())
                     })
-            };
-            let mut has_column_descriptor = false;
-            for column in &file.indexes {
-                if column.created_indexes.contains(&index_type) {
-                    has_column_descriptor = true;
-                    if !configured(column.column_id) {
-                        return true;
-                    }
-                }
-            }
-            // Legacy file-level descriptors cannot identify individual columns.
-            !has_column_descriptor
-                && file.available_indexes.contains(&index_type)
-                && !context.metadata.column_metadatas.iter().any(|column| {
-                    column
-                        .column_schema
-                        .metadata()
-                        .contains_key(kind.required_metadata_key())
-                })
-        });
+            });
         self.failure.is_none()
             && !has_removed_extensions
             && self

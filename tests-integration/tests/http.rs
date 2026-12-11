@@ -220,6 +220,8 @@ macro_rules! http_tests {
                 test_remote_write_v2_histogram_native_nullable_tag_boundary,
                 test_prometheus_remote_write_batched,
                 test_prometheus_remote_write_batched_mixed_time_index_units,
+                test_prometheus_remote_write_experimental_narthex,
+                test_prometheus_narthex_checks_resolved_destinations,
                 test_prometheus_remote_write_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_v2_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_batched_microsecond_physical_table,
@@ -667,7 +669,7 @@ async fn test_sql_skip_wal(distributed: bool) {
     cases.push(sql_get);
     for case in &mut cases {
         case.create_table = Some(if distributed {
-            "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT) PARTITION ON COLUMNS (v) (v < 0, v >= 0)"
+            "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT, PRIMARY KEY (v)) PARTITION ON COLUMNS (v) (v < 0, v >= 0)"
         } else {
             "CREATE TABLE IF NOT EXISTS wal_sql (ts TIMESTAMP TIME INDEX, v INT)"
         });
@@ -2510,19 +2512,8 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
     let observer = Arc::new(PromRouteObserver::default());
     plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
     let mut instance =
-        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("promql_native_route")
-            .with_default_store_type(store_type)
-            .with_query_options(QueryOptions {
-                experimental_native_promql: true,
-                ..Default::default()
-            })
-            .with_plugin(plugins)
-            .build()
-            .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        native_promql_standalone("promql_native_route", store_type, 0, plugins).await;
+    let client = prom_client(&instance).await;
     let native_hint = ("x-greptime-hints", "query.experimental_native_promql=true");
 
     for sql in [
@@ -2715,6 +2706,31 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
     instance.guard.remove_all().await;
 }
 
+async fn native_promql_standalone(
+    name: &str,
+    store_type: StorageType,
+    parallelism: usize,
+    plugins: Plugins,
+) -> tests_integration::standalone::GreptimeDbStandalone {
+    tests_integration::standalone::GreptimeDbStandaloneBuilder::new(name)
+        .with_default_store_type(store_type)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            parallelism,
+            ..Default::default()
+        })
+        .with_plugin(plugins)
+        .build()
+        .await
+}
+
+async fn prom_client(instance: &tests_integration::standalone::GreptimeDbStandalone) -> TestClient {
+    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
+        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
+        .build();
+    TestClient::new(server.build(server.make_app()).unwrap()).await
+}
+
 /// The fused node `node` is, as its own line renders it.
 fn describe_node(node: &Arc<dyn ExecutionPlan>) -> String {
     datafusion::physical_plan::displayable(node.as_ref())
@@ -2748,6 +2764,14 @@ struct NativeFusedObserver(
 );
 
 impl NativeFusedObserver {
+    fn install() -> (Arc<Self>, Plugins) {
+        let observer = Arc::new(Self::default());
+        let plugins = Plugins::default();
+        let wrapper: PhysicalPlanWrapperRef = observer.clone();
+        plugins.insert(wrapper);
+        (observer, plugins)
+    }
+
     /// Drops both what an earlier request captured: its fused node and its raw scan.
     fn clear(&self) {
         self.0.lock().unwrap().clear();
@@ -2854,21 +2878,9 @@ impl PhysicalPlanWrapper for NativeFusedObserver {
 /// The fixture is four pk-disjoint insert batches, each persisted by its own flush, so the scan has
 /// four series batches to distribute over the four partitions the query asks for.
 pub async fn test_native_promql_route_plans_the_query(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
+    let (observer, plugins) = NativeFusedObserver::install();
     let mut instance =
-        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("promql_native_route_plan")
-            .with_default_store_type(store_type)
-            .with_query_options(QueryOptions {
-                experimental_native_promql: true,
-                parallelism: 4,
-                ..Default::default()
-            })
-            .with_plugin(plugins)
-            .build()
-            .await;
+        native_promql_standalone("promql_native_route_plan", store_type, 4, plugins).await;
     let frontend = instance.fe_instance();
 
     // The relaxed TWCS thresholds keep the four flushed files from being compacted back into one
@@ -5042,11 +5054,13 @@ enable = true
 enable = true
 trace_ingest_chunk_size = 512
 experimental_enable_resource_info = true
+store_exemplars = false
 
 [prom_store]
 enable = true
 with_metric_engine = true
 prom_validation_mode = "strict"
+store_exemplars = false
 pending_rows_flush_interval = "0s"
 max_batch_rows = 100000
 max_concurrent_flushes = 256
@@ -5105,8 +5119,6 @@ enable_per_region_metrics = false
 worker_channel_size = 128
 worker_request_batch_size = 64
 manifest_checkpoint_distance = 10
-experimental_manifest_keep_removed_file_count = 256
-experimental_manifest_keep_removed_file_ttl = "1h"
 compress_manifest = false
 experimental_enable_series_index = false
 experimental_series_index_maintenance_interval = "5m"
@@ -5134,7 +5146,7 @@ scan_memory_on_exhausted = "fail"
 min_compaction_interval = "0s"
 schedule_compaction_after_edit = true
 default_flat_format = true
-experimental_metadata_aggr = false
+experimental_metadata_aggr = true
 
 [region_engine.mito.index]
 aux_path = ""
@@ -5192,6 +5204,8 @@ experimental_spill_max_temp_directory_size = "1GiB"
 experimental_spill_compression = "uncompressed"
 experimental_memory_pool_policy = "greedy"
 experimental_native_promql = false
+experimental_slice_agg_cache = false
+experimental_slice_agg_cache_idle_timeout = "1h"
 remote_allowed_hosts = []
 allow_server_credentials = true
 
@@ -5208,7 +5222,6 @@ ttl = "2months 29days 2h 52m 48s"
 
 [promql_rollup_cache]
 enable = false
-chunk = "5m"
 tail = "5m"
 ttl = "30m"
 "#,
@@ -5246,6 +5259,7 @@ fn drop_lines_with_inconsistent_results(input: String) -> String {
         "page_cache_size =",
         "selector_result_cache_size =",
         "range_result_cache_size =",
+        "experimental_slice_agg_cache_size =",
         "prefilter_result_cache_size =",
         "metadata_cache_size =",
         "content_cache_size =",
@@ -5787,25 +5801,15 @@ async fn write_native_histogram(
 }
 
 pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_flush_native_consistency",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
     write_native_histogram(
         &client,
         &[
@@ -5863,26 +5867,15 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
 }
 
 pub async fn test_remote_write_v2_histogram_native_partitions(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_native_partitions",
+        store_type,
+        4,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        parallelism: 4,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
     for index in 0..8 {
         let job = format!("job{index}");
         let host = format!("host{index}");
@@ -5988,25 +5981,15 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
 }
 
 pub async fn test_remote_write_v2_histogram_native_range_function(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_native_range_function",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
     let metric = "native_histogram_range";
     let labels = &[
         (prom_store::METRIC_NAME_LABEL, metric),
@@ -6079,25 +6062,15 @@ pub async fn test_remote_write_v2_histogram_native_range_function(store_type: St
 /// histograms the merge collected, and `histogram_count(sum_over_time(h[1m]))` reduces them to
 /// floats above it - so the boundary carries histograms while the statement answers a float.
 pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_native_nullable_tag_boundary",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
     write_native_histogram(
         &client,
         &[
@@ -6247,25 +6220,15 @@ pub async fn test_remote_write_v2_histogram_native_nullable_tag_boundary(store_t
 /// None of these reach the float-only arithmetic the range kernels use, so a query that passed
 /// admission could still fail at execution; these results are what proves it does not.
 pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_native_arithmetic",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
     write_native_histogram(
         &client,
         &[
@@ -6405,27 +6368,17 @@ async fn native_histogram_composition_query(
 
 /// Composed histogram frames retain their values, annotations and matching semantics over HTTP.
 pub async fn test_remote_write_v2_histogram_native_composition(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
+    let (observer, plugins) = NativeFusedObserver::install();
     let route = Arc::new(PromRouteObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
     plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_native_composition",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     for (metric, job, instance_label, timestamp, count, sum) in [
         ("native_comp_h", "api", "a", 1_000, 10, 20.0),
@@ -6838,20 +6791,14 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
 /// query's collector to the HTTP response, which is the whole channel this checks - a collector
 /// the execution never reaches would leave `warnings` absent.
 pub async fn test_remote_write_v2_histogram_native_annotations(store_type: StorageType) {
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let instance = native_promql_standalone(
         "native_histogram_annotations",
+        store_type,
+        0,
+        Plugins::default(),
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     // A gauge histogram, which `rate` reports as the wrong flavor.
     let mut request = remote_write_v2::request_with_labels_and_samples(
@@ -6944,25 +6891,15 @@ pub async fn test_remote_write_v2_histogram_native_annotations(store_type: Stora
 }
 
 pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_native_route",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     let mut request = remote_write_v2::request_with_labels_and_samples(
         vec![
@@ -7058,25 +6995,15 @@ pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: 
 /// response is the legacy response, the fused node actually ran, and the value is the one the data
 /// holds.
 pub async fn test_remote_write_v2_histogram_float_prefix_native_route(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_float_prefix_native_route",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     let metric = "native_histogram_float_prefix";
     let mut request = remote_write_v2::request_with_labels_and_samples(
@@ -7234,25 +7161,15 @@ pub async fn test_remote_write_v2_histogram_float_prefix_native_route(store_type
 /// checks both answers against the existing plan's, so a native answer that dropped the histogram
 /// samples - the shape a fold without the presence arm produces - cannot pass.
 pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_count_and_group",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     let metric = "native_histogram_counted";
     let mut request = remote_write_v2::request_with_labels_and_samples(
@@ -7377,25 +7294,15 @@ pub async fn test_remote_write_v2_histogram_count_and_group_native_route(store_t
 /// range answering 1, 2, 3 has one row per point and a range answering 3 alone has one row per run.
 /// Every current fixture is a single point or an instant query, which is why none of them sees it.
 pub async fn test_remote_write_v2_histogram_sum_over_range(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_sum_over_range",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
     // Three adjacent samples of one series: the range below selects one of them per grid point, so
     // the aggregate folds a run of three and the split exports a state row for each.
     let metric = "native_histogram_range_sum";
@@ -7648,25 +7555,15 @@ fn vector_histogram_fields(data: &Value) -> Vec<(f64, f64)> {
 /// deliberately carry two different exponential schemas, because resolution reduction is part of
 /// the merge and must not disturb the scalar fields.
 pub async fn test_remote_write_v2_histogram_sum_and_avg_native_route(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_sum_and_avg",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     let metric = "native_histogram_summed";
     for (job, schema, count, sum) in [("a", 1, 2, 1.0), ("b", 0, 4, 2.0), ("c", 1, 6, 3.0)] {
@@ -7756,26 +7653,15 @@ pub async fn test_remote_write_v2_histogram_sum_and_avg_native_route(store_type:
 /// every division is exact, so a merge that weighted its partitions differently from the single
 /// execution would still have to reach the same numbers: `count` and `sum` are compared exactly.
 pub async fn test_remote_write_v2_histogram_avg_native_partitions(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_avg_partitions",
+        store_type,
+        4,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        parallelism: 4,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     let metric = "native_histogram_averaged";
     for index in 0..8u64 {
@@ -7896,26 +7782,15 @@ pub async fn test_remote_write_v2_histogram_avg_native_partitions(store_type: St
 /// several partitions. The expectations are Prometheus's: `sort`, `topk`, `min` and
 /// `max_over_time` ignore histogram samples, and `scalar` of a vector without a float is `NaN`.
 pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_type: StorageType) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_fold_above_split",
+        store_type,
+        4,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        parallelism: 4,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     // The series scan deals out batches round robin, and a batch read from one file can carry
     // several series. The default compaction merges the flushed files once the fourth lands, which
@@ -8178,25 +8053,15 @@ fn assert_outer_sum_folded_natively(fused: &[Arc<dyn ExecutionPlan>], query: &st
 pub async fn test_remote_write_v2_histogram_sum_incompatible_layouts_warns(
     store_type: StorageType,
 ) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_incompatible_layouts",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     let metric = "native_histogram_mixed_layouts";
     write_native_histogram_sample(
@@ -8268,25 +8133,15 @@ pub async fn test_remote_write_v2_histogram_sum_incompatible_layouts_warns(
 pub async fn test_remote_write_v2_histogram_delta_temporality_native_route(
     store_type: StorageType,
 ) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_delta_temporality",
+        store_type,
+        0,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     let metric = "nh_delta";
     for (timestamp, count, sum) in [(1_000, 2, 1.0), (31_000, 6, 3.0), (61_000, 10, 5.0)] {
@@ -8392,26 +8247,15 @@ pub async fn test_remote_write_v2_histogram_delta_temporality_native_route(
 pub async fn test_remote_write_v2_histogram_multi_input_aggregate_native_route(
     store_type: StorageType,
 ) {
-    let observer = Arc::new(NativeFusedObserver::default());
-    let plugins = Plugins::default();
-    let wrapper: PhysicalPlanWrapperRef = observer.clone();
-    plugins.insert(wrapper);
-    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+    let (observer, plugins) = NativeFusedObserver::install();
+    let instance = native_promql_standalone(
         "remote_write_v2_histogram_multi_input_aggregate",
+        store_type,
+        4,
+        plugins,
     )
-    .with_default_store_type(store_type)
-    .with_query_options(QueryOptions {
-        experimental_native_promql: true,
-        parallelism: 4,
-        ..Default::default()
-    })
-    .with_plugin(plugins)
-    .build()
     .await;
-    let server = build_test_prom_server(instance.fe_instance().clone(), false, None)
-        .with_greptime_config_options(instance.opts.datanode_options().to_toml().unwrap())
-        .build();
-    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    let client = prom_client(&instance).await;
 
     for (metric, job, count, sum) in [
         ("nh_left", "a", 2, 1.0),
@@ -9327,6 +9171,215 @@ pub async fn test_prometheus_remote_write_batched_mixed_time_index_units(store_t
     .await;
 
     guard.remove_all().await;
+}
+
+pub async fn test_prometheus_remote_write_experimental_narthex(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    // The batched app takes the bulk path for eligible writes; the other one
+    // writes rows directly. Both must create and enforce Narthex storage.
+    for batched in [false, true] {
+        let name = format!("prom_rw_narthex_{batched}");
+        let (app, mut guard) = if batched {
+            setup_test_prom_app_with_frontend_batched(store_type, &name).await
+        } else {
+            setup_test_prom_app_with_frontend(store_type, &name).await
+        };
+        let client = TestClient::new(app).await;
+
+        let write = |metric: &str| {
+            let write_request = WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: prom_store::METRIC_NAME_LABEL.to_string(),
+                            value: metric.to_string(),
+                        },
+                        Label {
+                            name: "job".to_string(),
+                            value: "demo".to_string(),
+                        },
+                    ],
+                    samples: vec![Sample {
+                        value: 2.5,
+                        timestamp: 1000,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap()
+        };
+        let post = |path: &'static str, metric: &str| {
+            client
+                .post(path)
+                .header("Content-Encoding", "snappy")
+                .body(write(metric))
+                .send()
+        };
+
+        let res = post(
+            "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+            "nx_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "batched={batched}");
+        // Only the URL parameter selects Narthex: a misspelled value is
+        // rejected, and a hint with the same key is ignored.
+        let res = post(
+            "/v1/prometheus/write?physical_table=typo_phy&experimental_narthex=ture",
+            "typo_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let res = client
+            .post("/v1/prometheus/write?physical_table=hint_phy")
+            .header("Content-Encoding", "snappy")
+            .header("x-greptime-hints", "experimental_narthex=true")
+            .body(write("hint_metric"))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = client
+            .get("/v1/sql?sql=SHOW CREATE TABLE hint_phy")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(!body.contains("narthex"), "{body}");
+
+        let res = client
+            .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(body.contains("sst_format = 'narthex'"), "{body}");
+
+        let res = client
+            .get("/v1/prometheus/api/v1/query?query=nx_metric&time=1&experimental_narthex=true")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(body.contains(r#"[1.0,"2.5"]"#), "{body}");
+
+        // A write without the parameter creates the default Parquet physical table.
+        let res = post("/v1/prometheus/write", "pq_metric").await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        // The selected physical table is Parquet.
+        let res = post(
+            "/v1/prometheus/write?experimental_narthex=true",
+            "new_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "batched={batched}");
+        let body = res.text().await;
+        assert!(
+            body.contains("Physical table `greptime_physical_table` does not use Narthex storage"),
+            "{body}"
+        );
+
+        // The destination already lives on the Parquet physical table.
+        let res = post(
+            "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+            "pq_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "batched={batched}");
+
+        validate_data(
+            &name,
+            &client,
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%_metric' ORDER BY table_name",
+            "[[\"hint_metric\"],[\"nx_metric\"],[\"pq_metric\"]]",
+        )
+        .await;
+        validate_data(&name, &client, "SELECT COUNT(*) FROM pq_metric", "[[1]]").await;
+
+        guard.remove_all().await;
+    }
+}
+
+/// `pre_write` skips destinations that do not exist yet; one created on a
+/// Parquet physical table before the write resolves it must still be rejected.
+pub async fn test_prometheus_narthex_checks_resolved_destinations(store_type: StorageType) {
+    use api::v1::value::ValueData;
+    use api::v1::{ColumnDataType, ColumnSchema, Row, RowInsertRequest, Rows, SemanticType, Value};
+
+    common_telemetry::init_default_ut_logging();
+    let standalone =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("prom_narthex_resolved")
+            .with_default_store_type(store_type)
+            .build()
+            .await;
+    let instance = standalone.fe_instance().clone();
+    for sql in [
+        "CREATE TABLE nx_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        "CREATE TABLE pq_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE cpu (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE, \
+         job STRING PRIMARY KEY) ENGINE=metric WITH ('on_physical_table'='pq_phy')",
+    ] {
+        tests_integration::test_util::execute_sql(&instance, sql).await;
+    }
+
+    let column = |name: &str, datatype: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+        column_name: name.to_string(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    let requests = RowInsertRequests {
+        inserts: vec![RowInsertRequest {
+            table_name: "cpu".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    column(
+                        "greptime_timestamp",
+                        ColumnDataType::TimestampMillisecond,
+                        SemanticType::Timestamp,
+                    ),
+                    column(
+                        "greptime_value",
+                        ColumnDataType::Float64,
+                        SemanticType::Field,
+                    ),
+                    column("job", ColumnDataType::String, SemanticType::Tag),
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::TimestampMillisecondValue(1000)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::F64Value(1.0)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::StringValue("demo".to_string())),
+                        },
+                    ],
+                }],
+            }),
+        }],
+    };
+    let ctx = session::context::QueryContextBuilder::default()
+        .set_extension(
+            session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY.to_string(),
+            "true".to_string(),
+        )
+        .build()
+        .into();
+    let error = instance
+        .handle_metric_row_inserts(requests, ctx, "nx_phy".to_string())
+        .await
+        .unwrap_err();
+    let error = format!("{error:?}");
+    assert!(
+        error.contains("Physical table `pq_phy` does not use Narthex storage"),
+        "{error}"
+    );
 }
 
 /// A Prometheus write interceptor that redirects every remote write to the
@@ -14023,11 +14076,22 @@ pub async fn test_otlp_metrics_new(store_type: StorageType) {
 
 #[tokio::test]
 async fn test_otlp_cumulative_histogram_with_exemplars() {
-    let (app, mut guard) =
-        setup_test_http_app_with_frontend(StorageType::File, "cumulative_histogram_exemplars")
-            .await;
+    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "cumulative_histogram_exemplars",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_otlp_store_exemplars(true)
+    .build()
+    .await;
+    let http_server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(instance.fe_instance().clone())
+        .with_otlp_handler(instance.fe_instance().clone(), true)
+        .with_prometheus_handler(instance.fe_instance().clone())
+        .build();
+    let app = http_server.build(http_server.make_app()).unwrap();
     let client = TestClient::new(app).await;
     test_otlp_cumulative_histogram_validation(&client, true).await;
+    let mut guard = instance.guard;
     guard.remove_all().await;
 }
 
@@ -19854,7 +19918,14 @@ async fn check_http_skip_wal(name: &str, cases: &[HttpWalCase], distributed: boo
         .with_log_ingest_handler(fe.clone(), None, None)
         .with_otlp_handler(fe.clone(), true)
         // The pending batcher uses BulkInsert, deliberately outside this PR.
-        .with_prom_handler(fe.clone(), Some(fe), true, PromValidationMode::Strict, None)
+        .with_prom_handler(
+            fe.clone(),
+            Some(fe),
+            true,
+            false,
+            PromValidationMode::Strict,
+            None,
+        )
         .build();
     let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
     for case in cases {

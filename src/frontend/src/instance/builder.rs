@@ -459,7 +459,6 @@ impl FrontendBuilder {
                 })?;
                 info!(
                     max_bytes = config.max_bytes(),
-                    chunk = ?config.chunk(),
                     tail = ?config.tail(),
                     ttl = ?config.ttl(),
                     "PromQL rollup cache enabled"
@@ -490,6 +489,7 @@ impl FrontendBuilder {
             trace_aux_cache: TraceAuxCache::new(self.options.otlp.trace_aux_cache_size.as_bytes()),
             trace_aux_limiter,
             otlp_resource_info: self.options.otlp.experimental_enable_resource_info,
+            otlp_store_exemplars: self.options.otlp.store_exemplars,
             suspend: Arc::new(AtomicBool::new(false)),
             promql_rollup_cache,
         })

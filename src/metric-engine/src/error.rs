@@ -261,8 +261,9 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Column type mismatch. Expect {:?}, got {:?}", expect, actual))]
+    #[snafu(display("Column '{column}' type mismatch: expected {expect:?}, got {actual:?}"))]
     ColumnTypeMismatch {
+        column: String,
         expect: ConcreteDataType,
         actual: ConcreteDataType,
         #[snafu(implicit)]
@@ -451,7 +452,6 @@ impl ErrorExt for Error {
             InternalColumnOccupied { .. }
             | MissingRegionOption { .. }
             | ConflictRegionOption { .. }
-            | ColumnTypeMismatch { .. }
             | TableIdCountMismatch { .. }
             | PhysicalRegionBusy { .. }
             | MultipleFieldColumn { .. }
@@ -464,6 +464,8 @@ impl ErrorExt for Error {
             | UnsupportedSyncRegionFromRequest { .. }
             | InvalidRequest { .. }
             | CreateDefault { .. } => StatusCode::InvalidArguments,
+
+            ColumnTypeMismatch { .. } => StatusCode::SchemaTypeMismatch,
 
             ForbiddenPhysicalAlter { .. }
             | ForbiddenPhysicalWrite { .. }

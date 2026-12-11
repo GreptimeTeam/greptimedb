@@ -14,27 +14,36 @@
 
 //! Explicit little-endian framing and the two-level metadata index.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use store_api::storage::FileId;
+
 use crate::error::Result;
 use crate::series_index::columnar::codec::{
     self, Compression, Cursor, put_string, put_u32, put_u64,
 };
-use crate::series_index::columnar::{VERSION, invalid, require, unsupported};
+use crate::series_index::columnar::{Tag, VERSION, invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
 
 pub(crate) const MAGIC: &[u8; 8] = b"GTSERIES";
 pub(crate) const HEADER_SIZE: u64 = 16;
-pub(crate) const TRAILER_SIZE: u64 = 96;
+pub(crate) const TRAILER_MAGIC: &[u8; 8] = b"NXSERIES";
+pub(crate) const TRAILER_SIZE: u64 = 128;
+const PAYLOAD_BYTES: usize = 24;
+const PAGE_REFERENCE_BYTES: usize = 24 + PAYLOAD_BYTES;
+const COLUMN_MIN_BYTES: usize = PAYLOAD_BYTES + 8;
+const BLOCK_MIN_BYTES: usize = 28 + 2 * COLUMN_MIN_BYTES;
 pub(crate) const PAGE_TARGET: usize = 65536;
 pub(crate) const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PAGE_STORED_LIMIT: usize = PAGE_LIMIT + PAGE_TARGET;
-pub(crate) const ROOT_CAPACITY: usize = (PAGE_TARGET - 12) / 56;
+pub(crate) const ROOT_CAPACITY: usize = (PAGE_TARGET - 12) / PAGE_REFERENCE_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PayloadReference {
     pub(crate) offset: u64,
     pub(crate) stored: u32,
     pub(crate) decoded: u32,
-    pub(crate) checksum: u64,
     pub(crate) encoding: u16,
     pub(crate) compression: u16,
 }
@@ -66,7 +75,6 @@ impl PayloadReference {
         put_u64(out, self.offset);
         put_u32(out, self.stored);
         put_u32(out, self.decoded);
-        put_u64(out, self.checksum);
         out.extend(self.encoding.to_le_bytes());
         out.extend(self.compression.to_le_bytes());
         put_u32(out, 0);
@@ -76,7 +84,6 @@ impl PayloadReference {
             offset: c.u64()?,
             stored: c.u32()?,
             decoded: c.u32()?,
-            checksum: c.u64()?,
             encoding: c.u16()?,
             compression: c.u16()?,
         };
@@ -115,7 +122,6 @@ pub(crate) fn pack(
         stored: u32::try_from(stored.len())
             .map_err(|_| invalid("series stored length overflow"))?,
         decoded: bytes.len() as u32,
-        checksum: codec::checksum(&stored),
         encoding,
         compression: compression as u16,
     };
@@ -157,7 +163,8 @@ impl PageReference {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Column {
-    pub(crate) name: String,
+    pub(crate) name: Arc<str>,
+    pub(crate) ordinal: Option<u32>,
     pub(crate) payload: PayloadReference,
     pub(crate) null_count: u32,
     pub(crate) bounds: Option<(String, String)>,
@@ -171,6 +178,13 @@ pub(crate) struct Block {
     pub(crate) columns: Vec<Column>,
 }
 impl Block {
+    pub(crate) fn column_name(&self, name: &str) -> Arc<str> {
+        self.columns
+            .iter()
+            .find(|column| column.name.as_ref() == name)
+            .map_or_else(|| Arc::from(name), |column| Arc::clone(&column.name))
+    }
+
     pub(crate) fn first_id(&self) -> MetricSeriesId {
         MetricSeriesId {
             table_id: self.table_id,
@@ -190,7 +204,10 @@ impl Block {
         put_u32(out, self.rows);
         put_u32(out, self.columns.len() as u32);
         for column in &self.columns {
-            put_string(out, &column.name);
+            if let Some(ordinal) = column.ordinal {
+                out.push(0);
+                put_u32(out, ordinal);
+            }
             column.payload.encode(out);
             put_u32(out, column.null_count);
             if let Some((min, max)) = &column.bounds {
@@ -204,7 +221,7 @@ impl Block {
     }
     fn decode(
         c: &mut Cursor<'_>,
-        names: &[String],
+        tags: &[Tag],
         payload_end: u64,
         previous_end: &mut u64,
     ) -> Result<Self> {
@@ -221,23 +238,30 @@ impl Block {
             "invalid series block bounds/count",
         )?;
         require(
-            count >= 2 && count <= names.len() && count <= c.remaining() / 48,
+            count >= 2 && count - 2 <= tags.len() && count <= c.remaining() / COLUMN_MIN_BYTES,
             "invalid series column count",
         )?;
         let mut columns = Vec::with_capacity(count);
-        let mut next_name = 0;
+        let mut next_ordinal = 0;
         for index in 0..count {
-            let name = c.string()?;
-            let position = names[next_name..]
-                .iter()
-                .position(|n| *n == name)
-                .map(|p| p + next_name)
-                .ok_or_else(|| invalid("unknown or unordered series column"))?;
-            require(
-                index >= 2 || position == index,
-                "missing required series column",
-            )?;
-            next_name = position + 1;
+            let (name, ordinal) = match index {
+                0 => (TSID_COLUMN.into(), None),
+                1 => (ROW_COUNT_COLUMN.into(), None),
+                _ => {
+                    if c.u8()? != 0 {
+                        return Err(unsupported("series column reference tag"));
+                    }
+                    let ordinal = c.u32()?;
+                    require(ordinal >= next_ordinal, "unordered series column ordinal")?;
+                    next_ordinal = ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("series column ordinal overflow"))?;
+                    let tag = tags
+                        .get(ordinal as usize)
+                        .ok_or_else(|| invalid("unknown series column ordinal"))?;
+                    (tag.name.clone(), Some(ordinal))
+                }
+            };
             let payload = PayloadReference::decode(c)?;
             payload.validate(*previous_end, payload_end, false)?;
             *previous_end = payload.end()?;
@@ -253,7 +277,7 @@ impl Block {
                 }
                 _ => return Err(unsupported("series statistics kind")),
             };
-            if name == TSID_COLUMN || name == ROW_COUNT_COLUMN {
+            if ordinal.is_none() {
                 require(
                     null_count == 0 && bounds.is_none(),
                     "invalid integer column statistics",
@@ -266,6 +290,7 @@ impl Block {
             }
             columns.push(Column {
                 name,
+                ordinal,
                 payload,
                 null_count,
                 bounds,
@@ -307,23 +332,22 @@ impl Page {
                     children.capacity() * std::mem::size_of::<PageReference>()
                 }
                 Self::Leaf(blocks) => {
-                    blocks.capacity() * std::mem::size_of::<Block>()
-                        + blocks
-                            .iter()
-                            .map(|block| {
-                                block.columns.capacity() * std::mem::size_of::<Column>()
-                                    + block
-                                        .columns
-                                        .iter()
-                                        .map(|column| {
-                                            column.name.capacity()
-                                                + column.bounds.as_ref().map_or(0, |(min, max)| {
-                                                    min.capacity() + max.capacity()
-                                                })
-                                        })
-                                        .sum::<usize>()
-                            })
-                            .sum::<usize>()
+                    let mut retained = blocks.capacity() * std::mem::size_of::<Block>();
+                    // A leaf can outlive its catalog in the cache. Count each shared
+                    // label allocation only once for this leaf.
+                    let mut labels = HashSet::new();
+                    for block in blocks {
+                        retained += block.columns.capacity() * std::mem::size_of::<Column>();
+                        for column in &block.columns {
+                            if column.ordinal.is_none_or(|ordinal| labels.insert(ordinal)) {
+                                retained += column.name.len() + 2 * std::mem::size_of::<usize>();
+                            }
+                            if let Some((min, max)) = &column.bounds {
+                                retained += min.capacity() + max.capacity();
+                            }
+                        }
+                    }
+                    retained
                 }
             }
     }
@@ -353,7 +377,7 @@ impl Page {
         reference: &PageReference,
         depth: u32,
         payload_end: u64,
-        names: &[String],
+        tags: &[Tag],
     ) -> Result<Self> {
         let mut c = Cursor::new(bytes);
         let kind = c.u32()?;
@@ -362,13 +386,13 @@ impl Page {
         let (page, first, last) = match (kind, depth) {
             (0, 1) => {
                 require(
-                    count <= c.remaining() / 28,
+                    count <= c.remaining() / BLOCK_MIN_BYTES,
                     "series block count exceeds page",
                 )?;
                 let mut blocks: Vec<Block> = Vec::new();
                 let mut end = HEADER_SIZE;
                 for _ in 0..count {
-                    let block = Block::decode(&mut c, names, payload_end, &mut end)?;
+                    let block = Block::decode(&mut c, tags, payload_end, &mut end)?;
                     if let Some(previous) = blocks.last() {
                         // Bounds are the coarse `(table_id, tsid)` prefix and stay
                         // conservative: two blocks may share one prefix when their exact
@@ -388,7 +412,7 @@ impl Page {
                 require(
                     bytes.len() <= PAGE_TARGET
                         && count <= ROOT_CAPACITY
-                        && count <= c.remaining() / 56,
+                        && count <= c.remaining() / PAGE_REFERENCE_BYTES,
                     "series root exceeds capacity",
                 )?;
                 let mut children: Vec<PageReference> = Vec::with_capacity(count);
@@ -438,57 +462,111 @@ pub(crate) fn validate_header(bytes: &[u8]) -> Result<()> {
     c.end()
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Trailer {
     pub(crate) root: PageReference,
+    pub(crate) generation: FileId,
+    pub(crate) part_id: u32,
     pub(crate) depth: u32,
     pub(crate) file_length: u64,
     pub(crate) payload_end: u64,
+    pub(crate) mapping_size: u64,
+    pub(crate) metadata_size: u64,
+    pub(crate) extension_size: u64,
 }
+
 impl Trailer {
+    pub(crate) fn empty_root() -> PageReference {
+        let zero = MetricSeriesId {
+            table_id: 0,
+            tsid: 0,
+        };
+        PageReference {
+            first: zero,
+            last: zero,
+            payload: PayloadReference {
+                offset: 0,
+                stored: 0,
+                decoded: 0,
+                encoding: 0,
+                compression: 0,
+            },
+        }
+    }
+
+    pub(crate) fn catalog_start(&self) -> Result<u64> {
+        self.file_length
+            .checked_sub(TRAILER_SIZE)
+            .and_then(|end| end.checked_sub(self.extension_size))
+            .and_then(|end| end.checked_sub(self.metadata_size))
+            .and_then(|end| end.checked_sub(self.mapping_size))
+            .filter(|start| *start >= HEADER_SIZE)
+            .ok_or_else(|| invalid("series catalog sections outside part"))
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(TRAILER_SIZE as usize);
         self.root.encode(&mut out);
+        out.extend(self.generation.as_bytes());
+        put_u32(&mut out, self.part_id);
         put_u32(&mut out, self.depth);
+        put_u32(&mut out, 0);
         put_u32(&mut out, VERSION);
         put_u64(&mut out, self.file_length);
         put_u64(&mut out, self.payload_end);
-        out.extend(MAGIC);
-        let checksum = codec::checksum(&out);
-        put_u64(&mut out, checksum);
+        put_u64(&mut out, self.mapping_size);
+        put_u64(&mut out, self.metadata_size);
+        put_u64(&mut out, self.extension_size);
+        out.extend(TRAILER_MAGIC);
         out
     }
+
     pub(crate) fn decode(bytes: &[u8], file_length: u64) -> Result<Self> {
-        require(
-            bytes.len() == TRAILER_SIZE as usize,
-            "truncated series trailer",
-        )?;
         let mut c = Cursor::new(bytes);
         let root = PageReference::decode(&mut c)?;
+        let generation = FileId::from_bytes(
+            c.take(16)?
+                .try_into()
+                .map_err(|_| invalid("invalid series UUID"))?,
+        );
+        let part_id = c.u32()?;
         let depth = c.u32()?;
-        let version = c.u32()?;
-        if !(1..=2).contains(&depth) || version != VERSION {
-            return Err(unsupported("series trailer version/depth"));
+        if depth > 2 || c.u32()? != 0 || c.u32()? != VERSION {
+            return Err(unsupported("series trailer flags, version or depth"));
         }
-        let length = c.u64()?;
-        let payload_end = c.u64()?;
-        require(c.take(8)? == MAGIC, "series trailer magic mismatch")?;
+        let trailer = Self {
+            root,
+            generation,
+            part_id,
+            depth,
+            file_length: c.u64()?,
+            payload_end: c.u64()?,
+            mapping_size: c.u64()?,
+            metadata_size: c.u64()?,
+            extension_size: c.u64()?,
+        };
+        require(c.take(8)? == TRAILER_MAGIC, "series trailer magic mismatch")?;
+        c.end()?;
         require(
-            length == file_length
-                && payload_end >= HEADER_SIZE
-                && file_length >= HEADER_SIZE + TRAILER_SIZE,
+            trailer.file_length == file_length && trailer.payload_end >= HEADER_SIZE,
             "invalid series file framing",
         )?;
-        root.payload
-            .validate(payload_end, file_length - TRAILER_SIZE, true)?;
-        require(
-            root.payload.end()? == file_length - TRAILER_SIZE,
-            "series root does not end at trailer",
-        )?;
-        Ok(Self {
-            root,
-            depth,
-            file_length,
-            payload_end,
-        })
+        let catalog_start = trailer.catalog_start()?;
+        if depth == 0 {
+            require(
+                root == Self::empty_root()
+                    && trailer.payload_end == HEADER_SIZE
+                    && catalog_start == HEADER_SIZE,
+                "invalid empty series root",
+            )?;
+        } else {
+            root.payload
+                .validate(trailer.payload_end, catalog_start, true)?;
+            require(
+                root.payload.end()? == catalog_start,
+                "series root does not end at catalog",
+            )?;
+        }
+        Ok(trailer)
     }
 }

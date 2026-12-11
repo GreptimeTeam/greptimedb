@@ -180,6 +180,26 @@ pub async fn test_simple_kv_range(kvbackend: &impl KvBackend) {
         let full_query = RangeRequest::new().with_range(vec![0], vec![0]);
         let response = kvbackend.range(full_query).await.unwrap();
         assert_eq!(response.kvs.len(), 4);
+
+        let empty_prefix = RangeRequest::new().with_prefix(b"".as_slice());
+        assert_eq!(kvbackend.range(empty_prefix).await.unwrap(), response);
+    }
+    {
+        // A prefix made entirely of 0xff bytes has no finite upper bound.
+        let prefixed_key = b"\xff\xffsuffix";
+        kvbackend
+            .put(
+                PutRequest::new()
+                    .with_key(prefixed_key.as_slice())
+                    .with_value("value"),
+            )
+            .await
+            .unwrap();
+        let prefix_query = RangeRequest::new().with_prefix(b"\xff\xff".as_slice());
+        let response = kvbackend.range(prefix_query).await.unwrap();
+        assert_eq!(response.kvs.len(), 1);
+        assert_eq!(response.kvs[0].key(), prefixed_key);
+        kvbackend.delete(prefixed_key, false).await.unwrap();
     }
     {
         let point_query = RangeRequest::new().with_range(b"key11".to_vec(), vec![]);
@@ -277,6 +297,46 @@ pub async fn test_kv_range_with_prefix(kv_backend: &impl KvBackend, prefix: Vec<
     assert_eq!(1, resp.kvs.len());
     assert_eq!(key, resp.kvs[0].key);
     assert_eq!(b"val1", resp.kvs[0].value());
+}
+
+#[cfg(all(test, any(feature = "pg_kvbackend", feature = "mysql_kvbackend")))]
+pub(crate) async fn test_kv_prefix_treats_wildcard_bytes_literally(kv_backend: &impl KvBackend) {
+    let prefix = b"source_%\\/";
+    let matching_key = b"source_%\\/value";
+    // Interpreting the prefix as LIKE syntax would also match this key.
+    let other_key = b"sourceX/value";
+    let upper_bound_key = b"source_%\\0";
+    for key in [matching_key.as_slice(), other_key, upper_bound_key] {
+        kv_backend
+            .put(PutRequest::new().with_key(key).with_value("value"))
+            .await
+            .unwrap();
+    }
+
+    let read = kv_backend
+        .range(RangeRequest::new().with_prefix(prefix.as_slice()))
+        .await
+        .unwrap();
+    assert_eq!(read.kvs.len(), 1);
+    assert_eq!(read.kvs[0].key(), matching_key);
+
+    let deleted = kv_backend
+        .delete_range(
+            DeleteRangeRequest::new()
+                .with_prefix(prefix.as_slice())
+                .with_prev_kv(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.deleted, 1);
+    assert_eq!(deleted.prev_kvs, read.kvs);
+    assert!(kv_backend.get(matching_key).await.unwrap().is_none());
+    for key in [other_key.as_slice(), upper_bound_key] {
+        assert!(
+            kv_backend.delete(key, true).await.unwrap().is_some(),
+            "prefix delete removed {key:?}"
+        );
+    }
 }
 
 pub async fn test_kv_range_2(kv_backend: &impl KvBackend) {

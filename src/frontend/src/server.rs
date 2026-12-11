@@ -144,6 +144,7 @@ where
                     self.instance.clone(),
                     Some(self.instance.clone()),
                     opts.prom_store.with_metric_engine,
+                    opts.prom_store.store_exemplars,
                     opts.prom_store.prom_validation_mode,
                     pending_rows_batcher,
                 )
@@ -464,6 +465,7 @@ where
                     instance.clone(),
                     Some(instance.clone()),
                     prom_store.with_metric_engine,
+                    prom_store.store_exemplars,
                     prom_store.prom_validation_mode,
                     pending_rows_batcher,
                 )
@@ -1072,7 +1074,7 @@ mod tests {
         );
     }
 
-    /// One frontend whose rollup cache holds exactly one chunk, with an HTTP listener
+    /// One frontend whose rollup cache holds exactly one span, with an HTTP listener
     /// that authenticates `greptime:greptime` when `secured` is set.
     async fn reset_endpoint_services(
         secured: bool,
@@ -1082,11 +1084,9 @@ mod tests {
         Arc<crate::promql_query_cache::PromqlRollupCache>,
     ) {
         use common_recordbatch::RecordBatches;
-        use datatypes::arrow::datatypes::Schema as ArrowSchema;
 
-        use crate::promql_query_cache::{
-            Insert, PlanSchema, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
-        };
+        use crate::promql_query_cache::Fill;
+        use crate::promql_query_cache::test_support::{identity, span};
 
         let options = FrontendOptions {
             http: HttpOptions {
@@ -1123,26 +1123,9 @@ mod tests {
             .promql_rollup_cache()
             .expect("enabling the cache installs one")
             .clone();
-        let key = TimeChunkKey::new(
-            QueryIdentity {
-                tenant: "greptime".to_string(),
-                catalog: "greptime".to_string(),
-                schema: "public".to_string(),
-                query: "rate(cpu[5m])".to_string(),
-                source_table: "cpu".to_string(),
-                table_id: 1024,
-                step_ms: 60_000,
-                lookback_ms: 300_000,
-                route: QueryRoute::Legacy,
-                output_schema: PlanSchema::of(&ArrowSchema::empty()),
-                alias: None,
-                read_preference: None,
-            },
-            TimeChunk::new(0, 300_000),
-        );
-        assert_eq!(
-            Insert::Stored,
-            cache.insert(&key, Arc::new(RecordBatches::empty()), Arc::default())
+        cache.publish(
+            &Arc::new(identity()),
+            Fill::new(span(0, 5), RecordBatches::empty()),
         );
         assert_eq!(1, cache.entry_count());
 

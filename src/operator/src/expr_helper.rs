@@ -27,10 +27,10 @@ use api::v1::{
     DropColumns, DropDefaults, ExpireAfter, FulltextBackend as PbFulltextBackend,
     JsonSettings as PbJsonSettings, JsonSkippingIndexOptions, JsonTypeHint as PbJsonTypeHint,
     ModifyColumnType, ModifyColumnTypes, RenameTable, SemanticType, SetDatabaseOptions,
-    SetDefaults, SetFulltext, SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetSkipping,
-    SetTableOptions, SkippingIndexType as PbSkippingIndexType, TableName, UnsetDatabaseOptions,
-    UnsetFulltext, UnsetIndex, UnsetIndexes, UnsetInverted, UnsetSkipping, UnsetTableOptions,
-    set_index, unset_index,
+    SetDefaults, SetFulltext, SetHll, SetIndex, SetIndexes, SetInverted, SetJsonSettings, SetKll,
+    SetMg, SetSkipping, SetTableOptions, SkippingIndexType as PbSkippingIndexType, TableName,
+    UnsetDatabaseOptions, UnsetFulltext, UnsetHll, UnsetIndex, UnsetIndexes, UnsetInverted,
+    UnsetKll, UnsetMg, UnsetSkipping, UnsetTableOptions, set_index, unset_index,
 };
 use common_catalog::consts::RELATIONAL_ENGINE;
 use common_datasource::object_store::{LocalFileAccess, RemoteStorageAccess};
@@ -546,6 +546,18 @@ pub fn expr_to_create(expr: &CreateTableExpr, quote_style: Option<char>) -> Resu
 
         // Handle column extensions (fulltext, inverted index, skipping index)
         let mut extensions = ColumnExtensions::default();
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.hll_options() {
+            extensions.hll_precision = Some(options.precision);
+        }
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.mg_options() {
+            extensions.mg_capacity = Some(options.capacity);
+        }
+        #[cfg(feature = "enterprise")]
+        if let Ok(Some(options)) = column_schema.kll_options() {
+            extensions.kll_capacity = Some(options.capacity);
+        }
 
         // Add fulltext index options if present
         if let Ok(Some(opt)) = column_schema.fulltext_options()
@@ -1198,6 +1210,33 @@ pub(crate) fn to_alter_table_expr(
                         false_positive_rate: options.false_positive_rate(),
                     })),
                 },
+                sql::statements::alter::SetIndexOperation::Hll {
+                    column_name,
+                    precision,
+                } => SetIndex {
+                    options: Some(set_index::Options::Hll(SetHll {
+                        column_name: column_name.value,
+                        precision: precision.into(),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Kll {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Kll(SetKll {
+                        column_name: column_name.value,
+                        capacity: capacity.into(),
+                    })),
+                },
+                sql::statements::alter::SetIndexOperation::Mg {
+                    column_name,
+                    capacity,
+                } => SetIndex {
+                    options: Some(set_index::Options::Mg(SetMg {
+                        column_name: column_name.value,
+                        capacity,
+                    })),
+                },
                 sql::statements::alter::SetIndexOperation::Inverted { column_name } => SetIndex {
                     options: Some(set_index::Options::Inverted(SetInverted {
                         column_name: column_name.value,
@@ -1233,6 +1272,21 @@ pub(crate) fn to_alter_table_expr(
                         })),
                     }
                 }
+                sql::statements::alter::UnsetIndexOperation::Hll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Hll(UnsetHll {
+                        column_name: column_name.value,
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Kll { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Kll(UnsetKll {
+                        column_name: column_name.value,
+                    })),
+                },
+                sql::statements::alter::UnsetIndexOperation::Mg { column_name } => UnsetIndex {
+                    options: Some(unset_index::Options::Mg(UnsetMg {
+                        column_name: column_name.value,
+                    })),
+                },
                 sql::statements::alter::UnsetIndexOperation::Inverted { column_name } => {
                     UnsetIndex {
                         options: Some(unset_index::Options::Inverted(UnsetInverted {
@@ -1258,7 +1312,7 @@ pub(crate) fn to_alter_table_expr(
                 drop_defaults: columns
                     .into_iter()
                     .map(|col| {
-                        let column_name = col.0.to_string();
+                        let column_name = col.0.value;
                         Ok(api::v1::DropDefault { column_name })
                     })
                     .collect::<Result<Vec<_>>>()?,
@@ -1268,7 +1322,7 @@ pub(crate) fn to_alter_table_expr(
             set_defaults: defaults
                 .into_iter()
                 .map(|col| {
-                    let column_name = col.column_name.to_string();
+                    let column_name = col.column_name.value;
                     let default_constraint = serde_json::to_string(&col.default_constraint)
                         .context(EncodeJsonSnafu)?
                         .into_bytes();
@@ -2144,6 +2198,94 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             modify_column_type.target_type
         );
         assert!(modify_column_type.target_type_extension.is_none());
+    }
+
+    #[test]
+    fn test_to_alter_modify_column_default_uses_identifier_value() {
+        use std::sync::Arc;
+
+        use datatypes::schema::SchemaBuilder;
+        use table::metadata::{TableMeta, TableMetaBuilder};
+
+        // `X`, plus a column whose stored name literally contains the quotes.
+        let column = |name: &str, default: Option<Value>| {
+            let column = ColumnSchema::new(name, ConcreteDataType::int32_datatype(), true);
+            match default {
+                Some(default) => column
+                    .with_default_constraint(Some(ColumnDefaultConstraint::Value(default)))
+                    .unwrap(),
+                None => column,
+            }
+        };
+        let make_meta = |x_default: Option<Value>, quoted_default: Option<Value>| -> TableMeta {
+            let schema = SchemaBuilder::try_from_columns(vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                column("X", x_default),
+                column("\"X\"", quoted_default),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+            TableMetaBuilder::empty()
+                .schema(Arc::new(schema))
+                .primary_key_indices(vec![])
+                .value_indices(vec![1, 2])
+                .engine("mito")
+                .next_column_id(3)
+                .build()
+                .unwrap()
+        };
+        let alter = |sql: &str, meta: &TableMeta| {
+            let stmt = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+            let Statement::AlterTable(alter_table) = stmt else {
+                unreachable!()
+            };
+            let expr = to_alter_table_expr(alter_table, &QueryContext::arc()).unwrap();
+            let request = common_grpc_expr::alter_expr_to_request(1, expr, Some(meta)).unwrap();
+            meta.builder_with_alter_kind("monitor", &request.alter_kind)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let default_of = |meta: &TableMeta, name: &str| {
+            meta.schema
+                .column_schema_by_name(name)
+                .unwrap()
+                .default_constraint()
+                .cloned()
+        };
+
+        let set = alter(
+            r#"ALTER TABLE monitor MODIFY COLUMN "X" SET DEFAULT 7"#,
+            &make_meta(None, None),
+        );
+        assert_eq!(
+            Some(ColumnDefaultConstraint::Value(Value::from(7i32))),
+            default_of(&set, "X")
+        );
+        assert_eq!(None, default_of(&set, "\"X\""));
+
+        let dropped = alter(
+            r#"ALTER TABLE monitor MODIFY COLUMN "X" DROP DEFAULT"#,
+            &make_meta(Some(Value::from(1i32)), Some(Value::from(2i32))),
+        );
+        assert_eq!(None, default_of(&dropped, "X"));
+        assert_eq!(
+            Some(ColumnDefaultConstraint::Value(Value::from(2i32))),
+            default_of(&dropped, "\"X\"")
+        );
     }
 
     #[test]

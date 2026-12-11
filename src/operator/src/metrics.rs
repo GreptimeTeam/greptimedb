@@ -39,17 +39,17 @@ lazy_static! {
     .unwrap();
     pub static ref DIST_MIRROR_ROW_COUNT: IntCounter = register_int_counter!(
         "greptime_table_operator_mirror_rows",
-        "table operator mirror rows"
+        "table operator timestamps sent in flow dirty-window notifications"
     )
     .unwrap();
     pub static ref DIST_MIRROR_PENDING_ROW_COUNT: IntGauge = register_int_gauge!(
         "greptime_table_operator_mirror_pending_rows",
-        "table operator mirror pending rows"
+        "table operator timestamps pending in flow dirty-window notifications"
     )
     .unwrap();
     pub static ref DIST_MIRROR_DROPPED_ROW_COUNT: IntCounter = register_int_counter!(
         "greptime_operator_dist_mirror_dropped_rows",
-        "table operator mirror rows dropped because the pending mirror row limit was exceeded"
+        "table operator notification timestamps dropped because the pending timestamp limit was exceeded"
     )
     .unwrap();
     pub static ref DIST_DELETE_ROW_COUNT: IntCounterVec = register_int_counter_vec!(

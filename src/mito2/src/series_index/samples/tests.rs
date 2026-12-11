@@ -239,16 +239,14 @@ impl ColumnarSamplesFormat {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
-    ) -> Result<Box<dyn FormatWriter>> {
+        file_id: FileId,
+    ) -> Result<Box<dyn FormatWriter<Output = (u64, NarthexSamplesMeta)>>> {
         Ok(Box::new(writer::SamplesWriter::new(
             self.clone(),
             metadata,
             store,
             prefix,
-            source_file_id,
-            generation,
+            file_id,
         )?))
     }
 
@@ -293,23 +291,17 @@ async fn build(
     batches: &[RecordBatch],
 ) -> FileHandle {
     let file_id = FileId::random();
-    let prefix = location::narthex_file_dir(REGION_DIR, file_id);
+    let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
     let mut writer = format
-        .writer(meta.clone(), store.clone(), &prefix, file_id, file_id)
+        .writer(meta.clone(), store.clone(), &prefix, file_id)
         .unwrap();
     for batch in batches {
         writer.write(batch).await.unwrap();
     }
-    let artifact = writer.finish().await.unwrap();
-    samples_handle(
-        RegionFileId::new(meta.region_id, file_id),
-        artifact
-            .objects
-            .iter()
-            .map(NarthexSamplePartMeta::try_from)
-            .collect::<Result<_>>()
-            .unwrap(),
-    )
+    let (file_size, samples) = writer.finish().await.unwrap();
+    let handle = samples_handle(RegionFileId::new(meta.region_id, file_id), samples.parts);
+    assert_eq!(file_size, handle.meta_ref().file_size);
+    handle
 }
 
 async fn upload_memory_part(
@@ -317,7 +309,7 @@ async fn upload_memory_part(
     region_id: RegionId,
     part: &super::bulk::NarthexBulkPart,
 ) -> FileHandle {
-    let prefix = location::narthex_file_dir(REGION_DIR, part.file_id());
+    let prefix = location::narthex_samples_dir(REGION_DIR, part.file_id());
     part.upload(store, &prefix, region_id, None).await.unwrap();
     samples_handle(
         RegionFileId::new(region_id, part.file_id()),
@@ -335,8 +327,11 @@ fn part_tail_size(bytes: &[u8]) -> usize {
 }
 
 fn encode_tail(manifest: &Manifest, part: u32, groups: &[Group]) -> Vec<u8> {
-    let mut descriptor = manifest.clone();
-    descriptor.files = vec![manifest.files[part as usize].clone()];
+    let descriptor = super::PartDescriptor {
+        file_id: manifest.file_id,
+        schema: &manifest.schema,
+        part: manifest.files[part as usize].clone(),
+    };
     metadata::encode_part_tail(groups, &serde_json::to_vec(&descriptor).unwrap())
 }
 
@@ -452,7 +447,7 @@ async fn cached_sample_tails_resolve_parts_in_the_current_directory() {
     let source = sample_part_path(&handle, 0);
     let other_dir = "other-region/";
     let target = location::narthex_part_path(
-        &location::narthex_file_dir(other_dir, handle.meta_ref().file_id),
+        &location::narthex_samples_dir(other_dir, handle.meta_ref().file_id),
         0,
         "samples",
     );
@@ -501,12 +496,12 @@ async fn cached_sample_tails_resolve_parts_in_the_current_directory() {
 }
 
 fn sample_part_path(handle: &FileHandle, part: u32) -> String {
-    let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
+    let prefix = location::narthex_samples_dir(REGION_DIR, handle.meta_ref().file_id);
     location::narthex_part_path(&prefix, part as usize, "samples")
 }
 
 async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
-    let prefix = location::narthex_file_dir(REGION_DIR, handle.meta_ref().file_id);
+    let prefix = location::narthex_samples_dir(REGION_DIR, handle.meta_ref().file_id);
     let mut result: Option<Manifest> = None;
     for (index, part) in sample_parts(handle).iter().enumerate() {
         let path = location::narthex_part_path(&prefix, index, "samples");
@@ -517,11 +512,16 @@ async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Manifest {
             .unwrap()
             .to_bytes();
         let (_, json) = metadata::decode_part_tail(&bytes).unwrap();
-        let mut descriptor: Manifest = serde_json::from_slice(json).unwrap();
+        let descriptor: super::PartDescriptor<super::SamplesSchema> =
+            serde_json::from_slice(json).unwrap();
         if let Some(result) = &mut result {
-            result.files.append(&mut descriptor.files);
+            result.files.push(descriptor.part);
         } else {
-            result = Some(descriptor);
+            result = Some(Manifest {
+                file_id: descriptor.file_id,
+                schema: descriptor.schema,
+                files: vec![descriptor.part],
+            });
         }
     }
     result.unwrap()
@@ -816,7 +816,7 @@ async fn shuffled_float_sst_and_bulk_round_trip() {
     blocks[1].columns[3].payload.decoded = 256;
     blocks[0].columns[3].payload.encoding = histogram::ENCODING;
     blocks[2].columns[3].payload.encoding = histogram::ENCODING;
-    manifest.fields[0].data_type = NATIVE_HISTOGRAM_TYPE.to_string();
+    manifest.schema.fields[0].data_type = NATIVE_HISTOGRAM_TYPE.to_string();
     let malformed = Page::Leaf(blocks).encode();
     assert!(
         Page::decode(
@@ -1066,11 +1066,8 @@ async fn lossless_round_trip_all_units_and_input_batches(#[values(false, true)] 
             no_columns.iter().map(|b| b.num_rows()).sum::<usize>(),
             rows.len()
         );
-        for object in handle.meta_ref().narthex_objects(REGION_DIR).unwrap() {
-            assert_eq!(
-                store.read(&object.path).await.unwrap().len() as u64,
-                object.file_size
-            );
+        for (path, size) in handle.meta_ref().narthex_objects(REGION_DIR).unwrap() {
+            assert_eq!(store.read(&path).await.unwrap().len() as u64, size);
         }
     }
 }
@@ -1423,10 +1420,9 @@ async fn out_of_order_series_are_refused() {
     let first = new_sparse_primary_key(&["a", "b"], &meta, 1, 1);
     let second = new_sparse_primary_key(&["a", "b"], &meta, 1, 2);
     let file_id = FileId::random();
-    let generation = FileId::random();
-    let prefix = format!("{}/samples/{generation}/", meta.region_id.as_u64());
+    let prefix = format!("{}/samples/{file_id}/", meta.region_id.as_u64());
     let mut writer = format
-        .writer(meta.clone(), store.clone(), &prefix, file_id, generation)
+        .writer(meta.clone(), store.clone(), &prefix, file_id)
         .unwrap();
     writer
         .write(&keyed_batch(
@@ -1445,16 +1441,10 @@ async fn out_of_order_series_are_refused() {
     assert!(error.contains("not sorted by primary key"), "{error}");
     writer.abort().await.unwrap();
     // Timestamps are still monotonic inside one exact series.
-    let generation = FileId::random();
-    let prefix = format!("{}/samples/{generation}/", meta.region_id.as_u64());
+    let file_id = FileId::random();
+    let prefix = format!("{}/samples/{file_id}/", meta.region_id.as_u64());
     let mut writer = format
-        .writer(
-            meta.clone(),
-            store.clone(),
-            &prefix,
-            FileId::random(),
-            generation,
-        )
+        .writer(meta.clone(), store.clone(), &prefix, file_id)
         .unwrap();
     writer
         .write(&keyed_batch(
@@ -1523,11 +1513,10 @@ async fn failed_writer_and_abort_remove_outputs() {
         ..Default::default()
     };
     for drop_writer in [false, true] {
-        let id = FileId::random();
-        let generation = FileId::random();
-        let prefix = format!("{}/samples/{generation}/", m.region_id.as_u64());
+        let file_id = FileId::random();
+        let prefix = format!("{}/samples/{file_id}/", m.region_id.as_u64());
         let mut writer = format
-            .writer(m.clone(), store.clone(), &prefix, id, generation)
+            .writer(m.clone(), store.clone(), &prefix, file_id)
             .unwrap();
         writer
             .write(&batch(
@@ -1566,11 +1555,7 @@ async fn failed_writer_and_abort_remove_outputs() {
         .await
         .unwrap();
     }
-    assert!(
-        format
-            .writer(m, store, "wrong", FileId::random(), FileId::random())
-            .is_err()
-    );
+    assert!(format.writer(m, store, "wrong", FileId::random()).is_err());
 }
 
 struct RecordingRead {
@@ -1709,11 +1694,7 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
     // Queue an independent download behind any part refill so we can observe the FIFO worker.
     use crate::cache::file_cache::{FileType, IndexKey};
     let disk = write_cache.file_cache();
-    let barrier_key = IndexKey::new(
-        handle.region_id(),
-        FileId::random(),
-        FileType::Samples(None),
-    );
+    let barrier_key = IndexKey::new(handle.region_id(), FileId::random(), FileType::Samples(0));
     let FileFormat::NarthexSamples(meta) = &handle.meta_ref().format else {
         unreachable!()
     };
@@ -1733,8 +1714,8 @@ async fn group_pruning_preserves_colliding_keys_and_skips_unselected_ranges(#[ca
     .unwrap();
     assert!(!disk.contains_key(&IndexKey::new(
         handle.region_id(),
-        manifest.generation,
-        FileType::Samples(Some(0))
+        manifest.file_id,
+        FileType::Samples(0)
     )));
 
     for change_tail_size in [false, true] {
@@ -1929,6 +1910,35 @@ async fn malformed_framing_and_payload_corruption() {
     let original = store.read(&path).await.unwrap().to_vec();
     let trailer = part_groups(&original).remove(0);
     let end = trailer.root.payload.end().unwrap() as usize;
+    let (_, json) = metadata::decode_part_tail(&original[end..]).unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(json).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/compatibility/manifest/narthex/samples-descriptor.json"
+    ))
+    .unwrap();
+    expected["file_id"] = serde_json::json!(handle.meta_ref().file_id);
+    assert_eq!(actual, expected);
+
+    for (field, replacement) in [
+        ("file_id", serde_json::json!(FileId::default())),
+        ("part_id", serde_json::json!(1)),
+    ] {
+        let mut bad = actual.clone();
+        if field == "part_id" {
+            bad["part"][field] = replacement;
+        } else {
+            bad[field] = replacement;
+        }
+        let tail = metadata::encode_part_tail(
+            std::slice::from_ref(&trailer),
+            &serde_json::to_vec(&bad).unwrap(),
+        );
+        let mut bytes = original[..end].to_vec();
+        bytes.extend(tail);
+        let bad_handle = rewrite_part(&store, handle.clone(), bytes).await;
+        assert!(format.reader(store.clone(), bad_handle).await.is_err());
+    }
+    store.write(&path, original.clone()).await.unwrap();
     for (encoding, compression) in [(99, 0), (1, 99)] {
         let mut bad = trailer.clone();
         bad.root.payload.encoding = encoding;
@@ -2119,17 +2129,14 @@ async fn wide_schema_byte_bound_and_unsupported_input() {
     let wrong = Arc::new(sst_region_metadata_with_encoding(
         PrimaryKeyEncoding::Sparse,
     ));
-    let id = FileId::random();
-    let generation = FileId::random();
-    let prefix = format!("{}/samples/{generation}/", m.region_id.as_u64());
+    let file_id = FileId::random();
+    let prefix = format!("{}/samples/{file_id}/", m.region_id.as_u64());
     assert!(
         format
-            .writer(wrong, store.clone(), &prefix, id, generation)
+            .writer(wrong, store.clone(), &prefix, file_id)
             .is_err()
     );
-    let mut writer = format
-        .writer(m.clone(), store, &prefix, id, generation)
-        .unwrap();
+    let mut writer = format.writer(m.clone(), store, &prefix, file_id).unwrap();
     let mut bad = (*m).clone();
     bad.column_metadatas
         .iter_mut()
@@ -2207,9 +2214,8 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
             }))
             .build()
             .unwrap();
-        let id = FileId::random();
-        let generation = FileId::random();
-        let prefix = format!("{}/samples/{generation}/", m.region_id.as_u64());
+        let file_id = FileId::random();
+        let prefix = format!("{}/samples/{file_id}/", m.region_id.as_u64());
         let target = store.clone().layer(layer);
         let batch = batch(
             &m,
@@ -2235,8 +2241,7 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
                 part.upload(&target, &prefix_for_write, region_id, None)
                     .await
             } else {
-                let mut writer =
-                    format.writer(metadata, target, &prefix_for_write, id, generation)?;
+                let mut writer = format.writer(metadata, target, &prefix_for_write, file_id)?;
                 writer.write(&batch).await?;
                 writer.finish().await.map(|_| ())
             }
@@ -2676,13 +2681,13 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
     let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, false)]).await;
     let manifest = manifest(&store, &handle).await;
     assert_eq!(1, manifest.files.len());
-    assert_eq!(4, manifest.files[0].num_blocks);
     // Every block must decode a compressed payload, or a decoder rebuilt per block would build
     // no context and the assertion below could not fail.
     let (_, _, page, _) = root_page(&store, &handle).await;
     let Page::Leaf(blocks) = page else {
         panic!("one leaf page holds every block");
     };
+    assert_eq!(4, blocks.len());
     assert!(blocks.iter().all(|block| {
         block
             .columns
@@ -3107,7 +3112,6 @@ async fn narthex_write_error_cleans_completed_parts_before_returning() {
             store.clone(),
             "narthex-error/",
             FileId::random(),
-            FileId::random(),
         )
         .unwrap();
     writer
@@ -3287,30 +3291,16 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
             ..Default::default()
         };
         let file_id = FileId::random();
-        let prefix = location::narthex_file_dir(REGION_DIR, file_id);
-        let mut writer = writer::SamplesWriter::new(
-            format.clone(),
-            m.clone(),
-            store.clone(),
-            &prefix,
-            file_id,
-            file_id,
-        )
-        .unwrap();
+        let prefix = location::narthex_samples_dir(REGION_DIR, file_id);
+        let mut writer =
+            writer::SamplesWriter::new(format.clone(), m.clone(), store.clone(), &prefix, file_id)
+                .unwrap();
         // The first attempt crosses the series boundary and exceeds the cap.
         // Each individual row fits, so nothing should be lost during retry.
         writer.set_ipc_sample_bytes_limit(256 * 1024);
         writer.write(&input).await.unwrap();
-        let artifact = Box::new(writer).finish().await.unwrap();
-        let handle = samples_handle(
-            RegionFileId::new(m.region_id, file_id),
-            artifact
-                .objects
-                .iter()
-                .map(NarthexSamplePartMeta::try_from)
-                .collect::<Result<_>>()
-                .unwrap(),
-        );
+        let (_, samples) = Box::new(writer).finish().await.unwrap();
+        let handle = samples_handle(RegionFileId::new(m.region_id, file_id), samples.parts);
         let bytes = store
             .read(&sample_part_path(&handle, 0))
             .await
@@ -3395,7 +3385,7 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
     assert_eq!(&values, &decoded);
 
     let mut stored = manifest(&store, &handle).await;
-    stored.fields[0].data_type = FLOAT64_TYPE.to_string();
+    stored.schema.fields[0].data_type = FLOAT64_TYPE.to_string();
     let bytes = store
         .read(&sample_part_path(&handle, 0))
         .await

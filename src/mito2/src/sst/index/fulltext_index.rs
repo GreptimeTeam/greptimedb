@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use datatypes::schema::{FulltextAnalyzer, FulltextOptions};
+use index::fulltext_index::{Analyzer, Config};
+
 pub(crate) mod applier;
 pub(crate) mod creator;
 
@@ -26,3 +29,13 @@ pub(crate) const FULLTEXT_BLOOM_VERSION: u8 = 2;
 /// Bloom blobs from older versions. Their tokens don't follow `matches_term` boundaries,
 /// so queries never probe them; they are kept only for index metadata listing.
 pub(crate) const INDEX_BLOB_TYPE_BLOOM_V1: &str = "greptime-fulltext-index-bloom";
+
+fn fulltext_config(options: &FulltextOptions) -> Config {
+    Config {
+        analyzer: match options.analyzer {
+            FulltextAnalyzer::English => Analyzer::English,
+            FulltextAnalyzer::Chinese => Analyzer::Chinese,
+        },
+        case_sensitive: options.case_sensitive,
+    }
+}

@@ -600,6 +600,19 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_FILES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_files_total",
+        "L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_ROWS: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_rows_total",
+        "Rows in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_L0_INPUT_BYTES: IntCounter = register_int_counter!(
+        "greptime_mito_remote_compaction_l0_input_bytes_total",
+        "Bytes in L0 files removed by successfully applied remote compaction edits, including expired files"
+    ).unwrap();
+
     /// Counter for compaction input file size.
     pub static ref COMPACTION_INPUT_BYTES: Counter = register_counter!(
         "greptime_mito_compaction_input_bytes",

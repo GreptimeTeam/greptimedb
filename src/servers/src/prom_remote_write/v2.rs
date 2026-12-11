@@ -126,6 +126,8 @@ pub(crate) struct RemoteWriteV2WriteRequests {
     pub histogram_count: u64,
     pub exemplars: crate::exemplar::ExemplarRequests,
     pub exemplar_count: u64,
+    /// Exemplars intentionally discarded because storage is disabled and acknowledged on HTTP success.
+    pub discarded_exemplars: u64,
     /// Per-table semantic metadata from the series' inline `Metadata`, folded
     /// into table options at auto-create time.
     pub semantic_index: SemanticIndexes,
@@ -195,13 +197,22 @@ impl<'a> ConversionBudget<'a> {
 pub(crate) async fn decode_remote_write_v2(
     is_zstd: bool,
     body: Bytes,
+    store_exemplars: bool,
     limiter: &ServerMemoryLimiter,
     body_reserved_bytes: u64,
 ) -> Result<RemoteWriteV2WriteRequests> {
     let mut requested_bytes = 0;
     let decode = async {
         loop {
-            match decode_remote_write_v2_once(is_zstd, &body, limiter, body_reserved_bytes).await {
+            match decode_remote_write_v2_once(
+                is_zstd,
+                &body,
+                store_exemplars,
+                limiter,
+                body_reserved_bytes,
+            )
+            .await
+            {
                 Err(error::Error::MemoryLimitExceeded {
                     source:
                         common_memory_manager::Error::MemoryLimitExceeded {
@@ -244,6 +255,7 @@ pub(crate) async fn decode_remote_write_v2(
 async fn decode_remote_write_v2_once(
     is_zstd: bool,
     body: &[u8],
+    store_exemplars: bool,
     limiter: &ServerMemoryLimiter,
     body_reserved_bytes: u64,
 ) -> Result<RemoteWriteV2WriteRequests> {
@@ -256,7 +268,8 @@ async fn decode_remote_write_v2_once(
     let buf = decompress_remote_write_body(is_zstd, body, limiter, body_reserved_bytes).await?;
     let mut scratch = ConversionBudget::new(limiter, buf.reserved_bytes())?;
     scratch.reserve(Some(
-        conversion_scratch_bytes(&buf).context(error::DecodePromRemoteRequestSnafu)?,
+        conversion_scratch_bytes(&buf, store_exemplars)
+            .context(error::DecodePromRemoteRequestSnafu)?,
     ))?;
     let budget = ConversionBudget::new(
         limiter,
@@ -268,11 +281,14 @@ async fn decode_remote_write_v2_once(
     let _convert_timer = crate::metrics::METRIC_HTTP_PROM_STORE_CODEC_ELAPSED
         .with_label_values(&["convert", REMOTE_WRITE_V2_VERSION])
         .start_timer();
-    convert_remote_write_v2(request, budget)
+    convert_remote_write_v2(request, store_exemplars, budget)
 }
 
 /// Bounds borrowed-vector capacity and protobuf scratch without charging symbol contents or samples.
-fn conversion_scratch_bytes(mut buf: &[u8]) -> std::result::Result<usize, DecodeError> {
+fn conversion_scratch_bytes(
+    mut buf: &[u8],
+    store_exemplars: bool,
+) -> std::result::Result<usize, DecodeError> {
     // A one-byte varint can become an i64; Vec growth can double its capacity.
     const PROTOBUF_SCRATCH_EXPANSION: usize = 2 * std::mem::size_of::<i64>();
     // Cover the minimum capacities of the two borrowed vectors.
@@ -291,16 +307,12 @@ fn conversion_scratch_bytes(mut buf: &[u8]) -> std::result::Result<usize, Decode
                         skip_field(wire_type, tag, &mut series, DecodeContext::default())?;
                         if matches!(
                             tag,
-                            TIME_SERIES_LABELS_REFS_TAG
-                                | TIME_SERIES_HISTOGRAMS_TAG
-                                | TIME_SERIES_EXEMPLARS_TAG
-                        ) {
-                            bytes = bytes.and_then(|n| {
-                                n.checked_add(
-                                    (before - series.len())
-                                        .checked_mul(PROTOBUF_SCRATCH_EXPANSION)?,
-                                )
-                            });
+                            TIME_SERIES_LABELS_REFS_TAG | TIME_SERIES_HISTOGRAMS_TAG
+                        ) || (store_exemplars && tag == TIME_SERIES_EXEMPLARS_TAG)
+                        {
+                            let expansion =
+                                (before - series.len()).checked_mul(PROTOBUF_SCRATCH_EXPANSION);
+                            bytes = bytes.and_then(|n| n.checked_add(expansion?));
                         }
                     }
                 }
@@ -313,6 +325,7 @@ fn conversion_scratch_bytes(mut buf: &[u8]) -> std::result::Result<usize, Decode
 
 fn convert_remote_write_v2(
     request: BorrowedRequest<'_>,
+    store_exemplars: bool,
     mut budget: ConversionBudget<'_>,
 ) -> Result<RemoteWriteV2WriteRequests> {
     ensure!(
@@ -328,6 +341,7 @@ fn convert_remote_write_v2(
     let mut sample_count_total = 0;
     let mut histogram_count_total = 0;
     let mut exemplar_count_total = 0;
+    let mut dropped_exemplars = 0;
     let mut exemplars = crate::exemplar::ExemplarRequests::new();
     let mut labels_refs = Vec::new();
     let mut metadata = Metadata::default();
@@ -337,14 +351,15 @@ fn convert_remote_write_v2(
     for series in request.timeseries {
         let counts = scan_series(series, &mut labels_refs, &mut metadata)
             .context(error::DecodePromRemoteRequestSnafu)?;
-        budget.reserve(
-            counts
-                .exemplars
-                .checked_mul(2 * std::mem::size_of::<Exemplar>()),
-        )?;
+        let retained_exemplars = if store_exemplars {
+            counts.exemplars
+        } else {
+            dropped_exemplars = checked_total(dropped_exemplars, counts.exemplars, "exemplar")?;
+            0
+        };
+        budget.reserve(retained_exemplars.checked_mul(2 * std::mem::size_of::<Exemplar>()))?;
 
-        if counts.samples == 0 && counts.histograms == 0 && counts.exemplars == 0 {
-            decode_series_leaves(series, None, Vec::new(), 0, &mut scratch)?;
+        if counts.samples == 0 && counts.histograms == 0 && retained_exemplars == 0 {
             continue;
         }
 
@@ -358,7 +373,7 @@ fn convert_remote_write_v2(
         }))?;
         let (prom_ctx, table_name, tags) =
             resolve_series_labels(&request.symbols, &labels_refs, &mut label_names)?;
-        let inherited = if counts.exemplars > 0 {
+        let inherited = if retained_exemplars > 0 {
             crate::exemplar::labels(
                 tags.iter()
                     .map(|(key, value)| ((*key).to_string(), value.clone())),
@@ -443,8 +458,8 @@ fn convert_remote_write_v2(
                 .checked_add(if existing.is_none() { 8192 } else { 0 })?;
             let histograms = if counts.histograms > 0 {
                 // A one-byte bucket delta expands into a Value plus decoding scratch.
-                series
-                    .len()
+                counts
+                    .histogram_bytes
                     .checked_mul(2 * std::mem::size_of::<Value>() + 32)?
                     .checked_add(
                         counts
@@ -486,7 +501,14 @@ fn convert_remote_write_v2(
             (None, 0)
         };
 
-        decode_series_leaves(series, writer, tags, row_count, &mut scratch)?;
+        decode_series_leaves(
+            series,
+            writer,
+            tags,
+            row_count,
+            store_exemplars,
+            &mut scratch,
+        )?;
         if !scratch.exemplars.is_empty() {
             let inherited = Arc::new(inherited);
             let exemplar_metric: Arc<str> = exemplar_metric.into();
@@ -543,9 +565,7 @@ fn convert_remote_write_v2(
                 let observation = match observation {
                     Ok(observation) => observation,
                     Err(_) => {
-                        crate::metrics::EXEMPLARS_DROPPED_TOTAL
-                            .with_label_values(&["prometheus_v2"])
-                            .inc();
+                        dropped_exemplars = checked_total(dropped_exemplars, 1, "exemplar")?;
                         continue;
                     }
                 };
@@ -565,12 +585,23 @@ fn convert_remote_write_v2(
         exemplars.values().map(Vec::as_slice),
     ))?;
 
+    if dropped_exemplars > 0 {
+        crate::metrics::EXEMPLARS_DROPPED_TOTAL
+            .with_label_values(&["prometheus_v2"])
+            .inc_by(dropped_exemplars);
+    }
+
     Ok(RemoteWriteV2WriteRequests {
         samples: into_context_req(sample_tables),
         histograms: into_context_req(histogram_tables),
         sample_count: sample_count_total,
         histogram_count: histogram_count_total,
         exemplar_count: exemplar_count_total,
+        discarded_exemplars: if store_exemplars {
+            0
+        } else {
+            dropped_exemplars
+        },
         exemplars,
         semantic_index,
         memory_guard: Arc::new(budget.guard),
@@ -647,6 +678,7 @@ struct SeriesCounts {
     exemplars: usize,
     samples: usize,
     histograms: usize,
+    histogram_bytes: usize,
 }
 
 fn scan_series(
@@ -678,13 +710,20 @@ fn scan_series(
                 })?;
             }
             TIME_SERIES_HISTOGRAMS_TAG => {
-                take_length_delimited(wire_type, &mut buf).map_err(|mut error| {
-                    error.push("TimeSeries", "histograms");
-                    error
-                })?;
+                let histogram =
+                    take_length_delimited(wire_type, &mut buf).map_err(|mut error| {
+                        error.push("TimeSeries", "histograms");
+                        error
+                    })?;
                 counts.histograms = counts.histograms.checked_add(1).ok_or_else(|| {
                     DecodeError::new("remote write v2 histogram count overflows usize")
                 })?;
+                counts.histogram_bytes = counts
+                    .histogram_bytes
+                    .checked_add(histogram.len())
+                    .ok_or_else(|| {
+                        DecodeError::new("remote write v2 histogram byte count overflows usize")
+                    })?;
             }
             TIME_SERIES_EXEMPLARS_TAG => {
                 take_length_delimited(wire_type, &mut buf)?;
@@ -726,6 +765,7 @@ fn decode_series_leaves(
     mut writer: Option<SeriesWriter<'_>>,
     mut tags: PromTags<'_>,
     mut rows_remaining: usize,
+    store_exemplars: bool,
     scratch: &mut LeafScratch,
 ) -> Result<()> {
     let mut sample_row_template = None;
@@ -863,6 +903,14 @@ fn decode_series_leaves(
                         table_data.add_row(row);
                     }
                 }
+            }
+            TIME_SERIES_EXEMPLARS_TAG if !store_exemplars => {
+                take_length_delimited(wire_type, &mut buf)
+                    .map_err(|mut error| {
+                        error.push("TimeSeries", "exemplars");
+                        error
+                    })
+                    .context(error::DecodePromRemoteRequestSnafu)?;
             }
             TIME_SERIES_EXEMPLARS_TAG => {
                 scratch.exemplar.clear();
@@ -1157,6 +1205,7 @@ pub mod test_util {
             .block_on(super::decode_remote_write_v2(
                 is_zstd,
                 body,
+                false,
                 &ServerMemoryLimiter::default(),
                 0,
             ))?;
@@ -1174,12 +1223,13 @@ pub mod test_util {
         let limiter = ServerMemoryLimiter::default();
         let mut scratch = super::ConversionBudget::new(&limiter, 0)?;
         scratch.reserve(Some(
-            super::conversion_scratch_bytes(body).context(error::DecodePromRemoteRequestSnafu)?,
+            super::conversion_scratch_bytes(body, false)
+                .context(error::DecodePromRemoteRequestSnafu)?,
         ))?;
         let budget = super::ConversionBudget::new(&limiter, scratch.guard.granted_bytes())?;
         let request =
             super::BorrowedRequest::decode(body).context(error::DecodePromRemoteRequestSnafu)?;
-        let requests = super::convert_remote_write_v2(request, budget)?;
+        let requests = super::convert_remote_write_v2(request, false, budget)?;
         Ok((
             requests.samples.all_req().collect(),
             requests.histograms.all_req().collect(),
@@ -1427,21 +1477,45 @@ mod tests {
 
     #[test]
     fn test_fused_decoder_rejects_malformed_ignored_messages() {
-        for tag in [4, 5] {
-            let mut series = series_wire(&[1, 2], 2, &Sample::default().encode_to_vec());
-            series.extend(encoded_message_field(tag, &[0x08]));
+        for tag in [
+            TIME_SERIES_SAMPLES_TAG,
+            TIME_SERIES_HISTOGRAMS_TAG,
+            TIME_SERIES_METADATA_TAG,
+        ] {
+            let series = series_wire(&[1, 2], tag, &[0x08]);
             let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[series]);
+            for store_exemplars in [false, true] {
+                assert!(matches!(
+                    decode_wire_with_exemplars(&wire, store_exemplars),
+                    Err(error::Error::DecodePromRemoteRequest { .. })
+                ));
+            }
+        }
 
-            let error = decode_wire_error(&wire, "malformed ignored message");
+        for with_sample in [false, true] {
+            let mut series = series_wire(&[1, 2], TIME_SERIES_EXEMPLARS_TAG, &[0x08]);
+            if with_sample {
+                series.extend(encoded_message_field(TIME_SERIES_SAMPLES_TAG, &[]));
+            }
+            let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[series]);
             assert!(matches!(
-                error,
-                error::Error::DecodePromRemoteRequest { .. }
+                decode_wire(&wire),
+                Err(error::Error::DecodePromRemoteRequest { .. })
             ));
+            let decoded = decode_wire_with_exemplars(&wire, false).unwrap();
+            assert_eq!(decoded.sample_count, u64::from(with_sample));
+            assert_eq!(decoded.discarded_exemplars, 1);
         }
     }
 
     #[test]
     fn test_fused_decoder_rejects_invalid_exemplar_symbol_refs() {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_fused_decoder_rejects_invalid_exemplar_symbol_refs",
+        ) {
+            return;
+        }
         let request = Request {
             symbols: vec![
                 String::new(),
@@ -1460,6 +1534,34 @@ mod tests {
         };
 
         assert!(decode_test_request(request).is_err());
+
+        // Even-length out-of-range exemplar label references exercise symbol lookup:
+        // rejected when storage is enabled, skipped and counted when storage is disabled.
+        let out_of_range_pair = Request {
+            symbols: vec![
+                String::new(),
+                METRIC_NAME_LABEL.to_string(),
+                "metric".to_string(),
+            ],
+            timeseries: vec![TimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![Sample::default()],
+                exemplars: vec![Exemplar {
+                    labels_refs: vec![1, 99],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(decode_test_request_with_exemplars(out_of_range_pair.clone(), true).is_err());
+
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let before = dropped.get();
+        let decoded = decode_test_request_with_exemplars(out_of_range_pair, false).unwrap();
+        assert_eq!(decoded.sample_count, 1);
+        assert_eq!(decoded.exemplar_count, 0);
+        assert!(decoded.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, 1);
     }
 
     #[test]
@@ -1513,6 +1615,7 @@ mod tests {
                 assert_eq!(converted.sample_count, 1);
                 let expected = if retain_valid { 2 } else { 0 };
                 assert_eq!(converted.exemplar_count, expected);
+                assert_eq!(converted.discarded_exemplars, 0);
                 assert_eq!(
                     converted.exemplars.values().map(Vec::len).sum::<usize>(),
                     expected as usize
@@ -1753,7 +1856,7 @@ mod tests {
         let limiter = ServerMemoryLimiter::new(8 * 1024 * 1024, OnExhaustedPolicy::Fail);
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        let error = match decode_remote_write_v2(false, body, &limiter, 0).await {
+        let error = match decode_remote_write_v2(false, body, false, &limiter, 0).await {
             Ok(_) => panic!("interned labels must not expand past the quota"),
             Err(error) => error,
         };
@@ -1763,7 +1866,7 @@ mod tests {
         request.timeseries[0].samples.truncate(1);
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        let decoded = decode_remote_write_v2(false, body, &limiter, 0)
+        let decoded = decode_remote_write_v2(false, body, false, &limiter, 0)
             .await
             .unwrap();
         assert!(limiter.used_bytes() >= label.len() as u64);
@@ -1781,6 +1884,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_exemplar_conversion_reserves_repeated_labels() {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_exemplar_conversion_reserves_repeated_labels",
+        ) {
+            return;
+        }
         let limiter = ServerMemoryLimiter::new(128 * 1024, OnExhaustedPolicy::Fail);
         let label = "x".repeat(4096);
         let mut request =
@@ -1790,15 +1899,27 @@ mod tests {
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
         assert!(matches!(
-            decode_remote_write_v2(false, body, &limiter, 0).await,
+            decode_remote_write_v2(false, body.clone(), true, &limiter, 0).await,
             Err(error::Error::MemoryLimitExceeded { .. })
         ));
+        assert_eq!(limiter.used_bytes(), 0);
+
+        // With exemplar storage disabled, the same payload fits within quota and counts dropped exemplars.
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let before = dropped.get();
+        let skipped = decode_remote_write_v2(false, body, false, &limiter, 0)
+            .await
+            .unwrap();
+        assert_eq!(skipped.exemplar_count, 0);
+        assert!(skipped.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, 128);
+        drop(skipped);
         assert_eq!(limiter.used_bytes(), 0);
 
         request.timeseries[0].exemplars.truncate(1);
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        let decoded = decode_remote_write_v2(false, body, &limiter, 0)
+        let decoded = decode_remote_write_v2(false, body, true, &limiter, 0)
             .await
             .unwrap();
         assert_eq!(decoded.exemplar_count, 1);
@@ -1814,12 +1935,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_histogram_with_many_discarded_exemplars_excludes_exemplar_wire_bytes_from_quota()
+    {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_histogram_with_many_discarded_exemplars_excludes_exemplar_wire_bytes_from_quota",
+        ) {
+            return;
+        }
+        let label = "x".repeat(512);
+        let exemplar_count = 256usize;
+        let mut request =
+            request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), ("host", &label)]);
+        let trace_key = push_test_symbol(&mut request.symbols, "trace_id");
+        let trace_val = push_test_symbol(&mut request.symbols, &"a".repeat(32));
+        request.timeseries[0].samples.clear();
+        request.timeseries[0].histograms = vec![Histogram {
+            count: Some(Count::CountInt(1)),
+            zero_count: Some(ZeroCount::ZeroCountInt(1)),
+            sum: 1.0,
+            timestamp: 1000,
+            ..Default::default()
+        }];
+        let scratch_without_exemplars =
+            conversion_scratch_bytes(&request.encode_to_vec(), false).unwrap();
+        request.timeseries[0].exemplars = (0..exemplar_count)
+            .map(|i| Exemplar {
+                labels_refs: vec![trace_key, trace_val],
+                value: i as f64,
+                timestamp: 1000 + i as i64,
+            })
+            .collect();
+
+        let wire = request.encode_to_vec();
+        let borrowed = BorrowedRequest::decode(&wire).unwrap();
+        let series_len = borrowed.timeseries[0].len();
+        let old_whole_series_estimate = series_len * (2 * std::mem::size_of::<Value>() + 32);
+        let scratch = conversion_scratch_bytes(&wire, false).unwrap();
+        assert_eq!(scratch, scratch_without_exemplars);
+        // High enough for decompressed body, decoder scratch, and histogram row,
+        // but strictly below the legacy whole-series histogram estimate.
+        let quota = (wire.len() + scratch + 16 * 1024) as u64;
+        assert!(
+            quota < old_whole_series_estimate as u64,
+            "quota ({quota}) must be below whole-series estimate ({old_whole_series_estimate})"
+        );
+
+        let limiter = ServerMemoryLimiter::new(quota, OnExhaustedPolicy::Fail);
+        let body = Bytes::from(crate::prom_store::snappy_compress(&wire).unwrap());
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["prometheus_v2"]);
+        let before = dropped.get();
+        let decoded = decode_remote_write_v2(false, body.clone(), false, &limiter, 0)
+            .await
+            .unwrap();
+        assert_eq!(decoded.histogram_count, 1);
+        assert_eq!(decoded.exemplar_count, 0);
+        assert!(decoded.exemplars.is_empty());
+        assert_eq!(dropped.get() - before, exemplar_count as u64);
+        drop(decoded);
+        assert_eq!(limiter.used_bytes(), 0);
+
+        // Retaining exemplars on the same payload and quota exceeds the memory limit.
+        assert!(matches!(
+            decode_remote_write_v2(false, body, true, &limiter, 0).await,
+            Err(error::Error::MemoryLimitExceeded { .. })
+        ));
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test]
     async fn test_large_symbols_do_not_reserve_body_multiples_or_retain_scratch() {
         let limiter = ServerMemoryLimiter::new(64 * 1024 * 1024, OnExhaustedPolicy::Fail);
         let mut request = request_with_sample(vec![(METRIC_NAME_LABEL, "metric")]);
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        let decoded = decode_remote_write_v2(false, body, &limiter, 0)
+        let decoded = decode_remote_write_v2(false, body, false, &limiter, 0)
             .await
             .unwrap();
         let row_bytes = limiter.used_bytes();
@@ -1836,7 +2026,7 @@ mod tests {
         });
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        let decoded = decode_remote_write_v2(false, body, &limiter, 0)
+        let decoded = decode_remote_write_v2(false, body, false, &limiter, 0)
             .await
             .unwrap();
         assert_eq!(decoded.sample_count, 1);
@@ -1854,7 +2044,7 @@ mod tests {
         let mut request = request_with_sample(vec![(METRIC_NAME_LABEL, "metric")]);
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        let error = decode_remote_write_v2(false, body, &limiter, 0)
+        let error = decode_remote_write_v2(false, body, false, &limiter, 0)
             .await
             .err()
             .unwrap();
@@ -1867,7 +2057,7 @@ mod tests {
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
         let started = tokio::time::Instant::now();
-        let error = decode_remote_write_v2(false, body, &limiter, 0)
+        let error = decode_remote_write_v2(false, body, false, &limiter, 0)
             .await
             .err()
             .unwrap();
@@ -1910,7 +2100,8 @@ mod tests {
         let limiter = ServerMemoryLimiter::default();
         let budget = ConversionBudget::new(&limiter, 0).unwrap();
         let decoded =
-            convert_remote_write_v2(BorrowedRequest::decode(&body).unwrap(), budget).unwrap();
+            convert_remote_write_v2(BorrowedRequest::decode(&body).unwrap(), false, budget)
+                .unwrap();
         let minimum = 200 * 202 * std::mem::size_of::<Value>();
         assert!(limiter.used_bytes() >= minimum as u64);
         let rows = decoded.samples.all_req().next().unwrap().rows.unwrap();
@@ -1924,7 +2115,10 @@ mod tests {
             common_memory_manager::OnExhaustedPolicy::Fail,
         );
         let budget = ConversionBudget::new(&limiter, 0).unwrap();
-        assert!(convert_remote_write_v2(BorrowedRequest::decode(&body).unwrap(), budget).is_err());
+        assert!(
+            convert_remote_write_v2(BorrowedRequest::decode(&body).unwrap(), false, budget)
+                .is_err()
+        );
         assert_eq!(limiter.used_bytes(), 0);
     }
 
@@ -2655,13 +2849,28 @@ mod tests {
     }
 
     fn decode_wire(wire: &[u8]) -> Result<RemoteWriteV2WriteRequests> {
+        decode_wire_with_exemplars(wire, true)
+    }
+
+    fn decode_wire_with_exemplars(
+        wire: &[u8],
+        store_exemplars: bool,
+    ) -> Result<RemoteWriteV2WriteRequests> {
         let body = Bytes::from(crate::prom_store::snappy_compress(wire).unwrap());
-        decode_v2_on_test_runtime(false, body)
+        decode_v2_on_test_runtime_with_exemplars(false, body, store_exemplars)
     }
 
     /// Runs the async (charged) v2 decoder on a throwaway runtime so plain
     /// `#[test]` callers can stay synchronous.
     fn decode_v2_on_test_runtime(is_zstd: bool, body: Bytes) -> Result<RemoteWriteV2WriteRequests> {
+        decode_v2_on_test_runtime_with_exemplars(is_zstd, body, true)
+    }
+
+    fn decode_v2_on_test_runtime_with_exemplars(
+        is_zstd: bool,
+        body: Bytes,
+        store_exemplars: bool,
+    ) -> Result<RemoteWriteV2WriteRequests> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2669,6 +2878,7 @@ mod tests {
             .block_on(decode_remote_write_v2(
                 is_zstd,
                 body,
+                store_exemplars,
                 &ServerMemoryLimiter::default(),
                 0,
             ))
@@ -2744,9 +2954,16 @@ mod tests {
     }
 
     fn decode_test_request(request: Request) -> Result<RemoteWriteV2WriteRequests> {
+        decode_test_request_with_exemplars(request, true)
+    }
+
+    fn decode_test_request_with_exemplars(
+        request: Request,
+        store_exemplars: bool,
+    ) -> Result<RemoteWriteV2WriteRequests> {
         let body =
             Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
-        decode_v2_on_test_runtime(false, body)
+        decode_v2_on_test_runtime_with_exemplars(false, body, store_exemplars)
     }
 
     fn assert_invalid(name: &str, request: Request, expected: &str) {
