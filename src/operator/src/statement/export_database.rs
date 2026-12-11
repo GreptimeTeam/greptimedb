@@ -281,7 +281,6 @@ impl StatementExecutor {
         })
         .await;
         if let Some(packed) = packed {
-            let mut packed = packed.lock().await;
             let result = match rows {
                 Ok(rows) => packed
                     .finish(cancellation)
