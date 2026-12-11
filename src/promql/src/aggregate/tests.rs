@@ -3447,12 +3447,48 @@ fn a_single_histogram_keeps_its_negative_zero_sum() {
         let GridSample::Histogram(histogram) = sample() else {
             unreachable!("a histogram sample")
         };
-        let partial = HistogramAccumulator::from_sample(&histogram);
+        let partial = HistogramAccumulator::from_sample(&histogram).unwrap();
         let StatePayload::Histogram(payload) = partial.payload(op).unwrap() else {
             unreachable!("a histogram payload")
         };
         let merged = accumulated_answer(op, &[&payload]).expect("an answer");
         assert_eq!(merged.sum.to_bits(), (-0.0f64).to_bits(), "{op:?} merged");
+    }
+}
+
+/// A single sample whose exponential schema has no bucket bounds is refused, although no add runs
+/// on it: the fold that seeds a `Complete` answer and the one that seeds a `Partial` state both
+/// run the layout check the add would have run.
+#[test]
+fn a_single_histogram_with_an_undefined_schema_is_refused() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    for undefined_schema in [-5, 9] {
+        let sample = || {
+            histogram_sample(
+                undefined_schema,
+                &[(0, 1.0)],
+                &[],
+                1.0,
+                1.0,
+                CounterResetHint::Unknown,
+            )
+        };
+        for op in [AggregateOp::Sum, AggregateOp::Avg] {
+            let input = [histogram_series(&schema, "a", vec![(0, sample())])];
+            let error = aggregate_float(&schema, &input, op, Grouping::By(&[])).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid bucket layout"),
+                "schema {undefined_schema} {op:?}: {error}"
+            );
+        }
+        let GridSample::Histogram(histogram) = sample() else {
+            unreachable!("a histogram sample")
+        };
+        let error = HistogramAccumulator::from_sample(&histogram).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid bucket layout"),
+            "schema {undefined_schema}: {error}"
+        );
     }
 }
 

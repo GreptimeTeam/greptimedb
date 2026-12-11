@@ -706,14 +706,29 @@ impl FloatHistogram {
     /// histogram of this layout it changes no bit, a `-0.0` included. It stands for a compensation
     /// no add has produced yet -- Go's `nil` `histogramKahanC` -- where one must be carried.
     pub(crate) fn identity_compensation(&self) -> Self {
-        let mut c = self.new_compensation();
-        c.zero_count = -0.0;
-        c.count = -0.0;
-        c.sum = -0.0;
-        for side in [&mut c.positive, &mut c.negative] {
+        let mut compensation = self.new_compensation();
+        compensation.zero_count = -0.0;
+        compensation.count = -0.0;
+        compensation.sum = -0.0;
+        for side in [&mut compensation.positive, &mut compensation.negative] {
             side.iter_mut().for_each(|(_, count)| *count = -0.0);
         }
-        c
+        compensation
+    }
+
+    /// The layout check a compensated add runs on its addend: the first bucket of each
+    /// exponential side must have a bound, which rejects a schema Go does not define. A fold
+    /// seeded from one sample runs no add, so it runs this check instead.
+    pub(crate) fn check_layout(&self) -> Result<()> {
+        if self.uses_custom_buckets() {
+            return Ok(());
+        }
+        for side in [&self.positive, &self.negative] {
+            if let Some(&(idx, _)) = side.first() {
+                bound(idx, self.schema, &[])?;
+            }
+        }
+        Ok(())
     }
 
     /// Go `newCompensationHistogram`: the layout of `self` with zero counts.

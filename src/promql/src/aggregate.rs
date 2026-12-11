@@ -1386,10 +1386,10 @@ impl Group {
                     .saturating_add(backing),
             )?;
         }
-        let accumulator = self
-            .histograms
-            .entry(key)
-            .or_insert_with(|| HistogramAccumulator::from_sample(&sample));
+        let accumulator = match self.histograms.entry(key) {
+            BTreeEntry::Occupied(entry) => entry.into_mut(),
+            BTreeEntry::Vacant(entry) => entry.insert(HistogramAccumulator::from_sample(&sample)?),
+        };
         // Hints are recorded even for a poisoned point.
         match sample.reset_hint {
             CounterResetHint::CounterReset => accumulator.evidence.counter_reset_seen = true,
@@ -1427,15 +1427,17 @@ impl Group {
 }
 
 impl HistogramAccumulator {
-    /// A fold of `sample` alone. No add has run, so there is no compensation yet.
-    pub(crate) fn from_sample(sample: &FloatHistogram) -> Self {
-        Self {
+    /// A fold of `sample` alone. No add has run, so there is no compensation yet, and the layout
+    /// check the add would have run is run here.
+    pub(crate) fn from_sample(sample: &FloatHistogram) -> Result<Self> {
+        sample.check_layout()?;
+        Ok(Self {
             value: sample.clone(),
             compensation: None,
             mean: None,
             count: 1.0,
             evidence: HistogramEvidence::default(),
-        }
+        })
     }
 
     /// Whether the live value (the mean once an average switched) uses custom buckets.
