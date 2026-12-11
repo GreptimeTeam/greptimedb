@@ -8271,6 +8271,11 @@ mod tests {
         for name in [
             "greptime_logstore_object_store_wal_recovery_seconds",
             "greptime_logstore_object_store_wal_recovered_objects_total",
+            "greptime_logstore_object_store_wal_append_ack_seconds",
+            "greptime_logstore_object_store_wal_create_seconds",
+            "greptime_logstore_object_store_wal_seal_to_durable_seconds",
+            "greptime_logstore_object_store_wal_object_bytes",
+            "greptime_logstore_object_store_wal_stalled_append_seconds",
         ] {
             assert!(
                 abandoned.iter().any(|family| family.name() == name),
@@ -8353,9 +8358,12 @@ mod tests {
             .build()
             .unwrap();
         let base = queue_gauges();
-        let store = open(memory_store().layer(mock), &eager()).await;
         let timed = || METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_count();
+        let before_open = timed();
+        let store = open(memory_store().layer(mock), &eager()).await;
+        // The open creates its epoch start object, timed once.
         let count = timed();
+        assert_eq!(before_open + 1, count);
         let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum();
         let durable = METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS.get_sample_sum();
 
@@ -12299,7 +12307,8 @@ mod tests {
         parked: mpsc::UnboundedSender<(u64, oneshot::Sender<bool>)>,
         park_creates: bool,
         creates_refused: AtomicBool,
-        /// Whether creates park.
+        /// Whether creates park now, for a fixture built with `park_creates`;
+        /// a test sets it when the creates it holds begin.
         creates_parked: AtomicBool,
         /// Whether deletes park.
         deletes_parked: AtomicBool,
