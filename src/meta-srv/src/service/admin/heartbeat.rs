@@ -61,12 +61,12 @@ struct HeartbeatHelpResponse {
 pub(crate) async fn help() -> AdminReply {
     AdminReply::with_text(
         HeartbeatHelpResponse {
-            examples: ["GET /heartbeat", "GET /heartbeat?addr=127.0.0.1:3001"],
+            examples: [
+                "GET /admin/heartbeat",
+                "GET /admin/heartbeat?addr=127.0.0.1:3001",
+            ],
         },
-        |help| {
-            let [list, filter] = help.examples;
-            format!("\n    - {list}\n    - {filter}\n    ").into()
-        },
+        |_| "\n    - GET /heartbeat\n    - GET /heartbeat?addr=127.0.0.1:3001\n    ".into(),
     )
 }
 

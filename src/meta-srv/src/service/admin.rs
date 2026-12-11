@@ -155,6 +155,7 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
                 format,
             )
         })
+        // Axum layers only routes already registered; unrendered admin replies return 500.
         .layer(middleware::map_response(render_admin_reply));
 
     AxumRouter::new().nest("/admin", admin_router)
@@ -441,13 +442,28 @@ mod axum_admin_tests {
 
     #[tokio::test]
     async fn test_admin_heartbeat_help() {
+        let app = setup_axum_app().await;
+        let examples = [
+            "GET /admin/heartbeat",
+            "GET /admin/heartbeat?addr=127.0.0.1:3001",
+        ];
         assert_admin_formats(
-            &setup_axum_app().await,
+            &app,
             "/admin/heartbeat/help",
-            serde_json::json!({"examples": ["GET /heartbeat", "GET /heartbeat?addr=127.0.0.1:3001"]}),
+            serde_json::json!({"examples": examples}),
             b"\n    - GET /heartbeat\n    - GET /heartbeat?addr=127.0.0.1:3001\n    ",
         )
         .await;
+        for example in examples {
+            let (method, uri) = example.split_once(' ').unwrap();
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(StatusCode::OK, response.status(), "{example}");
+        }
     }
 
     #[tokio::test]

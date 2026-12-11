@@ -54,7 +54,7 @@ impl AdminReply {
 
 impl IntoResponse for AdminReply {
     fn into_response(self) -> Response {
-        Extension(self).into_response()
+        (HttpStatusCode::INTERNAL_SERVER_ERROR, Extension(self)).into_response()
     }
 }
 
@@ -69,7 +69,7 @@ impl<E: ErrorExt> From<E> for AdminError {
 
 impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
-        Extension(self).into_response()
+        (HttpStatusCode::INTERNAL_SERVER_ERROR, Extension(self)).into_response()
     }
 }
 
@@ -181,6 +181,37 @@ pub(crate) fn ensure_leader(metasrv: &Metasrv) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_admin_routes_without_renderer_return_500() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/ok", get(|| async { AdminReply::new("OK") }))
+            .route(
+                "/err",
+                get(|| async {
+                    AdminError::from(
+                        error::IsNotLeaderSnafu {
+                            node_addr: "follower",
+                        }
+                        .build(),
+                    )
+                }),
+            );
+        for uri in ["/ok", "/err"] {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                HttpStatusCode::INTERNAL_SERVER_ERROR,
+                "{uri}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_long_rejection_omits_only_diagnostic_header() {
