@@ -180,7 +180,7 @@ use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
-use crate::request::{RegionEditRequest, WorkerRequest};
+use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -627,6 +627,44 @@ impl MitoEngine {
     /// Other region editing intention will result in an "invalid request" error.
     /// Also note that if a region is to be edited directly, we MUST not write data to it thereafter.
     pub async fn edit_region(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
+        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true })
+            .await
+    }
+
+    /// Publishes newly written, region-local SSTs and counts their Parquet bytes as write load.
+    /// The region remains writable. The worker assigns the files a new sequence and clears
+    /// caller-supplied dedup trust. Newly visible files do not inherit sequence provenance
+    /// from the caller. Already-visible files retain their sequence and metadata. Retrying a batch
+    /// containing only visible files leaves the manifest and write-load counter unchanged.
+    ///
+    /// A stale routing version returns `PartitionExprVersionMismatch` with status
+    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
+    pub async fn ingest_ssts(
+        &self,
+        region_id: RegionId,
+        files: Vec<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let edit = RegionEdit {
+            files_to_add: files,
+            ..Default::default()
+        };
+        self.edit_region_with_kind(
+            region_id,
+            edit,
+            RegionEditKind::Ingest {
+                partition_expr_version,
+            },
+        )
+        .await
+    }
+
+    async fn edit_region_with_kind(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        kind: RegionEditKind,
+    ) -> Result<()> {
         let _timer = HANDLE_REQUEST_ELAPSED
             .with_label_values(&["edit_region"])
             .start_timer();
@@ -640,7 +678,9 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let request = WorkerRequest::EditRegion(RegionEditRequest::new(region_id, edit, true, tx));
+        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        request.kind = kind;
+        let request = WorkerRequest::EditRegion(request);
         self.inner
             .workers
             .submit_to_worker(region_id, request)
@@ -686,14 +726,6 @@ impl MitoEngine {
     #[cfg(test)]
     pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
         self.inner.workers.stalling_count(region_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
-        self.inner
-            .workers
-            .worker(region_id)
-            .has_pending_series_index_wake(region_id)
     }
 
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {

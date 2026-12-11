@@ -162,7 +162,7 @@ impl LocalFilePurger {
             let region_dir = sst_layer.build_region_dir(file_meta.region_id);
             if let Some(dir) = file_meta.narthex_dir(&region_dir) {
                 if let Some(write_cache) = cache_manager.as_ref().and_then(|c| c.write_cache()) {
-                    for (key, _) in
+                    for (key, _, _) in
                         crate::cache::file_cache::IndexKey::narthex_objects(&file_meta, &region_dir)
                     {
                         write_cache.remove(key).await;
@@ -346,7 +346,7 @@ mod tests {
                 .narthex_objects(&env.layer.build_region_dir(file.region_id))
                 .unwrap()
                 .into_iter()
-                .map(|object| object.path)
+                .map(|(path, _)| path)
                 .collect();
             for path in &paths {
                 env.layer

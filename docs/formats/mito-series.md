@@ -14,32 +14,26 @@ Region manifests serialize these roles as `narthex_samples` and
 A series index owns numbered `<region_dir>/index/<file_id>/part-<n>.series`
 objects. The region manifest records each part's `file_size` in ordinal order
 and the final part's `catalog_tail_size`, measured from the start of its catalog
-to EOF. The manifest determines physical ownership. A byte copy of a part
-retains its file UUID. Region COPY builds discovery indexes from destination
-samples using the destination sequence domain.
+to EOF. The manifest determines physical ownership. Physical region COPY preserves part
+bytes and file UUIDs and publishes copied samples and indexes together.
+The caller must wait for deletion to finish before copying a retired UUID back
+into the destination region.
 
-A native index file belongs to one fixed, epoch-aligned time window. Its region
-manifest entry requires `window` with inclusive `start` and exclusive `end` in
-Unix seconds and the inclusive sequence watermark `max_sequence`. The region
-records `series_window_seconds` on first publication and retains it in
-checkpoints even after every index expires.
-
-All index files in a window contribute series keys. Maintenance indexes sample
-SSTs above the previous watermark through a durable sequence boundary. A
-spanning SST contributes to each overlapping window. Discovery can rely on the
-indexes when every overlapping window reaches the sample's known sequence
-bound. Missing or unreadable artifacts fall back to sample discovery. Expired
-windows are retired as a unit. An explicit removal of a contributing file
-invalidates that window's indexes.
+Flush publishes samples and their series files together. Sample compaction and
+series-file merging rewrite their own files independently. Prepared scans
+assume live series files contain all live sample keys and read the union of
+series files whose time bounds overlap the assigned sample SSTs.
+They discover keys from samples when no applicable series file is available or
+an applicable file fails to read. Sample reads determine row visibility.
 
 The reader supplies null for newly added nullable labels absent from the
 build-time dictionary.
 
 ## Wire specification
 
-The version remains 1. The manifest inventory and `NXSERIES` trailer identify
-the inline layout. Region manifests containing series indexes must record
-`catalog_tail_size`.
+The header and `NXSERIES` trailer both carry version 1. Region manifests
+containing series indexes must record `catalog_tail_size`. Rebuild indexes
+after [reingesting the samples](mito-samples.md#json-descriptor).
 
 Each row represents one canonical sparse primary key. Two series that share
 `(table_id, tsid)` retain separate rows and labels. The Arrow schema consists of
@@ -53,15 +47,23 @@ after its root. An empty index consists of a single catalog-bearing part with a
 zero-count summary and no root. Part positions in the JSON `parts` array determine
 their ordinals. The descriptor has the following fields.
 
-| Field | Meaning |
-| --- | --- |
-| `time_range` | SST lower and upper timestamps, each with its value and unit |
-| `parts` | Ordered summaries with `num_series` and inclusive `first` and `last` bounds |
+```json
+{
+  "parts": [{
+    "num_series": 1,
+    "first": {"table_id": 1, "tsid": 1},
+    "last": {"table_id": 1, "tsid": 1}
+  }]
+}
+```
 
-Bounds are objects with `table_id` and `tsid`. Adjacent parts may share a bound
-when distinct exact keys have the same TSID. The empty summary uses zero bounds.
-Readers validate the time range and summaries against the inventory before
-pruning. Unknown JSON fields can be ignored.
+Part summaries hold inclusive coarse series bounds for pruning. Adjacent parts
+may share a bound when distinct exact keys have the same TSID. The empty summary
+uses zero bounds. The part count must match the region inventory, and readers
+check the bounds against each accessed part's trailer. The per-part series count
+identifies an empty part and is checked against the block counts on a full scan.
+The region manifest supplies file time bounds. Readers can skip unknown JSON
+fields.
 
 Each mapping page starts with a 32-byte header. The fields are entry count
 (u64), codec (u16), six zero bytes, stored length (u64), and decoded length
@@ -367,8 +369,9 @@ tags. Label ordinals increase within each block.
 TSID and row count are non-null columns. An all-null tag column can
 be omitted; its logical values are all null
 and its inferred null count equals the number of series. A present tag chunk
-has string bounds if it contains any non-null values. Null and the empty string
-are distinct. Dictionary names and physical IDs must be unique.
+may omit its string bounds to fit the metadata page. Readers skip
+bounds-based pruning for that tag. Null and the empty string are distinct.
+Dictionary names and physical IDs must be unique.
 
 ### Trailer
 

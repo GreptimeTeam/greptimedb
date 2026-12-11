@@ -237,8 +237,6 @@ cert_path = ""
 ## Private key file path.
 ## @toml2docs:none-default
 key_path = ""
-## Certificate watching is not supported for HTTP, as with gRPC.
-watch = false
 
 ## Procedure storage options.
 [procedure]

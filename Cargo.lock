@@ -2323,6 +2323,7 @@ dependencies = [
  "lazy_static",
  "pin-project",
  "regex",
+ "regex-syntax",
  "serde",
  "strum 0.27.1",
  "tokio",

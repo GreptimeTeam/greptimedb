@@ -103,9 +103,9 @@ pub struct RegionStat {
     /// The total bytes written of the region since region opened.
     pub written_bytes: u64,
     /// Total ingested Parquet bytes since the region opened.
-    /// Currently counts only committed flush output.
+    /// Counts committed flush output and newly ingested region-local Parquet files.
     ///
-    /// Excludes index files, compaction and imported SSTs. Resets on region reopen.
+    /// Excludes index files, compaction output, and generic file attachments such as repartition. Resets on region reopen.
     /// Accepts the legacy `flushed_parquet_bytes` key; upgrade metasrv before datanodes.
     #[serde(default, alias = "flushed_parquet_bytes")]
     pub ingested_parquet_bytes: u64,

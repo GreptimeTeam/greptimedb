@@ -1357,8 +1357,6 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
     ));
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
             gc: GcConfig {
                 enable: true,
                 lingering_time: None,
@@ -1478,8 +1476,8 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         .map(|file| {
             file.narthex_objects(&layer.build_region_dir(file.region_id))
                 .unwrap()
-                .iter()
-                .map(|object| object.path.clone())
+                .into_iter()
+                .map(|(path, _)| path)
                 .collect()
         })
         .collect();

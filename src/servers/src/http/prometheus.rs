@@ -59,6 +59,7 @@ use promql_parser::parser::{
 use query::parser::{
     DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
 };
+use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -434,6 +435,7 @@ pub struct InstantQuery {
     time: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
+    experimental_narthex: Option<bool>,
 }
 
 /// Helper macro which try to evaluate the expression and return its results.
@@ -492,6 +494,12 @@ pub async fn instant_query(
         lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
         alias: None,
     };
+    request_native_promql(
+        &mut query_ctx,
+        params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
@@ -582,6 +590,15 @@ pub async fn instant_query(
     }
 }
 
+/// Applies `experimental_narthex` as the query's native PromQL option; native
+/// PromQL is the engine that reads Narthex storage. The URL value overrides a
+/// hint for the same option.
+fn request_native_promql(query_ctx: &mut QueryContext, experimental_narthex: Option<bool>) {
+    if let Some(enabled) = experimental_narthex {
+        query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, enabled.to_string());
+    }
+}
+
 /// Executes a single instant query and returns response
 async fn do_instant_query(
     handler: &PrometheusHandlerRef,
@@ -606,6 +623,7 @@ pub struct RangeQuery {
     timeout: Option<String>,
     db: Option<String>,
     nocache: Option<String>,
+    experimental_narthex: Option<bool>,
 }
 
 #[axum_macros::debug_handler]
@@ -637,6 +655,12 @@ pub async fn range_query(
     {
         query_ctx.set_extension(PROMQL_ROLLUP_CACHE_NOCACHE, "true");
     }
+    request_native_promql(
+        &mut query_ctx,
+        params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(

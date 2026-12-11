@@ -1,8 +1,8 @@
 # Frontend rollup cache: warm historical range against an uncached base.
 #
-# - A chunk is at least 20 query steps and its bounds are canonical multiples, so
-#   this 6h range at a 5m step plans three 100-minute chunks: 60 of its 73 points
-#   are cacheable and 13 are read directly (02:00-02:55 plus 08:00).
+# - An entry is keyed by the span its execution actually covered, so the first
+#   repetition stores this 6h range at a 5m step as one 73-point span and every
+#   later repetition is served from it without executing anything.
 # - The tail is measured from the wall clock and this data is from 2024, so
 #   `tail = "0s"` puts every point on the cacheable side.
 # - The cache is candidate-only: the base renders no `[promql_rollup_cache]` table
@@ -46,11 +46,10 @@ max_batch_rows = 100000
 
 # Candidate only: the base renders no `[promql_rollup_cache]` table at all, so it
 # runs the frontend default (disabled). Unset bounds are not rendered either, so
-# `chunk` stays the frontend default of 5m (100 minutes at this step, after
-# planning) and `max_bytes` is stated because a measurement wants a budget it
-# chose. `tail = "0s"` keeps the 2024 data inside the cacheable range, and
-# `ttl = "1h"` outlives the run, so a chunk the first warmup repetition filled is
-# still served by the measured ones.
+# `max_bytes` is stated because a measurement wants a budget it chose.
+# `tail = "0s"` keeps the 2024 data inside the cacheable range, and `ttl = "1h"`
+# outlives the run, so a span the first warmup repetition filled is still served by
+# the measured ones.
 [scenario.remote_write.prom_store.candidate_promql_rollup_cache]
 max_bytes = "256MB"
 tail = "0s"

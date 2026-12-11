@@ -30,12 +30,17 @@ pub const READ_PREFERENCE_HINT: &str = "read_preference";
 /// Extension key marking a query as not cacheable by the rollup cache.
 pub const PROMQL_ROLLUP_CACHE_NOCACHE: &str = "internal.promql_rollup_cache_nocache";
 pub const READ_PREFERENCE_EXTENSION_KEY: &str = "query.read_preference";
-pub const RESERVED_EXTENSION_KEYS: [&str; 5] = [
+/// Set (to `"true"`) only by the Prometheus remote write endpoint from its
+/// `experimental_narthex` URL parameter. Auto-created physical metric tables
+/// then use Narthex, and writes to other formats are rejected.
+pub const EXPERIMENTAL_NARTHEX_EXTENSION_KEY: &str = "experimental_narthex";
+pub const RESERVED_EXTENSION_KEYS: [&str; 6] = [
     REMOTE_QUERY_ID_EXTENSION_KEY,
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
     LIVE_ANALYZE_METRICS_EXTENSION_KEY,
     READ_PREFERENCE_EXTENSION_KEY,
+    EXPERIMENTAL_NARTHEX_EXTENSION_KEY,
 ];
 
 /// Deprecated, use `HINTS_KEY` instead.

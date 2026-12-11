@@ -838,7 +838,6 @@ pub(crate) fn version_builder_from_manifest_fields(
         .flushed_sequence(manifest.flushed_sequence)
         .truncated_entry_id(manifest.truncated_entry_id)
         .compaction_time_window(manifest.compaction_time_window)
-        .series_window_seconds(manifest.series_window_seconds)
         .options(region_options)
         .pending_tails(manifest.pending_tails.clone())
 }
@@ -1168,22 +1167,17 @@ impl RegionLoadCacheTask {
                         IndexKey::narthex_objects(file, &layer.build_region_dir(file.region_id));
                     WRITE_CACHE_INFLIGHT_DOWNLOAD.inc();
                     let mut downloaded = false;
-                    for (key, object) in &inventory {
-                        if !file_cache.can_retain(*key, object.file_size) {
+                    for (key, path, size) in &inventory {
+                        if !file_cache.can_retain(*key, *size) {
                             continue;
                         }
                         match file_cache
-                            .download_if_absent(
-                                *key,
-                                &object.path,
-                                layer.object_store(),
-                                object.file_size,
-                            )
+                            .download_if_absent(*key, path, layer.object_store(), *size)
                             .await
                         {
                             Ok(new) => downloaded |= new,
                             Err(error) => {
-                                warn!(error; "Failed to preload Narthex object {}", object.path);
+                                warn!(error; "Failed to preload Narthex object {}", path);
                                 downloaded = false;
                                 break;
                             }
@@ -1193,7 +1187,7 @@ impl RegionLoadCacheTask {
                     if downloaded
                         && inventory
                             .iter()
-                            .all(|(key, _)| file_cache.contains_key(key))
+                            .all(|(key, _, _)| file_cache.contains_key(key))
                     {
                         listener.on_file_cache_filled(file.file_id);
                     }
@@ -1246,15 +1240,15 @@ impl RegionLoadCacheTask {
             for handle in version.ssts.series_indexes().values() {
                 let meta = handle.meta_ref();
                 let dir = region.access_layer.build_region_dir(meta.region_id);
-                for (key, object) in IndexKey::narthex_objects(meta, &dir) {
+                for (key, path, size) in IndexKey::narthex_objects(meta, &dir) {
                     if file_cache.contains_key(&key) {
                         files_already_cached += 1;
                     } else {
                         files_to_download.push((
                             key,
-                            object.file_size,
+                            size,
                             meta.time_range.1,
-                            object.path,
+                            path,
                             Some(handle.clone()),
                         ));
                     }
@@ -1739,7 +1733,6 @@ mod tests {
             append_mode: None,
             pending_tails: Default::default(),
             series_indexes: Default::default(),
-            series_window_seconds: None,
             handoff_floors: Default::default(),
         }
     }

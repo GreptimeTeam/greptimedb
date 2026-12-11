@@ -2471,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn test_set_repartition_column_hint_rejects_empty_column() {
+    fn test_set_repartition_column_hint_rejects_invalid_lists() {
         let meta = TableMetaBuilder::empty()
             .schema(Arc::new(new_test_schema()))
             .primary_key_indices(vec![0])
@@ -2480,23 +2480,24 @@ mod tests {
             .build()
             .unwrap();
 
-        let alter_kind = AlterKind::SetAnnotations {
-            family: AnnotationFamily::RepartitionHint,
-            options: vec![(REPARTITION_COLUMN_HINT_KEY.to_string(), " ".to_string())],
-        };
-        let err = meta
-            .builder_with_alter_kind("my_table", &alter_kind)
-            .err()
-            .unwrap();
-
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
-        );
+        for hint in [" ", "col1,", ",col1", "col1, ,col2", "col1, col1"] {
+            let alter_kind = AlterKind::SetAnnotations {
+                family: AnnotationFamily::RepartitionHint,
+                options: vec![(REPARTITION_COLUMN_HINT_KEY.to_string(), hint.to_string())],
+            };
+            let err = meta
+                .builder_with_alter_kind("my_table", &alter_kind)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("expects distinct, non-empty column names")
+            );
+        }
     }
 
     #[test]
-    fn test_set_repartition_column_hint_rejects_multiple_columns() {
+    fn test_set_multiple_repartition_column_hints() {
         let meta = TableMetaBuilder::empty()
             .schema(Arc::new(new_test_schema()))
             .primary_key_indices(vec![0])
@@ -2509,17 +2510,17 @@ mod tests {
             family: AnnotationFamily::RepartitionHint,
             options: vec![(
                 REPARTITION_COLUMN_HINT_KEY.to_string(),
-                "col1,col2".to_string(),
+                " col2, col1 ".to_string(),
             )],
         };
-        let err = meta
+        let new_meta = meta
             .builder_with_alter_kind("my_table", &alter_kind)
-            .err()
+            .unwrap()
+            .build()
             .unwrap();
-
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+        assert_eq!(
+            new_meta.options.extra_options[REPARTITION_COLUMN_HINT_KEY],
+            "col2,col1"
         );
     }
 
@@ -2537,7 +2538,7 @@ mod tests {
             family: AnnotationFamily::RepartitionHint,
             options: vec![(
                 REPARTITION_COLUMN_HINT_KEY.to_string(),
-                "missing".to_string(),
+                "col1,missing".to_string(),
             )],
         };
         let err = meta
@@ -2560,7 +2561,10 @@ mod tests {
 
         let alter_kind = AlterKind::SetAnnotations {
             family: AnnotationFamily::RepartitionHint,
-            options: vec![(REPARTITION_COLUMN_HINT_KEY.to_string(), "ts".to_string())],
+            options: vec![(
+                REPARTITION_COLUMN_HINT_KEY.to_string(),
+                "col1,ts".to_string(),
+            )],
         };
         let err = meta
             .builder_with_alter_kind("my_table", &alter_kind)

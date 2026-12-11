@@ -41,19 +41,18 @@ use crate::cache::columnar::{
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
-use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::format::{
     FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps,
     SamplesBatch, SamplesFormatReader, SamplesReadRequest,
 };
-use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, TimestampUnit,
-    ValueColumn, codec, histogram, invalid, require, unsupported,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
+    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
 };
 use crate::series_index::samples::{SamplesLayout, ipc_pages};
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -351,41 +350,36 @@ impl SamplesReader {
             let started = Instant::now();
             let (directory, descriptor) = metadata::decode_part_tail(&tail)?;
             let directory_len = directory.len();
-            let mut descriptor: Manifest = serde_json::from_slice(descriptor)
+            let descriptor: PartDescriptor<SamplesSchema> = serde_json::from_slice(descriptor)
                 .map_err(|error| invalid(format!("invalid sample tail descriptor: {error}")))?;
             // Copies retain the immutable file ID and may change the owning region.
             require(
-                descriptor.format == ArtifactFormat::ColumnarSamples
-                    && descriptor.identity_encoding == IdentityEncoding::CURRENT_SAMPLES
-                    && descriptor.source_file_id == file.file_id
-                    && descriptor.generation == file.file_id,
+                descriptor.file_id == file.file_id,
                 "sample tail descriptor identity mismatch",
             )?;
+            let part = descriptor.part;
             require(
-                descriptor.files.len() == 1
-                    && descriptor.files[0].part_id == part_id
-                    && descriptor.files[0].num_rows >= descriptor.files[0].num_blocks
-                    && descriptor.files[0].num_blocks > 0
-                    && descriptor.files[0].min_timestamp <= descriptor.files[0].max_timestamp,
+                part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
                 "sample tail part inventory mismatch",
             )?;
-            let expected = &descriptor.files[0];
             let directory =
-                metadata::PartTailIndex::new(tail.slice(..directory_len), start, expected)?;
-            let first = expected.first;
+                metadata::PartTailIndex::new(tail.slice(..directory_len), start, &part)?;
             if let Some(manifest) = &mut manifest {
                 require(
-                    manifest.layout == descriptor.layout
-                        && manifest.timestamp == descriptor.timestamp
-                        && manifest.fields == descriptor.fields
+                    manifest.schema == descriptor.schema
                         && manifest
                             .files
                             .last()
-                            .is_some_and(|previous| previous.last <= first),
+                            .is_some_and(|previous| previous.last <= part.first),
                     "inconsistent sample part tails",
                 )?;
-                manifest.files.append(&mut descriptor.files);
+                manifest.files.push(part);
             } else {
+                let descriptor = Manifest {
+                    file_id: descriptor.file_id,
+                    schema: descriptor.schema,
+                    files: vec![part],
+                };
                 descriptor.validate_schema()?;
                 manifest = Some(descriptor);
             }
@@ -407,7 +401,7 @@ impl SamplesReader {
 }
 impl SamplesFormatReader for SamplesReader {
     fn supports_page_batches(&self) -> bool {
-        self.manifest.layout == SamplesLayout::ArrowIpc
+        self.manifest.schema.layout == SamplesLayout::ArrowIpc
     }
 
     fn schema(&self) -> SchemaRef {
@@ -511,7 +505,7 @@ impl SamplesReader {
         let handle = self.handle.clone();
         let parts = self.parts.clone();
         let tail_groups = self.tail_groups.clone();
-        if manifest.layout == SamplesLayout::ArrowIpc {
+        if manifest.schema.layout == SamplesLayout::ArrowIpc {
             let disk_schema = ipc_pages::disk_schema(&schema);
             let page_schema = request
                 .page_batches
@@ -537,7 +531,7 @@ impl SamplesReader {
                         result
                     }).await?;
                     let reader = reader.clone().with_refill();
-                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
+                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
                     let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
                     let groups = if let Some(id) = point {
@@ -612,7 +606,7 @@ impl SamplesReader {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
-            let payload_projection = PayloadProjection::new(&projection, &manifest.fields);
+            let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
@@ -648,7 +642,7 @@ impl SamplesReader {
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
-                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.generation, part_id: part.part_id };
+                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
                 let descriptor = part.clone();
@@ -1470,7 +1464,7 @@ async fn read_block(
     }
     let decode_started = Instant::now();
     if allow_float_put
-        && matches!(manifest.timestamp.unit, TimestampUnit::Millisecond)
+        && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
         && times
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
@@ -1549,11 +1543,12 @@ async fn read_block(
                     match values.view() {
                         SampleTimeView::Explicit(time) => timestamp_array(
                             time[selected.clone()].iter().copied(),
-                            manifest.timestamp.unit,
+                            manifest.schema.timestamp.unit,
                         ),
-                        SampleTimeView::Regular(time) => {
-                            timestamp_array(time.iter(selected.clone()), manifest.timestamp.unit)
-                        }
+                        SampleTimeView::Regular(time) => timestamp_array(
+                            time.iter(selected.clone()),
+                            manifest.schema.timestamp.unit,
+                        ),
                     }
                 }
                 3 => {
@@ -1592,10 +1587,11 @@ async fn read_block(
                 field => {
                     let field_index = field - 5;
                     let field = manifest
+                        .schema
                         .fields
                         .get(field_index)
                         .ok_or_else(|| invalid("unknown sample field"))?;
-                    let column = block.field_column(field_index, &manifest.fields);
+                    let column = block.field_column(field_index, &manifest.schema.fields);
                     if field.is_histogram() {
                         let data_type = schema
                             .field(
@@ -2107,7 +2103,6 @@ mod tests {
             column_id,
             name: format!("field_{column_id}"),
             data_type: "float64".to_string(),
-            nullable: true,
         });
         let column = |role, id, offset| Column {
             role,
