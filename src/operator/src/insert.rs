@@ -432,35 +432,33 @@ impl Inserter {
 
     /// Inserts exemplars using sparse bulk ingestion, Flow dirty-window notification, and
     /// nanosecond auto-create defaults.
+    ///
+    /// Exemplars whose source cannot be resolved, or whose inherited tags the destination
+    /// lacks, are dropped and counted instead of failing the batch.
     pub async fn handle_exemplar_inserts(
         &self,
-        exemplars: ExemplarBatch,
+        mut exemplars: ExemplarBatch,
         ctx: QueryContextRef,
         statement_executor: &StatementExecutor,
         sources: &[TableInfoRef],
     ) -> Result<Output> {
         if exemplars.is_empty() {
-            let catalog = ctx.current_catalog();
-            let schema = ctx.current_schema();
-            let metered = InstantAndNormalInsertRequests::default();
-            let write_cost = write_meter!(
-                catalog,
-                schema.clone(),
-                metered,
-                ctx.write_rows_to_admit(catalog, &schema, 0),
-                ctx.channel() as u8
-            )
-            .await
-            .context(WriteRejectedSnafu)?;
-            return Ok(Output::new(
-                OutputData::AffectedRows(0),
-                OutputMeta::new_with_cost(write_cost as _),
-            ));
+            return meter_empty_exemplar_write(&ctx).await;
         }
 
         let resolved_table_ids = self
             .resolve_exemplar_sources(&exemplars, &ctx, sources, statement_executor)
             .await?;
+        let dropped =
+            exemplars.retain(|exemplar| resolved_table_ids.contains_key(exemplar.metric.as_ref()));
+        if dropped > 0 {
+            crate::metrics::EXEMPLAR_DROPPED_ROW_COUNT
+                .with_label_values(&["unresolved_source"])
+                .inc_by(dropped as u64);
+            if exemplars.is_empty() {
+                return meter_empty_exemplar_write(&ctx).await;
+            }
+        }
 
         let mut schema_requests = RowInsertRequests {
             inserts: vec![RowInsertRequest {
@@ -492,6 +490,30 @@ impl Inserter {
             .context(TableNotFoundSnafu {
                 table_name: METRICS_EXEMPLARS_TABLE,
             })?;
+        let missing_tags = exemplars
+            .distinct_tags()
+            .iter()
+            .filter(|tag| !destination.meta.schema.contains_column(tag.as_str()))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !missing_tags.is_empty() {
+            debug!(
+                "Dropping exemplars with tags {missing_tags:?} missing from {}",
+                destination.name
+            );
+            let dropped = exemplars.retain(|exemplar| {
+                exemplar
+                    .series_labels
+                    .keys()
+                    .all(|tag| !missing_tags.contains(tag))
+            });
+            crate::metrics::EXEMPLAR_DROPPED_ROW_COUNT
+                .with_label_values(&["missing_destination_tag"])
+                .inc_by(dropped as u64);
+            if exemplars.is_empty() {
+                return meter_empty_exemplar_write(&ctx).await;
+            }
+        }
 
         self.execute_exemplar_write(
             exemplars,
@@ -503,6 +525,10 @@ impl Inserter {
         .await
     }
 
+    /// Resolves the table ID of every exemplar source that can be written.
+    ///
+    /// Sources that are missing, are not logical metric-engine tables, or need new tags while
+    /// automatic DDL is disabled are left out of the result.
     async fn resolve_exemplar_sources(
         &self,
         exemplars: &ExemplarBatch,
@@ -529,35 +555,37 @@ impl Inserter {
 
         for name in exemplars.sources() {
             if !tables.contains_key(name) {
-                let table = self
+                let Some(table) = self
                     .get_table(ctx.current_catalog(), &ctx.current_schema(), name)
                     .await?
-                    .with_context(|| InvalidInsertRequestSnafu {
-                        reason: format!(
-                            "exemplar source {name} must be an existing logical metric-engine table"
-                        ),
-                    })?;
+                else {
+                    debug!("Dropping exemplars of missing source {name}");
+                    continue;
+                };
                 tables.insert(name.clone(), table.table_info());
             }
             let info = &tables[name];
-            ensure!(
-                info.meta.engine == METRIC_ENGINE_NAME
-                    && info
-                        .meta
-                        .options
-                        .extra_options
-                        .contains_key(LOGICAL_TABLE_METADATA_KEY),
-                InvalidInsertRequestSnafu {
-                    reason: format!(
-                        "exemplar source {name} must be an existing logical metric-engine table"
-                    ),
-                }
-            );
+            if info.meta.engine != METRIC_ENGINE_NAME
+                || !info
+                    .meta
+                    .options
+                    .extra_options
+                    .contains_key(LOGICAL_TABLE_METADATA_KEY)
+            {
+                debug!(
+                    "Dropping exemplars of source {name}, which is not a logical metric-engine table"
+                );
+                tables.remove(name);
+            }
         }
 
         let mut required_tags = BTreeMap::<String, BTreeSet<String>>::new();
         let mut last_series: Option<(&str, &BTreeMap<String, String>)> = None;
-        for exemplar in exemplars.exemplars() {
+        for exemplar in exemplars
+            .exemplars()
+            .iter()
+            .filter(|exemplar| tables.contains_key(exemplar.metric.as_ref()))
+        {
             let series_ref: &BTreeMap<String, String> = &exemplar.series_labels;
             if let Some((prev_metric, prev_series)) = last_series
                 && prev_metric == exemplar.metric.as_ref()
@@ -585,14 +613,13 @@ impl Inserter {
                 .map(|name| api::v1::helper::tag_column_schema(&name, ColumnDataType::String))
                 .collect::<Vec<_>>();
             if let Some(add_columns) = exemplar_source_add_columns(info, &tags)? {
-                ensure!(
-                    self.auto_create_disabled_reason(ctx)?.is_none(),
-                    InvalidInsertRequestSnafu {
-                        reason: format!(
-                            "exemplar source {name} requires new tags, but automatic DDL is disabled"
-                        ),
-                    }
-                );
+                if self.auto_create_disabled_reason(ctx)?.is_some() {
+                    debug!(
+                        "Dropping exemplars of source {name}, which requires new tags while automatic DDL is disabled"
+                    );
+                    tables.remove(&name);
+                    continue;
+                }
                 alters.push((
                     info.table_id(),
                     AlterTableExpr {
@@ -1608,6 +1635,26 @@ pub async fn admit_row_insert_batches(
             .map(|((ctx, _), count)| (ctx, count)),
     )
     .await
+}
+
+/// Meters an exemplar write that stores no rows.
+async fn meter_empty_exemplar_write(ctx: &QueryContextRef) -> Result<Output> {
+    let catalog = ctx.current_catalog();
+    let schema = ctx.current_schema();
+    let metered = InstantAndNormalInsertRequests::default();
+    let write_cost = write_meter!(
+        catalog,
+        schema.clone(),
+        metered,
+        ctx.write_rows_to_admit(catalog, &schema, 0),
+        ctx.channel() as u8
+    )
+    .await
+    .context(WriteRejectedSnafu)?;
+    Ok(Output::new(
+        OutputData::AffectedRows(0),
+        OutputMeta::new_with_cost(write_cost as _),
+    ))
 }
 
 fn build_exemplar_metered_requests(
