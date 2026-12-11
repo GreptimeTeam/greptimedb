@@ -629,6 +629,16 @@ impl MemRangeBuilder {
     pub(crate) fn stats(&self) -> &MemtableStats {
         &self.stats
     }
+
+    /// Returns whether this range reads a fixed row set captured at build time.
+    pub(crate) fn has_fixed_rows(&self) -> bool {
+        self.range.has_fixed_rows()
+    }
+
+    /// Returns whether range bounds prove `region_partition_expr` retains all rows.
+    pub(crate) fn matches_region_partition(&self) -> bool {
+        self.range.matches_region_partition()
+    }
 }
 
 #[cfg(test)]
