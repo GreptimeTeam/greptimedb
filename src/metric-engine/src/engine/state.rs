@@ -153,15 +153,19 @@ impl MetricEngineState {
         );
     }
 
-    /// # Panic
-    /// if the physical region does not exist
+    /// Returns [`PhysicalRegionNotFound`](crate::error::Error::PhysicalRegionNotFound) if
+    /// the physical region is gone, e.g. removed by a concurrent force drop.
     pub fn add_physical_columns(
         &mut self,
         physical_region_id: RegionId,
         physical_columns: impl IntoIterator<Item = (String, ColumnMetadata)>,
-    ) {
+    ) -> Result<()> {
         let physical_region_id = to_data_region_id(physical_region_id);
-        let state = self.physical_regions.get_mut(&physical_region_id).unwrap();
+        let state = self.physical_regions.get_mut(&physical_region_id).context(
+            PhysicalRegionNotFoundSnafu {
+                region_id: physical_region_id,
+            },
+        )?;
         for (col, meta) in physical_columns {
             // The time index is fixed at region creation and alter cannot add
             // a new one; keep the cached name in sync defensively.
@@ -172,22 +176,28 @@ impl MetricEngineState {
             );
             Arc::make_mut(&mut state.physical_columns).insert(col, meta);
         }
+        Ok(())
     }
 
-    /// # Panic
-    /// if the physical region does not exist
+    /// Returns [`PhysicalRegionNotFound`](crate::error::Error::PhysicalRegionNotFound) if
+    /// the physical region is gone, e.g. removed by a concurrent force drop.
     pub fn add_logical_regions(
         &mut self,
         physical_region_id: RegionId,
         logical_region_ids: impl IntoIterator<Item = RegionId>,
-    ) {
+    ) -> Result<()> {
         let physical_region_id = to_data_region_id(physical_region_id);
-        let state = self.physical_regions.get_mut(&physical_region_id).unwrap();
+        let state = self.physical_regions.get_mut(&physical_region_id).context(
+            PhysicalRegionNotFoundSnafu {
+                region_id: physical_region_id,
+            },
+        )?;
         for logical_region_id in logical_region_ids {
             state.logical_regions.insert(logical_region_id);
             self.logical_regions
                 .insert(logical_region_id, physical_region_id);
         }
+        Ok(())
     }
 
     pub fn invalid_logical_regions_cache(

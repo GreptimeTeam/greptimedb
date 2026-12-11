@@ -109,7 +109,7 @@ impl MetricEngineInner {
         self.state
             .write()
             .unwrap()
-            .add_physical_columns(metadata.region_id, columns);
+            .add_physical_columns(metadata.region_id, columns)?;
         Ok(())
     }
 

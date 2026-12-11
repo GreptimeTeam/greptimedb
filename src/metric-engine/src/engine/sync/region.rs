@@ -204,19 +204,26 @@ impl MetricEngineInner {
 #[cfg(test)]
 mod tests {
 
+    use api::v1::Rows;
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use common_telemetry::debug;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use futures_util::TryStreamExt;
     use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
-    use store_api::region_engine::{RegionEngine, SyncRegionFromRequest};
+    use store_api::region_engine::{
+        PrepareRequest, QueryScanContext, RegionEngine, SyncRegionFromRequest,
+    };
     use store_api::region_request::{
         BatchRegionDdlRequest, PathType, RegionCloseRequest, RegionFlushRequest, RegionOpenRequest,
-        RegionRequest,
+        RegionPutRequest, RegionRequest,
     };
-    use store_api::storage::RegionId;
+    use store_api::storage::{RegionId, ScanRequest};
 
     use crate::metadata_region::MetadataRegion;
-    use crate::test_util::{TestEnv, create_logical_region_request};
+    use crate::test_util::{
+        TestEnv, build_rows, create_logical_region_request, row_schema_with_tags,
+    };
 
     async fn assert_logical_table_columns(
         metadata_region: &MetadataRegion,
@@ -759,5 +766,420 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    }
+
+    async fn open_physical_region(
+        metric: &crate::engine::MetricEngine,
+        physical_region_id: RegionId,
+        table_dir: &str,
+    ) {
+        metric
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Open(RegionOpenRequest {
+                    engine: METRIC_ENGINE_NAME.to_string(),
+                    table_dir: table_dir.to_string(),
+                    path_type: PathType::Bare,
+                    options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                        .into_iter()
+                        .collect(),
+                    skip_wal_replay: false,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn logical_row_count(
+        metric: &crate::engine::MetricEngine,
+        logical_region_id: RegionId,
+        projection: Vec<usize>,
+    ) -> usize {
+        let request = ScanRequest {
+            projection: Some(projection),
+            ..Default::default()
+        };
+        let mut scanner = RegionEngine::handle_query(metric, logical_region_id, request)
+            .await
+            .unwrap();
+        let ranges = scanner
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        scanner
+            .prepare(
+                PrepareRequest::default()
+                    .with_ranges(vec![ranges])
+                    .with_target_partitions(1),
+            )
+            .unwrap();
+        let metrics = ExecutionPlanMetricsSet::default();
+        let context = QueryScanContext::default();
+        let mut stream = scanner.scan_partition(&context, &metrics, 0).unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        rows
+    }
+
+    // INV-3a counterexample of TLC `b2-remap/Generation` (`Together`) in
+    // /home/discord9/.cache/tla/metric-engine-map. The window is the interval between the
+    // imported files entering the target manifest (metadata_region/copy.rs:80-100, entered at
+    // engine/sync/region.rs:76-88) and the last target marker put
+    // (metadata_region/copy.rs:119-135): data published, target marker not yet visible.
+    #[tokio::test]
+    async fn test_inv3a_window_claims_source_number_not_target() {
+        use store_api::region_engine::{MitoCopyRegionFromRequest, RegionRole};
+
+        let mut env = TestEnv::new().await;
+        let table_dir = TestEnv::default_table_dir();
+        // Model S=(7,1), T=(7,2) on physical regions (table 1, region 1) and (table 1, region 2).
+        let source = RegionId::new(1, 1);
+        let target = RegionId::new(1, 2);
+        let source_logical = RegionId::new(7, 1);
+        let target_logical = RegionId::new(7, 2);
+        env.create_physical_region(source, &table_dir, vec![]).await;
+        env.create_physical_region(target, &table_dir, vec![]).await;
+        let metric = env.metric();
+        metric
+            .handle_request(
+                source_logical,
+                RegionRequest::Create(create_logical_region_request(&["job"], source, &table_dir)),
+            )
+            .await
+            .unwrap();
+        let put = |rows: usize| {
+            RegionRequest::Put(RegionPutRequest {
+                skip_wal: false,
+                rows: Rows {
+                    schema: row_schema_with_tags(&["job"]),
+                    rows: build_rows(1, rows),
+                },
+                hint: None,
+                partition_expr_version: None,
+            })
+        };
+        metric.handle_request(source_logical, put(3)).await.unwrap();
+        metric
+            .handle_request(source, RegionRequest::Flush(Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(
+            logical_row_count(&metric, source_logical, vec![0, 1]).await,
+            3
+        );
+
+        let source_metadata = crate::utils::to_metadata_region_id(source);
+        let target_metadata = crate::utils::to_metadata_region_id(target);
+        // The sync's first step: the imported files are installed, no target marker exists.
+        let copied = env
+            .mito()
+            .copy_region_from(
+                target_metadata,
+                MitoCopyRegionFromRequest {
+                    source_region_id: source_metadata,
+                    parallelism: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!copied.copied_file_ids.is_empty());
+
+        // A restart in this window is the reachable observer: the target recovers from the
+        // persisted state instead of from the in-memory state the sync was building.
+        metric.inner.flush_task.stop().await.unwrap();
+        env.reopen_engine(Default::default()).await;
+        let metric = env.metric();
+        open_physical_region(&metric, source, &table_dir).await;
+        open_physical_region(&metric, target, &table_dir).await;
+
+        // (a) The target's recovery reads the copied source-numbered marker and does not know
+        // the target-numbered one, so it claims the source's logical id for the target region.
+        assert_eq!(
+            metric.logical_regions(target).await.unwrap(),
+            vec![source_logical]
+        );
+        assert_eq!(metric.loaded_logical_regions(target), vec![source_logical]);
+        assert!(
+            !metric
+                .loaded_logical_regions(target)
+                .contains(&target_logical)
+        );
+        // The same logical id is now loaded by two physical regions of one engine.
+        assert_eq!(metric.loaded_logical_regions(source), vec![source_logical]);
+
+        // (b) Reads of the migrating id are served by the target's data region, which holds no
+        // rows, while the not-yet-published target identity is unknown to read and write.
+        assert_eq!(
+            logical_row_count(&metric, source_logical, vec![0, 1]).await,
+            0
+        );
+        let err = RegionEngine::handle_query(
+            &metric,
+            target_logical,
+            ScanRequest {
+                projection: Some(vec![0, 1]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+        let err = metric
+            .handle_request(target_logical, put(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+
+        // (c) The sync's own final recovery publishes the target marker and opens the target
+        // identity, but it rebuilds only the physical region's reverse set; the forward
+        // logical-to-physical index keeps the claim taken inside the window.
+        metric.set_region_role(target, RegionRole::Leader).unwrap();
+        let result = metric
+            .sync_region(
+                target,
+                SyncRegionFromRequest::FromRegion {
+                    source_region_id: source,
+                    parallelism: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.new_opened_logical_region_ids().unwrap(),
+            vec![target_logical]
+        );
+        assert_eq!(
+            metric.logical_regions(target).await.unwrap(),
+            vec![target_logical]
+        );
+        let mut loaded = metric.loaded_logical_regions(target);
+        loaded.sort_unstable();
+        assert_eq!(loaded, vec![target_logical]);
+        assert_eq!(metric.loaded_logical_regions(source), vec![source_logical]);
+        // The forward index still resolves the source id, so its reads keep going to the
+        // target's data region and return no rows after the window has closed.
+        assert_eq!(
+            logical_row_count(&metric, source_logical, vec![0, 1]).await,
+            0
+        );
+    }
+
+    // INV-5 counterexample of TLC `Canon` (`Canonical`) in
+    // /home/discord9/.cache/tla/metric-engine-map. The pre-existing target SST mirrors the
+    // model's `old`/prior-SST keys; the deletion kept by
+    // `SyncRegionFromRegion`'s `had_ssts` branch (engine/sync/region.rs:94-103) only removes
+    // keys whose region number equals the source's (metadata_region.rs:561-594).
+    #[tokio::test]
+    async fn test_inv5_foreign_number_column_keys_survive_remove_imported_keys() {
+        let env = TestEnv::new().await;
+        let table_dir = TestEnv::default_table_dir();
+        // Model S=(7,1), T=(7,2), N=(7,3).
+        let source = RegionId::new(1, 1);
+        let target = RegionId::new(1, 2);
+        let foreign_physical = RegionId::new(1, 3);
+        let source_logical = RegionId::new(7, 1);
+        let target_logical = RegionId::new(7, 2);
+        let foreign_logical = RegionId::new(7, 3);
+        let metric = env.metric();
+        for (physical, logical, tag) in [
+            (source, source_logical, "job"),
+            (foreign_physical, foreign_logical, "foreign_tag"),
+        ] {
+            env.create_physical_region(physical, &table_dir, vec![])
+                .await;
+            metric
+                .handle_request(
+                    logical,
+                    RegionRequest::Create(create_logical_region_request(
+                        &[tag],
+                        physical,
+                        &table_dir,
+                    )),
+                )
+                .await
+                .unwrap();
+        }
+        env.create_physical_region(target, &table_dir, vec![]).await;
+        metric
+            .handle_request(
+                foreign_logical,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["foreign_tag"]),
+                        rows: build_rows(1, 1),
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let metadata = env.metadata_region();
+        let timestamp_column = metadata
+            .logical_columns(source, source_logical)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(name, _)| name == "greptime_timestamp")
+            .map(|(_, column)| column)
+            .unwrap();
+        let foreign_tag_column = metadata
+            .logical_columns(foreign_physical, foreign_logical)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(name, _)| name == "foreign_tag")
+            .map(|(_, column)| column)
+            .unwrap();
+
+        // A column key of the source's region number (no source region has table 99) and one of
+        // the foreign region number, both already visible in a flushed target SST.
+        let target_metadata = crate::utils::to_metadata_region_id(target);
+        let source_number_key =
+            MetadataRegion::concat_column_key(RegionId::new(99, source.region_number()), "central");
+        let foreign_number_key = MetadataRegion::concat_column_key(foreign_logical, "ghost");
+        let put = MetadataRegion::build_put_request_from_iter(
+            [
+                (
+                    source_number_key.clone(),
+                    MetadataRegion::serialize_column_metadata(&timestamp_column),
+                ),
+                (
+                    foreign_number_key.clone(),
+                    MetadataRegion::serialize_column_metadata(&foreign_tag_column),
+                ),
+            ]
+            .into_iter(),
+        );
+        env.mito()
+            .handle_request(target_metadata, RegionRequest::Put(put))
+            .await
+            .unwrap();
+        env.mito()
+            .handle_request(target_metadata, RegionRequest::Flush(Default::default()))
+            .await
+            .unwrap();
+        assert!(env.mito().find_region(target_metadata).unwrap().has_ssts());
+        metric
+            .handle_request(source, RegionRequest::Flush(Default::default()))
+            .await
+            .unwrap();
+
+        let result = metric
+            .sync_region(
+                target,
+                SyncRegionFromRequest::FromRegion {
+                    source_region_id: source,
+                    parallelism: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.new_opened_logical_region_ids().unwrap(),
+            vec![target_logical]
+        );
+        let metadata = env.metadata_region();
+        assert_eq!(
+            metadata
+                .get(target_metadata, &source_number_key)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            metadata
+                .get(target_metadata, &foreign_number_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The residual makes a logical id without a marker report a column.
+        assert_eq!(
+            metadata
+                .logical_columns(target, foreign_logical)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["ghost".to_string()]
+        );
+        assert!(
+            !metadata
+                .logical_regions(target)
+                .await
+                .unwrap()
+                .contains(&foreign_logical)
+        );
+        // The residual does not make the id routable: its reads still resolve to its own
+        // physical region and return that region's row.
+        assert!(
+            !metric
+                .loaded_logical_regions(target)
+                .contains(&foreign_logical)
+        );
+        assert_eq!(
+            logical_row_count(&metric, foreign_logical, vec![0, 1]).await,
+            1
+        );
+
+        // The model compares keys after a second pass; the residual survives the retried sync.
+        metric
+            .sync_region(
+                target,
+                SyncRegionFromRequest::FromRegion {
+                    source_region_id: source,
+                    parallelism: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            env.metadata_region()
+                .get(target_metadata, &foreign_number_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // A later sync from a source of that region number remaps the residual into the live
+        // target logical region, which never had that column.
+        metric
+            .handle_request(foreign_physical, RegionRequest::Flush(Default::default()))
+            .await
+            .unwrap();
+        metric
+            .sync_region(
+                target,
+                SyncRegionFromRequest::FromRegion {
+                    source_region_id: foreign_physical,
+                    parallelism: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let columns = env
+            .metadata_region()
+            .logical_columns(target, target_logical)
+            .await
+            .unwrap();
+        assert!(
+            columns.iter().any(|(name, _)| name == "ghost"),
+            "{:?}",
+            columns
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }

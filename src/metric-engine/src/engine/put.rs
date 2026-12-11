@@ -12,6 +12,69 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// Test-only rendezvous that holds a logical put at a chosen point of its path.
+#[cfg(test)]
+pub(crate) mod test_pause {
+    use std::sync::{Mutex, OnceLock};
+
+    use store_api::storage::RegionId;
+    use tokio::sync::watch;
+
+    /// Points of `put_logical_region` a test can hold the writer at.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Stage {
+        /// The logical region is resolved to its data region; rows are not verified yet.
+        Resolved,
+        /// Rows are verified and rewritten; the data region write is next.
+        BeforeDataWrite,
+    }
+
+    /// Holds the next put of one logical region at one [Stage].
+    #[derive(Default)]
+    pub(crate) struct PutPause {
+        armed: Mutex<Option<(RegionId, Stage)>>,
+        entered: watch::Sender<bool>,
+        resume: watch::Sender<bool>,
+    }
+
+    impl PutPause {
+        /// Holds the next put of `logical_region_id` at `stage`.
+        pub(crate) fn arm(&self, logical_region_id: RegionId, stage: Stage) {
+            self.entered.send_replace(false);
+            self.resume.send_replace(false);
+            *self.armed.lock().unwrap() = Some((logical_region_id, stage));
+        }
+
+        /// Returns a receiver that turns true once the armed put waits.
+        pub(crate) fn entered(&self) -> watch::Receiver<bool> {
+            self.entered.subscribe()
+        }
+
+        /// Lets the waiting put continue.
+        pub(crate) fn resume(&self) {
+            self.resume.send_replace(true);
+        }
+
+        pub(crate) async fn pause(&self, logical_region_id: RegionId, stage: Stage) {
+            {
+                let mut armed = self.armed.lock().unwrap();
+                if *armed != Some((logical_region_id, stage)) {
+                    return;
+                }
+                *armed = None;
+            }
+
+            self.entered.send_replace(true);
+            let _ = self.resume.subscribe().wait_for(|resumed| *resumed).await;
+        }
+    }
+
+    pub(crate) fn put_pause() -> &'static PutPause {
+        static PAUSE: OnceLock<PutPause> = OnceLock::new();
+        PAUSE.get_or_init(PutPause::default)
+    }
+}
+
 use std::collections::HashMap;
 
 use api::helper::ColumnDataTypeWrapper;
@@ -457,6 +520,10 @@ impl MetricEngineInner {
 
         let (physical_region_id, data_region_id, primary_key_encoding) =
             self.find_data_region_meta(logical_region_id)?;
+        #[cfg(test)]
+        test_pause::put_pause()
+            .pause(logical_region_id, test_pause::Stage::Resolved)
+            .await;
 
         self.verify_rows(
             logical_region_id,
@@ -479,6 +546,10 @@ impl MetricEngineInner {
                 primary_key_encoding: PrimaryKeyEncodingProto::Sparse.into(),
             });
         }
+        #[cfg(test)]
+        test_pause::put_pause()
+            .pause(logical_region_id, test_pause::Stage::BeforeDataWrite)
+            .await;
         self.data_region
             .write_data(data_region_id, RegionRequest::Put(request))
             .await
@@ -804,6 +875,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use api::region::RegionResponse;
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, ColumnSchema as PbColumnSchema};
     use common_error::ext::ErrorExt;
@@ -2538,5 +2610,203 @@ mod tests {
             .handle_request(logical_region_id, drop_request())
             .await
             .unwrap();
+    }
+
+    fn drop_logical_region_request() -> RegionRequest {
+        RegionRequest::Drop(RegionDropRequest {
+            fast_path: false,
+            force: false,
+            partial_drop: false,
+        })
+    }
+
+    fn open_physical_region_request(table_dir: &str) -> RegionRequest {
+        RegionRequest::Open(RegionOpenRequest {
+            engine: METRIC_ENGINE_NAME.to_string(),
+            table_dir: table_dir.to_string(),
+            path_type: PathType::Bare,
+            options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+                .into_iter()
+                .collect(),
+            skip_wal_replay: false,
+            checkpoint: None,
+            requirements: Default::default(),
+        })
+    }
+
+    fn put_request(timestamps: &[i64], value_base: f64) -> RegionRequest {
+        let rows = timestamps
+            .iter()
+            .enumerate()
+            .map(|(index, timestamp)| Row {
+                values: vec![
+                    Value {
+                        value_data: Some(ValueData::TimestampMillisecondValue(*timestamp)),
+                    },
+                    Value {
+                        value_data: Some(ValueData::F64Value(value_base + index as f64)),
+                    },
+                    Value {
+                        value_data: Some(ValueData::StringValue("tag_0".to_string())),
+                    },
+                ],
+            })
+            .collect();
+        RegionRequest::Put(RegionPutRequest {
+            skip_wal: false,
+            rows: Rows {
+                schema: test_util::row_schema_with_tags(&["job"]),
+                rows,
+            },
+            hint: None,
+            partition_expr_version: None,
+        })
+    }
+
+    /// Issues `request` on `logical_region_id`, holds the writer at `stage`, drops the
+    /// logical region through the engine entry while the writer waits, then resumes it.
+    async fn put_across_drop(
+        env: &TestEnv,
+        logical_region_id: RegionId,
+        stage: test_pause::Stage,
+        request: RegionRequest,
+    ) -> std::result::Result<RegionResponse, common_error::ext::BoxedError> {
+        let pause = test_pause::put_pause();
+        pause.arm(logical_region_id, stage);
+        let mut entered = pause.entered();
+        let engine = env.metric();
+        let mut writer =
+            tokio::spawn(async move { engine.handle_request(logical_region_id, request).await });
+        tokio::select! {
+            result = entered.wait_for(|entered| *entered) => {
+                result.expect("the put never reached the pause hook");
+            }
+            result = &mut writer => panic!("the put finished before the pause hook: {result:?}"),
+        }
+
+        env.metric()
+            .handle_request(logical_region_id, drop_logical_region_request())
+            .await
+            .unwrap();
+        assert!(
+            !env.metric()
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .is_logical_region_exist(logical_region_id),
+            "the drop must complete before the writer commits"
+        );
+
+        pause.resume();
+        writer.await.unwrap()
+    }
+
+    /// A put that resolved and verified its rows before the logical region was dropped
+    /// still commits into the shared physical region, which the drop never touches.
+    #[tokio::test]
+    async fn test_logical_put_committed_after_logical_drop() {
+        let mut env = TestEnv::new().await;
+        let engine = env.metric();
+        engine.inner.flush_task.stop().await.unwrap();
+        let physical_region_id = env.default_physical_region_id();
+        let data_region_id = to_data_region_id(physical_region_id);
+        let table_dir = TestEnv::default_table_dir();
+        env.create_physical_region(physical_region_id, &table_dir, vec![])
+            .await;
+
+        // Control: without the interleaving the rows are visible through the logical region.
+        let control_region_id = RegionId::new(5101, 0);
+        create_logical_region_with_tags(&env, physical_region_id, control_region_id, &["job"])
+            .await;
+        let affected = engine
+            .handle_request(control_region_id, put_request(&[0, 1, 2], 0.0))
+            .await
+            .unwrap()
+            .affected_rows;
+        assert_eq!(affected, 3);
+        assert_eq!(
+            scan_timestamp_values(&engine, control_region_id).await,
+            vec![(0, 0.0), (1, 1.0), (2, 2.0)]
+        );
+
+        // The writer is held after its rows are verified and rewritten, so the whole drop
+        // runs while the commit is still pending.
+        let ghost_region_id = RegionId::new(5102, 0);
+        create_logical_region_with_tags(&env, physical_region_id, ghost_region_id, &["job"]).await;
+        let committed = put_across_drop(
+            &env,
+            ghost_region_id,
+            test_pause::Stage::BeforeDataWrite,
+            put_request(&[100, 101, 102, 103], 1000.0),
+        )
+        .await
+        .expect("the writer returned an error, so no ghost write happened");
+        assert_eq!(committed.affected_rows, 4);
+        assert!(
+            engine
+                .scan_to_stream(ghost_region_id, ScanRequest::default())
+                .await
+                .is_err(),
+            "the dropped logical region must not be readable"
+        );
+        let physical_rows = scan_timestamp_values(&engine, data_region_id).await;
+        assert_eq!(
+            physical_rows,
+            vec![
+                (0, 0.0),
+                (1, 1.0),
+                (2, 2.0),
+                (100, 1000.0),
+                (101, 1001.0),
+                (102, 1002.0),
+                (103, 1003.0),
+            ],
+            "the rows of the dropped logical region are in the physical region"
+        );
+
+        // Held before row verification instead, the same drop is caught by `verify_rows`.
+        let blocked_region_id = RegionId::new(5103, 0);
+        create_logical_region_with_tags(&env, physical_region_id, blocked_region_id, &["job"])
+            .await;
+        let err = put_across_drop(
+            &env,
+            blocked_region_id,
+            test_pause::Stage::Resolved,
+            put_request(&[200, 201], 2000.0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::RegionNotFound);
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert_eq!(
+            scan_timestamp_values(&engine, data_region_id).await,
+            physical_rows
+        );
+
+        // The deleted marker is not restored by a reopen, so the ghost rows stay orphaned
+        // in the physical region until the physical region itself is dropped.
+        env.reopen_engine(Default::default()).await;
+        let reopened = env.metric();
+        reopened.inner.flush_task.stop().await.unwrap();
+        reopened
+            .handle_request(physical_region_id, open_physical_region_request(&table_dir))
+            .await
+            .unwrap();
+        assert_eq!(
+            scan_timestamp_values(&reopened, control_region_id).await,
+            vec![(0, 0.0), (1, 1.0), (2, 2.0)]
+        );
+        assert!(
+            reopened
+                .scan_to_stream(ghost_region_id, ScanRequest::default())
+                .await
+                .is_err(),
+            "the dropped logical region must not be resurrected"
+        );
+        assert_eq!(
+            scan_timestamp_values(&reopened, data_region_id).await,
+            physical_rows
+        );
     }
 }
