@@ -454,12 +454,8 @@ mod test {
             async fn query(
                 &self,
                 context: SketchReadContext<'_>,
-                request: &SketchRequest,
+                _request: &SketchRequest,
             ) -> std::result::Result<SketchResponse, BoxedError> {
-                assert_eq!(
-                    context.max_read_bytes,
-                    request.max_read_bytes.unwrap_or(u64::MAX)
-                );
                 assert_eq!(
                     context.snapshot.metadata().region_id,
                     utils::to_data_region_id(RegionId::new(1, 2))
@@ -479,7 +475,7 @@ mod test {
             .await;
         let env = TestEnv::with_mito_engine(mito_env, mito);
         env.init_metric_region().await;
-        let mut request = SketchRequest {
+        let request = SketchRequest {
             time_range: SketchTimeRange {
                 start: Timestamp::new_millisecond(0),
                 end: Timestamp::new_millisecond(1),
@@ -487,17 +483,13 @@ mod test {
             columns: vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
-            max_read_bytes: None,
         };
         let engine = env.metric();
         let reader = RegionEngine::sketch_reader(&engine).unwrap();
-        for limit in [None, Some(128 * 1024 * 1024), Some(17)] {
-            request.max_read_bytes = limit;
-            reader
-                .query(env.default_physical_region_id(), request.clone())
-                .await
-                .unwrap();
-        }
+        reader
+            .query(env.default_physical_region_id(), request.clone())
+            .await
+            .unwrap();
         assert_eq!(
             reader
                 .query(env.default_logical_region_id(), request)

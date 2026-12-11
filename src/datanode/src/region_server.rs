@@ -2747,7 +2747,6 @@ mod tests {
             columns: vec!["v".into()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
-            max_read_bytes: None,
         };
         assert!(matches!(
             server

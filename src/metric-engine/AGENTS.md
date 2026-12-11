@@ -55,7 +55,6 @@ Sketch queries support physical regions only and forward through
 
 - Entry: `MetricEngine` in `src/metric-engine/src/engine.rs`, built via `try_new(mito, config)`.
 - `MetricEngine::put_regions_batch` returns each physical group's outcome with its input indices; a failed group does not stop other groups.
-- `MetricEngine::index_snapshot` reads the physical data region. Logical regions return `Unsupported`.
 - Trait: `impl RegionEngine for MetricEngine` (name = `"metric"`).
 - Depends on `mito2`, `store-api`, and `mito-codec` (sparse primary key codec).
 

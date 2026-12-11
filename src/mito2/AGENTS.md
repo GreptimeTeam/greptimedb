@@ -104,7 +104,7 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   field to false. External imports cannot establish trust, and internal file
   transfers preserve it.
 - **Sketch reads** (`engine/sketch.rs`): each query pins one `RegionIndexSnapshot`.
-  The handler consumes one file selection and one payload budget for the whole request.
+  All columns and operations share the same file selection.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file

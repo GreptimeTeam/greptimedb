@@ -718,7 +718,6 @@ mod tests {
         let server = RegionTestServer::start().await;
         let requester = server.create_requester(ChannelConfig::default(), false, false);
         let request = api::v1::region::SketchRequest {
-            max_read_bytes: None,
             sampling: Some(api::v1::region::SketchSamplingOptions {
                 max_files: 512,
                 seed: 42,

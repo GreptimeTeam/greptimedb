@@ -42,12 +42,7 @@ impl SketchReader for MitoEngine {
             .map_err(BoxedError::new)?;
         let range = TimestampRange::new(request.time_range.start, request.time_range.end)
             .expect("validated time range");
-        let ctx = SketchReadContext::new(
-            &snapshot,
-            range,
-            request.sampling,
-            request.max_read_bytes.unwrap_or(u64::MAX),
-        )?;
+        let ctx = SketchReadContext::new(&snapshot, range, request.sampling)?;
         handler.query(ctx, &request).await
     }
 }
@@ -68,7 +63,6 @@ mod tests {
         let engine = env.create_engine(Default::default()).await;
         let request = SketchRequest {
             sampling: None,
-            max_read_bytes: None,
             time_range: SketchTimeRange {
                 start: Timestamp::new_microsecond(1001),
                 end: Timestamp::new_microsecond(1000),

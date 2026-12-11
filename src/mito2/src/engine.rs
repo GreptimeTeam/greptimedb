@@ -134,7 +134,6 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
-use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
@@ -1863,13 +1862,6 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 impl RegionEngine for MitoEngine {
     fn sketch_reader(&self) -> Option<&dyn SketchReader> {
         self.inner.sketch_read_handler.as_ref().map(|_| self as _)
-    }
-
-    fn index_snapshot(
-        &self,
-        region_id: RegionId,
-    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
-        Ok(Box::new(self.build_index_snapshot(region_id)?))
     }
 
     fn name(&self) -> &str {

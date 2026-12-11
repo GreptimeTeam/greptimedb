@@ -16,7 +16,6 @@ use api::helper;
 use api::v1::{self, region as pb};
 use common_error::ext::BoxedError;
 use common_time::Timestamp;
-use common_time::timestamp::TimeUnit;
 use datatypes::value::Value;
 
 use super::invalid;
@@ -37,6 +36,15 @@ pub struct SketchTimeRange {
     pub start: Timestamp,
     /// Exclusive end.
     pub end: Timestamp,
+}
+
+impl SketchTimeRange {
+    fn validate(&self) -> Result<(), BoxedError> {
+        if self.start >= self.end {
+            return Err(invalid("sketch time range must have start before end"));
+        }
+        Ok(())
+    }
 }
 
 /// Denominator used by a KLL operation. NULL never becomes a quantile candidate.
@@ -91,18 +99,14 @@ pub struct SketchRequest {
     pub queries: Vec<SketchQuery>,
     /// Absent means inspect all candidate files. Missing sampled files are never replaced.
     pub sampling: Option<SketchSamplingOptions>,
-    /// Optional cumulative limit on sketch directory and algorithm payload bytes for the entire
-    /// call. `None` means unlimited. Exhaustion is an error, not a coverage gap.
-    pub max_read_bytes: Option<u64>,
 }
 
 impl SketchRequest {
     /// Validates algorithm-independent inputs before file selection or I/O.
     /// Implementations separately enforce resource limits and column/type compatibility.
     pub fn validate(&self) -> Result<(), BoxedError> {
-        let reason = if self.time_range.start >= self.time_range.end {
-            Some("sketch time range must have start before end")
-        } else if self
+        self.time_range.validate()?;
+        let reason = if self
             .sampling
             .is_some_and(|sampling| sampling.max_files == 0)
         {
@@ -158,13 +162,12 @@ impl TryFrom<pb::SketchTimeRange> for SketchTimeRange {
         let unit =
             v1::TimeUnit::try_from(range.time_unit).map_err(|_| invalid("unknown time unit"))?;
         let unit = helper::from_pb_time_unit(unit);
-        if range.start >= range.end {
-            return Err(invalid("sketch time range must have start before end"));
-        }
-        Ok(Self {
+        let range = Self {
             start: Timestamp::new(range.start, unit),
             end: Timestamp::new(range.end, unit),
-        })
+        };
+        range.validate()?;
+        Ok(range)
     }
 }
 
@@ -172,15 +175,12 @@ impl TryFrom<SketchTimeRange> for pb::SketchTimeRange {
     type Error = BoxedError;
 
     fn try_from(range: SketchTimeRange) -> Result<Self, Self::Error> {
-        let units = [range.start.unit(), range.end.unit()];
-        let unit = if units.contains(&TimeUnit::Nanosecond) {
-            TimeUnit::Nanosecond
-        } else if units.contains(&TimeUnit::Microsecond) {
-            TimeUnit::Microsecond
-        } else if units.contains(&TimeUnit::Millisecond) {
-            TimeUnit::Millisecond
+        let start_unit = range.start.unit();
+        let end_unit = range.end.unit();
+        let unit = if start_unit.factor() <= end_unit.factor() {
+            start_unit
         } else {
-            TimeUnit::Second
+            end_unit
         };
         let start = range
             .start
@@ -190,9 +190,7 @@ impl TryFrom<SketchTimeRange> for pb::SketchTimeRange {
             .end
             .convert_to(unit)
             .ok_or_else(|| invalid("end timestamp overflows wire unit"))?;
-        if start >= end {
-            return Err(invalid("sketch time range must have start before end"));
-        }
+        range.validate()?;
         Ok(Self {
             start: start.value(),
             end: end.value(),
@@ -295,7 +293,6 @@ impl TryFrom<pb::SketchRequest> for SketchRequest {
                 .time_range
                 .ok_or_else(|| invalid("missing sketch time range"))?
                 .try_into()?,
-            max_read_bytes: request.max_read_bytes,
             sampling: request.sampling.map(|sampling| SketchSamplingOptions {
                 max_files: sampling.max_files,
                 seed: sampling.seed,
@@ -319,7 +316,6 @@ impl SketchRequest {
         Ok(pb::SketchRequest {
             region_id: region_id.as_u64(),
             time_range: Some(self.time_range.try_into()?),
-            max_read_bytes: self.max_read_bytes,
             sampling: self.sampling.map(|sampling| pb::SketchSamplingOptions {
                 max_files: sampling.max_files,
                 seed: sampling.seed,
@@ -350,7 +346,6 @@ mod tests {
             columns: vec!["value".to_string()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
-            max_read_bytes: None,
         }
     }
 
@@ -487,7 +482,6 @@ mod tests {
     fn test_request_roundtrip() {
         let region_id = RegionId::new(42, 7);
         let request = SketchRequest {
-            max_read_bytes: Some(8192),
             sampling: Some(SketchSamplingOptions {
                 max_files: 512,
                 seed: 42,

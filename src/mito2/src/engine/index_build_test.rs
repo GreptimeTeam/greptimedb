@@ -3275,7 +3275,7 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
         "manual rebuild must not introduce sketches on flush files"
     );
     let all = common_time::range::TimestampRange::min_to_max();
-    let flush_snapshot = engine.index_snapshot(region_id).unwrap();
+    let flush_snapshot = engine.build_index_snapshot(region_id).unwrap();
     let inputs: Vec<_> = flush_snapshot
         .files(all, Some(0))
         .collect::<Result<_, _>>()
@@ -3315,14 +3315,14 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
     assert_eq!(before.index_version, 0);
     assert_tag_inverted_index(&region.access_layer, before.index_id()).await;
     assert_sketch_rows(&region.access_layer, before.index_id(), 4).await;
-    let compact_snapshot = engine.index_snapshot(region_id).unwrap();
+    let compact_snapshot = engine.build_index_snapshot(region_id).unwrap();
     let only_file = |snapshot: &dyn RegionIndexSnapshot| {
         let mut files = snapshot.files(all, None);
         let file = files.next().unwrap().unwrap().file;
         assert!(files.next().is_none());
         file
     };
-    let compact_file = only_file(compact_snapshot.as_ref());
+    let compact_file = only_file(&compact_snapshot);
     for input in &inputs {
         let key = crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
         assert!(
@@ -3341,7 +3341,7 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
         );
     }
     let original_key = compact_snapshot.index_file_key(&compact_file).unwrap();
-    let other_snapshot = engine.index_snapshot(region_id).unwrap();
+    let other_snapshot = engine.build_index_snapshot(region_id).unwrap();
     assert_eq!(
         original_key,
         other_snapshot.index_file_key(&compact_file).unwrap()
@@ -3373,8 +3373,8 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
             .as_ref(),
         &4usize.to_le_bytes()
     );
-    let rebuilt = engine.index_snapshot(region_id).unwrap();
-    let rebuilt_file = only_file(rebuilt.as_ref());
+    let rebuilt = engine.build_index_snapshot(region_id).unwrap();
+    let rebuilt_file = only_file(&rebuilt);
     assert_ne!(original_key, rebuilt.index_file_key(&rebuilt_file).unwrap());
     assert!(rebuilt.index_file_key(&compact_file).is_err());
     assert!(
