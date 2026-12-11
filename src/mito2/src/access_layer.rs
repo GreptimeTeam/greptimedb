@@ -46,7 +46,7 @@ use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSE
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
 use crate::series_index::samples::bulk::NarthexBulkPart;
-use crate::sst::file::{FileHandle, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId, UncommittedSsts};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
@@ -423,6 +423,56 @@ impl AccessLayer {
     ) -> Result<SstInfoArray> {
         self.write_sst_inner(request, write_opts, metrics, None)
             .await
+    }
+
+    /// Writes samples and their series index from one nonempty, sorted Narthex source.
+    /// The caller owns both artifacts on success and must publish them together.
+    /// No manifest edit is made here.
+    pub async fn write_narthex_pair(
+        self: &Arc<Self>,
+        request: SstWriteRequest,
+    ) -> Result<(SstInfo, FileMeta)> {
+        let region_id = request.metadata.region_id;
+        snafu::ensure!(
+            request.sst_write_format == FormatType::Narthex,
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "expected Narthex write format"
+            }
+        );
+        let guard = Arc::new(UncommittedSsts::new(
+            region_id,
+            self.clone(),
+            Some(request.cache_manager.clone()),
+        ));
+        let sequence = request.sequence_override();
+        let result = crate::sst::narthex::write_samples(
+            self,
+            request,
+            sequence,
+            Some(guard.clone()),
+            None,
+            true,
+        )
+        .await;
+        match result {
+            Ok((mut samples, Some(index))) if samples.len() == 1 => {
+                Ok((samples.pop().unwrap(), index))
+            }
+            Ok(_) => {
+                guard.cleanup().await;
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "expected a nonempty Narthex sample/index pair",
+                }
+                .fail()
+            }
+            Err(error) => {
+                // The samples may already be finalized when the series writer fails.
+                guard.cleanup().await;
+                Err(error)
+            }
+        }
     }
 
     /// Writes SSTs with explicit ownership and cooperative cancellation.

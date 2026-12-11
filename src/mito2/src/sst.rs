@@ -47,7 +47,7 @@ pub mod file_purger;
 pub mod file_ref;
 pub mod index;
 pub mod location;
-pub mod narthex;
+pub(crate) mod narthex;
 pub mod parquet;
 pub(crate) mod primary_key;
 pub(crate) mod upload;

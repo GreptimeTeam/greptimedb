@@ -2291,6 +2291,89 @@ impl mock::Write for FaultyWriter {
         self.inner.abort().await
     }
 }
+
+/// Exercise the external writer, including a series close failure after samples finish.
+#[rstest::rstest]
+#[tokio::test]
+async fn external_narthex_pair(#[values(false, true)] fail_series: bool) {
+    use crate::access_layer::{AccessLayer, OperationType, SstWriteRequest};
+    use crate::test_util::{TestEnv, sst_util::new_flat_source_from_record_batches};
+    use store_api::region_request::PathType;
+
+    let env = TestEnv::new().await;
+    let store = store().layer(
+        MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if fail_series && path.ends_with(".series") {
+                    Box::new(FaultyWriter {
+                        inner,
+                        fail_write: false,
+                        closing: None,
+                    })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap(),
+    );
+    let layer = Arc::new(AccessLayer::new(
+        "test/",
+        PathType::Data,
+        store.clone(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    ));
+    let metadata = metadata();
+    let source = new_flat_source_from_record_batches(vec![batch(
+        &metadata,
+        &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
+        false,
+    )]);
+    let result = layer
+        .write_narthex_pair(SstWriteRequest {
+            metadata,
+            source,
+            sst_write_format: crate::sst::FormatType::Narthex,
+            op_type: OperationType::Flush,
+            index_build_inputs: None,
+            cache_manager: Default::default(),
+            max_sequence: None,
+            preserve_row_sequence: false,
+            index_options: Default::default(),
+            index_config: Default::default(),
+            inverted_index_config: Default::default(),
+            fulltext_index_config: Default::default(),
+            bloom_filter_index_config: Default::default(),
+        })
+        .await;
+    let objects: Vec<_> = store
+        .list_with("test/")
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.metadata().is_file())
+        .collect();
+    if fail_series {
+        assert!(
+            result.is_err(),
+            "a failed series close must reject the whole pair"
+        );
+        assert!(
+            objects.is_empty(),
+            "unpublished parts left behind: {objects:?}"
+        );
+    } else {
+        let (samples, index) = result.unwrap();
+        assert_eq!((samples.num_rows, samples.num_series), (2, 2));
+        assert_eq!(samples.time_range, index.time_range);
+        assert!(matches!(index.format, FileFormat::NarthexSeriesIndex(_)));
+        assert!(objects.iter().any(|e| e.path().ends_with(".samples")));
+        assert!(objects.iter().any(|e| e.path().ends_with(".series")));
+    }
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] direct: bool) {
