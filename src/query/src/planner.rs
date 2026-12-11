@@ -504,22 +504,22 @@ impl DfLogicalPlanner {
         }
 
         if analyze {
-            if let Some(analyze_format) = explain.format {
-                match analyze_format {
-                    sqlparser::ast::AnalyzeFormat::TEXT | sqlparser::ast::AnalyzeFormat::JSON => {
-                        query_ctx.set_explain_format(analyze_format.to_string());
-                    }
-                    other => {
-                        return plan_err!(
-                            "EXPLAIN ANALYZE does not support FORMAT {other}, expected TEXT or JSON"
-                        )
-                        .context(PlanSqlSnafu);
-                    }
+            let analyze_explain_format = match explain.format {
+                None | Some(sqlparser::ast::AnalyzeFormat::TEXT) => ExplainFormat::Indent,
+                Some(sqlparser::ast::AnalyzeFormat::JSON) => ExplainFormat::PostgresJSON,
+                Some(other) => {
+                    return plan_err!(
+                        "EXPLAIN ANALYZE does not support FORMAT {other}, expected TEXT or JSON"
+                    )
+                    .context(PlanSqlSnafu);
                 }
+            };
+            if let Some(analyze_format) = explain.format {
+                query_ctx.set_explain_format(analyze_format.to_string());
             }
             Ok(LogicalPlan::Analyze(Analyze {
                 verbose,
-                format: ExplainFormat::Indent,
+                format: analyze_explain_format,
                 input: plan,
                 schema,
                 analyze_level: None,

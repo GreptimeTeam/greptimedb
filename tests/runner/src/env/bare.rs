@@ -32,8 +32,10 @@ use crate::client::MultiProtocolClient;
 use crate::cmd::bare::ServerAddr;
 use crate::cmd::compat_case::try_infer_version;
 use crate::cmd::datanode_overlay::PreparedDatanodeOverlay;
-use crate::formatter::{ErrorFormatter, MysqlFormatter, OutputFormatter, PostgresqlFormatter};
-use crate::protocol_interceptor::{MYSQL, PROTOCOL_KEY};
+use crate::formatter::{
+    ErrorFormatter, MysqlFormatter, OutputFormatter, PostgresExtendedFormatter, PostgresqlFormatter,
+};
+use crate::protocol_interceptor::{MYSQL, POSTGRES_EXTENDED, PROTOCOL_KEY};
 use crate::server_mode::{GrpcArgStyle, ServerMode};
 use crate::util;
 use crate::util::{PROGRAM, get_workspace_root, maybe_pull_binary};
@@ -781,6 +783,15 @@ impl GreptimeDB {
         }
     }
 
+    async fn postgres_extended_query(&self, _ctx: QueryContext, query: String) -> Box<dyn Display> {
+        let mut client = self.client.lock().await;
+
+        match client.postgres_extended_query(&query).await {
+            Ok(res) => Box::new(PostgresExtendedFormatter::from(res)),
+            Err(e) => Box::new(e),
+        }
+    }
+
     async fn mysql_query(&self, _ctx: QueryContext, query: String) -> Box<dyn Display> {
         let mut client = self.client.lock().await;
 
@@ -851,6 +862,11 @@ impl GreptimeDB {
                     Ok(res) => Ok(crate::formatter::MysqlFormatter::from(res).to_string()),
                     Err(e) => Err(e),
                 };
+            } else if protocol == POSTGRES_EXTENDED {
+                return match client.postgres_extended_query(query).await {
+                    Ok(res) => Ok(PostgresExtendedFormatter::from(res).to_string()),
+                    Err(e) => Err(e),
+                };
             } else {
                 // postgres
                 return match client.postgres_query(query).await {
@@ -909,9 +925,10 @@ impl Database for GreptimeDB {
         }
 
         if let Some(protocol) = ctx.context.get(PROTOCOL_KEY) {
-            // protocol is bound to be either "mysql" or "postgres"
             if protocol == MYSQL {
                 self.mysql_query(ctx, query).await
+            } else if protocol == POSTGRES_EXTENDED {
+                self.postgres_extended_query(ctx, query).await
             } else {
                 self.postgres_query(ctx, query).await
             }

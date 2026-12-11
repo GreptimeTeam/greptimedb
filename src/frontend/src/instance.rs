@@ -1109,6 +1109,14 @@ impl Instance {
         if !matches!(&plan, LogicalPlan::Analyze(_)) {
             query_ctx.clear_explain_options();
         }
+        if !matches!(&plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_))
+            && !matches!(
+                &stmt,
+                Some(Statement::Explain(_) | Statement::Tql(Tql::Explain(_) | Tql::Analyze(_)))
+            )
+        {
+            query_ctx.clear_explain_format();
+        }
         if let Some(stmt) = &stmt {
             self.check_unselected_mysql_database(stmt, &query_ctx)
                 .await?;
@@ -1124,20 +1132,28 @@ impl Instance {
 
         query_interceptor.pre_execute(stmt.as_ref(), Some(&plan), query_ctx.clone())?;
 
-        // TQL EXPLAIN/ANALYZE formats are consumed from the query context at
-        // execution time (see `optimize_physical_plan`); re-apply the side
-        // effect of `plan_tql` that was lost when the plan was built during
-        // Describe. `explain_format` is per-query state, so this never
-        // overwrites anything.
-        if let Some(Statement::Tql(tql)) = &stmt {
-            let format = match tql {
-                Tql::Explain(explain) => explain.format.as_ref(),
-                Tql::Analyze(analyze) => analyze.format.as_ref(),
-                Tql::Eval(_) => None,
-            };
-            if let Some(format) = format {
-                query_ctx.set_explain_format(format.to_string());
+        // SQL EXPLAIN and TQL EXPLAIN/ANALYZE formats are consumed from the
+        // query context at execution time (see `optimize_physical_plan`);
+        // re-apply the side effect of planning that was lost when the plan was
+        // built during Describe. `explain_format` is per-query state, so this
+        // never overwrites anything.
+        match &stmt {
+            Some(Statement::Explain(explain)) => {
+                if let Some(format) = explain.format() {
+                    query_ctx.set_explain_format(format.to_string());
+                }
             }
+            Some(Statement::Tql(tql)) => {
+                let format = match tql {
+                    Tql::Explain(explain) => explain.format.as_ref(),
+                    Tql::Analyze(analyze) => analyze.format.as_ref(),
+                    Tql::Eval(_) => None,
+                };
+                if let Some(format) = format {
+                    query_ctx.set_explain_format(format.to_string());
+                }
+            }
+            _ => {}
         }
 
         let query = stmt

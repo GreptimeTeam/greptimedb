@@ -99,6 +99,26 @@ EXPLAIN ANALYZE FORMAT JSON SELECT f.v, d.label FROM est_fact f INNER JOIN est_d
 -- SQLNESS REPLACE "RoundRobinBatch\(\d+\)" "RoundRobinBatch(REDACTED)"
 EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT ts, label FROM est_dim;
 
+-- PostgreSQL extended query protocol (Parse/Describe -> Bind/Execute) preserves FORMAT JSON
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE "elapsed_compute":\d+ "elapsed_compute":0
+-- SQLNESS REPLACE "memory_usage":\d+ "memory_usage":0
+-- SQLNESS REPLACE "metrics":\{[^}]*\} "metrics":{}
+-- SQLNESS REPLACE "param":"(?:\\.|[^"\\])*region=\d+\(\d+,\s+\d+\)(?:\\.|[^"\\])*" "param":"SCAN_REDACTED"
+-- SQLNESS REPLACE "param":"peers=\[(?:\\.|[^"\\])*" "param":"MERGE_SCAN_REDACTED"
+-- SQLNESS REPLACE "RoundRobinBatch\(\d+\)" "RoundRobinBatch(REDACTED)"
+-- SQLNESS PROTOCOL POSTGRES_EXTENDED
+EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT ts, label FROM est_dim;
+
+-- EmptyExec has no runtime metrics yet still reports Exact(0) in VERBOSE FORMAT JSON
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE "elapsed_compute":\d+ "elapsed_compute":0
+-- SQLNESS REPLACE "memory_usage":\d+ "memory_usage":0
+-- SQLNESS REPLACE "metrics":\{[^}]*\} "metrics":{}
+EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT ts, v FROM est_fact WHERE false;
+
 -- Invalid EXPLAIN ANALYZE format fails cleanly at planning time
 EXPLAIN ANALYZE FORMAT GRAPHVIZ SELECT ts, v FROM est_fact;
 

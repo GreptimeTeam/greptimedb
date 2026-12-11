@@ -17,7 +17,7 @@
 //! The code skeleton is taken from `datafusion/physical-plan/src/analyze.rs`
 
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ahash::HashMap;
 use arrow::array::{StringBuilder, UInt32Builder};
@@ -67,6 +67,8 @@ pub struct DistAnalyzeExec {
     properties: Arc<PlanProperties>,
     verbose: bool,
     format: AnalyzeFormat,
+    /// Pre-execution Stage 0 estimated row counts captured once when `execute` starts.
+    stage_0_estimated_rows: OnceLock<Arc<[Option<EstimatedRows>]>>,
 }
 
 impl DistAnalyzeExec {
@@ -80,6 +82,7 @@ impl DistAnalyzeExec {
             properties,
             verbose,
             format,
+            stage_0_estimated_rows: OnceLock::new(),
         }
     }
 
@@ -99,6 +102,11 @@ impl DistAnalyzeExec {
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
     }
+
+    /// Returns the pre-execution Stage 0 row-count estimates captured when execution started.
+    pub(crate) fn stage_0_estimated_rows(&self) -> Option<Arc<[Option<EstimatedRows>]>> {
+        self.stage_0_estimated_rows.get().cloned()
+    }
 }
 
 /// Returns verbose analyze metrics as JSON values using the same `JsonMetrics` shape
@@ -112,13 +120,20 @@ pub fn analyze_plan_metrics_to_json_value(
     plan: &Arc<dyn ExecutionPlan>,
     verbose: bool,
 ) -> serde_json::Result<Value> {
-    let input = plan
-        .downcast_ref::<DistAnalyzeExec>()
-        .map(|exec| exec.input().clone())
-        .unwrap_or_else(|| plan.clone());
+    let (input, stage_0_estimated_rows) = match plan.downcast_ref::<DistAnalyzeExec>() {
+        Some(exec) => (
+            exec.input().clone(),
+            if verbose {
+                exec.stage_0_estimated_rows()
+            } else {
+                None
+            },
+        ),
+        None => (plan.clone(), None),
+    };
 
     let mut stages = Vec::new();
-    let mut collector = MetricCollector::new(verbose);
+    let mut collector = MetricCollector::with_estimated_rows(verbose, stage_0_estimated_rows);
     accept(input.as_ref(), &mut collector).unwrap();
     stages.push(json!({
         "stage": 0,
@@ -223,8 +238,10 @@ impl ExecutionPlan for DistAnalyzeExec {
         }
 
         // Snapshot Stage 0 estimated row counts once before execution begins.
-        let stage_0_estimated_rows: Arc<[Option<EstimatedRows>]> =
-            Arc::from(collect_plan_estimated_rows(self.input.as_ref()));
+        let stage_0_estimated_rows = self
+            .stage_0_estimated_rows
+            .get_or_init(|| Arc::from(collect_plan_estimated_rows(self.input.as_ref())))
+            .clone();
 
         // Wrap the input plan using `CoalescePartitionsExec` to poll multiple
         // partitions in parallel
@@ -1058,5 +1075,62 @@ mod tests {
                 "expected branch_{idx} at children[{idx}], got {param}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_empty_exec_verbose_json_and_terminal_stream_reuses_stage_0_snapshot() {
+        use arrow::array::StringArray;
+        use common_recordbatch::adapter::plan_estimated_rows_snapshot_count;
+
+        let input = empty_plan("x");
+        assert!(input.metrics().is_none());
+
+        let analyze: Arc<dyn ExecutionPlan> =
+            Arc::new(DistAnalyzeExec::new(input, true, AnalyzeFormat::JSON));
+        let before = plan_estimated_rows_snapshot_count();
+        let mut stream = analyze
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        assert_eq!(
+            plan_estimated_rows_snapshot_count() - before,
+            1,
+            "DistAnalyzeExec::execute must snapshot Stage 0 once"
+        );
+
+        // Periodic sampling (`verbose = false`) must not recompute or attach estimated_rows.
+        let periodic = analyze_plan_metrics_to_json_value(&analyze, false).unwrap();
+        assert_eq!(plan_estimated_rows_snapshot_count() - before, 1);
+        assert!(periodic[0]["plan"].get("estimated_rows").is_none());
+
+        // Drain the output stream (produces Stage 0 JSON from the pre-execution snapshot).
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            batches.push(batch.unwrap());
+        }
+        assert_eq!(batches.len(), 1);
+        let plan_col = batches[0]
+            .column_by_name(PLAN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let output_stage0: Value = serde_json::from_str(plan_col.value(0)).unwrap();
+        assert_eq!(
+            output_stage0["estimated_rows"],
+            json!({"rows": 0, "precision": "exact"}),
+            "EmptyExec without runtime metrics must report Exact(0) in verbose JSON"
+        );
+
+        // Terminal metrics (`verbose = true`) must reuse the exact same Stage 0 snapshot without recomputing.
+        let terminal = analyze_plan_metrics_to_json_value(&analyze, true).unwrap();
+        assert_eq!(
+            plan_estimated_rows_snapshot_count() - before,
+            1,
+            "terminal metrics must reuse the cached Stage 0 snapshot without recomputing"
+        );
+        assert_eq!(
+            terminal[0]["plan"]["estimated_rows"], output_stage0["estimated_rows"],
+            "terminal metrics must match output Stage 0 estimated_rows"
+        );
     }
 }

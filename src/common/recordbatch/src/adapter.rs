@@ -733,7 +733,7 @@ impl ExecutionPlanVisitor for MetricCollector {
             .and_then(|rows| rows.get(self.visit_index).copied().flatten());
         self.visit_index += 1;
 
-        // skip if no metric available
+        // skip runtime metrics if unavailable, while preserving precomputed estimates
         let Some(metric) = plan.metrics() else {
             self.record_batch_metrics.plan_metrics.push(PlanMetrics {
                 plan: plan.name().to_string(),
@@ -741,7 +741,7 @@ impl ExecutionPlanVisitor for MetricCollector {
                 level: self.current_level,
                 metrics: vec![],
                 native: None,
-                estimated_rows: None,
+                estimated_rows: node_estimated_rows,
             });
             self.current_level += 1;
             return Ok(true);
@@ -911,11 +911,13 @@ impl RecordBatchMetrics {
                         lines.next().unwrap_or_default(),
                     )?;
                     let estimated_str = match metric.estimated_rows {
-                        Some(est) => Some(est.to_string()),
+                        Some(est) if self.verbose || !metric.metrics.is_empty() => {
+                            Some(est.to_string())
+                        }
                         None if self.verbose && !metric.metrics.is_empty() => {
                             Some("Absent".to_string())
                         }
-                        None => None,
+                        _ => None,
                     };
                     let mut emitted_estimated = false;
                     for (label, value) in &metric.metrics {
@@ -2533,30 +2535,60 @@ mod test {
             &[("output_rows", 2), ("elapsed_compute", 500_000)],
         );
         let metricless_coop = plan_metrics(0, "CooperativeExec", &[]);
+        let mut metricless_empty = plan_metrics(0, "EmptyExec", &[]);
+        metricless_empty.estimated_rows = Some(EstimatedRows::Exact(0));
 
         let metrics = RecordBatchMetrics {
-            plan_metrics: vec![metricless_coop, absent_filter, exact_scan],
+            plan_metrics: vec![metricless_coop, metricless_empty, absent_filter, exact_scan],
             ..Default::default()
         };
 
-        // Non-verbose EXPLAIN ANALYZE: CooperativeExec stays metrics=[], Absent omitted, Exact rendered after elapsed_compute.
+        // Non-verbose EXPLAIN ANALYZE: metricless operators stay metrics=[], Absent omitted, Exact rendered after elapsed_compute.
         assert_eq!(
             metrics.display_with_verbose(false).to_string(),
             concat!(
                 " CooperativeExec metrics=[]\n",
+                " EmptyExec metrics=[]\n",
                 " FilterExec: a > 1 metrics=[output_rows: 2, elapsed_compute: 500us, ]\n",
                 "  RegionScanExec metrics=[output_rows: 3, elapsed_compute: 1.0ms, estimated_rows: Exact(3), output_bytes: 1.0KiB, ]\n",
             )
         );
 
-        // Verbose EXPLAIN ANALYZE VERBOSE: CooperativeExec stays metrics=[], operators with metrics output Exact/Inexact/Absent.
+        // Verbose EXPLAIN ANALYZE VERBOSE: CooperativeExec without estimate stays metrics=[],
+        // metricless EmptyExec renders its known Exact(0), operators with metrics output Exact/Inexact/Absent.
         assert_eq!(
             metrics.display_with_verbose(true).to_string(),
             concat!(
                 " CooperativeExec metrics=[]\n",
+                " EmptyExec metrics=[estimated_rows: Exact(0), ]\n",
                 " FilterExec: a > 1 metrics=[output_rows: 2, elapsed_compute: 500us, estimated_rows: Absent, ]\n",
                 "  RegionScanExec metrics=[output_rows: 3, elapsed_compute: 1.0ms, estimated_rows: Exact(3), output_bytes: 1.0KiB, ]\n",
             )
+        );
+    }
+
+    #[test]
+    fn test_metric_collector_preserves_estimated_rows_without_runtime_metrics() {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let schema = Arc::new(datatypes::arrow::datatypes::Schema::new(vec![Field::new(
+            "a",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let empty = EmptyExec::new(schema);
+        assert!(empty.metrics().is_none());
+
+        let estimated = Arc::from(collect_plan_estimated_rows(&empty));
+        let mut collector = MetricCollector::with_estimated_rows(true, Some(estimated));
+        accept(&empty, &mut collector).unwrap();
+
+        let collected = collector.record_batch_metrics;
+        assert_eq!(collected.plan_metrics.len(), 1);
+        assert!(collected.plan_metrics[0].metrics.is_empty());
+        assert_eq!(
+            collected.plan_metrics[0].estimated_rows,
+            Some(EstimatedRows::Exact(0))
         );
     }
 }
