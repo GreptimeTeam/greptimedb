@@ -2393,7 +2393,8 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(read_format.skip_fixed_columns());
+        read_format.skip_fixed_columns();
+        assert!(!read_format.has_fixed_columns());
 
         let plan = build_reader_filter_plan(
             Some(&Predicate::new(vec![col("field_0").gt(lit(1_u64))])),

@@ -257,20 +257,18 @@ impl FlatReadFormat {
     }
 
     /// Stops reading the time index and internal columns, so batches hold only the
-    /// projected columns. Returns false and keeps them if the projection includes the
-    /// time index or the file uses the primary key format.
+    /// projected columns. Keeps them if the projection includes the time index or the
+    /// file uses the primary key format.
     ///
     /// Must be called before setting an override sequence or reading the primary key
     /// as binary, which rewrite those columns.
-    pub(crate) fn skip_fixed_columns(&mut self) -> bool {
+    pub(crate) fn skip_fixed_columns(&mut self) {
         debug_assert!(self.override_sequence.is_none() && self.pk_dict_wrap_schema.is_none());
-        let ParquetAdapter::Flat(p) = &mut self.parquet_adapter else {
-            return false;
-        };
-        if p.format_projection.drop_fixed_columns() {
+        if let ParquetAdapter::Flat(p) = &mut self.parquet_adapter
+            && p.format_projection.drop_fixed_columns()
+        {
             self.has_fixed_columns = false;
         }
-        !self.has_fixed_columns
     }
 
     /// Returns whether batches end with the time index and internal columns.

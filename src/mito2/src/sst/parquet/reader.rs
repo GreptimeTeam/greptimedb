@@ -220,8 +220,6 @@ pub struct ParquetReaderBuilder {
     enable_predicate_prefilter: bool,
     /// Whether to apply simple time index filters during the normal precise-filter pass.
     postpone_time_index_filter: bool,
-    /// Whether to decode primary key values eagerly when reading primary key format SSTs.
-    decode_primary_key_values: bool,
     page_index_policy: PageIndexPolicy,
     defer_optional_page_index: bool,
     /// Scan-wide hint for rows in a decoded batch.
@@ -265,7 +263,6 @@ impl ParquetReaderBuilder {
             pre_filter_mode: PreFilterMode::All,
             enable_predicate_prefilter: true,
             postpone_time_index_filter: false,
-            decode_primary_key_values: false,
             page_index_policy: Default::default(),
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
@@ -383,13 +380,6 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn postpone_time_index_filter(mut self, postpone: bool) -> Self {
         self.postpone_time_index_filter = postpone;
-        self
-    }
-
-    /// Decodes primary key values eagerly when reading primary key format SSTs.
-    #[must_use]
-    pub(crate) fn decode_primary_key_values(mut self, decode: bool) -> Self {
-        self.decode_primary_key_values = decode;
         self
     }
 

@@ -1746,12 +1746,6 @@ impl ScanInput {
     ) -> Result<FileRangeBuilder> {
         let may_build_selective_row_selection = predicate.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
-        let decode_pk_values = !self.compaction
-            && self
-                .mapper
-                .read_columns()
-                .column_ids_iter()
-                .any(|column_id| self.mapper.metadata().primary_key.contains(&column_id));
         let reader = self
             .access_layer
             .read_sst(file.clone())
@@ -1774,7 +1768,6 @@ impl ScanInput {
             .compaction(self.compaction)
             .pre_filter_mode(pre_filter_mode)
             .postpone_time_index_filter(postpone_time_index_filter)
-            .decode_primary_key_values(decode_pk_values)
             .skip_fixed_columns(self.skip_fixed_columns && !self.compaction)
             .build_reader_input(reader_metrics)
             .await;
