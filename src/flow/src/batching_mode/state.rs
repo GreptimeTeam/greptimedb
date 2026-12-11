@@ -693,11 +693,13 @@ impl DirtyTimeWindows {
                 // too large a window, split it
                 // split at window_size * times
                 let surplus = max_time_range - cur_time_range;
-                if surplus.num_seconds() < window_size.num_seconds() {
+                if surplus < window_size {
                     // Skip splitting if surplus is smaller than window_size
                     break;
                 }
-                let times = surplus.num_seconds() / window_size.num_seconds();
+                // Both are positive here; whole seconds would overshoot a fractional window.
+                let times =
+                    surplus.to_std().unwrap().as_nanos() / window_size.to_std().unwrap().as_nanos();
 
                 let split_offset = window_size * times as i32;
                 let split_at = start
@@ -1244,6 +1246,24 @@ mod test {
         assert_eq!(
             BTreeMap::from([(Timestamp::new_second(5), Some(Timestamp::new_second(15)))]),
             dirty.windows
+        );
+
+        // A probed window can be a fractional number of seconds.
+        let mut dirty = DirtyTimeWindows::default();
+        dirty.add_window(
+            Timestamp::new_millisecond(0),
+            Some(Timestamp::new_millisecond(10_000)),
+        );
+        let filter = dirty
+            .gen_filter_exprs("ts", None, chrono::Duration::milliseconds(1750), 2, 0, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vec![(
+                Timestamp::new_millisecond(0),
+                Timestamp::new_millisecond(3500)
+            )],
+            filter.time_ranges
         );
     }
 
