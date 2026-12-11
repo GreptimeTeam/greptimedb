@@ -223,7 +223,8 @@ pub(crate) struct PrefetchedRanges {
     bytes: Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>,
     /// Metrics of the read, added to the metrics of the reader that uses the bytes.
     fetch_metrics: ParquetFetchMetrics,
-    /// Memory and window charge released when every clone, and so the bytes, is dropped.
+    /// Memory and window charge released when every clone is dropped, which is when a
+    /// reader takes the bytes or the read is discarded.
     held: Arc<Held>,
 }
 
@@ -290,30 +291,27 @@ impl PrefetchedRanges {
         ranges.iter().map(|range| range.end - range.start).sum()
     }
 
-    /// Memory the fetched bytes of `ranges` can keep alive: they are slices of the
-    /// pages of a page cache with `page_size`, or without one, of the buffers a
-    /// storage read fills.
+    /// Memory the fetched bytes of `ranges` can keep alive. A page cache with
+    /// `page_size` returns a range within one page as a slice of the page and copies
+    /// a range across pages into its own buffer. Without one, the bytes are slices of
+    /// the buffers a storage read fills.
     pub(crate) fn charge_of(ranges: &[Range<u64>], page_size: Option<u64>) -> u64 {
         let Some(page_size) = page_size else {
             return compute_total_range_size(ranges).0;
         };
-        let mut pages: Vec<_> = ranges
-            .iter()
-            .map(|range| {
-                range.start / page_size * page_size..range.end.div_ceil(page_size) * page_size
-            })
-            .collect();
-        pages.sort_unstable_by_key(|range| range.start);
-        let mut charge = 0;
-        let mut covered = 0;
-        for range in pages {
-            let start = range.start.max(covered);
-            if range.end > start {
-                charge += range.end - start;
-                covered = range.end;
+        let mut copied = 0;
+        let mut pages = Vec::new();
+        for range in ranges.iter().filter(|range| !range.is_empty()) {
+            let page = range.start / page_size;
+            if (range.end - 1) / page_size == page {
+                pages.push(page);
+            } else {
+                copied += range.end - range.start;
             }
         }
-        charge
+        pages.sort_unstable();
+        pages.dedup();
+        copied + pages.len() as u64 * page_size
     }
 
     /// Total length of the ranges.
@@ -567,11 +565,10 @@ mod tests {
 
     #[test]
     fn test_charge_of_covers_the_pages_the_bytes_pin() {
-        // Ranges in a page cache pin whole pages; overlapping pages count once.
-        let ranges = [0..10, 100..70_000, 65_536..65_600, 200_000..200_001];
+        // Ranges within page 0 share it; the range across pages 0 and 1 is a copy.
         assert_eq!(
-            PrefetchedRanges::charge_of(&ranges, Some(65_536)),
-            2 * 65_536 + 65_536
+            PrefetchedRanges::charge_of(&[0..1, 1..128, 10..20, 200..201, 5..5], Some(64)),
+            64 + 127 + 64
         );
         // Without a page cache, a merged storage read pins its pooled buffers.
         assert_eq!(

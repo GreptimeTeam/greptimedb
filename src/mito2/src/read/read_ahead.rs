@@ -28,7 +28,7 @@ use crate::sst::parquet::push_decoder::PrefetchedRanges;
 /// Maximum number of row groups read ahead of the one being read. Callers also
 /// look at most this many row groups ahead.
 pub(crate) const MAX_ROW_GROUPS: usize = 8;
-/// Maximum bytes a read-ahead holds, until their readers drop them.
+/// Maximum bytes a read-ahead holds until readers take them.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Percent of the scan memory limit set aside for reading ahead.
 pub(crate) const MEMORY_PERCENT: usize = 15;

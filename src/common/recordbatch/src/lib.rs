@@ -24,6 +24,7 @@ pub mod util;
 use std::fmt::{self, Write};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use adapter::RecordBatchMetrics;
 use arc_swap::ArcSwapOption;
@@ -714,7 +715,8 @@ pub struct QueryMemoryTrackerBuilder {
 
 impl QueryMemoryTrackerBuilder {
     /// Set a callback to be called whenever the usage changes successfully.
-    /// The callback receives the new total usage in bytes.
+    /// The callback receives the new total usage of required and optional
+    /// reservations in bytes.
     ///
     /// # Note
     /// The callback is called after both successful `track()` and stream drop.
@@ -767,7 +769,8 @@ impl QueryMemoryTrackerBuilder {
     /// Build a [`QueryMemoryTracker`] from this builder.
     pub fn build(self) -> QueryMemoryTracker {
         let metrics = CallbackMemoryMetrics::new(self.on_update, self.on_exhausted, self.on_reject);
-        let optional_limit = self.limit * self.optional_percent / 100;
+        let optional_limit = self.limit / 100 * self.optional_percent
+            + self.limit % 100 * self.optional_percent / 100;
         let manager = MemoryManager::with_granularity(
             (self.limit - optional_limit) as u64,
             PermitGranularity::Kilobyte,
@@ -778,7 +781,7 @@ impl QueryMemoryTrackerBuilder {
             MemoryManager::with_granularity(
                 optional_limit as u64,
                 PermitGranularity::Kilobyte,
-                CallbackMemoryMetrics::new(None, None, None),
+                metrics.for_optional(),
             )
         });
 
@@ -820,6 +823,8 @@ impl StreamMemoryTracker {
 #[derive(Clone)]
 struct CallbackMemoryMetrics {
     inner: Arc<CallbackMemoryMetricsInner>,
+    /// Whether this reports the optional pool, which reports usage but not exhaustion.
+    optional: bool,
 }
 
 type UpdateCallback = Arc<dyn Fn(usize) + Send + Sync>;
@@ -830,6 +835,8 @@ struct CallbackMemoryMetricsInner {
     on_update: Option<UpdateCallback>,
     on_exhausted: Option<UnitCallback>,
     on_reject: Option<RejectCallback>,
+    /// Usage of the required and the optional pool.
+    in_use: [AtomicUsize; 2],
 }
 
 impl CallbackMemoryMetrics {
@@ -843,7 +850,16 @@ impl CallbackMemoryMetrics {
                 on_update,
                 on_exhausted,
                 on_reject,
+                in_use: Default::default(),
             }),
+            optional: false,
+        }
+    }
+
+    fn for_optional(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            optional: true,
         }
     }
 
@@ -870,13 +886,17 @@ impl MemoryMetrics for CallbackMemoryMetrics {
     fn set_limit(&self, _: i64) {}
 
     fn set_in_use(&self, bytes: i64) {
+        let in_use = &self.inner.in_use;
+        in_use[self.optional as usize].store(bytes.max(0) as usize, Ordering::Relaxed);
         if let Some(callback) = &self.inner.on_update {
-            callback(bytes.max(0) as usize);
+            callback(in_use[0].load(Ordering::Relaxed) + in_use[1].load(Ordering::Relaxed));
         }
     }
 
     fn inc_exhausted(&self, _: &str) {
-        if let Some(callback) = &self.inner.on_exhausted {
+        if !self.optional
+            && let Some(callback) = &self.inner.on_exhausted
+        {
             callback();
         }
     }
@@ -1422,8 +1442,11 @@ mod tests {
     fn test_optional_reservations_use_their_own_share() {
         let rejected = Arc::new(AtomicUsize::new(0));
         let rejected_counter = rejected.clone();
+        let usage = Arc::new(AtomicUsize::new(0));
+        let usage_gauge = usage.clone();
         let tracker = QueryMemoryTracker::builder(10 * MB)
             .optional_percent(20)
+            .on_update(move |bytes| usage_gauge.store(bytes, Ordering::Relaxed))
             .on_reject(move || {
                 rejected_counter.fetch_add(1, Ordering::Relaxed);
             })
@@ -1431,11 +1454,15 @@ mod tests {
         assert_eq!(tracker.limit(), 8 * MB);
 
         // Optional work fills its 2 MiB share; required work still gets all 8 MiB.
+        // The usage callback reports both pools.
         let optional = tracker.try_reserve_optional(2 * MB).unwrap();
+        assert_eq!(usage.load(Ordering::Relaxed), 2 * MB);
         assert!(tracker.try_reserve_optional(1).is_none());
         assert_eq!(rejected.load(Ordering::Relaxed), 0);
         let _required = tracker.reserve(8 * MB).unwrap();
+        assert_eq!(usage.load(Ordering::Relaxed), 10 * MB);
         drop(optional);
+        assert_eq!(usage.load(Ordering::Relaxed), 8 * MB);
 
         // Rounding keeps the permit a small reservation was charged.
         let small = tracker.try_reserve_optional(300).unwrap();
