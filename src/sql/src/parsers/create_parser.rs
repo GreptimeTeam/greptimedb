@@ -2962,6 +2962,26 @@ ENGINE=mito";
     }
 
     #[test]
+    fn test_inline_time_index_roundtrips_column_name() {
+        let parse = |sql: &str| {
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        for columns in [
+            "ts TIMESTAMP TIME INDEX",
+            r#""Ts" TIMESTAMP TIME INDEX"#,
+            "`Ts` TIMESTAMP TIME INDEX",
+            r#""Ts" TIMESTAMP TIME INDEX, TIME INDEX ("Ts")"#,
+            r#""ts" TIMESTAMP TIME INDEX, TIME INDEX (ts)"#,
+        ] {
+            let create = parse(&format!("CREATE TABLE t (v DOUBLE, {columns})"));
+            assert_eq!(create, parse(&create.to_string()), "{create}");
+        }
+    }
+
+    #[test]
     fn test_parse_partitions_with_error_syntax() {
         let sql = r"
 CREATE TABLE rcx ( ts TIMESTAMP TIME INDEX, a INT, b STRING, c INT )

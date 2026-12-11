@@ -1185,6 +1185,31 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[test]
+    fn test_show_roundtrips_quoted_names() {
+        for sql in [
+            "SHOW COLUMNS IN t IN d",
+            r#"SHOW FULL COLUMNS IN "Tbl" IN "Db""#,
+            r#"SHOW INDEX IN "Tbl" IN "Db""#,
+            r#"SHOW REGION IN "Tbl" IN "Db""#,
+            r#"SHOW TABLES IN "Db""#,
+            r#"SHOW FULL TABLES IN "Db""#,
+            r#"SHOW TABLE STATUS IN "Db""#,
+            r#"SHOW FLOWS IN "Db""#,
+            r#"SHOW VIEWS IN "Db""#,
+        ] {
+            let stmt = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+            assert_eq!(sql, stmt.to_string());
+        }
+    }
+
     fn parse_show_table_status(sql: &str) -> ShowTableStatus {
         let result =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default());
