@@ -83,6 +83,7 @@ serde_json.workspace = true
 serde_with.workspace = true
 smallvec.workspace = true
 snafu.workspace = true
+stacker.workspace = true
 store-api.workspace = true
 strum.workspace = true
 table.workspace = true

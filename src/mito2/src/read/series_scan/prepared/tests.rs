@@ -2556,8 +2556,14 @@ fn keyed_rows(chunks: &[RawSeriesChunk]) -> Vec<(Vec<u8>, i64, f64)> {
 /// chunks, which is what makes a misplaced flag observable, and puts the second series' rows in the
 /// same final part as the first series' last row, so the last chunk of the stream is not the only
 /// one that can be right by accident.
-#[tokio::test]
-async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
+#[test]
+fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
+    crate::test_util::block_on_grown_stack(
+        narthex_prepared_raw_closes_each_series_at_its_last_chunk_body(),
+    )
+}
+
+async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk_body() {
     let (_env, engine, region) = narthex_region(
         "narthex-finality",
         store_api::storage::RegionId::new(91, 0),
@@ -2635,8 +2641,14 @@ async fn narthex_prepared_raw_closes_each_series_at_its_last_chunk() {
 /// increasing"), yet nothing proved a Narthex prepared read keeps that promise: the timestamp
 /// `1500` is written to two SSTs and a reader that concatenates parts instead of merging them
 /// emits it again after `2000`.
-#[tokio::test]
-async fn narthex_prepared_raw_orders_same_timestamp_across_parts() {
+#[test]
+fn narthex_prepared_raw_orders_same_timestamp_across_parts() {
+    crate::test_util::block_on_grown_stack(
+        narthex_prepared_raw_orders_same_timestamp_across_parts_body(),
+    )
+}
+
+async fn narthex_prepared_raw_orders_same_timestamp_across_parts_body() {
     let (_env, engine, region) = narthex_region(
         "narthex-order",
         store_api::storage::RegionId::new(92, 0),

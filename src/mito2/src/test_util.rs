@@ -23,6 +23,7 @@ pub mod version_util;
 pub mod wal_util;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1890,4 +1891,23 @@ pub(crate) fn mock_schema_metadata_manager() -> (Arc<SchemaMetadataManager>, KvB
         Arc::new(SchemaMetadataManager::new(table_schema_cache, schema_cache)),
         kv_backend as KvBackendRef,
     )
+}
+
+/// Stack a series-index read test runs on: the 8 MiB `common_runtime` gives a query worker.
+const TEST_WORKLOAD_STACK: usize = 8 * 1024 * 1024;
+
+/// Runs `future` to completion on a current-thread runtime with a worker-sized stack.
+///
+/// The Narthex read path nests debug-build poll frames - the prepared series chain, then a columnar
+/// block read, its cached projection and the cache load beneath it - that add up to just over the
+/// 2 MiB a test thread gets, though not the 8 MiB a worker gets. Growing the stack keeps a test that
+/// reads a series index green without `RUST_MIN_STACK`.
+pub(crate) fn block_on_grown_stack<F: Future>(future: F) -> F::Output {
+    stacker::grow(TEST_WORKLOAD_STACK, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build a test runtime")
+            .block_on(future)
+    })
 }
