@@ -984,10 +984,17 @@ impl RegionServer {
             .find_engine(region_id)?
             .context(RegionNotFoundSnafu { region_id })?;
         // A stale route must not supply estimates from an unconfirmed leader.
-        ensure!(
-            engine.is_confirmed_leader(region_id) == Some(true),
-            RegionNotReadySnafu { region_id }
-        );
+        match engine.is_confirmed_leader(region_id) {
+            Some(true) => {}
+            None if engine
+                .as_any()
+                .downcast_ref::<MetricEngine>()
+                .is_some_and(|metric| metric.is_logical_region(region_id)) =>
+            {
+                return error::SketchReaderUnavailableSnafu { region_id }.fail();
+            }
+            _ => return RegionNotReadySnafu { region_id }.fail(),
+        }
         let reader = engine
             .sketch_reader()
             .context(error::SketchReaderUnavailableSnafu { region_id })?;
@@ -2750,6 +2757,22 @@ mod tests {
             server.handle_sketch_request(request.clone()).await,
             Err(error::Error::RegionNotFound { .. })
         ));
+        let mut env = TestEnv::with_prefix("logical-region-sketch").await;
+        let (metric_server, _, inserts) = metric_batch_test_regions(&mut env).await;
+        let logical_request = api::v1::region::SketchRequest {
+            region_id: inserts[0].region_id,
+            ..request.clone()
+        };
+        let error = metric_server
+            .handle_sketch_request(logical_request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::Unsupported);
+        assert_eq!(
+            error.retry_hint(),
+            common_error::ext::RetryHint::NonRetryable
+        );
+
         for confirmed in [false, true] {
             let (engine, _receiver) =
                 MockRegionEngine::with_custom_apply_fn("no-sketch", |engine| {

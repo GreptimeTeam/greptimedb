@@ -657,6 +657,15 @@ impl MetricEngine {
         self.inner.mito.clone()
     }
 
+    /// Returns whether this region is registered as a logical metric region.
+    pub fn is_logical_region(&self, region_id: RegionId) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap()
+            .is_logical_region_exist(region_id)
+    }
+
     /// Writes all physical-region groups and retains each group's outcome.
     pub async fn put_regions_batch(
         &self,
