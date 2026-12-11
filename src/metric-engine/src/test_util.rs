@@ -360,8 +360,8 @@ pub fn alter_logical_region_add_tag_columns(
     }
 }
 
-/// Returns a [RegionOpenRequest] that opens the physical region in
-/// [`TestEnv::default_table_dir`].
+/// Returns a [RegionOpenRequest] that opens the physical region with
+/// [`TestEnv::default_table_dir`] as its table directory.
 pub fn open_default_physical_region_request() -> RegionOpenRequest {
     RegionOpenRequest {
         engine: METRIC_ENGINE_NAME.to_string(),
