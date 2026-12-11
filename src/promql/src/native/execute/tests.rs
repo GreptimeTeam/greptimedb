@@ -1614,6 +1614,126 @@ fn a_varying_scalar_is_broadcast_on_its_side() {
     }
 }
 
+/// A per-point scalar reaches native histogram samples with the forms a constant scalar has, where
+/// the dynamic kernel used to refuse every histogram vector.
+#[test]
+fn a_varying_scalar_scales_native_histograms() {
+    let grid = grid(600_000, 600_000, 2);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let tree = NativeTree::try_new(scalar_binary(
+        evaluated_input(Arc::clone(&grid)),
+        eval_time(None, Arc::clone(&grid)),
+        binary_matching(BinaryOp::Mul),
+    ))
+    .unwrap();
+    let mut execution = executor(&tree, pool());
+    let input = execution.state().input_ids(0).next().unwrap();
+    let table = histogram_table(1, 4);
+    execution
+        .push_evaluated(
+            input,
+            evaluated_histogram_chunk_of(
+                &schema,
+                metric(),
+                0,
+                vec![Some(0), Some(0)],
+                &table,
+                true,
+            ),
+        )
+        .unwrap();
+    let chunks = run(&mut execution);
+    assert_eq!(chunks.len(), 1);
+    assert!(
+        chunks[0].series.metric.name().is_none(),
+        "the name is dropped"
+    );
+    let field = chunks[0].series.fields.get(0).expect("one field");
+    let scaled = chunks[0]
+        .series
+        .time
+        .positions()
+        .map(|(position, row)| match field.sample(row) {
+            SampleRef::Histogram(view) => (position, view.count, view.sum),
+            SampleRef::Missing => panic!("position {position} of the answer holds no sample"),
+            SampleRef::Float(value) => {
+                panic!("position {position} of the answer is the float {value}")
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scaled,
+        vec![(0, 2_400.0, 2_400.0), (1, 4_800.0, 4_800.0)],
+        "each histogram is scaled by its own evaluation time in seconds"
+    );
+}
+
+/// A dynamic scalar reserves the histograms its kernel copies before it copies them: a budget that
+/// holds the chunk and the float workspace is refused, and the reservation that admits the chunk
+/// covers the payload of the histograms the kernel builds.
+#[test]
+fn a_dynamic_scalar_reserves_the_histograms_its_kernel_copies() {
+    const ROWS: u64 = 256;
+    let grid = grid(0, 1_000, ROWS);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let tree = NativeTree::try_new(scalar_binary(
+        evaluated_input(Arc::clone(&grid)),
+        eval_time(None, Arc::clone(&grid)),
+        binary_matching(BinaryOp::Mul),
+    ))
+    .unwrap();
+    let table = histogram_table(ROWS as usize, 64);
+    let chunk = || {
+        evaluated_histogram_chunk_of(
+            &schema,
+            metric(),
+            0,
+            (0..ROWS).map(|row| Some(row as u32)).collect(),
+            &table,
+            true,
+        )
+    };
+    let held = evaluated_bytes(&chunk());
+    // The kernel's table holds the same bucket counts as this one, so it costs about as much.
+    let payload = histogram_table_bytes(&table);
+
+    let tight = bounded_pool(held + payload / 2);
+    let mut execution = executor(&tree, Arc::clone(&tight));
+    let input = execution.state().input_ids(0).next().unwrap();
+    execution.push_evaluated(input, chunk()).unwrap();
+    let error = match execution.finish() {
+        Ok(_) => panic!("the histogram answer was built without reserving it"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+        "{error}"
+    );
+    assert_eq!(tight.reserved(), 0);
+
+    let pool = bounded_pool(1 << 30);
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    let metrics = metrics_of(&execution);
+    let input = execution.state().input_ids(0).next().unwrap();
+    execution.push_evaluated(input, chunk()).unwrap();
+    let chunks = execution.finish().unwrap();
+    assert_eq!(chunks.len(), 1);
+    let answer = chunks[0].series.fields.as_slice()[0].dense();
+    let answer_table = match answer {
+        Some(DenseSamplesRef::Histogram(histograms)) => Arc::clone(histograms.batch()),
+        Some(DenseSamplesRef::Mixed(mixed)) => Arc::clone(mixed.histograms().batch()),
+        _ => panic!("a scaled histogram vector answers histogram samples"),
+    };
+    let answer_payload = histogram_table_bytes(&answer_table);
+    let peak = gauge(&metrics, "native.p0.root.peak_reserved_bytes");
+    assert!(
+        peak >= held + answer_payload,
+        "the root reserved {peak} bytes, less than the {held} its chunk and the {answer_payload} \
+         the histograms it builds take"
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
 #[test]
 fn scalars_combine_point_by_point_when_one_varies() {
     let grid = grid(10_000, 10_000, 2);
