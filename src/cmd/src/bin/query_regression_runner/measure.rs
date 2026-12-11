@@ -26,7 +26,9 @@ use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
 use sqlparser::ast::AnalyzeFormat;
 
-use crate::query_regression_runner::model::{Measurement, Query, QueryResult, Scenario, Table};
+use crate::query_regression_runner::model::{
+    Measurement, Query, QueryResult, RangeCacheCounters, Scenario, Table,
+};
 use crate::query_regression_runner::plan::{load_plan, normalize_scenario};
 use crate::query_regression_runner::sql::{
     http_post_prom_range_query, http_post_sql, http_post_sql_with_hints, plan_trees_from_response,
@@ -264,6 +266,9 @@ async fn run_target(
         } else {
             "failed"
         };
+        // Every sample is timed and recorded before this pass, so reading the
+        // plan text out of the recorded responses cannot inflate a latency.
+        let range_cache = range_cache_counters(&samples);
         measurements.push(Measurement {
             name: query.name.clone(),
             kind: query.kind.clone(),
@@ -272,6 +277,7 @@ async fn run_target(
             latency_ms_median: median,
             latency_ms_p95: p95,
             status: status.to_string(),
+            range_cache,
         });
     }
     let failed = !validation_errors.is_empty() || measurements.iter().any(|m| m.status == "failed");
@@ -485,6 +491,75 @@ fn plan_excerpt(text: &str) -> String {
         Some((index, _)) => format!("{}…", &text[..index]),
         None => text.to_string(),
     }
+}
+
+/// The range result cache counters one response's plan text carried, or [`None`]
+/// when it carried none.
+///
+/// A verbose region scan prints `"range_cache_hit":N` and `"range_cache_miss":N`
+/// only for a non-zero counter, so a plan text without either key holds no
+/// evidence at all: a cold scan always prints its misses.
+fn range_cache_counts(response: &Value) -> Option<(u64, u64)> {
+    let rows = response.get("data")?.as_array()?;
+    let plans = rows
+        .iter()
+        .filter_map(|row| row.get("plan").and_then(Value::as_str));
+    let mut hits = None;
+    let mut misses = None;
+    for plan in plans {
+        for (key, total) in [
+            ("range_cache_hit", &mut hits),
+            ("range_cache_miss", &mut misses),
+        ] {
+            if let Some(value) = counter_in_text(plan, key) {
+                *total = Some(total.unwrap_or(0) + value);
+            }
+        }
+    }
+    (hits.is_some() || misses.is_some()).then(|| (hits.unwrap_or(0), misses.unwrap_or(0)))
+}
+
+/// Sums every integer a plan text prints after `"key":`.
+fn counter_in_text(text: &str, key: &str) -> Option<u64> {
+    let marker = format!("\"{key}\":");
+    let mut total = None;
+    let mut rest = text;
+    while let Some(at) = rest.find(&marker) {
+        rest = &rest[at + marker.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(value) = digits.parse::<u64>() {
+            total = Some(total.unwrap_or(0) + value);
+        }
+    }
+    total
+}
+
+/// The per-iteration range result cache state of one measurement, or [`None`]
+/// when no iteration's response carried those counters.
+fn range_cache_counters(samples: &[Value]) -> Option<RangeCacheCounters> {
+    let per_iteration = samples
+        .iter()
+        .map(|sample| sample.get("response").and_then(range_cache_counts))
+        .collect::<Vec<_>>();
+    if per_iteration.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(RangeCacheCounters {
+        hits_per_iteration: per_iteration
+            .iter()
+            .map(|counts| counts.map(|counts| counts.0))
+            .collect(),
+        misses_per_iteration: per_iteration
+            .iter()
+            .map(|counts| counts.map(|counts| counts.1))
+            .collect(),
+        total_hits: per_iteration.iter().flatten().map(|counts| counts.0).sum(),
+        total_misses: per_iteration.iter().flatten().map(|counts| counts.1).sum(),
+        unmeasured_iterations: per_iteration
+            .iter()
+            .filter(|counts| counts.is_none())
+            .count(),
+    })
 }
 
 fn validate_show_create(result: &Value, table: &Table) -> Vec<&'static str> {
@@ -734,6 +809,7 @@ mod tests {
             latency_ms_median: median,
             latency_ms_p95: median,
             status: "ok".to_string(),
+            range_cache: None,
         };
         let base = QueryResult {
             validation: vec![],
@@ -1064,6 +1140,97 @@ mod tests {
         assert_eq!(plan_excerpt("short"), "short");
     }
 
+    /// One `TQL ANALYZE VERBOSE` response body: one text cell per stage, keyed
+    /// the way the `format=json` result keys its rows.
+    fn verbose_analyze_body(cells: &[&str]) -> Value {
+        json!({
+            "data": cells
+                .iter()
+                .enumerate()
+                .map(|(node, cell)| json!({"stage": 1, "node": node, "plan": cell}))
+                .collect::<Vec<_>>(),
+            "execution_time_ms": 11,
+        })
+    }
+
+    #[test]
+    fn range_cache_counts_sum_every_region_of_one_response() {
+        // Two region scans, one all hits, one all misses: the scan-level totals
+        // are the sum over regions, not the first region's numbers.
+        let response = verbose_analyze_body(&[
+            "CooperativeExec",
+            "SeriesScan: region=1(0,0), {\"num_rows\":10, \"range_cache_hit\":10}",
+            "SeriesScan: region=2(0,0), {\"num_rows\":10, \"range_cache_miss\":10}",
+            "Total rows: 20",
+        ]);
+        assert_eq!(range_cache_counts(&response), Some((10, 10)));
+
+        // A counter the plan text repeats within one region is summed too.
+        let repeated = verbose_analyze_body(&[
+            "SeriesScan: region=1(0,0), {\"range_cache_hit\":2, \"row_groups\":{\"x\":{\"range_cache_hit\":3}}}",
+        ]);
+        assert_eq!(range_cache_counts(&repeated), Some((5, 0)));
+    }
+
+    #[test]
+    fn range_cache_counts_report_none_without_a_counter() {
+        // A scan that printed only its added bytes, or no cache metrics at all,
+        // is not evidence of zero hits and zero misses.
+        let added_bytes = verbose_analyze_body(&[
+            "SeriesScan: region=1(0,0), {\"num_rows\":10, \"range_cache_size\":1024}",
+        ]);
+        assert_eq!(range_cache_counts(&added_bytes), None);
+        assert_eq!(range_cache_counts(&verbose_analyze_body(&[""])), None);
+        assert_eq!(range_cache_counts(&json!({"error": "boom"})), None);
+        assert_eq!(range_cache_counts(&json!({"data": []})), None);
+    }
+
+    fn cache_sample(cell: &str) -> Value {
+        json!({"ok": true, "latency_ms": 1.0, "response": verbose_analyze_body(&[cell])})
+    }
+
+    #[test]
+    fn range_cache_counters_keep_unmeasured_iterations_null() {
+        let samples = vec![
+            cache_sample("SeriesScan: region=1(0,0), {\"range_cache_hit\":7}"),
+            // A failed or cache-less iteration must not read as a cold cache.
+            json!({"ok": false, "error": "connection refused", "response": null}),
+            cache_sample("SeriesScan: region=1(0,0), {\"range_cache_miss\":3}"),
+        ];
+        let counters = range_cache_counters(&samples).expect("two iterations carry counters");
+        assert_eq!(
+            counters.hits_per_iteration,
+            vec![Some(7), None, Some(0)],
+            "a measured miss-only iteration has zero hits, an unmeasured one has null"
+        );
+        assert_eq!(counters.misses_per_iteration, vec![Some(0), None, Some(3)]);
+        assert_eq!(counters.total_hits, 7);
+        assert_eq!(counters.total_misses, 3);
+        assert_eq!(counters.unmeasured_iterations, 1);
+
+        // A query whose responses carry no plan text at all reports no summary,
+        // which serializes as `null` rather than as a zero-hit measurement.
+        let without_plans = vec![
+            json!({"ok": true, "response": {"data": [{"value": "1"}]}}),
+            json!({"ok": true, "latency_ms": 2.0}),
+        ];
+        assert!(range_cache_counters(&without_plans).is_none());
+        assert_eq!(
+            serde_json::to_value(Measurement {
+                name: Some("q".to_string()),
+                kind: Some("prom_http".to_string()),
+                iterations: 2,
+                samples: without_plans,
+                latency_ms_median: Some(1.0),
+                latency_ms_p95: Some(2.0),
+                status: "ok".to_string(),
+                range_cache: None,
+            })
+            .unwrap()["range_cache"],
+            Value::Null
+        );
+    }
+
     fn speedup_query(limit: f64) -> Query {
         Query {
             name: Some("q".to_string()),
@@ -1094,6 +1261,7 @@ mod tests {
                 latency_ms_median: Some(median),
                 latency_ms_p95: Some(median),
                 status: "ok".to_string(),
+                range_cache: None,
             }],
             status: "ok".to_string(),
         }

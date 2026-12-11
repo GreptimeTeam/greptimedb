@@ -277,4 +277,23 @@ pub(super) struct Measurement {
     pub(super) latency_ms_median: Option<f64>,
     pub(super) latency_ms_p95: Option<f64>,
     pub(super) status: String,
+    /// What the verbose plan of each iteration reported for the range result
+    /// cache. [`None`] when no iteration's plan carried those counters, which is
+    /// not the same as a scan that reported zero hits and zero misses.
+    pub(super) range_cache: Option<RangeCacheCounters>,
+}
+
+/// Per-iteration range result cache counters of one measurement.
+///
+/// A measurement whose verbose plan text is not per-iteration cache evidence
+/// (a Prometheus HTTP query, a plan without region scans) reports `null` for the
+/// iteration instead of a zero, so an absent sample never reads as a cold cache.
+#[derive(Debug, Serialize)]
+pub(super) struct RangeCacheCounters {
+    pub(super) hits_per_iteration: Vec<Option<u64>>,
+    pub(super) misses_per_iteration: Vec<Option<u64>>,
+    pub(super) total_hits: u64,
+    pub(super) total_misses: u64,
+    /// Iterations whose plan text carried no range cache counter at all.
+    pub(super) unmeasured_iterations: usize,
 }
