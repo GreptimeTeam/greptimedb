@@ -37,16 +37,6 @@ use crate::utils;
 
 #[async_trait::async_trait]
 impl SketchReader for MetricEngine {
-    async fn stat(
-        &self,
-        region_id: RegionId,
-        request: SketchRequest,
-    ) -> std::result::Result<SketchResponse, BoxedError> {
-        self.physical_sketch_reader(region_id)?
-            .stat(utils::to_data_region_id(region_id), request)
-            .await
-    }
-
     async fn query(
         &self,
         region_id: RegionId,
@@ -461,32 +451,15 @@ mod test {
 
         #[async_trait::async_trait]
         impl SketchReadHandler for Handler {
-            fn max_read_bytes(&self) -> u64 {
-                1024
-            }
-
-            async fn stat(
-                &self,
-                context: SketchReadContext<'_>,
-                _: &SketchRequest,
-            ) -> std::result::Result<SketchResponse, BoxedError> {
-                assert_eq!(context.max_read_bytes, 1024);
-                assert_eq!(
-                    context.snapshot.metadata().region_id,
-                    utils::to_data_region_id(RegionId::new(1, 2))
-                );
-                Ok(SketchResponse {
-                    results: vec![],
-                    sampling_info: None,
-                })
-            }
-
             async fn query(
                 &self,
                 context: SketchReadContext<'_>,
-                _: &SketchRequest,
+                request: &SketchRequest,
             ) -> std::result::Result<SketchResponse, BoxedError> {
-                assert_eq!(context.max_read_bytes, 17);
+                assert_eq!(
+                    context.max_read_bytes,
+                    request.max_read_bytes.unwrap_or(u64::MAX)
+                );
                 assert_eq!(
                     context.snapshot.metadata().region_id,
                     utils::to_data_region_id(RegionId::new(1, 2))
@@ -514,22 +487,20 @@ mod test {
             columns: vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
-            max_read_bytes: Some(2048),
+            max_read_bytes: None,
         };
         let engine = env.metric();
         let reader = RegionEngine::sketch_reader(&engine).unwrap();
-        reader
-            .stat(env.default_physical_region_id(), request.clone())
-            .await
-            .unwrap();
-        request.max_read_bytes = Some(17);
-        reader
-            .query(env.default_physical_region_id(), request.clone())
-            .await
-            .unwrap();
+        for limit in [None, Some(128 * 1024 * 1024), Some(17)] {
+            request.max_read_bytes = limit;
+            reader
+                .query(env.default_physical_region_id(), request.clone())
+                .await
+                .unwrap();
+        }
         assert_eq!(
             reader
-                .stat(env.default_logical_region_id(), request)
+                .query(env.default_logical_region_id(), request)
                 .await
                 .unwrap_err()
                 .status_code(),

@@ -1245,12 +1245,7 @@ impl RegionServer {
         let failed_requests_cnt = crate::metrics::REGION_SERVER_REQUEST_FAILURE_COUNT
             .with_label_values(&[request.as_ref()]);
         let response = match request {
-            region_request::Body::SketchStat(request) => {
-                self.handle_sketch_request(request, false).await
-            }
-            region_request::Body::SketchQuery(request) => {
-                self.handle_sketch_request(request, true).await
-            }
+            region_request::Body::SketchQuery(request) => self.handle_sketch_request(request).await,
             region_request::Body::Creates(_)
             | region_request::Body::Drops(_)
             | region_request::Body::Alters(_) => self.handle_batch_ddl_requests(request).await,
@@ -2729,6 +2724,37 @@ mod tests {
             .region_map
             .insert(region_id, RegionEngineWithStatus::Ready(engine));
         assert!(server.sketch_reader(region_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_remote_sketch_rejects_unconfirmed_leader() {
+        use common_time::Timestamp;
+        use store_api::sketch::{SketchQuery, SketchRequest, SketchTimeRange};
+
+        let server = mock_region_server();
+        let region_id = RegionId::new(1, 1);
+        let (mut engine, _receiver) = MockRegionEngine::new("awaiting-leader-lease");
+        Arc::get_mut(&mut engine).unwrap().mock_confirmed_leader = Some(false);
+        server
+            .inner
+            .region_map
+            .insert(region_id, RegionEngineWithStatus::Ready(engine));
+        let request = SketchRequest {
+            time_range: SketchTimeRange {
+                start: Timestamp::new_millisecond(0),
+                end: Timestamp::new_millisecond(1),
+            },
+            columns: vec!["v".into()],
+            queries: vec![SketchQuery::DistinctCount],
+            sampling: None,
+            max_read_bytes: None,
+        };
+        assert!(matches!(
+            server
+                .handle_sketch_request(request.into_proto(region_id).unwrap())
+                .await,
+            Err(crate::error::Error::RegionNotReady { .. })
+        ));
     }
 
     #[tokio::test]

@@ -204,12 +204,10 @@ impl RegionRequest {
                 reason: "ListMetadata request should be handled separately by RegionServer",
             }
             .fail(),
-            region_request::Body::SketchStat(_) | region_request::Body::SketchQuery(_) => {
-                UnexpectedSnafu {
-                    reason: "Sketch requests must be handled separately by RegionServer",
-                }
-                .fail()
+            region_request::Body::SketchQuery(_) => UnexpectedSnafu {
+                reason: "Sketch requests must be handled separately by RegionServer",
             }
+            .fail(),
             region_request::Body::RemoteDynFilter(_) => UnexpectedSnafu {
                 reason: "RemoteDynFilter request should be handled separately by RegionServer",
             }
@@ -2583,35 +2581,6 @@ mod tests {
             panic!("expected a pending tails discard, got {request:?}")
         };
         assert_eq!(7, request.node_id);
-    }
-
-    #[test]
-    fn test_sketch_region_request_wire_tags() {
-        use api::v1::region::RegionRequest as PbRegionRequest;
-        use prost::Message;
-
-        // Field 24 is the released DiscardPendingTails RPC (fixture above). Both new
-        // bodies use the same inner schema but must dispatch to different operations.
-        for (wire, expected) in [
-            (
-                [0xca, 0x01, 0x02, 0x08, 0x2a],
-                region_request::Body::SketchQuery(api::v1::region::SketchRequest {
-                    region_id: 42,
-                    ..Default::default()
-                }),
-            ),
-            (
-                [0xd2, 0x01, 0x02, 0x08, 0x2a],
-                region_request::Body::SketchStat(api::v1::region::SketchRequest {
-                    region_id: 42,
-                    ..Default::default()
-                }),
-            ),
-        ] {
-            let request = PbRegionRequest::decode(wire.as_slice()).unwrap();
-            assert_eq!(request.body.as_ref(), Some(&expected));
-            assert_eq!(request.encode_to_vec(), wire);
-        }
     }
 
     #[test]

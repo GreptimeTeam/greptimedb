@@ -77,8 +77,8 @@ impl MitoIndexSnapshot {
         }
     }
 
-    pub(super) fn with_payload_budget(mut self, max_bytes: u64) -> Self {
-        self.budget = Some(BlobReadBudget::new(max_bytes));
+    pub(super) fn with_payload_budget(mut self, max_bytes: Option<u64>) -> Self {
+        self.budget = max_bytes.map(BlobReadBudget::new);
         self
     }
 
@@ -336,7 +336,7 @@ mod tests {
         let file = FileRef::new(region_id, meta.file_id, meta.index_version());
         let snapshot = snapshot_with_files(&mut env, region_id, vec![meta])
             .await
-            .with_payload_budget(7);
+            .with_payload_budget(Some(7));
         let mut writer = snapshot.manager.writer(&id).await.unwrap();
         for (key, data) in [("a", b"ab".as_slice()), ("b", b"123".as_slice())] {
             writer

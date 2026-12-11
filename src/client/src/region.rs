@@ -154,40 +154,19 @@ impl RegionRequester {
         self.handle_inner(request).await
     }
 
-    /// Reads coverage of persisted sketch buckets without loading algorithm payloads.
-    pub async fn sketch_stat(
-        &self,
-        request: api::v1::region::SketchRequest,
-    ) -> Result<api::v1::region::SketchResponse> {
-        self.handle_sketch(region_request::Body::SketchStat(request))
-            .await
-    }
-
     /// Queries persisted sketch buckets and returns estimates with explicit gaps.
     pub async fn sketch_query(
         &self,
         request: api::v1::region::SketchRequest,
     ) -> Result<api::v1::region::SketchResponse> {
-        self.handle_sketch(region_request::Body::SketchQuery(request))
-            .await
-    }
-
-    async fn handle_sketch(
-        &self,
-        body: region_request::Body,
-    ) -> Result<api::v1::region::SketchResponse> {
-        let sampled = match &body {
-            region_request::Body::SketchStat(request)
-            | region_request::Body::SketchQuery(request) => request.sampling.is_some(),
-            _ => false,
-        };
+        let sampled = request.sampling.is_some();
         let response = self
             .handle_inner(RegionRequest {
                 header: Some(RegionRequestHeader {
                     tracing_context: TracingContext::from_current_span().to_w3c(),
                     ..Default::default()
                 }),
-                body: Some(body),
+                body: Some(region_request::Body::SketchQuery(request)),
             })
             .await?
             .sketch
@@ -772,20 +751,14 @@ mod tests {
                 ..Default::default()
             }],
         };
-        for _ in 0..2 {
-            let mut response = build_response(StatusCode::Success);
-            response.sketch = Some(expected.clone());
-            server
-                .service
-                .responses
-                .lock()
-                .unwrap()
-                .push_back(Ok(response));
-        }
-        assert_eq!(
-            requester.sketch_stat(request.clone()).await.unwrap(),
-            expected
-        );
+        let mut response = build_response(StatusCode::Success);
+        response.sketch = Some(expected.clone());
+        server
+            .service
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Ok(response));
         assert_eq!(
             requester.sketch_query(request.clone()).await.unwrap(),
             expected
@@ -793,10 +766,6 @@ mod tests {
         let requests = server.service.requests.lock().unwrap();
         assert_eq!(
             requests[0].0.body,
-            Some(region_request::Body::SketchStat(request.clone()))
-        );
-        assert_eq!(
-            requests[1].0.body,
             Some(region_request::Body::SketchQuery(request))
         );
     }
@@ -821,7 +790,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let result = requester.sketch_stat(request).await;
+            let result = requester.sketch_query(request).await;
             if sampled {
                 assert!(matches!(
                     result,

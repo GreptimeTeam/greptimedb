@@ -15,12 +15,15 @@
 //! Region-bound sketch access without retaining an SST snapshot between calls.
 
 use common_error::ext::BoxedError;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::region_engine::RegionEngineRef;
 use store_api::sketch::{SketchReader, SketchRequest, SketchResponse};
 use store_api::storage::RegionId;
 
-use crate::error::{HandleRegionRequestSnafu, SketchReaderUnavailableSnafu};
+use crate::error::{
+    HandleRegionRequestSnafu, RegionNotFoundSnafu, RegionNotReadySnafu,
+    SketchReaderUnavailableSnafu,
+};
 
 /// Lightweight Region-bound reader. Each operation obtains a fresh engine snapshot.
 pub struct RegionSketchReader {
@@ -32,14 +35,6 @@ impl RegionSketchReader {
     pub(crate) fn new(engine: RegionEngineRef, region_id: RegionId) -> Option<Self> {
         engine.sketch_reader()?;
         Some(Self { engine, region_id })
-    }
-
-    /// Returns persisted sketch coverage; does not read algorithm payloads or scan Parquet.
-    pub async fn stat(
-        &self,
-        request: SketchRequest,
-    ) -> std::result::Result<SketchResponse, BoxedError> {
-        self.reader()?.stat(self.region_id, request).await
     }
 
     /// Returns estimates and coverage from complete buckets. Missing statistics remain explicit gaps.
@@ -64,20 +59,25 @@ impl crate::region_server::RegionServer {
     pub(super) async fn handle_sketch_request(
         &self,
         request: api::v1::region::SketchRequest,
-        query: bool,
     ) -> crate::error::Result<api::region::RegionResponse> {
         let region_id = RegionId::from_u64(request.region_id);
         let request =
             SketchRequest::try_from(request).context(HandleRegionRequestSnafu { region_id })?;
-        let reader = self
-            .sketch_reader(region_id)?
+        let engine = self
+            .find_engine(region_id)?
+            .context(RegionNotFoundSnafu { region_id })?;
+        // A stale route must not supply estimates from an unconfirmed leader.
+        ensure!(
+            engine.is_confirmed_leader(region_id) == Some(true),
+            RegionNotReadySnafu { region_id }
+        );
+        let reader = engine
+            .sketch_reader()
             .context(SketchReaderUnavailableSnafu { region_id })?;
-        let response = if query {
-            reader.query(request).await
-        } else {
-            reader.stat(request).await
-        }
-        .context(HandleRegionRequestSnafu { region_id })?;
+        let response = reader
+            .query(region_id, request)
+            .await
+            .context(HandleRegionRequestSnafu { region_id })?;
         let mut result = api::region::RegionResponse::new(0);
         result.sketch = Some(
             response

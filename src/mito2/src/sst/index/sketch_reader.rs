@@ -35,8 +35,8 @@ pub struct SketchReadContext<'a> {
     pub files: Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + 'a>,
     /// Sample identity. The handler supplies the per-file row diagnostics after reading coverage.
     pub sampling: Option<SketchSamplingInfo>,
-    /// Request-wide budget for sketch directory and algorithm payload bytes, not network
-    /// transfer (Puffin footers are excluded). The handler must charge cache hits too.
+    /// Caller-provided budget for directory and algorithm payload bytes across the whole request
+    /// (`u64::MAX` if omitted). Puffin footers are excluded; the handler must charge cache hits.
     pub max_read_bytes: u64,
 }
 
@@ -168,16 +168,6 @@ fn sample_files(
 /// snapshot, resampling per operation, or replacing files that lack an index.
 #[async_trait]
 pub trait SketchReadHandler: Send + Sync + Debug {
-    /// Node-side ceiling, including requests with no explicit limit.
-    fn max_read_bytes(&self) -> u64;
-
-    /// Reads coverage directories but does not decode algorithm payloads.
-    async fn stat(
-        &self,
-        context: SketchReadContext<'_>,
-        request: &SketchRequest,
-    ) -> Result<SketchResponse, BoxedError>;
-
     /// Merges complete buckets across the selected files, preserving per-operation coverage gaps.
     async fn query(
         &self,

@@ -25,32 +25,15 @@ use crate::sst::index::sketch_reader::SketchReadContext;
 
 #[async_trait]
 impl SketchReader for MitoEngine {
-    async fn stat(
-        &self,
-        region_id: RegionId,
-        request: SketchRequest,
-    ) -> Result<SketchResponse, BoxedError> {
-        self.read_sketch(region_id, request, false).await
-    }
-
     async fn query(
         &self,
         region_id: RegionId,
         request: SketchRequest,
     ) -> Result<SketchResponse, BoxedError> {
-        self.read_sketch(region_id, request, true).await
-    }
-}
-
-impl MitoEngine {
-    async fn read_sketch(
-        &self,
-        region_id: RegionId,
-        request: SketchRequest,
-        query: bool,
-    ) -> Result<SketchResponse, BoxedError> {
         request.validate()?;
-        let snapshot = self.build_index_snapshot(region_id)?;
+        let snapshot = self
+            .build_index_snapshot(region_id)?
+            .with_payload_budget(request.max_read_bytes);
         let handler = self
             .inner
             .sketch_read_handler
@@ -59,18 +42,15 @@ impl MitoEngine {
                 err_msg: "read sketches".to_string(),
             })
             .map_err(BoxedError::new)?;
-        let max_bytes = handler
-            .max_read_bytes()
-            .min(request.max_read_bytes.unwrap_or(u64::MAX));
-        let snapshot = snapshot.with_payload_budget(max_bytes);
         let range = TimestampRange::new(request.time_range.start, request.time_range.end)
             .expect("validated time range");
-        let ctx = SketchReadContext::new(&snapshot, range, request.sampling, max_bytes)?;
-        if query {
-            handler.query(ctx, &request).await
-        } else {
-            handler.stat(ctx, &request).await
-        }
+        let ctx = SketchReadContext::new(
+            &snapshot,
+            range,
+            request.sampling,
+            request.max_read_bytes.unwrap_or(u64::MAX),
+        )?;
+        handler.query(ctx, &request).await
     }
 }
 
@@ -99,13 +79,6 @@ mod tests {
             queries: vec![SketchQuery::DistinctCount],
         };
         let region_id = RegionId::new(1, 1);
-        assert_eq!(
-            SketchReader::stat(&engine, region_id, request.clone())
-                .await
-                .unwrap_err()
-                .status_code(),
-            StatusCode::InvalidArguments
-        );
         assert_eq!(
             SketchReader::query(&engine, region_id, request)
                 .await
