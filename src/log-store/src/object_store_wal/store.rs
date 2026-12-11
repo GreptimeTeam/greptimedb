@@ -8262,13 +8262,14 @@ mod tests {
         // Counters keep what earlier tests in the same process counted.
         let before = prometheus::gather();
 
-        // An open whose first listing fails stops before recovery observes
-        // anything, and the recovery metrics are exported already.
+        // An open whose first listing fails stops before it creates, seals
+        // or recovers anything, and every metric is exported already.
         let (failing, _) = RecordingIo::over(memory_store());
         failing.fail_next_list.store(true, Ordering::Relaxed);
         open_io(failing, &manual()).await.unwrap_err();
         let abandoned = prometheus::gather();
-        for name in [
+        for name in COUNTERS.into_iter().chain([
+            "greptime_logstore_object_store_wal_created_objects_total",
             "greptime_logstore_object_store_wal_recovery_seconds",
             "greptime_logstore_object_store_wal_recovered_objects_total",
             "greptime_logstore_object_store_wal_append_ack_seconds",
@@ -8276,29 +8277,14 @@ mod tests {
             "greptime_logstore_object_store_wal_seal_to_durable_seconds",
             "greptime_logstore_object_store_wal_object_bytes",
             "greptime_logstore_object_store_wal_stalled_append_seconds",
-        ] {
+        ]) {
             assert!(
                 abandoned.iter().any(|family| family.name() == name),
                 "{name} is not exported"
             );
         }
 
-        // A scrape while the open's epoch start create is pending already
-        // finds the counters that create and later failures can change.
-        let (io, mut parked) = ParkedIo::parking_creates(memory_store());
-        io.creates_parked.store(true, Ordering::SeqCst);
-        let opening = tokio::spawn(async move { open_over(io, &manual()).await });
-        let (_, release) = next_parked_operation(&mut parked).await;
-        let pending = prometheus::gather();
-        for name in COUNTERS
-            .into_iter()
-            .chain(["greptime_logstore_object_store_wal_created_objects_total"])
-        {
-            assert!(counter(&pending, name).is_some(), "{name} is not exported");
-        }
-        release.send(true).unwrap();
-        let store = timeout(WAIT, opening).await.unwrap().unwrap();
-
+        let store = open(memory_store(), &manual()).await;
         // The actor of a manual store handles nothing before the scrape, and
         // the scrape comes before the test reads the metrics itself.
         let families = prometheus::gather();
