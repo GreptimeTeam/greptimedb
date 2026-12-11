@@ -24,7 +24,7 @@ pub(crate) use metadata::{
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
-mod writer;
+pub(crate) mod writer;
 
 use std::sync::Arc;
 
@@ -36,7 +36,6 @@ use store_api::storage::FileId;
 
 use crate::error::{InvalidMetaSnafu, Result};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::file::WindowSequence;
 
 pub(crate) const VERSION: u32 = 1;
 
@@ -73,7 +72,6 @@ impl ColumnarSeriesFormat {
         store: ObjectStore,
         file_id: FileId,
         region_dir: &str,
-        window: WindowSequence,
     ) -> Result<Box<writer::ColumnarWriter>> {
         Ok(Box::new(writer::ColumnarWriter::new(
             self.clone(),
@@ -81,7 +79,6 @@ impl ColumnarSeriesFormat {
             store,
             file_id,
             region_dir,
-            window,
         )?))
     }
 }

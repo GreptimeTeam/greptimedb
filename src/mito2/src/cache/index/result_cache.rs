@@ -28,7 +28,8 @@ use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
-    FulltextLike, FulltextQuery, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
+    FulltextLike, FulltextQuery, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch,
+    OrBranchLeaf,
 };
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
@@ -343,6 +344,11 @@ impl FulltextIndexKey {
                     .iter()
                     .map(|like| like.pattern.len() + size_of::<FulltextLike>())
                     .sum::<usize>();
+                let regex_size = request
+                    .regexes
+                    .iter()
+                    .map(|regex| regex.pattern.len() + size_of::<FulltextRegex>())
+                    .sum::<usize>();
                 let or_size = request
                     .or_groups
                     .iter()
@@ -366,7 +372,7 @@ impl FulltextIndexKey {
                             .sum::<usize>()
                     })
                     .sum::<usize>();
-                target_size + query_size + term_size + like_size + or_size
+                target_size + query_size + term_size + like_size + regex_size + or_size
             })
             .sum();
         Self {

@@ -72,7 +72,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
-use crate::sst::file::{FileTimeRange, WindowSequence};
+use crate::sst::file::FileTimeRange;
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -282,16 +282,33 @@ pub(crate) struct PreparedSamplesSource {
     clips_time_range: bool,
 }
 
-/// Only Narthex index readers carry a coverage window. A failed index read can
+/// Only Narthex index readers carry index time bounds. A failed index read can
 /// schedule discovery from the corresponding pinned samples once per scan.
 #[derive(Default)]
 pub(crate) struct SeriesDiscovery {
-    readers: VecDeque<(Box<dyn FormatReader>, Option<WindowSequence>)>,
+    readers: VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>,
     covered_samples: Vec<(FileTimeRange, usize)>,
 }
 
 impl ColumnarPreparedSource {
     async fn prepare(
+        context: Arc<StreamContext>,
+        ranges: Vec<PartitionRange>,
+        labels: RawLabelSource,
+        raw: RawScanPreparation,
+        metrics: PartitionMetrics,
+        scan_pool: Arc<dyn MemoryPool>,
+    ) -> Result<Self> {
+        // Direct preparation can overflow a caller's default stack during catalog discovery,
+        // as exercised by the Narthex physical COPY test in debug builds.
+        let task = common_runtime::spawn_query(async move {
+            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
+        });
+        let _abort = crate::read::stream::AbortOnDrop(task.abort_handle());
+        task.await.context(crate::error::JoinSnafu)?
+    }
+
+    async fn prepare_inner(
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
         labels: RawLabelSource,
@@ -414,8 +431,8 @@ impl ColumnarPreparedSource {
         let discovered_key_reservation = reservation.new_empty();
         let mut discovered_keys: Option<Arc<[ExactSeriesKey]>> = None;
         let mut first_sample_reader = true;
-        while let Some((reader, window)) = series.readers.pop_front() {
-            if window.is_none()
+        while let Some((reader, index_range)) = series.readers.pop_front() {
+            if index_range.is_none()
                 && std::mem::take(&mut first_sample_reader)
                 && !candidates.is_empty()
             {
@@ -431,20 +448,31 @@ impl ColumnarPreparedSource {
                     discovered_keys = Some(candidates.keys().cloned().collect());
                 }
             }
-            let ((tags, filters, mut batches, elapsed), mut head) = match prefetched.take() {
-                Some((prepared, task)) => (prepared?, task),
-                None => {
-                    let exclusions = discovered_keys
-                        .as_ref()
-                        .filter(|_| window.is_none())
-                        .cloned();
-                    let (tags, filters, stream, elapsed) =
-                        prepare_reader(reader.as_ref(), exclusions)?;
-                    ((tags, filters, Some(stream), elapsed), None)
+            let (prepared, mut head) = match prefetched.take() {
+                Some(prefetched) => prefetched,
+                None => (
+                    prepare_reader(
+                        reader.as_ref(),
+                        discovered_keys
+                            .as_ref()
+                            .filter(|_| index_range.is_none())
+                            .cloned(),
+                    )
+                    .map(|(tags, filters, stream, elapsed)| (tags, filters, Some(stream), elapsed)),
+                    None,
+                ),
+            };
+            let (tags, filters, mut batches, elapsed) = match (prepared, index_range) {
+                (Ok(prepared), _) => prepared,
+                (Err(error), Some(range)) => {
+                    common_telemetry::warn!(?error, ?range, "Failed to prepare series index");
+                    series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
+                    continue;
                 }
+                (Err(error), None) => return Err(error),
             };
             preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
-            if window.is_some()
+            if index_range.is_some()
                 && let Some((next, Some(_))) = series.readers.front()
             {
                 let (prepared, task) = match prepare_reader(next.as_ref(), None) {
@@ -468,9 +496,13 @@ impl ColumnarPreparedSource {
             loop {
                 let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
                 let batch = if let Some((task, _abort)) = head.take() {
-                    let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
-                    batches = Some(stream);
-                    batch
+                    match task.await.context(crate::error::JoinSnafu) {
+                        Ok((batch, stream)) => {
+                            batches = Some(stream);
+                            batch
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     batches
                         .as_mut()
@@ -479,16 +511,15 @@ impl ColumnarPreparedSource {
                         .await
                 };
                 drop(timer);
-                let batch = match (batch, window) {
+                let batch = match (batch, index_range) {
                     (Ok(batch), _) => batch,
-                    (Err(error), Some(window)) => {
+                    (Err(error), Some(range)) => {
                         common_telemetry::warn!(
                             ?error,
-                            ?window,
+                            ?range,
                             "Series index read failed, discovering keys from samples"
                         );
-                        prefetched = None;
-                        series.fallback_to_samples(window, &samples, metadata, &scan_pool)?;
+                        series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
                         break;
                     }
                     (Err(error), None) => return Err(error),

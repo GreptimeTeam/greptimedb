@@ -54,8 +54,6 @@ async fn test_delayed_series_index_notification_after_removal() -> WhateverResul
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
             ..Default::default()
         })
         .await;

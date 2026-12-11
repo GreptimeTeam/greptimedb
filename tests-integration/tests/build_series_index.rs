@@ -26,7 +26,6 @@ use tests_integration::test_util::{
 
 fn config() -> MitoConfig {
     MitoConfig {
-        experimental_enable_series_index: true,
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     }

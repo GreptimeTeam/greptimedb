@@ -126,6 +126,8 @@ pub(crate) struct RemoteWriteV2WriteRequests {
     pub histogram_count: u64,
     pub exemplars: crate::exemplar::ExemplarRequests,
     pub exemplar_count: u64,
+    /// Exemplars intentionally discarded because storage is disabled and acknowledged on HTTP success.
+    pub discarded_exemplars: u64,
     /// Per-table semantic metadata from the series' inline `Metadata`, folded
     /// into table options at auto-create time.
     pub semantic_index: SemanticIndexes,
@@ -291,7 +293,6 @@ fn conversion_scratch_bytes(
     const PROTOBUF_SCRATCH_EXPANSION: usize = 2 * std::mem::size_of::<i64>();
     // Cover the minimum capacities of the two borrowed vectors.
     let mut bytes = Some(8 * std::mem::size_of::<&[u8]>());
-    let mut max_exemplar_scratch = Some(0usize);
     while buf.has_remaining() {
         let (tag, wire_type) = decode_key(&mut buf)?;
         match tag {
@@ -306,23 +307,12 @@ fn conversion_scratch_bytes(
                         skip_field(wire_type, tag, &mut series, DecodeContext::default())?;
                         if matches!(
                             tag,
-                            TIME_SERIES_LABELS_REFS_TAG
-                                | TIME_SERIES_HISTOGRAMS_TAG
-                                | TIME_SERIES_EXEMPLARS_TAG
-                        ) {
+                            TIME_SERIES_LABELS_REFS_TAG | TIME_SERIES_HISTOGRAMS_TAG
+                        ) || (store_exemplars && tag == TIME_SERIES_EXEMPLARS_TAG)
+                        {
                             let expansion =
                                 (before - series.len()).checked_mul(PROTOBUF_SCRATCH_EXPANSION);
-                            if tag == TIME_SERIES_EXEMPLARS_TAG && !store_exemplars {
-                                // Discarded exemplars reuse a single scratch buffer for wire validation.
-                                max_exemplar_scratch = match (max_exemplar_scratch, expansion) {
-                                    (Some(current), Some(expansion)) => {
-                                        Some(current.max(expansion))
-                                    }
-                                    _ => None,
-                                };
-                            } else {
-                                bytes = bytes.and_then(|n| n.checked_add(expansion?));
-                            }
+                            bytes = bytes.and_then(|n| n.checked_add(expansion?));
                         }
                     }
                 }
@@ -330,9 +320,7 @@ fn conversion_scratch_bytes(
             _ => skip_field(wire_type, tag, &mut buf, DecodeContext::default())?,
         }
     }
-    bytes
-        .and_then(|n| n.checked_add(max_exemplar_scratch?))
-        .ok_or_else(|| DecodeError::new("remote write v2 scratch size overflows usize"))
+    bytes.ok_or_else(|| DecodeError::new("remote write v2 scratch size overflows usize"))
 }
 
 fn convert_remote_write_v2(
@@ -372,7 +360,6 @@ fn convert_remote_write_v2(
         budget.reserve(retained_exemplars.checked_mul(2 * std::mem::size_of::<Exemplar>()))?;
 
         if counts.samples == 0 && counts.histograms == 0 && retained_exemplars == 0 {
-            decode_series_leaves(series, None, Vec::new(), 0, store_exemplars, &mut scratch)?;
             continue;
         }
 
@@ -610,6 +597,11 @@ fn convert_remote_write_v2(
         sample_count: sample_count_total,
         histogram_count: histogram_count_total,
         exemplar_count: exemplar_count_total,
+        discarded_exemplars: if store_exemplars {
+            0
+        } else {
+            dropped_exemplars
+        },
         exemplars,
         semantic_index,
         memory_guard: Arc::new(budget.guard),
@@ -912,6 +904,14 @@ fn decode_series_leaves(
                     }
                 }
             }
+            TIME_SERIES_EXEMPLARS_TAG if !store_exemplars => {
+                take_length_delimited(wire_type, &mut buf)
+                    .map_err(|mut error| {
+                        error.push("TimeSeries", "exemplars");
+                        error
+                    })
+                    .context(error::DecodePromRemoteRequestSnafu)?;
+            }
             TIME_SERIES_EXEMPLARS_TAG => {
                 scratch.exemplar.clear();
                 message::merge(
@@ -925,11 +925,9 @@ fn decode_series_leaves(
                     error
                 })
                 .context(error::DecodePromRemoteRequestSnafu)?;
-                if store_exemplars {
-                    scratch
-                        .exemplars
-                        .push(std::mem::take(&mut scratch.exemplar));
-                }
+                scratch
+                    .exemplars
+                    .push(std::mem::take(&mut scratch.exemplar));
             }
             TIME_SERIES_METADATA_TAG => {
                 take_length_delimited(wire_type, &mut buf)
@@ -1479,33 +1477,35 @@ mod tests {
 
     #[test]
     fn test_fused_decoder_rejects_malformed_ignored_messages() {
-        for store_exemplars in [false, true] {
-            for tag in [4, 5] {
-                let mut series = series_wire(&[1, 2], 2, &Sample::default().encode_to_vec());
-                series.extend(encoded_message_field(tag, &[0x08]));
-                let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[series]);
-
-                let error = decode_wire_error_with_exemplars(
-                    &wire,
-                    store_exemplars,
-                    "malformed ignored message",
-                );
+        for tag in [
+            TIME_SERIES_SAMPLES_TAG,
+            TIME_SERIES_HISTOGRAMS_TAG,
+            TIME_SERIES_METADATA_TAG,
+        ] {
+            let series = series_wire(&[1, 2], tag, &[0x08]);
+            let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[series]);
+            for store_exemplars in [false, true] {
                 assert!(matches!(
-                    error,
-                    error::Error::DecodePromRemoteRequest { .. }
+                    decode_wire_with_exemplars(&wire, store_exemplars),
+                    Err(error::Error::DecodePromRemoteRequest { .. })
                 ));
             }
         }
 
-        // Exemplar-only series must also reject malformed exemplar protobuf when storage is off.
-        let exemplar_only = series_wire(&[1, 2], 4, &[0x08]);
-        let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[exemplar_only]);
-        let error =
-            decode_wire_error_with_exemplars(&wire, false, "malformed exemplar-only series");
-        assert!(matches!(
-            error,
-            error::Error::DecodePromRemoteRequest { .. }
-        ));
+        for with_sample in [false, true] {
+            let mut series = series_wire(&[1, 2], TIME_SERIES_EXEMPLARS_TAG, &[0x08]);
+            if with_sample {
+                series.extend(encoded_message_field(TIME_SERIES_SAMPLES_TAG, &[]));
+            }
+            let wire = request_wire(&["", METRIC_NAME_LABEL, "metric"], &[series]);
+            assert!(matches!(
+                decode_wire(&wire),
+                Err(error::Error::DecodePromRemoteRequest { .. })
+            ));
+            let decoded = decode_wire_with_exemplars(&wire, false).unwrap();
+            assert_eq!(decoded.sample_count, u64::from(with_sample));
+            assert_eq!(decoded.discarded_exemplars, 1);
+        }
     }
 
     #[test]
@@ -1615,6 +1615,7 @@ mod tests {
                 assert_eq!(converted.sample_count, 1);
                 let expected = if retain_valid { 2 } else { 0 };
                 assert_eq!(converted.exemplar_count, expected);
+                assert_eq!(converted.discarded_exemplars, 0);
                 assert_eq!(
                     converted.exemplars.values().map(Vec::len).sum::<usize>(),
                     expected as usize
@@ -1956,6 +1957,8 @@ mod tests {
             timestamp: 1000,
             ..Default::default()
         }];
+        let scratch_without_exemplars =
+            conversion_scratch_bytes(&request.encode_to_vec(), false).unwrap();
         request.timeseries[0].exemplars = (0..exemplar_count)
             .map(|i| Exemplar {
                 labels_refs: vec![trace_key, trace_val],
@@ -1969,6 +1972,7 @@ mod tests {
         let series_len = borrowed.timeseries[0].len();
         let old_whole_series_estimate = series_len * (2 * std::mem::size_of::<Value>() + 32);
         let scratch = conversion_scratch_bytes(&wire, false).unwrap();
+        assert_eq!(scratch, scratch_without_exemplars);
         // High enough for decompressed body, decoder scratch, and histogram row,
         // but strictly below the legacy whole-series histogram estimate.
         let quota = (wire.len() + scratch + 16 * 1024) as u64;
@@ -2881,15 +2885,7 @@ mod tests {
     }
 
     fn decode_wire_error(wire: &[u8], name: &str) -> error::Error {
-        decode_wire_error_with_exemplars(wire, true, name)
-    }
-
-    fn decode_wire_error_with_exemplars(
-        wire: &[u8],
-        store_exemplars: bool,
-        name: &str,
-    ) -> error::Error {
-        match decode_wire_with_exemplars(wire, store_exemplars) {
+        match decode_wire(wire) {
             Ok(_) => panic!("{name}: expected decoder error"),
             Err(error) => error,
         }

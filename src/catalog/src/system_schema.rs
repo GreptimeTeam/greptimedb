@@ -18,7 +18,9 @@ pub mod numbers_table_provider;
 pub mod pg_catalog;
 pub mod predicate;
 pub mod semantic_graph;
+pub mod stored_table;
 mod utils;
+pub mod visibility;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,12 +71,18 @@ trait SystemSchemaProviderInner {
     fn catalog_name(&self) -> &str;
     fn schema_name() -> &'static str;
     fn build_table(&self, name: &str) -> Option<TableRef> {
+        self.build_table_with_options(name, TableOptions::default())
+    }
+
+    /// Builds a system table with explicit options (used by `information_schema`,
+    /// which stamps each table's visibility scope).
+    fn build_table_with_options(&self, name: &str, options: TableOptions) -> Option<TableRef> {
         self.system_table(name).map(|table| {
             build_system_table(
                 self.catalog_name().to_string(),
                 Self::schema_name(),
                 table,
-                TableOptions::default(),
+                options,
             )
         })
     }
