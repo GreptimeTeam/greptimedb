@@ -3156,6 +3156,7 @@ mod tests {
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
         });
         let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
             .with_prometheus_handler(handler.clone())
