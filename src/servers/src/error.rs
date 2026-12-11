@@ -819,7 +819,14 @@ impl ErrorExt for Error {
 
             Suspended { .. } => StatusCode::Suspended,
 
-            MemoryLimitExceeded { .. } | WriteRejected { .. } => StatusCode::RateLimited,
+            MemoryLimitExceeded { source, .. } => match source {
+                common_memory_manager::Error::MemoryAcquireTimeout { .. } => {
+                    StatusCode::RuntimeResourcesExhausted
+                }
+                common_memory_manager::Error::MemorySemaphoreClosed => StatusCode::Unexpected,
+                _ => StatusCode::RateLimited,
+            },
+            WriteRejected { .. } => StatusCode::RateLimited,
 
             GreptimeProto { source, .. } => source.status_code(),
             Partition { source, .. } => source.status_code(),
@@ -893,7 +900,7 @@ pub(crate) fn log_error_if_necessary(error: &Error) {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let error_msg = self.output_msg();
-        let status = status_code_to_http_status(&self.status_code());
+        let status = error_to_http_status(&self);
 
         log_error_if_necessary(&self);
 
@@ -901,6 +908,39 @@ impl IntoResponse for Error {
             "error": error_msg,
         }));
         (status, body).into_response()
+    }
+}
+
+/// Converts an [`ErrorExt`] to an [`HttpStatusCode`], returning `503 Service Unavailable`
+/// for retryable errors that would otherwise map to a non-retryable status (such as `400` or `500`),
+/// and `413 Payload Too Large` when a request's own size exceeds the memory limit.
+pub(crate) fn error_to_http_status(error: &dyn ErrorExt) -> HttpStatusCode {
+    if let Some(Error::MemoryLimitExceeded {
+        source:
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes,
+                limit_bytes,
+            },
+        ..
+    }) = error.as_any().downcast_ref::<Error>()
+        && *limit_bytes > 0
+        && *requested_bytes > *limit_bytes
+    {
+        return HttpStatusCode::PAYLOAD_TOO_LARGE;
+    }
+
+    let status = status_code_to_http_status(&error.status_code());
+    if error.retry_hint().is_retryable()
+        && !matches!(
+            status,
+            HttpStatusCode::SERVICE_UNAVAILABLE
+                | HttpStatusCode::GATEWAY_TIMEOUT
+                | HttpStatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        HttpStatusCode::SERVICE_UNAVAILABLE
+    } else {
+        status
     }
 }
 
@@ -1034,5 +1074,58 @@ mod tests {
                 hint.as_str()
             );
         }
+    }
+
+    #[test]
+    fn error_to_http_status_maps_retryable_errors_to_503() {
+        // Stale route (RegionNotFound) with RetryAfterRouteRefresh -> 503 instead of 400
+        let stale_route = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::RegionNotFound)
+                    .with_retry_hint(RetryHint::RetryAfterRouteRefresh),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&stale_route),
+            HttpStatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // RuntimeResourcesExhausted with Retryable -> 503 instead of 500
+        let mem_timeout = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::RuntimeResourcesExhausted)
+                    .with_retry_hint(RetryHint::Retryable),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&mem_timeout),
+            HttpStatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Non-retryable RegionNotFound -> still 400
+        let non_retryable = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::RegionNotFound).with_retry_hint(RetryHint::NonRetryable),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&non_retryable),
+            HttpStatusCode::BAD_REQUEST
+        );
+
+        // RateLimited with Retryable -> preserves 429
+        let rate_limited = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::RateLimited).with_retry_hint(RetryHint::Retryable),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&rate_limited),
+            HttpStatusCode::TOO_MANY_REQUESTS
+        );
     }
 }

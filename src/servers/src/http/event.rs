@@ -52,7 +52,7 @@ use vrl::value::{KeyString, Value as VrlValue};
 
 use crate::error::{
     Error, InvalidParameterSnafu, OtherSnafu, ParseJsonSnafu, PipelineSnafu, Result,
-    status_code_to_http_status,
+    error_to_http_status,
 };
 use crate::http::HttpResponse;
 use crate::http::header::constants::{
@@ -590,7 +590,7 @@ fn add_step_info_for_pipeline_dryrun_error(step_msg: &str, e: Error) -> Response
         "error": format!("{}: {}", step_msg,e.output_msg()),
     }));
 
-    (status_code_to_http_status(&e.status_code()), body).into_response()
+    (error_to_http_status(&e), body).into_response()
 }
 
 /// Parse the data with given content type

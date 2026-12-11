@@ -1906,7 +1906,7 @@ mod tests {
                     assert!(progress.is_some());
                     assert!(limiter.used_bytes() >= 64 * 1024);
                 } else {
-                    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
                     assert!(progress.is_none());
                 }
                 drop(progress);
@@ -2001,7 +2001,7 @@ mod tests {
             assert_eq!(
                 first.unwrap().status(),
                 match policy {
-                    OnExhaustedPolicy::Wait { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                    OnExhaustedPolicy::Wait { .. } => StatusCode::SERVICE_UNAVAILABLE,
                     OnExhaustedPolicy::Fail => StatusCode::TOO_MANY_REQUESTS,
                 }
             );
@@ -2142,7 +2142,7 @@ mod tests {
                     assert_eq!(
                         response.status(),
                         if timed_out || fail_fast {
-                            StatusCode::INTERNAL_SERVER_ERROR
+                            StatusCode::SERVICE_UNAVAILABLE
                         } else if rejected {
                             StatusCode::TOO_MANY_REQUESTS
                         } else {
@@ -2229,7 +2229,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(handler.progress.lock().unwrap().is_none());
         assert_eq!(limiter.used_bytes(), 0);
     }
@@ -2294,7 +2294,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(limiter.used_bytes(), 0);
     }
@@ -2367,7 +2367,7 @@ mod tests {
                         if fits {
                             StatusCode::NO_CONTENT
                         } else {
-                            StatusCode::TOO_MANY_REQUESTS
+                            StatusCode::PAYLOAD_TOO_LARGE
                         },
                         "encoding={encoding}, chunked={chunked}, decoder_quota={decoder_quota}"
                     );

@@ -45,7 +45,7 @@ use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
 use servers::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
 use servers::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
@@ -467,10 +467,7 @@ impl Instance {
         Box::pin(try_stream! {
             // Process each request in the stream
             while let Some(request_result) = stream.next().await {
-                let request = request_result.map_err(|e| {
-                    let error_msg = format!("Stream error: {:?}", e);
-                    IncompleteGrpcRequestSnafu { err_msg: error_msg }.build()
-                })?;
+                let request = request_result.map_err(map_flight_stream_error)?;
 
                 // Resolve table and check permissions on first RecordBatch (after schema is received)
                 if !table_checked {
@@ -728,5 +725,47 @@ impl Instance {
             .handle_row_deletes(requests, ctx)
             .await
             .context(TableOperationSnafu)
+    }
+}
+
+fn map_flight_stream_error(e: tonic::Status) -> crate::error::Error {
+    ExternalSnafu.into_error(BoxedError::new(client::error::Error::from(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::{ErrorExt, RetryHint};
+    use common_error::status_code::StatusCode;
+    use snafu::IntoError;
+
+    use super::map_flight_stream_error;
+
+    #[test]
+    fn test_map_flight_stream_error_preserves_client_and_memory_errors() {
+        let missing_descriptor =
+            tonic::Status::failed_precondition("table to put is not found in flight descriptor");
+        let err = map_flight_stream_error(missing_descriptor);
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+
+        let oversized_memory_err = servers::error::MemoryLimitExceededSnafu.into_error(
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes: 2048,
+                limit_bytes: 1024,
+            },
+        );
+        let err = map_flight_stream_error(tonic::Status::from(oversized_memory_err));
+        assert_eq!(err.status_code(), StatusCode::RateLimited);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+
+        let contended_memory_err = servers::error::MemoryLimitExceededSnafu.into_error(
+            common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes: 512,
+                limit_bytes: 1024,
+            },
+        );
+        let err = map_flight_stream_error(tonic::Status::from(contended_memory_err));
+        assert_eq!(err.status_code(), StatusCode::RateLimited);
+        assert_eq!(err.retry_hint(), RetryHint::Retryable);
     }
 }

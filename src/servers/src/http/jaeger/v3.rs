@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use session::context::QueryContext;
 
-use crate::error::{Error, status_code_to_http_status};
+use crate::error::{Error, error_to_http_status};
 use crate::http::extractor::TraceTableName;
 use crate::http::jaeger::{
     QueryTraceParams, convert_string_to_boolean, convert_string_to_number, covert_to_records,
@@ -69,7 +69,7 @@ impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
         error!(err; "Jaeger v3 query failed");
         Self {
-            status: status_code_to_http_status(&err.status_code()),
+            status: error_to_http_status(&err),
             message: err.output_msg(),
         }
     }

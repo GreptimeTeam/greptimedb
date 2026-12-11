@@ -63,6 +63,10 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Error::MemoryLimitExceeded {
+                requested_bytes,
+                limit_bytes,
+            } if *limit_bytes > 0 && *requested_bytes > *limit_bytes => RetryHint::NonRetryable,
             Error::MemoryLimitExceeded { .. } | Error::MemoryAcquireTimeout { .. } => {
                 RetryHint::Retryable
             }

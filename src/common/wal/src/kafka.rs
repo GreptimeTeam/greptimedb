@@ -13,20 +13,43 @@
 // limitations under the License.
 
 use common_error::ext::RetryHint;
+use common_error::status_code::StatusCode;
+
+/// Returns whether an rskafka client error represents a transient transport/timeout failure.
+pub fn is_transient_rskafka_error(error: &rskafka::client::error::Error) -> bool {
+    use rskafka::ConnectionError;
+    use rskafka::client::error::{Error, RequestError};
+
+    matches!(
+        error,
+        Error::RetryFailed(_)
+            | Error::Timeout
+            | Error::Request(RequestError::IO(_))
+            | Error::Connection(ConnectionError::RetryFailed(_))
+            | Error::Connection(ConnectionError::Transport { .. })
+            | Error::Connection(ConnectionError::Metadata(RequestError::IO(_)))
+    )
+}
 
 /// Maps an rskafka client error to a conservative retry hint.
 ///
 /// rskafka already retries most transient Kafka/network errors internally. This helper only
-/// marks errors retryable when rskafka has exhausted its own retry loop or returns an explicit
-/// client timeout.
+/// marks errors retryable for transient transport failures, exhausted retry loops, or explicit
+/// client timeouts.
 pub fn rskafka_client_error_to_retry_hint(error: &rskafka::client::error::Error) -> RetryHint {
-    use rskafka::client::error::Error;
+    if is_transient_rskafka_error(error) {
+        RetryHint::Retryable
+    } else {
+        RetryHint::NonRetryable
+    }
+}
 
-    match error {
-        Error::RetryFailed(_)
-        | Error::Timeout
-        | Error::Connection(rskafka::ConnectionError::RetryFailed(_)) => RetryHint::Retryable,
-        _ => RetryHint::NonRetryable,
+/// Maps an rskafka client error to a status code consistent with [`rskafka_client_error_to_retry_hint`].
+pub fn rskafka_client_error_to_status_code(error: &rskafka::client::error::Error) -> StatusCode {
+    if is_transient_rskafka_error(error) {
+        StatusCode::StorageUnavailable
+    } else {
+        StatusCode::Internal
     }
 }
 

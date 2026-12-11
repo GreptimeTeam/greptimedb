@@ -529,7 +529,7 @@ impl Stream for PutRecordBatchRequestStream {
                                             flight_data,
                                             limiter.as_ref(),
                                         )
-                                        .map_err(|e| Status::invalid_argument(e.to_string())),
+                                        .map_err(Status::from),
                                     ));
                                 }
                                 Ok(Some(other)) => {
