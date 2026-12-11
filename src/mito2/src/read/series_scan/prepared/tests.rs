@@ -20,8 +20,10 @@ use api::v1::helper::row;
 use api::v1::region::build_index_request;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
+use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_expr::{col, ident, lit};
+use datatypes::arrow_array::string_array_value_at_index;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::raw::RawSeriesChunk;
@@ -2870,5 +2872,104 @@ async fn narthex_appended_raw_read_keeps_the_last_write_across_memtable() {
             key.len()
         );
     }
+    engine.stop().await.unwrap();
+}
+
+/// A tag value constant over the block reads back on every row, and an absent value is null on
+/// every row: a valid key pointing at a null dictionary entry would decode the same `None`, so
+/// only the physical-null check separates the two shapes.
+#[test]
+fn constant_tag_array_holds_one_value_per_row() {
+    let dictionary = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+    for value in [Some("dc01"), None] {
+        let built = constant_tag_array(value, 3, &dictionary).unwrap();
+        assert_eq!(built.data_type(), &dictionary);
+        assert_eq!(built.len(), 3);
+        for row in 0..3 {
+            assert_eq!(string_array_value_at_index(&built, row), value, "row {row}");
+            assert_eq!(built.is_null(row), value.is_none(), "row {row}");
+        }
+    }
+    // A non-dictionary tag keeps the plain string array, which the caller then casts.
+    assert_eq!(
+        constant_tag_array(Some("a"), 2, &DataType::Utf8)
+            .unwrap()
+            .data_type(),
+        &DataType::Utf8
+    );
+}
+
+/// The prepared batch keeps the series' tag values: the batch consumers read them as the
+/// series labels, and `__tsid` as the PromQL series identity.
+#[tokio::test]
+async fn prepared_batch_carries_the_series_tags() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for (tags, tsid) in [(["a", "x"], 1_u64), (["b", "y"], 2_u64)] {
+        write_with_tags(&engine, &region, tsid, 1000, Some(1.0), &tags).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    build(&engine, &region).await;
+
+    let version = region.version();
+    let mapper = FlatProjectionMapper::new(
+        &version.metadata,
+        (0..version.metadata.column_metadatas.len()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let input = ScanInput::builder(region.access_layer.clone(), mapper)
+        .with_files(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .cloned()
+                .collect(),
+        )
+        .with_merge_mode(version.options.merge_mode())
+        .with_narthex_format(true)
+        .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
+        .build();
+    let context = Arc::new(StreamContext::seq_scan_ctx(input));
+    let metrics = PartitionMetrics::new(
+        region.region_id,
+        0,
+        "test",
+        Instant::now(),
+        false,
+        &ExecutionPlanMetricsSet::new(),
+    );
+    let pool = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let source = Preparation::default()
+        .prepare_batches(context.clone(), context.partition_ranges(), metrics, pool)
+        .await
+        .unwrap();
+    let batches = source
+        .read_batches(0..source.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let mut tags = BTreeMap::<u64, (Option<String>, Option<String>)>::new();
+    for batch in &batches {
+        let tsid = batch.column_by_name("__tsid").unwrap();
+        let tag_0 = batch.column_by_name("tag_0").unwrap();
+        let tag_1 = batch.column_by_name("tag_1").unwrap();
+        assert!(matches!(tag_0.data_type(), DataType::Dictionary(..)));
+        let tsid = tsid.as_any().downcast_ref::<UInt64Array>().unwrap();
+        for row in 0..batch.num_rows() {
+            let entry = tags.entry(tsid.value(row)).or_default();
+            *entry = (
+                string_array_value_at_index(tag_0, row).map(str::to_string),
+                string_array_value_at_index(tag_1, row).map(str::to_string),
+            );
+        }
+    }
+    let expected = BTreeMap::from([
+        (1, (Some("a".to_string()), Some("x".to_string()))),
+        (2, (Some("b".to_string()), Some("y".to_string()))),
+    ]);
+    assert_eq!(expected, tags);
     engine.stop().await.unwrap();
 }
