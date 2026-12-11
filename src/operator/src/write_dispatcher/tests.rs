@@ -521,7 +521,7 @@ async fn test_bulk_progress_survives_route_refresh() {
             registry,
         );
         // The stale payload splits across regions 3 and 2 when rebuilt.
-        let (version, values): (_, &[i32]) = if stale {
+        let (version, values) = if stale {
             (Some(0), &[5, 11, 12])
         } else {
             (versions[&2], &[11, 12, 13])
