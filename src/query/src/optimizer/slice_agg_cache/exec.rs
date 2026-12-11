@@ -108,8 +108,9 @@ impl PhysicalExpr for SliceStartExpr {
 
 /// A partial aggregation evaluated per time slice through the cache.
 ///
-/// `input` is the original partial aggregation with an added [SliceStartExpr] group key,
-/// which this operator removes, so its output schema is the original one.
+/// `input` is the original partial aggregation, grouped by a key that gives each group's
+/// slice. If that key is an added [SliceStartExpr], this operator removes it, so its
+/// output schema is the original one.
 pub(super) struct SliceAggExec {
     pub(super) input: Arc<dyn ExecutionPlan>,
     pub(super) schema: SchemaRef,
@@ -176,6 +177,10 @@ impl Collected {
 #[derive(Clone, Copy)]
 pub(super) struct SliceColumn {
     pub(super) index: usize,
+    /// Whether the column is an added [SliceStartExpr] to remove from the output.
+    pub(super) added: bool,
+    /// Units of the column in one unit of the time index.
+    pub(super) scale: i64,
     pub(super) width: i64,
 }
 
@@ -186,13 +191,16 @@ impl SliceColumn {
             .as_primitive::<Int64Type>()
             .iter()
             .map(|v| match v {
-                Some(v) => Ok(v.div_euclid(self.width) * self.width),
+                Some(v) => Ok(v.div_euclid(self.scale).div_euclid(self.width) * self.width),
                 None => internal_err!("slice column of a row is null"),
             })
             .collect()
     }
 
     fn strip(&self, batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+        if !self.added {
+            return Ok(batch.clone());
+        }
         let mut columns = batch.columns().to_vec();
         columns.remove(self.index);
         Ok(RecordBatch::try_new(schema.clone(), columns)?)
@@ -209,6 +217,14 @@ impl ExecState {
         schema: &SchemaRef,
         collected: &mut Collected,
     ) -> Result<Vec<RecordBatch>> {
+        // A partial aggregation that skips aggregating, as for `count(DISTINCT)` over many
+        // values, passes every input row through; splitting them would cost more than the
+        // aggregation itself.
+        if self.hit_slices.is_empty() && (self.pending.is_empty() || self.gave_up()) {
+            // Another partition may have given up after this one collected states.
+            collected.clear();
+            return Ok(vec![slice_column.strip(&batch, schema)?]);
+        }
         let mut rows: HashMap<i64, Vec<u32>> = HashMap::new();
         for (row, start) in slice_column.starts(&batch)?.into_iter().enumerate() {
             if !self.hit_slices.contains(&start) {
@@ -673,7 +689,12 @@ mod tests {
         state.finish_partition(
             collected,
             Arc::new(EmptyExec::new(schema.clone())),
-            SliceColumn { index: 0, width: 1 },
+            SliceColumn {
+                index: 0,
+                added: true,
+                scale: 1,
+                width: 1,
+            },
             schema,
             Arc::new(TaskContext::default()),
         );
@@ -777,7 +798,12 @@ mod tests {
         state
             .split(
                 sliced,
-                SliceColumn { index: 0, width: 1 },
+                SliceColumn {
+                    index: 0,
+                    added: true,
+                    scale: 1,
+                    width: 1,
+                },
                 &output_schema,
                 &mut collected,
             )

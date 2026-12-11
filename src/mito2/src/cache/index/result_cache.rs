@@ -28,7 +28,7 @@ use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
-    FulltextLike, FulltextQuery, FulltextRequest, FulltextTerm,
+    FulltextLike, FulltextQuery, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
@@ -187,11 +187,11 @@ impl IndexResultCache {
             &self.series_block_metrics,
             |columns: &DecodedProjection| {
                 // The block can outlive separately cached entries for these columns.
-                columns.capacity() * size_of::<(String, Arc<Decoded>)>()
+                columns.capacity() * size_of::<(Arc<str>, Arc<Decoded>)>()
                     + columns
                         .iter()
                         .map(|(name, column)| {
-                            name.capacity() + column.retained_size() + 2 * size_of::<usize>()
+                            name.len() + column.retained_size() + 2 * size_of::<usize>()
                         })
                         .sum::<usize>()
             },
@@ -343,7 +343,30 @@ impl FulltextIndexKey {
                     .iter()
                     .map(|like| like.pattern.len() + size_of::<FulltextLike>())
                     .sum::<usize>();
-                target_size + query_size + term_size + like_size
+                let or_size = request
+                    .or_groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .iter()
+                            .map(|branch| {
+                                size_of::<OrBranch>()
+                                    + branch
+                                        .leaves
+                                        .iter()
+                                        .map(|leaf| {
+                                            size_of::<OrBranchLeaf>()
+                                                + match leaf {
+                                                    OrBranchLeaf::Term(term) => term.term.len(),
+                                                    OrBranchLeaf::Like(like) => like.pattern.len(),
+                                                }
+                                        })
+                                        .sum::<usize>()
+                            })
+                            .sum::<usize>()
+                    })
+                    .sum::<usize>();
+                target_size + query_size + term_size + like_size + or_size
             })
             .sum();
         Self {

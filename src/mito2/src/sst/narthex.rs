@@ -31,11 +31,11 @@ use store_api::storage::{FileId, SequenceNumber};
 
 use crate::access_layer::{AccessLayer, SstWriteRequest};
 use crate::access_layer::{OperationType, SstInfoArray};
-use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
+use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
 use crate::series_index::format::{FormatWriter, SamplesFormatReader};
@@ -160,10 +160,13 @@ pub(crate) async fn write_samples(
     let region_id = request.metadata.region_id;
     if let Some(guard) = guard {
         guard
-            .before_create_narthex(RegionFileId::new(region_id, id))
+            .before_create_narthex(
+                RegionFileId::new(region_id, id),
+                ArtifactFormat::ColumnarSamples,
+            )
             .await?;
     }
-    let prefix = location::narthex_file_dir(&layer.build_region_dir(region_id), id);
+    let prefix = location::narthex_samples_dir(&layer.build_region_dir(region_id), id);
     let cache = request.cache_manager.write_cache();
     let store = cache.map_or_else(
         || layer.object_store().clone(),
@@ -185,7 +188,8 @@ pub(crate) async fn write_samples(
             cache,
             layer.object_store(),
             prefix,
-            IndexKey::new(region_id, id, FileType::Samples(None)),
+            RegionFileId::new(region_id, id),
+            ArtifactFormat::ColumnarSamples,
             request.op_type,
             cancellation.clone(),
         ));
@@ -309,7 +313,7 @@ pub(crate) async fn write_series(
         "build"
     };
     let id = FileId::random();
-    let prefix = location::narthex_file_dir(&layer.build_region_dir(metadata.region_id), id);
+    let region_dir = layer.build_region_dir(metadata.region_id);
     let mut file = FileMeta {
         region_id: metadata.region_id,
         file_id: id,
@@ -321,7 +325,7 @@ pub(crate) async fn write_series(
                 crate::series_index::columnar::invalid("empty narthex index source set")
             })?,
         format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            manifest_size: 0,
+            catalog_tail_size: 0,
             parts: Default::default(),
             window,
         })),
@@ -334,14 +338,15 @@ pub(crate) async fn write_series(
             |cache| cache.file_cache().local_store(),
         ),
         &file,
-        prefix.clone(),
+        &region_dir,
     )?;
     if let Some(cache) = cache {
         writer.set_upload(NarthexUpload::new(
             cache,
             layer.object_store(),
-            prefix,
-            IndexKey::new(metadata.region_id, id, FileType::Series(None)),
+            location::narthex_series_index_dir(&region_dir, id),
+            RegionFileId::new(metadata.region_id, id),
+            ArtifactFormat::ColumnarSeries,
             OperationType::Compact,
             None,
         ));
@@ -407,12 +412,15 @@ pub(crate) async fn write_series(
         .observe(finish.elapsed().as_secs_f64());
     file.file_size = artifact.file_size;
     if let FileFormat::NarthexSeriesIndex(index) = &mut file.format {
-        // The series codec returns its manifest after the ordered parts.
-        let (manifest, parts) = artifact.objects.split_last().ok_or_else(|| {
-            crate::series_index::columnar::invalid("missing Narthex series manifest")
-        })?;
-        index.manifest_size = manifest.file_size;
-        index.parts = parts
+        index.catalog_tail_size = artifact
+            .objects
+            .last()
+            .and_then(|part| part.tail_size)
+            .ok_or_else(|| {
+                crate::series_index::columnar::invalid("missing Narthex series catalog")
+            })?;
+        index.parts = artifact
+            .objects
             .iter()
             .map(|part| NarthexPartMeta {
                 file_size: part.file_size,

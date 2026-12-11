@@ -56,6 +56,7 @@ impl BloomFilterApplier {
     /// filters of a batch stay within [`MAX_BATCH_FILTER_BYTES`]. This saves a round trip
     /// per group on object storage without holding the filters of a whole file at once.
     /// Groups must be ordered and their ranges sorted and disjoint, as for `search`.
+    /// With no predicates the groups are left unchanged, as in `search`: no pruning.
     pub async fn search_groups(
         &mut self,
         predicates: &[InListPredicate],
@@ -139,6 +140,10 @@ impl BloomFilterApplier {
     /// Searches ranges of rows that match all the given predicates in the search ranges.
     /// Each predicate represents an OR condition of probes, and all predicates must match (AND semantics).
     /// The logic is: (probe1 OR probe2 OR ...) AND (probe3 OR probe4 OR ...)
+    ///
+    /// No predicates mean no constraint, i.e. no pruning: `search_ranges` is returned
+    /// unchanged. It does not mean that nothing matches. A predicate whose list is empty is
+    /// the one that matches no range.
     pub async fn search(
         &mut self,
         predicates: &[InListPredicate],
@@ -146,8 +151,7 @@ impl BloomFilterApplier {
         metrics: Option<&mut BloomFilterReadMetrics>,
     ) -> Result<Vec<Range<usize>>> {
         if predicates.is_empty() {
-            // If no predicates, return empty result
-            return Ok(Vec::new());
+            return Ok(search_ranges.to_vec());
         }
 
         let segments = self.row_ranges_to_segments(search_ranges);
@@ -524,6 +528,48 @@ mod tests {
         assert_eq!(
             *reads.lock().unwrap(),
             vec![filter_size, 2 * filter_size, 2 * filter_size]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::single_range_in_vec_init)]
+    async fn test_search_without_predicates_does_not_prune() {
+        let mut creator = BloomFilterCreator::new(
+            4,
+            0.01,
+            Arc::new(MockExternalTempFileProvider::new()),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        for i in 0..24 {
+            creator
+                .push_row_elems([format!("v{i}").into_bytes()])
+                .await
+                .unwrap();
+        }
+        let mut writer = Cursor::new(Vec::new());
+        creator.finish(&mut writer).await.unwrap();
+        let mut applier =
+            BloomFilterApplier::new(Box::new(BloomFilterReaderImpl::new(writer.into_inner())))
+                .await
+                .unwrap();
+
+        // No predicates is no constraint, so every searched range is kept, including the
+        // ones a probe like "v1" would prune.
+        assert_eq!(
+            applier.search(&[], &[0..8, 12..20], None).await.unwrap(),
+            vec![0..8, 12..20]
+        );
+        // An empty probe list is the opposite: it matches no range.
+        let empty_list = [InListPredicate {
+            list: BTreeSet::new(),
+        }];
+        assert!(
+            applier
+                .search(&empty_list, &[0..8], None)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

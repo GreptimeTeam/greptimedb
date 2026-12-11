@@ -34,6 +34,7 @@ use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
 use crate::region::opener::RegionLoadCacheTask;
+use crate::series_index::artifact::ArtifactFormat;
 use crate::sst::file::RegionFileId;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
@@ -593,7 +594,8 @@ pub(crate) struct NarthexUpload {
     cache: WriteCacheRef,
     remote: ObjectStore,
     artifact_dir: String,
-    manifest_key: IndexKey,
+    file: crate::sst::file::RegionFileId,
+    format: ArtifactFormat,
     op_type: OperationType,
     cancellation: Option<CancellationToken>,
     uploaded: Vec<IndexKey>,
@@ -604,7 +606,8 @@ impl NarthexUpload {
         cache: &WriteCacheRef,
         remote: &ObjectStore,
         artifact_dir: String,
-        manifest_key: IndexKey,
+        file: crate::sst::file::RegionFileId,
+        format: ArtifactFormat,
         op_type: OperationType,
         cancellation: Option<CancellationToken>,
     ) -> Self {
@@ -612,24 +615,23 @@ impl NarthexUpload {
             cache: cache.clone(),
             remote: remote.clone(),
             artifact_dir,
-            manifest_key,
+            file,
+            format,
             op_type,
             cancellation,
             uploaded: Vec::new(),
         }
     }
 
-    /// Each codec closes parts in ID order and closes the manifest last.
+    /// Each codec closes parts in ID order.
     pub(crate) async fn upload_closed(&mut self, path: &str) -> Result<()> {
-        let mut key = self.manifest_key;
-        if !path.ends_with("/manifest.json") {
-            let part = Some(self.uploaded.len() as u32);
-            key.file_type = match key.file_type {
-                FileType::Samples(_) => FileType::Samples(part),
-                FileType::Series(_) => FileType::Series(part),
-                _ => unreachable!(),
-            };
-        }
+        let part = u32::try_from(self.uploaded.len())
+            .map_err(|_| crate::series_index::columnar::invalid("too many Narthex parts"))?;
+        let kind = match self.format {
+            ArtifactFormat::ColumnarSamples => FileType::Samples(part),
+            ArtifactFormat::ColumnarSeries => FileType::Series(part),
+        };
+        let key = IndexKey::new(self.file.region_id(), self.file.file_id(), kind);
         self.uploaded.push(key);
         let disk = self.cache.file_cache();
         disk.local_store()
@@ -980,8 +982,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::failed_manifest(false)]
-    #[case::cancelled_manifest(true)]
+    #[case::failed_final_part(false)]
+    #[case::cancelled_final_part(true)]
     #[tokio::test]
     async fn narthex_upload_cleans_staged_and_uploaded_parts(#[case] cancel: bool) {
         use crate::series_index::artifact::ArtifactObject;
@@ -993,12 +995,12 @@ mod tests {
             .await;
         let local = cache.file_cache().local_store();
         let signal = CancellationToken::new();
-        let on_manifest = signal.clone();
+        let on_final_part = signal.clone();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
-                if path.ends_with("manifest.json") {
+                if path.ends_with("part-2.series") {
                     if cancel {
-                        on_manifest.cancel();
+                        on_final_part.cancel();
                     }
                     return Box::new(FailingUploadWriter {
                         inner,
@@ -1015,12 +1017,12 @@ mod tests {
         let remote = new_fs_store(remote_root.path().to_str().unwrap()).layer(layer);
         let owner = RegionId::new(1, 1);
         let id = FileId::random();
-        let artifact_dir = crate::sst::location::narthex_file_dir("region", id);
+        let artifact_dir = crate::sst::location::narthex_series_index_dir("region", id);
         let mut inventory = Vec::new();
         for (part, name) in [
-            (Some(0), "part-0.series"),
-            (Some(1), "part-1.series"),
-            (None, "manifest.json"),
+            (0, "part-0.series"),
+            (1, "part-1.series"),
+            (2, "part-2.series"),
         ] {
             let path = format!("{artifact_dir}{name}");
             local
@@ -1040,7 +1042,8 @@ mod tests {
             &cache,
             &remote,
             artifact_dir.clone(),
-            IndexKey::new(owner, id, FileType::Series(None)),
+            crate::sst::file::RegionFileId::new(owner, id),
+            ArtifactFormat::ColumnarSeries,
             OperationType::Compact,
             Some(signal),
         );
