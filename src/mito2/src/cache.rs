@@ -932,6 +932,16 @@ impl CacheStrategy {
         }
     }
 
+    /// Returns whether prefilter results are cached at all.
+    pub(crate) fn has_prefilter_result_cache(&self) -> bool {
+        match self {
+            CacheStrategy::EnableAll(cache_manager) => {
+                cache_manager.prefilter_result_cache.is_some()
+            }
+            CacheStrategy::Compaction(_) | CacheStrategy::Disabled => false,
+        }
+    }
+
     /// Calls [CacheManager::contains_prefilter_result()].
     pub(crate) fn contains_prefilter_result(&self, key: &PrefilterKey) -> bool {
         match self {
