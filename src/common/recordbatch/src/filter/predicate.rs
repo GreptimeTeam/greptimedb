@@ -122,8 +122,6 @@ impl SimplePredicate {
                 })
             }
             Expr::InList(in_list) if !in_list.negated => {
-                return None; // TEMP: emulate main, which has no InList arm.
-                #[allow(unreachable_code)]
                 Self::check_column(&in_list.expr, column_type)?;
                 let mut literals = Vec::with_capacity(in_list.list.len());
                 for member in &in_list.list {
