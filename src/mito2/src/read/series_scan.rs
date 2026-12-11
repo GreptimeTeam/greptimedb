@@ -80,6 +80,13 @@ use crate::sst::parquet::format::PrimaryKeyArray;
 /// Legacy data receivers for output partitions.
 type LegacyReceiverList = Vec<Option<Receiver<Result<SeriesBatch>>>>;
 
+/// One-shot rendezvous after a series range-cache key is admitted.
+#[cfg(test)]
+pub(crate) struct SeriesRangeCachePause {
+    pub(crate) admitted: tokio::sync::oneshot::Sender<crate::read::range_cache::RangeScanCacheKey>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 pub(crate) struct RawScanPreparation {
     schema: Arc<SeriesSchema>,
@@ -148,6 +155,15 @@ pub struct SeriesScan {
 impl SeriesScan {
     /// Creates a new [SeriesScan].
     pub(crate) fn new(input: ScanInput) -> Self {
+        // A scan input owns a fresh predicate group, also shared with its memtables. A range
+        // loader detached by a dropped stream and a reset can still publish under the key it
+        // admitted before the reset, so a scan that can admit a range-cache key declines
+        // dynamic filters until all execution state has independent ownership. Without a key
+        // there is nothing to contaminate, and the group stays open for dynamic statistics
+        // and Parquet pruning. Residual filters above the scan remain authoritative.
+        if input.cache_strategy.has_range_result_cache() && input.scan_fingerprint().is_some() {
+            input.predicate.disable_dynamic_install_for_series();
+        }
         let mode = if input.requires_narthex_preparation() {
             SeriesScanMode::Prepared
         } else {
@@ -174,6 +190,23 @@ impl SeriesScan {
             #[cfg(test)]
             preflight_runs: AtomicUsize::new(0),
         }
+    }
+
+    /// Pauses the next legacy series range loader after static cache admission.
+    #[cfg(test)]
+    pub(crate) fn pause_range_cache_for_test(&self, pause: SeriesRangeCachePause) {
+        *self
+            .stream_ctx
+            .input
+            .series_range_cache_pause
+            .lock()
+            .unwrap() = Some(pause);
+    }
+
+    /// Returns this scanner's range-cache hit and miss counts.
+    #[cfg(test)]
+    pub(crate) fn range_cache_counts_for_test(&self) -> (usize, usize) {
+        self.metrics_list.range_cache_counts_for_test()
     }
 
     /// Returns the number of preflight computations this scanner has run.
@@ -919,14 +952,21 @@ impl RegionScanner for SeriesScan {
         }
         self.properties.clear_exact_num_rows();
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        // The added filters change the predicate group the preflight inspects.
-        self.clear_preflight_cache();
+        // Rejected offers leave the preflight inputs unchanged.
+        if matched.iter().any(|accepted| *accepted) {
+            self.clear_preflight_cache();
+        }
         matched
     }
 
     fn reset_state(&mut self) {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
+        // The next execution starts from the static predicate. A filter accepted by a
+        // non-cacheable scan belongs to the previous execution: leaving it installed would
+        // prune the next one with stale keys and let a new filter append to it. Clearing
+        // also keeps a cacheable scan permanently closed, because a permanently closed group
+        // is never reopened, while a cache-closed group reopens.
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
