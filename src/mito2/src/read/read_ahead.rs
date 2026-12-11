@@ -19,7 +19,6 @@ use std::collections::VecDeque;
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::task::JoinSet;
 
-use crate::metrics::READ_AHEAD_BYTES;
 use crate::read::scan_region::ScanInput;
 use crate::sst::parquet::file_range::FileRange;
 use crate::sst::parquet::push_decoder::PrefetchedRanges;
@@ -79,9 +78,10 @@ impl Default for ReadAhead {
 impl ReadAhead {
     /// A read-ahead that keeps one row group ahead.
     pub(crate) fn fixed() -> Self {
-        let mut read_ahead = Self::default();
-        read_ahead.adaptive = false;
-        read_ahead
+        Self {
+            adaptive: false,
+            ..Default::default()
+        }
     }
 
     /// Takes the read of row group `key`, which the scan reaches now, drops the reads
@@ -92,8 +92,7 @@ impl ReadAhead {
             && *front <= key
         {
             let (front, read) = self.ahead.pop_front().unwrap();
-            let len = read.len();
-            self.bytes -= len;
+            self.bytes -= read.len();
             if front == key {
                 if self.adaptive {
                     self.distance = if read.is_ready() {
@@ -103,8 +102,6 @@ impl ReadAhead {
                     };
                 }
                 taken = Some(read);
-            } else {
-                READ_AHEAD_BYTES.with_label_values(&["unused"]).inc_by(len);
             }
         }
         while self.reads.try_join_next().is_some() {}
@@ -113,31 +110,20 @@ impl ReadAhead {
 
     /// Starts reading `range` ahead if the window has room. Returns false if it does
     /// not read `range`, so later row groups must wait too.
-    pub(crate) fn try_read(&mut self, key: u64, range: &FileRange) -> bool {
+    pub(crate) fn try_read(&mut self, key: u64, current: &FileRange, range: &FileRange) -> bool {
         if self.ahead.back().is_some_and(|(last, _)| *last >= key) {
             return true;
         }
         if self.ahead.len() >= self.distance {
             return false;
         }
-        let Some(read) = range.read_ahead_request(MAX_BYTES - self.bytes) else {
+        let Some(read) = range.read_ahead_request(MAX_BYTES - self.bytes, current) else {
             return false;
         };
         let len = read.len();
-        READ_AHEAD_BYTES.with_label_values(&["read"]).inc_by(len);
         self.reads.spawn(read.clone().load());
         self.ahead.push_back((key, read));
         self.bytes += len;
         true
-    }
-}
-
-impl Drop for ReadAhead {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            READ_AHEAD_BYTES
-                .with_label_values(&["unused"])
-                .inc_by(self.bytes);
-        }
     }
 }

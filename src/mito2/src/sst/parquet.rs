@@ -578,6 +578,7 @@ mod tests {
     use common_function::function_factory::ScalarFunctionFactory;
     use common_function::scalars::matches::MatchesFunction;
     use common_function::scalars::matches_term::MatchesTermFunction;
+    use common_recordbatch::QueryMemoryTracker;
     use common_time::Timestamp;
     use datafusion_common::{Column, ScalarValue};
     use datafusion_expr::expr::ScalarFunction;
@@ -1665,34 +1666,21 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_read_ahead_hands_the_reader_its_first_fetch() {
+    async fn read_ahead_test_ranges(
+        object_store: ObjectStore,
+        value_bytes: usize,
+        tracker: Option<QueryMemoryTracker>,
+    ) -> smallvec::SmallVec<[file_range::FileRange; 2]> {
         use crate::read::range::FileRangeBuilder;
-        use crate::read::read_ahead::ReadAhead;
-        use crate::sst::parquet::file_range::FileRange;
-        use crate::sst::parquet::row_group::ParquetFetchMetrics;
 
-        // Counts storage reads independently of the fetch metrics under test.
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = reads.clone();
-        let layer = object_store::layers::mock::MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |_, _, inner| {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                inner
-            }))
-            .build()
-            .unwrap();
-        let mut env = TestEnv::new().await.with_mock_layer(layer);
-        let object_store = env.init_object_store_manager();
         let handle = sst_file_handle(0, 1000);
         let file_path = FixedPathProvider {
             region_file_id: handle.file_id(),
         };
-        // Four row groups of 64 rows.
         let mut seed = 1u64;
         let values = (0..256)
             .map(|_| {
-                (0..2048)
+                (0..value_bytes)
                     .map(|_| {
                         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                         (seed >> 56) as u8
@@ -1724,26 +1712,45 @@ mod tests {
             .unwrap();
 
         // No page cache: the reader gets the bytes read ahead only by handoff.
-        let (context, selection) = ParquetReaderBuilder::new(
-            FILE_DIR.to_string(),
-            PathType::Bare,
-            handle.clone(),
-            object_store,
-        )
-        .cache(CacheStrategy::Disabled)
-        .build_reader_input(&mut ReaderMetrics::default())
-        .await
-        .unwrap()
-        .unwrap();
+        let (context, selection) =
+            ParquetReaderBuilder::new(FILE_DIR.to_string(), PathType::Bare, handle, object_store)
+                .memory_tracker(tracker)
+                .cache(CacheStrategy::Disabled)
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await
+                .unwrap()
+                .unwrap();
         let mut ranges = smallvec::SmallVec::new();
         FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ranges);
+        ranges
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_hands_the_reader_its_first_fetch() {
+        use crate::read::read_ahead::ReadAhead;
+        use crate::sst::parquet::file_range::FileRange;
+        use crate::sst::parquet::row_group::ParquetFetchMetrics;
+
+        // Counts storage reads independently of the fetch metrics under test.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let layer = object_store::layers::mock::MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, inner| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                inner
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let object_store = env.init_object_store_manager();
+        let ranges = read_ahead_test_ranges(object_store, 2048, None).await;
         assert_eq!(ranges.len(), 4);
 
         // A new read-ahead keeps one row group ahead, so a scan that stops early
         // wastes at most one row group.
         let mut read_ahead = ReadAhead::default();
-        assert!(read_ahead.try_read(2, &ranges[2]));
-        assert!(!read_ahead.try_read(3, &ranges[3]));
+        assert!(read_ahead.try_read(2, &ranges[1], &ranges[2]));
+        assert!(!read_ahead.try_read(3, &ranges[1], &ranges[3]));
 
         // The row group read ahead reads nothing more from storage; the others do.
         // The read ahead still shows in the metrics of the reader that uses it.
@@ -1779,10 +1786,40 @@ mod tests {
 
         // Bytes read ahead for another row group are not used.
         let mut read_ahead = ReadAhead::default();
-        assert!(read_ahead.try_read(2, &ranges[2]));
+        assert!(read_ahead.try_read(2, &ranges[1], &ranges[2]));
         let (batches, storage_reads, _) = read(&ranges[3], read_ahead.take(2), &reads).await;
         assert!(storage_reads > 0);
         assert_eq!(batches, read(&ranges[3], None, &reads).await.0);
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_leaves_room_for_current_file() {
+        use crate::read::read_ahead::ReadAhead;
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let tracker = QueryMemoryTracker::builder(1024 * 1024).build();
+        let large = read_ahead_test_ranges(store.clone(), 2048, Some(tracker.clone())).await;
+        let small = read_ahead_test_ranges(store, 128, Some(tracker.clone())).await;
+
+        // Leave exactly enough free for the large file's decoder.
+        let mut reader = large[0].flat_reader(None, None).await.unwrap().unwrap();
+        assert!(reader.next_batch().await.unwrap().is_some());
+        let decode_bytes = tracker.current();
+        drop(reader);
+        let occupied = tracker.reserve(tracker.limit() - decode_bytes).unwrap();
+
+        let mut window = ReadAhead::default();
+        assert!(!window.try_read(1, &large[0], &small[0]));
+        let mut reader = large[0].flat_reader(None, None).await.unwrap().unwrap();
+        assert!(reader.next_batch().await.unwrap().is_some());
+        drop(reader);
+        assert!(window.try_read(1, &small[0], &small[1]));
+        drop(window);
+
+        // A cross-file read is admitted when both decoders have enough headroom.
+        drop(occupied);
+        assert!(ReadAhead::default().try_read(1, &large[0], &small[0]));
     }
 
     #[tokio::test]

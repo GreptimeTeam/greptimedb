@@ -1807,7 +1807,7 @@ pub(crate) struct RowGroupReaderBuilder {
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
     /// Largest memory decoding a row group of the file reserves from `memory_tracker`.
-    max_decode_bytes: usize,
+    pub(super) max_decode_bytes: usize,
 }
 
 /// Context passed to [RowGroupReaderBuilder::build()] carrying all information
@@ -1949,6 +1949,7 @@ impl RowGroupReaderBuilder {
         row_group_idx: usize,
         row_selection: Option<RowSelection>,
         max_len: u64,
+        current_decode_bytes: usize,
     ) -> Option<PrefetchedRanges> {
         let projection = match &self.prefilter_builder {
             Some(builder) => {
@@ -1981,10 +1982,10 @@ impl RowGroupReaderBuilder {
         }
         // Reading ahead is optional: it must leave the scan the memory decoding needs.
         let reservation = match &self.memory_tracker {
-            Some(tracker) => Some(
-                tracker
-                    .try_reserve_with_headroom(usize::try_from(len).ok()?, self.max_decode_bytes)?,
-            ),
+            Some(tracker) => Some(tracker.try_reserve_with_headroom(
+                usize::try_from(len).ok()?,
+                self.max_decode_bytes.max(current_decode_bytes),
+            )?),
             None => None,
         };
         let fetcher = SstParquetRangeFetcher::new(

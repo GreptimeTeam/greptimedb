@@ -42,7 +42,7 @@ use crate::cache::file_cache::{FileType, IndexKey};
 use crate::error::{
     Error, LoadParquetPageSnafu, OpenDalSnafu, ReadParquetSnafu, Result, UnexpectedSnafu,
 };
-use crate::metrics::{READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
+use crate::metrics::{READ_AHEAD_BYTES, READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
 use crate::sst::file::RegionFileId;
 use crate::sst::parquet::helper::fetch_byte_ranges;
 use crate::sst::parquet::row_group::{ParquetFetchMetrics, compute_total_range_size};
@@ -241,14 +241,19 @@ impl PrefetchedRanges {
         let bytes = async move {
             // The decoder fetches the ranges itself if this read fails, and reports the error.
             match fetcher.fetch_bytes_with_cache(&to_fetch).await {
-                // Copies, so the memory held matches the memory reserved: a slice can
-                // keep a whole cache page or merged read alive.
-                Ok(bytes) => Some(Arc::new(
-                    bytes
-                        .iter()
-                        .map(|bytes| Bytes::copy_from_slice(bytes))
-                        .collect(),
-                )),
+                Ok(bytes) => {
+                    READ_AHEAD_BYTES
+                        .with_label_values(&["read"])
+                        .inc_by(Self::len_of(&to_fetch));
+                    // Copies, so the memory held matches the memory reserved: a slice can
+                    // keep a whole cache page or merged read alive.
+                    Some(Arc::new(
+                        bytes
+                            .iter()
+                            .map(|bytes| Bytes::copy_from_slice(bytes))
+                            .collect(),
+                    ))
+                }
                 Err(e) => {
                     common_telemetry::debug!("Failed to read a row group ahead: {e:?}");
                     None
@@ -296,7 +301,9 @@ impl PrefetchedRanges {
         if *self.ranges != *ranges {
             return None;
         }
+        let len = self.len();
         let bytes = self.bytes.await?.as_ref().clone();
+        READ_AHEAD_BYTES.with_label_values(&["used"]).inc_by(len);
         if let Some(fetch_metrics) = fetch_metrics {
             fetch_metrics.merge_from(&self.fetch_metrics);
         }

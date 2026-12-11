@@ -28,8 +28,4 @@ impl QueryMemoryReservation {
     pub(crate) fn try_acquire_additional(&mut self, bytes: u64) -> bool {
         self.inner.try_acquire_additional(bytes)
     }
-
-    pub(crate) fn release_partial(&mut self, bytes: u64) -> bool {
-        self.inner.release_partial(bytes)
-    }
 }

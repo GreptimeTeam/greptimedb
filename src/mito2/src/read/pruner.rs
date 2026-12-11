@@ -177,6 +177,9 @@ impl PartitionPruner {
         {
             first.set_prefetched(read);
         }
+        let Some(current_range) = ranges.first() else {
+            return;
+        };
         let mut next_ranges = SmallVec::new();
         for (next_pos, next) in self
             .scan_order
@@ -193,7 +196,7 @@ impl PartitionPruner {
             next_ranges.clear();
             builder.build_ranges(next.row_group_index, &mut next_ranges);
             if let Some(first) = next_ranges.first()
-                && !read_ahead.try_read(next_pos as u64, first)
+                && !read_ahead.try_read(next_pos as u64, current_range, first)
             {
                 break;
             }

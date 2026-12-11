@@ -670,12 +670,9 @@ impl QueryMemoryTracker {
         bytes: usize,
         headroom: usize,
     ) -> Option<QueryMemoryReservation> {
-        let mut reservation = self.new_stream_tracker().guard;
-        if !reservation.try_acquire_additional(bytes.saturating_add(headroom) as u64) {
-            return None;
-        }
-        reservation.release_partial(headroom as u64);
-        Some(reservation)
+        let inner = self.manager.probe(bytes as u64)?;
+        (self.manager.available_bytes() >= headroom as u64)
+            .then_some(QueryMemoryReservation { inner })
     }
 
     fn reject_error(
@@ -1401,6 +1398,10 @@ mod tests {
         assert!(tracker.try_reserve_with_headroom(4 * MB, 8 * MB).is_none());
         assert_eq!(tracker.current(), 0);
         assert_eq!(rejected.load(Ordering::Relaxed), 0);
+
+        let small = tracker.try_reserve_with_headroom(300, 600).unwrap();
+        assert_eq!(tracker.current(), 1024);
+        drop(small);
 
         let optional = tracker.try_reserve_with_headroom(2 * MB, 8 * MB).unwrap();
         assert_eq!(tracker.current(), 2 * MB);
