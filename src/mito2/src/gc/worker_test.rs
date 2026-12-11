@@ -1769,3 +1769,63 @@ async fn test_gc_removes_dropped_region_dir_after_last_sst() {
         assert_eq!(store.exists(&marker).await.unwrap(), dir_kept);
     }
 }
+
+#[tokio::test]
+async fn test_gc_keeps_tombstone_of_retired_region_until_closed() {
+    use store_api::region_request::RegionCloseRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let layer = region.access_layer.clone();
+    let manifest_dir = crate::manifest::storage::manifest_dir(&layer.build_region_dir(region_id));
+
+    // Its drop failed, so the region is still open while metasrv treats it as dropped and
+    // collects no manifest version for it.
+    for open in [true, false] {
+        if !open {
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Close(RegionCloseRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+        let worker = LocalGcWorker::try_new(
+            layer.clone(),
+            Some(engine.cache_manager()),
+            BTreeMap::from([(region_id, open.then(|| region.clone()))]),
+            engine.mito_config().gc.clone(),
+            FileRefsManifest::default(),
+            &engine.gc_limiter(),
+            true,
+            engine.region_hook(),
+        )
+        .await
+        .unwrap();
+        let report = worker.run().await.unwrap();
+        assert_eq!(report.need_retry_regions.contains(&region_id), open);
+        assert_eq!(
+            layer.object_store().exists(&manifest_dir).await.unwrap(),
+            open
+        );
+    }
+}

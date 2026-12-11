@@ -441,8 +441,9 @@ pub(crate) struct RegionGcOutcome {
     pub removed_files: Vec<RemovedFile>,
     /// `true` when the pass is not settled and the caller must retry the region
     /// next pass: a registered extension's `on_region_gc` returned `Err`, the
-    /// protection snapshot changed, or a narthex artifact directory still holds
-    /// objects this pass did not judge.
+    /// protection snapshot changed, a narthex artifact directory still holds
+    /// objects this pass did not judge, or an open region has no collected
+    /// manifest version.
     pub extension_cleanup_failed: bool,
     /// `true` if the manifest snapshot or leadership changed before deletion;
     /// the caller retries the region next pass.
@@ -520,9 +521,13 @@ impl LocalGcWorker {
                 GC_ERRORS_TOTAL
                     .with_label_values(&["manifest_mismatch"])
                     .inc();
+                // Metasrv collects no version for a region it treats as dropped, so this may be a
+                // retired region whose drop failed. Retry it so metasrv keeps the tombstone until
+                // a heartbeat closes the region and GC can remove its directory. A live region
+                // that opened after the version was collected only gets one more pass.
                 return Ok(RegionGcOutcome {
                     removed_files: vec![],
-                    extension_cleanup_failed: false,
+                    extension_cleanup_failed: file_ref_manifest_version.is_none(),
                     snapshot_changed: false,
                 });
             }
