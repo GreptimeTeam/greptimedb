@@ -122,6 +122,8 @@ impl SimplePredicate {
                 })
             }
             Expr::InList(in_list) if !in_list.negated => {
+                return None; // TEMP: emulate main, which has no InList arm.
+                #[allow(unreachable_code)]
                 Self::check_column(&in_list.expr, column_type)?;
                 let mut literals = Vec::with_capacity(in_list.list.len());
                 for member in &in_list.list {
@@ -137,11 +139,10 @@ impl SimplePredicate {
                 // lower the list when its literals have an exact membership set. Otherwise leave
                 // the hash `InListExpr` in place instead of comparing once per member here.
                 //
-                // This is also where a float list is declined. DataFusion's physical `InList`
-                // compares `ScalarValue` float bit patterns while the chain uses Arrow's equality
-                // kernel after `normalize_float_zero_scalar`, and they disagree on `-0.0` against
-                // `+0.0`; a `NULL` literal leaves unmatched rows `NULL` rather than `false`, which
-                // no gathered mask reproduces.
+                // This is also where a float list is declined: this evaluator normalizes signed
+                // zero before comparing, so `-0.0` and `+0.0` are equal here, while DataFusion's
+                // float filter compares `to_bits()`. A `NULL` literal is declined for a different
+                // reason: it leaves unmatched rows `NULL` rather than `false`.
                 let chain = EqChain::with_membership(literals, column_type)?;
                 // With a resolved column type the set must be able to answer for that column, or
                 // the chain would fall through to comparisons of mismatched types.
@@ -554,8 +555,9 @@ fn datafusion_error_to_arrow(error: datafusion_common::DataFusionError) -> Arrow
 ///
 /// The sets answer single values, which metadata pruning and the primary-key codec evaluate one at a
 /// time. Batches are DataFusion's job ([`InListExpr`]), so nothing here re-implements array hashing.
-/// Floats are absent on purpose: DataFusion's float filters compare ordered wrappers, so `NaN` and
-/// `-0.0` differ from Arrow's bit-pattern equality; those chains keep the per-literal comparison.
+/// Floats are absent on purpose: this evaluator normalizes signed zero before comparing, so `-0.0`
+/// and `+0.0` are equal here, while DataFusion's float filter compares `to_bits()`; those chains
+/// keep the per-literal comparison.
 #[derive(Debug, Clone)]
 struct EqMembership {
     /// The value type the set holds, taken from the literals; a dictionary column matches it through
