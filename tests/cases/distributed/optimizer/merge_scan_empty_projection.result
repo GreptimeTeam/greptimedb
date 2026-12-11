@@ -1,0 +1,187 @@
+CREATE TABLE p (ts TIMESTAMP(3) TIME INDEX, k STRING PRIMARY KEY, v BIGINT)
+PARTITION ON COLUMNS (k) (k < 'm', k >= 'm')
+ENGINE=mito WITH (append_mode='true');
+
+Affected Rows: 0
+
+INSERT INTO p VALUES (1,'a',10),(2,'a',NULL),(3,'z',30),(4,'z',40);
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('p');
+
++------------------------+
+| ADMIN FLUSH_TABLE('p') |
++------------------------+
+| 0                      |
++------------------------+
+
+-- IGNORE NULLS keeps the aggregate on the frontend, which needs no column from the scan.
+SELECT COUNT(*), FIRST_VALUE(2) IGNORE NULLS FROM p WHERE true;
+
++----------+------------------------------------+
+| count(*) | first_value(Int64(2)) IGNORE NULLS |
++----------+------------------------------------+
+| 4        | 2                                  |
++----------+------------------------------------+
+
+-- SQLNESS REPLACE (metrics.*) REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (UnorderedScan):\s.*?"partition_count":\{[^}]*\},\s $1: REDACTED,
+-- SQLNESS REPLACE ,\s"time_range".* REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+EXPLAIN ANALYZE SELECT COUNT(*), FIRST_VALUE(2) IGNORE NULLS FROM p WHERE true;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_ProjectionExec: expr=[count(Int64(1))@0 as count(*), first_value(Int64(2)) IGNORE NULLS@1 as first_value(Int64(2)) IGNORE NULLS] REDACTED
+|_|_|_AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), first_value(Int64(2)) IGNORE NULLS] REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), first_value(Int64(2)) IGNORE NULLS] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan: REDACTED,"filters": ["k < Utf8(\"m\") OR k IS NULL"]REDACTED
+|_|_|_|
+| 1_| 1_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan: REDACTED,"filters": ["k >= Utf8(\"m\")"]REDACTED
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+SELECT COUNT(1), FIRST_VALUE(2) IGNORE NULLS FROM p WHERE v >= 30;
+
++-----------------+------------------------------------+
+| count(Int64(1)) | first_value(Int64(2)) IGNORE NULLS |
++-----------------+------------------------------------+
+| 2               | 2                                  |
++-----------------+------------------------------------+
+
+-- SQLNESS REPLACE (metrics.*) REDACTED
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (UnorderedScan):\s.*?"partition_count":\{[^}]*\},\s $1: REDACTED,
+-- SQLNESS REPLACE ,\s"time_range".* REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+EXPLAIN ANALYZE SELECT COUNT(1), FIRST_VALUE(2) IGNORE NULLS FROM p WHERE v >= 30;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), first_value(Int64(2)) IGNORE NULLS] REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), first_value(Int64(2)) IGNORE NULLS] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_FilterExec: v@0 >= 30, projection=[] REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan: REDACTED,"projection": ["v"], "filters": ["v >= Int64(30)", "k < Utf8(\"m\") OR k IS NULL"]REDACTED
+|_|_|_|
+| 1_| 1_|_FilterExec: v@0 >= 30, projection=[] REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan: REDACTED,"projection": ["v"], "filters": ["v >= Int64(30)", "k >= Utf8(\"m\")"]REDACTED
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+SELECT COUNT(*), FIRST_VALUE(2) IGNORE NULLS FROM p WHERE EXISTS (SELECT 1 FROM p WHERE v > 35);
+
++----------+------------------------------------+
+| count(*) | first_value(Int64(2)) IGNORE NULLS |
++----------+------------------------------------+
+| 4        | 2                                  |
++----------+------------------------------------+
+
+-- Each region now holds two SSTs and a memtable, so at least two column-less
+-- batches per region cross MergeScan.
+INSERT INTO p VALUES (5,'a',50),(6,'z',60);
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('p');
+
++------------------------+
+| ADMIN FLUSH_TABLE('p') |
++------------------------+
+| 0                      |
++------------------------+
+
+INSERT INTO p VALUES (7,'a',70),(8,'z',80);
+
+Affected Rows: 2
+
+SELECT COUNT(*), FIRST_VALUE(2) IGNORE NULLS FROM p WHERE true;
+
++----------+------------------------------------+
+| count(*) | first_value(Int64(2)) IGNORE NULLS |
++----------+------------------------------------+
+| 8        | 2                                  |
++----------+------------------------------------+
+
+SELECT COUNT(*), FIRST_VALUE(2) IGNORE NULLS FROM p a CROSS JOIN p b WHERE true;
+
++----------+------------------------------------+
+| count(*) | first_value(Int64(2)) IGNORE NULLS |
++----------+------------------------------------+
+| 64       | 2                                  |
++----------+------------------------------------+
+
+DROP TABLE p;
+
+Affected Rows: 0
+
+CREATE TABLE m_phys (ts TIMESTAMP TIME INDEX, v DOUBLE) ENGINE=metric WITH (physical_metric_table='');
+
+Affected Rows: 0
+
+CREATE TABLE m_log (ts TIMESTAMP TIME INDEX, v DOUBLE, k STRING PRIMARY KEY) ENGINE=metric WITH (on_physical_table='m_phys');
+
+Affected Rows: 0
+
+CREATE TABLE m_other (ts TIMESTAMP TIME INDEX, v DOUBLE, k STRING PRIMARY KEY) ENGINE=metric WITH (on_physical_table='m_phys');
+
+Affected Rows: 0
+
+INSERT INTO m_log (ts, v, k) VALUES (1, 10, 'a'), (2, 20, 'z'), (3, 30, 'z');
+
+Affected Rows: 3
+
+INSERT INTO m_other (ts, v, k) VALUES (1, 10, 'a');
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('m_phys');
+
++-----------------------------+
+| ADMIN FLUSH_TABLE('m_phys') |
++-----------------------------+
+| 0                           |
++-----------------------------+
+
+-- The logical table's rows are selected by a table id filter the scan adds.
+SELECT COUNT(*), FIRST_VALUE(2) IGNORE NULLS FROM m_log WHERE true;
+
++----------+------------------------------------+
+| count(*) | first_value(Int64(2)) IGNORE NULLS |
++----------+------------------------------------+
+| 3        | 2                                  |
++----------+------------------------------------+
+
+DROP TABLE m_log;
+
+Affected Rows: 0
+
+DROP TABLE m_other;
+
+Affected Rows: 0
+
+DROP TABLE m_phys;
+
+Affected Rows: 0
+

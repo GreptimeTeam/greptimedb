@@ -27,9 +27,7 @@ use table::table::adapter::DfTableProviderAdapter;
 /// A replacement to DataFusion's [`CountWildcardRule`]. This rule
 /// would prefer to use TIME INDEX for counting wildcard as it's
 /// faster to read comparing to PRIMARY KEYs. An aggregate over filtered
-/// rows of a table keeps `count(1)`: the scan reads the filter columns anyway,
-/// and the count is pushed down to the datanodes, so no batch without columns
-/// reaches the frontend.
+/// rows of a table keeps `count(1)`, as the scan reads the filter columns anyway.
 ///
 /// [`CountWildcardRule`]: datafusion::optimizer::analyzer::CountWildcardRule
 #[derive(Debug)]

@@ -94,16 +94,15 @@ order by t.i desc;
 |_|_Filter: integers.i IS NOT NULL_|
 |_|_TableScan: integers, partial_filters=[integers.i IS NOT NULL, Boolean(true)] |
 |_| ]]_|
-|_|_Projection:_|
 |_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| TableScan: other_|
+|_| Projection:_|
+|_|_TableScan: other_|
 |_| ]]_|
 | physical_plan | SortPreservingMergeExec: [i@0 DESC]_|
 |_|_SortExec: expr=[i@0 DESC], preserve_partitioning=[true]_|
 |_|_CrossJoinExec_|
 |_|_MergeScanExec: REDACTED
 |_|_RepartitionExec: partitioning=REDACTED
-|_|_ProjectionExec: expr=[]_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 +-+-+

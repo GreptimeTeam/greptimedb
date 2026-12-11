@@ -29,9 +29,11 @@ side effects live in `operator`.
   together (`dist_plan/dyn_filter_bridge.rs`).
 - `CountWildcardToTimeIndexRule` (`optimizer/count_wildcard.rs`) keeps `count(1)`
   only for an aggregate over filters, projections, and aliases of one scan;
-  elsewhere it counts the time index. A batch without columns that crosses
-  `MergeScan` loses its row count, and `COUNT(DISTINCT *)` reaches the rule as
+  elsewhere it counts the time index. `COUNT(DISTINCT *)` reaches the rule as
   `COUNT(DISTINCT 1)`.
+- `MergeScanProjection` pushes empty projections to the datanodes, so
+  `MergeScanExec` must rebuild every remote batch with its row count, the only
+  content of a batch without columns.
 - `RegionQueryHandler` changes require the frontend implementation to move with
   it.
 - DataFusion dependency changes follow the pinned-fork rule in the repo-wide
