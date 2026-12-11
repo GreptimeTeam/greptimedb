@@ -1420,7 +1420,7 @@ mod tests {
             level: 2,
             ..Default::default()
         };
-        let mut edit = if remove {
+        let edit = if remove {
             RegionEdit {
                 files_to_remove: vec![file],
                 ..Default::default()
@@ -1435,7 +1435,7 @@ mod tests {
         // Exercise persistence-side rejection, not the earlier worker admission guard.
         let error = edit_region(
             &region,
-            &mut edit,
+            &edit,
             engine.cache_manager(),
             WorkerListener::default(),
             false,
