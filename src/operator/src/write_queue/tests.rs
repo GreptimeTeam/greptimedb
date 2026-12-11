@@ -230,6 +230,46 @@ fn test_admission_charges_components_and_drop_releases_all() {
 }
 
 #[test]
+fn test_admission_rejects_already_retained_request_and_rolls_back_reservation() {
+    let budget = MemoryBudget::new(u64::MAX, 4);
+    let admission = Admission::new(budget.clone());
+
+    // Transfer the request to a handle before admission, as a concurrent
+    // owner would, and keep that owner alive across the rejected call.
+    let mut record_to_admit = record(10);
+    let retained = record_to_admit
+        .retain_request(budget.reserve(10 + REQUEST_HANDLE_ALLOWANCE).unwrap())
+        .unwrap();
+    assert_eq!(budget.retained_bytes(), 10 + REQUEST_HANDLE_ALLOWANCE);
+
+    // The record no longer owns a request to transfer, so admission rejects
+    // it. The failed call rolls back every guard it reserved and does not
+    // release the charge the existing handle owns.
+    assert_eq!(
+        admission.admit(record_to_admit).err().unwrap(),
+        AdmissionError::InvalidRecord
+    );
+    assert_eq!(budget.retained_bytes(), 10 + REQUEST_HANDLE_ALLOWANCE);
+    assert_eq!(budget.retained_records(), 0);
+
+    // Dropping the original owner releases only its own charge.
+    drop(retained);
+    assert_eq!(budget.retained_bytes(), 0);
+    assert_eq!(budget.retained_records(), 0);
+
+    // The rejected call did not consume the entry id: the next accepted
+    // record is still the first of this admission.
+    let admitted = admission.admit(record(10)).unwrap();
+    assert_eq!(admitted.record().entry_id(), Some(0));
+    assert_eq!(budget.retained_bytes(), admitted_bytes(10));
+    assert_eq!(budget.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(budget.retained_bytes(), 0);
+    assert_eq!(budget.retained_records(), 0);
+}
+
+#[test]
 fn test_zero_retry_budget_closes_window_at_admission() {
     let budget = MemoryBudget::new(u64::MAX, 4);
     let admission = Admission::new(budget.clone());
