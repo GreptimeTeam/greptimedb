@@ -52,13 +52,21 @@ pub(crate) async fn get(
     Ok(AdminReply::new(handler.get_heartbeat(filter).await?))
 }
 
+#[derive(Serialize)]
+struct HeartbeatHelpResponse {
+    examples: [&'static str; 2],
+}
+
 /// Get the heartbeat help handler.
 pub(crate) async fn help() -> AdminReply {
-    AdminReply::new(
-        r#"
-    - GET /heartbeat
-    - GET /heartbeat?addr=127.0.0.1:3001
-    "#,
+    AdminReply::with_text(
+        HeartbeatHelpResponse {
+            examples: ["GET /heartbeat", "GET /heartbeat?addr=127.0.0.1:3001"],
+        },
+        |help| {
+            let [list, filter] = help.examples;
+            format!("\n    - {list}\n    - {filter}\n    ").into()
+        },
     )
 }
 

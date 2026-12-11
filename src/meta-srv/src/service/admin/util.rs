@@ -39,6 +39,17 @@ impl AdminReply {
     pub(crate) fn new(value: impl Serialize + Send + Sync + 'static) -> Self {
         Self(Arc::new(move |format| format.success(&value)))
     }
+
+    /// Uses an endpoint's original plain-text body instead of formatting its JSON fields.
+    pub(crate) fn with_text<T: Serialize + Send + Sync + 'static>(
+        value: T,
+        text: fn(&T) -> std::borrow::Cow<'_, str>,
+    ) -> Self {
+        Self(Arc::new(move |format| match format {
+            AdminResponseFormat::Json => format.success(&value),
+            AdminResponseFormat::Text => format.success(text(&value)),
+        }))
+    }
 }
 
 impl IntoResponse for AdminReply {

@@ -163,9 +163,11 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
 #[cfg(test)]
 mod axum_admin_tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request, StatusCode, header};
+    use common_meta::election::{Election, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo};
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use tower::ServiceExt; // for `oneshot`
 
@@ -174,6 +176,37 @@ mod axum_admin_tests {
     use crate::metasrv::builder::MetasrvBuilder;
     use crate::service::admin::sequencer::NextTableIdResponse;
     use auth::DefaultPermissionChecker;
+
+    pub(crate) struct TestElection(pub(crate) AtomicBool);
+
+    #[async_trait::async_trait]
+    impl Election for TestElection {
+        type Leader = LeaderValue;
+        fn is_leader(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn in_leader_infancy(&self) -> bool {
+            false
+        }
+        async fn register_candidate(&self, _: &MetasrvNodeInfo) -> common_meta::error::Result<()> {
+            Ok(())
+        }
+        async fn all_candidates(&self) -> common_meta::error::Result<Vec<MetasrvNodeInfo>> {
+            Ok(vec![])
+        }
+        async fn campaign(&self) -> common_meta::error::Result<()> {
+            Ok(())
+        }
+        async fn leader(&self) -> common_meta::error::Result<LeaderValue> {
+            Ok(LeaderValue("leader:3002".into()))
+        }
+        async fn resign(&self) -> common_meta::error::Result<()> {
+            Ok(())
+        }
+        fn subscribe_leader_change(&self) -> tokio::sync::broadcast::Receiver<LeaderChangeMessage> {
+            tokio::sync::broadcast::channel(1).1
+        }
+    }
 
     struct RejectAdminChecker {
         error: Option<StatusCode>,
@@ -335,21 +368,45 @@ mod axum_admin_tests {
         body_bytes.to_vec()
     }
 
+    async fn assert_admin_formats(
+        app: &AxumRouter,
+        uri: &str,
+        json: serde_json::Value,
+        text: &[u8],
+    ) {
+        for accept in [None, Some("text/plain")] {
+            let mut request = Request::builder().uri(uri);
+            if let Some(accept) = accept {
+                request = request.header(header::ACCEPT, accept);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let content_type = &response.headers()[header::CONTENT_TYPE];
+            if accept.is_some() {
+                assert!(content_type.to_str().unwrap().starts_with("text/plain"));
+                assert_eq!(into_bytes(response).await, text);
+            } else {
+                assert_eq!(content_type, "application/json");
+                let body = serde_json::from_slice::<serde_json::Value>(&into_bytes(response).await)
+                    .unwrap();
+                assert_eq!(body, json);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_admin_health() {
-        let app = setup_axum_app().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: String = serde_json::from_slice(&into_bytes(response).await).unwrap();
-        assert_eq!("OK\n", body);
+        assert_admin_formats(
+            &setup_axum_app().await,
+            "/admin/health",
+            serde_json::json!({"status": "OK"}),
+            b"OK\n",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -384,36 +441,37 @@ mod axum_admin_tests {
 
     #[tokio::test]
     async fn test_admin_heartbeat_help() {
-        let app = setup_axum_app().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/heartbeat/help")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let help: String = serde_json::from_slice(&into_bytes(response).await).unwrap();
-        assert!(help.contains("GET /heartbeat?addr="));
+        assert_admin_formats(
+            &setup_axum_app().await,
+            "/admin/heartbeat/help",
+            serde_json::json!({"examples": ["GET /heartbeat", "GET /heartbeat?addr=127.0.0.1:3001"]}),
+            b"\n    - GET /heartbeat\n    - GET /heartbeat?addr=127.0.0.1:3001\n    ",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn test_admin_leader() {
-        let app = setup_axum_app().await;
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/leader")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        assert_admin_formats(
+            &setup_axum_app().await,
+            "/admin/leader",
+            serde_json::json!({"leader": null}),
+            b"election info is None",
+        )
+        .await;
+        let metasrv = MetasrvBuilder::new()
+            .kv_backend(Arc::new(MemoryKvBackend::new()))
+            .election(Some(Arc::new(TestElection(AtomicBool::new(true)))))
+            .build()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let leader: String = serde_json::from_slice(&into_bytes(response).await).unwrap();
-        assert_eq!("election info is None", leader);
+        assert_admin_formats(
+            &admin_axum_router(Arc::new(metasrv)),
+            "/admin/leader",
+            serde_json::json!({"leader": "leader:3002"}),
+            b"leader:3002",
+        )
+        .await;
     }
 
     #[tokio::test]

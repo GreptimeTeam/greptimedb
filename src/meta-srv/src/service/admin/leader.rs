@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use axum::extract::State;
+use serde::Serialize;
 use snafu::ResultExt;
 
 use crate::error::{self, Result};
@@ -34,11 +35,19 @@ impl LeaderHandler {
     }
 }
 
+#[derive(Serialize)]
+struct LeaderResponse {
+    leader: Option<String>,
+}
+
 /// Get the leader handler.
 pub(crate) async fn get(State(handler): State<LeaderHandler>) -> AdminResult {
-    let leader = handler
-        .get_leader()
-        .await?
-        .unwrap_or_else(|| "election info is None".to_string());
-    Ok(AdminReply::new(leader))
+    let leader = handler.get_leader().await?;
+    Ok(AdminReply::with_text(LeaderResponse { leader }, |value| {
+        value
+            .leader
+            .as_deref()
+            .unwrap_or("election info is None")
+            .into()
+    }))
 }

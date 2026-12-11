@@ -150,44 +150,13 @@ mod tests {
     use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request, StatusCode};
-    use common_meta::election::{Election, LeaderChangeMessage, LeaderValue, MetasrvNodeInfo};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::*;
     use crate::metasrv::builder::MetasrvBuilder;
     use crate::service::admin::admin_axum_router;
-
-    struct TestElection(AtomicBool);
-
-    #[async_trait::async_trait]
-    impl Election for TestElection {
-        type Leader = LeaderValue;
-        fn is_leader(&self) -> bool {
-            self.0.load(Ordering::Relaxed)
-        }
-        fn in_leader_infancy(&self) -> bool {
-            false
-        }
-        async fn register_candidate(&self, _: &MetasrvNodeInfo) -> common_meta::error::Result<()> {
-            Ok(())
-        }
-        async fn all_candidates(&self) -> common_meta::error::Result<Vec<MetasrvNodeInfo>> {
-            Ok(vec![])
-        }
-        async fn campaign(&self) -> common_meta::error::Result<()> {
-            Ok(())
-        }
-        async fn leader(&self) -> common_meta::error::Result<LeaderValue> {
-            Ok(LeaderValue("leader:3002".into()))
-        }
-        async fn resign(&self) -> common_meta::error::Result<()> {
-            Ok(())
-        }
-        fn subscribe_leader_change(&self) -> tokio::sync::broadcast::Receiver<LeaderChangeMessage> {
-            tokio::sync::broadcast::channel(1).1
-        }
-    }
+    use crate::service::admin::axum_admin_tests::TestElection;
 
     async fn request(app: Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
         let response = app

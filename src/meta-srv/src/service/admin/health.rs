@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use serde::Serialize;
+
 use crate::service::admin::util::AdminReply;
 
-const HTTP_OK: &str = "OK\n";
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
 
 /// Health check endpoint that returns HTTP 200 OK if the service is healthy.
 pub(crate) async fn health() -> AdminReply {
-    AdminReply::new(HTTP_OK)
+    AdminReply::with_text(HealthResponse { status: "OK" }, |_| "OK\n".into())
 }
