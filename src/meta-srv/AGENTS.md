@@ -66,7 +66,9 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   A source that keeps refusing the downgrade (`write_fence_unconfirmed`) past its lease deadline
   is rolled back, never taken over; a source that is unreachable from the start keeps the
   slow path. `DowngradeLeaderRegion::downgrade_region_with_retry` documents which failed
-  attempts count as a refusal.
+  attempts count as a refusal. New submissions return `RetryLater` until
+  procedure recovery finishes, so recovered migrations reclaim their tracker
+  slots first.
 - **HTTP drain administration**: `service/admin/datanode.rs` checks the same leader
   predicate as gRPC procedure submission. Drain submissions and restoring scheduling
   wait for procedure recovery and share admission control in `procedure/drain_datanode/manager.rs`; retain both
