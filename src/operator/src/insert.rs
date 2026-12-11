@@ -8150,6 +8150,25 @@ mod tests {
         Arc<catalog::memory::MemoryCatalogManager>,
         common_meta::kv_backend::KvBackendRef,
     ) {
+        make_ddl_test_harness_with_node_manager(
+            tables,
+            auto_create_table,
+            Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
+        )
+        .await
+    }
+
+    async fn make_ddl_test_harness_with_node_manager(
+        tables: &[&TableRef],
+        auto_create_table: bool,
+        node_manager: common_meta::node_manager::NodeManagerRef,
+    ) -> (
+        Arc<Inserter>,
+        StatementExecutor,
+        Arc<RecordingDdlProcedureExecutor>,
+        Arc<catalog::memory::MemoryCatalogManager>,
+        common_meta::kv_backend::KvBackendRef,
+    ) {
         let catalog = catalog::memory::MemoryCatalogManager::with_default_setup();
         for table in tables {
             let info = table.table_info();
@@ -8168,7 +8187,7 @@ mod tests {
         let inserter = Arc::new(Inserter::new(
             catalog.clone(),
             partition_manager.clone(),
-            Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
+            node_manager,
             Arc::new(new_table_flownode_set_cache(
                 String::new(),
                 Cache::new(100),
@@ -8546,6 +8565,113 @@ mod tests {
             schema_column_names(&batches[0].rows.as_ref().unwrap().schema),
             vec!["ts", "val", "host"]
         );
+    }
+
+    #[tokio::test]
+    async fn test_exemplar_write_drops_unresolved_sources() {
+        let metric_table = |table_id: TableId, name: &str, tags: &[&str], option| {
+            make_custom_table_ref_with_options(
+                table_id,
+                DEFAULT_SCHEMA_NAME,
+                name,
+                METRIC_ENGINE_NAME,
+                "ts",
+                TimeUnit::Millisecond,
+                &[("val", ConcreteDataType::float64_datatype())],
+                tags,
+                &[option],
+            )
+        };
+        let physical = metric_table(
+            70,
+            "phy",
+            &["job", "host"],
+            (PHYSICAL_TABLE_METADATA_KEY, "true"),
+        );
+        let cpu = metric_table(71, "cpu", &["job"], (LOGICAL_TABLE_METADATA_KEY, "phy"));
+        let mem = metric_table(72, "mem", &["job"], (LOGICAL_TABLE_METADATA_KEY, "phy"));
+        let disk = metric_table(
+            73,
+            "disk",
+            &["job", "host"],
+            (LOGICAL_TABLE_METADATA_KEY, "phy"),
+        );
+        let ordinary = make_custom_table_ref(
+            74,
+            DEFAULT_SCHEMA_NAME,
+            "ordinary",
+            default_engine(),
+            "ts",
+            TimeUnit::Millisecond,
+            &[("val", ConcreteDataType::float64_datatype())],
+            &["job"],
+        );
+        let destination = test_exemplar_table_info(
+            75,
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            &["job"],
+            false,
+        );
+        let destination_table = table::dist_table::DistTable::table(destination.clone());
+        let (datanode_tx, mut datanode_rx) = mpsc::unbounded_channel();
+        let (flownode_tx, _flownode_rx) = mpsc::unbounded_channel();
+        let node_manager = Arc::new(RecordingNodeManager {
+            datanode_dispatch: datanode_tx,
+            flownode_dispatch: flownode_tx,
+            gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            fail_flownode: false,
+            fail_datanode: false,
+            reject_region: None,
+            reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
+            zero_ack: false,
+        });
+        let (inserter, executor, ddl, _catalog, kv_backend) =
+            make_ddl_test_harness_with_node_manager(
+                &[&physical, &cpu, &mem, &disk, &ordinary, &destination_table],
+                false,
+                node_manager,
+            )
+            .await;
+        register_unpartitioned_table_route(&kv_backend, &destination).await;
+
+        let exemplar = |metric: &str, series_labels: &[(&str, &str)]| Exemplar {
+            metric: metric.into(),
+            series_labels: Arc::new(
+                series_labels
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            ),
+            timestamp: 1_000,
+            value: 1.5,
+            labels: BTreeMap::from([("trace_id".into(), "abc".into())]),
+        };
+        let exemplars = ExemplarBatch::try_new(vec![
+            exemplar("cpu", &[("job", "api")]),
+            // The source does not exist.
+            exemplar("missing", &[("job", "api")]),
+            // The source is not a logical metric-engine table.
+            exemplar("ordinary", &[("job", "api")]),
+            // The source needs a new tag while automatic DDL is disabled, so every
+            // exemplar of it is dropped, including one that needs no new tag.
+            exemplar("mem", &[("job", "api"), ("host", "h1")]),
+            exemplar("mem", &[("job", "api")]),
+            // The destination has no `host` tag and cannot be altered.
+            exemplar("disk", &[("job", "api"), ("host", "h1")]),
+            exemplar("disk", &[("job", "api")]),
+        ])
+        .unwrap();
+
+        let output = inserter
+            .handle_exemplar_inserts(exemplars, default_ctx(), &executor, &[])
+            .await
+            .unwrap();
+
+        assert!(matches!(output.data, OutputData::AffectedRows(2)));
+        assert_eq!(datanode_rx.try_recv().unwrap(), 2);
+        assert!(datanode_rx.try_recv().is_err());
+        assert!(ddl.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
