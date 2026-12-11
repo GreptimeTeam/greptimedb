@@ -141,6 +141,15 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 - Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
+- Flat batches end with the time index, `__primary_key`, `__sequence`, and
+  `__op_type`, and readers find them by position (`sst/parquet/flat_format.rs`).
+  An unordered scan's SST batches leave them out when the scan is not
+  `scan_batch`, has no series row selector or `sequence_range`, and doesn't read
+  the time index (`ScanRegion::unordered_scan`), and the file is flat with dense
+  primary keys and needs no `FlatCompatBatch`
+  (`ParquetReaderBuilder::build_reader_input_inner`).
+  `FlatReadFormat::has_fixed_columns` tells which; memtable batches always keep
+  them. A reader added on that path must check it before reading a fixed column.
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
   arbitrary partial groups: readers and index row IDs rely on this layout.

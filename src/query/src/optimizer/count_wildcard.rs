@@ -26,7 +26,10 @@ use table::table::adapter::DfTableProviderAdapter;
 
 /// A replacement to DataFusion's [`CountWildcardRule`]. This rule
 /// would prefer to use TIME INDEX for counting wildcard as it's
-/// faster to read comparing to PRIMARY KEYs.
+/// faster to read comparing to PRIMARY KEYs. An aggregate over filtered
+/// rows of a table keeps `count(1)`: the scan reads the filter columns anyway,
+/// and the count is pushed down to the datanodes, so no batch without columns
+/// reaches the frontend.
 ///
 /// [`CountWildcardRule`]: datafusion::optimizer::analyzer::CountWildcardRule
 #[derive(Debug)]
@@ -50,10 +53,16 @@ impl AnalyzerRule for CountWildcardToTimeIndexRule {
 impl CountWildcardToTimeIndexRule {
     fn analyze_internal(plan: LogicalPlan) -> DataFusionResult<Transformed<LogicalPlan>> {
         let name_preserver = NamePreserver::new(&plan);
-        let new_arg = if let Some(time_index) = Self::try_find_time_index_col(&plan) {
+        let (time_index, counts_filtered_rows) = Self::try_find_time_index_col(&plan);
+        let new_arg = if let Some(time_index) = time_index {
             vec![col(time_index)]
         } else {
             vec![lit(COUNT_STAR_EXPANSION)]
+        };
+        let aggregate_arg = if counts_filtered_rows && matches!(plan, LogicalPlan::Aggregate(_)) {
+            vec![lit(COUNT_STAR_EXPANSION)]
+        } else {
+            new_arg.clone()
         };
         plan.map_expressions(|expr| {
             let original_name = name_preserver.save(&expr);
@@ -67,7 +76,14 @@ impl CountWildcardToTimeIndexRule {
                 Expr::AggregateFunction(mut aggregate_function)
                     if Self::is_count_star_aggregate(&aggregate_function) =>
                 {
-                    aggregate_function.params.args.clone_from(&new_arg);
+                    // `count(DISTINCT *)` reaches here as `count(DISTINCT 1)` and counts
+                    // distinct time index values.
+                    let arg = if aggregate_function.params.distinct {
+                        &new_arg
+                    } else {
+                        &aggregate_arg
+                    };
+                    aggregate_function.params.args.clone_from(arg);
                     Ok(Transformed::yes(Expr::AggregateFunction(
                         aggregate_function,
                     )))
@@ -78,10 +94,17 @@ impl CountWildcardToTimeIndexRule {
         })
     }
 
-    fn try_find_time_index_col(plan: &LogicalPlan) -> Option<Column> {
+    /// Returns the time index column to count, and whether `plan` only filters,
+    /// projects, or aliases the rows of a table scan.
+    fn try_find_time_index_col(plan: &LogicalPlan) -> (Option<Column>, bool) {
         let mut finder = TimeIndexFinder::default();
         // Safety: `TimeIndexFinder` won't throw error.
         plan.visit(&mut finder).unwrap();
+        let counts_filtered_rows = finder.has_filter && finder.simple_input;
+        (Self::checked_time_index(plan, finder), counts_filtered_rows)
+    }
+
+    fn checked_time_index(plan: &LogicalPlan, finder: TimeIndexFinder) -> Option<Column> {
         let col = finder.into_column();
 
         // The resolved time index must be present and non-nullable in the
@@ -138,10 +161,27 @@ impl CountWildcardToTimeIndexRule {
     }
 }
 
-#[derive(Default)]
 struct TimeIndexFinder {
     time_index_col: Option<String>,
     table_alias: Option<TableReference>,
+    /// Whether rows are filtered between the plan and the table scan.
+    has_filter: bool,
+    /// Whether only filters, projections, and aliases sit between the plan and the scan.
+    simple_input: bool,
+    /// Whether the visit is at the plan itself.
+    at_root: bool,
+}
+
+impl Default for TimeIndexFinder {
+    fn default() -> Self {
+        Self {
+            time_index_col: None,
+            table_alias: None,
+            has_filter: false,
+            simple_input: true,
+            at_root: true,
+        }
+    }
 }
 
 impl TreeNodeVisitor<'_> for TimeIndexFinder {
@@ -153,6 +193,16 @@ impl TreeNodeVisitor<'_> for TimeIndexFinder {
                 .get_or_insert_with(|| subquery_alias.alias.clone());
         }
 
+        let at_root = std::mem::replace(&mut self.at_root, false);
+        match node {
+            LogicalPlan::Filter(_) => self.has_filter = true,
+            LogicalPlan::Projection(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::TableScan(_) => {}
+            _ if at_root => {}
+            _ => self.simple_input = false,
+        }
+
         if let LogicalPlan::TableScan(table_scan) = &node
             && let Some(source) = table_scan.source.downcast_ref::<DefaultTableSource>()
             && let Some(adapter) = source
@@ -160,6 +210,7 @@ impl TreeNodeVisitor<'_> for TimeIndexFinder {
                 .downcast_ref::<DfTableProviderAdapter>()
         {
             let table_info = adapter.table().table_info();
+            self.has_filter |= !table_scan.filters.is_empty();
             self.table_alias
                 .get_or_insert(table_scan.table_name.clone());
             self.time_index_col = table_info
@@ -255,7 +306,7 @@ mod test {
                 .build()
                 .unwrap();
 
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
         assert_eq!(
             time_index,
             Some(Column::new(Some(table_ref), "greptime_timestamp"))
@@ -282,7 +333,7 @@ mod test {
                 .build()
                 .unwrap();
 
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
         assert_eq!(
             time_index,
             Some(Column::new(Some(table_ref), "greptime_timestamp"))
@@ -313,7 +364,7 @@ mod test {
                 .build()
                 .unwrap();
 
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
         assert_eq!(
             time_index,
             Some(Column::new(Some(table_ref), "greptime_timestamp"))
@@ -394,6 +445,81 @@ mod test {
             .analyze(multi_input, &config)
             .unwrap();
         assert_count_argument_literal_one(&multi_input);
+
+        // The scan reads `payload` for the filter, so counting the time index would
+        // read one more column.
+        let filtered = count_star(
+            LogicalPlanBuilder::from(source_plan("source"))
+                .filter(col("payload").gt(lit(10i64)))
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let filtered = CountWildcardToTimeIndexRule
+            .analyze(filtered, &config)
+            .unwrap();
+        assert_count_argument_literal_one(&filtered);
+
+        // `count(DISTINCT *)` arrives as `count(DISTINCT 1)` and keeps counting distinct
+        // time index values, with or without a filter.
+        let distinct = LogicalPlanBuilder::from(source_plan("source"))
+            .filter(col("payload").gt(lit(10i64)))
+            .unwrap()
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![datafusion::functions_aggregate::expr_fn::count_distinct(
+                    lit(1i64),
+                )],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let distinct = CountWildcardToTimeIndexRule
+            .analyze(distinct, &config)
+            .unwrap();
+        assert_count_argument_column(&distinct, "source", "ts");
+
+        // A limit keeps the count above the rows the frontend receives, so it needs a column.
+        let limited = count_star(
+            LogicalPlanBuilder::from(source_plan("source"))
+                .filter(col("payload").gt(lit(10i64)))
+                .unwrap()
+                .limit(0, Some(2))
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let limited = CountWildcardToTimeIndexRule
+            .analyze(limited, &config)
+            .unwrap();
+        assert_count_argument_column(&limited, "source", "ts");
+
+        // A window passes every row to the frontend, which needs a column to carry them.
+        let window = LogicalPlanBuilder::from(source_plan("source"))
+            .filter(col("payload").gt(lit(10i64)))
+            .unwrap()
+            .window(vec![Expr::from(WindowFunction::new(
+                WindowFunctionDefinition::AggregateUDF(
+                    datafusion::functions_aggregate::count::count_udaf(),
+                ),
+                vec![lit(1i64)],
+            ))])
+            .unwrap()
+            .build()
+            .unwrap();
+        let window = CountWildcardToTimeIndexRule
+            .analyze(window, &config)
+            .unwrap();
+        let LogicalPlan::Window(window) = &window else {
+            panic!("expected window plan, got {window:?}");
+        };
+        let Expr::WindowFunction(function) = unwrap_aliases(&window.window_expr[0]) else {
+            panic!("expected window function");
+        };
+        assert!(matches!(
+            function.params.args.as_slice(),
+            [Expr::Column(column)] if column.name == "ts"
+        ));
     }
 
     #[test]

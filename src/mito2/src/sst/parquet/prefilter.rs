@@ -53,7 +53,7 @@ use crate::error::{
 };
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::format::{PrimaryKeyArray, StatValues};
+use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
 use crate::sst::parquet::reader::{
     DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
     RowGroupReaderBuilder, SimpleFilterContext,
@@ -659,7 +659,16 @@ impl PrefilterContextBuilder {
             return None;
         }
 
-        let total_count = read_format.parquet_read_columns().root_indices().len();
+        // Counts skipped fixed columns as read, so skipping them doesn't change whether
+        // a scan prefilters: a scan that reads only its filter columns keeps the cached
+        // prefilter results that spare it evaluating the filters again.
+        let skipped_fixed_columns = if read_format.has_fixed_columns() {
+            0
+        } else {
+            FIXED_POS_COLUMN_NUM
+        };
+        let total_count =
+            read_format.parquet_read_columns().root_indices().len() + skipped_fixed_columns;
         let remaining_count = total_count.saturating_sub(prefilter_count);
         if pk_filters.is_none() && prefilter_count >= total_count {
             return None;
@@ -2370,6 +2379,34 @@ mod tests {
             remaining_simple_filter_columns(&field_only_plan.remaining_simple_filters),
             vec!["field_0"]
         );
+    }
+
+    #[test]
+    fn test_skipping_fixed_columns_keeps_the_prefilter() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
+        let field_0 = metadata.column_by_name("field_0").unwrap().column_id;
+        let mut read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new([field_0]),
+            None,
+            "test",
+            false,
+        )
+        .unwrap();
+        read_format.skip_fixed_columns();
+        assert!(!read_format.has_fixed_columns());
+
+        let plan = build_reader_filter_plan(
+            Some(&Predicate::new(vec![col("field_0").gt(lit(1_u64))])),
+            None,
+            PreFilterMode::All,
+            true,
+            false,
+            &read_format,
+            &build_primary_key_codec(metadata.as_ref()),
+            &stats_metadata(&[vec![1]], None),
+        );
+        assert!(plan.prefilter_builder.is_some());
     }
 
     #[test]
