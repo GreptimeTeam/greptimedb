@@ -146,7 +146,6 @@ impl FlatProjectionMapper {
             metadata.column_metadatas.len() + 3,
             read_cols.clone(),
         );
-
         let batch_schema =
             flat_projected_columns(metadata, &format_projection, read_cols.json_target_types());
 

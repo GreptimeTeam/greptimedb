@@ -47,6 +47,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
+use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId};
@@ -62,6 +63,8 @@ use crate::error::{
     UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
+use crate::read::compat::read_format_matches_mapper;
+use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -218,14 +221,15 @@ pub struct ParquetReaderBuilder {
     enable_predicate_prefilter: bool,
     /// Whether to apply simple time index filters during the normal precise-filter pass.
     postpone_time_index_filter: bool,
-    /// Whether to decode primary key values eagerly when reading primary key format SSTs.
-    decode_primary_key_values: bool,
     page_index_policy: PageIndexPolicy,
     defer_optional_page_index: bool,
     /// Scan-wide hint for rows in a decoded batch.
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Mapper of the scan, set when its batches may leave out the time index and
+    /// internal columns. See [Self::skip_fixed_columns].
+    fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
 }
 
 impl ParquetReaderBuilder {
@@ -260,11 +264,21 @@ impl ParquetReaderBuilder {
             pre_filter_mode: PreFilterMode::All,
             enable_predicate_prefilter: true,
             postpone_time_index_filter: false,
-            decode_primary_key_values: false,
             page_index_policy: Default::default(),
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
+            fixed_columns_mapper: None,
         }
+    }
+
+    /// Leaves the time index and internal columns out of the batches of a flat SST
+    /// with dense primary keys whose projected columns match the batches `mapper`
+    /// converts, unless the read columns include the time index. The caller must not
+    /// read these columns from the batches.
+    #[must_use]
+    pub(crate) fn skip_fixed_columns(mut self, mapper: Option<Arc<FlatProjectionMapper>>) -> Self {
+        self.fixed_columns_mapper = mapper;
+        self
     }
 
     /// Sets the scan-wide hint for rows in a decoded batch.
@@ -367,13 +381,6 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn postpone_time_index_filter(mut self, postpone: bool) -> Self {
         self.postpone_time_index_filter = postpone;
-        self
-    }
-
-    /// Decodes primary key values eagerly when reading primary key format SSTs.
-    #[must_use]
-    pub(crate) fn decode_primary_key_values(mut self, decode: bool) -> Self {
-        self.decode_primary_key_values = decode;
         self
     }
 
@@ -487,6 +494,13 @@ impl ParquetReaderBuilder {
             &file_path,
             skip_auto_convert,
         )?;
+        if let Some(mapper) = &self.fixed_columns_mapper
+            && region_meta.primary_key_encoding == PrimaryKeyEncoding::Dense
+            && read_format.batch_has_raw_pk_columns()
+            && read_format_matches_mapper(mapper, &read_format)
+        {
+            read_format.skip_fixed_columns();
+        }
         // `region_meta` comes from the Parquet/source file and must not be used as the
         // target identity. When the caller has no current metadata, the handle is the
         // only local identity available and therefore denotes a local read.
@@ -514,7 +528,9 @@ impl ParquetReaderBuilder {
         } else {
             None
         };
-        if let Some(sequence) = override_sequence {
+        if let Some(sequence) = override_sequence
+            && read_format.has_fixed_columns()
+        {
             read_format.set_override_sequence(Some(sequence));
         }
 
@@ -603,12 +619,13 @@ impl ParquetReaderBuilder {
         {
             // Read `__primary_key` as Binary when it's too large for dictionary
             // encoding; convert_batch wraps it back to a DictionaryArray.
-            let schema_for_reader = if should_read_pk_as_binary(&parquet_meta) {
-                read_format.set_pk_as_binary(output_schema.clone());
-                override_pk_field_to_binary(read_format.arrow_schema())
-            } else {
-                read_format.arrow_schema().clone()
-            };
+            let schema_for_reader =
+                if read_format.has_fixed_columns() && should_read_pk_as_binary(&parquet_meta) {
+                    read_format.set_pk_as_binary(output_schema.clone());
+                    override_pk_field_to_binary(read_format.arrow_schema())
+                } else {
+                    read_format.arrow_schema().clone()
+                };
             arrow_reader_options = arrow_reader_options.with_schema(schema_for_reader);
         }
         let arrow_metadata =

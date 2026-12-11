@@ -48,6 +48,7 @@ use crate::metadata::RegionMetadataRef;
 use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
+use crate::sketch::SketchReader;
 use crate::storage::{ColumnId, FileId, RegionId, ScanRequest, SequenceNumber};
 
 /// The settable region role state.
@@ -1599,24 +1600,13 @@ pub struct MitoCopyRegionFromResponse {
 
 #[async_trait]
 pub trait RegionEngine: Send + Sync {
+    /// Returns the optional sketch reader without taking a snapshot or performing I/O.
+    fn sketch_reader(&self) -> Option<&dyn SketchReader> {
+        None
+    }
+
     /// Name of this engine
     fn name(&self) -> &str;
-
-    /// Captures a local view of an open region and its persisted indexes.
-    /// Engines may return [`StatusCode::Unsupported`] for region types they cannot
-    /// snapshot. MetricEngine accepts only registered physical regions.
-    fn index_snapshot(
-        &self,
-        region_id: RegionId,
-    ) -> Result<Box<dyn crate::index_snapshot::RegionIndexSnapshot>, BoxedError> {
-        Err(BoxedError::new(PlainError::new(
-            format!(
-                "Engine {} does not support index snapshots for {region_id}",
-                self.name()
-            ),
-            StatusCode::Unsupported,
-        )))
-    }
 
     /// Handles batch open region requests.
     async fn handle_batch_open_requests(
@@ -1715,6 +1705,7 @@ pub trait RegionEngine: Send + Sync {
             affected_rows,
             extensions,
             metadata: Vec::new(),
+            sketch: None,
         })
     }
 

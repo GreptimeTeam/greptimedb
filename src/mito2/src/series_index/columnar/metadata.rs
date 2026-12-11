@@ -197,6 +197,11 @@ impl Block {
             tsid: self.last,
         }
     }
+    /// Fixed bytes in a block descriptor, excluding the optional string pairs.
+    pub(crate) fn encoded_size_without_bounds(&self) -> usize {
+        BLOCK_MIN_BYTES + (self.columns.len() - 2) * (COLUMN_MIN_BYTES + 5)
+    }
+
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         put_u32(out, self.table_id);
         put_u64(out, self.first);
@@ -284,8 +289,8 @@ impl Block {
                 )?;
             } else {
                 require(
-                    bounds.is_some() == (null_count < rows),
-                    "missing or invalid string statistics",
+                    bounds.is_none() || null_count < rows,
+                    "invalid string statistics",
                 )?;
             }
             columns.push(Column {

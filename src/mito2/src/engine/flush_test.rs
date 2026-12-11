@@ -137,19 +137,34 @@ async fn narthex_flush_sequence_override(
 }
 
 #[rstest]
-#[case::rejected(ManifestWriteFailure::BeforeWrite)]
-#[case::lost_reply(ManifestWriteFailure::AfterWrite)]
+#[case::rejected(ManifestWriteFailure::BeforeWrite, false)]
+#[case::lost_reply(ManifestWriteFailure::AfterWrite, false)]
+#[case::series_upload(ManifestWriteFailure::BeforeWrite, true)]
 #[tokio::test]
-async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFailure) {
+async fn direct_narthex_flush_manifest_failure(
+    #[case] failure: ManifestWriteFailure,
+    #[case] fail_index: bool,
+) {
     let armed = Arc::new(AtomicBool::new(false));
     let inject = armed.clone();
+    let series_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let uploaded_series = series_paths.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _, inner| {
-            if path.contains("/manifest/")
-                && path.contains(".json")
-                && inject.swap(false, Ordering::SeqCst)
-            {
-                failure.writer(inner)
+            if path.ends_with(".series") {
+                uploaded_series.lock().unwrap().push(path.to_owned());
+            }
+            let matching_object = if fail_index {
+                path.ends_with(".series")
+            } else {
+                path.contains("/manifest/") && path.contains(".json")
+            };
+            if matching_object && inject.swap(false, Ordering::SeqCst) {
+                if fail_index {
+                    ManifestWriteFailure::BeforeWrite.writer(inner)
+                } else {
+                    failure.writer(inner)
+                }
             } else {
                 inner
             }
@@ -201,13 +216,19 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
         &region.access_layer.build_region_dir(id),
         file_id,
     );
+    let before = region.manifest_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
-    engine
+    let result = engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
-        .await
-        .unwrap_err();
+        .await;
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
+    assert!(result.is_err());
+    let after = region.manifest_ctx.manifest().await;
+    assert_eq!(after.manifest_version, before.manifest_version);
+    assert!(after.series_indexes.is_empty());
+    assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
+    assert!(!region.version().memtables.is_empty());
     let store = region.access_layer.object_store();
     assert_eq!(
         landed,
@@ -230,28 +251,88 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
             .unwrap(),
         landed
     );
+    let series_paths = std::mem::take(&mut *series_paths.lock().unwrap());
+    assert!(!series_paths.is_empty());
+    for path in series_paths {
+        let id_of_index = crate::sst::location::parse_narthex_file_id(&path).unwrap();
+        let index_dir = crate::sst::location::narthex_series_index_dir(
+            &region.access_layer.build_region_dir(id),
+            id_of_index,
+        );
+        assert!(path.trim_start_matches('/').starts_with(&index_dir));
+        assert_eq!(store.exists(&path).await.unwrap(), landed);
+        assert_eq!(store.exists(&index_dir).await.unwrap(), landed);
+        let key = crate::cache::file_cache::IndexKey::new(
+            id,
+            id_of_index,
+            crate::cache::file_cache::FileType::Series(0),
+        );
+        assert_eq!(disk.get(key).await.is_some(), landed);
+        assert_eq!(
+            disk.local_store()
+                .exists(&disk.cache_file_path(key))
+                .await
+                .unwrap(),
+            landed
+        );
+    }
     if !landed {
         flush_region(&engine, id, None).await;
-        assert!(
-            region.version().ssts.levels()[0]
-                .files
-                .contains_key(&file_id)
-        );
-        assert!(disk.get(key).await.is_some());
     }
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
     let region = engine.get_region(id).unwrap();
-    assert!(
-        !region.version().ssts.levels()[0].files[&file_id]
-            .meta_ref()
-            .preserve_row_sequence
-    );
+    let snapshot = region.version();
+    let samples = snapshot.ssts.levels()[0].files[&file_id].meta_ref();
+    assert!(!samples.preserve_row_sequence);
+    assert_eq!(snapshot.ssts.series_indexes().len(), 1);
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await
         .unwrap();
     let batches = RecordBatches::try_collect(stream).await.unwrap();
     assert_eq!(2, batches.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_flush_and_reopen_with_large_label() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let label = "x".repeat(5 * 1024 * 1024);
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&[&label], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key.clone(), 1000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    reopen_region(&engine, id, dir, true, HashMap::new()).await;
+
+    let region = engine.get_region(id).unwrap();
+    let version = region.version();
+    let index = version.ssts.series_indexes().values().next().unwrap();
+    let reader =
+        crate::sst::narthex::open_series(&region.access_layer, None, index, &version.metadata)
+            .await
+            .unwrap();
+    let keys = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(
+        keys[0].0.bytes() == key.as_slice(),
+        "large key changed on reopen"
+    );
+    assert_eq!(keys[0].1, 1);
     engine.stop().await.unwrap();
 }
 

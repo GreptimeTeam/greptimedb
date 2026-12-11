@@ -25,6 +25,7 @@ mod jaeger;
 mod log_handler;
 mod logical_batcher;
 mod logs;
+mod metadata_visibility;
 mod opentsdb;
 mod otlp;
 pub mod prom_store;

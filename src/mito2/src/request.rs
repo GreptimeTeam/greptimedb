@@ -1557,8 +1557,8 @@ pub(crate) struct TruncateResult {
     pub(crate) region_id: RegionId,
     /// Result sender.
     pub(crate) sender: OptionOutputTx,
-    /// Truncate result.
-    pub(crate) result: Result<()>,
+    /// Series indexes retired by a successful partial truncate.
+    pub(crate) result: Result<Vec<crate::sst::file::RegionFileId>>,
     pub(crate) kind: TruncateKind,
 }
 

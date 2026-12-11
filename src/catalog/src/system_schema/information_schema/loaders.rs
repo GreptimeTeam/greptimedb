@@ -126,6 +126,8 @@ pub(crate) async fn load_table_routes(
     };
     let ids = tables
         .iter()
+        // Whole-table statistics would include rows hidden by the dashboard scan.
+        .filter(|table| !table.requires_frontend_scan())
         .map(|table| table.table_info())
         .filter(|info| info.meta.engine == MITO_ENGINE || info.is_physical_table())
         .map(|info| info.table_id())
