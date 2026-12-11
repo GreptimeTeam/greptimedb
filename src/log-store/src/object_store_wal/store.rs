@@ -8246,9 +8246,27 @@ mod tests {
     async fn test_store_exports_its_metrics_while_idle() {
         let _serialized = SERIALIZED.lock().await;
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        // A scrape while the open's epoch start create is pending already
+        // finds the counters that create can change.
+        let (io, mut parked) = ParkedIo::parking_creates(memory_store());
+        io.creates_parked.store(true, Ordering::SeqCst);
+        let opening = tokio::spawn(async move { open_over(io, &manual()).await });
+        let (_, release) = next_parked_operation(&mut parked).await;
+        let pending = prometheus::gather();
+        for name in [
+            "greptime_logstore_object_store_wal_create_failures_total",
+            "greptime_logstore_object_store_wal_create_conflicts_total",
+        ] {
+            assert!(
+                pending.iter().any(|family| family.name() == name),
+                "{name} is not exported"
+            );
+        }
+        release.send(true).unwrap();
+        let store = timeout(WAIT, opening).await.unwrap().unwrap();
+
         // The actor of a manual store handles nothing before the scrape, and
         // the scrape comes before the test reads the metrics itself.
-        let store = open(memory_store(), &manual()).await;
         let families = prometheus::gather();
         let family = |name: &str| {
             families
@@ -8292,8 +8310,9 @@ mod tests {
         const DELAY: Duration = Duration::from_millis(100);
         let _serialized = SERIALIZED.lock().await;
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
-        // Writes take DELAY. While the switch is on, the object store refuses
-        // them, and the read that settles a refused write takes DELAY.
+        // Successful writes take DELAY. While the switch is on, the object
+        // store refuses writes at once, and the read that settles a refused
+        // write takes DELAY.
         let refusing = Arc::new(AtomicBool::new(false));
         let refuses = refusing.clone();
         let refuses_reads = refusing.clone();
