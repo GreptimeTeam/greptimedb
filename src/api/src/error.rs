@@ -98,7 +98,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid native JSON type"))]
+    #[snafu(display("Invalid native JSON type: {source}"))]
     InvalidJsonNativeType {
         #[snafu(implicit)]
         location: Location,
