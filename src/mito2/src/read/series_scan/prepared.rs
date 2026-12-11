@@ -1246,19 +1246,15 @@ fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordB
 /// Materializes a tag column that holds one value for the whole block: one dictionary value and an
 /// all-zero key array.
 ///
-/// The flat schema declares a string tag as `Dictionary(UInt32, Utf8)`
-/// ([`crate::sst::tag_maybe_to_dictionary_field`]), so the block's value is one dictionary entry
-/// that every row points at. Building the array row by row and casting it instead hashes and copies
-/// the value once per row. A missing value must be a null key, not a valid key pointing at a null
-/// entry, or the row would not report null.
+/// A missing value must be a null key, not a valid key pointing at a null entry, or the row would
+/// not report null.
 fn constant_tag_array(value: Option<&str>, rows: usize, data_type: &DataType) -> Result<ArrayRef> {
     if let DataType::Dictionary(key, dictionary_value) = data_type
         && matches!(key.as_ref(), DataType::UInt32)
         && matches!(dictionary_value.as_ref(), DataType::Utf8)
     {
         let Some(value) = value else {
-            // The row-per-row cast appends a null per row, so the nulls live on the dictionary
-            // keys. A valid key 0 pointing at a null entry would not report `is_null`.
+            // A valid key 0 pointing at a null entry would not report `is_null`.
             return Ok(datatypes::arrow::array::new_null_array(data_type, rows));
         };
         return Ok(Arc::new(
