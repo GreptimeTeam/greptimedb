@@ -139,6 +139,30 @@ TQL EVAL (0, 10, '1s', '2s') test{k="a"};
 | 1970-01-01T00:00:02 | 2.0         | a | test     |
 +---------------------+-------------+---+----------+
 
+-- a zero lookback only matches the point at 2ms, not at 4ms
+TQL EVAL (0, 0.004, '0.002', 0) test{k="a"};
+
++-------------------------+-------------+---+----------+
+| j                       | test{k="a"} | k | __name__ |
++-------------------------+-------------+---+----------+
+| 1970-01-01T00:00:00.002 | 2.0         | a | test     |
++-------------------------+-------------+---+----------+
+
+-- the default lookback also returns the 2ms point at 4ms
+TQL EVAL (0, 0.004, '0.002') test{k="a"};
+
++-------------------------+-------------+---+----------+
+| j                       | test{k="a"} | k | __name__ |
++-------------------------+-------------+---+----------+
+| 1970-01-01T00:00:00.002 | 2.0         | a | test     |
+| 1970-01-01T00:00:00.004 | 2.0         | a | test     |
++-------------------------+-------------+---+----------+
+
+-- a negative lookback is rejected
+TQL EVAL (0, 10, '1s', '-1') test{k="a"};
+
+Error: 2000(InvalidSyntax), invalid lookback '-1': cannot convert float seconds to Duration: value is negative
+
 -- SQLNESS SORT_RESULT 2 1
 TQL EVAL (0, 10, '0.5') test;
 

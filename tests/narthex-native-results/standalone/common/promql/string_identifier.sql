@@ -1,0 +1,1 @@
+../../../../cases/standalone/common/promql/string_identifier.sql

@@ -6,8 +6,9 @@ against native output without touching `tests/cases`.
 
 `tests/cases` is the corpus the mainline sqlness runs read, and those runs never select the native
 route, so a native expectation recorded there fails every one of them. That is why this tree exists
-separately, and why it holds only the cases whose native output differs from the mainline
-expectation: a case that agrees needs no second copy.
+separately: every mainline case with a TQL statement runs here on the native route, so a native
+regression in any of them fails this job even when the case agrees with the mainline today. A case
+that agrees keeps the mainline expectation; one that differs records the native answer.
 
 ## Layout
 
@@ -17,8 +18,14 @@ expectation: a case that agrees needs no second copy.
   `distributed/promql/…`), because one shared `.result` cannot hold both.
 - A case's `.sql` is a symlink into `tests/cases` whenever the statements are identical, so a
   statement change on the mainline is picked up here on the next run. A case whose statements need
-  a directive the mainline copy does not carry (`SORT_RESULT` where an aggregate's row order is not
-  fixed) keeps a real file instead, so the mainline corpus stays untouched.
+  a directive the mainline copy does not carry keeps a real file instead, so the mainline corpus
+  stays untouched. Two cases do: `common/promql/regex` adds `SORT_RESULT` before the statements whose
+  row order the native route does not fix, and `common/promql/native_time_selection` adds `REPLACE`
+  for the per-node compute time and reserved bytes that `TQL ANALYZE VERBOSE` reports differently on
+  every run. Each real file states at its top that it is a copy, and must follow the mainline one.
+- A `.result` is never a symlink. sqlness writes what it produced into the `.result` it compared
+  against, so a link would carry the native answer back into `tests/cases`; each expectation is a
+  real file here, copied from the mainline one when the two agree.
 
 ## Updating a golden
 
@@ -44,6 +51,14 @@ any answer is read.
   (`end < start` becomes `statement_grid_unavailable`; a zero subquery step, an empty `label_join`
   source label and an invalid `label_replace` regex become `Internal error during building DataFusion
   plan`). Tracked in #10772.
+- The `scalar` golden drops `cpu2` at `00:03:20` in `count(...) by (cpu)`: on this route an all-NULL
+  row shadows the older non-NULL sample inside the lookback, and `count` reads that series as empty.
+  A missing sample is what a NULL row means, so the mainline answer (`1`) is the intended one; fixed
+  in #11049, which this golden follows once it lands.
+- `topk` and `bottomk` select the right series, but return the selected groups in an order that
+  changes from run to run; Prometheus orders them by value. The goldens cannot record an order that
+  is not fixed, so `topk_bottomk` and the `topk(5, histogram_quantile(0.95, …))` statement of
+  `stats_schema_mismatch_regression` are left out of this corpus until the route orders them.
 
 - A source-free statement (`time()`, `label_replace(vector(1), …)`) is planned natively in one
   environment and keeps the existing plan in the other; those cases are recorded per environment.
