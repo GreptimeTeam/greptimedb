@@ -1,0 +1,14 @@
+src/meta-srv/src/service/admin/recovery.rs
+  h_623774b620da8e 20,22,42,48,54-59,61-80,84-86
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "656b94d962551ca96d50793378514bcf9556d6d1",
+  "prompts": {},
+  "humans": {
+    "h_623774b620da8e": {
+      "author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
