@@ -482,6 +482,8 @@ pub struct BulkMemtable {
     compact_dispatcher: Option<Arc<CompactDispatcher>>,
     /// Whether a write-triggered compaction is queued or running.
     compacting: Arc<AtomicBool>,
+    /// Whether an ambiguous flush may have published this memtable's encoded SSTs.
+    possibly_flushed: AtomicBool,
     /// Whether the append mode is enabled
     append_mode: bool,
     /// Mode to handle duplicate rows while merging
@@ -506,6 +508,14 @@ impl std::fmt::Debug for BulkMemtable {
 impl Memtable for BulkMemtable {
     fn id(&self) -> MemtableId {
         self.id
+    }
+
+    fn mark_possibly_flushed(&self) {
+        self.possibly_flushed.store(true, Ordering::Relaxed);
+    }
+
+    fn is_possibly_flushed(&self) -> bool {
+        self.possibly_flushed.load(Ordering::Relaxed)
     }
 
     fn write(&self, _kvs: &KeyValues) -> Result<()> {
@@ -846,6 +856,7 @@ impl BulkMemtable {
             )),
             compact_dispatcher: self.compact_dispatcher.clone(),
             compacting: Arc::new(AtomicBool::new(false)),
+            possibly_flushed: AtomicBool::new(false),
             append_mode: self.append_mode,
             merge_mode: self.merge_mode,
             row_group_size: self.row_group_size,
@@ -936,6 +947,7 @@ impl BulkMemtable {
             ))),
             compact_dispatcher,
             compacting: Arc::new(AtomicBool::new(false)),
+            possibly_flushed: AtomicBool::new(false),
             append_mode,
             merge_mode,
             row_group_size,

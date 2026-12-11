@@ -15,6 +15,7 @@
 //! Memtable test utilities.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use api::helper::ColumnDataTypeWrapper;
 use api::v1::value::ValueData;
@@ -44,6 +45,7 @@ pub struct EmptyMemtable {
     id: MemtableId,
     /// Time range to return.
     time_range: Option<(Timestamp, Timestamp)>,
+    possibly_flushed: AtomicBool,
 }
 
 impl EmptyMemtable {
@@ -52,6 +54,7 @@ impl EmptyMemtable {
         EmptyMemtable {
             id,
             time_range: None,
+            possibly_flushed: AtomicBool::new(false),
         }
     }
 
@@ -65,6 +68,14 @@ impl EmptyMemtable {
 impl Memtable for EmptyMemtable {
     fn id(&self) -> MemtableId {
         self.id
+    }
+
+    fn mark_possibly_flushed(&self) {
+        self.possibly_flushed.store(true, Ordering::Relaxed);
+    }
+
+    fn is_possibly_flushed(&self) -> bool {
+        self.possibly_flushed.load(Ordering::Relaxed)
     }
 
     fn write(&self, _kvs: &KeyValues) -> Result<()> {
