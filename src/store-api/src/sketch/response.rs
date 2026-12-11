@@ -141,6 +141,8 @@ pub enum SketchStatus {
 }
 
 /// File counts are distinct across the window, not sums of per-bucket counts.
+/// When a reader stops at the first gap, all counts cover only the examined files through
+/// that gap, not the entire window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SketchCoverage {
     pub status: SketchStatus,
@@ -159,6 +161,7 @@ pub struct ColumnSketchResult {
     pub column_id: ColumnId,
     pub query: SketchQuery,
     /// Nonempty buckets wholly inside the requested range; `missing_files` may be nonzero.
+    /// On early return these buckets describe only the examined prefix through the first gap.
     pub buckets: Vec<SketchBucket>,
     /// Unusable files intersecting the requested range; absence is not treated as zero rows.
     pub gaps: Vec<SketchGap>,

@@ -23,7 +23,7 @@ use crate::sketch::invalid;
 use crate::sketch::scalar::{decode_value, encode_value};
 use crate::storage::RegionId;
 
-/// Maximum number of quantile operations in a request.
+/// Maximum number of quantile operations in a full-coverage request.
 pub const MAX_QUANTILES: u32 = 256;
 /// Maximum number of retained MG candidates per operation.
 pub const MAX_FREQUENT_VALUES: u32 = 1024;
@@ -99,8 +99,14 @@ pub struct SketchRequest {
     pub columns: Vec<String>,
     /// Operations applied to each selected column.
     pub queries: Vec<SketchQuery>,
-    /// Absent means inspect all candidate files. Missing sampled files are never replaced.
+    /// Absent means select all candidate files. Missing sampled files are never replaced.
     pub sampling: Option<SketchSamplingOptions>,
+    /// Allows an unsampled rank/quantile request for one column to stop at its first gap.
+    /// On early return every operation reports the gap without an estimate. Coverage counts
+    /// describe only the examined prefix, including the gap. The default (`false`) reports
+    /// coverage across the entire file selection. Early-stop reads omit per-bucket diagnostics
+    /// and evaluate all split candidates on one snapshot, without the ordinary [`MAX_QUANTILES`] cap.
+    pub stop_on_first_gap: bool,
 }
 
 impl SketchRequest {
@@ -119,12 +125,22 @@ impl SketchRequest {
             Some("sketch request must select at least one query")
         } else if self.columns.iter().any(String::is_empty) {
             Some("missing sketch column name")
-        } else if self
-            .queries
-            .iter()
-            .filter(|q| matches!(q, SketchQuery::Quantile { .. }))
-            .count()
-            > MAX_QUANTILES as usize
+        } else if self.stop_on_first_gap
+            && (self.sampling.is_some()
+                || self.columns.len() != 1
+                || !self
+                    .queries
+                    .iter()
+                    .all(|q| matches!(q, SketchQuery::Rank { .. } | SketchQuery::Quantile { .. })))
+        {
+            Some("stop_on_first_gap requires an unsampled rank/quantile request for one column")
+        } else if !self.stop_on_first_gap
+            && self
+                .queries
+                .iter()
+                .filter(|q| matches!(q, SketchQuery::Quantile { .. }))
+                .nth(MAX_QUANTILES as usize)
+                .is_some()
         {
             Some("too many sketch quantiles")
         } else {
@@ -299,6 +315,7 @@ impl TryFrom<pb::SketchRequest> for SketchRequest {
                 max_files: sampling.max_files,
                 seed: sampling.seed,
             }),
+            stop_on_first_gap: request.stop_on_first_gap,
             columns: request.columns,
             queries: request
                 .queries
@@ -322,6 +339,7 @@ impl SketchRequest {
                 max_files: sampling.max_files,
                 seed: sampling.seed,
             }),
+            stop_on_first_gap: self.stop_on_first_gap,
             columns: self.columns,
             queries: self
                 .queries
@@ -348,6 +366,7 @@ mod tests {
             columns: vec!["value".to_string()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
+            stop_on_first_gap: false,
         }
     }
 
@@ -361,6 +380,54 @@ mod tests {
             });
             assert_eq!(request.validate().is_ok(), valid, "{max_files}");
         }
+    }
+
+    #[test]
+    fn stop_on_first_gap_requires_shared_coverage() {
+        let mut request = request();
+        request.stop_on_first_gap = true;
+        request.queries = vec![
+            SketchQuery::Quantile {
+                fraction: 0.5,
+                population: RankPopulation::NonNull,
+                with_rank_bounds: true,
+            },
+            SketchQuery::Rank {
+                value: Value::UInt32(42),
+                population: RankPopulation::NonNull,
+            },
+        ];
+        let wire = request.clone().into_proto(RegionId::new(1, 1)).unwrap();
+        assert_eq!(SketchRequest::try_from(wire).unwrap(), request);
+
+        request.sampling = Some(SketchSamplingOptions {
+            max_files: 1,
+            seed: 42,
+        });
+        assert!(request.validate().is_err());
+        request.sampling = None;
+        request.columns.push("other".to_string());
+        assert!(request.validate().is_err());
+        request.columns.pop();
+        request.queries.push(SketchQuery::DistinctCount);
+        assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn full_coverage_quantile_limit() {
+        let mut request = request();
+        let quantile = SketchQuery::Quantile {
+            fraction: 0.5,
+            population: RankPopulation::NonNull,
+            with_rank_bounds: false,
+        };
+        request.queries = vec![quantile.clone(); 256];
+        assert!(request.validate().is_ok());
+        request.queries.push(quantile);
+        assert_eq!(
+            request.validate().unwrap_err().status_code(),
+            StatusCode::InvalidArguments
+        );
     }
 
     #[test]
@@ -488,6 +555,7 @@ mod tests {
                 max_files: 512,
                 seed: 42,
             }),
+            stop_on_first_gap: false,
             time_range: SketchTimeRange {
                 start: Timestamp::new_microsecond(1001),
                 end: Timestamp::new_microsecond(2003),
