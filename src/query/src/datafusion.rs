@@ -724,8 +724,9 @@ impl DatafusionQueryEngine {
                 continue;
             }
             // The regions run `remote_input`; its only table scan is the probe fragment, so the
-            // merge stage is routed to the probe regions. The frontend runs
-            // `Materialize(build)` and binds the batches into the data slot of `remote_input`.
+            // merge stage is routed to the probe regions. The broadcast planner wraps the local
+            // build child in the stage that runs it once and binds the batches into the data slot
+            // of `remote_input`.
             //
             // Routing and pruning use the probe's merge scan input rather than the fragment:
             // the fragment's shell (a filter above a projection, for instance) names the
