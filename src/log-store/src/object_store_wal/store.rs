@@ -8262,6 +8262,22 @@ mod tests {
         // Counters keep what earlier tests in the same process counted.
         let before = prometheus::gather();
 
+        // An open whose first listing fails stops before recovery observes
+        // anything, and the recovery metrics are exported already.
+        let (failing, _) = RecordingIo::over(memory_store());
+        failing.fail_next_list.store(true, Ordering::Relaxed);
+        open_io(failing, &manual()).await.unwrap_err();
+        let abandoned = prometheus::gather();
+        for name in [
+            "greptime_logstore_object_store_wal_recovery_seconds",
+            "greptime_logstore_object_store_wal_recovered_objects_total",
+        ] {
+            assert!(
+                abandoned.iter().any(|family| family.name() == name),
+                "{name} is not exported"
+            );
+        }
+
         // A scrape while the open's epoch start create is pending already
         // finds the counters that create and later failures can change.
         let (io, mut parked) = ParkedIo::parking_creates(memory_store());
@@ -12283,7 +12299,7 @@ mod tests {
         parked: mpsc::UnboundedSender<(u64, oneshot::Sender<bool>)>,
         park_creates: bool,
         creates_refused: AtomicBool,
-        /// Whether creates park yet; set once the store opened.
+        /// Whether creates park.
         creates_parked: AtomicBool,
         /// Whether deletes park.
         deletes_parked: AtomicBool,
