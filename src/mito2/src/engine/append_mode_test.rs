@@ -669,3 +669,68 @@ async fn test_append_mode_scan_batch_keeps_fixed_columns() {
         );
     }
 }
+
+/// The query path picks the shortened SST layout on its own: a flushed flat file
+/// read for a field-only projection yields only that column.
+#[tokio::test]
+async fn test_append_mode_unordered_scan_reads_no_fixed_columns() {
+    use crate::sst::parquet::file_range::PreFilterMode;
+    use crate::sst::parquet::reader::ReaderMetrics;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // Columns: tag_0, field_0, ts.
+    for (projection, num_columns) in [(vec![1], 1), (vec![1, 2], 5)] {
+        let scan = engine
+            .scan_region(
+                region_id,
+                ScanRequest {
+                    projection: Some(projection),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unordered_scan()
+            .await
+            .unwrap();
+        let input = scan.input();
+        let builder = input
+            .prune_file(
+                &input.files[0],
+                PreFilterMode::All,
+                &mut ReaderMetrics::default(),
+            )
+            .await
+            .unwrap();
+        let mut ranges = smallvec::SmallVec::new();
+        builder.build_ranges(-1, &mut ranges);
+        let mut reader = ranges[0].flat_reader(None, None).await.unwrap().unwrap();
+        let batch = reader.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.num_columns(), num_columns);
+    }
+}
