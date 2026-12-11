@@ -604,6 +604,7 @@ impl MitoEngine {
     ) -> Result<ScanBatchStream> {
         let mut scan_region = self.scan_region(region_id, request)?;
         scan_region.set_filter_deleted(filter_deleted);
+        scan_region.keep_fixed_columns();
         scan_region.scanner().await?.scan_batch()
     }
 

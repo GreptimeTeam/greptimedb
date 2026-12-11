@@ -2939,6 +2939,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_skips_fixed_columns_unless_compat_needs_them() {
+        use crate::read::read_columns::ReadColumns;
+
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let metadata = Arc::new(sst_region_metadata());
+        // The physical sequence is zero and the file meta has one, so a read
+        // overrides the sequence column unless it skips it.
+        let mut file_meta = sst_file_handle(0, 1000).meta_ref().clone();
+        file_meta.sequence = std::num::NonZeroU64::new(7);
+        let handle = FileHandle::new(file_meta, Arc::new(NoopFilePurger));
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            metadata.clone(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            FixedPathProvider {
+                region_file_id: handle.file_id(),
+            },
+            &mut metrics,
+        )
+        .await;
+        writer
+            .write_all_flat(
+                new_flat_source_from_record_batches(vec![
+                    new_record_batch_with_custom_sequence(&["a", "d"], 0, 60, 0),
+                    new_record_batch_with_custom_sequence(&["b", "f"], 0, 40, 0),
+                ]),
+                None,
+                &WriteOptions {
+                    row_group_size: 50,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let read = |expected: RegionMetadataRef, column_ids: Vec<u32>, skip: bool| {
+            let builder = ParquetReaderBuilder::new(
+                FILE_DIR.to_string(),
+                PathType::Bare,
+                handle.clone(),
+                object_store.clone(),
+            )
+            .projection(Some(ReadColumns::new(column_ids)))
+            .expected_metadata(Some(expected))
+            .skip_fixed_columns(skip);
+            async move {
+                let mut reader = builder.build().await.unwrap().unwrap();
+                let mut batches = Vec::new();
+                while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                    batches.push(batch);
+                }
+                batches
+            }
+        };
+        let field_0 = metadata.column_by_name("field_0").unwrap().column_id;
+
+        let full = read(metadata.clone(), vec![field_0], false).await;
+        let skipped = read(metadata.clone(), vec![field_0], true).await;
+        assert!(full.iter().all(|batch| batch.num_columns() == 5));
+        assert!(skipped.iter().all(|batch| batch.num_columns() == 1));
+        let values = |batches: &[RecordBatch]| {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let values = batch
+                        .column(0)
+                        .as_primitive::<datatypes::arrow::datatypes::UInt64Type>();
+                    values.values().to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&full), values(&skipped));
+
+        // A projected column missing from the file needs schema compatibility, which
+        // reads the fixed columns.
+        let mut builder = RegionMetadataBuilder::from_existing(metadata.as_ref().clone());
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new("field_1", ConcreteDataType::uint64_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 100,
+        });
+        let altered = Arc::new(builder.build().unwrap());
+        let batches = read(altered, vec![field_0, 100], true).await;
+        assert!(batches.iter().all(|batch| batch.num_columns() == 5));
+
+        // A projection with the time index keeps the fixed columns.
+        let ts = metadata.time_index_column().column_id;
+        let batches = read(metadata.clone(), vec![field_0, ts], true).await;
+        assert!(batches.iter().all(|batch| batch.num_columns() == 5));
+    }
+
+    #[tokio::test]
     async fn test_read_with_override_sequence() {
         test_read_with_override_sequence_with_format(false).await;
         test_read_with_override_sequence_with_format(true).await;

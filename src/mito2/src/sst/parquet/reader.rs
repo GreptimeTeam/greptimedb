@@ -47,6 +47,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
+use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId};
@@ -62,6 +63,7 @@ use crate::error::{
     UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
+use crate::read::compat::read_format_matches_projection;
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -226,6 +228,9 @@ pub struct ParquetReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Whether batches may leave out the time index and internal columns when the
+    /// file allows it. See [Self::skip_fixed_columns].
+    skip_fixed_columns: bool,
 }
 
 impl ParquetReaderBuilder {
@@ -264,7 +269,18 @@ impl ParquetReaderBuilder {
             page_index_policy: Default::default(),
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
+            skip_fixed_columns: false,
         }
+    }
+
+    /// Leaves the time index and internal columns out of the batches of a flat SST
+    /// with dense primary keys whose projected columns match the expected metadata,
+    /// unless the read columns include the time index. The caller must not read these
+    /// columns from the batches.
+    #[must_use]
+    pub(crate) fn skip_fixed_columns(mut self, skip: bool) -> Self {
+        self.skip_fixed_columns = skip;
+        self
     }
 
     /// Sets the scan-wide hint for rows in a decoded batch.
@@ -482,11 +498,19 @@ impl ParquetReaderBuilder {
         );
         let mut read_format = FlatReadFormat::new(
             region_meta.clone(),
-            read_cols,
+            read_cols.clone(),
             Some(file_schema.clone()),
             &file_path,
             skip_auto_convert,
         )?;
+        if self.skip_fixed_columns
+            && region_meta.primary_key_encoding == PrimaryKeyEncoding::Dense
+            && self.expected_metadata.as_ref().is_some_and(|expected| {
+                read_format_matches_projection(expected, &read_cols, &read_format)
+            })
+        {
+            read_format.skip_fixed_columns();
+        }
         // `region_meta` comes from the Parquet/source file and must not be used as the
         // target identity. When the caller has no current metadata, the handle is the
         // only local identity available and therefore denotes a local read.
@@ -514,7 +538,9 @@ impl ParquetReaderBuilder {
         } else {
             None
         };
-        if let Some(sequence) = override_sequence {
+        if let Some(sequence) = override_sequence
+            && read_format.has_fixed_columns()
+        {
             read_format.set_override_sequence(Some(sequence));
         }
 
@@ -603,12 +629,13 @@ impl ParquetReaderBuilder {
         {
             // Read `__primary_key` as Binary when it's too large for dictionary
             // encoding; convert_batch wraps it back to a DictionaryArray.
-            let schema_for_reader = if should_read_pk_as_binary(&parquet_meta) {
-                read_format.set_pk_as_binary(output_schema.clone());
-                override_pk_field_to_binary(read_format.arrow_schema())
-            } else {
-                read_format.arrow_schema().clone()
-            };
+            let schema_for_reader =
+                if read_format.has_fixed_columns() && should_read_pk_as_binary(&parquet_meta) {
+                    read_format.set_pk_as_binary(output_schema.clone());
+                    override_pk_field_to_binary(read_format.arrow_schema())
+                } else {
+                    read_format.arrow_schema().clone()
+                };
             arrow_reader_options = arrow_reader_options.with_schema(schema_for_reader);
         }
         let arrow_metadata =

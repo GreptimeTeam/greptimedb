@@ -26,7 +26,9 @@ use table::table::adapter::DfTableProviderAdapter;
 
 /// A replacement to DataFusion's [`CountWildcardRule`]. This rule
 /// would prefer to use TIME INDEX for counting wildcard as it's
-/// faster to read comparing to PRIMARY KEYs.
+/// faster to read comparing to PRIMARY KEYs. Under a filter, the scan
+/// reads the filter columns anyway, so counting rows reads no more columns
+/// and the rule keeps `count(1)`.
 ///
 /// [`CountWildcardRule`]: datafusion::optimizer::analyzer::CountWildcardRule
 #[derive(Debug)]
@@ -82,6 +84,9 @@ impl CountWildcardToTimeIndexRule {
         let mut finder = TimeIndexFinder::default();
         // Safety: `TimeIndexFinder` won't throw error.
         plan.visit(&mut finder).unwrap();
+        if finder.has_filter {
+            return None;
+        }
         let col = finder.into_column();
 
         // The resolved time index must be present and non-nullable in the
@@ -142,6 +147,8 @@ impl CountWildcardToTimeIndexRule {
 struct TimeIndexFinder {
     time_index_col: Option<String>,
     table_alias: Option<TableReference>,
+    /// Whether rows are filtered between the plan and the table scan.
+    has_filter: bool,
 }
 
 impl TreeNodeVisitor<'_> for TimeIndexFinder {
@@ -153,6 +160,10 @@ impl TreeNodeVisitor<'_> for TimeIndexFinder {
                 .get_or_insert_with(|| subquery_alias.alias.clone());
         }
 
+        if let LogicalPlan::Filter(_) = node {
+            self.has_filter = true;
+        }
+
         if let LogicalPlan::TableScan(table_scan) = &node
             && let Some(source) = table_scan.source.downcast_ref::<DefaultTableSource>()
             && let Some(adapter) = source
@@ -160,6 +171,7 @@ impl TreeNodeVisitor<'_> for TimeIndexFinder {
                 .downcast_ref::<DfTableProviderAdapter>()
         {
             let table_info = adapter.table().table_info();
+            self.has_filter |= !table_scan.filters.is_empty();
             self.table_alias
                 .get_or_insert(table_scan.table_name.clone());
             self.time_index_col = table_info
@@ -394,6 +406,20 @@ mod test {
             .analyze(multi_input, &config)
             .unwrap();
         assert_count_argument_literal_one(&multi_input);
+
+        // The scan reads `payload` for the filter, so counting the time index would
+        // read one more column.
+        let filtered = count_star(
+            LogicalPlanBuilder::from(source_plan("source"))
+                .filter(col("payload").gt(lit(10i64)))
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let filtered = CountWildcardToTimeIndexRule
+            .analyze(filtered, &config)
+            .unwrap();
+        assert_count_argument_literal_one(&filtered);
     }
 
     #[test]
