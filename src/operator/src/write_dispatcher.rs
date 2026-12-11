@@ -404,6 +404,7 @@ impl WriteDispatcher {
                         affected_rows: response.affected_rows,
                         extensions: response.extensions,
                         metadata: Vec::new(),
+                        sketch: None,
                     })];
                     // Without retries the caller receives the first failed entry's
                     // error, as it does from a legacy server: keep that entry's error
@@ -500,6 +501,7 @@ impl WriteDispatcher {
                             affected_rows: response.affected_rows,
                             extensions: response.extensions,
                             metadata: Vec::new(),
+                            sketch: None,
                         }),
                     ),
                 );

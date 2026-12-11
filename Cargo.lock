@@ -6200,7 +6200,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=728743d05b882df1514e21c3b8659d4059ac5301#728743d05b882df1514e21c3b8659d4059ac5301"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=5272d03d7a429773576a3f8508f885bf9926e773#5272d03d7a429773576a3f8508f885bf9926e773"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
@@ -8921,6 +8921,7 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "tracing",
+ "twox-hash",
  "uuid",
  "winner_tree",
  "zstd",
