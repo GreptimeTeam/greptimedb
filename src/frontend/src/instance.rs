@@ -9901,7 +9901,7 @@ mod tests {
         // 1. Schema-independent statements and invalid SQL trigger 0 `schema_exists` calls.
         run_flight_sql("SELECT 1").await.unwrap();
         run_flight_sql("SHOW DATABASES").await.unwrap();
-        assert!(run_flight_sql("SELEC broken").await.is_err());
+        assert!(run_flight_sql("SELECT FROM").await.is_err());
         assert_eq!(0, counting_catalog.schema_exists_calls());
         assert_eq!(vec!["", ""], *interceptor.seen_schemas.lock().unwrap());
 
