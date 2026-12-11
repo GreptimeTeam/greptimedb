@@ -114,6 +114,8 @@ struct CompletionState {
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
 )]
 impl CompletionEntry {
+    /// Creates an unsettled entry that owns `completion_charge` and
+    /// `record_slot`.
     pub(crate) fn new(completion_charge: ChargeGuard, record_slot: ChargeGuard) -> Self {
         Self {
             state: Mutex::new(None),
@@ -123,6 +125,10 @@ impl CompletionEntry {
         }
     }
 
+    /// Attempts to publish the entry's terminal settlement.
+    ///
+    /// Only the first call publishes; a later call returns [`AlreadySettled`]
+    /// and leaves the published settlement visible to observers.
     pub(crate) fn settle(&self, settlement: FinalSettlement) -> Result<(), AlreadySettled> {
         self.store(settlement, None)
     }
@@ -200,6 +206,9 @@ impl CompletionEntry {
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
 )]
 impl CompletionHandle {
+    /// Creates an observer handle sharing `entry`.
+    ///
+    /// The handle can wait for the settlement but cannot publish one.
     pub(crate) fn new(entry: Arc<CompletionEntry>) -> Self {
         Self { entry }
     }
@@ -281,15 +290,22 @@ mod tests {
         wait.poll(&mut Context::from_waker(waker))
     }
 
-    #[test]
-    fn test_completion_entry_settles_once() {
+    #[tokio::test]
+    async fn test_completion_entry_settles_once() {
         let budget = MemoryBudget::new(u64::MAX, 4);
-        let (entry, _handle) = completion_entry(&budget);
+        let (entry, handle) = completion_entry(&budget);
 
         entry.settle(FinalSettlement::Applied).unwrap();
         assert_eq!(
             entry.settle(FinalSettlement::IssueUnknown),
             Err(AlreadySettled)
+        );
+
+        // The refused second publication did not replace the first one:
+        // observers still read `Applied`, not only the return codes above.
+        assert_eq!(
+            handle.wait(Instant::now() + Duration::from_secs(60)).await,
+            CompletionWait::Settled(FinalSettlement::Applied)
         );
     }
 
@@ -329,6 +345,38 @@ mod tests {
             .settle_at(FinalSettlement::Applied, deadline + Duration::from_nanos(1))
             .expect("entry is unpublished");
         assert_eq!(handle.wait(deadline).await, CompletionWait::Timeout);
+    }
+
+    #[tokio::test]
+    async fn test_wait_times_out_when_deadline_expires_without_settlement() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let (entry, handle) = completion_entry(&budget);
+        // Far enough ahead that the first poll cannot see an already-passed
+        // deadline, and short enough to keep the test fast.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let wake_flag = Arc::new(CountingWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake_flag));
+
+        // Nothing is settled and the deadline is still in the future, so the
+        // wait parks on its timer arm.
+        let mut wait = Box::pin(handle.wait(deadline));
+        assert_eq!(poll_wait(wait.as_mut(), &waker), Poll::Pending);
+
+        // No settlement is published while the wait is parked, so only the
+        // `sleep_until` arm can resume it. The outer timeout guards the test
+        // against a lost wake-up instead of hanging.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), wait.as_mut()).await,
+            Ok(CompletionWait::Timeout)
+        );
+
+        // The timeout neither cancels nor settles the record: an explicit
+        // settlement still succeeds and a later wait observes it.
+        assert!(entry.settle(FinalSettlement::Applied).is_ok());
+        assert_eq!(
+            handle.wait(Instant::now() + Duration::from_secs(60)).await,
+            CompletionWait::Settled(FinalSettlement::Applied)
+        );
     }
 
     #[tokio::test]

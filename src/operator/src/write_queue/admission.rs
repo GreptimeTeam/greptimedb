@@ -155,12 +155,65 @@ pub(crate) struct Admission {
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
 )]
 pub(crate) struct AdmittedRecord {
-    record: Option<Record>,
+    /// The record accepted by admission. Present for as long as this value is
+    /// reachable: only the consuming [`Self::settle`] and the drop path
+    /// release it.
+    record: Record,
     /// Keeps the admitted record's retained state charged until settlement.
-    record_charge: Option<ChargeGuard>,
-    entry: Option<Arc<CompletionEntry>>,
-    payload: Option<Arc<RetainedRequest>>,
+    record_charge: ChargeGuard,
+    /// The retained-request handle. Dropping it releases this value's request
+    /// reference and, with it, the shared guards the handle owns.
+    payload: Arc<RetainedRequest>,
+    /// Publishes the drop fallback. Declared after the fields it must outlive,
+    /// so an implicit drop releases the record, its charge and the request
+    /// handle before publishing the fallback settlement.
+    owner: CompletionOwner,
+    /// The observer handed to the caller; it shares the owner's entry.
     completion: Option<CompletionHandle>,
+}
+
+/// Publishes the drop fallback for an [`AdmittedRecord`].
+///
+/// The owner is a field of the admitted value rather than an implementation of
+/// [`Drop`] on it. Rust drops struct fields in declaration order, so the
+/// sibling fields holding the record, its charge and the request handle are
+/// released before this field publishes. [`AdmittedRecord::settle`] takes the
+/// entry out of the owner before publishing an explicit settlement, so the two
+/// paths cannot both publish.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "write-queue consumer lands in a later PR")
+)]
+struct CompletionOwner {
+    entry: Option<Arc<CompletionEntry>>,
+}
+
+impl CompletionOwner {
+    /// Takes the entry so the caller can publish an explicit settlement.
+    fn take(&mut self) -> Option<Arc<CompletionEntry>> {
+        self.entry.take()
+    }
+}
+
+impl Drop for CompletionOwner {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            // An explicit settlement already published the terminal state.
+            return;
+        };
+        // This fallback publishes `ReplayNotSent` unconditionally, regardless
+        // of the first-round disposition and even when the record is already
+        // gone (an interrupted `settle`). It is valid only in this pre-replay
+        // core: the core starts no replay and tracks no authorization,
+        // invocation phase or submission state, and the request is not
+        // exposed to production code here. A future replay path must keep this
+        // owner alive across the whole lifecycle and publish `IssueUnknown`
+        // once an invocation may have entered the transport boundary or an
+        // abnormal exit leaves that unprovable; see the type documentation.
+        // The first-round disposition describes an earlier stage and is not
+        // replay evidence, so it is not consulted here.
+        let _ = entry.settle(FinalSettlement::ReplayNotSent);
+    }
 }
 
 /// Why an admission call was rejected.
@@ -388,10 +441,10 @@ impl Admission {
         state.next_entry_id = entry_id.checked_add(1);
 
         Ok(AdmittedRecord {
-            record: Some(record),
-            record_charge: Some(record_charge),
-            entry: Some(entry),
-            payload: Some(payload),
+            record,
+            record_charge,
+            payload,
+            owner: CompletionOwner { entry: Some(entry) },
             completion: Some(handle),
         })
     }
@@ -403,10 +456,11 @@ impl Admission {
 )]
 impl AdmittedRecord {
     /// Returns the admitted record.
+    ///
+    /// The record is present for as long as this value is reachable; release
+    /// happens only on the consuming [`Self::settle`] or on drop.
     pub(crate) fn record(&self) -> &Record {
-        self.record
-            .as_ref()
-            .expect("an admitted record retains its record until settlement")
+        &self.record
     }
 
     /// Moves the completion handle out of this value; later calls return
@@ -431,11 +485,7 @@ impl AdmittedRecord {
     /// change, so it is not exposed here.
     #[cfg(test)]
     pub(crate) fn retained_request_for_test(&self) -> Arc<RetainedRequest> {
-        Arc::clone(
-            self.payload
-                .as_ref()
-                .expect("an admitted record retains its payload until settlement"),
-        )
+        Arc::clone(&self.payload)
     }
 
     /// Settles once with the owner's outcome, releasing the record, the
@@ -455,10 +505,13 @@ impl AdmittedRecord {
     /// # Publication and panic safety
     ///
     /// The completion entry is taken only after the record-owned resources
-    /// have been released, and [`Drop`] runs the same release-before-
-    /// publication order. Normal cleanup does not leave a waiter unresolved:
-    /// dropping owned data and reference counts runs no user callback, and a
-    /// charge guard drop only takes the budget lock and updates one counter.
+    /// have been released. A value dropped without an explicit settlement
+    /// releases the same resources through its field drop order before the
+    /// owner field publishes the fallback, so both paths keep the
+    /// release-before-publication order. Normal cleanup does not leave a
+    /// waiter unresolved: dropping owned data and reference counts runs no
+    /// user callback, and a charge guard drop only takes the budget lock and
+    /// updates one counter.
     ///
     /// Publication itself has two phases: the entry writes the terminal state
     /// under its state lock, then releases the lock and wakes waiters. A panic
@@ -471,64 +524,32 @@ impl AdmittedRecord {
     /// Extract bounded metadata with [`Self::record`] before calling this
     /// method.
     pub(crate) fn settle(mut self, settlement: FinalSettlement) {
-        // Release before taking the entry: if this unwinds, `Drop` still owns
-        // the entry and can publish a fallback settlement.
-        self.release_retained();
-        let entry = self
-            .entry
-            .take()
-            .expect("an admitted record retains its completion entry until settlement");
-        // This consuming method is the entry's only explicit settler and
-        // completion handles cannot publish, so the entry is still unpublished
-        // here. The entry keeps its own guard for the single-publication
-        // invariant; the returned value is not a public failure mode.
-        let _ = entry.settle(settlement);
-    }
-
-    /// Releases the record, the admitted record's retained state and this
-    /// value's request handle.
-    ///
-    /// The record is dropped first. Its charge follows the record, and the
-    /// request handle is released last; the handle owns every shared charge
-    /// the record carried, and its field order releases this value's request
-    /// reference before the shared guards and the request-owned charge. A
-    /// handle cloned by a future integration keeps those alive independently.
-    ///
-    /// Every step takes its field out of `self` first, so a second call after
-    /// an interrupted first attempt still releases whatever is left. That lets
-    /// [`Drop`] keep the "release before publication" order even when the
-    /// first attempt unwound.
-    fn release_retained(&mut self) {
-        if let Some(mut record) = self.record.take() {
-            let charge = record.take_charge();
-            drop(record);
-            drop(charge);
+        // Release before taking the entry. The fields are moved out one at a
+        // time rather than bound together, so a panic here unwinds the
+        // remaining fields in declaration order; the owner field still
+        // publishes only after the record, its charge and the request handle
+        // are released.
+        //
+        // The record is dropped before its exclusive estimate and the request
+        // handle, and the handle is released last; it owns every shared charge
+        // the record carried. A handle cloned by a future integration keeps
+        // those alive independently.
+        let estimate = self.record.take_exclusive_estimate();
+        drop(self.record);
+        drop(estimate);
+        drop(self.record_charge);
+        drop(self.payload);
+        if let Some(entry) = self.owner.take() {
+            // This consuming method is the entry's only explicit settler and
+            // completion handles cannot publish, so the entry is still
+            // unpublished here. The entry keeps its own guard for the
+            // single-publication invariant; the returned value is not a public
+            // failure mode.
+            let _ = entry.settle(settlement);
         }
-        drop(self.record_charge.take());
-        drop(self.payload.take());
-    }
-}
-
-impl Drop for AdmittedRecord {
-    fn drop(&mut self) {
-        let Some(entry) = self.entry.take() else {
-            // An explicit settlement already published the terminal state.
-            return;
-        };
-        // This fallback publishes `ReplayNotSent` unconditionally, regardless
-        // of the first-round disposition and even when the record is already
-        // gone (an interrupted `settle`). It is valid only in this pre-replay
-        // core: the core starts no replay and tracks no authorization,
-        // invocation phase or submission state, and the request is not
-        // exposed to production code here. A future replay path must keep this
-        // owner alive across the whole lifecycle and publish `IssueUnknown`
-        // once an invocation may have entered the transport boundary or an
-        // abnormal exit leaves that unprovable; see the type documentation.
-        // The first-round disposition describes an earlier stage and is not
-        // replay evidence, so it is not consulted here.
-        let settlement = FinalSettlement::ReplayNotSent;
-        self.release_retained();
-        let _ = entry.settle(settlement);
+        // The retained completion handle and the emptied owner drop after
+        // publication, so the handle keeps its own entry reference, and the
+        // entry's charges, during the notification.
     }
 }
 
@@ -537,9 +558,7 @@ impl fmt::Display for AdmissionError {
         match self {
             Self::Closed => f.write_str("the admission boundary is closed"),
             Self::Draining => f.write_str("the queue is draining"),
-            Self::InvalidRecord => {
-                f.write_str("the record's table identity does not match its region")
-            }
+            Self::InvalidRecord => f.write_str("the record is not valid for admission"),
             Self::Unmeasurable => f.write_str("the record charge is not measurable"),
             Self::ForeignCharge => f.write_str("a shared charge belongs to a different budget"),
             Self::Budget(reason) => write!(f, "the budget rejected the reservation: {reason:?}"),
@@ -647,6 +666,38 @@ mod tests {
             AdmissionError::Budget(RejectReason::RecordTooLarge)
         );
         assert_unaccounted(&budget);
+    }
+
+    #[test]
+    fn test_admission_rejects_request_charge_overflow() {
+        // The request charge adds the flat handle allowance to the record's
+        // exclusive estimate. With `u64::MAX` the sum is unrepresentable, so
+        // admission rejects before reserving anything instead of wrapping
+        // around to a small charge.
+        let (budget, admission) = admission(u64::MAX, 4);
+
+        assert_eq!(
+            admission.admit(record(u64::MAX)).err().unwrap(),
+            AdmissionError::Budget(RejectReason::RecordTooLarge)
+        );
+        assert_unaccounted(&budget);
+
+        // This is not the byte or slot limit: a later normal record is
+        // accepted with the first entry id.
+        let admitted = admission.admit(record(10)).unwrap();
+        assert_eq!(admitted.record().entry_id(), Some(0));
+        drop(admitted);
+        assert_unaccounted(&budget);
+    }
+
+    #[test]
+    fn test_invalid_record_display_is_generic() {
+        // The same variant also covers a request that was already transferred
+        // to a retained-request handle, so the message must not imply that
+        // only a table-identity mismatch can produce it.
+        let message = AdmissionError::InvalidRecord.to_string();
+        assert_eq!(message, "the record is not valid for admission");
+        assert!(!message.contains("table identity"));
     }
 
     #[test]
