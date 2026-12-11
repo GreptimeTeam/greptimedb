@@ -8244,23 +8244,36 @@ mod tests {
 
     #[tokio::test]
     async fn test_store_exports_its_metrics_while_idle() {
+        const COUNTERS: [&str; 5] = [
+            "greptime_logstore_object_store_wal_create_failures_total",
+            "greptime_logstore_object_store_wal_create_conflicts_total",
+            "greptime_logstore_object_store_wal_poisoned_total",
+            "greptime_logstore_object_store_wal_rejected_appends_total",
+            "greptime_logstore_object_store_wal_stalled_appends_total",
+        ];
+        fn counter(families: &[prometheus::proto::MetricFamily], name: &str) -> Option<f64> {
+            families
+                .iter()
+                .find(|family| family.name() == name)
+                .map(|family| family.get_metric()[0].get_counter().value())
+        }
         let _serialized = SERIALIZED.lock().await;
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        // Counters keep what earlier tests in the same process counted.
+        let before = prometheus::gather();
+
         // A scrape while the open's epoch start create is pending already
-        // finds the counters that create can change.
+        // finds the counters that create and later failures can change.
         let (io, mut parked) = ParkedIo::parking_creates(memory_store());
         io.creates_parked.store(true, Ordering::SeqCst);
         let opening = tokio::spawn(async move { open_over(io, &manual()).await });
         let (_, release) = next_parked_operation(&mut parked).await;
         let pending = prometheus::gather();
-        for name in [
-            "greptime_logstore_object_store_wal_create_failures_total",
-            "greptime_logstore_object_store_wal_create_conflicts_total",
-        ] {
-            assert!(
-                pending.iter().any(|family| family.name() == name),
-                "{name} is not exported"
-            );
+        for name in COUNTERS
+            .into_iter()
+            .chain(["greptime_logstore_object_store_wal_created_objects_total"])
+        {
+            assert!(counter(&pending, name).is_some(), "{name} is not exported");
         }
         release.send(true).unwrap();
         let store = timeout(WAIT, opening).await.unwrap().unwrap();
@@ -8268,36 +8281,23 @@ mod tests {
         // The actor of a manual store handles nothing before the scrape, and
         // the scrape comes before the test reads the metrics itself.
         let families = prometheus::gather();
-        let family = |name: &str| {
-            families
-                .iter()
-                .find(|family| family.name() == name)
-                .unwrap_or_else(|| panic!("{name} is not exported"))
-        };
         for name in [
             "greptime_logstore_object_store_wal_creates_in_flight",
             "greptime_logstore_object_store_wal_sealed_batches",
             "greptime_logstore_object_store_wal_unpersisted_bytes",
             "greptime_logstore_object_store_wal_failing",
         ] {
-            assert_eq!(
-                0.0,
-                family(name).get_metric()[0].get_gauge().value(),
-                "{name}"
-            );
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not exported"));
+            assert_eq!(0.0, family.get_metric()[0].get_gauge().value(), "{name}");
         }
-        // Opening creates the epoch start object, and nothing else counts.
-        family("greptime_logstore_object_store_wal_created_objects_total");
-        for name in [
-            "greptime_logstore_object_store_wal_create_failures_total",
-            "greptime_logstore_object_store_wal_create_conflicts_total",
-            "greptime_logstore_object_store_wal_poisoned_total",
-            "greptime_logstore_object_store_wal_rejected_appends_total",
-            "greptime_logstore_object_store_wal_stalled_appends_total",
-        ] {
+        // A healthy open counts no failure, conflict, poison, rejection or stall.
+        for name in COUNTERS {
             assert_eq!(
-                0.0,
-                family(name).get_metric()[0].get_counter().value(),
+                counter(&before, name).unwrap_or(0.0),
+                counter(&families, name).unwrap(),
                 "{name}"
             );
         }
