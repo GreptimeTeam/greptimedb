@@ -1089,7 +1089,7 @@ mod tests {
     use datatypes::arrow::array::{ArrayRef, AsArray};
     use datatypes::arrow::datatypes::{DataType, Int64Type};
     use promql::extension_plan::{FusedSeries, RawSeriesSource};
-    use session::context::QueryContext;
+    use session::context::{QueryContext, QueryContextBuilder};
     use store_api::region_engine::PrepareRequest;
     use store_api::storage::ScanRequest;
     use table::table::scan::{PartialStatAggrExec, PartialStatAggrRule, RegionScanExec};
@@ -1098,6 +1098,7 @@ mod tests {
     use crate::dist_plan::{MergeScanExec, MergeScanLogicalPlan};
     use crate::optimizer::test_util::metadata_aggr_scanner;
     use crate::options::{QueryOptions, QuerySpillCompression, QuerySpillMode};
+    use crate::planner::{DfLogicalPlanner, LogicalPlanner};
     use crate::query_engine::runtime::{
         DefaultQueryRuntimeProvider, QueryRuntimeContext, QueryRuntimeProvider,
         QueryRuntimeProviderRef,
@@ -1568,6 +1569,53 @@ mod tests {
         }
     }
 
+    struct RecordingAnalyzer(Arc<std::sync::Mutex<Option<(bool, usize)>>>);
+
+    impl ExtensionAnalyzerRule for RecordingAnalyzer {
+        fn analyze(
+            &self,
+            plan: DfLogicalPlan,
+            _ctx: &QueryEngineContext,
+            config: &datafusion_common::config::ConfigOptions,
+        ) -> DfResult<DfLogicalPlan> {
+            *self.0.lock().unwrap() = Some((
+                config.optimizer.filter_null_join_keys,
+                config.execution.target_partitions,
+            ));
+            Ok(plan)
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_analyzer_receives_query_specific_options() {
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let mut state = new_query_engine_state();
+        state
+            .extension_rules
+            .push(Arc::new(RecordingAnalyzer(observed.clone())));
+        let state = Arc::new(state);
+
+        let query_ctx = QueryContextBuilder::default().build();
+        query_ctx
+            .configuration_parameter()
+            .set_query_option("datafusion.optimizer.filter_null_join_keys", "false")
+            .unwrap();
+        query_ctx
+            .configuration_parameter()
+            .set_query_option("query.parallelism", "2")
+            .unwrap();
+        let query_ctx = Arc::new(query_ctx);
+        let statement =
+            crate::parser::QueryLanguageParser::parse_sql("SELECT 1", &query_ctx).unwrap();
+
+        DfLogicalPlanner::new(state)
+            .plan(&statement, query_ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(*observed.lock().unwrap(), Some((false, 2)));
+    }
+
     struct TestRuntimeProvider {
         build_called: AtomicBool,
         configure_called: AtomicBool,
@@ -1884,6 +1932,15 @@ mod tests {
 
         assert!(provider.configure_called.load(Ordering::SeqCst));
         assert_eq!(7, state.session_state().config().target_partitions());
+        assert!(
+            !state
+                .session_state()
+                .config()
+                .options()
+                .optimizer
+                .filter_null_join_keys,
+            "DataFusion's main optimizer default remains disabled"
+        );
         assert_eq!(
             SpillCompression::Zstd,
             state

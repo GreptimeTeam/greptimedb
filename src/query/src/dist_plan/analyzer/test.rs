@@ -21,6 +21,8 @@ use arrow::datatypes::{DataType, IntervalDayTime, TimeUnit};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, MITO_ENGINE};
 use common_error::ext::BoxedError;
 use common_function::aggrs::aggr_wrapper::{StateMergeHelper, StateWrapper};
+use common_function::function::FunctionContext;
+use common_function::state::FunctionState;
 use common_recordbatch::adapter::RecordBatchMetrics;
 use common_recordbatch::error::Result as RecordBatchResult;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
@@ -53,6 +55,7 @@ use promql::extension_plan::{
     FusedSeries, FusedSeriesBinding, HistogramFold, HistogramFoldOperation,
 };
 use regex::Regex;
+use session::context::QueryContextBuilder;
 use store_api::data_source::DataSource;
 use store_api::storage::ScanRequest;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
@@ -3553,4 +3556,36 @@ fn expand_nested_scalar_subquery() {
             Ok(TreeNodeRecursion::Continue)
         })
         .unwrap();
+}
+
+/// The pre-MergeScan pass keeps `FilterNullJoinKeys` on unless the query states the option: a
+/// query that leaves `datafusion.optimizer.filter_null_join_keys` unset still gets the
+/// `IS NOT NULL` filters on the join keys, while an explicit `false` keeps the plan as written.
+#[test]
+fn filter_null_join_keys_defaults_on_unless_the_query_disables_it() {
+    fn analyzed_plan(query_option: Option<&str>) -> String {
+        let mut builder = QueryContextBuilder::default();
+        if let Some(value) = query_option {
+            builder = builder.set_extension(
+                "datafusion.optimizer.filter_null_join_keys".to_string(),
+                value.to_string(),
+            );
+        }
+        let mut config = ConfigOptions::default();
+        config.extensions.insert(FunctionContext {
+            query_ctx: Arc::new(builder.build()),
+            state: Arc::new(FunctionState::default()),
+        });
+
+        let plan = join_under_projection();
+        analyzer().analyze(plan, &config).unwrap().to_string()
+    }
+
+    let default_plan = analyzed_plan(None);
+    assert!(default_plan.contains("IS NOT NULL"), "{default_plan}");
+
+    let disabled_plan = analyzed_plan(Some("false"));
+    assert!(!disabled_plan.contains("IS NOT NULL"), "{disabled_plan}");
+
+    assert_ne!(default_plan, disabled_plan);
 }

@@ -926,6 +926,42 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn test_dotted_show_query_options() {
+        for (sql, expected) in [
+            ("SHOW QUERY.PARALLELISM", "SHOW QUERY.PARALLELISM"),
+            (
+                "SHOW query.allow_query_fallback",
+                "SHOW query.allow_query_fallback",
+            ),
+            (
+                "SHOW datafusion.optimizer.enable_dynamic_filter_pushdown",
+                "SHOW datafusion.optimizer.enable_dynamic_filter_pushdown",
+            ),
+            (
+                "SET query.parallelism = 2; SHOW query.parallelism",
+                "SET query.parallelism = 2;SHOW query.parallelism",
+            ),
+            (
+                "/* comment */ SHOW query.parallelism",
+                "SHOW query.parallelism",
+            ),
+            (
+                "SHOW \"query\".\"allow_query_fallback\"",
+                "SHOW \"query\".\"allow_query_fallback\"",
+            ),
+        ] {
+            let actual = PostgresCompatibilityParser::new()
+                .parse(sql)
+                .unwrap()
+                .iter()
+                .map(statement_to_query)
+                .collect::<Vec<_>>()
+                .join(";");
+            assert_eq!(actual, expected, "for SQL: {sql}");
+        }
+    }
+
     fn parse_copy_statement(sql: &str) -> SqlParserStatement {
         let parser = PostgresCompatibilityParser::new();
         let statements = parser.parse(sql).unwrap();
