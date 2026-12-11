@@ -388,9 +388,9 @@ impl From<StatusCode> for PgErrorCode {
             // ====== Begin of common status code ==============
             StatusCode::Success => PgErrorCode::Ec00000,
             StatusCode::Unsupported => PgErrorCode::Ec0A000,
-            StatusCode::InvalidArguments => PgErrorCode::Ec22023,
+            StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch => PgErrorCode::Ec22023,
             StatusCode::Cancelled => PgErrorCode::Ec57014,
-            StatusCode::Suspended => PgErrorCode::Ec57P03,
+            StatusCode::Suspended | StatusCode::NotLeader => PgErrorCode::Ec57P03,
             StatusCode::DeadlineExceeded => PgErrorCode::Ec57014,
             StatusCode::External => PgErrorCode::Ec58000,
 
@@ -534,5 +534,6 @@ mod tests {
         assert_status_code("undefined_table", StatusCode::TableNotFound);
         assert_status_code("internal_error", StatusCode::Unknown);
         assert_status_code("invalid_password", StatusCode::UserPasswordMismatch);
+        assert_status_code("cannot_connect_now", StatusCode::NotLeader);
     }
 }

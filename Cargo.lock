@@ -2323,6 +2323,7 @@ dependencies = [
  "lazy_static",
  "pin-project",
  "regex",
+ "regex-syntax",
  "serde",
  "strum 0.27.1",
  "tokio",
@@ -6199,7 +6200,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=67dcc5efc2a87756401b7ad852cc59e340e5bf9f#67dcc5efc2a87756401b7ad852cc59e340e5bf9f"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=5272d03d7a429773576a3f8508f885bf9926e773#5272d03d7a429773576a3f8508f885bf9926e773"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
@@ -8083,7 +8084,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07033963ba89ebaf1584d767badaa2e8fcec21aedea6b8c0346d487d49c28667"
 dependencies = [
  "cfg-if",
- "windows-targets 0.53.5",
+ "windows-targets 0.48.5",
 ]
 
 [[package]]
@@ -8628,7 +8629,6 @@ dependencies = [
  "async-trait",
  "auth",
  "axum 0.8.4",
- "axum-macros",
  "chrono",
  "clap",
  "client",
@@ -8688,7 +8688,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typetag",
- "url",
  "uuid",
 ]
 
@@ -12016,6 +12015,7 @@ dependencies = [
  "common-stat",
  "common-telemetry",
  "common-time",
+ "criterion 0.7.0",
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
@@ -12031,6 +12031,7 @@ dependencies = [
  "futures",
  "futures-util",
  "greptime-proto",
+ "humantime-serde",
  "itertools 0.14.0",
  "jsonb",
  "lazy_static",
@@ -12053,6 +12054,7 @@ dependencies = [
  "serde",
  "serde_json",
  "session",
+ "sha2 0.10.9",
  "snafu 0.8.6",
  "sql",
  "sqlparser",

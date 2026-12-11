@@ -472,7 +472,7 @@ mod tests {
     use common_time::timestamp::TimeUnit;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion_common::ScalarValue;
-    use datafusion_expr::{Between, Expr, col, lit};
+    use datafusion_expr::{Between, Expr, col, ident, lit};
     use smallvec::smallvec;
     use store_api::storage::{FileId, RegionId};
 
@@ -1142,6 +1142,17 @@ mod tests {
         ] {
             assert_eq!(implied_ms(expr), expected);
         }
+    }
+
+    #[test]
+    fn test_implied_time_range_dotted_mixed_case_column() {
+        // `col()` would split `Tag.X` into the qualified column `tag."x"`.
+        let expr = ident("Tag.X").gt_eq(ts_lit(1000));
+
+        assert_eq!(
+            Some(TimestampRange::from_start(ms_ts(1000))),
+            implied_time_range_from_exprs("Tag.X", TimeUnit::Millisecond, &[&expr])
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ default = [
 ai_functions = ["query/ai_functions"]
 enterprise = [
     "common-meta/enterprise",
+    "datanode/enterprise",
     "flow/enterprise",
     "frontend/enterprise",
     "meta-srv/enterprise",

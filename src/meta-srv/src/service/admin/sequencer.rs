@@ -12,30 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use axum::Json;
-use axum::extract::{self, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use common_meta::ddl::allocator::resource_id::ResourceIdAllocatorRef;
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
+use std::sync::Arc;
+
+use axum::extract::State;
 use serde::{Deserialize, Serialize};
-use servers::http::result::error_result::ErrorResponse;
 use snafu::{ResultExt, ensure};
 
 use crate::error::{
     PeekSequenceSnafu, Result, RuntimeSwitchManagerSnafu, SetNextSequenceSnafu, UnexpectedSnafu,
 };
+use crate::metasrv::Metasrv;
+use crate::service::admin::util::{self, AdminJson, AdminReply, AdminResult};
 
 #[derive(Clone)]
 pub(crate) struct TableIdAllocatorHandler {
-    pub(crate) table_id_allocator: ResourceIdAllocatorRef,
-    pub(crate) runtime_switch_manager: RuntimeSwitchManagerRef,
+    pub(crate) metasrv: Arc<Metasrv>,
 }
 
 impl TableIdAllocatorHandler {
     async fn set_next_table_id(&self, next_table_id: u32) -> Result<()> {
+        // `jump_to` only drops this node's cached range, so on a follower the leader
+        // keeps allocating from its stale range.
+        util::ensure_leader(&self.metasrv)?;
         ensure!(
-            self.runtime_switch_manager
+            self.metasrv
+                .runtime_switch_manager()
                 .recovery_mode()
                 .await
                 .context(RuntimeSwitchManagerSnafu)?,
@@ -44,7 +45,8 @@ impl TableIdAllocatorHandler {
             }
         );
 
-        self.table_id_allocator
+        self.metasrv
+            .table_id_allocator()
             .jump_to(next_table_id as u64)
             .await
             .context(SetNextSequenceSnafu)
@@ -52,7 +54,8 @@ impl TableIdAllocatorHandler {
 
     async fn peek_table_id(&self) -> Result<u32> {
         let next_table_id = self
-            .table_id_allocator
+            .metasrv
+            .table_id_allocator()
             .peek()
             .await
             .context(PeekSequenceSnafu)?;
@@ -71,24 +74,18 @@ pub(crate) struct ResetTableIdRequest {
 }
 
 /// Set the next table id.
-#[axum_macros::debug_handler]
 pub(crate) async fn set_next_table_id(
     State(handler): State<TableIdAllocatorHandler>,
-    extract::Json(ResetTableIdRequest { next_table_id }): extract::Json<ResetTableIdRequest>,
-) -> Response {
-    match handler.set_next_table_id(next_table_id).await {
-        Ok(_) => (StatusCode::OK, Json(NextTableIdResponse { next_table_id })).into_response(),
-        Err(e) => ErrorResponse::from_error(e).into_response(),
-    }
+    AdminJson(ResetTableIdRequest { next_table_id }): AdminJson<ResetTableIdRequest>,
+) -> AdminResult {
+    handler.set_next_table_id(next_table_id).await?;
+    Ok(AdminReply::new(NextTableIdResponse { next_table_id }))
 }
 
 /// Get the next table id without incrementing the sequence.
-#[axum_macros::debug_handler]
-pub(crate) async fn get_next_table_id(State(handler): State<TableIdAllocatorHandler>) -> Response {
-    match handler.peek_table_id().await {
-        Ok(next_table_id) => {
-            (StatusCode::OK, Json(NextTableIdResponse { next_table_id })).into_response()
-        }
-        Err(e) => ErrorResponse::from_error(e).into_response(),
-    }
+pub(crate) async fn get_next_table_id(
+    State(handler): State<TableIdAllocatorHandler>,
+) -> AdminResult {
+    let next_table_id = handler.peek_table_id().await?;
+    Ok(AdminReply::new(NextTableIdResponse { next_table_id }))
 }

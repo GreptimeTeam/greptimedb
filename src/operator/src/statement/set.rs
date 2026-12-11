@@ -15,6 +15,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use common_telemetry::debug;
 use common_time::Timezone;
 use lazy_static::lazy_static;
 use regex::Regex;
@@ -31,11 +32,11 @@ use crate::error::{InvalidConfigValueSnafu, InvalidSqlSnafu, NotSupportedSnafu, 
 
 lazy_static! {
     // Regex rules:
-    // The string must start with a number (one or more digits).
+    // The string must start with a number (one or more ASCII digits).
     // The number must be followed by one of the valid time units (ms, s, min, h, d).
     // The string must end immediately after the unit, meaning there can be no extra
     // characters or spaces after the valid time specification.
-    static ref PG_TIME_INPUT_REGEX: Regex = Regex::new(r"^(\d+)(ms|s|min|h|d)$").unwrap();
+    static ref PG_TIME_INPUT_REGEX: Regex = Regex::new(r"^([0-9]+)(ms|s|min|h|d)$").unwrap();
 }
 
 /// Sets the session WAL policy for ordinary inserts without changing table options.
@@ -298,6 +299,36 @@ pub fn set_query_option(variable: &str, exprs: Vec<Expr>, ctx: QueryContextRef) 
     Ok(true)
 }
 
+/// Sets the session `experimental_dist_join` configuration parameter (disabled by default).
+pub fn set_experimental_dist_join(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
+    let Some((dist_join_expr, [])) = exprs.split_first() else {
+        return NotSupportedSnafu {
+            feat: "Set variable value must have one and only one value for experimental_dist_join",
+        }
+        .fail();
+    };
+    match dist_join_expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::Boolean(enabled),
+            span: _,
+        }) => {
+            if *enabled {
+                debug!("Experimental distributed broadcast join enabled");
+            }
+            ctx.configuration_parameter()
+                .set_experimental_dist_join(*enabled);
+            Ok(())
+        }
+        expr => NotSupportedSnafu {
+            feat: format!(
+                "Unsupported experimental dist join expr {} in set variable statement",
+                expr
+            ),
+        }
+        .fail(),
+    }
+}
+
 pub fn set_intervalstyle(exprs: Vec<Expr>, ctx: QueryContextRef) -> Result<()> {
     let Some((var_value, [])) = exprs.split_first() else {
         return NotSupportedSnafu {
@@ -403,27 +434,33 @@ fn parse_pg_query_timeout_input(input: &str) -> Result<u64> {
     match input.parse::<u64>() {
         Ok(timeout) => Ok(timeout),
         Err(_) => {
-            if let Some(captures) = PG_TIME_INPUT_REGEX.captures(input) {
-                let value = captures[1].parse::<u64>().expect("regex failed");
-                let unit = &captures[2];
-
-                match unit {
-                    "ms" => Ok(value),
-                    "s" => Ok(value * 1000),
-                    "min" => Ok(value * 60 * 1000),
-                    "h" => Ok(value * 60 * 60 * 1000),
-                    "d" => Ok(value * 24 * 60 * 60 * 1000),
-                    _ => unreachable!("regex failed"),
-                }
-            } else {
-                NotSupportedSnafu {
-                    feat: format!(
-                        "Unsupported timeout expr {} in set variable statement",
-                        input
-                    ),
-                }
-                .fail()
-            }
+            let unsupported = || NotSupportedSnafu {
+                feat: format!(
+                    "Unsupported timeout expr {} in set variable statement",
+                    input
+                ),
+            };
+            let captures = PG_TIME_INPUT_REGEX
+                .captures(input)
+                .with_context(unsupported)?;
+            let unit_millis: u64 = match &captures[2] {
+                "ms" => 1,
+                "s" => 1000,
+                "min" => 60 * 1000,
+                "h" => 60 * 60 * 1000,
+                "d" => 24 * 60 * 60 * 1000,
+                _ => return unsupported().fail(),
+            };
+            captures[1]
+                .parse::<u64>()
+                .ok()
+                .and_then(|value| value.checked_mul(unit_millis))
+                .with_context(|| session::session_config::InvalidConfigValueSnafu {
+                    name: "statement_timeout",
+                    value: input,
+                    hint: format!("Timeout must not exceed {} milliseconds", u64::MAX),
+                })
+                .context(InvalidConfigValueSnafu)
         }
     }
 }
@@ -435,7 +472,8 @@ mod test {
     use sql::ast::{Expr, Value};
 
     use super::set_skip_wal;
-    use crate::statement::set::parse_pg_query_timeout_input;
+    use crate::error::Error;
+    use crate::statement::set::{parse_pg_query_timeout_input, set_experimental_dist_join};
 
     #[test]
     fn test_set_skip_wal() {
@@ -483,11 +521,43 @@ mod test {
     }
 
     #[test]
+    fn test_set_experimental_dist_join() {
+        let session = Session::new(None, Channel::Mysql, Default::default(), 0);
+        let set = |value: Value| {
+            set_experimental_dist_join(vec![Expr::Value(value.into())], session.new_query_context())
+        };
+        let enabled = || {
+            session
+                .new_query_context()
+                .configuration_parameter()
+                .experimental_dist_join()
+        };
+        assert!(!enabled());
+
+        set(Value::Boolean(true)).unwrap();
+        assert!(enabled());
+        set(Value::Boolean(false)).unwrap();
+        assert!(!enabled());
+
+        assert!(set(Value::Number("1".to_string(), false)).is_err());
+        assert!(set(Value::SingleQuotedString("true".to_string())).is_err());
+        assert!(set_experimental_dist_join(vec![], session.new_query_context()).is_err());
+        assert!(!enabled());
+    }
+
+    #[test]
     fn test_parse_pg_query_timeout_input() {
         assert!(parse_pg_query_timeout_input("").is_err());
         assert!(parse_pg_query_timeout_input(" 50 ms").is_err());
         assert!(parse_pg_query_timeout_input("5s 1ms").is_err());
-        assert!(parse_pg_query_timeout_input("3a").is_err());
+        assert!(matches!(
+            parse_pg_query_timeout_input("3a"),
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            parse_pg_query_timeout_input("１ms"),
+            Err(Error::NotSupported { .. })
+        ));
         assert!(parse_pg_query_timeout_input("1.5min").is_err());
         assert!(parse_pg_query_timeout_input("ms").is_err());
         assert!(parse_pg_query_timeout_input("a").is_err());
@@ -497,5 +567,33 @@ mod test {
         assert_eq!(12, parse_pg_query_timeout_input("12ms").unwrap());
         assert_eq!(2000, parse_pg_query_timeout_input("2s").unwrap());
         assert_eq!(60000, parse_pg_query_timeout_input("1min").unwrap());
+        assert_eq!(3_600_000, parse_pg_query_timeout_input("1h").unwrap());
+    }
+
+    #[test]
+    fn test_parse_pg_query_timeout_input_overflow() {
+        assert!(matches!(
+            parse_pg_query_timeout_input("99999999999999999999999ms"),
+            Err(Error::InvalidConfigValue { .. })
+        ));
+        assert!(matches!(
+            parse_pg_query_timeout_input(&format!("{}s", u64::MAX)),
+            Err(Error::InvalidConfigValue { .. })
+        ));
+        assert_eq!(
+            u64::MAX,
+            parse_pg_query_timeout_input(&format!("{}ms", u64::MAX)).unwrap()
+        );
+
+        let day_millis = 24 * 60 * 60 * 1000;
+        let max_days = u64::MAX / day_millis;
+        assert_eq!(
+            max_days * day_millis,
+            parse_pg_query_timeout_input(&format!("{max_days}d")).unwrap()
+        );
+        assert!(matches!(
+            parse_pg_query_timeout_input(&format!("{}d", max_days + 1)),
+            Err(Error::InvalidConfigValue { .. })
+        ));
     }
 }

@@ -170,6 +170,7 @@ impl StoreConfig {
                     Ok(meta_srv::utils::postgres::build_postgres_kv_backend(
                         store_addrs,
                         None,
+                        &meta_srv::metasrv::PostgresPoolOptions::default(),
                         tls_config,
                         self.meta_schema_name.as_deref(),
                         table_name,
@@ -186,6 +187,7 @@ impl StoreConfig {
                     Ok(meta_srv::utils::mysql::build_mysql_kv_backend(
                         store_addrs,
                         tls_config.as_ref(),
+                        &meta_srv::metasrv::MysqlPoolOptions::default(),
                         table_name,
                         max_txn_ops,
                     )

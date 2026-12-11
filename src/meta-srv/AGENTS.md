@@ -38,9 +38,11 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 
 - **Heartbeat**: `service/heartbeat.rs` receives datanode/frontend heartbeats and
   runs the handler chain in `handler/`; responses carry mailbox messages (DDL
-  results, cache invalidation). Node information is refreshed in memory on each
-  heartbeat. Datanode statistics collection and flownode remapping share
-  `handler/utils.rs` for per-node address persistence. Datanode address
+  results, cache invalidation). Heartbeats rejected by `CheckLeaderHandler` stop
+  before node information or datanode/flownode leases are written to `in_memory`;
+  for admitted heartbeats, `OnLeaderStartHandler` runs before those writes.
+  Datanode statistics collection and flownode remapping share `handler/utils.rs`
+  for per-node address persistence. Datanode address
   updates retain the statistics handler's per-node ordering. Address epochs are
   confirmed only after a successful save; cache invalidation remains best effort.
   A changed datanode address invalidates every table on that node (`__dn_table`),
@@ -64,23 +66,31 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   A source that keeps refusing the downgrade (`write_fence_unconfirmed`) past its lease deadline
   is rolled back, never taken over; a source that is unreachable from the start keeps the
   slow path. `DowngradeLeaderRegion::downgrade_region_with_retry` documents which failed
-  attempts count as a refusal.
+  attempts count as a refusal. New submissions return `RetryLater` until
+  procedure recovery finishes, so recovered migrations reclaim their tracker
+  slots first.
 - **HTTP drain administration**: `service/admin/datanode.rs` checks the same leader
   predicate as gRPC procedure submission. Drain submissions and restoring scheduling
   wait for procedure recovery and share admission control in `procedure/drain_datanode/manager.rs`; retain both
   the recovered-procedure and concurrent-submission tests when changing this boundary.
+- **HTTP admin writes**: drain, mark-schedulable, maintenance, procedure-manager
+  pause/resume, recovery and `sequence/table/set-next-id` call `util::ensure_leader`.
+  `/admin/*` is served only by the HTTP listener; the check lives in the handler
+  methods rather than a route layer.
 - **Leader election**: via `common-meta`'s election; transitions in `state.rs`.
   Node registration cleanup follows leadership when election is enabled and the
   metasrv lifecycle otherwise. The builder sets role-specific idle limits on
-  the shared `NodeExpiryListener`.
+  the shared `NodeExpiryListener`. The region supervisor, WAL prune, region
+  flush, and GC tickers, along with any `LeadershipChangeNotifierCustomizerRef`
+  plugin listeners, also follow leadership transitions when election is enabled
+  and the metasrv start/shutdown lifecycle when election is disabled.
 
 ## Public surface
 
 Clients use the `meta-client` crate (`MetaClient`). On the server side the entry
 points are the gRPC services under `src/meta-srv/src/service/` and the HTTP admin
-API under `src/meta-srv/src/service/admin/`. Both HTTP and legacy RPC admin
-entry points require authentication and the `metasrv.admin` permission action when a user
-provider is configured; retain the cross-entry-point rejection/state tests.
+API under `src/meta-srv/src/service/admin/`. When a user provider is configured,
+the HTTP admin routes require authentication and the `metasrv.admin` permission.
 
 ## When you change X, also touch Y
 
@@ -125,6 +135,9 @@ Helpers: `src/meta-srv/src/mocks.rs`, `src/meta-srv/src/test_util.rs`,
   leader change.
 - Region lease renewal timing and the supervisor's check interval must be
   coordinated, or a region can appear active on two datanodes.
+- Distributed rolling upgrades proceed `metasrv -> datanode -> frontend`: a
+  newer `metasrv` must remain compatible with older `datanode`s and `frontend`s
+  until they upgrade.
 
 ## Maintenance contract
 

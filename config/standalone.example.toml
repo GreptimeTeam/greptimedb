@@ -89,8 +89,6 @@ concurrent_query_limiter_timeout = "100ms"
 #+ query_weight = 2
 ## Relative write share while both query and write workloads are backlogged.
 #+ write_weight = 8
-## Number of polls between scheduler fairness samples. Must be greater than zero.
-#+ sample_every_polls = 16
 
 ## The HTTP server options.
 [http]
@@ -135,8 +133,6 @@ cert_path = ""
 ## Private key file path.
 ## @toml2docs:none-default
 key_path = ""
-## Certificate watching is not supported for HTTP, as with gRPC.
-watch = false
 
 ## The gRPC server options.
 [grpc]
@@ -325,6 +321,12 @@ trace_ingest_chunk_size = 512
 ## Whether to synthesize the `greptime_otel_resource_info` table from OTLP metric
 ## resource attributes, so metrics-only services reach the semantic graph.
 experimental_enable_resource_info = false
+## Whether to store exemplars received via OTLP metrics ingestion (HTTP and PostgreSQL COPY).
+## Exemplar persistence also requires metric-engine ingestion (`prom_store.with_metric_engine = true`).
+## OTel-Arrow gRPC currently ingests without metric-engine mode (`with_metric_engine = false`) and always drops exemplars.
+## When disabled, incoming exemplars are skipped and counted in `greptime_servers_exemplars_dropped_total{protocol="otlp"}`,
+## while previously stored exemplars remain queryable via `query_exemplars`.
+store_exemplars = false
 
 ## Prometheus remote storage options
 [prom_store]
@@ -338,6 +340,15 @@ with_metric_engine = true
 ## - lossy: allow invalid UTF-8 strings, replace invalid characters with REPLACEMENT_CHARACTER(U+FFFD).
 ## - unchecked: same as `lossy`. Kept for compatibility.
 prom_validation_mode = "strict"
+## Whether to store exemplars received via Prometheus Remote Write (v1 and v2, over HTTP and PostgreSQL COPY).
+## Exemplar persistence also requires metric-engine ingestion (`with_metric_engine = true`).
+## When disabled, Remote Write skips incoming exemplars without parsing their contents and
+## counts them in `greptime_servers_exemplars_dropped_total`.
+## Remote Write v2 HTTP success responses report the request's discarded exemplar count in
+## `X-Prometheus-Remote-Write-Exemplars-Written`, so Prometheus treats those exemplars
+## as acknowledged.
+## Previously stored exemplars remain queryable via `query_exemplars`.
+store_exemplars = false
 
 
 ## The WAL options.
@@ -588,8 +599,6 @@ max_running_procedures = 128
 ## query.experimental_native_promql option overrides it, in that order.
 ## Default: false
 #+ experimental_native_promql = false
-## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
-experimental_enable_factorized_join_agg = false
 
 ## Parallelism of the query engine.
 ## Default to 0, which means the number of CPU cores.
@@ -627,6 +636,22 @@ memory_pool_size = "50%"
 ## Ignored unless mode is "custom".
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
+
+# --- Experimental: slice aggregate cache ---
+## Cache partial aggregation states per time slice, so aggregations repeated
+## over sliding time windows, such as dashboards, scan only changed slices.
+## A per-request query.experimental_slice_agg_cache option overrides it.
+#+ experimental_slice_agg_cache = false
+## Memory capacity of the slice aggregate cache.
+## If not set, it's default to 1/16 of OS memory with a max limitation of 512MB.
+## @toml2docs:none-default="Auto"
+#+ experimental_slice_agg_cache_size = "512MB"
+## Slice width for every cached aggregation.
+## If not set, the width follows the window span: 5 minutes from 1 hour, 15 minutes from
+## 6 hours and 30 minutes from 3 days; windows shorter than 1 hour are not cached.
+## @toml2docs:none-default="Auto"
+#+ experimental_slice_agg_cache_slice_width = "15m"
+# --- End slice aggregate cache ---
 
 ## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
 ## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
@@ -824,22 +849,8 @@ manifest_checkpoint_distance = 10
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Build certified series indexes for Narthex regions.
-#+ experimental_enable_series_index = false
-
-## Fallback interval for series-index maintenance. Zero uses the default of five minutes.
-#+ experimental_series_index_maintenance_interval = "5m"
-
-## Minimum age of a sample SST before an automatic series-index build considers it.
-## Zero disables the age check.
-#+ experimental_series_index_grace_period = "5s"
-
-## Series-index window width (default: 5 days). Native series indexes persist the
-## width on first build.
-#+ experimental_series_index_bucket_width = "5days"
-
-## Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 1.
-#+ experimental_series_index_min_files = 1
+## Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
+#+ experimental_series_index_maintenance_interval = "30m"
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"
@@ -868,13 +879,6 @@ compress_manifest = false
 ## Options: "wait" (default, 10s), "wait(<duration>)", "fail"
 ## @toml2docs:none-default="wait"
 #+ experimental_compaction_on_exhausted = "wait"
-
-## Default per-output parallelism for input decoding and SST column encoding.
-## Each stage is bounded independently; this is not a global thread limit.
-## Values below 2 disable parallel decoding/encoding, but not the merge pipeline.
-## Tables can override it with 'compaction.experimental_output_parallelism' (positive integer).
-## @toml2docs:none-default="1"
-#+ experimental_compaction_output_parallelism = 1
 
 ## Interval to auto flush a region if it has not flushed yet.
 auto_flush_interval = "10m"
@@ -997,13 +1001,14 @@ schedule_compaction_after_edit = true
 ## Whether to enable flat format as the default SST format.
 default_flat_format = true
 
-## Answers eligible scalar COUNT queries from manifest row counts instead of scanning SST rows.
-## May read Parquet footers to prove uniqueness and the absence of deletes.
+## Answers eligible scalar COUNT queries from SST metadata by default.
+## May read Parquet footers to verify row counts. Non-append files also require
+## proof of uniqueness and the absence of deletes.
 ## The SST metadata cache (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
 ## `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
 ## Partial counts use captured source containers without a single-instant snapshot across partitions.
 ## Append-mode scans only use full metadata counts.
-experimental_metadata_aggr = false
+experimental_metadata_aggr = true
 
 ## The options for index in Mito engine.
 [region_engine.mito.index]
@@ -1244,25 +1249,20 @@ ttl = "90d"
 ## Default is true.
 enable_heap_profiling = true
 
-## The frontend-local cache of PromQL range-query chunks. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist.
+## The frontend-local cache of PromQL range-query results. It is disabled by default; enabling it does not change instant queries or expressions outside the window allowlist.
 [promql_rollup_cache]
 ## Whether range queries may be served from the cache.
 enable = false
-## The total memory budget for cached chunks and their annotations.
+## The total memory budget for the cached spans.
 ## Defaults to 1/128 of the host or pod memory limit, with a minimum of 32MiB and a maximum of 8GiB.
 ## Uses 32MiB if memory detection is unavailable.
 ## @toml2docs:none-default="Auto"
 #+ max_bytes = "256MiB"
-## The target chunk duration. It is global while the step belongs to the query, so planning
-## aligns it down to a whole number of the query's steps, floored at 20 steps: any step is
-## cacheable, the chunk of one step is one fixed length, and a coarse step is never cut into
-## one-point chunks.
-chunk = "5m"
 ## Output points this close to wall-clock now may still be receiving data, so they are executed directly and never cached.
 ## Default is `5m`: the cutoff is wall-clock relative, so points at or after `now - 5m` are read from storage directly, wherever the query window ends.
 tail = "5m"
-## How long a cached chunk is served, counted from the read that produced it. Nothing probes
-## the source, so this age is the cache's whole freshness rule: a write reaches a served chunk
+## How long a cached span is served, counted from the read that produced it. Nothing probes
+## the source, so this age is the cache's whole freshness rule: a write reaches a served span
 ## within it, and a late write can stay invisible for that long.
-## Default is `30m`, which bounds how long a cached chunk is served, and therefore how stale a served answer may be.
+## Default is `30m`, which bounds how long a cached span is served, and therefore how stale a served answer may be.
 ttl = "30m"

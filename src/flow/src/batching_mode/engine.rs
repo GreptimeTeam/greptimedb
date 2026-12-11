@@ -49,7 +49,7 @@ use tokio::sync::{RwLock, oneshot};
 use crate::batching_mode::BatchingModeOptions;
 use crate::batching_mode::eval_schedule::EvalSchedule;
 use crate::batching_mode::frontend_client::FrontendClient;
-use crate::batching_mode::state::DirtyTimeWindows;
+use crate::batching_mode::state::{DRAIN_ALL_WINDOWS, DirtyTimeWindows};
 use crate::batching_mode::task::{BatchingTask, TaskArgs};
 use crate::batching_mode::time_window::{TimeWindowExpr, find_time_window_expr};
 use crate::batching_mode::utils::sql_to_df_plan;
@@ -270,17 +270,11 @@ impl BatchingEngine {
                             is_dirty = true;
                             continue;
                         };
-                        for timestamp in timestamps {
-                            let align_start = expr
-                                .eval(common_time::Timestamp::new(*timestamp, *unit))?
-                                .0
-                                .context(UnexpectedSnafu {
-                                    reason: format!(
-                                        "Failed to align dirty timestamp {timestamp}: missing window lower bound"
-                                    ),
-                                })?;
-                            all_dirty_windows.insert(align_start);
-                        }
+                        let timestamps = timestamps
+                            .iter()
+                            .map(|timestamp| common_time::Timestamp::new(*timestamp, *unit))
+                            .collect::<Vec<_>>();
+                        all_dirty_windows.extend(expr.eval_lower_bounds(&timestamps)?);
                         for time_range in time_ranges {
                             if time_range.end_exclusive <= time_range.start_inclusive {
                                 warn!(
@@ -1038,25 +1032,11 @@ impl BatchingEngine {
         let task = self.runtime.read().await.tasks.get(&flow_id).cloned();
         let task = task.with_context(|| FlowNotFoundSnafu { id: flow_id })?;
 
-        let time_window_size = task
-            .config
-            .time_window_expr
-            .as_ref()
-            .and_then(|expr| *expr.time_window_size());
-
-        let cur_dirty_window_cnt = time_window_size.map(|time_window_size| {
-            task.state
-                .read()
-                .unwrap()
-                .dirty_time_windows
-                .effective_count(&time_window_size)
-        });
-
         let res = task
             .execute_once_serialized(
                 &self.query_engine,
                 &self.frontend_client,
-                cur_dirty_window_cnt,
+                Some(DRAIN_ALL_WINDOWS),
             )
             .await?;
 

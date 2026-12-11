@@ -151,13 +151,14 @@ impl PostgresServer {
 
     /// Wires the Prometheus Remote Write ingestion used by table-less
     /// `COPY FROM STDIN WITH (FORMAT promwrite)` — the same handler,
-    /// metric-engine flag, validation mode and optional shared logical-table
-    /// batcher the HTTP endpoint's state carries.
+    /// metric-engine flag, exemplar-storage flag, validation mode and optional
+    /// shared logical-table batcher the HTTP endpoint's state carries.
     pub fn with_prom_remote_write(
         mut self,
         handler: PromStoreProtocolHandlerRef,
         pipeline_handler: Option<PipelineHandlerRef>,
         with_metric_engine: bool,
+        store_exemplars: bool,
         validation_mode: PromValidationMode,
         pending_rows_batcher: Option<Arc<LogicalTablePendingRowsBatcher>>,
     ) -> Self {
@@ -165,6 +166,7 @@ impl PostgresServer {
             prom_store_handler: handler,
             pipeline_handler,
             prom_store_with_metric_engine: with_metric_engine,
+            store_exemplars,
             prom_validation_mode: validation_mode,
             pending_rows_batcher,
             // Placeholder; `accept` injects the server's shared limiter

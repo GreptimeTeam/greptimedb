@@ -20,10 +20,12 @@ use async_trait::async_trait;
 use common_telemetry::{info, warn};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use snafu::ResultExt;
 
 use crate::data::export_v2::manifest::{ChunkMeta, ChunkStatus};
 use crate::data::import_v2::error::{
-    Error, ImportStateDdlIncompleteSnafu, ImportStateMismatchSnafu, Result,
+    Error, ImportStateDdlIncompleteSnafu, ImportStateIoSnafu, ImportStateMismatchSnafu,
+    LegacyCheckpointSnafu, Result,
 };
 use crate::data::import_v2::state::{
     ImportState, ImportStateLockGuard, ImportTaskKey, ImportTaskStatus, canonical_schema_selection,
@@ -45,6 +47,9 @@ pub(crate) struct ImportResumeConfig {
     pub(crate) catalog: String,
     pub(crate) schemas: Vec<String>,
     pub(crate) state_path: PathBuf,
+    /// Default checkpoint path the folding CLI derived, set only for
+    /// default-path imports and only when it differs from `state_path`.
+    pub(crate) legacy_state_path: Option<PathBuf>,
     pub(crate) tasks: Vec<ImportTaskKey>,
     /// Number of data tasks to run concurrently. `1` preserves serial behavior.
     pub(crate) task_parallelism: usize,
@@ -54,6 +59,9 @@ pub(crate) struct ImportResumeSession {
     config: ImportResumeConfig,
     state: ImportState,
     lock: ImportStateLockGuard,
+    /// Held so a concurrent old CLI cannot start on the legacy default path
+    /// while this restore runs. The legacy checkpoint itself is never adopted.
+    _legacy_lock: Option<ImportStateLockGuard>,
 }
 
 impl ImportResumeSession {
@@ -102,6 +110,17 @@ pub(crate) async fn prepare_import_resume(
     // status lookups use linear `find()` and only ever see the first match.
     validate_config_tasks(&config)?;
 
+    // Refuse a legacy checkpoint before creating fresh state or executing any
+    // DDL/COPY. Its identity folds the schema selection, so a restore that is
+    // interrupted under the old CLI is not found under the exact path and would
+    // otherwise restart and re-copy already-committed chunks. This format
+    // carries no table identity, so a folded match can never be adopted - the
+    // checkpoint must be finished by the CLI that wrote it.
+    let legacy_lock = match &config.legacy_state_path {
+        Some(path) => Some(acquire_legacy_checkpoint(path)?),
+        None => None,
+    };
+
     let lock = try_acquire_import_state_lock(&config.state_path)?;
     let state = match load_import_state(&config.state_path).await? {
         Some(loaded) => {
@@ -130,7 +149,24 @@ pub(crate) async fn prepare_import_resume(
         config,
         state,
         lock,
+        _legacy_lock: legacy_lock,
     })
+}
+
+/// Takes the legacy checkpoint's lock and refuses to continue if anything is
+/// there, including when both the exact and the legacy file exist: one is not
+/// picked over the other. The lock is taken first so a concurrent old-CLI
+/// restore surfaces as lock contention instead of a missing file, and any I/O
+/// error except not-found is surfaced rather than read as "fresh".
+fn acquire_legacy_checkpoint(path: &Path) -> Result<ImportStateLockGuard> {
+    let lock = try_acquire_import_state_lock(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => LegacyCheckpointSnafu.fail(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(lock),
+        Err(source) => Err(source).context(ImportStateIoSnafu {
+            path: path.display().to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +193,7 @@ where
         config,
         mut state,
         lock,
+        ..
     } = session;
 
     // The state machine requires DDL to be explicitly marked completed before
@@ -624,6 +661,7 @@ mod tests {
             catalog: "greptime".to_string(),
             schemas: vec!["public".to_string(), "analytics".to_string()],
             state_path: path,
+            legacy_state_path: None,
             tasks,
             task_parallelism,
         }

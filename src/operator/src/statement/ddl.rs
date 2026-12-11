@@ -32,8 +32,8 @@ use catalog::CatalogManagerRef;
 use chrono::Utc;
 use common_base::regex_pattern::NAME_PATTERN_REG;
 use common_catalog::consts::{
-    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, is_ddl_reserved_table, is_readonly_schema,
-    is_readonly_table,
+    DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, is_ddl_reserved_table,
+    is_readonly_schema, is_readonly_table,
 };
 use common_catalog::{format_full_flow_name, format_full_table_name};
 use common_error::ext::BoxedError;
@@ -101,7 +101,7 @@ use sqlparser::ast::{
 use store_api::metric_engine_consts::{
     LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::TTL_KEY;
+use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
@@ -117,12 +117,13 @@ use crate::error::{
     self, AlterExprToRequestSnafu, BuildDfLogicalPlanSnafu, CatalogSnafu, ColumnDataTypeSnafu,
     ColumnNotFoundSnafu, ConvertSchemaSnafu, CreateLogicalTablesSnafu,
     DeserializePartitionExprSnafu, EmptyDdlExprSnafu, ExternalSnafu, ExtractTableNamesSnafu,
-    FlowNotFoundSnafu, InvalidPartitionRuleSnafu, InvalidPartitionSnafu, InvalidSqlSnafu,
-    InvalidTableNameSnafu, InvalidViewNameSnafu, InvalidViewStmtSnafu, NotSupportedSnafu,
-    PartitionExprToPbSnafu, Result, RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu,
-    SchemaNotFoundSnafu, SchemaReadOnlySnafu, SerializePartitionExprSnafu, SubstraitCodecSnafu,
-    TableAlreadyExistsSnafu, TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu,
-    TableReadOnlySnafu, UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
+    FlowNotFoundSnafu, InvalidPartitionColumnsSnafu, InvalidPartitionRuleSnafu,
+    InvalidPartitionSnafu, InvalidSqlSnafu, InvalidTableNameSnafu, InvalidViewNameSnafu,
+    InvalidViewStmtSnafu, NotSupportedSnafu, PartitionExprToPbSnafu, Result,
+    RetentionTtlOnLogicalTableSnafu, SchemaInUseSnafu, SchemaNotFoundSnafu, SchemaReadOnlySnafu,
+    SerializePartitionExprSnafu, SubstraitCodecSnafu, TableAlreadyExistsSnafu,
+    TableDdlReservedSnafu, TableMetadataManagerSnafu, TableNotFoundSnafu, TableReadOnlySnafu,
+    UnrecognizedTableOptionSnafu, ViewAlreadyExistsSnafu,
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
@@ -497,7 +498,7 @@ impl StatementExecutor {
             create_table_stmt(&table_ref.table_info(), schema_options, quote_style)
                 .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
-        create_stmt.if_not_exists = false;
+        create_stmt.if_not_exists = stmt.if_not_exists;
 
         let table_info = table_ref.table_info();
         let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?.and_then(
@@ -664,6 +665,7 @@ impl StatementExecutor {
         );
 
         let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
+        validate_new_table_partition_columns(create_table, &partition_cols)?;
         let mut table_info = create_table_info(create_table, partition_cols)?;
 
         let resp = self
@@ -712,8 +714,8 @@ impl StatementExecutor {
 
         // Retention is enforced on the physical table only. Drop it from logical
         // creates (ingest hints, DDL exported by older versions), but keep
-        // `ttl=instant`: the inserter reads it from the logical table to forward
-        // rows to flows without persisting them.
+        // `ttl=instant`: the inserter reads it from the logical table so an
+        // instant write is discarded instead of persisted.
         let create_table_exprs = create_table_exprs
             .iter()
             .cloned()
@@ -1935,12 +1937,16 @@ impl StatementExecutor {
             }
         };
 
-        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
-        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
+        // The deduplication key is fixed by the existing schema, so a repartition must not
+        // introduce a rule that `CREATE TABLE` would refuse.
         let target_partition_column_names = target_partition_columns
             .iter()
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
+        validate_table_partition_columns(&table_info, &target_partition_column_names)?;
+
+        let from_column_name_and_type = column_name_and_type(&existing_partition_columns);
+        let target_column_name_and_type = column_name_and_type(&target_partition_columns);
         let timezone = query_context.timezone();
         // Convert SQL Exprs to PartitionExprs.
         let from_partition_exprs = match &request.source {
@@ -2579,6 +2585,104 @@ impl StatementExecutor {
     }
 }
 
+/// Rejects partition columns the engine's deduplication cannot see across.
+///
+/// A deduplicating engine keys a row by its primary keys plus its time index, and
+/// deduplicates inside one region. If a partition expression reads a column outside
+/// that key, two rows sharing the same key can hash/range into different regions and
+/// both survive. Append-only tables keep duplicates by design, so they are free to
+/// partition on any column.
+fn validate_partition_columns_in_dedup_key(
+    table: &str,
+    dedup_columns: &HashSet<&str>,
+    partition_cols: &[String],
+) -> Result<()> {
+    ensure!(
+        partition_cols
+            .iter()
+            .all(|col| dedup_columns.contains(col.as_str())),
+        InvalidPartitionColumnsSnafu {
+            table,
+            reason: "partition column must belong to primary keys or be the time index, \
+                     unless the table is append-only (append_mode = 'true')",
+        }
+    );
+    Ok(())
+}
+
+/// CREATE-side entry: validates the partition columns of a table that does not exist yet.
+fn validate_new_table_partition_columns(
+    create_table: &CreateTableExpr,
+    partition_cols: &[String],
+) -> Result<()> {
+    if keeps_duplicate_rows(
+        &create_table.engine,
+        create_table
+            .table_options
+            .get(APPEND_MODE_KEY)
+            .map(String::as_str),
+    ) {
+        return Ok(());
+    }
+
+    let mut dedup_columns: HashSet<&str> = create_table
+        .primary_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    dedup_columns.insert(create_table.time_index.as_str());
+    validate_partition_columns_in_dedup_key(
+        &create_table.table_name,
+        &dedup_columns,
+        partition_cols,
+    )
+}
+
+/// ALTER-side entry: validates the target partition columns of an existing table.
+///
+/// Repartitioning must not build a rule that `CREATE TABLE` refuses. Only the target
+/// columns are checked, so a table created before this rule can still be moved back to
+/// a rule the deduplication key covers.
+fn validate_table_partition_columns(
+    table_info: &TableInfo,
+    partition_cols: &[String],
+) -> Result<()> {
+    let meta = &table_info.meta;
+    let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
+    if keeps_duplicate_rows(&meta.engine, append_mode.map(String::as_str)) {
+        return Ok(());
+    }
+
+    let schema = &meta.schema;
+    let column_schemas = schema.column_schemas();
+    let mut dedup_columns: HashSet<&str> = meta
+        .primary_key_indices
+        .iter()
+        .map(|&index| column_schemas[index].name.as_str())
+        .collect();
+    if let Some(time_index) = schema.timestamp_column() {
+        dedup_columns.insert(time_index.name.as_str());
+    }
+    // Metric physical tables (and sparse-encoded regions) carry the series identity in
+    // reserved columns. They belong to the deduplication key, but the table metadata does
+    // not list them in `primary_key_indices`.
+    if meta.column_ids.len() == column_schemas.len() {
+        for (index, column_id) in meta.column_ids.iter().enumerate() {
+            if *column_id == store_api::storage::consts::ReservedColumnId::table_id()
+                || *column_id == store_api::storage::consts::ReservedColumnId::tsid()
+            {
+                dedup_columns.insert(column_schemas[index].name.as_str());
+            }
+        }
+    }
+    validate_partition_columns_in_dedup_key(&table_info.name, &dedup_columns, partition_cols)
+}
+
+/// Returns whether the table keeps duplicate rows instead of deduplicating them.
+fn keeps_duplicate_rows(engine: &str, append_mode: Option<&str>) -> bool {
+    engine == FILE_ENGINE || append_mode.is_some_and(|mode| mode == "true")
+}
+
 /// Parse partition statement [Partitions] into [PartitionExpr] and partition columns.
 pub fn parse_partitions(
     create_table: &CreateTableExpr,
@@ -2857,7 +2961,7 @@ fn validate_and_normalize_annotations(
             err_msg: e.to_string(),
         }
         .build(),
-        e @ (CheckError::NotSingleColumn
+        e @ (CheckError::InvalidColumnList
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
@@ -4034,6 +4138,90 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
     }
 
     #[test]
+    fn test_validate_new_table_partition_columns() {
+        let create_table = CreateTableExpr {
+            table_name: "my_table".to_string(),
+            time_index: "ts".to_string(),
+            primary_keys: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["b".to_string(), "a".to_string()],
+            vec!["ts".to_string()],
+        ] {
+            validate_new_table_partition_columns(&create_table, &partition_columns).unwrap();
+        }
+
+        let err =
+            validate_new_table_partition_columns(&create_table, &["c".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns for table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // Append-only tables keep duplicates, so any column may partition them.
+        let mut append_only = create_table.clone();
+        append_only
+            .table_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        assert!(keeps_duplicate_rows(
+            &append_only.engine,
+            append_only
+                .table_options
+                .get(APPEND_MODE_KEY)
+                .map(String::as_str)
+        ));
+        validate_new_table_partition_columns(&append_only, &["c".to_string()]).unwrap();
+
+        // The file engine never deduplicates rows.
+        let mut file_engine = create_table.clone();
+        file_engine.engine = FILE_ENGINE.to_string();
+        assert!(keeps_duplicate_rows(&file_engine.engine, None));
+        validate_new_table_partition_columns(&file_engine, &["c".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn test_validate_table_partition_columns() {
+        use crate::test_util::new_test_table_info;
+
+        let table_info = new_test_table_info(1024, "my_table", [1].into_iter());
+        for partition_columns in [
+            vec![],
+            vec!["a".to_string()],
+            vec!["ts".to_string()],
+            vec!["a".to_string(), "ts".to_string()],
+        ] {
+            validate_table_partition_columns(&table_info, &partition_columns).unwrap();
+        }
+
+        let err = validate_table_partition_columns(&table_info, &["b".to_string()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid partition columns for table 'my_table', reason: partition column \
+             must belong to primary keys or be the time index, unless the table is append-only \
+             (append_mode = 'true')",
+        );
+
+        // A table that keeps duplicate rows may partition on any column.
+        let mut append_only = new_test_table_info(1025, "my_table", [1].into_iter());
+        append_only
+            .meta
+            .options
+            .extra_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        validate_table_partition_columns(&append_only, &["b".to_string()]).unwrap();
+
+        let mut file_engine = new_test_table_info(1026, "my_table", [1].into_iter());
+        file_engine.meta.engine = FILE_ENGINE.to_string();
+        validate_table_partition_columns(&file_engine, &["b".to_string()]).unwrap();
+    }
+
+    #[test]
     fn test_create_table_with_repartition_partition_num_hint() {
         let key = table::requests::REPARTITION_PARTITION_NUM_HINT_KEY;
         for (value, expected) in [
@@ -4084,6 +4272,37 @@ WITH ('repartition.column.hint' = ' host ')",
                 .extra_options
                 .get(REPARTITION_COLUMN_HINT_KEY),
             Some(&"host".to_string())
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn test_create_table_info_rejects_sketch_window_on_logical_table() {
+        let key = table::requests::SketchWindow::KEY;
+        let mut expr = create_expr_from_sql(
+            "CREATE TABLE metrics (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric",
+        );
+        expr.table_options
+            .insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical".into());
+        create_table_info(&expr, vec![]).unwrap();
+
+        expr.table_options.insert(key.into(), "10m".into());
+        let err = create_table_info(&expr, vec![]).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::UnrecognizedTableOption {
+                source: table::error::Error::PhysicalTableOption { key: rejected, .. },
+                ..
+            } if rejected == key
+        ));
+
+        expr.table_options.remove(LOGICAL_TABLE_METADATA_KEY);
+        expr.table_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options.get(key).map(String::as_str),
+            Some("10m")
         );
     }
 
@@ -4206,7 +4425,7 @@ WITH ('repartition.column.hint' = '')",
         let err = create_table_info(&expr, vec![]).unwrap_err();
         assert!(
             err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+                .contains("expects distinct, non-empty column names")
         );
     }
 
@@ -4221,13 +4440,13 @@ CREATE TABLE metrics (
   cpu DOUBLE,
   PRIMARY KEY(host)
 )
-WITH ('repartition.column.hint' = 'host,region_id')",
+WITH ('repartition.column.hint' = ' region_id, host ')",
         );
 
-        let err = create_table_info(&expr, vec![]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options[REPARTITION_COLUMN_HINT_KEY],
+            "region_id,host"
         );
     }
 

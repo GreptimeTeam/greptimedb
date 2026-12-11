@@ -48,7 +48,22 @@ use crate::read::{ScannerMetrics, scan_util};
 /// Scans a region without providing any output ordering guarantee.
 ///
 /// Only an append only table should use this scanner.
+///
+/// Batches from different sources in one scan don't share a schema. Memtable batches
+/// keep the full flat layout, ending with the time index, `__primary_key`,
+/// `__sequence`, and `__op_type`. With [ScanInput::skip_fixed_columns] set, SST batches
+/// of flat files with dense primary keys that need no schema compatibility hold only
+/// the projected columns; other SST batches keep the full layout, and
+/// `FlatReadFormat::has_fixed_columns` tells which. The projected columns keep their
+/// positions in both, and
+/// [FlatProjectionMapper](crate::read::flat_projection::FlatProjectionMapper) gives every
+/// batch the same output schema, so stages before it must not read the trailing columns
+/// by position. `MitoEngine::scan_batch` keeps the full layout through
+/// `ScanRegion::keep_fixed_columns`.
 pub struct UnorderedScan {
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -72,6 +87,7 @@ impl UnorderedScan {
         let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
@@ -329,7 +345,7 @@ impl RegionScanner for UnorderedScan {
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.properties.prepare(request);
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         Ok(())
     }
@@ -352,6 +368,16 @@ impl RegionScanner for UnorderedScan {
             .predicate_group()
             .predicate_without_region();
         predicate.is_some()
+    }
+
+    fn time_range_fingerprints(
+        &self,
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<store_api::region_engine::TimeRangeRows> {
+        if self.ranges_narrowed {
+            return vec![store_api::region_engine::TimeRangeRows::Unknown; ranges.len()];
+        }
+        self.stream_ctx.time_range_fingerprints(ranges)
     }
 
     fn add_dyn_filter_to_predicate(

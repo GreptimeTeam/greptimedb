@@ -405,6 +405,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to remove directory {path}"))]
+    RemoveDir {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to run object storage probe for provider '{name}' at step '{step}'"))]
     ObjectStoreProbe {
         name: String,
@@ -419,6 +428,13 @@ pub enum Error {
     ObjectStoreProbeTimeout {
         name: String,
         timeout: Duration,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Sketch reader is unavailable for region {region_id}"))]
+    SketchReaderUnavailable {
+        region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
     },
@@ -475,7 +491,9 @@ impl ErrorExt for Error {
 
             OpenLogStore { source, .. } => source.status_code(),
             MetaClientInit { source, .. } => source.status_code(),
-            UnsupportedOutput { .. } | NotYetImplemented { .. } => StatusCode::Unsupported,
+            UnsupportedOutput { .. }
+            | NotYetImplemented { .. }
+            | SketchReaderUnavailable { .. } => StatusCode::Unsupported,
             HandleRegionRequest { source, .. }
             | GetRegionMetadata { source, .. }
             | HandleBatchOpenRequest { source, .. }
@@ -493,7 +511,7 @@ impl ErrorExt for Error {
             SerializeJson { .. } => StatusCode::Internal,
 
             ObjectStore { source, .. } => source.status_code(),
-            ObjectStoreProbe { .. } | ObjectStoreProbeTimeout { .. } => {
+            ObjectStoreProbe { .. } | ObjectStoreProbeTimeout { .. } | RemoveDir { .. } => {
                 StatusCode::StorageUnavailable
             }
         }
@@ -535,7 +553,7 @@ impl ErrorExt for Error {
             BuildMetricEngine { source, .. } => source.retry_hint(),
             ListStorageSsts { source, .. } => source.retry_hint(),
             ObjectStore { source, .. } => source.retry_hint(),
-            ObjectStoreProbe { error, .. } => {
+            ObjectStoreProbe { error, .. } | RemoveDir { error, .. } => {
                 object_store::error::retry_hint_from_opendal_error(error)
             }
             _ => RetryHint::NonRetryable,

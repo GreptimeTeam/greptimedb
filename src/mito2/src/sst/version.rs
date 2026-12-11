@@ -37,13 +37,35 @@ pub(crate) struct SstVersion {
 pub(crate) type SstVersionRef = Arc<SstVersion>;
 
 /// Statistics for files visible in an SST version.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SstStatistics {
     pub(crate) num_rows: u64,
     pub(crate) num_files: u64,
     pub(crate) sst_size: u64,
     pub(crate) index_size: u64,
     pub(crate) time_range: Option<FileTimeRange>,
+}
+
+impl SstStatistics {
+    pub(crate) fn add_file(&mut self, region_id: RegionId, meta: &FileMeta) {
+        let (start, end) = meta.time_range;
+        self.time_range = Some(match self.time_range {
+            Some((min, max)) => (min.min(start), max.max(end)),
+            None => (start, end),
+        });
+        if meta.region_id == region_id {
+            self.num_files += 1;
+            self.num_rows += meta.num_rows;
+            self.sst_size += meta.file_size;
+            self.index_size += meta.index_file_size;
+        }
+    }
+
+    pub(crate) fn add_series_index(&mut self, region_id: RegionId, meta: &FileMeta) {
+        if meta.region_id == region_id {
+            self.index_size += meta.file_size;
+        }
+    }
 }
 
 impl SstVersion {
@@ -70,6 +92,15 @@ impl SstVersion {
             let file = file.into();
             indexes
                 .entry(file.file_id)
+                .and_modify(|current| {
+                    if current.file_id() != file.file_id() {
+                        // Reimport can move the UUID to another physical owner. Existing
+                        // readers keep their old handle and its lifetime.
+                        *current = FileHandle::new(file.clone(), purger.clone());
+                    } else if current.meta_ref() != file.as_ref() {
+                        *current = current.with_updated_index(file.clone());
+                    }
+                })
                 .or_insert_with(|| FileHandle::new(file, purger.clone()));
         }
     }
@@ -167,6 +198,7 @@ impl SstVersion {
                             let meta = FileMeta {
                                 available_indexes: current.available_indexes.clone(),
                                 indexes: current.indexes.clone(),
+                                json_path_index_skips: current.json_path_index_skips.clone(),
                                 index_file_size: current.index_file_size,
                                 index_version: current.index_version,
                                 ..file.as_ref().clone()
@@ -216,23 +248,11 @@ impl SstVersion {
         let mut stats = SstStatistics::default();
         for handle in self.levels.iter().flat_map(LevelMeta::files) {
             let meta = handle.meta_ref();
-            let (start, end) = meta.time_range;
-            stats.time_range = Some(match stats.time_range {
-                Some((min, max)) => (min.min(start), max.max(end)),
-                None => (start, end),
-            });
-            if meta.region_id == region_id {
-                stats.num_files += 1;
-                stats.num_rows += meta.num_rows;
-                stats.sst_size += meta.file_size;
-                stats.index_size += meta.index_file_size;
-            }
+            stats.add_file(region_id, meta);
         }
         for handle in self.series_indexes.values() {
             let meta = handle.meta_ref();
-            if meta.region_id == region_id {
-                stats.index_size += meta.file_size;
-            }
+            stats.add_series_index(region_id, meta);
         }
         stats
     }
@@ -264,17 +284,7 @@ impl LevelMeta {
     pub fn get_expired_files(&self, now: &Timestamp, ttl: &TimeToLive) -> Vec<FileHandle> {
         self.files
             .values()
-            .filter(|v| {
-                let (_, end) = v.time_range();
-
-                match ttl.is_expired(&end, now) {
-                    Ok(expired) => expired,
-                    Err(e) => {
-                        common_telemetry::error!(e; "Failed to calculate region TTL expire time");
-                        false
-                    }
-                }
-            })
+            .filter(|file| file.is_expired(now, ttl))
             .cloned()
             .collect()
     }

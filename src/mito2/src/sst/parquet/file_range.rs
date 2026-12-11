@@ -30,7 +30,7 @@ use datatypes::schema::Schema;
 use mito_codec::row_converter::PrimaryKeyCodec;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::file::metadata::ParquetMetaData;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{ColumnId, TimeSeriesRowSelector};
@@ -549,8 +549,7 @@ impl RangeBase {
                     mask = mask.bitand(&result);
                 }
             } else if filter_ctx.semantic_type() == SemanticType::Timestamp {
-                let time_index_pos = time_index_column_index(input.num_columns());
-                let column = &input.columns()[time_index_pos];
+                let column = self.batch_time_index(input)?;
                 let result = filter.evaluate_array(column).context(RecordBatchSnafu)?;
                 mask = mask.bitand(&result);
             }
@@ -558,6 +557,29 @@ impl RangeBase {
         }
 
         Ok(Some(mask))
+    }
+
+    /// Returns the time index column of `input`, which must end with the fixed columns.
+    fn batch_time_index<'a>(&self, input: &'a RecordBatch) -> Result<&'a ArrayRef> {
+        self.ensure_fixed_columns()?;
+        Ok(input.column(time_index_column_index(input.num_columns())))
+    }
+
+    /// Decodes the primary keys of `input`, which must end with the fixed columns.
+    fn decode_batch_primary_keys(&self, input: &RecordBatch) -> Result<DecodedPrimaryKeys> {
+        self.ensure_fixed_columns()?;
+        decode_primary_keys(self.codec.as_ref(), input)
+    }
+
+    /// Fails instead of reading a projected column as a fixed one.
+    fn ensure_fixed_columns(&self) -> Result<()> {
+        ensure!(
+            self.read_format.has_fixed_columns(),
+            UnexpectedSnafu {
+                reason: "batch without the time index and internal columns has no column outside the projection",
+            }
+        );
+        Ok(())
     }
 
     /// Materializes missing sparse tags together, preserving the single-column fast path.
@@ -592,7 +614,7 @@ impl RangeBase {
             Some(decoded) => decoded,
             None => state
                 .decoded_pks
-                .insert(decode_primary_keys(self.codec.as_ref(), input)?),
+                .insert(self.decode_batch_primary_keys(input)?),
         };
         if let [(column_id, column_type)] = columns.as_slice() {
             let array = decoded.get_tag_column(*column_id, None, column_type)?;
@@ -626,7 +648,7 @@ impl RangeBase {
         }
 
         if tag_decode_state.decoded_pks.is_none() {
-            tag_decode_state.decoded_pks = Some(decode_primary_keys(self.codec.as_ref(), input)?);
+            tag_decode_state.decoded_pks = Some(self.decode_batch_primary_keys(input)?);
         }
 
         let pk_index = if self.codec.encoding() == PrimaryKeyEncoding::Sparse {
@@ -719,8 +741,7 @@ impl RangeBase {
             }
 
             if metadata.time_index_column().column_id == column_id {
-                let time_index_pos = time_index_column_index(input.num_columns());
-                columns.push(input.column(time_index_pos).clone());
+                columns.push(self.batch_time_index(input)?.clone());
                 continue;
             }
 

@@ -211,23 +211,26 @@ ttl = "1h"
 
 Every field is optional and only the ones a case sets are rendered, so the
 frontend owns every default. Values are the strings the frontend parses itself:
-`max_bytes` is a `ReadableSize` (`256MB`), and `chunk`, `tail`, and `ttl` are
-`humantime` durations (`5m`, `0s`, `1h`). Rendering the table enables the cache;
-the base render writes no table at all, which leaves the frontend default
-(disabled). `query_regression_runner render-remote-config --target base|candidate`
-picks the side and defaults to `base`.
+`max_bytes` is a `ReadableSize` (`256MB`), and `tail` and `ttl` are `humantime`
+durations (`0s`, `1h`). Rendering the table enables the cache; the base render
+writes no table at all, which leaves the frontend default (disabled).
+`query_regression_runner render-remote-config --target base|candidate` picks the
+side and defaults to `base`.
 
 The cache serves only PromQL range queries whose expression is in the
-`selector`/`rate`/`sum` allowlist (`src/query/src/promql/window.rs`) and whose
-points are all older than `now - tail`. `chunk` is a target rather than the length
-used: planning aligns it down to a whole number of the step and floors it at 20
-steps. The cache is read-through and bounded by `ttl` alone — nothing probes the
-source — so a case that wants warm measured iterations writes historical data,
-keeps the measured range out of the tail, and lets the first `warmup` repetition
-fill. A bare top-level selector is in the allowlist but bypasses the cache
-(`windowed_expr_is_bare_selector`), and so is any query that does not go through
-`kind = "prom_http"`: that endpoint marks the output unordered, which is the path
-the cache serves.
+`selector`/`rate`/`sum` allowlist (`src/query/src/promql/window.rs`). An entry is
+the contiguous span one request shape has already read, and a later request for
+the same shape reuses the contiguous historical prefix of that span: it reads
+only the rest of its range, plus the live tail once. Points within `tail` of now
+are never cached — they may still be receiving data — so planning caches
+`[first requested point, first point at or after now - tail)` and sends every
+point from the cutoff on to storage on each request. The cache is read-through
+and bounded by `ttl` alone — nothing probes the source — so a case that wants
+warm measured iterations writes historical data, keeps the measured range out of
+the tail, and lets the first `warmup` repetition fill. A bare top-level selector
+is in the allowlist but bypasses the cache (`windowed_expr_is_bare_selector`),
+and so is any query that does not go through `kind = "prom_http"`: that endpoint
+marks the output unordered, which is the path the cache serves.
 
 Large manual remote-write cases can set `sample_chunk_size` to split ingestion by
 time. For each chunk, `prepare-remote` invokes `query_perf_fixture prom-remote-write` with the

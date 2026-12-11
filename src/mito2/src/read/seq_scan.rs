@@ -75,6 +75,9 @@ pub struct SeqScan {
     narthex_preparation: Option<Arc<crate::read::series_scan::prepared::Preparation>>,
     /// Exact and residual sources prepared for a scalar COUNT, if any.
     statistics_split: Option<StatisticsSplitPlan>,
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -109,6 +112,7 @@ impl SeqScan {
                 .requires_narthex_preparation()
                 .then(|| Arc::new(crate::read::series_scan::prepared::Preparation::default())),
             statistics_split,
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
@@ -715,11 +719,10 @@ impl RegionScanner for SeqScan {
         if let Some(preparation) = &mut self.narthex_preparation {
             *preparation = Arc::new(crate::read::series_scan::prepared::Preparation::default());
         }
-        if self.statistics_split.is_some() && !request.preserves_ranges(&self.properties.partitions)
-        {
+        if !self.properties.prepare(request) {
             self.statistics_split = None;
+            self.ranges_narrowed = true;
         }
-        self.properties.prepare(request);
 
         self.check_scan_limit().map_err(BoxedError::new)?;
 
@@ -733,6 +736,16 @@ impl RegionScanner for SeqScan {
             .predicate_group()
             .predicate_without_region();
         predicate.is_some()
+    }
+
+    fn time_range_fingerprints(
+        &self,
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<store_api::region_engine::TimeRangeRows> {
+        if self.ranges_narrowed {
+            return vec![store_api::region_engine::TimeRangeRows::Unknown; ranges.len()];
+        }
+        self.stream_ctx.time_range_fingerprints(ranges)
     }
 
     fn add_dyn_filter_to_predicate(

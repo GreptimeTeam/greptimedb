@@ -25,7 +25,7 @@ use api::v1::{
     ColumnDataType, ColumnDef, ColumnSchema, Row, RowInsertRequest, Rows, SemanticType, Value,
 };
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::prelude::{greptime_timestamp, greptime_value};
+use common_query::prelude::{greptime_native_histogram, greptime_timestamp, greptime_value};
 use common_time::timestamp::TimeUnit;
 use datatypes::schema::ColumnSchema as DataColumn;
 use session::context::QueryContextRef;
@@ -37,8 +37,8 @@ use table::TableRef;
 
 use crate::error::{self, InvalidInsertRequestSnafu, Result};
 use crate::insert::{
-    AutoCreateTableType, Inserter, convert_rows_time_unit, convert_timestamp_value_data,
-    request_is_native_histogram, table_is_native_histogram, table_time_index_unit,
+    AutoCreateTableType, Inserter, accommodate_existing_table_schema, convert_rows_time_unit,
+    convert_timestamp_value_data, table_time_index_unit,
 };
 use crate::req_convert::insert::{ImpureDefaultFiller, value_matches_type};
 
@@ -132,20 +132,17 @@ impl Inserter {
             })?;
             let input_columns = rows.schema.len();
             let source_timestamp = timestamp_column(&rows.schema);
-            let request = &mut RowInsertRequest {
-                table_name: source.table_name.clone(),
-                rows: Some(Rows {
-                    schema: std::mem::take(&mut rows.schema),
-                    rows: Vec::new(),
-                }),
+            let mut planning_rows = Rows {
+                schema: std::mem::take(&mut rows.schema),
+                rows: Vec::new(),
             };
             let auto_create = disabled.is_none()
                 || Self::is_auto_create_exempt_private_table(
                     &ctx.current_schema(),
-                    &request.table_name,
+                    &source.table_name,
                 );
-            let target = tables[&request.table_name].as_ref();
-            let backing = physical_tables.get(&request.table_name);
+            let target = tables[&source.table_name].as_ref();
+            let backing = physical_tables.get(&source.table_name);
             let physical = backing.and_then(|name| tables[name].as_ref());
             if let Some(physical) = physical {
                 ensure!(
@@ -176,9 +173,7 @@ impl Inserter {
                     // The physical table will be auto-created in the configured
                     // unit, so validate its rows in that unit as well.
                     .unwrap_or(self.auto_create_physical_table_timestamp_unit);
-                if let Some(rows) = &mut request.rows {
-                    convert_rows_time_unit(rows, unit)?;
-                }
+                convert_rows_time_unit(&mut planning_rows, unit)?;
             }
             let mut columns = if let Some(table) = target {
                 ensure!(
@@ -192,37 +187,30 @@ impl Inserter {
                         reason: "direct writes to a physical metric table are forbidden",
                     }
                 );
-                ensure!(
-                    request_is_native_histogram(&request.rows.as_ref().unwrap().schema)
-                        == table_is_native_histogram(table),
-                    InvalidInsertRequestSnafu {
-                        reason: format!(
-                            "Table `{}` cannot mix native histogram and float sample fields",
-                            request.table_name
-                        ),
-                    }
-                );
+                // Ordinary OTLP insertion does not rename columns.
+                accommodate_existing_table_schema(
+                    &mut planning_rows.schema,
+                    table,
+                    metric_engine,
+                    true,
+                )?;
                 let mut columns = table_columns(table);
-                if auto_create {
-                    // Ordinary OTLP insertion does not rename columns.
-                    if let Some(alter) = self.get_alter_table_expr_on_demand(
-                        request,
+                if auto_create
+                    && let Some(alter) = self.get_alter_table_expr_on_demand(
+                        &planning_rows.schema,
                         table,
                         ctx,
-                        metric_engine,
                         true,
-                        true,
-                    )? && let Some(Kind::AddColumns(add)) = alter.kind
-                    {
-                        for column in add.add_columns {
-                            let def =
-                                column
-                                    .column_def
-                                    .with_context(|| InvalidInsertRequestSnafu {
-                                        reason: "missing column definition",
-                                    })?;
-                            columns.push(column_definition(&def)?);
-                        }
+                    )?
+                    && let Some(Kind::AddColumns(add)) = alter.kind
+                {
+                    for column in add.add_columns {
+                        let def = column
+                            .column_def
+                            .with_context(|| InvalidInsertRequestSnafu {
+                                reason: "missing column definition",
+                            })?;
+                        columns.push(column_definition(&def)?);
                     }
                 }
                 columns
@@ -232,7 +220,7 @@ impl Inserter {
                     InvalidInsertRequestSnafu {
                         reason: format!(
                             "missing table `{}` and {}",
-                            request.table_name,
+                            source.table_name,
                             disabled.unwrap_or_default()
                         ),
                     }
@@ -242,8 +230,13 @@ impl Inserter {
                 } else {
                     AutoCreateTableType::Physical
                 };
-                let create =
-                    self.get_create_table_expr_on_demand(request, &create_type, ctx, None)?;
+                let create = self.get_create_table_expr_on_demand(
+                    &source.table_name,
+                    &planning_rows.schema,
+                    &create_type,
+                    ctx,
+                    None,
+                )?;
                 if metric_engine {
                     ensure!(
                         create
@@ -263,9 +256,6 @@ impl Inserter {
                     .map(column_definition)
                     .collect::<Result<Vec<_>>>()?
             };
-            let rows = request.rows.as_mut().context(InvalidInsertRequestSnafu {
-                reason: "missing metric rows",
-            })?;
             if let Some(backing) = backing {
                 // Logical tag nullability follows the shared physical schema.
                 for (column, semantic) in &mut columns {
@@ -273,25 +263,24 @@ impl Inserter {
                         column.set_nullable();
                     }
                 }
-                validate_physical_columns(rows, &physical_columns[backing.as_str()], auto_create)?;
+                validate_physical_columns(
+                    &planning_rows,
+                    &physical_columns[backing.as_str()],
+                    auto_create,
+                )?;
             }
             // Only defaults need values in the planning template.
-            rows.rows.push(Row::default());
+            planning_rows.rows.push(Row::default());
             if let Some(table) = target {
-                if !fillers.contains_key(&request.table_name) {
+                if !fillers.contains_key(&source.table_name) {
                     fillers.insert(
-                        request.table_name.clone(),
+                        source.table_name.clone(),
                         ImpureDefaultFiller::new(table.table_info())?,
                     );
                 }
-                fillers[&request.table_name].fill_rows(rows);
+                fillers[&source.table_name].fill_rows(&mut planning_rows);
             }
-            RowValidationPlan::new(
-                input_columns,
-                source_timestamp,
-                std::mem::take(rows),
-                &columns,
-            )
+            RowValidationPlan::new(input_columns, source_timestamp, planning_rows, &columns)
         };
         let mut rejections = Vec::with_capacity(batches.len());
         for request in batches {
@@ -391,6 +380,14 @@ fn default_physical_columns(unit: TimeUnit) -> Vec<(DataColumn, SemanticType)> {
         ),
         (
             DataColumn::new(greptime_value(), ConcreteDataType::float64_datatype(), true),
+            SemanticType::Field,
+        ),
+        (
+            DataColumn::new(
+                greptime_native_histogram(),
+                native_histogram_value_type().clone(),
+                true,
+            ),
             SemanticType::Field,
         ),
     ]
@@ -721,19 +718,19 @@ mod tests {
         };
         let mut omitted = row();
         validate_and_fill_rows(&mut omitted, &columns).unwrap();
-        assert_eq!(omitted.schema[2].column_name, "host");
+        assert_eq!(omitted.schema[3].column_name, "host");
         assert_eq!(
-            omitted.rows[0].values[2].value_data,
+            omitted.rows[0].values[3].value_data,
             Some(ValueData::StringValue("unknown".into()))
         );
-        omitted.rows[0].values[2] = Value::default();
+        omitted.rows[0].values[3] = Value::default();
         assert!(validate_and_fill_rows(&mut omitted, &columns).is_err());
-        columns[2].0 = DataColumn::new("host", ConcreteDataType::string_datatype(), false);
+        columns[3].0 = DataColumn::new("host", ConcreteDataType::string_datatype(), false);
         assert!(validate_and_fill_rows(&mut row(), &columns).is_err());
-        columns[2].0.set_nullable();
+        columns[3].0.set_nullable();
         let mut nullable = row();
         validate_and_fill_rows(&mut nullable, &columns).unwrap();
-        assert_eq!(nullable.rows[0].values[2].value_data, None);
+        assert_eq!(nullable.rows[0].values[3].value_data, None);
     }
 
     #[test]

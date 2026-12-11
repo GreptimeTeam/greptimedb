@@ -83,11 +83,16 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
-  follower replay. Keep it backward compatible. Compaction task state does not
-  belong in the manifest. Compatibility fixtures:
+  follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
+  A missing `json_path` denotes a whole-column index. Keep it backward compatible.
+  Compaction task state does not belong in the manifest. Compatibility fixtures:
   `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
+- **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
+  [series](../../docs/formats/mito-series.md) descriptors live in part tails.
+  The region manifest owns the file inventory and time bounds. Verify
+  reader, writer, and byte-copy behavior when changing descriptors.
   [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
   Arrow IPC with a shared part tail. The region manifest records each part and
   tail size for reads, cache, copy, and cleanup.
@@ -98,13 +103,16 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   SST also needs `FileMeta::dedup_marker_trusted`. Old manifests default this
   field to false. External imports cannot establish trust, and internal file
   transfers preserve it.
+- **Sketch reads** (`engine/sketch.rs`): each query pins one `RegionIndexSnapshot`.
+  All columns and operations share the same file selection.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
-- **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
-  Narthex files and publishes index replacements through a region manifest edit. Expiry respects the certified window. Reader handles pin retired files until the last reader releases them.
-- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
+- **Narthex series maintenance** (`series_index/task.rs`) merges and expires
+  series files independently of sample SSTs. The last numbered series part holds
+  the inline catalog. Reader handles pin retired files.
+- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks time bounds,
   schema and required artifacts before skipping sample keys. Samples and live memtables
   determine visibility. The series and sample wire formats are documented in
   `docs/formats/mito-series.md` and `docs/formats/mito-samples.md`.
@@ -131,8 +139,17 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
-- Narthex series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
+- Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
+- Flat batches end with the time index, `__primary_key`, `__sequence`, and
+  `__op_type`, and readers find them by position (`sst/parquet/flat_format.rs`).
+  An unordered scan's SST batches leave them out when the scan is not
+  `scan_batch`, has no series row selector or `sequence_range`, and doesn't read
+  the time index (`ScanRegion::unordered_scan`), and the file is flat with dense
+  primary keys and needs no `FlatCompatBatch`
+  (`ParquetReaderBuilder::build_reader_input_inner`).
+  `FlatReadFormat::has_fixed_columns` tells which; memtable batches always keep
+  them. A reader added on that path must check it before reading a fixed column.
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
   arbitrary partial groups: readers and index row IDs rely on this layout.
@@ -272,7 +289,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   and `defers_background_flush()`, a flush request `is_flushable()` and `is_staging()` (`is_writable()` and
   `is_flushable()` are false while ending staging). `handle_close` leaves staging first.
   Tail replays never run for them: entering staging fails while tails are pending.
-- Direct SST imports without a staging binding cannot publish into staging.
+- Direct SST imports without a staging binding and direct SST ingestion are rejected in staging.
+  Direct ingestion counts newly visible Parquet bytes once per open region instance.
   `worker/handle_manifest.rs` seals edit admission while EnterStaging drains accepted
   edits. Scheduler-owned DDLs resume through execution, bypassing initial admission.
 - On a node whose writes need a lease, a region that a catchup made writable waits for a
@@ -283,8 +301,13 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   before `commit_staged_locked`. `ManifestContext::commit_catchup` commits an empty edit (a
   handover's edit through `commit_catchup_locked`) as a Follower; fire its hook only after
   every manifest guard is dropped, including the old instance's read guard held by
-  `handle_caught_up_again`. No flush or compaction trigger starts work for a
-  waiting region except a downgrade's flush. The lease that ends the wait wakes the worker
+  `handle_caught_up_again`. Both observe the catchup's reply receiver once, under the
+  manifest write lock (`commit_catchup` also without conditional publication), and fail
+  if it is already closed; a receiver dropped after that observation does not stop the
+  commit or the promotion. A catchup that makes a region writable calls one of them
+  before it commits or promotes; its promotion, including `handle_handed_over`, does not
+  observe the receiver again. No flush or compaction trigger starts work for a waiting
+  region except a downgrade's flush. The lease that ends the wait wakes the worker
   (`handle_leader_lease_wait_ended`) to schedule the flushes the wait deferred and, only if the
   region is then a writable leader, start a compaction. The missing indexes, the refused index
   build retries and the backfilled metadata wait in `deferred_lease_work`, which the worker
