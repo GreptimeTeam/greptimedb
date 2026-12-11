@@ -54,7 +54,7 @@ use crate::region::{MitoRegionRef, RegionRoleState};
 use crate::sst::file::{RegionFileId, RegionIndexId, delete_files, delete_indexes};
 use crate::sst::location::SstObjectType;
 use crate::sst::location::{self};
-use crate::worker::DROPPING_MARKER_FILE;
+use crate::worker::{DROPPING_MARKER_FILE, remove_region_dir_once};
 
 #[cfg(test)]
 mod worker_test;
@@ -680,6 +680,25 @@ impl LocalGcWorker {
             }
             pending
         };
+
+        // Nothing else reclaims the manifest and the drop marker of a dropped region. Remove the
+        // directory before notifying extensions, which may check whether it is gone. A
+        // referenced SST keeps it until the pass after the reference goes away.
+        if region.is_none()
+            && !remove_region_dir_once(
+                &self.access_layer.build_region_dir(region_id),
+                self.access_layer.object_store(),
+                false,
+            )
+            .await?
+            && tmp_ref_files.is_empty()
+            && !narthex_cleanup_pending
+        {
+            warn!(
+                "gc: dropped region {} keeps SST objects no region references, its directory is left behind",
+                region_id
+            );
+        }
 
         // Notify extensions so they can clean up sidecar files. Fire when there
         // are removed files, or on a full-listing pass (lets extensions reconcile

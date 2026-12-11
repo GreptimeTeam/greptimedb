@@ -1677,3 +1677,95 @@ impl RegionHook for GcCountingHook {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn test_gc_removes_dropped_region_dir_after_last_sst() {
+    use store_api::region_request::RegionDropRequest;
+
+    let mut env = TestEnv::new().await;
+    env = env.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    let request = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&request),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    let region = engine.get_region(region_id).unwrap();
+    let layer = region.access_layer.clone();
+    let sst = region.version().ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .meta_ref()
+        .file_id;
+    drop(region);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    let manifest_dir = crate::manifest::storage::manifest_dir(&region_dir);
+    let marker = object_store::util::join_path(&region_dir, DROPPING_MARKER_FILE);
+    assert!(store.exists(&manifest_dir).await.unwrap());
+    assert!(store.exists(&marker).await.unwrap());
+
+    // A target region still references the SST.
+    let referenced = FileRefsManifest {
+        file_refs: [(
+            region_id,
+            HashSet::from([FileRef::new(region_id, sst, None)]),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    for (refs, dir_kept) in [(referenced, true), (FileRefsManifest::default(), false)] {
+        let worker = LocalGcWorker::try_new(
+            layer.clone(),
+            Some(engine.cache_manager()),
+            BTreeMap::from([(region_id, None)]),
+            engine.mito_config().gc.clone(),
+            refs,
+            &engine.gc_limiter(),
+            true,
+            engine.region_hook(),
+        )
+        .await
+        .unwrap();
+        let report = worker.run().await.unwrap();
+        assert!(report.need_retry_regions.is_empty());
+        assert_eq!(store.exists(&manifest_dir).await.unwrap(), dir_kept);
+        assert_eq!(store.exists(&marker).await.unwrap(), dir_kept);
+    }
+}
