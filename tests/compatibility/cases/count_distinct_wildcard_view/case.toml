@@ -1,0 +1,8 @@
+name = "count_distinct_wildcard_view"
+reason = "Views created before COUNT(DISTINCT *) was resolved during SQL planning store it as COUNT(DISTINCT 1); they must keep counting distinct time index values."
+introduced_by = "PR #11146"
+topologies = ["distributed", "standalone"]
+from_range = ["*"]
+to_range = ["*"]
+features = ["view", "substrait", "query"]
+owner = "query"

@@ -118,10 +118,37 @@ SELECT count(DISTINCT *) FROM count_distinct_literal WHERE v >= 30;
 | 2                 |
 +-------------------+
 
--- Both share the name `count(DISTINCT Int64(1))`.
 SELECT count(DISTINCT 1), count(DISTINCT *) FROM count_distinct_literal;
 
-Error: 3000(PlanQuery), Failed to plan SQL: Schema contains duplicate unqualified field name "count(DISTINCT Int64(1))"
++--------------------------+-------------------+
+| count(DISTINCT Int64(1)) | count(DISTINCT *) |
++--------------------------+-------------------+
+| 1                        | 4                 |
++--------------------------+-------------------+
+
+SELECT count(DISTINCT 1) AS l, count(DISTINCT *) AS s FROM count_distinct_literal;
+
++---+---+
+| l | s |
++---+---+
+| 1 | 4 |
++---+---+
+
+SELECT count(DISTINCT 1) FROM count_distinct_literal HAVING count(DISTINCT *) > 1;
+
++--------------------------+
+| count(DISTINCT Int64(1)) |
++--------------------------+
+| 1                        |
++--------------------------+
+
+SELECT DISTINCT count(DISTINCT 1) OVER (), count(DISTINCT *) OVER () FROM count_distinct_literal;
+
++-----------------------------------------------------------------------------------+----------------------------------------------------------------------------+
+| count(DISTINCT Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING | count(DISTINCT *) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING |
++-----------------------------------------------------------------------------------+----------------------------------------------------------------------------+
+| 1                                                                                 | 4                                                                          |
++-----------------------------------------------------------------------------------+----------------------------------------------------------------------------+
 
 SELECT count(*), count(1), count(DISTINCT 2) FROM count_distinct_literal WHERE true;
 
@@ -207,15 +234,15 @@ SELECT ts, k, count(DISTINCT 1) RANGE '4ms' FROM count_distinct_literal ALIGN '4
 
 SELECT ts, k, count(DISTINCT *) RANGE '4ms' FROM count_distinct_literal ALIGN '4ms' BY (k) ORDER BY k, ts;
 
-+-------------------------+---+------------------------------------+
-| ts                      | k | count(DISTINCT Int64(1)) RANGE 4ms |
-+-------------------------+---+------------------------------------+
-| 1970-01-01T00:00:00     | a | 2                                  |
-| 1970-01-01T00:00:00.004 | b | 1                                  |
-| 1970-01-01T00:00:00.004 | y | 1                                  |
-| 1970-01-01T00:00:00     | z | 1                                  |
-| 1970-01-01T00:00:00.004 | z | 1                                  |
-+-------------------------+---+------------------------------------+
++-------------------------+---+-----------------------------+
+| ts                      | k | count(DISTINCT *) RANGE 4ms |
++-------------------------+---+-----------------------------+
+| 1970-01-01T00:00:00     | a | 2                           |
+| 1970-01-01T00:00:00.004 | b | 1                           |
+| 1970-01-01T00:00:00.004 | y | 1                           |
+| 1970-01-01T00:00:00     | z | 1                           |
+| 1970-01-01T00:00:00.004 | z | 1                           |
++-------------------------+---+-----------------------------+
 
 -- A view stores its plan before analysis.
 CREATE VIEW count_distinct_star_view AS SELECT k, count(DISTINCT *) AS c FROM count_distinct_literal GROUP BY k;
@@ -244,6 +271,22 @@ SELECT * FROM count_distinct_one_view;
 +---+
 | 1 |
 +---+
+
+CREATE VIEW count_distinct_mixed_view AS SELECT count(DISTINCT 1) AS l, count(DISTINCT *) AS s FROM count_distinct_literal;
+
+Affected Rows: 0
+
+SELECT * FROM count_distinct_mixed_view;
+
++---+---+
+| l | s |
++---+---+
+| 1 | 4 |
++---+---+
+
+DROP VIEW count_distinct_mixed_view;
+
+Affected Rows: 0
 
 DROP VIEW count_distinct_star_view;
 

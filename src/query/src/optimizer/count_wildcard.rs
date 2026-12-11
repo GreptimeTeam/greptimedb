@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
+use common_query::count_distinct_wildcard::CountDistinctWildcard;
 use datafusion::datasource::DefaultTableSource;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::planner::AggregateFunctionPlanner;
@@ -56,14 +55,12 @@ impl AnalyzerRule for CountWildcardToTimeIndexRule {
 }
 
 impl CountWildcardToTimeIndexRule {
-    /// Resolves every `count(DISTINCT *)` marked by [`CountDistinctWildcardPlanner`].
-    /// SQL planning calls this before returning the plan: `CREATE VIEW` encodes the plan
-    /// to substrait before analysis, and the encoding keeps only the function name.
+    /// Resolves every [`CountDistinctWildcard`] and keeps its column name. SQL planning
+    /// calls this before returning the plan: `CREATE VIEW` encodes the plan to substrait
+    /// before analysis, and the encoding keeps only the function name.
     pub fn resolve_count_distinct_wildcard(plan: LogicalPlan) -> DataFusionResult<LogicalPlan> {
         plan.transform_down_with_subqueries(|plan| {
-            Self::rewrite(plan, |func, _, _| {
-                func.aliases().iter().any(|a| a == COUNT_DISTINCT_WILDCARD)
-            })
+            Self::rewrite(plan, |func, _, _| CountDistinctWildcard::is(func))
         })
         .data()
     }
@@ -178,14 +175,8 @@ impl CountWildcardToTimeIndexRule {
     }
 }
 
-/// Alias of the `count` UDAF in a planned `count(DISTINCT *)`. The alias keeps the
-/// function and column names, but the expression compares unequal to a
-/// `count(DISTINCT 1)` written by the user.
-const COUNT_DISTINCT_WILDCARD: &str = "__greptime_count_distinct_wildcard";
-
-/// Plans `count(DISTINCT *)` as DataFusion does, but calls `count` through an alias so
-/// that [`CountWildcardToTimeIndexRule`] can tell it from a `count(DISTINCT 1)` written
-/// by the user.
+/// Plans `count(DISTINCT *)` as DataFusion does, but with [`CountDistinctWildcard`] in
+/// place of `count`.
 #[derive(Debug)]
 pub struct CountDistinctWildcardPlanner;
 
@@ -220,25 +211,17 @@ impl ExprPlanner for CountDistinctWildcardPlanner {
 /// Marks a `count(*)` planned by DataFusion, which is the count itself, optionally
 /// under the alias that keeps its `count(*)` name.
 fn tag_wildcard_expansion(expr: Expr) -> Expr {
-    let marked = || {
-        Arc::new(
-            count_udaf()
-                .as_ref()
-                .clone()
-                .with_aliases([COUNT_DISTINCT_WILDCARD]),
-        )
-    };
     match expr {
         Expr::Alias(mut alias) => {
             *alias.expr = tag_wildcard_expansion(*alias.expr);
             Expr::Alias(alias)
         }
         Expr::AggregateFunction(mut function) => {
-            function.func = marked();
+            function.func = CountDistinctWildcard::udaf();
             Expr::AggregateFunction(function)
         }
         Expr::WindowFunction(mut function) => {
-            function.fun = WindowFunctionDefinition::AggregateUDF(marked());
+            function.fun = WindowFunctionDefinition::AggregateUDF(CountDistinctWildcard::udaf());
             Expr::WindowFunction(function)
         }
         expr => expr,
@@ -596,7 +579,7 @@ mod test {
             ))
             .unwrap();
         assert_count_argument_literal_one(&multi_input_distinct_star);
-        // The alias must not outlive SQL planning.
+        // The marker must not outlive SQL planning.
         assert_eq!(
             count_aggregate(&multi_input_distinct_star).func.as_ref(),
             count_udaf().as_ref()

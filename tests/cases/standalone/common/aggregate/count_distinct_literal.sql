@@ -42,8 +42,13 @@ SELECT count(DISTINCT 1) FROM count_distinct_literal WHERE v >= 30;
 
 SELECT count(DISTINCT *) FROM count_distinct_literal WHERE v >= 30;
 
--- Both share the name `count(DISTINCT Int64(1))`.
 SELECT count(DISTINCT 1), count(DISTINCT *) FROM count_distinct_literal;
+
+SELECT count(DISTINCT 1) AS l, count(DISTINCT *) AS s FROM count_distinct_literal;
+
+SELECT count(DISTINCT 1) FROM count_distinct_literal HAVING count(DISTINCT *) > 1;
+
+SELECT DISTINCT count(DISTINCT 1) OVER (), count(DISTINCT *) OVER () FROM count_distinct_literal;
 
 SELECT count(*), count(1), count(DISTINCT 2) FROM count_distinct_literal WHERE true;
 
@@ -73,6 +78,12 @@ SELECT * FROM count_distinct_star_view ORDER BY k;
 CREATE VIEW count_distinct_one_view AS SELECT count(DISTINCT 1) AS c FROM count_distinct_literal;
 
 SELECT * FROM count_distinct_one_view;
+
+CREATE VIEW count_distinct_mixed_view AS SELECT count(DISTINCT 1) AS l, count(DISTINCT *) AS s FROM count_distinct_literal;
+
+SELECT * FROM count_distinct_mixed_view;
+
+DROP VIEW count_distinct_mixed_view;
 
 DROP VIEW count_distinct_star_view;
 

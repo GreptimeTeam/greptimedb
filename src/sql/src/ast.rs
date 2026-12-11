@@ -13,10 +13,10 @@
 // limitations under the License.
 
 pub use sqlparser::ast::{
-    BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef, DataType, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart, SqlOption,
-    TableConstraint, TimezoneInfo, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
-    visit_expressions_mut, visit_statements_mut,
+    BinaryOperator, ColumnDef, ColumnOption, ColumnOptionDef, DataType, DuplicateTreatment, Expr,
+    Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
+    SqlOption, TableConstraint, TimezoneInfo, Value, ValueWithSpan, Visit, VisitMut, Visitor,
+    VisitorMut, visit_expressions, visit_expressions_mut, visit_statements_mut,
 };
 
 /// Normalizes an identifier by lowercasing its ASCII letters when unquoted,

@@ -1,0 +1,26 @@
+SELECT * FROM cdw_star;
+
++---+
+| c |
++---+
+| 4 |
++---+
+
+SELECT * FROM cdw_star_by_k ORDER BY k;
+
++---+---+
+| k | c |
++---+---+
+| a | 2 |
+| b | 1 |
+| y | 1 |
+| z | 2 |
++---+---+
+
+SELECT * FROM cdw_one;
+
++---+
+| c |
++---+
+| 1 |
++---+
