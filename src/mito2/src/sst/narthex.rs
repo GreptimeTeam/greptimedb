@@ -120,6 +120,86 @@ fn sample_primary_keys(batch: &RecordBatch) -> Result<&dyn Array> {
         .ok_or_else(|| invalid("narthex samples lack primary key"))
 }
 
+/// Writes both immutable artifacts from the same sorted bulk window. No manifest is edited.
+pub async fn write_bulk_pair(
+    store: object_store::ObjectStore,
+    region_dir: &str,
+    metadata: store_api::metadata::RegionMetadataRef,
+    batches: &[RecordBatch],
+    time_range: crate::sst::file::FileTimeRange,
+) -> Result<(FileMeta, FileMeta)> {
+    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    require(rows != 0, "empty Narthex bulk window")?;
+    let mut series_count = 0;
+    let mut previous = Vec::new();
+    for batch in batches {
+        series_count += count_series(sample_primary_keys(batch)?, &mut previous)?;
+    }
+    let samples_id = FileId::random();
+    let series_id = FileId::random();
+    let region_id = metadata.region_id;
+    let dir = location::narthex_samples_dir(region_dir, samples_id);
+    let mut samples = Box::new(crate::series_index::samples::writer::SamplesWriter::new(
+        ColumnarSamplesFormat {
+            ipc_pages: rows as u64 <= series_count.saturating_mul(IPC_MAX_POINTS_PER_SERIES),
+            ..Default::default()
+        },
+        metadata.clone(),
+        store.clone(),
+        &dir,
+        samples_id,
+    )?);
+    let mut series = ColumnarSeriesFormat::default().narthex_writer(
+        metadata,
+        store.clone(),
+        series_id,
+        region_dir,
+    )?;
+    for batch in batches {
+        if let Err(error) = futures::try_join!(samples.write(batch), series.write(batch)) {
+            let _ = futures::join!(samples.abort(), series.abort());
+            return Err(error);
+        }
+    }
+    let (sample_result, series_result) = futures::join!(samples.finish(), series.finish());
+    let ((file_size, sample_meta), (index_size, index_meta)) = match (sample_result, series_result)
+    {
+        (Ok(samples), Ok(series)) => (samples, series),
+        (Err(error), _) | (_, Err(error)) => {
+            // Both writers have settled. Neither directory can be visible in a manifest.
+            let index_dir = location::narthex_series_index_dir(region_dir, series_id);
+            for path in [&dir, &index_dir] {
+                if let Err(cleanup) = store.delete_with(path).recursive(true).await {
+                    common_telemetry::warn!(cleanup; "Failed to remove unpublished bulk artifact {path}");
+                }
+            }
+            return Err(error);
+        }
+    };
+    Ok((
+        FileMeta {
+            region_id,
+            file_id: samples_id,
+            time_range,
+            file_size,
+            num_rows: rows as u64,
+            num_series: series_count,
+            format: FileFormat::NarthexSamples(Box::new(sample_meta)),
+            ..Default::default()
+        },
+        FileMeta {
+            region_id,
+            file_id: series_id,
+            time_range,
+            file_size: index_size,
+            num_rows: series_count,
+            num_series: series_count,
+            format: FileFormat::NarthexSeriesIndex(Box::new(index_meta)),
+            ..Default::default()
+        },
+    ))
+}
+
 /// Reuses the narthex codec and the caller's merged, sequence-normalized source.
 pub(crate) async fn write_samples(
     layer: &AccessLayer,
