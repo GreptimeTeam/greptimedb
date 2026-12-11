@@ -434,31 +434,27 @@ fn parse_pg_query_timeout_input(input: &str) -> Result<u64> {
     match input.parse::<u64>() {
         Ok(timeout) => Ok(timeout),
         Err(_) => {
-            let timeout = PG_TIME_INPUT_REGEX
+            let unsupported = || NotSupportedSnafu {
+                feat: format!(
+                    "Unsupported timeout expr {} in set variable statement",
+                    input
+                ),
+            };
+            let captures = PG_TIME_INPUT_REGEX
                 .captures(input)
-                .and_then(|captures| {
-                    let unit_millis: u64 = match &captures[2] {
-                        "ms" => 1,
-                        "s" => 1000,
-                        "min" => 60 * 1000,
-                        "h" => 60 * 60 * 1000,
-                        "d" => 24 * 60 * 60 * 1000,
-                        _ => return None,
-                    };
-                    Some(
-                        captures[1]
-                            .parse::<u64>()
-                            .ok()
-                            .and_then(|value| value.checked_mul(unit_millis)),
-                    )
-                })
-                .with_context(|| NotSupportedSnafu {
-                    feat: format!(
-                        "Unsupported timeout expr {} in set variable statement",
-                        input
-                    ),
-                })?;
-            timeout
+                .with_context(unsupported)?;
+            let unit_millis: u64 = match &captures[2] {
+                "ms" => 1,
+                "s" => 1000,
+                "min" => 60 * 1000,
+                "h" => 60 * 60 * 1000,
+                "d" => 24 * 60 * 60 * 1000,
+                _ => return unsupported().fail(),
+            };
+            captures[1]
+                .parse::<u64>()
+                .ok()
+                .and_then(|value| value.checked_mul(unit_millis))
                 .with_context(|| session::session_config::InvalidConfigValueSnafu {
                     name: "statement_timeout",
                     value: input,
