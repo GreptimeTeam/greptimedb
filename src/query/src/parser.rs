@@ -665,6 +665,8 @@ mod test {
             ("0.5", Duration::from_millis(500)),
             ("0.001", Duration::from_millis(1)),
             ("15s", Duration::from_secs(15)),
+            // Unit counts above u32::MAX are kept, as in Prometheus.
+            ("4294967296s", Duration::from_secs(4_294_967_296)),
         ] {
             let Ok(QueryStatement::Promql(eval_stmt, _)) = parse(step) else {
                 panic!("step {step} should parse");
