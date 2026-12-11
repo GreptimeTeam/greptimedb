@@ -113,12 +113,17 @@ async fn test_sparse_put_rejects_invalid_decimal_types() -> WhateverResult<()> {
         }),
         ..valid_decimal.clone()
     };
-    for (invalid_column, value) in [
+    for (invalid_column, value, reason) in [
         (
             decimal_column(&field, INVALID_DECIMAL_PRECISION),
             decimal_value(),
+            "Invalid decimal precision",
         ),
-        (json_of_decimal, None),
+        (
+            json_of_decimal,
+            None,
+            "Type Decimal(10, 2) can't be held by a native JSON type",
+        ),
     ] {
         let Err(error) = engine
             .handle_request(region_id, put(invalid_column, value, 1000))
@@ -127,6 +132,7 @@ async fn test_sparse_put_rejects_invalid_decimal_types() -> WhateverResult<()> {
             panic!("a put with an invalid decimal type must be refused");
         };
         assert_eq!(StatusCode::InvalidArguments, error.status_code(), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
     }
     engine
         .handle_request(region_id, put(valid_decimal, decimal_value(), 2000))
