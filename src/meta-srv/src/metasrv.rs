@@ -17,9 +17,10 @@ pub mod builder;
 use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::v1::meta::{HeartbeatConfig, Role};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use clap::ValueEnum;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
@@ -486,6 +487,31 @@ impl fmt::Debug for MetasrvOptions {
 
 const DEFAULT_METASRV_ADDR_PORT: &str = "3002";
 
+/// Retry delay for the background election loops after a failed attempt.
+const ELECTION_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
+const ELECTION_RETRY_MAX_DELAY: Duration =
+    Duration::from_secs(distributed_time_constants::META_LEASE_SECS);
+
+fn election_retry_backoff() -> ExponentialBuilder {
+    ExponentialBuilder::default()
+        .with_min_delay(ELECTION_RETRY_MIN_DELAY)
+        // backon adds jitter of up to one base delay after applying this cap.
+        .with_max_delay(ELECTION_RETRY_MAX_DELAY / 2)
+        .with_jitter()
+        .without_max_times()
+}
+
+/// An attempt lasting at least one lease starts a fresh retry sequence.
+fn next_election_retry_delay(
+    backoff: &mut ExponentialBackoff,
+    attempt_elapsed: Duration,
+) -> Duration {
+    if attempt_elapsed >= ELECTION_RETRY_MAX_DELAY {
+        *backoff = election_retry_backoff().build();
+    }
+    backoff.next().unwrap_or(ELECTION_RETRY_MAX_DELAY)
+}
+
 impl Default for MetasrvOptions {
     fn default() -> Self {
         Self {
@@ -891,10 +917,16 @@ impl Metasrv {
                 let started = self.started.clone();
                 let node_info = self.node_info();
                 let _handle = common_runtime::spawn_global(async move {
+                    let mut backoff = election_retry_backoff().build();
                     while started.load(Ordering::Acquire) {
-                        let res = election.register_candidate(&node_info).await;
-                        if let Err(e) = res {
+                        let attempt_started = Instant::now();
+                        if let Err(e) = election.register_candidate(&node_info).await {
+                            let delay =
+                                next_election_retry_delay(&mut backoff, attempt_started.elapsed());
                             warn!(e; "Metasrv register candidate error");
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            backoff = election_retry_backoff().build();
                         }
                     }
                 });
@@ -905,12 +937,17 @@ impl Metasrv {
                 let election = election.clone();
                 let started = self.started.clone();
                 let _handle = common_runtime::spawn_global(async move {
+                    let mut backoff = election_retry_backoff().build();
                     while started.load(Ordering::Acquire) {
-                        let res = election.campaign().await;
-                        if let Err(e) = res {
+                        let attempt_started = Instant::now();
+                        let result = election.campaign().await;
+                        let delay =
+                            next_election_retry_delay(&mut backoff, attempt_started.elapsed());
+                        if let Err(e) = result {
                             warn!(e; "Metasrv election error");
                         }
                         election.reset_campaign().await;
+                        tokio::time::sleep(delay).await;
                         info!("Metasrv re-initiate election");
                     }
                     info!("Metasrv stopped");
@@ -1183,6 +1220,29 @@ mod tests {
 
     use super::*;
     use crate::metasrv::MetasrvNodeInfo;
+
+    #[test]
+    fn test_election_retry_delay() {
+        let mut backoff = election_retry_backoff().with_jitter_seed(42).build();
+        let first_retry = ELECTION_RETRY_MIN_DELAY..=ELECTION_RETRY_MIN_DELAY * 2;
+        assert!(first_retry.contains(&next_election_retry_delay(&mut backoff, Duration::ZERO)));
+        let second = next_election_retry_delay(&mut backoff, Duration::ZERO);
+        assert!((ELECTION_RETRY_MIN_DELAY * 2..=ELECTION_RETRY_MIN_DELAY * 4).contains(&second));
+
+        for _ in 0..8 {
+            let delay = next_election_retry_delay(&mut backoff, Duration::ZERO);
+            assert!(delay <= ELECTION_RETRY_MAX_DELAY);
+        }
+        let saturated = next_election_retry_delay(&mut backoff, Duration::ZERO);
+        assert!(saturated > ELECTION_RETRY_MAX_DELAY / 2 && saturated <= ELECTION_RETRY_MAX_DELAY);
+        assert_ne!(
+            saturated,
+            next_election_retry_delay(&mut backoff, Duration::ZERO)
+        );
+
+        let reset = next_election_retry_delay(&mut backoff, ELECTION_RETRY_MAX_DELAY);
+        assert!(first_retry.contains(&reset));
+    }
 
     #[test]
     fn test_admin_provider_configuration_redaction() {
