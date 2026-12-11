@@ -58,8 +58,8 @@ pub(super) struct SliceCacheStore {
     /// Plans whose states exceeded `max_collect_bytes`, which are not rewritten until the
     /// idle timeout passes: they would pay for the extra grouping without being cached.
     pub(super) oversized: Cache<PlanDigest, ()>,
-    /// Plans seen once. A plan is rewritten only when it comes again, so a query that runs
-    /// once does not pay for the extra slice grouping. Each lookup renews the entry, so a
+    /// Plans seen once. A plan that needs an extra slice group is rewritten only when it
+    /// comes again, so a query that runs once does not pay for that grouping. Each lookup renews the entry, so a
     /// plan that keeps coming is never taken for a first run again.
     pub(super) seen: Cache<PlanDigest, ()>,
     /// An aggregation stops collecting states for the cache once they exceed this size, a

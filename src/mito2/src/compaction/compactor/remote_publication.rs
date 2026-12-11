@@ -295,6 +295,7 @@ fn same_data_file(picked: &FileMeta, current: &FileMeta) -> bool {
     for meta in [&mut picked, &mut current] {
         meta.available_indexes = Default::default();
         meta.indexes = Default::default();
+        meta.json_path_index_skips.clear();
         meta.index_file_size = 0;
         meta.index_version = 0;
     }

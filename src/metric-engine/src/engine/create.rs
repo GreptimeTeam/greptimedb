@@ -404,6 +404,7 @@ impl MetricEngineInner {
                 SemanticType::Tag => ensure!(
                     col.column_schema.data_type == ConcreteDataType::string_datatype(),
                     ColumnTypeMismatchSnafu {
+                        column: &col.column_schema.name,
                         expect: ConcreteDataType::string_datatype(),
                         actual: col.column_schema.data_type.clone(),
                     }
@@ -438,6 +439,7 @@ impl MetricEngineInner {
             field_col.column_schema.data_type == ConcreteDataType::float64_datatype()
                 || is_native_histogram_value_type(&field_col.column_schema.data_type),
             ColumnTypeMismatchSnafu {
+                column: &field_col.column_schema.name,
                 expect: ConcreteDataType::float64_datatype(),
                 actual: field_col.column_schema.data_type.clone(),
             }

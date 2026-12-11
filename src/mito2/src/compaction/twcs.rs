@@ -1250,7 +1250,18 @@ impl TwcsPicker {
             return Vec::new();
         }
 
-        let used: HashSet<_> = first.inputs.iter().map(FileHandle::file_id).collect();
+        self.pick_available_l0(window, active, mapper, limit, &first.inputs)
+    }
+
+    fn pick_available_l0(
+        &self,
+        window: &Window,
+        active: bool,
+        mapper: &PrimaryKeyRangeMapper,
+        limit: usize,
+        exclude: &[FileHandle],
+    ) -> Vec<WindowPick> {
+        let used: HashSet<_> = exclude.iter().map(FileHandle::file_id).collect();
         let mut l0: Vec<_> = window
             .files()
             .filter(|file| {
@@ -1314,14 +1325,36 @@ impl TwcsPicker {
         all_candidates: bool,
     ) -> Result<TwcsCandidates> {
         let region_id = compaction_region.region_id;
-        let picker = self.clone();
         let CompactionOptions::Twcs(options) = &compaction_region.region_options.compaction;
         let max_groups_per_window = options.experimental_max_groups_per_window;
-        let compaction_region = compaction_region.clone();
         let primary_key_mapper = compaction_region.current_version.ssts.primary_key_mapper();
-        let window_mapper = primary_key_mapper.clone();
         let (expired_ssts, time_window_size, active_window, windows) =
-            common_runtime::spawn_blocking_compact(move || {
+            self.collect_windows(compaction_region).await?;
+
+        self.build_candidates(
+            region_id,
+            windows,
+            WindowOutputContext {
+                all_candidates,
+                max_groups_per_window,
+                expired_ssts,
+                active_window,
+                time_window_size: Some(time_window_size),
+                max_outputs,
+                primary_key_mapper,
+            },
+        )
+        .await
+    }
+    async fn collect_windows(
+        &self,
+        compaction_region: &CompactionRegion,
+    ) -> Result<(Vec<FileHandle>, i64, Option<i64>, BTreeMap<i64, Window>)> {
+        let picker = self.clone();
+        let region_id = compaction_region.region_id;
+        let compaction_region = compaction_region.clone();
+        let window_mapper = compaction_region.current_version.ssts.primary_key_mapper();
+        common_runtime::spawn_blocking_compact(move || {
                 let levels = compaction_region.current_version.ssts.levels();
                 let mut expired_ssts = get_expired_ssts(
                     levels,
@@ -1378,22 +1411,50 @@ impl TwcsPicker {
                 (expired_ssts, time_window_size, active_window, windows)
             })
             .await
-            .context(JoinSnafu)?;
+            .context(JoinSnafu)
+    }
 
-        self.build_candidates(
-            region_id,
-            windows,
-            WindowOutputContext {
-                all_candidates,
-                max_groups_per_window,
-                expired_ssts,
-                active_window,
-                time_window_size: Some(time_window_size),
-                max_outputs,
-                primary_key_mapper,
-            },
-        )
+    /// Picks independent L0 reductions while a previous remote unit is still running.
+    pub(crate) async fn pick_refill(
+        &self,
+        region: &CompactionRegion,
+        slots: usize,
+    ) -> Result<Option<PickerOutput>> {
+        let (_, time_window_size, active, windows) = self.collect_windows(region).await?;
+        let mapper = region.current_version.ssts.primary_key_mapper();
+        let CompactionOptions::Twcs(options) = &region.region_options.compaction;
+        let window_limit = options.experimental_max_groups_per_window.max(1);
+        let picker = self.clone();
+        common_runtime::spawn_blocking_compact(move || {
+            let mut outputs = Vec::new();
+            for (ts, window) in windows.iter().rev() {
+                let limit = (slots - outputs.len()).min(window_limit);
+                for pick in
+                    picker.pick_available_l0(window, active == Some(*ts), &mapper, limit, &[])
+                {
+                    outputs.push(CompactionOutput {
+                        output_level: LEVEL_COMPACTED,
+                        inputs: pick.inputs,
+                        filter_deleted: false,
+                        output_time_range: None,
+                    });
+                }
+                if outputs.len() == slots {
+                    break;
+                }
+            }
+            (!outputs.is_empty()).then_some(PickerOutput {
+                outputs,
+                expired_ssts: Vec::new(),
+                time_window_size,
+                max_file_size: picker
+                    .max_output_file_size
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize),
+            })
+        })
         .await
+        .context(JoinSnafu)
     }
 }
 
@@ -3983,6 +4044,37 @@ mod tests {
             .unwrap()
             .map(|output| output.outputs)
             .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_remote_refill_uses_disjoint_l0_inputs_while_l1_is_busy() {
+        let files =
+            hot_l0_files(0, 3 * *MAX_INPUT_FILES, true).chain(priority_test_files(0, 1, 3, false));
+        let region = multi_group_region(files, 2).await;
+        let levels = region.current_version.ssts.levels();
+        let busy = levels[0].files().next().unwrap();
+        busy.set_compacting(true);
+        for file in levels[1].files() {
+            file.set_compacting(true);
+        }
+        let picker = crate::compaction::picker::new_twcs_picker(
+            &region.region_options,
+            Some(2),
+            None,
+            false,
+        );
+        let output = picker.pick_refill(&region, 2).await.unwrap().unwrap();
+        assert_eq!(2, output.outputs.len());
+        assert!(output.expired_ssts.is_empty());
+        let mut seen = HashSet::new();
+        for group in output.outputs {
+            assert!(!group.filter_deleted);
+            for file in group.inputs {
+                assert_eq!(0, file.level());
+                assert_ne!(busy.file_id(), file.file_id());
+                assert!(seen.insert(file.file_id()));
+            }
+        }
     }
 
     #[rstest::rstest]
