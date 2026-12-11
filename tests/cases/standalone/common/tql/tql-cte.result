@@ -155,7 +155,7 @@ SELECT count(*) FROM filtered;
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | MergeScan [is_placeholder=false, remote_input=[                                                                                                           |
 |               | Projection: count(Int64(1)) AS count(*)                                                                                                                   |
-|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                                                       |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(filtered.ts) AS count(Int64(1))]]                                                                                 |
 |               |     SubqueryAlias: filtered                                                                                                                               |
 |               |       Projection: tql_data.ts, tql_data.val                                                                                                               |
 |               |         SubqueryAlias: tql_data                                                                                                                           |
@@ -276,7 +276,7 @@ SELECT count(*) as host1_points FROM host_metrics;
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | MergeScan [is_placeholder=false, remote_input=[                                                                                                                                |
 |               | Projection: count(Int64(1)) AS count(*) AS host1_points                                                                                                                        |
-|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                                                                            |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(host_metrics.ts) AS count(Int64(1))]]                                                                                                  |
 |               |     SubqueryAlias: host_metrics                                                                                                                                                |
 |               |       PromInstantManipulate: range=[0..40000], lookback=[300000], interval=[10000], time index=[ts]                                                                            |
 |               |         PromSeriesDivide: tags=["host"]                                                                                                                                        |
@@ -527,7 +527,7 @@ HAVING count(*) > 1;
 | logical_plan  | MergeScan [is_placeholder=false, remote_input=[                                                                                                       |
 |               | Projection: date_trunc(Utf8("minute"),tql_grouped.ts) AS minute, count(Int64(1)) AS count(*) AS point_count                                           |
 |               |   Filter: count(Int64(1)) > Int64(1)                                                                                                                  |
-|               |     Aggregate: groupBy=[[date_trunc(Utf8("minute"), tql_grouped.ts)]], aggr=[[count(Int64(1))]]                                                       |
+|               |     Aggregate: groupBy=[[date_trunc(Utf8("minute"), tql_grouped.ts)]], aggr=[[count(tql_grouped.ts) AS count(Int64(1))]]                              |
 |               |       SubqueryAlias: tql_grouped                                                                                                                      |
 |               |         Projection: labels.ts AS ts, labels.host AS host, labels.cpu AS cpu                                                                           |
 |               |           PromInstantManipulate: range=[0..40000], lookback=[300000], interval=[10000], time index=[ts]                                               |
@@ -641,7 +641,7 @@ SELECT count(*) as high_values FROM final;
 +---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | MergeScan [is_placeholder=false, remote_input=[                                                                                                                   |
 |               | Projection: count(Int64(1)) AS count(*) AS high_values                                                                                                            |
-|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                                                               |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(final.ts) AS count(Int64(1))]]                                                                                            |
 |               |     SubqueryAlias: final                                                                                                                                          |
 |               |       Projection: processed.ts AS ts, processed.percent AS percent                                                                                                |
 |               |         Projection: processed.ts, processed.percent                                                                                                               |
@@ -914,7 +914,7 @@ SELECT count(*) FROM tql_lookback;
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | MergeScan [is_placeholder=false, remote_input=[                                                                                                  |
 |               | Projection: count(Int64(1)) AS count(*)                                                                                                          |
-|               |   Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]                                                                                              |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(tql_lookback.ts) AS count(Int64(1))]]                                                                    |
 |               |     SubqueryAlias: tql_lookback                                                                                                                  |
 |               |       PromInstantManipulate: range=[0..40000], lookback=[15000], interval=[10000], time index=[ts]                                               |
 |               |         PromSeriesDivide: tags=[]                                                                                                                |

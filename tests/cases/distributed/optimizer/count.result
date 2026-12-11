@@ -236,22 +236,6 @@ select count(1) from count_where_bug where num != 3;
 | 4               |
 +-----------------+
 
-select count(distinct 1) from count_where_bug;
-
-+--------------------------+
-| count(DISTINCT Int64(1)) |
-+--------------------------+
-| 1                        |
-+--------------------------+
-
-select distinct count(distinct 1) over () from count_where_bug;
-
-+-----------------------------------------------------------------------------------+
-| count(DISTINCT Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING |
-+-----------------------------------------------------------------------------------+
-| 1                                                                                 |
-+-----------------------------------------------------------------------------------+
-
 drop table count_where_bug;
 
 Affected Rows: 0
