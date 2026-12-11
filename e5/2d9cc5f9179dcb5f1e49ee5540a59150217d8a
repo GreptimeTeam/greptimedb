@@ -1,0 +1,18 @@
+src/meta-srv/AGENTS.md
+  h_623774b620da8e 76-77
+src/meta-srv/src/bootstrap.rs
+  h_623774b620da8e 146
+src/meta-srv/src/error.rs
+  h_623774b620da8e 1097
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e52d9cc5f9179dcb5f1e49ee5540a59150217d8a",
+  "prompts": {},
+  "humans": {
+    "h_623774b620da8e": {
+      "author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
