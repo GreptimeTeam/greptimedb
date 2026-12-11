@@ -185,9 +185,7 @@ where
 
         if let Some(configurator) = self.plugins.get::<RouterConfigurator>() {
             info!("Adding extra router from plugins");
-            builder = builder
-                .with_extra_router(configurator.router())
-                .with_catalog_router(configurator.catalog_router());
+            builder = builder.with_extra_router(configurator.router());
         }
 
         builder.add_layer(axum::middleware::from_fn_with_state(
@@ -1347,11 +1345,16 @@ mod tests {
         let plugins = Plugins::new();
         plugins.insert::<UserProviderRef>(Arc::new(AnalyticsOnlyProvider));
         let configurator = plugins.get_or_insert(RouterConfigurator::default);
-        configurator.configure_catalog_scoped(|router| {
-            router.route("/v1/test/catalog-scoped", get(|| async { "ok" }))
+        configurator.configure(|router| {
+            router
+                .route("/v1/test/catalog-scoped", get(|| async { "ok" }))
+                .route(
+                    "/v1/test/schema-scoped",
+                    get(|| async { "ok" }).route_layer(axum::middleware::from_fn(
+                        servers::http::authorize::bind_schema_scope,
+                    )),
+                )
         });
-        configurator
-            .configure(|router| router.route("/v1/test/schema-scoped", get(|| async { "ok" })));
 
         let services = Services::new(options.clone(), instance, plugins);
         let server = services

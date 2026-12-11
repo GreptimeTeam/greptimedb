@@ -763,28 +763,28 @@ pub(crate) mod tests {
         }
 
         // Supply catalog-scoped routes even when the dashboard feature is off.
-        let catalog_routes = Router::new()
+        let routes = Router::new()
             .nest(
                 "/v1/dashboards",
-                Router::new()
-                    .route("/", routing::get(authenticated))
-                    .route(
-                        "/{dashboard_name}",
-                        routing::post(authenticated).delete(authenticated),
-                    ),
+                Router::new().route("/", routing::get(authenticated)).route(
+                    "/{dashboard_name}",
+                    routing::post(authenticated).delete(authenticated),
+                ),
             )
             .nest(
                 "/v1",
-                Router::new().route("/users/current", routing::get(authenticated)),
+                Router::new()
+                    .route("/users/current", routing::get(authenticated))
+                    .route(
+                        "/schema-scoped",
+                        routing::get(authenticated)
+                            .post(authenticated)
+                            .route_layer(axum::middleware::from_fn(bind_schema_scope)),
+                    ),
             );
-        let schema_routes = Router::new().route(
-            "/v1/schema-scoped",
-            routing::get(authenticated).post(authenticated),
-        );
         let server = HttpServerBuilder::new(HttpOptions::default())
             .with_user_provider(std::sync::Arc::new(CatalogOnlyUserProvider))
-            .with_catalog_router(catalog_routes)
-            .with_extra_router(schema_routes)
+            .with_extra_router(routes)
             .build();
         let app = server.build(server.make_app()).unwrap();
 
@@ -842,7 +842,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_matches!(
-            provider.auth_catalog(id.clone(), password(), "greptime").await,
+            provider
+                .auth_catalog(id.clone(), password(), "greptime")
+                .await,
             Err(auth::error::Error::PermissionDenied { .. })
         );
         assert_matches!(

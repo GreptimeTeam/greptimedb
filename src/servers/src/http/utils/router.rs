@@ -16,40 +16,22 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 
-/// A thread-safe wrapper for Axum [`Router`]s that allows dynamic configuration
-/// of schema-scoped and catalog-scoped HTTP routes.
+/// A thread-safe wrapper for an Axum [`Router`] that allows for dynamic configuration.
 #[derive(Default, Clone)]
-pub struct RouterConfigurator {
-    schema_scoped: Arc<Mutex<Router>>,
-    catalog_scoped: Arc<Mutex<Router>>,
-}
+pub struct RouterConfigurator(Arc<Mutex<Router>>);
 
 impl RouterConfigurator {
-    /// Returns a clone of the schema-scoped [`Router`].
+    /// Returns a clone of the current [`Router`].
     pub fn router(&self) -> Router {
-        self.schema_scoped.lock().unwrap().clone()
+        self.0.lock().unwrap().clone()
     }
 
-    /// Applies a configuration function to the schema-scoped [`Router`].
+    /// Applies a configuration function to the current [`Router`].
     ///
     /// The provided closure receives the current router (cloned) and should return a new [`Router`].
     /// The internal router is then replaced with the result.
     pub fn configure(&self, f: impl FnOnce(Router) -> Router) {
-        let mut router = self.schema_scoped.lock().unwrap();
-        *router = f(router.clone());
-    }
-
-    /// Returns a clone of the catalog-scoped [`Router`].
-    pub fn catalog_router(&self) -> Router {
-        self.catalog_scoped.lock().unwrap().clone()
-    }
-
-    /// Applies a configuration function to the catalog-scoped [`Router`].
-    ///
-    /// Routes configured here require authentication (when enabled) without binding or
-    /// authorizing a single default schema.
-    pub fn configure_catalog_scoped(&self, f: impl FnOnce(Router) -> Router) {
-        let mut router = self.catalog_scoped.lock().unwrap();
+        let mut router = self.0.lock().unwrap();
         *router = f(router.clone());
     }
 }

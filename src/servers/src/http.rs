@@ -898,20 +898,6 @@ impl HttpServerBuilder {
     }
 
     pub fn with_extra_router(self, router: Router) -> Self {
-        let router = if router.has_routes() {
-            router.route_layer(middleware::from_fn(authorize::bind_schema_scope))
-        } else {
-            router
-        };
-        Self {
-            router: self.router.merge(router),
-            ..self
-        }
-    }
-
-    /// Merges a catalog-scoped router that requires authentication (when enabled)
-    /// without binding or authorizing a single default schema.
-    pub fn with_catalog_router(self, router: Router) -> Self {
         Self {
             router: self.router.merge(router),
             ..self
@@ -2129,14 +2115,22 @@ mod test {
             .with_user_provider(Arc::new(provider))
             .with_admin_checker(auth::DefaultPermissionChecker::arc())
             .with_extra_router(
-                Router::new().route("/admin/plugin", routing::get(|| async { StatusCode::OK })),
+                Router::new()
+                    .route("/admin/plugin", routing::get(|| async { StatusCode::OK }))
+                    .route(
+                        "/v1/scoped",
+                        routing::get(|| async { StatusCode::OK })
+                            .route_layer(middleware::from_fn(authorize::bind_schema_scope)),
+                    ),
             )
             .build();
         let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
         for (path, expected) in [
             ("/admin/plugin", StatusCode::OK),
-            ("/debug/workload_scheduler", StatusCode::UNAUTHORIZED),
-            ("/debug/workload_scheduler?db=operations", StatusCode::OK),
+            ("/admin/plugin?db=public", StatusCode::OK),
+            ("/debug/workload_scheduler", StatusCode::OK),
+            ("/v1/scoped", StatusCode::FORBIDDEN),
+            ("/v1/scoped?db=operations", StatusCode::OK),
         ] {
             assert_eq!(
                 client
