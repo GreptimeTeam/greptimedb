@@ -342,6 +342,7 @@ impl ObjectStoreLogStore {
                 reason: "max unpersisted age is zero",
             }
         );
+        init_object_store_wal_metrics();
         let recovery_started_at = Instant::now();
         let Recovered {
             mut catalog,
@@ -516,7 +517,6 @@ impl ObjectStoreLogStore {
         };
         #[cfg(test)]
         LIVE_ACTORS.fetch_add(1, Ordering::SeqCst);
-        init_object_store_wal_metrics();
         common_runtime::spawn_global(actor.run());
         let storage = match config.storage_provider.as_str() {
             "" => format!("the default storage ({})", io.storage()),
@@ -8221,6 +8221,27 @@ mod tests {
         }
     }
 
+    /// A reader of an object that does not exist, answering `delay` late.
+    struct DelayedMissingReader(Duration);
+
+    impl oio::Read for DelayedMissingReader {
+        async fn open(
+            &self,
+            _range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            tokio::time::sleep(self.0).await;
+            Err(mock::Error::new(ErrorKind::NotFound, "no such object"))
+        }
+
+        async fn read(
+            &self,
+            _range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+            tokio::time::sleep(self.0).await;
+            Err(mock::Error::new(ErrorKind::NotFound, "no such object"))
+        }
+    }
+
     #[tokio::test]
     async fn test_store_exports_its_metrics_while_idle() {
         let _serialized = SERIALIZED.lock().await;
@@ -8247,15 +8268,20 @@ mod tests {
                 "{name}"
             );
         }
+        // Opening creates the epoch start object, and nothing else counts.
+        family("greptime_logstore_object_store_wal_created_objects_total");
         for name in [
-            "greptime_logstore_object_store_wal_created_objects_total",
             "greptime_logstore_object_store_wal_create_failures_total",
             "greptime_logstore_object_store_wal_create_conflicts_total",
             "greptime_logstore_object_store_wal_poisoned_total",
             "greptime_logstore_object_store_wal_rejected_appends_total",
             "greptime_logstore_object_store_wal_stalled_appends_total",
         ] {
-            family(name);
+            assert_eq!(
+                0.0,
+                family(name).get_metric()[0].get_counter().value(),
+                "{name}"
+            );
         }
         store.stop().await.unwrap();
     }
@@ -8266,10 +8292,11 @@ mod tests {
         const DELAY: Duration = Duration::from_millis(100);
         let _serialized = SERIALIZED.lock().await;
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
-        // Writes take DELAY, and the object store refuses them while the
-        // switch is on.
+        // Writes take DELAY. While the switch is on, the object store refuses
+        // them, and the read that settles a refused write takes DELAY.
         let refusing = Arc::new(AtomicBool::new(false));
         let refuses = refusing.clone();
+        let refuses_reads = refusing.clone();
         let mock = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |_, _, inner| -> oio::Writer {
                 if refuses.load(Ordering::SeqCst) {
@@ -8279,6 +8306,13 @@ mod tests {
                         inner,
                         delay: DELAY,
                     })
+                }
+            }))
+            .reader_factory(Arc::new(move |_, _, inner| -> oio::Reader {
+                if refuses_reads.load(Ordering::SeqCst) {
+                    Box::new(DelayedMissingReader(DELAY))
+                } else {
+                    inner
                 }
             }))
             .build()
@@ -8320,10 +8354,14 @@ mod tests {
         let waits = batches as f64 * HOLD.as_secs_f64() + DELAY.as_secs_f64();
         assert!(durable - creates >= waits - 0.001, "{durable} {creates}");
 
-        // A create the object store refuses is timed too.
+        // A create the object store refuses is timed once, its settling read
+        // included.
+        let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum();
         refusing.store(true, Ordering::SeqCst);
         append(&store, region(1), "refused").await.unwrap_err();
         assert_eq!(count + batches as u64 + 1, timed());
+        let refused = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum() - creates;
+        assert!(refused >= DELAY.as_secs_f64() - 0.001, "{refused}");
         store.stop().await.unwrap();
     }
 
