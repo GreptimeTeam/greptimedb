@@ -165,6 +165,11 @@ pub struct QueryContext {
     /// Local-only opt-in for logical metric writes, independent of ordinary-table batching.
     #[builder(default)]
     logical_batching_enabled: bool,
+    /// Local-only switch of the broadcast fallback: the retry replans the query without the
+    /// broadcast materialization. Never transported in protobuf extensions, as no datanode reads
+    /// it.
+    #[builder(default)]
+    disable_broadcast_materialize: bool,
     /// Track which protocol the query comes from.
     #[builder(default)]
     channel: Channel,
@@ -650,6 +655,19 @@ impl QueryContext {
             .is_some_and(|(remote_query_id, value)| value == remote_query_id)
     }
 
+    /// Turns off the broadcast materialization of the distributed join rewrite for this query.
+    ///
+    /// The query level fallback of a failed broadcast materialization replans with this switch, so
+    /// the second plan is the frontend join the default planner produces.
+    pub fn set_disable_broadcast_materialize(&mut self) {
+        self.disable_broadcast_materialize = true;
+    }
+
+    /// Whether this query must keep the frontend join instead of materializing a broadcast side.
+    pub fn disable_broadcast_materialize(&self) -> bool {
+        self.disable_broadcast_materialize
+    }
+
     pub fn extensions(&self) -> HashMap<String, String> {
         self.extensions.clone()
     }
@@ -927,6 +945,7 @@ impl QueryContextBuilder {
             confirmed_writes: false,
             memory_scope: self.memory_scope.unwrap_or_default(),
             logical_batching_enabled: self.logical_batching_enabled.unwrap_or_default(),
+            disable_broadcast_materialize: self.disable_broadcast_materialize.unwrap_or_default(),
             process_id: self.process_id.unwrap_or_default(),
             conn_info: self.conn_info.unwrap_or_default(),
             protocol_ctx: self.protocol_ctx.unwrap_or_default(),
@@ -1069,8 +1088,8 @@ impl ConfigurationVariables {
         self.query_options.read().unwrap().clone()
     }
 
-    /// Whether the session opted into the cost heuristic of the distributed broadcast join
-    /// (`SET experimental_dist_join = true`).
+    /// Whether the session opted into the cost heuristic of the materialized broadcast join
+    /// rewrite (`SET experimental_dist_join = true`).
     pub fn experimental_dist_join(&self) -> bool {
         **self.experimental_dist_join.load()
     }
