@@ -400,6 +400,7 @@ async fn ingest_remote_write_v1_inner(
         }
         return Ok(PromWriteResult {
             written: outcome.written,
+            discarded_exemplars: 0,
             cost: outcome.cost,
             accepted: outcome.accepted,
         });
@@ -414,6 +415,7 @@ async fn ingest_remote_write_v1_inner(
     .await
     .map(|outcome| PromWriteResult {
         written: [outcome.rows_written, 0, 0],
+        discarded_exemplars: 0,
         cost: outcome.write_cost,
         accepted: false,
     })
@@ -452,6 +454,7 @@ async fn remote_write_v2(
     {
         Ok(PromWriteResult {
             written,
+            discarded_exemplars,
             cost,
             accepted,
         }) => {
@@ -460,7 +463,7 @@ async fn remote_write_v2(
                 &mut headers,
                 written[0],
                 written[1],
-                written[2],
+                written[2].saturating_add(discarded_exemplars),
             );
             let status = if accepted {
                 StatusCode::ACCEPTED
@@ -519,6 +522,7 @@ pub(crate) async fn ingest_remote_write_v2(
             });
         }
     };
+    let discarded_exemplars = req.discarded_exemplars;
     if has_pipeline && req.exemplar_count > 0 {
         return Err(PromWriteV2Error {
             error: error::NotSupportedSnafu {
@@ -591,6 +595,7 @@ pub(crate) async fn ingest_remote_write_v2(
         }
         return Ok(PromWriteResult {
             written: outcome.written,
+            discarded_exemplars,
             cost: outcome.cost,
             accepted: outcome.accepted,
         });
@@ -607,6 +612,7 @@ pub(crate) async fn ingest_remote_write_v2(
     debug_assert!(outcome.histograms_written <= histogram_count);
     Ok(PromWriteResult {
         written: [outcome.samples_written, outcome.histograms_written, 0],
+        discarded_exemplars,
         cost: outcome.write_cost,
         accepted: outcome.accepted,
     })
@@ -682,6 +688,8 @@ pub(crate) struct PromWriteError {
 pub(crate) struct PromWriteResult {
     /// Written counts, or accepted counts when v2 asynchronous batching is enabled.
     pub(crate) written: [u64; 3],
+    /// Intentionally discarded exemplars acknowledged only on HTTP success, excluded from `written`.
+    pub(crate) discarded_exemplars: u64,
     pub(crate) cost: usize,
     pub(crate) accepted: bool,
 }
@@ -1738,10 +1746,12 @@ mod tests {
             ("partial", StatusCode::INTERNAL_SERVER_ERROR, "1"),
             ("queued", StatusCode::ACCEPTED, "2"),
         ] {
-            let request = crate::prom_remote_write::v2::test_util::request_with_labels_and_samples(
-                vec![("__name__", name)],
-                vec![api::greptime_proto::io::prometheus::write::v2::Sample::default(); 2],
-            );
+            let mut request =
+                crate::prom_remote_write::v2::test_util::request_with_labels_and_samples(
+                    vec![("__name__", name)],
+                    vec![api::greptime_proto::io::prometheus::write::v2::Sample::default(); 2],
+                );
+            request.timeseries[0].exemplars.push(Default::default());
             let body =
                 Bytes::from(crate::prom_store::snappy_compress(&request.encode_to_vec()).unwrap());
             let mut state = test_state();
@@ -1770,7 +1780,11 @@ mod tests {
             );
             assert_eq!(
                 response.headers()[REMOTE_WRITE_V2_EXEMPLARS_WRITTEN_HEADER],
-                "0"
+                if expected_status.is_success() {
+                    "1"
+                } else {
+                    "0"
+                }
             );
         }
     }
@@ -2495,14 +2509,30 @@ mod tests {
             memory_limiter: ServerMemoryLimiter::default(),
         };
 
+        let Ok(result) = ingest_remote_write_v2(
+            &state(false),
+            db,
+            false,
+            false,
+            QueryContext::with("greptime", "public"),
+            mixed_body.clone(),
+            0,
+        )
+        .await
+        else {
+            panic!("mixed batch should succeed")
+        };
+        assert_eq!(result.written, [2, 1, 0]);
+        assert_eq!(result.discarded_exemplars, 3);
+
         for (body, store_exemplars, pipeline, status, headers, expected_dropped) in [
-            // Disabled storage mixed batch -> 204 with actual sample/histogram counts and 0 exemplars.
+            // Disabled storage mixed batch -> 204 with actual sample/histogram counts and acknowledged discards.
             (
                 &mixed_body,
                 false,
                 None,
                 StatusCode::NO_CONTENT,
-                ["2", "1", "0"],
+                ["2", "1", "3"],
                 3,
             ),
             // Disabled storage mixed batch + pipeline -> 204, pipeline ignored, exemplars dropped.
@@ -2511,7 +2541,7 @@ mod tests {
                 false,
                 Some("pipeline"),
                 StatusCode::NO_CONTENT,
-                ["2", "1", "0"],
+                ["2", "1", "3"],
                 3,
             ),
             // Enabled storage mixed batch + pipeline -> 400 rejecting pipelines with exemplars.
@@ -2523,13 +2553,21 @@ mod tests {
                 ["0", "0", "0"],
                 0,
             ),
-            // Disabled storage exemplar-only batch -> 204 with all-zero headers (v1.3.2 compatibility).
+            (
+                &exemplar_only_body,
+                true,
+                None,
+                StatusCode::NO_CONTENT,
+                ["0", "0", "2"],
+                0,
+            ),
+            // Disabled storage exemplar-only batch -> 204 acknowledging both discards.
             (
                 &exemplar_only_body,
                 false,
                 None,
                 StatusCode::NO_CONTENT,
-                ["0", "0", "0"],
+                ["0", "0", "2"],
                 2,
             ),
         ] {
@@ -2563,7 +2601,9 @@ mod tests {
                 headers[2]
             );
             assert_eq!(dropped.get() - before_dropped, expected_dropped);
-            assert_eq!(written_exemplars.get() - before_written, 0);
+            if !store_exemplars {
+                assert_eq!(written_exemplars.get() - before_written, 0);
+            }
         }
     }
 
