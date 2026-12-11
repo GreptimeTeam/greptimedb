@@ -249,6 +249,32 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
         .collect()
 }
 
+/// Whether the scan's own time range already implies every one of `conjuncts`, so
+/// treating them as satisfied cannot admit a row they reject.
+///
+/// `implied_time_range_from_exprs` returns a range `I` in which the conjunction `C` of the
+/// conjuncts holds at every timestamp (`t ∈ I ⇒ C(t)`), so a scan range `R ⊆ I` also satisfies
+/// `C` everywhere it can yield a row, and replaying `C` drops no row of `R`. Every row a sample
+/// source yields after [`filter_visibility`] lies inside `input.time_range`: a source that clips
+/// keeps the `ceil(start)..ceil(end)` slice of it in the sample time unit and returns a block
+/// whole only when the block crosses neither bound, and a source that does not clip is filtered
+/// against the range itself. A conjunct the extractor cannot fold into a range answers `None`,
+/// which is "unknown" rather than "no rows", so it keeps its replay.
+fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr]) -> bool {
+    let input = &context.input;
+    let Some(range) = input.time_range.as_ref() else {
+        return false;
+    };
+    let metadata = input.region_metadata();
+    let time_index = &metadata.time_index_column().column_schema;
+    implied_time_range_from_exprs(
+        &time_index.name,
+        metadata.time_index_type().unit(),
+        conjuncts,
+    )
+    .is_some_and(|implied| range.and(&implied) == *range)
+}
+
 struct Candidate {
     /// The canonical sparse key: the identity every comparison, sample attribution and output
     /// chunk uses. It must not be qualified by region: every region holding a fragment of one
@@ -800,15 +826,10 @@ impl ColumnarPreparedSource {
     }
 
     fn scan_range_covers_residuals(&self) -> bool {
-        let input = &self.context.input;
-        let metadata = input.region_metadata();
-        let time_index = &metadata.time_index_column().column_schema;
-        let Some(range) = input.time_range.as_ref() else {
-            return false;
-        };
         // Discovery already applies the tag conjuncts. Every other conjunct must
         // follow from the bounds enforced by the sample visibility check.
-        let mut residuals = predicate_conjuncts(input.predicate_group().predicate());
+        let metadata = self.context.input.region_metadata();
+        let mut residuals = predicate_conjuncts(self.context.input.predicate_group().predicate());
         residuals.retain(|expr| {
             !expr.column_refs().iter().all(|column| {
                 metadata
@@ -816,12 +837,54 @@ impl ColumnarPreparedSource {
                     .is_some_and(|column| column.semantic_type == SemanticType::Tag)
             })
         });
-        implied_time_range_from_exprs(
-            &time_index.name,
-            metadata.time_index_type().unit(),
-            &residuals,
-        )
-        .is_some_and(|implied| range.and(&implied) == *range)
+        scan_range_implies_time_conjuncts(&self.context, &residuals)
+    }
+
+    /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
+    /// block before the merge, and the remaining conjuncts replayed after it.
+    ///
+    /// The first list is empty when the scan time range already implies those conjuncts
+    /// (see [`scan_range_implies_time_conjuncts`]), so replaying them cannot drop a row.
+    #[allow(clippy::type_complexity)]
+    fn compile_predicates(
+        &self,
+    ) -> Result<(
+        Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+        Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+    )> {
+        let context = &self.context;
+        let mut filters = Vec::new();
+        let mut time_conjuncts = Vec::new();
+        let mut time_filters = Vec::new();
+        if !matches!(self.labels, RawLabelSource::Explicit) || context.input.compaction {
+            return Ok((time_filters, filters));
+        }
+        // Batch output keeps this schema before and after the merge.
+        let schema = context.input.mapper.input_arrow_schema(false);
+        let time_index = &context
+            .input
+            .region_metadata()
+            .time_index_column()
+            .column_schema
+            .name;
+        for expr in predicate_conjuncts(context.input.predicate_group().predicate()) {
+            let filter = Predicate::to_physical_expr(expr, &schema)
+                .map_err(|error| invalid(error.to_string()))?;
+            if expr
+                .column_refs()
+                .iter()
+                .all(|column| &column.name == time_index)
+            {
+                time_conjuncts.push(expr);
+                time_filters.push(filter);
+            } else {
+                filters.push(filter);
+            }
+        }
+        if scan_range_implies_time_conjuncts(context, &time_conjuncts) {
+            time_filters.clear();
+        }
+        Ok((time_filters, filters))
     }
 
     fn read_output(
@@ -843,35 +906,12 @@ impl ColumnarPreparedSource {
         let dedup_append_raw = self.dedup_append_raw;
         let sample_partition = self.sample_partition.clone();
         // Time-only conjuncts drop every version of a (series, time) key alike, so they
-        // commute with dedup and must run before the merge: a row selector inside the
-        // merge would otherwise pick a row they reject. Other conjuncts may depend on
-        // which version dedup keeps and stay after the merge. Volatile conjuncts never get
-        // here: DataFusion's `PushDownFilter` keeps them in the `Filter` above the scan.
-        let mut time_filters = Vec::new();
-        let mut filters = Vec::new();
-        if matches!(self.labels, RawLabelSource::Explicit) && !context.input.compaction {
-            // Batch output keeps this schema before and after the merge.
-            let schema = context.input.mapper.input_arrow_schema(false);
-            let time_index = &context
-                .input
-                .region_metadata()
-                .time_index_column()
-                .column_schema
-                .name;
-            for expr in predicate_conjuncts(context.input.predicate_group().predicate()) {
-                let filter = Predicate::to_physical_expr(expr, &schema)
-                    .map_err(|error| invalid(error.to_string()))?;
-                if expr
-                    .column_refs()
-                    .iter()
-                    .all(|column| &column.name == time_index)
-                {
-                    time_filters.push(filter);
-                } else {
-                    filters.push(filter);
-                }
-            }
-        }
+        // commute with dedup and, when they still need replaying, must run before the merge:
+        // a row selector inside the merge would otherwise pick a row they reject. Other
+        // conjuncts may depend on which version dedup keeps and stay after the merge.
+        // Volatile conjuncts never get here: DataFusion's `PushDownFilter` keeps them in the
+        // `Filter` above the scan.
+        let (time_filters, filters) = self.compile_predicates()?;
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
@@ -1234,6 +1274,31 @@ fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordB
     RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
 }
 
+/// Materializes a tag column that holds one value for the whole block: one dictionary value and an
+/// all-zero key array.
+///
+/// A missing value must be a null key, not a valid key pointing at a null entry, or the row would
+/// not report null.
+fn constant_tag_array(value: Option<&str>, rows: usize, data_type: &DataType) -> Result<ArrayRef> {
+    if let DataType::Dictionary(key, dictionary_value) = data_type
+        && matches!(key.as_ref(), DataType::UInt32)
+        && matches!(dictionary_value.as_ref(), DataType::Utf8)
+    {
+        let Some(value) = value else {
+            // A valid key 0 pointing at a null entry would not report `is_null`.
+            return Ok(datatypes::arrow::array::new_null_array(data_type, rows));
+        };
+        return Ok(Arc::new(
+            DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from_value(0, rows),
+                Arc::new(StringArray::from(vec![value])),
+            )
+            .context(ComputeArrowSnafu)?,
+        ));
+    }
+    Ok(Arc::new(StringArray::from(vec![value; rows])))
+}
+
 fn sample_to_flat(
     batch: RecordBatch,
     candidate: &Candidate,
@@ -1291,7 +1356,7 @@ fn sample_to_flat(
                             .tags
                             .get(&column.column_id)
                             .ok_or_else(|| invalid("missing series tag"))?;
-                        Arc::new(StringArray::from(vec![value.as_deref(); batch.num_rows()]))
+                        constant_tag_array(value.as_deref(), batch.num_rows(), field.data_type())?
                     }
                 } else {
                     match batch.column_by_name(name) {
