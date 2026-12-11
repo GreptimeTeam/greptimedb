@@ -132,14 +132,18 @@ impl CountWildcardToTimeIndexRule {
             AggregateFunction {
                 func,
                 ..
-            } if func.name() == "count" && Self::args_at_most_wildcard_or_literal_one(args))
+            } if func.name() == "count"
+                && !aggregate_function.params.distinct
+                && Self::args_at_most_wildcard_or_literal_one(args))
     }
 
     fn is_count_star_window_aggregate(window_function: &WindowFunction) -> bool {
         let args = &window_function.params.args;
         matches!(window_function.fun,
                 WindowFunctionDefinition::AggregateUDF(ref udaf)
-                    if udaf.name() == "count" && Self::args_at_most_wildcard_or_literal_one(args))
+                    if udaf.name() == "count"
+                        && !window_function.params.distinct
+                        && Self::args_at_most_wildcard_or_literal_one(args))
     }
 }
 
@@ -420,6 +424,22 @@ mod test {
             .analyze(filtered, &config)
             .unwrap();
         assert_count_argument_literal_one(&filtered);
+
+        // `count(DISTINCT 1)` counts distinct values of a constant, not rows.
+        let distinct = LogicalPlanBuilder::from(source_plan("source"))
+            .aggregate(
+                Vec::<Expr>::new(),
+                vec![datafusion::functions_aggregate::expr_fn::count_distinct(
+                    lit(1i64),
+                )],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let distinct = CountWildcardToTimeIndexRule
+            .analyze(distinct, &config)
+            .unwrap();
+        assert_count_argument_literal_one(&distinct);
     }
 
     #[test]

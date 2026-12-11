@@ -505,6 +505,7 @@ impl ParquetReaderBuilder {
         )?;
         if self.skip_fixed_columns
             && region_meta.primary_key_encoding == PrimaryKeyEncoding::Dense
+            && read_format.batch_has_raw_pk_columns()
             && self.expected_metadata.as_ref().is_some_and(|expected| {
                 read_format_matches_projection(expected, &read_cols, &read_format)
             })

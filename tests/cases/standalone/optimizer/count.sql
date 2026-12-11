@@ -118,6 +118,10 @@ select count(1) from count_where_bug where num != 3;
 
 select count(1) from count_where_bug where num != 3;
 
+select count(distinct 1) from count_where_bug;
+
+select distinct count(distinct 1) over () from count_where_bug;
+
 drop table count_where_bug;
 
 -- partition-ed Append table

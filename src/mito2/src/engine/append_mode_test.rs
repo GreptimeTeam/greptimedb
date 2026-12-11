@@ -604,3 +604,68 @@ async fn test_append_mode_query_without_time_index_with_format(flat_format: bool
 +-------+---------+";
     assert_eq!(expected, sort_batches_and_print(&batches, &["tag_0"]));
 }
+
+/// Raw batches keep the time index and internal columns after the projected ones, even
+/// when an unordered scan of the query path would leave them out.
+#[tokio::test]
+async fn test_append_mode_scan_batch_keeps_fixed_columns() {
+    use futures::TryStreamExt;
+
+    use crate::read::stream::ScanBatch;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // Columns: tag_0, field_0, ts.
+    let request = ScanRequest {
+        projection: Some(vec![1]),
+        ..Default::default()
+    };
+    let batches: Vec<_> = engine
+        .scan_batch(region_id, request, true)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(!batches.is_empty());
+    for batch in batches {
+        let ScanBatch::RecordBatch(batch) = batch else {
+            panic!("unordered scan returns record batches");
+        };
+        let names: Vec<_> = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        assert_eq!(
+            names,
+            ["field_0", "ts", "__primary_key", "__sequence", "__op_type"]
+        );
+    }
+}
