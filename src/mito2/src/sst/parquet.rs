@@ -1749,8 +1749,8 @@ mod tests {
         // A new read-ahead keeps one row group ahead, so a scan that stops early
         // wastes at most one row group.
         let mut read_ahead = ReadAhead::default();
-        assert!(read_ahead.try_read(2, &ranges[1], &ranges[2]));
-        assert!(!read_ahead.try_read(3, &ranges[1], &ranges[3]));
+        assert!(read_ahead.try_read(2, &ranges[2]));
+        assert!(!read_ahead.try_read(3, &ranges[3]));
 
         // The row group read ahead reads nothing more from storage; the others do.
         // The read ahead still shows in the metrics of the reader that uses it.
@@ -1786,40 +1786,46 @@ mod tests {
 
         // Bytes read ahead for another row group are not used.
         let mut read_ahead = ReadAhead::default();
-        assert!(read_ahead.try_read(2, &ranges[1], &ranges[2]));
+        assert!(read_ahead.try_read(2, &ranges[2]));
         let (batches, storage_reads, _) = read(&ranges[3], read_ahead.take(2), &reads).await;
         assert!(storage_reads > 0);
         assert_eq!(batches, read(&ranges[3], None, &reads).await.0);
     }
 
     #[tokio::test]
-    async fn test_read_ahead_leaves_room_for_current_file() {
+    async fn test_read_ahead_uses_its_own_memory_share() {
         use crate::read::read_ahead::ReadAhead;
 
         let mut env = TestEnv::new().await;
         let store = env.init_object_store_manager();
-        let tracker = QueryMemoryTracker::builder(1024 * 1024).build();
-        let large = read_ahead_test_ranges(store.clone(), 2048, Some(tracker.clone())).await;
-        let small = read_ahead_test_ranges(store, 128, Some(tracker.clone())).await;
+        let tracker = QueryMemoryTracker::builder(4 * 1024 * 1024)
+            .optional_percent(50)
+            .build();
+        let ranges = read_ahead_test_ranges(store, 2048, Some(tracker.clone())).await;
 
-        // Leave exactly enough free for the large file's decoder.
-        let mut reader = large[0].flat_reader(None, None).await.unwrap().unwrap();
-        assert!(reader.next_batch().await.unwrap().is_some());
-        let decode_bytes = tracker.current();
-        drop(reader);
-        let occupied = tracker.reserve(tracker.limit() - decode_bytes).unwrap();
+        // Required work holding its whole share doesn't stop reading ahead.
+        let required = tracker.reserve(tracker.limit()).unwrap();
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(1, &ranges[1]));
+        let charged = tracker.optional_current();
+        assert!(charged > 0);
+        drop(required);
 
-        let mut window = ReadAhead::default();
-        assert!(!window.try_read(1, &large[0], &small[0]));
-        let mut reader = large[0].flat_reader(None, None).await.unwrap().unwrap();
-        assert!(reader.next_batch().await.unwrap().is_some());
-        drop(reader);
-        assert!(window.try_read(1, &small[0], &small[1]));
-        drop(window);
+        // A finished read handed to its reader stays charged to the window until the
+        // reader drops it; then its memory is released.
+        let read = read_ahead.take(1).unwrap();
+        read.clone().load().await;
+        assert_eq!(read_ahead.live_bytes(), read.len());
+        drop(read);
+        drop(read_ahead);
+        assert_eq!(tracker.optional_current(), 0);
 
-        // A cross-file read is admitted when both decoders have enough headroom.
-        drop(occupied);
-        assert!(ReadAhead::default().try_read(1, &large[0], &small[0]));
+        // A used-up share declines the read.
+        let optional = tracker
+            .try_reserve_optional(2 * 1024 * 1024 - charged / 2)
+            .unwrap();
+        assert!(!ReadAhead::default().try_read(2, &ranges[2]));
+        drop(optional);
     }
 
     #[tokio::test]

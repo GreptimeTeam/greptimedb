@@ -1621,7 +1621,7 @@ pub fn build_flat_file_range_scan_stream(
             if let Some(read_ahead) = read_ahead.as_mut() {
                 prefetched = read_ahead.take(i as u64).or(prefetched);
                 for (j, next) in ranges.iter().enumerate().skip(i + 1).take(MAX_ROW_GROUPS) {
-                    if !read_ahead.try_read(j as u64, &ranges[i], next) {
+                    if !read_ahead.try_read(j as u64, next) {
                         break;
                     }
                 }

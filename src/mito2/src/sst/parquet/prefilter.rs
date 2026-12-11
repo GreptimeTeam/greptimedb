@@ -1374,7 +1374,7 @@ fn identity_prefilter_result(
     }
 }
 
-fn identity_row_selection(
+pub(crate) fn identity_row_selection(
     original_selection: &Option<RowSelection>,
     row_count: usize,
 ) -> RowSelection {

@@ -606,6 +606,9 @@ impl<S: Stream<Item = Result<RecordBatch>> + Unpin> Stream for RecordBatchStream
 pub struct QueryMemoryTracker {
     manager: MemoryManager<CallbackMemoryMetrics>,
     metrics: CallbackMemoryMetrics,
+    /// Share of the limit for optional work, kept apart so it never takes memory
+    /// that required reservations need. `None` admits no optional work.
+    optional: Option<MemoryManager<CallbackMemoryMetrics>>,
 }
 
 impl fmt::Debug for QueryMemoryTracker {
@@ -625,6 +628,7 @@ impl QueryMemoryTracker {
     pub fn builder(limit: usize) -> QueryMemoryTrackerBuilder {
         QueryMemoryTrackerBuilder {
             limit,
+            optional_percent: 0,
             on_update: None,
             on_exhausted: None,
             on_reject: None,
@@ -662,17 +666,18 @@ impl QueryMemoryTracker {
         Ok(tracker.guard)
     }
 
-    /// Reserves `bytes` only if `headroom` bytes stay free after the reservation.
-    /// Returns `None` without counting a rejection otherwise. For optional work that
-    /// must not take the memory required work needs.
-    pub fn try_reserve_with_headroom(
-        &self,
-        bytes: usize,
-        headroom: usize,
-    ) -> Option<QueryMemoryReservation> {
-        let inner = self.manager.probe(bytes as u64)?;
-        (self.manager.available_bytes() >= headroom as u64)
-            .then_some(QueryMemoryReservation { inner })
+    /// Reserves `bytes` from the share of the limit set aside for optional work.
+    /// Returns `None`, without counting a rejection, when that share is used up.
+    pub fn try_reserve_optional(&self, bytes: usize) -> Option<QueryMemoryReservation> {
+        let inner = self.optional.as_ref()?.probe(bytes as u64)?;
+        Some(QueryMemoryReservation { inner })
+    }
+
+    /// Bytes reserved for optional work.
+    pub fn optional_current(&self) -> usize {
+        self.optional
+            .as_ref()
+            .map_or(0, |optional| optional.used_bytes() as usize)
     }
 
     fn reject_error(
@@ -701,6 +706,7 @@ impl QueryMemoryTracker {
 /// Builder for constructing a [`QueryMemoryTracker`] with optional callbacks.
 pub struct QueryMemoryTrackerBuilder {
     limit: usize,
+    optional_percent: usize,
     on_update: Option<UpdateCallback>,
     on_exhausted: Option<UnitCallback>,
     on_reject: Option<RejectCallback>,
@@ -743,16 +749,36 @@ impl QueryMemoryTrackerBuilder {
         self
     }
 
+    /// Sets aside `percent` of a nonzero limit for [`QueryMemoryTracker::try_reserve_optional`];
+    /// required reservations get the rest. Without a limit, both are unlimited.
+    pub fn optional_percent(mut self, percent: usize) -> Self {
+        self.optional_percent = percent.min(100);
+        self
+    }
+
     /// Build a [`QueryMemoryTracker`] from this builder.
     pub fn build(self) -> QueryMemoryTracker {
         let metrics = CallbackMemoryMetrics::new(self.on_update, self.on_exhausted, self.on_reject);
+        let optional_limit = self.limit * self.optional_percent / 100;
         let manager = MemoryManager::with_granularity(
-            self.limit as u64,
+            (self.limit - optional_limit) as u64,
             PermitGranularity::Kilobyte,
             metrics.clone(),
         );
+        // A zero limit is unlimited, for the manager and for optional work.
+        let optional = (self.limit == 0 || optional_limit > 0).then(|| {
+            MemoryManager::with_granularity(
+                optional_limit as u64,
+                PermitGranularity::Kilobyte,
+                CallbackMemoryMetrics::new(None, None, None),
+            )
+        });
 
-        QueryMemoryTracker { manager, metrics }
+        QueryMemoryTracker {
+            manager,
+            metrics,
+            optional,
+        }
     }
 }
 
@@ -1385,28 +1411,32 @@ mod tests {
     }
 
     #[test]
-    fn test_reserve_with_headroom_leaves_room_for_required_work() {
+    fn test_optional_reservations_use_their_own_share() {
         let rejected = Arc::new(AtomicUsize::new(0));
         let rejected_counter = rejected.clone();
         let tracker = QueryMemoryTracker::builder(10 * MB)
+            .optional_percent(20)
             .on_reject(move || {
                 rejected_counter.fetch_add(1, Ordering::Relaxed);
             })
             .build();
+        assert_eq!(tracker.limit(), 8 * MB);
 
-        // 4 MiB of optional work would leave 6 MiB, less than the 8 MiB required work needs.
-        assert!(tracker.try_reserve_with_headroom(4 * MB, 8 * MB).is_none());
-        assert_eq!(tracker.current(), 0);
+        // Optional work fills its 2 MiB share; required work still gets all 8 MiB.
+        let optional = tracker.try_reserve_optional(2 * MB).unwrap();
+        assert!(tracker.try_reserve_optional(1).is_none());
         assert_eq!(rejected.load(Ordering::Relaxed), 0);
-
-        let small = tracker.try_reserve_with_headroom(300, 600).unwrap();
-        assert_eq!(tracker.current(), 1024);
-        drop(small);
-
-        let optional = tracker.try_reserve_with_headroom(2 * MB, 8 * MB).unwrap();
-        assert_eq!(tracker.current(), 2 * MB);
         let _required = tracker.reserve(8 * MB).unwrap();
         drop(optional);
-        assert_eq!(tracker.current(), 8 * MB);
+
+        // Rounding keeps the permit a small reservation was charged.
+        let small = tracker.try_reserve_optional(300).unwrap();
+        assert_eq!(tracker.optional_current(), 1024);
+        drop(small);
+
+        // Without a share, optional work gets nothing under a limit.
+        let tracker = QueryMemoryTracker::builder(10 * MB).build();
+        assert_eq!(tracker.limit(), 10 * MB);
+        assert!(tracker.try_reserve_optional(1).is_none());
     }
 }

@@ -15,6 +15,8 @@
 //! Reads the row groups a scan reads next while it decodes the current one.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::task::JoinSet;
@@ -26,8 +28,10 @@ use crate::sst::parquet::push_decoder::PrefetchedRanges;
 /// Maximum number of row groups read ahead of the one being read. Callers also
 /// look at most this many row groups ahead.
 pub(crate) const MAX_ROW_GROUPS: usize = 8;
-/// Maximum bytes held ahead of the row group being read.
+/// Maximum bytes a read-ahead holds, until their readers drop them.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Percent of the scan memory limit set aside for reading ahead.
+pub(crate) const MEMORY_PERCENT: usize = 15;
 
 /// Returns whether scans of `input` read ahead. Compaction is left out, since its
 /// memory budget does not cover read-ahead. Last-row scans are left out, since they
@@ -53,7 +57,9 @@ pub(crate) fn read_ahead_enabled(input: &ScanInput) -> bool {
 pub(crate) struct ReadAhead {
     /// Row groups read or being read but not reached yet, in key order.
     ahead: VecDeque<(u64, PrefetchedRanges)>,
-    bytes: u64,
+    /// Bytes read ahead and not dropped yet, including those handed to readers that
+    /// haven't consumed them.
+    live: Arc<AtomicU64>,
     /// Number of row groups to keep ahead, in `1..=MAX_ROW_GROUPS`.
     distance: usize,
     /// Whether `distance` adapts to storage waits.
@@ -67,7 +73,7 @@ impl Default for ReadAhead {
     fn default() -> Self {
         Self {
             ahead: VecDeque::new(),
-            bytes: 0,
+            live: Arc::default(),
             distance: 1,
             adaptive: true,
             reads: JoinSet::new(),
@@ -92,7 +98,6 @@ impl ReadAhead {
             && *front <= key
         {
             let (front, read) = self.ahead.pop_front().unwrap();
-            self.bytes -= read.len();
             if front == key {
                 if self.adaptive {
                     self.distance = if read.is_ready() {
@@ -110,20 +115,25 @@ impl ReadAhead {
 
     /// Starts reading `range` ahead if the window has room. Returns false if it does
     /// not read `range`, so later row groups must wait too.
-    pub(crate) fn try_read(&mut self, key: u64, current: &FileRange, range: &FileRange) -> bool {
+    pub(crate) fn try_read(&mut self, key: u64, range: &FileRange) -> bool {
         if self.ahead.back().is_some_and(|(last, _)| *last >= key) {
             return true;
         }
         if self.ahead.len() >= self.distance {
             return false;
         }
-        let Some(read) = range.read_ahead_request(MAX_BYTES - self.bytes, current) else {
+        let live = self.live.load(Ordering::Relaxed);
+        let Some(read) = range.read_ahead_request(MAX_BYTES.saturating_sub(live)) else {
             return false;
         };
-        let len = read.len();
+        read.charge_to(&self.live);
         self.reads.spawn(read.clone().load());
         self.ahead.push_back((key, read));
-        self.bytes += len;
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.live.load(Ordering::Relaxed)
     }
 }

@@ -656,15 +656,15 @@ impl SamplesReader {
                 let roots = futures::stream::iter(selected).map(|index| {
                     let group = &groups[index];
                     let root = load_metadata_page(cache.as_ref(), reader, object.clone(), &group.root, group.depth, group.areas(), &manifest);
-                    async move {
-                        let started = Instant::now();
-                        let root = root.await?;
-                        Ok::<_, crate::error::Error>((index, root, started.elapsed()))
-                    }
+                    async move { Ok::<_, crate::error::Error>((index, root.await?)) }
                 }).buffered(2);
                 futures::pin_mut!(roots);
                 let mut next_index = 0;
-                while let Some((index, root, elapsed)) = roots.try_next().await? {
+                loop {
+                    // Only the wait counts, not the time the consumer spends on the previous group.
+                    let wait_started = Instant::now();
+                    let Some((index, root)) = roots.try_next().await? else { break };
+                    let elapsed = wait_started.elapsed();
                     // A pruned group breaks adjacency even though neither its root nor its keys were read.
                     adjacent &= index == next_index;
                     next_index = index + 1;

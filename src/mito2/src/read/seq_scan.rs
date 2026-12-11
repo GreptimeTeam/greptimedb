@@ -537,7 +537,9 @@ impl SeqScan {
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&partition_ranges);
         let mut partition_pruner = PartitionPruner::new(pruner, &partition_ranges);
-        if read_ahead_across_ranges(&stream_ctx) {
+        // Files built concurrently start their first reads together, so reading the
+        // next file ahead would hide no wait and mostly read bytes for files built first.
+        if file_scan_semaphore.is_none() && read_ahead_across_ranges(&stream_ctx) {
             partition_pruner = partition_pruner.with_read_ahead(false);
         }
         let partition_pruner = Arc::new(partition_pruner);

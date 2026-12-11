@@ -83,11 +83,11 @@ use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRec
 use crate::sst::parquet::metadata::MetadataLoader;
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
-    has_cached_prefilter_result, prefilter_read_projection,
+    has_cached_prefilter_result, identity_row_selection, prefilter_read_projection,
 };
 use crate::sst::parquet::push_decoder::{
     PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
-    first_fetch_ranges, projected_uncompressed_size,
+    first_fetch_ranges,
 };
 use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
@@ -638,21 +638,8 @@ impl ParquetReaderBuilder {
             })
             .collect::<Result<HashMap<_, _>>>()?;
 
-        let max_decode_bytes = if self.memory_tracker.is_some() {
-            parquet_meta
-                .row_groups()
-                .iter()
-                .filter_map(|row_group| {
-                    projected_uncompressed_size(row_group, &projection_plan.mask)
-                })
-                .max()
-                .unwrap_or(0)
-        } else {
-            0
-        };
         let reader_builder = RowGroupReaderBuilder {
             memory_tracker: self.memory_tracker.clone(),
-            max_decode_bytes,
             file_handle: self.file_handle.clone(),
             file_path,
             parquet_meta,
@@ -1806,8 +1793,6 @@ pub(crate) struct RowGroupReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
-    /// Largest memory decoding a row group of the file reserves from `memory_tracker`.
-    pub(super) max_decode_bytes: usize,
 }
 
 /// Context passed to [RowGroupReaderBuilder::build()] carrying all information
@@ -1942,14 +1927,12 @@ impl RowGroupReaderBuilder {
     /// Prepares a read of the ranges the first read of `row_group_idx` fetches: the
     /// prefilter columns if a prefilter applies, the projection otherwise. `None` if
     /// that read needs no data, may read other columns because a prefilter result is
-    /// cached, exceeds `max_len` bytes, or would leave too little scan memory to decode
-    /// a row group.
+    /// cached, exceeds `max_len` bytes, or finds the read-ahead memory share used up.
     pub(crate) fn read_ahead_request(
         &self,
         row_group_idx: usize,
-        row_selection: Option<RowSelection>,
+        mut row_selection: Option<RowSelection>,
         max_len: u64,
-        current_decode_bytes: usize,
     ) -> Option<PrefetchedRanges> {
         let projection = match &self.prefilter_builder {
             Some(builder) => {
@@ -1962,11 +1945,19 @@ impl RowGroupReaderBuilder {
                 ) {
                     return None;
                 }
-                prefilter_read_projection(
+                match prefilter_read_projection(
                     &prefilter_ctx,
                     self.parquet_meta.file_metadata().schema_descr(),
-                )
-                .unwrap_or_else(|| self.projection.mask.clone())
+                ) {
+                    Some(projection) => projection,
+                    None => {
+                        // The projection pass then reads with the prefilter's selection.
+                        let row_count =
+                            self.parquet_meta.row_group(row_group_idx).num_rows() as usize;
+                        row_selection = Some(identity_row_selection(&row_selection, row_count));
+                        self.projection.mask.clone()
+                    }
+                }
             }
             None => self.projection.mask.clone(),
         };
@@ -1980,13 +1971,17 @@ impl RowGroupReaderBuilder {
         if len > max_len {
             return None;
         }
-        // Reading ahead is optional: it must leave the scan the memory decoding needs.
-        let reservation = match &self.memory_tracker {
-            Some(tracker) => Some(tracker.try_reserve_with_headroom(
-                usize::try_from(len).ok()?,
-                self.max_decode_bytes.max(current_decode_bytes),
-            )?),
-            None => None,
+        // Reading ahead takes memory only from the share set aside for optional work.
+        // Copying the fetched bytes briefly holds them twice.
+        let (reservation, copy_reservation) = match &self.memory_tracker {
+            Some(tracker) => {
+                let len = usize::try_from(len).ok()?;
+                (
+                    Some(tracker.try_reserve_optional(len)?),
+                    Some(tracker.try_reserve_optional(len)?),
+                )
+            }
+            None => (None, None),
         };
         let fetcher = SstParquetRangeFetcher::new(
             self.file_handle.file_id(),
@@ -1996,7 +1991,12 @@ impl RowGroupReaderBuilder {
             None,
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
-        Some(PrefetchedRanges::new(fetcher, ranges, reservation))
+        Some(PrefetchedRanges::new(
+            fetcher,
+            ranges,
+            reservation,
+            copy_reservation,
+        ))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.
@@ -3242,7 +3242,6 @@ mod tests {
         (
             RowGroupReaderBuilder {
                 memory_tracker: None,
-                max_decode_bytes: 0,
                 file_handle: file_handle.clone(),
                 file_path,
                 parquet_meta,

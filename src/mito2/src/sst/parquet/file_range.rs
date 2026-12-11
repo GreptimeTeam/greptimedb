@@ -169,11 +169,7 @@ impl FileRange {
     /// Prepares a read of at most `max_len` bytes that reading this range fetches
     /// first. `None` if the latest dynamic filters prune the range or
     /// [RowGroupReaderBuilder::read_ahead_request] declines.
-    pub(crate) fn read_ahead_request(
-        &self,
-        max_len: u64,
-        current: &FileRange,
-    ) -> Option<PrefetchedRanges> {
+    pub(crate) fn read_ahead_request(&self, max_len: u64) -> Option<PrefetchedRanges> {
         if !self.in_dynamic_filter_range() {
             return None;
         }
@@ -181,7 +177,6 @@ impl FileRange {
             self.row_group_idx,
             self.row_selection.clone(),
             max_len,
-            current.context.reader_builder.max_decode_bytes,
         )
     }
 
