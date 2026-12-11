@@ -22,8 +22,7 @@ use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
 pub use request::{
-    MAX_FREQUENT_VALUES, MAX_QUANTILES, MAX_SAMPLE_FILES, RankPopulation, SketchQuery,
-    SketchRequest, SketchSamplingOptions, SketchTimeRange,
+    RankPopulation, SketchQuery, SketchRequest, SketchSamplingOptions, SketchTimeRange,
 };
 pub use response::{
     ColumnSketchResult, FrequentValue, RankBounds, SketchBucket, SketchCoverage, SketchGap,

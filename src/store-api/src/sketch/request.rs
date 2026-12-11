@@ -23,13 +23,6 @@ use crate::sketch::invalid;
 use crate::sketch::scalar::{decode_value, encode_value};
 use crate::storage::RegionId;
 
-/// Suggested quantile limit for interactive queries; not a wire limit.
-pub const MAX_QUANTILES: u32 = 256;
-/// Suggested frequent-value result limit for interactive queries; not a wire limit.
-pub const MAX_FREQUENT_VALUES: u32 = 1024;
-/// File sample limit for interactive SQL queries. Other callers may set their own limit.
-pub const MAX_SAMPLE_FILES: u32 = 65_536;
-
 /// Bounded, half-open event-time range. Endpoints retain their timestamp precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SketchTimeRange {
