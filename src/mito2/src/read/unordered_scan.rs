@@ -24,14 +24,17 @@ use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::{tracing, warn};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::schema::SchemaRef;
 use futures::{Stream, StreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef, ScannerProperties,
 };
+
+use store_api::storage::ColumnId;
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
 use crate::read::pruner::{PartitionPruner, Pruner};
@@ -330,6 +333,23 @@ impl UnorderedScan {
 impl RegionScanner for UnorderedScan {
     fn name(&self) -> &str {
         "UnorderedScan"
+    }
+
+    fn with_output_field_type(
+        &self,
+        column_id: ColumnId,
+        ty: &ArrowDataType,
+    ) -> Option<RegionScannerRef> {
+        let ctx = &self.stream_ctx;
+        let input = ctx.input.with_output_field_type(column_id, ty)?;
+        let mut scan = Self::new(StreamContext::with_ranges(
+            input,
+            ctx.ranges.clone(),
+            ctx.query_start,
+        ));
+        scan.properties = self.properties.clone();
+        scan.ranges_narrowed = self.ranges_narrowed;
+        Some(Box::new(scan))
     }
 
     fn properties(&self) -> &ScannerProperties {

@@ -106,7 +106,9 @@ GreptimeDB uses a fork at `GreptimeTeam/datafusion`, wired up in the root
 
 Add a direct dependency to `[workspace.dependencies]` and patch it if needed; a
 transitive-only override needs only the patch. Upgrade all exact pins and fork
-revisions together.
+revisions together. The Arrow and Parquet patches must also move together.
+Remove them when the DataFusion pin supports an Arrow release containing
+`apache/arrow-rs#11474` (60.1.0 or later).
 
 ## 7. Enterprise-gated code is licensed differently from the rest
 

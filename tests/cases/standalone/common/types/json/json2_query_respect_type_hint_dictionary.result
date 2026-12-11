@@ -1,0 +1,148 @@
+-- The same kind can have different dictionary keys across SSTs.
+CREATE TABLE json2_group_counts (
+    payload JSON2(max_auto_expanded_paths = 0, event.kind String),
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO json2_group_counts VALUES
+    ('{"event":{"kind":"post"},"extra":"present"}', 1),
+    ('{"event":{"kind":"like"}}', 2),
+    ('{}', 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('json2_group_counts');
+
++-----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_group_counts') |
++-----------------------------------------+
+| 0                                       |
++-----------------------------------------+
+
+INSERT INTO json2_group_counts VALUES
+    ('{"event":{"kind":"like"}}', 4),
+    ('{"event":{"kind":"post"}}', 5),
+    (NULL, 6),
+    ('{"event":{"kind":"like"}}', 7);
+
+Affected Rows: 4
+
+SELECT payload.event.kind AS event, count(*) AS n, max(ts) AS latest, max(payload.event.kind) AS max_event
+FROM json2_group_counts GROUP BY event ORDER BY event NULLS LAST;
+
++-------+---+-------------------------+-----------+
+| event | n | latest                  | max_event |
++-------+---+-------------------------+-----------+
+| like  | 3 | 1970-01-01T00:00:00.007 | like      |
+| post  | 2 | 1970-01-01T00:00:00.005 | post      |
+|       | 2 | 1970-01-01T00:00:00.006 |           |
++-------+---+-------------------------+-----------+
+
+-- A dictionary hint cannot change the physical layout of a plain string leaf.
+SELECT json_get(payload, '$.event.kind', arrow_cast(NULL, 'Dictionary(Int32, Utf8)'))
+FROM json2_group_counts;
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: json_get does not accept a dictionary return type hint
+
+-- Invalid arity must also fail when every SST supports dictionary grouping.
+SELECT json_get(payload, '$.event.kind', arrow_cast(NULL, 'Utf8View'), 1) AS k, count(*)
+FROM json2_group_counts GROUP BY k ORDER BY k;
+
+Error: 3001(EngineExecuteQuery), Execution error: json_get expects 2 or 3 arguments, got 4
+
+ADMIN FLUSH_TABLE('json2_group_counts');
+
++-----------------------------------------+
+| ADMIN FLUSH_TABLE('json2_group_counts') |
++-----------------------------------------+
+| 0                                       |
++-----------------------------------------+
+
+SELECT json_get(payload, '$.event.kind', arrow_cast(NULL, 'Utf8View'), 1) AS k, count(*)
+FROM json2_group_counts GROUP BY k ORDER BY k;
+
+Error: 3001(EngineExecuteQuery), Execution error: json_get expects 2 or 3 arguments, got 4
+
+SELECT payload.event.kind AS event, count(*) AS n, max(ts) AS latest, max(payload.event.kind) AS max_event
+FROM json2_group_counts GROUP BY event ORDER BY event NULLS LAST;
+
++-------+---+-------------------------+-----------+
+| event | n | latest                  | max_event |
++-------+---+-------------------------+-----------+
+| like  | 3 | 1970-01-01T00:00:00.007 | like      |
+| post  | 2 | 1970-01-01T00:00:00.005 | post      |
+|       | 2 | 1970-01-01T00:00:00.006 |           |
++-------+---+-------------------------+-----------+
+
+SELECT payload.event.kind AS event, count(*) AS n
+FROM json2_group_counts GROUP BY event ORDER BY event NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+-- Keep the cast, partial group key and scan layout from the executed plan.
+-- SQLNESS REPLACE (?m)^\|.*ProjectionExec:\s+expr=\[CAST\(json_get\([^\n]*?@0\s+AS\s+(Utf8View)\).*$ ProjectionExec: cast group key to $1
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial,\s+gby=\[(json_get\(payload@\d+,\s+\$\.event\.kind,\s+NULL\)).*$ AggregateExec: partial group by $1
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":\s*\{"payload":"Struct\(\\"event\\":\s*Struct\(\\"kind\\":\s*(Dictionary\(Int32,\s*Utf8\))\)\)"\}.*$ UnorderedScan: payload.event.kind as $1
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT payload.event.kind AS event, count(*) AS n
+FROM json2_group_counts GROUP BY event ORDER BY event NULLS LAST;
+
+ProjectionExec: cast group key to Utf8View
+AggregateExec: partial group by json_get(payload@0, $.event.kind, NULL)
+UnorderedScan: payload.event.kind as Dictionary(Int32, Utf8)
+
+
+-- The aggregate reads the same JSON2 root, so the string plan must preserve sibling values and NULLs.
+SELECT payload.event.kind AS event, count(payload.extra) AS with_extra
+FROM json2_group_counts GROUP BY event ORDER BY event NULLS LAST;
+
++-------+------------+
+| event | with_extra |
++-------+------------+
+| like  | 0          |
+| post  | 1          |
+|       | 0          |
++-------+------------+
+
+-- Use one MySQL session so the partition setting reaches the executed plans.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 1;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=(\w+),.*$ Grouping mode $1
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT payload.event.kind AS event, count(*) AS n
+FROM json2_group_counts GROUP BY event;
+
+Grouping mode Single
+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 4;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=(\w+),.*?lim=\[(\d+)\].*$ Grouping mode $1 with limit $2
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT payload.event.kind AS event, max(ts) AS latest
+FROM json2_group_counts GROUP BY event ORDER BY latest DESC NULLS LAST LIMIT 10;
+
+Grouping mode FinalPartitioned with limit 10
+Grouping mode Partial with limit 10
+
+
+DROP TABLE json2_group_counts;
+
+Affected Rows: 0
+

@@ -22,6 +22,7 @@ use common_base::bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::arrow_array::is_string_dictionary;
 use crate::data_type::DataType;
 use crate::error::{InvalidJsonSnafu, InvalidJsonbSnafu, Result, UnsupportedArrowTypeSnafu};
 use crate::prelude::ConcreteDataType;
@@ -224,6 +225,7 @@ impl TryFrom<&ArrowDataType> for JsonNativeType {
                 }
                 JsonNativeType::Object(object)
             }
+            ty if is_string_dictionary(ty) => Self::String,
             t => {
                 return UnsupportedArrowTypeSnafu {
                     arrow_type: t.clone(),

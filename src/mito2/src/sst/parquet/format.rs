@@ -759,7 +759,7 @@ fn json_target_nested_paths(
     json_nested_paths(&column.column_schema.name, target_type)
 }
 
-fn json_nested_paths(column_name: &str, json_type: &JsonNativeType) -> Vec<NestedPath> {
+pub(crate) fn json_nested_paths(column_name: &str, json_type: &JsonNativeType) -> Vec<NestedPath> {
     let mut paths = Vec::new();
     let mut current = vec![column_name.to_string()];
     collect_json_nested_paths(json_type, &mut current, &mut paths);

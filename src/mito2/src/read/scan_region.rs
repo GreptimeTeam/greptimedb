@@ -44,6 +44,7 @@ use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::datatypes::DataType as ArrowType;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
@@ -103,6 +104,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::read_columns::OutputFieldTypeChange;
 use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -1093,6 +1095,66 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
+    pub(crate) fn with_output_field_type(
+        &self,
+        column_id: ColumnId,
+        ty: &ArrowType,
+    ) -> Option<Self> {
+        if !self.explain_flat_format
+            || self.compaction
+            || self.files.is_empty()
+            || !self.memtables.is_empty()
+            || self.statistics_split.is_some()
+        {
+            return None;
+        }
+        let col = self.region_metadata().column_by_id(column_id)?;
+        if col.semantic_type != SemanticType::Field {
+            return None;
+        }
+        let root = &col.column_schema.name;
+        // Row-level partition filtering reads these fields with their logical schema.
+        if let Some(expr) = &self.region_partition_expr {
+            let mut columns = HashSet::new();
+            expr.collect_column_names(&mut columns);
+            if columns.contains(root) {
+                debug!(
+                    column_id,
+                    reason = "partition filter references field",
+                    "Skipping output field override"
+                );
+                return None;
+            }
+        }
+        let output = self.mapper.output_schema();
+        let current = output
+            .arrow_schema()
+            .field_with_name(root)
+            .ok()?
+            .data_type();
+        let change = OutputFieldTypeChange::new(root, current, ty, column_id, &self.read_cols)?;
+        for file in &self.files {
+            // Planning is synchronous. A cache miss or a pending lookup leaves the scan unchanged.
+            let file_id = file.file_id();
+            let Some(meta) = self
+                .cache_strategy
+                .get_parquet_meta_data_from_mem_cache(file_id)
+                .now_or_never()
+                .flatten()
+            else {
+                debug!(%file_id, column_id, reason = "decoded SST metadata not immediately available", "Skipping output field override");
+                return None;
+            };
+            if !change.supported_by(file_id, &meta) {
+                return None;
+            }
+        }
+        let mut input = self.with_sources(self.files.clone(), Vec::new())?;
+        input.exact_num_rows = self.exact_num_rows;
+        input.mapper = Arc::new(self.mapper.with_output_field_type(root, ty)?);
+        Some(input)
+    }
+
     /// Returns this scan restricted to the given sources, sharing the read
     /// view and every query setting. Opens no SST data.
     pub(crate) fn with_sources(
@@ -1752,6 +1814,7 @@ impl ScanInput {
             .memory_tracker(self.scan_memory_tracker.clone())
             .predicate(predicate)
             .projection(Some(self.read_cols.clone()))
+            .physical_field_overrides(Arc::clone(self.mapper.physical_field_overrides()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
             .cache(self.cache_strategy.clone())
             .inverted_index_appliers(self.inverted_index_appliers.clone())
@@ -2552,6 +2615,18 @@ impl StreamContext {
                     f,
                     ", \"json_target_types\": {}",
                     serde_json::to_string(&named_targets).map_err(|_| fmt::Error)?
+                )?;
+            }
+            let overrides = self.input.mapper.physical_field_overrides();
+            if !overrides.is_empty() {
+                let fields: BTreeMap<_, _> = overrides
+                    .values()
+                    .map(|field| (field.name(), field.data_type().to_string()))
+                    .collect();
+                write!(
+                    f,
+                    ", \"physical_field_overrides\": {}",
+                    serde_json::to_string(&fields).map_err(|_| fmt::Error)?
                 )?;
             }
             self.format_verbose_content(f)?;
@@ -3433,7 +3508,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_scan_fingerprint_uses_json_target_types() {
+    async fn test_build_scan_fingerprint_uses_json_target_types()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 456));
         builder
             .push_column_metadata(ColumnMetadata {
@@ -3491,17 +3567,22 @@ mod tests {
         };
 
         let int_target = JsonNativeType::i64();
-        let string_target = JsonNativeType::String;
+        let string_target =
+            JsonNativeType::Object([("collection".into(), JsonNativeType::String)].into());
         let int_input = make_input(int_target.clone()).await;
         let string_input = make_input(string_target).await;
-        let int_fingerprint = int_input.scan_fingerprint().unwrap();
-        let string_fingerprint = string_input.scan_fingerprint().unwrap();
-
-        assert_ne!(int_fingerprint, string_fingerprint);
+        let int_fingerprint = int_input
+            .scan_fingerprint()
+            .ok_or("expected integer scan fingerprint")?;
+        let string_fingerprint = string_input
+            .scan_fingerprint()
+            .ok_or("expected string scan fingerprint")?;
+        assert_ne!(string_fingerprint, int_fingerprint);
         assert_eq!(
             Some(&Some(ConcreteDataType::json2(int_target))),
             int_fingerprint.read_column_types().get(2)
         );
+        Ok(())
     }
 
     #[tokio::test]
