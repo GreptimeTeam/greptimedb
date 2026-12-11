@@ -245,16 +245,13 @@ mod tests {
     use mito2::config::MitoConfig;
     use mito2::sst::parquet::metadata::MetadataLoader;
     use mito2::sst::parquet::reader::MetadataCacheMetrics;
-    use store_api::metric_engine_consts::{
-        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
-        PRIMARY_KEY_ENCODING,
-    };
+    use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, PRIMARY_KEY_ENCODING};
     use store_api::mito_engine_options::EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING;
     use store_api::path_utils::table_dir;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
-        PathType, RegionBulkInsertsRequest, RegionCloseRequest, RegionFlushRequest,
-        RegionOpenRequest, RegionPutRequest, RegionRequest,
+        RegionBulkInsertsRequest, RegionCloseRequest, RegionFlushRequest, RegionPutRequest,
+        RegionRequest,
     };
     use store_api::storage::{RegionId, ScanRequest};
 
@@ -572,17 +569,7 @@ mod tests {
         reopened
             .handle_request(
                 physical_region_id,
-                RegionRequest::Open(RegionOpenRequest {
-                    engine: METRIC_ENGINE_NAME.to_string(),
-                    table_dir: TestEnv::default_table_dir(),
-                    path_type: PathType::Bare,
-                    options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
-                        .into_iter()
-                        .collect(),
-                    skip_wal_replay: false,
-                    checkpoint: None,
-                    requirements: Default::default(),
-                }),
+                RegionRequest::Open(test_util::open_default_physical_region_request()),
             )
             .await
             .unwrap();
