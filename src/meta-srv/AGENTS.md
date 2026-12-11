@@ -75,9 +75,8 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   the recovered-procedure and concurrent-submission tests when changing this boundary.
 - **HTTP admin writes**: drain, mark-schedulable, maintenance, procedure-manager
   pause/resume, recovery and `sequence/table/set-next-id` call `util::ensure_leader`.
-  The legacy admin service on the gRPC port shares the maintenance and
-  procedure-manager handlers, so the check lives in the handler methods, not in a
-  route layer.
+  `/admin/*` is served only by the HTTP listener; the check lives in the handler
+  methods rather than a route layer.
 - **Leader election**: via `common-meta`'s election; transitions in `state.rs`.
   Node registration cleanup follows leadership when election is enabled and the
   metasrv lifecycle otherwise. The builder sets role-specific idle limits on
@@ -90,9 +89,8 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 
 Clients use the `meta-client` crate (`MetaClient`). On the server side the entry
 points are the gRPC services under `src/meta-srv/src/service/` and the HTTP admin
-API under `src/meta-srv/src/service/admin/`. Both HTTP and legacy RPC admin
-entry points require authentication and the `metasrv.admin` permission action when a user
-provider is configured; retain the cross-entry-point rejection/state tests.
+API under `src/meta-srv/src/service/admin/`. When a user provider is configured,
+the HTTP admin routes require authentication and the `metasrv.admin` permission.
 
 ## When you change X, also touch Y
 

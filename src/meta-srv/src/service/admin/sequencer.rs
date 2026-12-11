@@ -14,19 +14,15 @@
 
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::{self, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::extract::State;
 use serde::{Deserialize, Serialize};
-use servers::http::result::error_result::ErrorResponse;
 use snafu::{ResultExt, ensure};
 
 use crate::error::{
     PeekSequenceSnafu, Result, RuntimeSwitchManagerSnafu, SetNextSequenceSnafu, UnexpectedSnafu,
 };
 use crate::metasrv::Metasrv;
-use crate::service::admin::util;
+use crate::service::admin::util::{self, AdminJson, AdminReply, AdminResult};
 
 #[derive(Clone)]
 pub(crate) struct TableIdAllocatorHandler {
@@ -78,24 +74,18 @@ pub(crate) struct ResetTableIdRequest {
 }
 
 /// Set the next table id.
-#[axum_macros::debug_handler]
 pub(crate) async fn set_next_table_id(
     State(handler): State<TableIdAllocatorHandler>,
-    extract::Json(ResetTableIdRequest { next_table_id }): extract::Json<ResetTableIdRequest>,
-) -> Response {
-    match handler.set_next_table_id(next_table_id).await {
-        Ok(_) => (StatusCode::OK, Json(NextTableIdResponse { next_table_id })).into_response(),
-        Err(e) => ErrorResponse::from_error(e).into_response(),
-    }
+    AdminJson(ResetTableIdRequest { next_table_id }): AdminJson<ResetTableIdRequest>,
+) -> AdminResult {
+    handler.set_next_table_id(next_table_id).await?;
+    Ok(AdminReply::new(NextTableIdResponse { next_table_id }))
 }
 
 /// Get the next table id without incrementing the sequence.
-#[axum_macros::debug_handler]
-pub(crate) async fn get_next_table_id(State(handler): State<TableIdAllocatorHandler>) -> Response {
-    match handler.peek_table_id().await {
-        Ok(next_table_id) => {
-            (StatusCode::OK, Json(NextTableIdResponse { next_table_id })).into_response()
-        }
-        Err(e) => ErrorResponse::from_error(e).into_response(),
-    }
+pub(crate) async fn get_next_table_id(
+    State(handler): State<TableIdAllocatorHandler>,
+) -> AdminResult {
+    let next_table_id = handler.peek_table_id().await?;
+    Ok(AdminReply::new(NextTableIdResponse { next_table_id }))
 }

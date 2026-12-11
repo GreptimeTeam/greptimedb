@@ -42,6 +42,7 @@ use crate::error::{
     UrlDecodeSnafu,
 };
 use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
+use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
 use crate::http::splunk::is_splunk_request;
 use crate::http::{AUTHORIZATION_HEADER, HTTP_API_PREFIX, PUBLIC_API_PREFIX, is_namespace};
@@ -240,6 +241,8 @@ pub async fn inner_admin_auth<B>(
     let Some(provider) = user_provider else {
         return Ok(req);
     };
+    let format = AdminResponseFormat::from_headers(req.headers());
+    req.extensions_mut().insert(format);
     let user = if let Some(token) = extract_bearer_token(&req) {
         // Admin operations have no database target. Never let a caller-selected
         // catalog change the identity used for cluster administration.
@@ -249,7 +252,7 @@ pub async fn inner_admin_auth<B>(
     } else {
         let (username, password) = match auth_header(&req) {
             Ok(AuthScheme::Basic(username, password)) => (username, password),
-            Err(err) => return Err(admin_auth_failure(err)),
+            Err(err) => return Err(admin_auth_failure(err, format)),
         };
         provider
             .authenticate(
@@ -258,22 +261,18 @@ pub async fn inner_admin_auth<B>(
             )
             .await
     }
-    .map_err(admin_auth_failure)?;
+    .map_err(|err| admin_auth_failure(err, format))?;
 
     if matches!(
         permission_checker
             .check_permission(user.clone(), PermissionReq::Action(METASRV_ADMIN))
-            .map_err(|err| ErrorResponse::from_error(err).into_response())?,
+            .map_err(|err| format.error(ErrorResponse::from_error(err)))?,
         PermissionResp::Reject
     ) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            ErrorResponse::from_error_message(
-                common_error::status_code::StatusCode::PermissionDenied,
-                "Permission denied for metasrv administration".to_string(),
-            ),
-        )
-            .into_response());
+        return Err(format.error(ErrorResponse::from_error_message(
+            common_error::status_code::StatusCode::PermissionDenied,
+            "Permission denied for metasrv administration".to_string(),
+        )));
     }
     let query_ctx = req
         .extensions()
@@ -285,13 +284,13 @@ pub async fn inner_admin_auth<B>(
     Ok(req)
 }
 
-fn admin_auth_failure(err: impl ErrorExt) -> Response {
+fn admin_auth_failure(err: impl ErrorExt, format: AdminResponseFormat) -> Response {
     let status = err.status_code();
     warn!("Admin authentication failed: {}", status.as_ref());
     crate::metrics::METRIC_AUTH_FAILURE
         .with_label_values(&[status.as_ref()])
         .inc();
-    ErrorResponse::from_error(err).into_response()
+    format.error(ErrorResponse::from_error(err))
 }
 
 /// Applies the metasrv policy to matched admin routes, including plugin routes.
@@ -900,6 +899,7 @@ pub(crate) mod tests {
             let before = counter.get();
             let request = Request::builder()
                 .header(http::header::AUTHORIZATION, header)
+                .header(http::header::ACCEPT, "text/plain")
                 .body(())
                 .unwrap();
             let response = inner_admin_auth(
@@ -910,6 +910,10 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers()[http::header::CONTENT_TYPE],
+                "text/plain; charset=utf-8"
+            );
             assert!(counter.get() > before, "missing auth failure for {code:?}");
         }
     }

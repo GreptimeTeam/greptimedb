@@ -8629,7 +8629,6 @@ dependencies = [
  "async-trait",
  "auth",
  "axum 0.8.4",
- "axum-macros",
  "chrono",
  "clap",
  "client",
@@ -8689,7 +8688,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typetag",
- "url",
  "uuid",
 ]
 
