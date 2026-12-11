@@ -22,9 +22,8 @@ use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use snafu::{OptionExt, ResultExt};
 use store_api::index_snapshot::{IndexBlobMetadata, RegionIndexSnapshot, SnapshotFile};
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::{FileRef, RegionId};
+use store_api::storage::FileRef;
 
-use crate::engine::MitoEngine;
 use crate::error::InvalidRequestSnafu;
 use crate::sst::file::FileHandle;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
@@ -35,31 +34,6 @@ pub(crate) struct MitoIndexSnapshot {
     metadata: RegionMetadataRef,
     ssts: SstVersionRef,
     manager: SstPuffinManager,
-}
-
-impl MitoEngine {
-    pub(super) fn build_index_snapshot(
-        &self,
-        region_id: RegionId,
-    ) -> Result<MitoIndexSnapshot, BoxedError> {
-        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
-        let version = region.version();
-        let manager = region
-            .access_layer
-            .build_puffin_manager()
-            .with_puffin_metadata_cache(
-                self.inner
-                    .workers
-                    .cache_manager()
-                    .puffin_metadata_cache()
-                    .cloned(),
-            );
-        Ok(MitoIndexSnapshot::new(
-            version.metadata.clone(),
-            version.ssts.clone(),
-            manager,
-        ))
-    }
 }
 
 impl MitoIndexSnapshot {

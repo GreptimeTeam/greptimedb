@@ -15,15 +15,12 @@
 //! Region-bound sketch access without retaining an SST snapshot between calls.
 
 use common_error::ext::BoxedError;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::OptionExt;
 use store_api::region_engine::RegionEngineRef;
 use store_api::sketch::{SketchReader, SketchRequest, SketchResponse};
 use store_api::storage::RegionId;
 
-use crate::error::{
-    HandleRegionRequestSnafu, RegionNotFoundSnafu, RegionNotReadySnafu,
-    SketchReaderUnavailableSnafu,
-};
+use crate::error::SketchReaderUnavailableSnafu;
 
 /// Lightweight Region-bound reader. Each operation obtains a fresh engine snapshot.
 pub struct RegionSketchReader {
@@ -52,38 +49,5 @@ impl RegionSketchReader {
                 region_id: self.region_id,
             })
             .map_err(BoxedError::new)
-    }
-}
-
-impl crate::region_server::RegionServer {
-    pub(super) async fn handle_sketch_request(
-        &self,
-        request: api::v1::region::SketchRequest,
-    ) -> crate::error::Result<api::region::RegionResponse> {
-        let region_id = RegionId::from_u64(request.region_id);
-        let request =
-            SketchRequest::try_from(request).context(HandleRegionRequestSnafu { region_id })?;
-        let engine = self
-            .find_engine(region_id)?
-            .context(RegionNotFoundSnafu { region_id })?;
-        // A stale route must not supply estimates from an unconfirmed leader.
-        ensure!(
-            engine.is_confirmed_leader(region_id) == Some(true),
-            RegionNotReadySnafu { region_id }
-        );
-        let reader = engine
-            .sketch_reader()
-            .context(SketchReaderUnavailableSnafu { region_id })?;
-        let response = reader
-            .query(region_id, request)
-            .await
-            .context(HandleRegionRequestSnafu { region_id })?;
-        let mut result = api::region::RegionResponse::new(0);
-        result.sketch = Some(
-            response
-                .try_into()
-                .context(HandleRegionRequestSnafu { region_id })?,
-        );
-        Ok(result)
     }
 }

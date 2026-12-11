@@ -16,6 +16,7 @@ use api::helper;
 use api::v1::{self, region as pb};
 use common_error::ext::BoxedError;
 use common_time::Timestamp;
+use common_time::range::TimestampRange;
 use datatypes::value::Value;
 
 use crate::sketch::invalid;
@@ -38,12 +39,13 @@ pub struct SketchTimeRange {
     pub end: Timestamp,
 }
 
-impl SketchTimeRange {
-    fn validate(&self) -> Result<(), BoxedError> {
-        if self.start >= self.end {
-            return Err(invalid("sketch time range must have start before end"));
-        }
-        Ok(())
+impl TryFrom<SketchTimeRange> for TimestampRange {
+    type Error = BoxedError;
+
+    fn try_from(range: SketchTimeRange) -> Result<Self, Self::Error> {
+        Self::new(range.start, range.end)
+            .filter(|range| !range.is_empty())
+            .ok_or_else(|| invalid("sketch time range must have start before end"))
     }
 }
 
@@ -105,7 +107,7 @@ impl SketchRequest {
     /// Validates algorithm-independent inputs before file selection or I/O.
     /// Implementations separately enforce resource limits and column/type compatibility.
     pub fn validate(&self) -> Result<(), BoxedError> {
-        self.time_range.validate()?;
+        TimestampRange::try_from(self.time_range)?;
         let reason = if self
             .sampling
             .is_some_and(|sampling| sampling.max_files == 0)
@@ -166,7 +168,7 @@ impl TryFrom<pb::SketchTimeRange> for SketchTimeRange {
             start: Timestamp::new(range.start, unit),
             end: Timestamp::new(range.end, unit),
         };
-        range.validate()?;
+        TimestampRange::try_from(range)?;
         Ok(range)
     }
 }
@@ -190,7 +192,7 @@ impl TryFrom<SketchTimeRange> for pb::SketchTimeRange {
             .end
             .convert_to(unit)
             .ok_or_else(|| invalid("end timestamp overflows wire unit"))?;
-        range.validate()?;
+        TimestampRange::try_from(range)?;
         Ok(Self {
             start: start.value(),
             end: end.value(),

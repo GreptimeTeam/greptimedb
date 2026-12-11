@@ -23,10 +23,10 @@ use crate::sketch::invalid;
 
 type EncodedValue = (Option<v1::Value>, Option<pb::SketchTypedValue>);
 
-pub(super) fn encode_value(value: Value) -> Result<EncodedValue, BoxedError> {
-    use pb::sketch_typed_value::{Decimal, Duration, Kind};
+pub(crate) fn encode_value(value: Value) -> Result<EncodedValue, BoxedError> {
+    use pb::sketch_typed_value::{Decimal, Duration as PbDuration, Kind};
     let kind = match value {
-        Value::Duration(d) => Kind::Duration(Duration {
+        Value::Duration(d) => Kind::Duration(PbDuration {
             ticks: d.value(),
             unit: helper::to_pb_time_unit(d.unit()) as i32,
         }),
@@ -45,14 +45,14 @@ pub(super) fn encode_value(value: Value) -> Result<EncodedValue, BoxedError> {
     Ok((None, Some(pb::SketchTypedValue { kind: Some(kind) })))
 }
 
-pub(super) fn decode_value(
+pub(crate) fn decode_value(
     value: Option<v1::Value>,
     typed: Option<pb::SketchTypedValue>,
 ) -> Result<Value, BoxedError> {
     decode_optional_value(value, typed)?.ok_or_else(|| invalid("missing sketch scalar"))
 }
 
-pub(super) fn decode_optional_value(
+pub(crate) fn decode_optional_value(
     value: Option<v1::Value>,
     typed: Option<pb::SketchTypedValue>,
 ) -> Result<Option<Value>, BoxedError> {
@@ -140,8 +140,8 @@ mod tests {
             kind: Some(pb::sketch_typed_value::Kind::Decimal(d)),
         });
         assert_eq!(
-            encode_value(decode_value(None, typed.clone()).unwrap()).unwrap(),
-            (None, typed.clone())
+            encode_value(decode_value(None, typed).unwrap()).unwrap(),
+            (None, typed)
         );
         assert!(decode_value(Some(v1::Value::default()), typed).is_err());
         assert!(

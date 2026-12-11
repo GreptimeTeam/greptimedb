@@ -985,6 +985,37 @@ impl RegionServer {
         }
     }
 
+    async fn handle_sketch_request(
+        &self,
+        request: api::v1::region::SketchRequest,
+    ) -> Result<RegionResponse> {
+        let region_id = RegionId::from_u64(request.region_id);
+        let request = store_api::sketch::SketchRequest::try_from(request)
+            .context(HandleRegionRequestSnafu { region_id })?;
+        let engine = self
+            .find_engine(region_id)?
+            .context(RegionNotFoundSnafu { region_id })?;
+        // A stale route must not supply estimates from an unconfirmed leader.
+        ensure!(
+            engine.is_confirmed_leader(region_id) == Some(true),
+            RegionNotReadySnafu { region_id }
+        );
+        let reader = engine
+            .sketch_reader()
+            .context(error::SketchReaderUnavailableSnafu { region_id })?;
+        let response = reader
+            .query(region_id, request)
+            .await
+            .context(HandleRegionRequestSnafu { region_id })?;
+        let mut result = RegionResponse::new(0);
+        result.sketch = Some(
+            response
+                .try_into()
+                .context(HandleRegionRequestSnafu { region_id })?,
+        );
+        Ok(result)
+    }
+
     async fn handle_sync_region_request(&self, request: &SyncRequest) -> Result<RegionResponse> {
         let region_id = RegionId::from_u64(request.region_id);
         let manifest_info = request
@@ -2719,10 +2750,7 @@ mod tests {
         ));
 
         let (engine, _receiver) = MockRegionEngine::new("no-sketch");
-        server
-            .inner
-            .region_map
-            .insert(region_id, RegionEngineWithStatus::Ready(engine));
+        server.register_test_region(region_id, engine);
         assert!(server.sketch_reader(region_id).unwrap().is_none());
     }
 
@@ -2733,12 +2761,11 @@ mod tests {
 
         let server = mock_region_server();
         let region_id = RegionId::new(1, 1);
-        let (mut engine, _receiver) = MockRegionEngine::new("awaiting-leader-lease");
-        Arc::get_mut(&mut engine).unwrap().mock_confirmed_leader = Some(false);
-        server
-            .inner
-            .region_map
-            .insert(region_id, RegionEngineWithStatus::Ready(engine));
+        let (engine, _receiver) =
+            MockRegionEngine::with_custom_apply_fn("awaiting-leader-lease", |engine| {
+                engine.mock_confirmed_leader = Some(false);
+            });
+        server.register_test_region(region_id, engine);
         let request = SketchRequest {
             time_range: SketchTimeRange {
                 start: Timestamp::new_millisecond(0),

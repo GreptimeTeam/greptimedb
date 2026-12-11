@@ -40,8 +40,7 @@ impl SketchReader for MitoEngine {
                 err_msg: "read sketches".to_string(),
             })
             .map_err(BoxedError::new)?;
-        let range = TimestampRange::new(request.time_range.start, request.time_range.end)
-            .expect("validated time range");
+        let range = TimestampRange::try_from(request.time_range)?;
         let ctx = SketchReadContext::new(&snapshot, range, request.sampling)?;
         handler.query(ctx, &request).await
     }

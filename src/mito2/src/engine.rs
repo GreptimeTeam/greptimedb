@@ -159,6 +159,7 @@ use crate::access_layer::RegionFilePathFactory;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::CompactionState;
 use crate::config::{MitoConfig, ScanMemoryMode};
+use crate::engine::index_snapshot::MitoIndexSnapshot;
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
     EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
@@ -310,6 +311,26 @@ pub struct MitoEngine {
 }
 
 impl MitoEngine {
+    fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.ssts.clone(),
+            manager,
+        ))
+    }
+
     /// Returns a new [MitoEngine] with specific `config`, `log_store` and `object_store`.
     #[allow(clippy::too_many_arguments)]
     pub async fn new<S: LogStore>(

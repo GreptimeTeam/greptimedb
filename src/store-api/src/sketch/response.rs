@@ -128,10 +128,15 @@ pub enum SketchValue {
 /// Coverage of the selected files, independent of whether sampling was requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SketchStatus {
+    /// All selected files are covered and represent at least one row in the window.
     Ok,
+    /// All selected files are covered but represent no rows in the window.
     Empty,
+    /// At least one selected file lacks usable statistics for the configured sketch.
     IncompleteCoverage,
+    /// The requested sketch algorithm is not configured for this column.
     NotConfigured,
+    /// No coverage status is available; this does not imply an empty window.
     Unavailable,
 }
 
@@ -278,11 +283,8 @@ impl TryFrom<pb::SketchValue> for SketchValue {
                     let next_value = decode_optional_value(q.next_value, q.typed_next_value)?;
                     let value = decode_value(q.value, q.typed_value)?;
                     if value.is_null()
-                        || next_value.as_ref().is_some_and(|v| {
-                            rank_bounds.is_none()
-                                || v.is_null()
-                                || v.data_type() != value.data_type()
-                                || v <= &value
+                        || next_value.as_ref().is_some_and(|next| {
+                            rank_bounds.is_none() || !is_quantile_successor(&value, next)
                         })
                     {
                         return Err(invalid("invalid sketch quantile boundary"));
@@ -333,6 +335,14 @@ impl TryFrom<pb::SketchValue> for SketchValue {
                 }
             },
         )
+    }
+}
+
+fn is_quantile_successor(value: &Value, next: &Value) -> bool {
+    match (value, next) {
+        // Decimal128 compares only decimals of the same precision and scale.
+        (Value::Decimal128(value), Value::Decimal128(next)) => next > value,
+        _ => next.data_type() == value.data_type() && next > value,
     }
 }
 
@@ -667,6 +677,25 @@ mod tests {
             .unwrap();
         assert_eq!(result.coverage.unwrap().status, SketchStatus::Unavailable);
         assert_eq!(result.gaps[0].reason, SketchGapReason::MissingIndex);
+    }
+
+    #[test]
+    fn test_decimal_quantile_successor() {
+        let quantile = |next: i128| SketchValue::Quantile {
+            value: Value::Decimal128((-2_i128).into()),
+            rank_bounds: Some(RankBounds {
+                below: 0.25,
+                at_or_below: 0.5,
+            }),
+            next_value: Some(Value::Decimal128(next.into())),
+        };
+        let ascending = quantile(-1);
+        let wire = pb::SketchValue::try_from(ascending.clone()).unwrap();
+        assert_eq!(SketchValue::try_from(wire).unwrap(), ascending);
+        for next in [-3, -2] {
+            let wire = pb::SketchValue::try_from(quantile(next)).unwrap();
+            assert!(SketchValue::try_from(wire).is_err());
+        }
     }
 
     #[test]
