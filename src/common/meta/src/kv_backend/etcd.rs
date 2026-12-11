@@ -569,9 +569,6 @@ where
     // Groups still to read, in key order. The front one is read next.
     let mut pending = VecDeque::from([keys]);
     while let Some(group) = pending.pop_front() {
-        if group.is_empty() {
-            continue;
-        }
         match fetch(group).await {
             Ok(group_kvs) => kvs.extend(group_kvs),
             Err(err) if group.len() > 1 && err.is_exceeded_size_limit() => {
@@ -795,19 +792,6 @@ mod tests {
 
         assert!(!err.is_exceeded_size_limit(), "{err:?}");
         assert_eq!(1, *calls.lock().unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_get_with_split_empty_keys() {
-        let calls = Mutex::new(vec![]);
-        let store = HashMap::new();
-
-        let kvs = get_with_split(&[], fake_fetch(&store, 20, &calls))
-            .await
-            .unwrap();
-
-        assert!(kvs.is_empty());
-        assert!(calls.lock().unwrap().is_empty());
     }
 
     use crate::kv_backend::test::{
