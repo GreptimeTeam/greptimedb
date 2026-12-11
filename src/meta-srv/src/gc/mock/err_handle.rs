@@ -225,36 +225,48 @@ async fn test_get_file_references_failure() {
 }
 
 #[tokio::test]
-async fn test_get_table_route_failure() {
+async fn test_get_table_route_failure_skips_only_that_table() {
     init_default_ut_logging();
 
-    let table_id = 1;
-    let region_id = RegionId::new(table_id, 1);
-
-    // Create region stat with proper size and file_removed_cnt to ensure it gets selected as candidate
-    let mut region_stat =
-        mock_region_stat(region_id, RegionRole::Leader, TEST_REGION_SIZE_200MB, 10); // 200MB
-    if let RegionManifestInfo::Mito {
-        file_removed_cnt, ..
-    } = &mut region_stat.region_manifest
-    {
-        *file_removed_cnt = 5;
+    // Two tables on different datanodes; the first route lookup fails.
+    let regions = [
+        (RegionId::new(1, 1), Peer::new(1, "")),
+        (RegionId::new(2, 1), Peer::new(2, "")),
+    ];
+    let mut table_stats = HashMap::new();
+    let mut table_routes = HashMap::new();
+    for (region_id, peer) in &regions {
+        let mut region_stat =
+            mock_region_stat(*region_id, RegionRole::Leader, TEST_REGION_SIZE_200MB, 10);
+        if let RegionManifestInfo::Mito {
+            file_removed_cnt, ..
+        } = &mut region_stat.region_manifest
+        {
+            *file_removed_cnt = 5;
+        }
+        let table_id = region_id.table_id();
+        table_stats.insert(table_id, vec![region_stat]);
+        table_routes.insert(table_id, (table_id, vec![(*region_id, peer.clone())]));
     }
-
-    let table_stats = HashMap::from([(table_id, vec![region_stat])]);
-
-    // Inject an error for get_table_route method to simulate failure
-    let route_error = crate::error::UnexpectedSnafu {
-        violated: "Simulated table route failure for testing".to_string(),
-    }
-    .build();
-
-    // Create context with table route error injection
-    let ctx = Arc::new(MockSchedulerCtx {
-        table_to_region_stats: Arc::new(Mutex::new(Some(table_stats))),
-        ..Default::default()
-    });
-    ctx.set_table_route_error(route_error);
+    let ctx = Arc::new(
+        MockSchedulerCtx {
+            table_to_region_stats: Arc::new(Mutex::new(Some(table_stats))),
+            gc_reports: Arc::new(Mutex::new(
+                regions
+                    .iter()
+                    .map(|(r, _)| (*r, GcReport::default()))
+                    .collect(),
+            )),
+            ..Default::default()
+        }
+        .with_table_routes(table_routes),
+    );
+    ctx.set_table_route_error(
+        crate::error::UnexpectedSnafu {
+            violated: "Simulated table route failure for testing".to_string(),
+        }
+        .build(),
+    );
 
     let scheduler = GcScheduler {
         ctx: ctx.clone(),
@@ -265,22 +277,13 @@ async fn test_get_table_route_failure() {
         last_tracker_cleanup: Arc::new(tokio::sync::Mutex::new(Instant::now())),
     };
 
-    // Test the full workflow to trigger table route failure during aggregation
-    // The table route failure should cause the entire GC cycle to fail
-    let result = scheduler.handle_tick().await;
-
-    // The table route failure should be propagated as an error
-    assert!(
-        result.is_err(),
-        "Expected table route failure to propagate as error"
-    );
-
-    // Verify the error message contains our simulated failure
-    let error = result.unwrap_err();
-    let error_msg = format!("{}", error);
-    assert!(
-        error_msg.contains("Simulated table route failure for testing"),
-        "Error message should contain our simulated failure: {}",
-        error_msg
-    );
+    let report = scheduler.handle_tick().await.unwrap();
+    let crate::gc::scheduler::GcJobReport::PerDatanode {
+        per_datanode_reports,
+        ..
+    } = report
+    else {
+        panic!("expected per-datanode report");
+    };
+    assert_eq!(1, per_datanode_reports.len());
 }
