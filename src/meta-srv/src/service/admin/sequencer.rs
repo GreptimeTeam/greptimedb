@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::{self, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use common_meta::ddl::allocator::resource_id::ResourceIdAllocatorRef;
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use serde::{Deserialize, Serialize};
 use servers::http::result::error_result::ErrorResponse;
 use snafu::{ResultExt, ensure};
@@ -25,17 +25,22 @@ use snafu::{ResultExt, ensure};
 use crate::error::{
     PeekSequenceSnafu, Result, RuntimeSwitchManagerSnafu, SetNextSequenceSnafu, UnexpectedSnafu,
 };
+use crate::metasrv::Metasrv;
+use crate::service::admin::util;
 
 #[derive(Clone)]
 pub(crate) struct TableIdAllocatorHandler {
-    pub(crate) table_id_allocator: ResourceIdAllocatorRef,
-    pub(crate) runtime_switch_manager: RuntimeSwitchManagerRef,
+    pub(crate) metasrv: Arc<Metasrv>,
 }
 
 impl TableIdAllocatorHandler {
     async fn set_next_table_id(&self, next_table_id: u32) -> Result<()> {
+        // `jump_to` only drops this node's cached range, so on a follower the leader
+        // keeps allocating from its stale range.
+        util::ensure_leader(&self.metasrv)?;
         ensure!(
-            self.runtime_switch_manager
+            self.metasrv
+                .runtime_switch_manager()
                 .recovery_mode()
                 .await
                 .context(RuntimeSwitchManagerSnafu)?,
@@ -44,7 +49,8 @@ impl TableIdAllocatorHandler {
             }
         );
 
-        self.table_id_allocator
+        self.metasrv
+            .table_id_allocator()
             .jump_to(next_table_id as u64)
             .await
             .context(SetNextSequenceSnafu)
@@ -52,7 +58,8 @@ impl TableIdAllocatorHandler {
 
     async fn peek_table_id(&self) -> Result<u32> {
         let next_table_id = self
-            .table_id_allocator
+            .metasrv
+            .table_id_allocator()
             .peek()
             .await
             .context(PeekSequenceSnafu)?;
