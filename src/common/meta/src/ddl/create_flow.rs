@@ -636,7 +636,6 @@ pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
         .fail();
     }
 
-    // The flownode subtracts it from the current time as an unsigned duration.
     if let Some(secs) = flow_task.expire_after
         && secs < 0
     {
