@@ -228,7 +228,8 @@ pub(crate) struct PrefetchedRanges {
 }
 
 struct Held {
-    len: u64,
+    /// Memory the bytes can keep alive, charged to the reservation and the window.
+    charge: u64,
     _reservation: Option<QueryMemoryReservation>,
     /// Bytes held by the read-ahead window the read belongs to.
     window: OnceLock<Arc<AtomicU64>>,
@@ -237,7 +238,7 @@ struct Held {
 impl Drop for Held {
     fn drop(&mut self) {
         if let Some(window) = self.window.get() {
-            window.fetch_sub(self.len, Ordering::Relaxed);
+            window.fetch_sub(self.charge, Ordering::Relaxed);
         }
     }
 }
@@ -247,29 +248,21 @@ impl PrefetchedRanges {
     pub(crate) fn new(
         mut fetcher: SstParquetRangeFetcher,
         ranges: Vec<Range<u64>>,
+        charge: u64,
         reservation: Option<QueryMemoryReservation>,
-        copy_reservation: Option<QueryMemoryReservation>,
     ) -> Self {
         let fetch_metrics = ParquetFetchMetrics::default();
         fetcher.fetch_metrics = Some(fetch_metrics.clone());
         let ranges: Arc<[Range<u64>]> = ranges.into();
         let to_fetch = ranges.clone();
         let bytes = async move {
-            let _copy_reservation = copy_reservation;
             // The decoder fetches the ranges itself if this read fails, and reports the error.
             match fetcher.fetch_bytes_with_cache(&to_fetch).await {
                 Ok(bytes) => {
                     READ_AHEAD_BYTES
                         .with_label_values(&["read"])
                         .inc_by(Self::len_of(&to_fetch));
-                    // Copies, so the memory held matches the memory reserved: a slice can
-                    // keep a whole cache page or merged read alive.
-                    Some(Arc::new(
-                        bytes
-                            .iter()
-                            .map(|bytes| Bytes::copy_from_slice(bytes))
-                            .collect(),
-                    ))
+                    Some(Arc::new(bytes))
                 }
                 Err(e) => {
                     common_telemetry::debug!("Failed to read a row group ahead: {e:?}");
@@ -280,7 +273,7 @@ impl PrefetchedRanges {
         .boxed()
         .shared();
         let held = Arc::new(Held {
-            len: Self::len_of(&ranges),
+            charge,
             _reservation: reservation,
             window: OnceLock::new(),
         });
@@ -297,6 +290,32 @@ impl PrefetchedRanges {
         ranges.iter().map(|range| range.end - range.start).sum()
     }
 
+    /// Memory the fetched bytes of `ranges` can keep alive: they are slices of the
+    /// pages of a page cache with `page_size`, or without one, of the buffers a
+    /// storage read fills.
+    pub(crate) fn charge_of(ranges: &[Range<u64>], page_size: Option<u64>) -> u64 {
+        let Some(page_size) = page_size else {
+            return compute_total_range_size(ranges).0;
+        };
+        let mut pages: Vec<_> = ranges
+            .iter()
+            .map(|range| {
+                range.start / page_size * page_size..range.end.div_ceil(page_size) * page_size
+            })
+            .collect();
+        pages.sort_unstable_by_key(|range| range.start);
+        let mut charge = 0;
+        let mut covered = 0;
+        for range in pages {
+            let start = range.start.max(covered);
+            if range.end > start {
+                charge += range.end - start;
+                covered = range.end;
+            }
+        }
+        charge
+    }
+
     /// Total length of the ranges.
     pub(crate) fn len(&self) -> u64 {
         Self::len_of(&self.ranges)
@@ -305,7 +324,7 @@ impl PrefetchedRanges {
     /// Charges the bytes to a read-ahead window until every clone is dropped.
     pub(crate) fn charge_to(&self, window: &Arc<AtomicU64>) {
         if self.held.window.set(window.clone()).is_ok() {
-            window.fetch_add(self.held.len, Ordering::Relaxed);
+            window.fetch_add(self.held.charge, Ordering::Relaxed);
         }
     }
 
@@ -545,6 +564,21 @@ pub fn build_sst_parquet_record_batch_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_charge_of_covers_the_pages_the_bytes_pin() {
+        // Ranges in a page cache pin whole pages; overlapping pages count once.
+        let ranges = [0..10, 100..70_000, 65_536..65_600, 200_000..200_001];
+        assert_eq!(
+            PrefetchedRanges::charge_of(&ranges, Some(65_536)),
+            2 * 65_536 + 65_536
+        );
+        // Without a page cache, a merged storage read pins its pooled buffers.
+        assert_eq!(
+            PrefetchedRanges::charge_of(&[0..10, 100..200], None),
+            compute_total_range_size(&[0..10, 100..200]).0
+        );
+    }
 
     #[tokio::test]
     async fn test_decoder_memory_projection_lifetime_and_error() {

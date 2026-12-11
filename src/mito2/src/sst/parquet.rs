@@ -1815,7 +1815,7 @@ mod tests {
         // reader drops it; then its memory is released.
         let read = read_ahead.take(1).unwrap();
         read.clone().load().await;
-        assert_eq!(read_ahead.live_bytes(), read.len());
+        assert!(read_ahead.live_bytes() >= read.len());
         drop(read);
         drop(read_ahead);
         assert_eq!(tracker.optional_current(), 0);

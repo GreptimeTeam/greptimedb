@@ -1927,7 +1927,8 @@ impl RowGroupReaderBuilder {
     /// Prepares a read of the ranges the first read of `row_group_idx` fetches: the
     /// prefilter columns if a prefilter applies, the projection otherwise. `None` if
     /// that read needs no data, may read other columns because a prefilter result is
-    /// cached, exceeds `max_len` bytes, or finds the read-ahead memory share used up.
+    /// cached, would hold more than `max_len` bytes, or finds the read-ahead memory share
+    /// used up.
     pub(crate) fn read_ahead_request(
         &self,
         row_group_idx: usize,
@@ -1967,21 +1968,19 @@ impl RowGroupReaderBuilder {
             row_selection,
             projection,
         )?;
-        let len = PrefetchedRanges::len_of(&ranges);
-        if len > max_len {
+        let charge = PrefetchedRanges::charge_of(
+            &ranges,
+            self.cache_strategy
+                .parquet_page_cache()
+                .map(|cache| cache.page_size()),
+        );
+        if charge > max_len {
             return None;
         }
         // Reading ahead takes memory only from the share set aside for optional work.
-        // Copying the fetched bytes briefly holds them twice.
-        let (reservation, copy_reservation) = match &self.memory_tracker {
-            Some(tracker) => {
-                let len = usize::try_from(len).ok()?;
-                (
-                    Some(tracker.try_reserve_optional(len)?),
-                    Some(tracker.try_reserve_optional(len)?),
-                )
-            }
-            None => (None, None),
+        let reservation = match &self.memory_tracker {
+            Some(tracker) => Some(tracker.try_reserve_optional(usize::try_from(charge).ok()?)?),
+            None => None,
         };
         let fetcher = SstParquetRangeFetcher::new(
             self.file_handle.file_id(),
@@ -1991,12 +1990,7 @@ impl RowGroupReaderBuilder {
             None,
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
-        Some(PrefetchedRanges::new(
-            fetcher,
-            ranges,
-            reservation,
-            copy_reservation,
-        ))
+        Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.
