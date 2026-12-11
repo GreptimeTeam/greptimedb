@@ -52,9 +52,9 @@ common-wal = { workspace = true }
 criterion = { workspace = true, features = ["async", "async_tokio"] }
 log-store = { workspace = true, features = ["testing"] }
 mito2 = { workspace = true, features = ["test"] }
-mur3 = "0.1"
 partition = { workspace = true }
 rstest = { workspace = true }
+twox-hash.workspace = true
 
 [[bench]]
 name = "bench_tsid_generator"

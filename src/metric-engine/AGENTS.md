@@ -89,7 +89,10 @@ cargo nextest run -p metric-engine
 - Physical vs logical region confusion: physical regions reject direct user
   writes; operate on logical region ids.
 - TSID must be stable for the same tag set — it is a hash over sorted tag names
-  + values and may be stored in `__tsid` or encoded into `__primary_key`.
+  + values and may be stored in `__tsid` or encoded into `__primary_key`. The hash
+  follows the data region's SST format: Narthex hashes with XXH3-128, every other
+  format keeps FxHash, and every write path selects it through
+  `mito_codec::tsid::TsidHash::from_sst_format`.
 - Metadata reads use an LRU cache. Metadata writes take the per-region cache
   write lock and invalidate the cache after the Mito2 write succeeds; preserve
   that ordering when adding a metadata mutation path.

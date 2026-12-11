@@ -123,6 +123,7 @@ impl MetricEngineInner {
             region_id.table_id(),
             &tag_columns,
             &non_tag_indices,
+            self.data_region_tsid_hash(data_region_id)?,
         )?;
         let (schema, data_header, payload) = record_batch_to_ipc(&modified_batch)?;
 
@@ -255,6 +256,8 @@ mod tests {
     };
     use store_api::storage::{RegionId, ScanRequest};
 
+    use mito_codec::tsid::TsidHash;
+
     use super::record_batch_to_ipc;
     use crate::batch_modifier::{TagColumnInfo, modify_batch_sparse};
     use crate::error::Error;
@@ -356,6 +359,7 @@ mod tests {
             logical_region_id.table_id(),
             &tag_columns,
             &[0, 1],
+            TsidHash::Fxhash,
         )
         .unwrap();
         let primary_key_index = batch.schema().index_of(PRIMARY_KEY_COLUMN_NAME).unwrap();
@@ -510,6 +514,7 @@ mod tests {
             logical_region_id.table_id(),
             &tag_columns,
             &non_tag_indices,
+            TsidHash::Fxhash,
         )
         .unwrap();
         assert_eq!(
@@ -588,6 +593,88 @@ mod tests {
             if skip_wal && !close { 0 } else { 6 },
         );
         batches.pretty_print().unwrap()
+    }
+
+    /// On one Narthex data region a logical write and a pre-encoded physical bulk insert
+    /// address the same series, so the row path and the pending-rows path agree.
+    #[tokio::test]
+    async fn test_narthex_bulk_insert_matches_logical_write() {
+        let env = TestEnv::new().await;
+        let physical_region_id = env.default_physical_region_id();
+        env.create_narthex_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            vec![("sst_format".to_string(), "narthex".to_string())],
+        )
+        .await;
+        let logical_region_id = env.default_logical_region_id();
+        let request = test_util::create_logical_region_request(
+            &["job"],
+            physical_region_id,
+            &table_dir("test", logical_region_id.table_id()),
+        );
+        env.metric()
+            .handle_request(logical_region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        env.metric().inner.flush_task.stop().await.unwrap();
+
+        // The datanode transforms these logical rows itself.
+        env.metric()
+            .handle_request(
+                logical_region_id,
+                build_bulk_request(logical_region_id, build_logical_batch(0, 2), false),
+            )
+            .await
+            .unwrap();
+        // The pending-rows flush arrives with the keys already encoded.
+        let tag_columns = vec![TagColumnInfo {
+            name: "job".to_string(),
+            index: 2,
+            column_id: 2,
+        }];
+        let physical_batch = modify_batch_sparse(
+            build_logical_batch(0, 2),
+            logical_region_id.table_id(),
+            &tag_columns,
+            &[0, 1],
+            TsidHash::Xxh3,
+        )
+        .unwrap();
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                build_bulk_request(physical_region_id, physical_batch, false),
+            )
+            .await
+            .unwrap();
+
+        let stream = env
+            .metric()
+            .scan_to_stream(physical_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut tsids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name(store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<datatypes::arrow::array::UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        tsids.sort_unstable();
+        tsids.dedup();
+        assert_eq!(tsids.len(), 1, "{tsids:?}");
+        assert_ne!(
+            tsids[0],
+            TsidHash::Fxhash.tsid_from_sorted_tags([("job", "tag_0")].into_iter())
+        );
     }
 
     #[tokio::test]

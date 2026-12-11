@@ -722,6 +722,10 @@ impl StatementExecutor {
         &self.cache_invalidator
     }
 
+    pub(crate) fn table_metadata_manager(&self) -> &TableMetadataManagerRef {
+        &self.table_metadata_manager
+    }
+
     /// Convert truncate time ranges for the given table from sql values to timestamps
     ///
     pub async fn convert_truncate_time_ranges(

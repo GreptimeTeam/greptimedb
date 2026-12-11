@@ -12,51 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Each baseline replicates one concrete implementation, so results stay comparable:
+//! - `fxhash_*`: the `mito_codec::row_converter::TsidGenerator` that every non-Narthex write
+//!   path uses (`FxHasher`; the fast path mirrors `batch_modifier::compute_tsid_array`, the
+//!   slow path its per-row name re-hash).
+//! - `narthex_xxh3_*`: the `mito_codec::tsid::NarthexTsidGenerator` (XXH3-128, low 64 bits)
+//!   that Narthex data regions use.
+
 use std::hash::Hasher;
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use fxhash::FxHasher;
-use mur3::Hasher128;
+use mito_codec::tsid::{DEFAULT_TSID_HASH_SEED, NarthexTsidGenerator};
+use twox_hash::XxHash3_128;
 
-// A random number (from original implementation)
-const TSID_HASH_SEED: u32 = 846793005;
+const TAG_TERMINATOR: u8 = 0xff;
 
-/// Original TSID generator using mur3::Hasher128
-/// Hashes both label name and value for each label pair
-struct OriginalTsidGenerator {
-    hasher: Hasher128,
-}
-
-impl OriginalTsidGenerator {
-    fn new() -> Self {
-        Self {
-            hasher: Hasher128::with_seed(TSID_HASH_SEED),
-        }
-    }
-
-    /// Writes a label pair (name and value) to the generator.
-    fn write_label(&mut self, name: &str, value: &str) {
-        use std::hash::Hash;
-        name.hash(&mut self.hasher);
-        value.hash(&mut self.hasher);
-    }
-
-    /// Generates a new TSID.
-    fn finish(&mut self) -> u64 {
-        // TSID is 64 bits, simply truncate the 128 bits hash
-        let (hash, _) = self.hasher.finish128();
-        hash
-    }
-}
-
-/// Current TSID generator using fxhash::FxHasher
+/// Non-Narthex TSID generator using fxhash::FxHasher
 /// Fast path: pre-computes label name hash, only hashes values
-struct CurrentTsidGenerator {
+struct FxHashTsidGenerator {
     hasher: FxHasher,
 }
 
-impl CurrentTsidGenerator {
+impl FxHashTsidGenerator {
     fn new() -> Self {
         Self {
             hasher: FxHasher::default(),
@@ -81,118 +60,113 @@ impl CurrentTsidGenerator {
     }
 }
 
-/// Pre-computes label name hash (used in fast path)
-fn compute_label_name_hash(labels: &[(&str, &str)]) -> u64 {
-    let mut hasher = FxHasher::default();
+/// Label name hash of the FxHash implementation: one `FxHasher` over every name
+/// followed by `0xff`.
+fn fxhash_label_name_hash(labels: &[(&str, &str)]) -> u64 {
+    let mut hasher = FxHashTsidGenerator::new();
     for (name, _) in labels {
-        hasher.write(name.as_bytes());
-        hasher.write_u8(0xff);
+        hasher.write_str(black_box(name));
     }
     hasher.finish()
 }
 
-fn bench_tsid_generator_small(c: &mut Criterion) {
-    let labels = vec![("namespace", "greptimedb"), ("host", "127.0.0.1")];
+/// Label name hash of the Narthex XXH3-128 implementation.
+fn xxh3_label_name_hash(labels: &[(&str, &str)]) -> u64 {
+    NarthexTsidGenerator::label_name_hash(labels.iter().map(|(name, _)| *name))
+}
 
-    let mut group = c.benchmark_group("tsid_generator_small_2_labels");
-    group.bench_function("original_mur3", |b| {
-        b.iter(|| {
-            let mut tsid_gen = OriginalTsidGenerator::new();
-            for (name, value) in &labels {
-                tsid_gen.write_label(black_box(name), black_box(value));
-            }
-            black_box(tsid_gen.finish())
-        })
-    });
+/// Streams the preimage into XXH3-128 (`with_seed`/`write`/`finish_128`) instead of
+/// building it, so it pays a hasher setup per TSID.
+fn streaming_tsid(label_name_hash: u64, values: impl Iterator<Item = &'static str>) -> u64 {
+    let mut hasher = XxHash3_128::with_seed(DEFAULT_TSID_HASH_SEED);
+    hasher.write(&label_name_hash.to_le_bytes());
+    for value in values {
+        hasher.write(value.as_bytes());
+        hasher.write(&[TAG_TERMINATOR]);
+    }
+    // The TSID is the low 64 bits of the 128 bits digest.
+    hasher.finish_128() as u64
+}
 
-    let label_name_hash = compute_label_name_hash(&labels);
-    group.bench_function("current_fxhash_fast_path", |b| {
+fn tsid_benches(c: &mut Criterion, group_name: &str, labels: &[(&'static str, &'static str)]) {
+    let mut group = c.benchmark_group(group_name);
+
+    let fx_name_hash = fxhash_label_name_hash(labels);
+    let xxh3_name_hash = xxh3_label_name_hash(labels);
+
+    group.bench_function("fxhash_fast_path", |b| {
         b.iter(|| {
             let mut tsid_gen =
-                CurrentTsidGenerator::new_with_label_name_hash(black_box(label_name_hash));
-            for (_, value) in &labels {
+                FxHashTsidGenerator::new_with_label_name_hash(black_box(fx_name_hash));
+            for (_, value) in labels {
                 tsid_gen.write_str(black_box(value));
             }
             black_box(tsid_gen.finish())
         })
     });
 
+    group.bench_function("narthex_xxh3_oneshot", |b| {
+        let mut tsid_gen = NarthexTsidGenerator::new();
+        b.iter(|| {
+            tsid_gen.start_with_label_name_hash(black_box(xxh3_name_hash));
+            for (_, value) in labels {
+                tsid_gen.write_str(black_box(value));
+            }
+            black_box(tsid_gen.finish())
+        })
+    });
+
+    group.bench_function("narthex_xxh3_streaming", |b| {
+        b.iter(|| {
+            black_box(streaming_tsid(
+                black_box(xxh3_name_hash),
+                labels.iter().map(|(_, value)| *value),
+            ))
+        })
+    });
+
     group.finish();
+}
+
+fn bench_tsid_generator_small(c: &mut Criterion) {
+    tsid_benches(
+        c,
+        "tsid_generator_small_2_labels",
+        &[("namespace", "greptimedb"), ("host", "127.0.0.1")],
+    );
 }
 
 fn bench_tsid_generator_medium(c: &mut Criterion) {
-    let labels = vec![
-        ("namespace", "greptimedb"),
-        ("host", "127.0.0.1"),
-        ("region", "us-west-2"),
-        ("env", "production"),
-        ("service", "api"),
-    ];
-
-    let mut group = c.benchmark_group("tsid_generator_medium_5_labels");
-    group.bench_function("original_mur3", |b| {
-        b.iter(|| {
-            let mut tsid_gen = OriginalTsidGenerator::new();
-            for (name, value) in &labels {
-                tsid_gen.write_label(black_box(name), black_box(value));
-            }
-            black_box(tsid_gen.finish())
-        })
-    });
-
-    let label_name_hash = compute_label_name_hash(&labels);
-    group.bench_function("current_fxhash_fast_path", |b| {
-        b.iter(|| {
-            let mut tsid_gen =
-                CurrentTsidGenerator::new_with_label_name_hash(black_box(label_name_hash));
-            for (_, value) in &labels {
-                tsid_gen.write_str(black_box(value));
-            }
-            black_box(tsid_gen.finish())
-        })
-    });
-
-    group.finish();
+    tsid_benches(
+        c,
+        "tsid_generator_medium_5_labels",
+        &[
+            ("namespace", "greptimedb"),
+            ("host", "127.0.0.1"),
+            ("region", "us-west-2"),
+            ("env", "production"),
+            ("service", "api"),
+        ],
+    );
 }
 
 fn bench_tsid_generator_large(c: &mut Criterion) {
-    let labels = vec![
-        ("namespace", "greptimedb"),
-        ("host", "127.0.0.1"),
-        ("region", "us-west-2"),
-        ("env", "production"),
-        ("service", "api"),
-        ("version", "v1.0.0"),
-        ("cluster", "cluster-1"),
-        ("dc", "dc1"),
-        ("rack", "rack-1"),
-        ("pod", "pod-123"),
-    ];
-
-    let mut group = c.benchmark_group("tsid_generator_large_10_labels");
-    group.bench_function("original_mur3", |b| {
-        b.iter(|| {
-            let mut tsid_gen = OriginalTsidGenerator::new();
-            for (name, value) in &labels {
-                tsid_gen.write_label(black_box(name), black_box(value));
-            }
-            black_box(tsid_gen.finish())
-        })
-    });
-
-    let label_name_hash = compute_label_name_hash(&labels);
-    group.bench_function("current_fxhash_fast_path", |b| {
-        b.iter(|| {
-            let mut tsid_gen =
-                CurrentTsidGenerator::new_with_label_name_hash(black_box(label_name_hash));
-            for (_, value) in &labels {
-                tsid_gen.write_str(black_box(value));
-            }
-            black_box(tsid_gen.finish())
-        })
-    });
-
-    group.finish();
+    tsid_benches(
+        c,
+        "tsid_generator_large_10_labels",
+        &[
+            ("namespace", "greptimedb"),
+            ("host", "127.0.0.1"),
+            ("region", "us-west-2"),
+            ("env", "production"),
+            ("service", "api"),
+            ("version", "v1.0.0"),
+            ("cluster", "cluster-1"),
+            ("dc", "dc1"),
+            ("rack", "rack-1"),
+            ("pod", "pod-123"),
+        ],
+    );
 }
 
 fn bench_tsid_generator_slow_path(c: &mut Criterion) {
@@ -212,24 +186,11 @@ fn bench_tsid_generator_slow_path(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("tsid_generator_slow_path_with_nulls");
 
-    // Original: always hashes name and value
-    group.bench_function("original_mur3_with_nulls", |b| {
-        b.iter(|| {
-            let mut tsid_gen = OriginalTsidGenerator::new();
-            for (name, value) in &labels_with_nulls {
-                if !value.is_empty() {
-                    tsid_gen.write_label(black_box(name), black_box(value));
-                }
-            }
-            black_box(tsid_gen.finish())
-        })
-    });
-
-    // Current slow path: recomputes label name hash
-    group.bench_function("current_fxhash_slow_path", |b| {
+    // FxHash slow path: recomputes label name hash
+    group.bench_function("fxhash_slow_path", |b| {
         b.iter(|| {
             // Step 1: Compute label name hash for non-null labels
-            let mut name_hasher = CurrentTsidGenerator::new();
+            let mut name_hasher = FxHashTsidGenerator::new();
             for (name, value) in &labels_with_nulls {
                 if !value.is_empty() {
                     name_hasher.write_str(black_box(name));
@@ -238,7 +199,7 @@ fn bench_tsid_generator_slow_path(c: &mut Criterion) {
             let label_name_hash = name_hasher.finish();
 
             // Step 2: Use label name hash and hash values
-            let mut tsid_gen = CurrentTsidGenerator::new_with_label_name_hash(label_name_hash);
+            let mut tsid_gen = FxHashTsidGenerator::new_with_label_name_hash(label_name_hash);
             for (_, value) in &labels_with_nulls {
                 if !value.is_empty() {
                     tsid_gen.write_str(black_box(value));
@@ -248,12 +209,68 @@ fn bench_tsid_generator_slow_path(c: &mut Criterion) {
         })
     });
 
-    // Current fast path: pre-computed (for comparison)
-    let label_name_hash = compute_label_name_hash(&labels_all_non_null);
-    group.bench_function("current_fxhash_fast_path_no_nulls", |b| {
+    // FxHash fast path: pre-computed (for comparison)
+    let fx_name_hash = fxhash_label_name_hash(&labels_all_non_null);
+    group.bench_function("fxhash_fast_path_no_nulls", |b| {
         b.iter(|| {
             let mut tsid_gen =
-                CurrentTsidGenerator::new_with_label_name_hash(black_box(label_name_hash));
+                FxHashTsidGenerator::new_with_label_name_hash(black_box(fx_name_hash));
+            for (_, value) in &labels_all_non_null {
+                tsid_gen.write_str(black_box(value));
+            }
+            black_box(tsid_gen.finish())
+        })
+    });
+
+    // Narthex slow path: recomputes the label name hash, reusing both generators.
+    group.bench_function("narthex_xxh3_slow_path_oneshot", |b| {
+        let mut name_gen = NarthexTsidGenerator::new();
+        let mut tsid_gen = NarthexTsidGenerator::new();
+        b.iter(|| {
+            name_gen.clear();
+            for (name, value) in &labels_with_nulls {
+                if !value.is_empty() {
+                    name_gen.write_str(black_box(name));
+                }
+            }
+            tsid_gen.start_with_label_name_hash(name_gen.finish());
+            for (_, value) in &labels_with_nulls {
+                if !value.is_empty() {
+                    tsid_gen.write_str(black_box(value));
+                }
+            }
+            black_box(tsid_gen.finish())
+        })
+    });
+
+    // Narthex slow path with the streaming hasher.
+    group.bench_function("narthex_xxh3_slow_path_streaming", |b| {
+        b.iter(|| {
+            let mut name_hasher = XxHash3_128::with_seed(DEFAULT_TSID_HASH_SEED);
+            for (name, value) in &labels_with_nulls {
+                if !value.is_empty() {
+                    name_hasher.write(black_box(name).as_bytes());
+                    name_hasher.write(&[TAG_TERMINATOR]);
+                }
+            }
+            let label_name_hash = name_hasher.finish_128() as u64;
+
+            black_box(streaming_tsid(
+                label_name_hash,
+                labels_with_nulls
+                    .iter()
+                    .filter(|(_, value)| !value.is_empty())
+                    .map(|(_, value)| *value),
+            ))
+        })
+    });
+
+    // Narthex fast path: pre-computed (for comparison)
+    let xxh3_name_hash = xxh3_label_name_hash(&labels_all_non_null);
+    group.bench_function("narthex_xxh3_fast_path_no_nulls", |b| {
+        let mut tsid_gen = NarthexTsidGenerator::new();
+        b.iter(|| {
+            tsid_gen.start_with_label_name_hash(black_box(xxh3_name_hash));
             for (_, value) in &labels_all_non_null {
                 tsid_gen.write_str(black_box(value));
             }

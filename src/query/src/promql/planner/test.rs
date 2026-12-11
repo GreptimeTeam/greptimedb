@@ -11650,6 +11650,231 @@ async fn on_label_set_must_cover_both_sides_to_use_tsid_binary_join() {
     assert!(!plan_str.contains("tag_1 ="), "{plan_str}");
 }
 
+/// Registers one physical metric table per `(name, sst_format)` and one logical table per
+/// `(name, physical)`, each with one `host` label and one value field, so a single query can read
+/// series whose `__tsid` was written by differently hashed formats.
+async fn build_test_table_provider_with_tsid_formats(
+    physical_tables: &[(&str, Option<&str>)],
+    logical_tables: &[(&str, &str)],
+) -> DfTableSourceProvider {
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    let mut next_table_id = 999u32;
+
+    for (physical_name, sst_format) in physical_tables {
+        let table_id = next_table_id;
+        next_table_id += 1;
+        let columns = vec![
+            ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
+                ConcreteDataType::uint32_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                DATA_SCHEMA_TSID_COLUMN_NAME.to_string(),
+                ConcreteDataType::uint64_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "host".to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "timestamp".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                "field_0".to_string(),
+                ConcreteDataType::float64_datatype(),
+                true,
+            ),
+        ];
+        let mut options = table::requests::TableOptions::default();
+        options
+            .extra_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+        if let Some(sst_format) = sst_format {
+            options
+                .extra_options
+                .insert(SST_FORMAT_KEY.to_string(), (*sst_format).to_string());
+        }
+        let table_meta = TableMetaBuilder::empty()
+            .schema(Arc::new(Schema::new(columns)))
+            .options(options)
+            .primary_key_indices((0..3).collect::<Vec<_>>())
+            .value_indices((3..5).collect::<Vec<_>>())
+            .engine(METRIC_ENGINE_NAME.to_string())
+            .next_column_id(1024)
+            .build()
+            .unwrap();
+        let table_info = TableInfoBuilder::default()
+            .table_id(table_id)
+            .name(*physical_name)
+            .meta(table_meta)
+            .build()
+            .unwrap();
+
+        assert!(
+            catalog_list
+                .register_table_sync(RegisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.to_string(),
+                    schema: DEFAULT_SCHEMA_NAME.to_string(),
+                    table_name: (*physical_name).to_string(),
+                    table_id,
+                    table: EmptyTable::from_table_info(&table_info),
+                })
+                .is_ok()
+        );
+    }
+
+    for (logical_name, physical_name) in logical_tables {
+        let table_id = next_table_id;
+        next_table_id += 1;
+        let columns = vec![
+            ColumnSchema::new(
+                "host".to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "timestamp".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                "field_0".to_string(),
+                ConcreteDataType::float64_datatype(),
+                true,
+            ),
+        ];
+        let mut options = table::requests::TableOptions::default();
+        options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            (*physical_name).to_string(),
+        );
+        let table_meta = TableMetaBuilder::empty()
+            .schema(Arc::new(Schema::new(columns)))
+            .primary_key_indices(vec![0])
+            .value_indices(vec![2])
+            .engine(METRIC_ENGINE_NAME.to_string())
+            .options(options)
+            .next_column_id(1024)
+            .build()
+            .unwrap();
+        let table_info = TableInfoBuilder::default()
+            .table_id(table_id)
+            .name(*logical_name)
+            .meta(table_meta)
+            .build()
+            .unwrap();
+
+        assert!(
+            catalog_list
+                .register_table_sync(RegisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.to_string(),
+                    schema: DEFAULT_SCHEMA_NAME.to_string(),
+                    table_name: (*logical_name).to_string(),
+                    table_id,
+                    table: EmptyTable::from_table_info(&table_info),
+                })
+                .is_ok()
+        );
+    }
+
+    DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        QueryContext::arc(),
+        DummyDecoder::arc(),
+        false,
+    )
+}
+
+async fn plan_with_tsid_formats(query: &str) -> LogicalPlan {
+    let eval_stmt = build_eval_stmt(query);
+    let table_provider = build_test_table_provider_with_tsid_formats(
+        &[("phy_narthex", Some("narthex")), ("phy_flat", None)],
+        &[
+            ("narthex_a", "phy_narthex"),
+            ("narthex_b", "phy_narthex"),
+            ("flat_a", "phy_flat"),
+        ],
+    )
+    .await;
+    PromPlanner::stmt_to_plan(table_provider, &eval_stmt, &build_query_engine_state())
+        .await
+        .unwrap()
+}
+
+/// The two formats write unrelated ids for one label set, so a join between them has to match on
+/// the labels: their `__tsid` columns happen to be equal only for a hash collision.
+#[tokio::test]
+async fn mixed_format_binary_join_matches_on_labels() {
+    let plan = plan_with_tsid_formats("narthex_a / flat_a").await;
+
+    let plan_str = plan.display_indent_schema().to_string();
+    assert!(!plan_str.contains("__tsid ="), "{plan_str}");
+    assert!(plan_str.contains("= flat_a.host"), "{plan_str}");
+}
+
+/// Two tables of the same format keep the id join, which a label join would turn into a much
+/// larger plan.
+#[tokio::test]
+async fn narthex_binary_join_uses_tsid() {
+    let plan = plan_with_tsid_formats("narthex_a / narthex_b").await;
+
+    let plan_str = plan.display_indent_schema().to_string();
+    assert!(
+        plan_str.contains("narthex_a.__tsid = narthex_b.__tsid"),
+        "{plan_str}"
+    );
+    assert!(!plan_str.contains("host ="), "{plan_str}");
+    // The ids are the series key, so the divide never groups the series by `host`: two label sets
+    // that collide under the old hash stay two series.
+    assert!(
+        plan_str.contains("PromSeriesDivide: tags=[\"__tsid\"]"),
+        "{plan_str}"
+    );
+    assert!(
+        !plan_str.contains("PromSeriesDivide: tags=[\"host\"]"),
+        "{plan_str}"
+    );
+}
+
+/// `or` unions the two formats' ids into one column, so a join above it may not match them
+/// either, even against a third table of one format.
+#[tokio::test]
+async fn mixed_format_or_feeding_a_join_matches_on_labels() {
+    let plan = plan_with_tsid_formats("(narthex_a or flat_a) / narthex_b").await;
+
+    let plan_str = plan.display_indent_schema().to_string();
+    assert!(!plan_str.contains("__tsid ="), "{plan_str}");
+    assert!(plan_str.contains("= narthex_b.host"), "{plan_str}");
+    // The union holds both formats' ids, so it carries no `__tsid` at all: an operator above it
+    // cannot pick the column as a key by its name.
+    assert!(!union_columns(&plan_str).contains("__tsid"), "{plan_str}");
+    // Two operands of one format do share one, which is what lets their union feed an id join.
+    let same_format = plan_with_tsid_formats("(narthex_a or narthex_b) / narthex_a").await;
+    let same_format_str = same_format.display_indent_schema().to_string();
+    assert!(
+        union_columns(&same_format_str).contains("__tsid"),
+        "{same_format_str}"
+    );
+}
+
+/// The columns the union of an `or` plan reports, read off its line of the rendered plan.
+fn union_columns(plan_str: &str) -> String {
+    plan_str
+        .lines()
+        .find(|line| line.contains("UnionDistinctOn:"))
+        .and_then(|line| line.rsplit_once('['))
+        .map(|(_, columns)| columns.to_string())
+        .unwrap_or_default()
+}
+
 #[tokio::test]
 async fn comparison_binary_join_uses_tsid_and_keeps_it_in_filtered_result() {
     let eval_stmt = build_eval_stmt("some_metric > some_alt_metric");

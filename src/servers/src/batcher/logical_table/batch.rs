@@ -19,11 +19,13 @@ use catalog::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_query::{WriteProgress, prelude};
 use common_telemetry::debug;
+use metric_engine::batch_modifier::TsidHash;
 use operator::write_dispatcher::TrackedWrite;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
 use snafu::{IntoError, OptionExt, ensure};
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 
 use crate::batcher::flow_notifier::FlowNotifier;
 use crate::batcher::logical_table;
@@ -207,6 +209,22 @@ pub async fn flush_batch_physical(
         .map_err(|source| error::ExecuteGrpcQuerySnafu.into_error(source))
 }
 
+/// Returns the TSID hash the pending-rows flush must encode a physical table's rows with.
+///
+/// The catalog records the `sst_format` the physical data region was created and
+/// normalized with, and Mito refuses to change an existing region to or from Narthex, so
+/// this agrees with the format the region really stores.
+fn physical_table_tsid_hash(table_info: &table::metadata::TableInfo) -> TsidHash {
+    TsidHash::from_sst_format(
+        table_info
+            .meta
+            .options
+            .extra_options
+            .get(SST_FORMAT_KEY)
+            .map(String::as_str),
+    )
+}
+
 async fn flush_batch_physical_tracked(
     table_batches: &[TableBatch],
     physical_table_name: &str,
@@ -260,11 +278,15 @@ async fn flush_batch_physical_tracked(
     let partition_columns_set: HashSet<&str> =
         partition_columns.iter().map(String::as_str).collect();
 
-    // 3. Transform each logical table batch into physical format
+    // 3. Transform each logical table batch into physical format. The `__tsid` of every
+    // row comes from here, and nothing re-derives it further down, so the hash has to match
+    // the one the target data region stores.
+    let tsid_hash = physical_table_tsid_hash(physical_table_info.as_ref());
     let modified_batches = batch_convert::transform_logical_batches_to_physical(
         table_batches,
         &name_to_ids,
         &partition_columns_set,
+        tsid_hash,
     )?;
 
     // 4. Concatenate all modified batches (all share the same physical schema)
@@ -1006,7 +1028,6 @@ mod tests {
         );
         let mut table_info = test_table_info(table_id, "phy", "public", "greptime", schema);
         table_info.meta.column_ids = vec![0, 1, 2, 3];
-
         PhysicalTableMetadata {
             table_info: Arc::new(table_info),
             col_name_to_ids: Some(HashMap::from([("tag1".to_string(), 3)])),

@@ -36,7 +36,7 @@ use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
 use datatypes::json::{self, JsonSettings};
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value as DataValue;
-use mito_codec::row_converter::TsidGenerator;
+pub use mito_codec::tsid::TsidHash;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
@@ -60,13 +60,26 @@ pub struct Exemplar {
 
 impl Exemplar {
     /// Computes the metric-engine series identifier from sorted `series_labels`.
-    pub fn tsid(&self) -> u64 {
-        TsidGenerator::from_sorted_tags(
+    ///
+    /// The identity of a series belongs to the storage of the table that owns it, so the
+    /// caller passes the hash of that table's data region - not the one of the exemplar
+    /// table the row is stored in.
+    pub fn tsid(&self, tsid_hash: TsidHash) -> u64 {
+        tsid_hash.tsid_from_sorted_tags(
             self.series_labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         )
     }
+}
+
+/// A logical table an exemplar batch inherits series identity from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExemplarSource {
+    /// Table id of the logical table, stored in the exemplar row.
+    pub table_id: TableId,
+    /// Hash its physical data region derives `__tsid` with.
+    pub tsid_hash: TsidHash,
 }
 
 /// Validated batch of exemplars kept in sparse normalized form through schema reconciliation.
@@ -203,7 +216,7 @@ impl ExemplarBatch {
     /// Validates exemplar source IDs and timestamp precision without building protobuf rows.
     pub(crate) fn validate_for_destination(
         &self,
-        resolved_table_ids: &HashMap<String, TableId>,
+        sources: &HashMap<String, ExemplarSource>,
         destination: &TableInfo,
     ) -> Result<()> {
         let target_unit = destination
@@ -214,7 +227,7 @@ impl ExemplarBatch {
             .map(|ts| ts.unit())
             .unwrap_or(TimeUnit::Nanosecond);
         for exemplar in &self.exemplars {
-            resolved_table_ids
+            sources
                 .get(exemplar.metric.as_ref())
                 .copied()
                 .with_context(|| InvalidInsertRequestSnafu {
@@ -239,7 +252,7 @@ impl ExemplarBatch {
     /// without padding unrelated schema tags across rows.
     pub(crate) fn to_unpadded_region_requests(
         &self,
-        resolved_table_ids: &HashMap<String, TableId>,
+        sources: &HashMap<String, ExemplarSource>,
         destination: &TableInfo,
     ) -> Result<Vec<RegionInsertRequest>> {
         if self.exemplars.is_empty() {
@@ -296,16 +309,17 @@ impl ExemplarBatch {
 
             let mut rows = Vec::with_capacity(group.len());
             for exemplar in group {
-                let table_id = resolved_table_ids
+                let source = sources
                     .get(exemplar.metric.as_ref())
                     .copied()
                     .with_context(|| InvalidInsertRequestSnafu {
                         reason: format!(
-                            "exemplar source {} table ID was not resolved",
+                            "exemplar source {} identity was not resolved",
                             exemplar.metric
                         ),
                     })?;
-                let tsid = exemplar.tsid();
+                let table_id = source.table_id;
+                let tsid = exemplar.tsid(source.tsid_hash);
                 let timestamp = Timestamp::new_nanosecond(exemplar.timestamp)
                     .convert_to(target_unit)
                     .with_context(|| InvalidInsertRequestSnafu {

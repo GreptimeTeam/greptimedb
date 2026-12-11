@@ -1329,12 +1329,12 @@ impl MitoRegion {
         let role = self.region_role();
         let region_options = serde_json::to_string(&version.options)
             .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string());
-        let sst_format = match version.options.sst_format.unwrap_or_default() {
-            crate::sst::FormatType::Narthex => "narthex",
-            crate::sst::FormatType::PrimaryKey => "primary_key",
-            crate::sst::FormatType::Flat => "flat",
-        }
-        .to_string();
+        let sst_format = version
+            .options
+            .sst_format
+            .unwrap_or_default()
+            .as_str()
+            .to_string();
 
         RegionInfoEntry {
             region_id,

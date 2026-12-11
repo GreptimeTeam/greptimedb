@@ -27,6 +27,15 @@ SELECT host, cpu FROM narthex_cpu ORDER BY host;
 | b    | 2.5 |
 +------+-----+
 
+SELECT host, __tsid FROM narthex_physical ORDER BY host;
+
++------+----------------------+
+| host | __tsid               |
++------+----------------------+
+| a    | 9598056025760434627  |
+| b    | 10195995747066092142 |
++------+----------------------+
+
 ADMIN FLUSH_TABLE('narthex_physical');
 
 +---------------------------------------+

@@ -40,13 +40,12 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
-use store_api::storage::TableId;
 use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId};
 use table::metadata::TableInfo;
 
 use crate::error::{self, Result};
 use crate::insert::ExemplarBatch;
-use crate::insert::exemplar::encode_json2_data_value;
+use crate::insert::exemplar::{ExemplarSource, encode_json2_data_value};
 
 pub(crate) use memory::{
     estimated_exemplar_record_batch_bytes, estimated_record_batch_bytes,
@@ -414,7 +413,7 @@ pub fn sparse_rows_to_record_batch(rows: &Rows, table_info: &TableInfo) -> Resul
 /// Panics if `exemplars` is empty. Callers must skip empty writes before conversion.
 pub fn exemplars_to_sparse_record_batch(
     exemplars: &ExemplarBatch,
-    resolved_table_ids: &ahash::HashMap<String, TableId>,
+    sources: &ahash::HashMap<String, ExemplarSource>,
     table_info: &TableInfo,
 ) -> Result<RecordBatch> {
     assert!(
@@ -507,16 +506,17 @@ pub fn exemplars_to_sparse_record_batch(
             prev_metric == exemplar.metric.as_ref()
                 && std::ptr::eq(prev_labels, &*exemplar.series_labels)
         }) {
-            let table_id = resolved_table_ids
+            let source = sources
                 .get(exemplar.metric.as_ref())
                 .copied()
                 .with_context(|| error::InvalidInsertRequestSnafu {
                     reason: format!(
-                        "exemplar source {} table ID was not resolved",
+                        "exemplar source {} identity was not resolved",
                         exemplar.metric
                     ),
                 })?;
-            let tsid = exemplar.tsid();
+            let table_id = source.table_id;
+            let tsid = exemplar.tsid(source.tsid_hash);
             ordered_tags.clear();
             ordered_tags.push((metric_rank, metric_col_id, exemplar.metric.as_bytes()));
             for (name, value) in exemplar.series_labels.iter() {
@@ -1733,6 +1733,13 @@ mod tests {
 
         use crate::insert::Exemplar;
 
+        fn exemplar_source(table_id: store_api::storage::TableId) -> ExemplarSource {
+            ExemplarSource {
+                table_id,
+                tsid_hash: mito_codec::tsid::TsidHash::Fxhash,
+            }
+        }
+
         let mut labels_col = ColumnSchema::new(
             greptime_exemplar_labels(),
             ConcreteDataType::json2(JsonNativeType::Null),
@@ -1843,7 +1850,10 @@ mod tests {
             },
         ])
         .unwrap();
-        let resolved = ahash::HashMap::from_iter([("cpu".into(), 100), ("mem".into(), 200)]);
+        let resolved = ahash::HashMap::from_iter([
+            ("cpu".into(), exemplar_source(100)),
+            ("mem".into(), exemplar_source(200)),
+        ]);
         let record_batch =
             exemplars_to_sparse_record_batch(&batch_input, &resolved, &info).unwrap();
         let pk_array = record_batch
@@ -1892,6 +1902,13 @@ mod tests {
         use common_query::prelude::greptime_timestamp;
 
         use crate::insert::Exemplar;
+
+        fn exemplar_source(table_id: store_api::storage::TableId) -> ExemplarSource {
+            ExemplarSource {
+                table_id,
+                tsid_hash: mito_codec::tsid::TsidHash::Fxhash,
+            }
+        }
 
         let make_exemplar_table = |settings: JsonSettings| {
             let mut labels_col = ColumnSchema::new(
@@ -1953,7 +1970,10 @@ mod tests {
         };
 
         let table = make_exemplar_table(JsonSettings::new_v2());
-        let resolved = ahash::HashMap::from_iter([("cpu".into(), 100), ("a".into(), 101)]);
+        let resolved = ahash::HashMap::from_iter([
+            ("cpu".into(), exemplar_source(100)),
+            ("a".into(), exemplar_source(101)),
+        ]);
         let shared = Arc::new(BTreeMap::new());
         let repeated = ExemplarBatch::try_new(
             (0..1000)

@@ -34,7 +34,7 @@ use crate::promql::error::{
     UnsupportedVectorMatchSnafu,
 };
 use crate::promql::planner::{
-    OR_FLOAT_FIELD_PREFIX, OR_HISTOGRAM_FIELD_PREFIX, PromPlanner, PromPlannerContext,
+    OR_FLOAT_FIELD_PREFIX, OR_HISTOGRAM_FIELD_PREFIX, PromPlanner, PromPlannerContext, TsidHashes,
 };
 
 impl PromPlanner {
@@ -280,16 +280,21 @@ impl PromPlanner {
             };
             target_tag_types.insert(label.clone(), data_type);
         }
-        let left_has_tsid = left
+        // The result keeps one `__tsid` column holding both operands' ids, so it stays only when
+        // both operands' ids are comparable: an operator above this one keys on the column by its
+        // name alone.
+        let tsid_hashes = left_context.tsid_hashes;
+        let keep_tsid = left
             .schema()
             .fields()
             .iter()
-            .any(|field| field.name() == DATA_SCHEMA_TSID_COLUMN_NAME);
-        let right_has_tsid = right
-            .schema()
-            .fields()
-            .iter()
-            .any(|field| field.name() == DATA_SCHEMA_TSID_COLUMN_NAME);
+            .any(|field| field.name() == DATA_SCHEMA_TSID_COLUMN_NAME)
+            && right
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == DATA_SCHEMA_TSID_COLUMN_NAME)
+            && tsid_hashes.joins(right_context.tsid_hashes);
 
         // step 0: fill all columns in output schema
         let mut all_columns_set = left
@@ -301,7 +306,7 @@ impl PromPlanner {
             .collect::<HashSet<_>>();
         // Keep `__tsid` only when both sides contain it, otherwise it may break schema alignment
         // (e.g. `unknown_metric or some_metric`).
-        if !(left_has_tsid && right_has_tsid) {
+        if !keep_tsid {
             all_columns_set.remove(DATA_SCHEMA_TSID_COLUMN_NAME);
         }
         // remove time index column
@@ -634,7 +639,12 @@ impl PromPlanner {
         } else {
             vec![output_field_col]
         };
-        output_context.use_tsid = left_has_tsid && right_has_tsid;
+        output_context.use_tsid = keep_tsid;
+        output_context.tsid_hashes = if keep_tsid {
+            tsid_hashes
+        } else {
+            TsidHashes::Unknown
+        };
         self.ctx = output_context;
 
         Ok(result)

@@ -15,7 +15,7 @@
 pub(crate) mod exemplar;
 mod otlp;
 
-pub use exemplar::{Exemplar, ExemplarBatch, is_reserved_exemplar_tag};
+pub use exemplar::{Exemplar, ExemplarBatch, ExemplarSource, TsidHash, is_reserved_exemplar_tag};
 pub use otlp::MetricInsertPreflight;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,7 +107,8 @@ use tokio_util::sync::CancellationToken;
 use crate::batcher::{ConversionMemoryLimiter, PendingRowsBatcher, PendingRowsPermit};
 use crate::error::{
     CatalogSnafu, ColumnOptionsSnafu, CreatePartitionRulesSnafu, InvalidInsertRequestSnafu,
-    JoinTaskSnafu, RequestInsertsSnafu, Result, TableNotFoundSnafu, WriteRejectedSnafu,
+    JoinTaskSnafu, RequestInsertsSnafu, Result, TableMetadataManagerSnafu, TableNotFoundSnafu,
+    WriteRejectedSnafu,
 };
 use crate::expr_helper;
 use crate::region_req_factory::RegionRequestFactory;
@@ -458,7 +459,7 @@ impl Inserter {
             ));
         }
 
-        let resolved_table_ids = self
+        let exemplar_sources = self
             .resolve_exemplar_sources(&exemplars, &ctx, sources, statement_executor)
             .await?;
 
@@ -495,7 +496,7 @@ impl Inserter {
 
         self.execute_exemplar_write(
             exemplars,
-            resolved_table_ids,
+            exemplar_sources,
             destination,
             !instant_table_ids.is_empty(),
             ctx,
@@ -509,7 +510,7 @@ impl Inserter {
         ctx: &QueryContextRef,
         sources: &[TableInfoRef],
         statement_executor: &StatementExecutor,
-    ) -> Result<HashMap<String, TableId>> {
+    ) -> Result<HashMap<String, ExemplarSource>> {
         let mut tables = HashMap::new();
         for info in sources.iter().filter(|info| {
             info.catalog_name == ctx.current_catalog() && info.schema_name == ctx.current_schema()
@@ -654,17 +655,59 @@ impl Inserter {
             }
         }
 
-        Ok(tables
-            .into_iter()
-            .map(|(name, info)| (name, info.table_id()))
-            .collect())
+        // A source's `__tsid` comes from the storage of the metric physical table it routes its
+        // writes to, which the route names by id: the `on_physical_table` name a logical table
+        // carries is stale once the physical table is renamed.
+        let referenced = exemplars.sources().iter().cloned().collect::<Vec<_>>();
+        let mut physical_hashes: HashMap<TableId, TsidHash> = HashMap::new();
+        let mut resolved = HashMap::with_capacity(referenced.len());
+        for name in referenced {
+            let info = &tables[&name];
+            let physical_table_id = statement_executor
+                .table_metadata_manager()
+                .table_route_manager()
+                .get_physical_table_id(info.table_id())
+                .await
+                .context(TableMetadataManagerSnafu)?;
+            let tsid_hash = match physical_hashes.get(&physical_table_id) {
+                Some(tsid_hash) => *tsid_hash,
+                None => {
+                    let sst_format = statement_executor
+                        .table_metadata_manager()
+                        .table_info_manager()
+                        .get(physical_table_id)
+                        .await
+                        .context(TableMetadataManagerSnafu)?
+                        .and_then(|physical| {
+                            physical
+                                .table_info
+                                .meta
+                                .options
+                                .extra_options
+                                .get(SST_FORMAT_KEY)
+                                .cloned()
+                        });
+                    let tsid_hash = TsidHash::from_sst_format(sst_format.as_deref());
+                    physical_hashes.insert(physical_table_id, tsid_hash);
+                    tsid_hash
+                }
+            };
+            resolved.insert(
+                name,
+                ExemplarSource {
+                    table_id: info.table_id(),
+                    tsid_hash,
+                },
+            );
+        }
+        Ok(resolved)
     }
 
     /// Meters the exemplar rows before they are persisted or discarded.
     async fn meter_exemplars(
         &self,
         exemplars: &ExemplarBatch,
-        resolved_table_ids: &HashMap<String, TableId>,
+        sources: &HashMap<String, ExemplarSource>,
         destination: &TableInfoRef,
         is_instant: bool,
         ctx: &QueryContextRef,
@@ -673,7 +716,7 @@ impl Inserter {
         let schema = destination.schema_name.clone();
         let rows_to_admit = ctx.write_rows_to_admit(catalog, &schema, exemplars.len() as u64);
         let metered = build_exemplar_metered_requests(
-            exemplars.to_unpadded_region_requests(resolved_table_ids, destination)?,
+            exemplars.to_unpadded_region_requests(sources, destination)?,
             is_instant,
         );
         write_meter!(catalog, schema, metered, rows_to_admit, ctx.channel() as u8)
@@ -684,7 +727,7 @@ impl Inserter {
     async fn execute_exemplar_write(
         &self,
         exemplars: ExemplarBatch,
-        resolved_table_ids: HashMap<String, TableId>,
+        sources: HashMap<String, ExemplarSource>,
         destination: TableInfoRef,
         is_instant: bool,
         ctx: QueryContextRef,
@@ -697,10 +740,10 @@ impl Inserter {
                 destination.meta.schema.contains_column(tag)
             })?;
             if !has_flow {
-                exemplars.validate_for_destination(&resolved_table_ids, &destination)?;
+                exemplars.validate_for_destination(&sources, &destination)?;
             }
             let write_cost = self
-                .meter_exemplars(&exemplars, &resolved_table_ids, &destination, true, &ctx)
+                .meter_exemplars(&exemplars, &sources, &destination, true, &ctx)
                 .await?;
             return Ok(Output::new(
                 OutputData::AffectedRows(0),
@@ -720,10 +763,9 @@ impl Inserter {
                     ctx.held_memory_bytes(),
                 )
                 .await?;
-            let batch =
-                exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
+            let batch = exemplars_to_sparse_record_batch(&exemplars, &sources, &destination)?;
             let write_cost = self
-                .meter_exemplars(&exemplars, &resolved_table_ids, &destination, false, &ctx)
+                .meter_exemplars(&exemplars, &sources, &destination, false, &ctx)
                 .await?;
 
             let mut target_ctx = ctx.fork();
@@ -739,10 +781,9 @@ impl Inserter {
             || estimated_exemplar_record_batch_bytes(&exemplars, &destination),
             &ctx,
         )?;
-        let batch =
-            exemplars_to_sparse_record_batch(&exemplars, &resolved_table_ids, &destination)?;
+        let batch = exemplars_to_sparse_record_batch(&exemplars, &sources, &destination)?;
         let write_cost = self
-            .meter_exemplars(&exemplars, &resolved_table_ids, &destination, false, &ctx)
+            .meter_exemplars(&exemplars, &sources, &destination, false, &ctx)
             .await?;
 
         self.dispatch_sparse_bulk_batch(
@@ -4149,6 +4190,7 @@ mod tests {
     use datatypes::schema::ColumnSchema;
     use moka::future::Cache;
     use session::context::QueryContext;
+    use store_api::mito_engine_options::SST_FORMAT_KEY;
     use table::TableRef;
     use table::dist_table::DummyDataSource;
     use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType};
@@ -5458,7 +5500,13 @@ mod tests {
                 },
             ])
             .unwrap();
-            let resolved = HashMap::from_iter([("cpu".to_string(), 100)]);
+            let resolved = HashMap::from_iter([(
+                "cpu".to_string(),
+                ExemplarSource {
+                    table_id: 100,
+                    tsid_hash: TsidHash::Fxhash,
+                },
+            )]);
             let ex_ctx = Arc::new(QueryContext::with_channel(
                 CATALOG,
                 "target_db",
@@ -8009,7 +8057,13 @@ mod tests {
         let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         ctx.set_batching_enabled(true);
         let ctx = Arc::new(ctx);
-        let resolved = HashMap::from_iter([("cpu".to_string(), 100)]);
+        let resolved = HashMap::from_iter([(
+            "cpu".to_string(),
+            ExemplarSource {
+                table_id: 100,
+                tsid_hash: TsidHash::Fxhash,
+            },
+        )]);
         let batch = |tag: &str| {
             ExemplarBatch::try_new(vec![Exemplar {
                 metric: "cpu".into(),
@@ -8080,6 +8134,144 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// Registers the route of `logical`, which names `physical_table_id`.
+    async fn register_logical_table_route(
+        kv_backend: &common_meta::kv_backend::KvBackendRef,
+        logical: &TableRef,
+        physical_table_id: TableId,
+    ) {
+        common_meta::key::TableMetadataManager::new(kv_backend.clone())
+            .create_table_metadata(
+                logical.table_info().as_ref().clone(),
+                TableRouteValue::logical(physical_table_id),
+                std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Builds one exemplar of `metric` carrying `host` as its only series label.
+    fn exemplar_of_metric(metric: &str) -> Exemplar {
+        Exemplar {
+            metric: metric.into(),
+            series_labels: BTreeMap::from([("host".to_string(), "host1".to_string())]).into(),
+            timestamp: 1,
+            value: 1.0,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    fn exemplar_batch_of_metric(metric: &str) -> ExemplarBatch {
+        ExemplarBatch::try_new(vec![exemplar_of_metric(metric)]).unwrap()
+    }
+
+    /// A logical metric table of `on_physical_table` with one `host` tag.
+    fn metric_logical_table_ref(id: TableId, name: &str, physical_name: &str) -> TableRef {
+        make_custom_table_ref_with_options(
+            id,
+            DEFAULT_SCHEMA_NAME,
+            name,
+            METRIC_ENGINE_NAME,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("val", ConcreteDataType::float64_datatype())],
+            &["host"],
+            &[(LOGICAL_TABLE_METADATA_KEY, physical_name)],
+        )
+    }
+
+    /// A metric physical table of `engine` and the given extra options.
+    fn metric_physical_table_ref(
+        id: TableId,
+        name: &str,
+        engine: &str,
+        extra_options: &[(&str, &str)],
+    ) -> TableRef {
+        make_custom_table_ref_with_options(
+            id,
+            DEFAULT_SCHEMA_NAME,
+            name,
+            engine,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("val", ConcreteDataType::float64_datatype())],
+            &["host"],
+            extra_options,
+        )
+    }
+
+    /// The exemplar takes the hash of the physical table its source routes to, read from that
+    /// table's `sst_format`.
+    #[tokio::test]
+    async fn test_exemplar_source_resolves_routed_physical_table_hash() {
+        let physical = metric_physical_table_ref(
+            70,
+            "phy",
+            METRIC_ENGINE_NAME,
+            &[
+                (PHYSICAL_TABLE_METADATA_KEY, "true"),
+                (store_api::metric_engine_consts::SST_FORMAT_KEY, "narthex"),
+            ],
+        );
+        let logical = metric_logical_table_ref(71, "cpu", "phy");
+        let (inserter, executor, _ddl, _catalog, kv_backend) =
+            make_ddl_test_harness(&[&physical, &logical], false).await;
+        register_logical_table_route(&kv_backend, &logical, 70).await;
+
+        let resolved = inserter
+            .resolve_exemplar_sources(
+                &exemplar_batch_of_metric("cpu"),
+                &default_ctx(),
+                &[],
+                &executor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved["cpu"],
+            ExemplarSource {
+                table_id: 71,
+                tsid_hash: TsidHash::Xxh3,
+            }
+        );
+    }
+
+    /// The route names its physical table by id, so renaming the physical table does not stop
+    /// the source from resolving: a stale `on_physical_table` name is never looked up.
+    #[tokio::test]
+    async fn test_exemplar_source_resolves_a_renamed_physical_table() {
+        let physical = metric_physical_table_ref(
+            70,
+            "phy_renamed",
+            METRIC_ENGINE_NAME,
+            &[
+                (PHYSICAL_TABLE_METADATA_KEY, "true"),
+                (store_api::metric_engine_consts::SST_FORMAT_KEY, "narthex"),
+            ],
+        );
+        let logical = metric_logical_table_ref(71, "cpu", "phy");
+        let (inserter, executor, _ddl, _catalog, kv_backend) =
+            make_ddl_test_harness(&[&physical, &logical], false).await;
+        register_logical_table_route(&kv_backend, &logical, 70).await;
+
+        let resolved = inserter
+            .resolve_exemplar_sources(
+                &exemplar_batch_of_metric("cpu"),
+                &default_ctx(),
+                &[],
+                &executor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved["cpu"],
+            ExemplarSource {
+                table_id: 71,
+                tsid_hash: TsidHash::Xxh3,
+            }
         );
     }
 

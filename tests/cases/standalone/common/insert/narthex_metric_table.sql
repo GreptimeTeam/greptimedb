@@ -14,6 +14,8 @@ INSERT INTO narthex_cpu (ts, host, cpu) VALUES (1000, 'a', 1.5), (2000, 'b', 2.5
 
 SELECT host, cpu FROM narthex_cpu ORDER BY host;
 
+SELECT host, __tsid FROM narthex_physical ORDER BY host;
+
 ADMIN FLUSH_TABLE('narthex_physical');
 
 INSERT INTO narthex_cpu (ts, host, cpu) VALUES (3000, 'a', 3.0);

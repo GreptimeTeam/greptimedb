@@ -71,6 +71,7 @@ use datatypes::arrow::datatypes::{
 };
 use datatypes::data_type::{ConcreteDataType, DataType as GreptimeDataType};
 use itertools::Itertools;
+use mito_codec::tsid::TsidHash;
 use once_cell::sync::Lazy;
 use promql::extension_plan::{
     EmptyMetric, InstantManipulate, Millisecond, RangeManipulate, SeriesDivide, SeriesNormalize,
@@ -106,6 +107,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::parser::{
@@ -172,6 +174,34 @@ const MAX_SCATTER_POINTS: i64 = 400;
 /// Interval 1 hour in millisecond
 const INTERVAL_1H: i64 = 60 * 60 * 1000;
 
+/// Whether an operand's `__tsid` values identify its series, and with which hash.
+///
+/// A `__tsid` identifies a series only within one algorithm: a label set gets one id in a
+/// Narthex region ([`TsidHash::Xxh3`]) and an unrelated one in every other storage format
+/// ([`TsidHash::Fxhash`]). Two operands may therefore be matched on `__tsid` only when both
+/// carry the ids of the same algorithm, which leaves three states: flat, Narthex, and unusable.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum TsidHashes {
+    /// No usable `__tsid`: the operand has none, the planner cannot name its algorithm, or one
+    /// column holds the ids of both algorithms.
+    #[default]
+    Unknown,
+    /// Every id in the column comes from one algorithm.
+    Single(TsidHash),
+}
+
+impl TsidHashes {
+    /// The hash a table's `sst_format` option selects, the rule the write path applies.
+    fn of_sst_format(sst_format: Option<&str>) -> Self {
+        Self::Single(TsidHash::from_sst_format(sst_format))
+    }
+
+    /// Whether two operands' `__tsid` values identify the same series.
+    fn joins(self, other: Self) -> bool {
+        matches!((self, other), (Self::Single(left), Self::Single(right)) if left == right)
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 struct PromPlannerContext {
     // query parameters
@@ -206,6 +236,9 @@ struct PromPlannerContext {
     /// uses it internally (e.g. as the series key for [`SeriesDivide`]) and strips it from the
     /// final output.
     use_tsid: bool,
+    /// The hashes behind the `__tsid` values of this operand, meaningful together with
+    /// [`Self::use_tsid`]: set where the ids enter the plan and where they are carried over.
+    tsid_hashes: TsidHashes,
     /// The matcher for field columns `__field__`.
     field_column_matcher: Option<Vec<Matcher>>,
     /// The matcher for selectors (normal matchers).
@@ -274,6 +307,8 @@ struct BinaryResultLabels {
     /// `__tsid` column of the operand the labels come from, when that operand contributes its
     /// whole tag set and the column still identifies the result series.
     tsid: Option<DfExpr>,
+    /// The algorithm behind [`Self::tsid`].
+    tsid_hashes: TsidHashes,
 }
 
 impl BinaryResultLabels {
@@ -281,6 +316,7 @@ impl BinaryResultLabels {
         ctx.tag_columns = self.names.clone();
         ctx.aggregation_field_labels = self.aggregation_field_labels.clone();
         ctx.use_tsid = self.tsid.is_some();
+        ctx.tsid_hashes = self.tsid_hashes;
     }
 
     /// `__tsid` is projected from whichever operand the labels come from, so it carries that
@@ -316,6 +352,7 @@ impl PromPlannerContext {
         self.field_columns = vec![];
         self.tag_columns = vec![];
         self.use_tsid = false;
+        self.tsid_hashes = TsidHashes::Unknown;
         self.field_column_matcher = None;
         self.selector_matcher.clear();
         self.schema_name = None;
@@ -328,6 +365,7 @@ impl PromPlannerContext {
         self.table_name = Some(String::new());
         self.schema_name = None;
         self.use_tsid = false;
+        self.tsid_hashes = TsidHashes::Unknown;
     }
 
     /// Check if `le` is present in tag columns
@@ -946,6 +984,10 @@ impl PromPlanner {
                     );
                 }
                 self.ctx.use_tsid = keep_tsid;
+                if !keep_tsid {
+                    // The aggregate keeps no id, so the operand stops being one series per id.
+                    self.ctx.tsid_hashes = TsidHashes::Unknown;
+                }
 
                 // create plan
                 let builder = LogicalPlanBuilder::from(input);
@@ -3380,6 +3422,21 @@ impl PromPlanner {
                 .column_schema_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
                 .is_some_and(|col| matches!(col.data_type, ConcreteDataType::UInt64(_)));
         self.ctx.use_tsid = use_tsid;
+        // The ids the scan returns were written by the data regions of the table it reads, whose
+        // `sst_format` selects the algorithm exactly as it does on the write path.
+        self.ctx.tsid_hashes = if use_tsid {
+            TsidHashes::of_sst_format(
+                scan_table
+                    .table_info()
+                    .meta
+                    .options
+                    .extra_options
+                    .get(SST_FORMAT_KEY)
+                    .map(String::as_str),
+            )
+        } else {
+            TsidHashes::Unknown
+        };
 
         let all_table_tags = self.ctx.tag_columns.clone();
 
@@ -5949,6 +6006,7 @@ impl PromPlanner {
             && self.binary_modifier_preserves_tsid_join_key(left_context, right_context, modifier)
             && left_context.use_tsid
             && right_context.use_tsid
+            && left_context.tsid_hashes.joins(right_context.tsid_hashes)
             && has_tsid(left_schema)
             && has_tsid(right_schema);
 
@@ -6108,21 +6166,25 @@ impl PromPlanner {
             [false] => Some((right_table_ref, right_context)),
             _ => None,
         };
-        let tsid = source_context
-            .filter(|(_, context)| {
-                context.use_tsid
-                    && context.tag_columns.len() == names.len()
-                    && context.tag_columns.iter().all(|tag| names.contains(tag))
-            })
-            .and_then(|(table_ref, _)| {
-                Self::optional_tsid_projection(schema, Some(table_ref), true)
-            });
+        let tsid_source = source_context.filter(|(_, context)| {
+            context.use_tsid
+                && context.tag_columns.len() == names.len()
+                && context.tag_columns.iter().all(|tag| names.contains(tag))
+        });
+        let tsid = tsid_source.and_then(|(table_ref, _)| {
+            Self::optional_tsid_projection(schema, Some(table_ref), true)
+        });
+        let tsid_hashes = match (tsid.is_some(), tsid_source) {
+            (true, Some((_, context))) => context.tsid_hashes,
+            _ => TsidHashes::Unknown,
+        };
 
         Ok(BinaryResultLabels {
             exprs,
             names,
             aggregation_field_labels,
             tsid,
+            tsid_hashes,
         })
     }
 

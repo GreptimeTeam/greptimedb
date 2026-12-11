@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::hash::Hasher;
 use std::sync::Arc;
 
 use datatypes::arrow::array::{Array, ArrayRef, BinaryBuilder, UInt64Array};
 use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow_array::{is_string_null_at, string_array_value_at_index};
-use fxhash::FxHasher;
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
+pub use mito_codec::tsid::TsidHash;
 use snafu::ResultExt;
 use store_api::storage::ColumnId;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
@@ -47,55 +46,50 @@ pub struct TagColumnInfo {
 /// - If a row has no nulls across all `sorted_tag_columns`, it uses a precomputed hash of all label names.
 /// - If a row has nulls, it dynamically computes a hash of the names of labels that are present (non-null).
 /// - In both cases, it then hashes the values of those present labels in the order specified by `sorted_tag_columns`.
+///
+/// `tsid_hash` must be the hash of the data region the batch is written to; the caller has to
+/// pass it explicitly so that no write path silently falls back to another algorithm.
 pub fn compute_tsid_array(
     batch: &RecordBatch,
     sorted_tag_columns: &[TagColumnInfo],
     tag_arrays: &[&ArrayRef],
+    tsid_hash: TsidHash,
 ) -> UInt64Array {
     let num_rows = batch.num_rows();
 
-    let label_name_hash = {
-        let mut hasher = FxHasher::default();
-        for tag_col in sorted_tag_columns {
-            hasher.write(tag_col.name.as_bytes());
-            hasher.write_u8(0xff);
-        }
-        hasher.finish()
-    };
+    let label_name_hash =
+        tsid_hash.label_name_hash(sorted_tag_columns.iter().map(|c| c.name.as_str()));
 
+    let mut name_hasher = tsid_hash.builder();
+    let mut value_hasher = tsid_hash.builder();
     let mut tsid_values = Vec::with_capacity(num_rows);
     for row in 0..num_rows {
         let has_null = tag_arrays.iter().any(|arr| is_string_null_at(arr, row));
 
         let tsid = if !has_null {
-            let mut hasher = FxHasher::default();
-            hasher.write_u64(label_name_hash);
+            value_hasher.start_with_label_name_hash(label_name_hash);
             for arr in tag_arrays {
                 if let Some(value) = string_array_value_at_index(arr, row) {
-                    hasher.write(value.as_bytes());
-                    hasher.write_u8(0xff);
+                    value_hasher.write_str(value);
                 }
             }
-            hasher.finish()
+            value_hasher.finish()
         } else {
-            let mut name_hasher = FxHasher::default();
+            name_hasher.clear();
             for (tc, arr) in sorted_tag_columns.iter().zip(tag_arrays.iter()) {
                 if !is_string_null_at(arr, row) {
-                    name_hasher.write(tc.name.as_bytes());
-                    name_hasher.write_u8(0xff);
+                    name_hasher.write_str(&tc.name);
                 }
             }
             let row_label_hash = name_hasher.finish();
 
-            let mut val_hasher = FxHasher::default();
-            val_hasher.write_u64(row_label_hash);
+            value_hasher.start_with_label_name_hash(row_label_hash);
             for arr in tag_arrays {
                 if let Some(value) = string_array_value_at_index(arr, row) {
-                    val_hasher.write(value.as_bytes());
-                    val_hasher.write_u8(0xff);
+                    value_hasher.write_str(value);
                 }
             }
-            val_hasher.finish()
+            value_hasher.finish()
         };
 
         tsid_values.push(tsid);
@@ -150,16 +144,18 @@ fn build_tag_arrays<'a>(
 /// - `sorted_tag_columns`: Metadata for tag columns, used for both TSID computation and PK encoding.
 /// - `extra_column_indices`: Indices of columns from the original batch to keep in the output
 ///   (typically the timestamp and value fields).
+/// - `tsid_hash`: The hash of the data region the batch is written to.
 pub fn modify_batch_sparse(
     batch: RecordBatch,
     table_id: u32,
     sorted_tag_columns: &[TagColumnInfo],
     extra_column_indices: &[usize],
+    tsid_hash: TsidHash,
 ) -> Result<RecordBatch> {
     let num_rows = batch.num_rows();
     let codec = SparsePrimaryKeyCodec::schemaless();
     let tag_arrays = build_tag_arrays(&batch, sorted_tag_columns)?;
-    let tsid_array = compute_tsid_array(&batch, sorted_tag_columns, &tag_arrays);
+    let tsid_array = compute_tsid_array(&batch, sorted_tag_columns, &tag_arrays, tsid_hash);
 
     let mut pk_builder = BinaryBuilder::with_capacity(num_rows, 0);
     let mut buffer = Vec::new();
@@ -208,9 +204,15 @@ mod tests {
 
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, ColumnSchema, Row, Rows, SemanticType, Value};
-    use datatypes::arrow::array::{BinaryArray, Int64Array, StringArray};
-    use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use common_query::prelude::{greptime_timestamp, greptime_value};
+    use datatypes::arrow::array::{
+        Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, StringArray,
+        StringViewArray, UInt32Array,
+    };
+    use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
+    use mito_codec::row_converter::SparseOffsetsCache;
+    use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
     use store_api::codec::PrimaryKeyEncoding;
     use store_api::metadata::ColumnMetadata;
     use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
@@ -280,7 +282,7 @@ mod tests {
             },
         ];
         let tag_arrays = build_tag_arrays(&batch, &tag_columns).unwrap();
-        let tsid_array = compute_tsid_array(&batch, &tag_columns, &tag_arrays);
+        let tsid_array = compute_tsid_array(&batch, &tag_columns, &tag_arrays, TsidHash::Fxhash);
 
         assert_eq!(tsid_array.value(0), 2721566936019240841);
     }
@@ -312,7 +314,8 @@ mod tests {
             },
         ];
         let tag_arrays_2 = build_tag_arrays(&batch_no_null, &tag_cols_2).unwrap();
-        let tsid_no_null = compute_tsid_array(&batch_no_null, &tag_cols_2, &tag_arrays_2);
+        let tsid_no_null =
+            compute_tsid_array(&batch_no_null, &tag_cols_2, &tag_arrays_2, TsidHash::Fxhash);
 
         let schema3 = Arc::new(ArrowSchema::new(vec![
             Field::new("a", DataType::Utf8, true),
@@ -346,7 +349,12 @@ mod tests {
             },
         ];
         let tag_arrays_3 = build_tag_arrays(&batch_with_null, &tag_cols_3).unwrap();
-        let tsid_with_null = compute_tsid_array(&batch_with_null, &tag_cols_3, &tag_arrays_3);
+        let tsid_with_null = compute_tsid_array(
+            &batch_with_null,
+            &tag_cols_3,
+            &tag_arrays_3,
+            TsidHash::Fxhash,
+        );
 
         assert_eq!(tsid_no_null.value(0), tsid_with_null.value(0));
     }
@@ -358,110 +366,19 @@ mod tests {
         let non_tag_indices = vec![0, 1];
         let table_id: u32 = 1025;
 
-        let modified =
-            modify_batch_sparse(batch, table_id, &tag_columns, &non_tag_indices).unwrap();
+        let modified = modify_batch_sparse(
+            batch,
+            table_id,
+            &tag_columns,
+            &non_tag_indices,
+            TsidHash::Fxhash,
+        )
+        .unwrap();
 
         assert_eq!(modified.num_columns(), 3);
         assert_eq!(modified.schema().field(0).name(), PRIMARY_KEY_COLUMN_NAME);
         assert_eq!(modified.schema().field(1).name(), "greptime_timestamp");
         assert_eq!(modified.schema().field(2).name(), "greptime_value");
-    }
-
-    #[test]
-    fn test_modify_batch_sparse_matches_row_modifier() {
-        let batch = build_sparse_test_batch();
-        let tag_columns = sparse_tag_columns();
-        let non_tag_indices = vec![0, 1];
-        let table_id: u32 = 1025;
-        let modified =
-            modify_batch_sparse(batch, table_id, &tag_columns, &non_tag_indices).unwrap();
-
-        let make_info = |name: &str, column_id: ColumnId| ColumnMetadata {
-            column_schema: datatypes::schema::ColumnSchema::new(
-                name.to_string(),
-                datatypes::prelude::ConcreteDataType::string_datatype(),
-                false,
-            ),
-            semantic_type: SemanticType::Tag,
-            column_id,
-        };
-        let name_to_column_id: HashMap<String, ColumnMetadata> = [
-            (
-                "greptime_timestamp".to_string(),
-                make_info("greptime_timestamp", 0),
-            ),
-            ("greptime_value".to_string(), make_info("greptime_value", 1)),
-            ("namespace".to_string(), make_info("namespace", 2)),
-            ("host".to_string(), make_info("host", 3)),
-        ]
-        .into_iter()
-        .collect();
-
-        let rows = Rows {
-            schema: vec![
-                ColumnSchema {
-                    column_name: "greptime_timestamp".to_string(),
-                    datatype: ColumnDataType::TimestampMillisecond as i32,
-                    semantic_type: SemanticType::Timestamp as i32,
-                    ..Default::default()
-                },
-                ColumnSchema {
-                    column_name: "greptime_value".to_string(),
-                    datatype: ColumnDataType::Float64 as i32,
-                    semantic_type: SemanticType::Field as i32,
-                    ..Default::default()
-                },
-                ColumnSchema {
-                    column_name: "namespace".to_string(),
-                    datatype: ColumnDataType::String as i32,
-                    semantic_type: SemanticType::Tag as i32,
-                    ..Default::default()
-                },
-                ColumnSchema {
-                    column_name: "host".to_string(),
-                    datatype: ColumnDataType::String as i32,
-                    semantic_type: SemanticType::Tag as i32,
-                    ..Default::default()
-                },
-            ],
-            rows: vec![Row {
-                values: vec![
-                    Value {
-                        value_data: Some(ValueData::TimestampMillisecondValue(1000)),
-                    },
-                    Value {
-                        value_data: Some(ValueData::F64Value(42.0)),
-                    },
-                    Value {
-                        value_data: Some(ValueData::StringValue("greptimedb".to_string())),
-                    },
-                    Value {
-                        value_data: Some(ValueData::StringValue("127.0.0.1".to_string())),
-                    },
-                ],
-            }],
-        };
-
-        let row_iter = RowsIter::new(rows, &name_to_column_id);
-        let rows = RowModifier::default()
-            .modify_rows(
-                row_iter,
-                TableIdInput::Single(table_id),
-                PrimaryKeyEncoding::Sparse,
-            )
-            .unwrap();
-        let ValueData::BinaryValue(expected_pk) =
-            rows.rows[0].values[0].value_data.clone().unwrap()
-        else {
-            panic!("expected binary primary key");
-        };
-
-        let actual_array = modified
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .unwrap();
-        assert_eq!(actual_array.value(0), expected_pk.as_slice());
     }
 
     #[test]
@@ -508,8 +425,14 @@ mod tests {
                     ],
                 )
                 .unwrap();
-                let modified =
-                    modify_batch_sparse(batch, 1025, &tag_columns, &non_tag_indices).unwrap();
+                let modified = modify_batch_sparse(
+                    batch,
+                    1025,
+                    &tag_columns,
+                    &non_tag_indices,
+                    TsidHash::Fxhash,
+                )
+                .unwrap();
                 modified
                     .column(0)
                     .as_any()
@@ -525,6 +448,12 @@ mod tests {
 
     #[test]
     fn test_compute_tsid_utf8view_with_nulls_matches_utf8() {
+        for tsid_hash in TsidHash::ALL {
+            check_compute_tsid_utf8view_with_nulls_matches_utf8(tsid_hash);
+        }
+    }
+
+    fn check_compute_tsid_utf8view_with_nulls_matches_utf8(tsid_hash: TsidHash) {
         // Regression test for Utf8View tag/label columns: the whole
         // `build_tag_arrays` -> `compute_tsid_array` -> sparse primary key path must handle
         // `Utf8View` columns exactly like `Utf8`, including rows with null tags, instead of
@@ -590,17 +519,28 @@ mod tests {
         let utf8view_tag_arrays = build_tag_arrays(&utf8view_batch, &tag_columns).unwrap();
 
         // TSIDs must be identical across representations, including rows with null tags.
-        let utf8_tsids = compute_tsid_array(&utf8_batch, &tag_columns, &utf8_tag_arrays);
-        let utf8view_tsids =
-            compute_tsid_array(&utf8view_batch, &tag_columns, &utf8view_tag_arrays);
+        let utf8_tsids = compute_tsid_array(&utf8_batch, &tag_columns, &utf8_tag_arrays, tsid_hash);
+        let utf8view_tsids = compute_tsid_array(
+            &utf8view_batch,
+            &tag_columns,
+            &utf8view_tag_arrays,
+            tsid_hash,
+        );
         assert_eq!(utf8_tsids, utf8view_tsids);
 
         // The full sparse primary key (TSID + tag values) must also be identical.
         let non_tag_indices = vec![0, 1];
         let modified_utf8 =
-            modify_batch_sparse(utf8_batch, 1025, &tag_columns, &non_tag_indices).unwrap();
-        let modified_utf8view =
-            modify_batch_sparse(utf8view_batch, 1025, &tag_columns, &non_tag_indices).unwrap();
+            modify_batch_sparse(utf8_batch, 1025, &tag_columns, &non_tag_indices, tsid_hash)
+                .unwrap();
+        let modified_utf8view = modify_batch_sparse(
+            utf8view_batch,
+            1025,
+            &tag_columns,
+            &non_tag_indices,
+            tsid_hash,
+        )
+        .unwrap();
         let utf8_pks = modified_utf8
             .column(0)
             .as_any()
@@ -613,6 +553,262 @@ mod tests {
             .unwrap();
         for row in 0..utf8_pks.len() {
             assert_eq!(utf8_pks.value(row), utf8view_pks.value(row));
+        }
+    }
+
+    /// String representation of a logical tag column on its way to the batch path.
+    #[derive(Debug, Clone, Copy)]
+    enum StringRepr {
+        Utf8,
+        Utf8View,
+        Dictionary,
+    }
+
+    const STRING_REPRS: [StringRepr; 3] = [
+        StringRepr::Utf8,
+        StringRepr::Utf8View,
+        StringRepr::Dictionary,
+    ];
+
+    /// Column ids of the tag columns of the test schema, clear of the reserved ids.
+    const TAG_COLUMN_IDS: [ColumnId; 3] = [8, 9, 10];
+
+    fn tag_array(values: &[Option<&str>], repr: StringRepr) -> ArrayRef {
+        match repr {
+            StringRepr::Utf8 => Arc::new(StringArray::from(values.to_vec())),
+            StringRepr::Utf8View => Arc::new(StringViewArray::from(values.to_vec())),
+            StringRepr::Dictionary => Arc::new(DictionaryArray::<UInt32Type>::new(
+                UInt32Array::from((0..values.len() as u32).collect::<Vec<_>>()),
+                Arc::new(StringArray::from(values.to_vec())),
+            )),
+        }
+    }
+
+    fn name_to_column_id(tags: &[&str]) -> HashMap<String, ColumnMetadata> {
+        let make_info = |name: &str, column_id: ColumnId| ColumnMetadata {
+            column_schema: datatypes::schema::ColumnSchema::new(
+                name.to_string(),
+                datatypes::prelude::ConcreteDataType::string_datatype(),
+                true,
+            ),
+            semantic_type: SemanticType::Tag,
+            column_id,
+        };
+        let mut map = HashMap::from([
+            (greptime_timestamp().to_string(), {
+                let mut info = make_info(greptime_timestamp(), 0);
+                info.semantic_type = SemanticType::Timestamp;
+                info
+            }),
+            (greptime_value().to_string(), {
+                let mut info = make_info(greptime_value(), 1);
+                info.semantic_type = SemanticType::Field;
+                info
+            }),
+        ]);
+        for (index, tag) in tags.iter().enumerate() {
+            map.insert(tag.to_string(), make_info(tag, TAG_COLUMN_IDS[index]));
+        }
+        map
+    }
+
+    /// Every sparse primary key the batch path produces for `rows`.
+    fn batch_path_primary_keys(
+        tags: &[&str],
+        rows: &[Vec<Option<&str>>],
+        repr: StringRepr,
+        table_id: u32,
+        tsid_hash: TsidHash,
+    ) -> Vec<Vec<u8>> {
+        let mut fields = vec![
+            Field::new(greptime_timestamp(), DataType::Int64, false),
+            Field::new(greptime_value(), DataType::Float64, true),
+        ];
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from((0..rows.len() as i64).collect::<Vec<_>>())),
+            Arc::new(Float64Array::from(vec![0.0; rows.len()])),
+        ];
+        let mut tag_columns = Vec::with_capacity(tags.len());
+        for (tag_index, tag) in tags.iter().enumerate() {
+            let values = rows
+                .iter()
+                .map(|row| row[tag_index])
+                .collect::<Vec<Option<&str>>>();
+            let array = tag_array(&values, repr);
+            fields.push(Field::new(*tag, array.data_type().clone(), true));
+            tag_columns.push(TagColumnInfo {
+                name: (*tag).to_string(),
+                index: columns.len(),
+                column_id: TAG_COLUMN_IDS[tag_index],
+            });
+            columns.push(array);
+        }
+        // Callers hand `modify_batch_sparse` tag columns sorted by name; the label-name digest
+        // depends on that order.
+        tag_columns.sort_by(|left, right| left.name.cmp(&right.name));
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        let modified =
+            modify_batch_sparse(batch, table_id, &tag_columns, &[0, 1], tsid_hash).unwrap();
+        let pk = modified
+            .column(0)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        (0..pk.len()).map(|row| pk.value(row).to_vec()).collect()
+    }
+
+    /// Every sparse primary key the row path produces for the same logical rows.
+    fn row_path_primary_keys(
+        tags: &[&str],
+        rows: &[Vec<Option<&str>>],
+        table_id: u32,
+        tsid_hash: TsidHash,
+    ) -> Vec<Vec<u8>> {
+        let mut schema = vec![
+            ColumnSchema {
+                column_name: greptime_timestamp().to_string(),
+                datatype: ColumnDataType::TimestampMillisecond as i32,
+                semantic_type: SemanticType::Timestamp as i32,
+                ..Default::default()
+            },
+            ColumnSchema {
+                column_name: greptime_value().to_string(),
+                datatype: ColumnDataType::Float64 as i32,
+                semantic_type: SemanticType::Field as i32,
+                ..Default::default()
+            },
+        ];
+        for tag in tags {
+            schema.push(ColumnSchema {
+                column_name: (*tag).to_string(),
+                datatype: ColumnDataType::String as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            });
+        }
+        let rows = rows
+            .iter()
+            .map(|row| Row {
+                values: std::iter::once(ValueData::TimestampMillisecondValue(0).into())
+                    .chain(std::iter::once(ValueData::F64Value(0.0).into()))
+                    .chain(row.iter().map(|value| match value {
+                        Some(value) => ValueData::StringValue((*value).to_string()).into(),
+                        None => Value { value_data: None },
+                    }))
+                    .collect(),
+            })
+            .collect();
+        let iter = RowsIter::new(Rows { schema, rows }, &name_to_column_id(tags), tsid_hash);
+        let modified = RowModifier::default()
+            .modify_rows(
+                iter,
+                TableIdInput::Single(table_id),
+                PrimaryKeyEncoding::Sparse,
+            )
+            .unwrap();
+        modified
+            .rows
+            .into_iter()
+            .map(|row| match row.values[0].value_data.clone() {
+                Some(ValueData::BinaryValue(pk)) => pk,
+                other => panic!("expected an encoded primary key, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Returns the table id, the series id and the non-null labels of a sparse primary key.
+    fn decode_primary_key(pk: &[u8]) -> (u32, u64, Vec<(ColumnId, String)>) {
+        let mut cache = SparseOffsetsCache::new();
+        let mut view = SparsePrimaryKeyView::new(pk, &mut cache).unwrap();
+        let table_id = view.table_id();
+        let tsid = view.tsid();
+        let mut label_ids = Vec::new();
+        view.visit_label_ids(|column_id| {
+            label_ids.push(column_id);
+            Ok(())
+        })
+        .unwrap();
+        let mut buffer = Vec::new();
+        let mut labels = Vec::with_capacity(label_ids.len());
+        for column_id in label_ids {
+            if let Some(value) = view.label(column_id, &mut buffer).unwrap() {
+                labels.push((column_id, value.to_string()));
+            }
+        }
+        (table_id, tsid, labels)
+    }
+
+    /// One comparison case: tag names in schema order and the values of each row, where
+    /// `None` is a null label.
+    type LabelCase = (Vec<&'static str>, Vec<Vec<Option<&'static str>>>);
+
+    /// The row path and the batch path must produce one id per label set, whatever the
+    /// label order, representation or logical table the row arrives with.
+    #[test]
+    fn test_row_and_batch_paths_agree_on_decoded_primary_key() {
+        // Label names in schema order (not sorted) and rows: `None` is a null label,
+        // `Some("")` an empty one, and a missing name an omitted label.
+        let cases: Vec<LabelCase> = vec![
+            (vec!["host"], vec![vec![Some("host1")]]),
+            // Declared in one order, encoded in name order.
+            (vec!["zone", "host"], vec![vec![Some("z1"), Some("host1")]]),
+            (
+                vec!["host", "job", "zone"],
+                vec![
+                    vec![Some("host1"), Some("job1"), Some("z1")],
+                    vec![Some("host1"), None, Some("z1")],
+                    vec![Some("host1"), Some(""), None],
+                    vec![None, None, None],
+                ],
+            ),
+            // No labels at all.
+            (vec![], vec![vec![]]),
+        ];
+
+        for tsid_hash in TsidHash::ALL {
+            for (tags, rows) in &cases {
+                for table_id in [1025u32, 2049] {
+                    let row_keys = row_path_primary_keys(tags, rows, table_id, tsid_hash);
+                    for repr in STRING_REPRS {
+                        let batch_keys =
+                            batch_path_primary_keys(tags, rows, repr, table_id, tsid_hash);
+                        assert_eq!(batch_keys.len(), row_keys.len());
+                        for (batch_key, row_key) in batch_keys.iter().zip(&row_keys) {
+                            let decoded_batch = decode_primary_key(batch_key);
+                            let decoded_row = decode_primary_key(row_key);
+                            assert_eq!(
+                                decoded_batch, decoded_row,
+                                "{tsid_hash:?} table {table_id} {repr:?} {tags:?} {rows:?}"
+                            );
+                            assert_eq!(decoded_batch.0, table_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Omitting a label and sending it as null are the same label set, in both paths.
+    #[test]
+    fn test_omitted_and_null_labels_share_one_id() {
+        let cases: [(Vec<&str>, Vec<Option<&str>>); 2] = [
+            (vec!["host"], vec![Some("host1")]),
+            (vec!["host", "job"], vec![Some("host1"), None]),
+        ];
+        for tsid_hash in TsidHash::ALL {
+            let mut ids = Vec::new();
+            for (tags, values) in &cases {
+                let rows = [values.clone()];
+                let row_key = row_path_primary_keys(tags, &rows, 1025, tsid_hash);
+                let batch_key =
+                    batch_path_primary_keys(tags, &rows, StringRepr::Utf8, 1025, tsid_hash);
+                assert_eq!(
+                    decode_primary_key(&row_key[0]),
+                    decode_primary_key(&batch_key[0])
+                );
+                ids.push(decode_primary_key(&row_key[0]).1);
+            }
+            assert_eq!(ids[0], ids[1], "{tsid_hash:?}");
         }
     }
 }
