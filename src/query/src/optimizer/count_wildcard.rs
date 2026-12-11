@@ -12,14 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use datafusion::datasource::DefaultTableSource;
+use datafusion::functions_aggregate::count::count_udaf;
+use datafusion::functions_aggregate::planner::AggregateFunctionPlanner;
+use datafusion::functions_window::planner::WindowFunctionPlanner;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeVisitor,
 };
 use datafusion_common::{Column, Result as DataFusionResult, ScalarValue, TableReference};
 use datafusion_expr::expr::{AggregateFunction, WindowFunction};
+use datafusion_expr::planner::{ExprPlanner, PlannerResult, RawAggregateExpr, RawWindowExpr};
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
-use datafusion_expr::{Expr, LogicalPlan, WindowFunctionDefinition, col, lit};
+use datafusion_expr::{AggregateUDF, Expr, LogicalPlan, WindowFunctionDefinition, col, lit};
 use datafusion_optimizer::AnalyzerRule;
 use datafusion_optimizer::utils::NamePreserver;
 use table::table::adapter::DfTableProviderAdapter;
@@ -70,19 +76,20 @@ impl CountWildcardToTimeIndexRule {
                 Expr::WindowFunction(mut window_function)
                     if Self::is_count_star_window_aggregate(&window_function) =>
                 {
+                    window_function.fun = WindowFunctionDefinition::AggregateUDF(count_udaf());
                     window_function.params.args.clone_from(&new_arg);
                     Ok(Transformed::yes(Expr::WindowFunction(window_function)))
                 }
                 Expr::AggregateFunction(mut aggregate_function)
                     if Self::is_count_star_aggregate(&aggregate_function) =>
                 {
-                    // `count(DISTINCT *)` reaches here as `count(DISTINCT 1)` and counts
-                    // distinct time index values.
+                    // `count(DISTINCT *)` counts distinct time index values.
                     let arg = if aggregate_function.params.distinct {
                         &new_arg
                     } else {
                         &aggregate_arg
                     };
+                    aggregate_function.func = count_udaf();
                     aggregate_function.params.args.clone_from(arg);
                     Ok(Transformed::yes(Expr::AggregateFunction(
                         aggregate_function,
@@ -134,30 +141,102 @@ impl CountWildcardToTimeIndexRule {
 
 /// Utility functions from the original rule.
 impl CountWildcardToTimeIndexRule {
+    /// `count(1)` counts the same rows as `count(*)`, but `count(DISTINCT 1)` is at
+    /// most 1, so a distinct count only matches a `count(DISTINCT *)` planned by
+    /// [`CountDistinctWildcardPlanner`].
     #[expect(deprecated)]
-    fn args_at_most_wildcard_or_literal_one(args: &[Expr]) -> bool {
+    fn is_count_star(func: &AggregateUDF, args: &[Expr], distinct: bool) -> bool {
+        if func.name() != "count" {
+            return false;
+        }
+        if func.aliases().iter().any(|a| a == COUNT_DISTINCT_WILDCARD) {
+            return true;
+        }
         match args {
             [] => true,
-            [Expr::Literal(ScalarValue::Int64(Some(v)), _)] => *v == 1,
+            [Expr::Literal(ScalarValue::Int64(Some(1)), _)] => !distinct,
             [Expr::Wildcard { .. }] => true,
             _ => false,
         }
     }
 
     fn is_count_star_aggregate(aggregate_function: &AggregateFunction) -> bool {
-        let args = &aggregate_function.params.args;
-        matches!(aggregate_function,
-            AggregateFunction {
-                func,
-                ..
-            } if func.name() == "count" && Self::args_at_most_wildcard_or_literal_one(args))
+        let params = &aggregate_function.params;
+        Self::is_count_star(&aggregate_function.func, &params.args, params.distinct)
     }
 
     fn is_count_star_window_aggregate(window_function: &WindowFunction) -> bool {
-        let args = &window_function.params.args;
-        matches!(window_function.fun,
-                WindowFunctionDefinition::AggregateUDF(ref udaf)
-                    if udaf.name() == "count" && Self::args_at_most_wildcard_or_literal_one(args))
+        let params = &window_function.params;
+        matches!(&window_function.fun,
+            WindowFunctionDefinition::AggregateUDF(udaf)
+                if Self::is_count_star(udaf, &params.args, params.distinct))
+    }
+}
+
+/// Alias of the `count` UDAF in a `count(DISTINCT *)`. An alias changes neither the
+/// function's name nor its behavior, so the expression keeps the name and result
+/// DataFusion gives it while comparing unequal to a `count(DISTINCT 1)`.
+const COUNT_DISTINCT_WILDCARD: &str = "__greptime_count_distinct_wildcard";
+
+/// Plans `count(DISTINCT *)` as DataFusion does, but calls `count` through an alias so
+/// that [`CountWildcardToTimeIndexRule`] can tell it from a `count(DISTINCT 1)` written
+/// by the user. The rule swaps the plain `count` back in.
+#[derive(Debug)]
+pub struct CountDistinctWildcardPlanner;
+
+impl ExprPlanner for CountDistinctWildcardPlanner {
+    fn plan_aggregate(
+        &self,
+        raw_expr: RawAggregateExpr,
+    ) -> DataFusionResult<PlannerResult<RawAggregateExpr>> {
+        if !raw_expr.distinct {
+            return Ok(PlannerResult::Original(raw_expr));
+        }
+        Ok(match AggregateFunctionPlanner.plan_aggregate(raw_expr)? {
+            PlannerResult::Planned(expr) => PlannerResult::Planned(tag_wildcard_expansion(expr)),
+            original => original,
+        })
+    }
+
+    fn plan_window(
+        &self,
+        raw_expr: RawWindowExpr,
+    ) -> DataFusionResult<PlannerResult<RawWindowExpr>> {
+        if !raw_expr.distinct {
+            return Ok(PlannerResult::Original(raw_expr));
+        }
+        Ok(match WindowFunctionPlanner.plan_window(raw_expr)? {
+            PlannerResult::Planned(expr) => PlannerResult::Planned(tag_wildcard_expansion(expr)),
+            original => original,
+        })
+    }
+}
+
+/// Marks a `count(*)` planned by DataFusion, which is the count itself, optionally
+/// under the alias that keeps its `count(*)` name.
+fn tag_wildcard_expansion(expr: Expr) -> Expr {
+    let marked = || {
+        Arc::new(
+            count_udaf()
+                .as_ref()
+                .clone()
+                .with_aliases([COUNT_DISTINCT_WILDCARD]),
+        )
+    };
+    match expr {
+        Expr::Alias(mut alias) => {
+            *alias.expr = tag_wildcard_expansion(*alias.expr);
+            Expr::Alias(alias)
+        }
+        Expr::AggregateFunction(mut function) => {
+            function.func = marked();
+            Expr::AggregateFunction(function)
+        }
+        Expr::WindowFunction(mut function) => {
+            function.fun = WindowFunctionDefinition::AggregateUDF(marked());
+            Expr::WindowFunction(function)
+        }
+        expr => expr,
     }
 }
 
@@ -460,11 +539,66 @@ mod test {
             .unwrap();
         assert_count_argument_literal_one(&filtered);
 
-        // `count(DISTINCT *)` arrives as `count(DISTINCT 1)` and keeps counting distinct
-        // time index values, with or without a filter.
-        let distinct = LogicalPlanBuilder::from(source_plan("source"))
-            .filter(col("payload").gt(lit(10i64)))
-            .unwrap()
+        // `count(DISTINCT *)` counts distinct time index values, with or without a filter,
+        // while a `count(DISTINCT 1)` written by the user is at most 1.
+        let count_distinct_star = |input: LogicalPlan| {
+            #[expect(deprecated)]
+            let wildcard = Expr::Wildcard {
+                qualifier: None,
+                options: Default::default(),
+            };
+            let PlannerResult::Planned(count) = CountDistinctWildcardPlanner
+                .plan_aggregate(RawAggregateExpr {
+                    func: datafusion::functions_aggregate::count::count_udaf(),
+                    args: vec![wildcard],
+                    distinct: true,
+                    filter: None,
+                    order_by: vec![],
+                    null_treatment: None,
+                })
+                .unwrap()
+            else {
+                panic!("expected count(DISTINCT *) to be planned");
+            };
+            LogicalPlanBuilder::from(input)
+                .aggregate(Vec::<Expr>::new(), vec![count])
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let filtered_source = || {
+            LogicalPlanBuilder::from(source_plan("source"))
+                .filter(col("payload").gt(lit(10i64)))
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        for input in [source_plan("source"), filtered_source()] {
+            let distinct_star = CountWildcardToTimeIndexRule
+                .analyze(count_distinct_star(input), &config)
+                .unwrap();
+            assert_count_argument_column(&distinct_star, "source", "ts");
+        }
+        let multi_input_distinct_star = CountWildcardToTimeIndexRule
+            .analyze(
+                count_distinct_star(
+                    LogicalPlanBuilder::from(source_plan("left"))
+                        .cross_join(source_plan("right"))
+                        .unwrap()
+                        .build()
+                        .unwrap(),
+                ),
+                &config,
+            )
+            .unwrap();
+        assert_count_argument_literal_one(&multi_input_distinct_star);
+        // The alias must not outlive the analyzer.
+        assert_eq!(
+            count_aggregate(&multi_input_distinct_star).func.as_ref(),
+            count_udaf().as_ref()
+        );
+
+        let distinct_one = LogicalPlanBuilder::from(filtered_source())
             .aggregate(
                 Vec::<Expr>::new(),
                 vec![datafusion::functions_aggregate::expr_fn::count_distinct(
@@ -474,10 +608,10 @@ mod test {
             .unwrap()
             .build()
             .unwrap();
-        let distinct = CountWildcardToTimeIndexRule
-            .analyze(distinct, &config)
+        let distinct_one = CountWildcardToTimeIndexRule
+            .analyze(distinct_one, &config)
             .unwrap();
-        assert_count_argument_column(&distinct, "source", "ts");
+        assert_count_argument_literal_one(&distinct_one);
 
         // A limit keeps the count above the rows the frontend receives, so it needs a column.
         let limited = count_star(

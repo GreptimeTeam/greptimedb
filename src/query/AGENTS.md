@@ -30,8 +30,10 @@ side effects live in `operator`.
 - `CountWildcardToTimeIndexRule` (`optimizer/count_wildcard.rs`) keeps `count(1)`
   only for an aggregate over filters, projections, and aliases of one scan;
   elsewhere it counts the time index. A batch without columns that crosses
-  `MergeScan` loses its row count, and `COUNT(DISTINCT *)` reaches the rule as
-  `COUNT(DISTINCT 1)`.
+  `MergeScan` loses its row count. `COUNT(DISTINCT *)` counts distinct time
+  index values; `CountDistinctWildcardPlanner` marks it so the rule leaves a
+  user-written `COUNT(DISTINCT 1)` alone. SQL planned without
+  `DfContextProviderAdapter` lacks the mark.
 - `RegionQueryHandler` changes require the frontend implementation to move with
   it.
 - DataFusion dependency changes follow the pinned-fork rule in the repo-wide

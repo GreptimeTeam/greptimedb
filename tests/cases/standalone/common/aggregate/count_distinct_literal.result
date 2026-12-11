@@ -1,0 +1,223 @@
+-- `count(DISTINCT <constant>)` is 1 over non-empty input and 0 over empty input.
+-- `count(DISTINCT *)` counts distinct time index values.
+CREATE TABLE count_distinct_literal (
+  ts TIMESTAMP(3) TIME INDEX,
+  k STRING PRIMARY KEY,
+  v BIGINT,
+)
+PARTITION ON COLUMNS (k) (k < 'm', k >= 'm')
+ENGINE=mito WITH (append_mode='true');
+
+Affected Rows: 0
+
+INSERT INTO count_distinct_literal VALUES
+  (1, 'a', 10),
+  (2, 'a', NULL),
+  (3, 'z', 30),
+  (4, 'z', 40),
+  (4, 'b', 50),
+  (4, 'y', 60);
+
+Affected Rows: 6
+
+ADMIN FLUSH_TABLE('count_distinct_literal');
+
++---------------------------------------------+
+| ADMIN FLUSH_TABLE('count_distinct_literal') |
++---------------------------------------------+
+| 0                                           |
++---------------------------------------------+
+
+SELECT count(DISTINCT 1) FROM count_distinct_literal WHERE true;
+
++--------------------------+
+| count(DISTINCT Int64(1)) |
++--------------------------+
+| 1                        |
++--------------------------+
+
+SELECT count(DISTINCT 2) FROM count_distinct_literal WHERE true;
+
++--------------------------+
+| count(DISTINCT Int64(2)) |
++--------------------------+
+| 1                        |
++--------------------------+
+
+SELECT count(DISTINCT 1) FROM count_distinct_literal;
+
++--------------------------+
+| count(DISTINCT Int64(1)) |
++--------------------------+
+| 1                        |
++--------------------------+
+
+SELECT count(DISTINCT ts) FROM count_distinct_literal WHERE true;
+
++-------------------------------------------+
+| count(DISTINCT count_distinct_literal.ts) |
++-------------------------------------------+
+| 4                                         |
++-------------------------------------------+
+
+SELECT count(DISTINCT *) FROM count_distinct_literal WHERE true;
+
++-------------------+
+| count(DISTINCT *) |
++-------------------+
+| 4                 |
++-------------------+
+
+SELECT count(DISTINCT 1) FROM count_distinct_literal WHERE false;
+
++--------------------------+
+| count(DISTINCT Int64(1)) |
++--------------------------+
+| 0                        |
++--------------------------+
+
+SELECT count(DISTINCT *) FROM count_distinct_literal WHERE false;
+
++-------------------+
+| count(DISTINCT *) |
++-------------------+
+| 0                 |
++-------------------+
+
+-- A single time index value.
+SELECT count(DISTINCT 1) FROM count_distinct_literal WHERE ts = 4;
+
++--------------------------+
+| count(DISTINCT Int64(1)) |
++--------------------------+
+| 1                        |
++--------------------------+
+
+SELECT count(DISTINCT *) FROM count_distinct_literal WHERE ts = 4;
+
++-------------------+
+| count(DISTINCT *) |
++-------------------+
+| 1                 |
++-------------------+
+
+-- Multiple time index values.
+SELECT count(DISTINCT 1) FROM count_distinct_literal WHERE v >= 30;
+
++--------------------------+
+| count(DISTINCT Int64(1)) |
++--------------------------+
+| 1                        |
++--------------------------+
+
+SELECT count(DISTINCT *) FROM count_distinct_literal WHERE v >= 30;
+
++-------------------+
+| count(DISTINCT *) |
++-------------------+
+| 2                 |
++-------------------+
+
+-- Both share the name `count(DISTINCT Int64(1))`.
+SELECT count(DISTINCT 1), count(DISTINCT *) FROM count_distinct_literal;
+
+Error: 3000(PlanQuery), Failed to plan SQL: Schema contains duplicate unqualified field name "count(DISTINCT Int64(1))"
+
+SELECT count(*), count(1), count(DISTINCT 2) FROM count_distinct_literal WHERE true;
+
++----------+-----------------+--------------------------+
+| count(*) | count(Int64(1)) | count(DISTINCT Int64(2)) |
++----------+-----------------+--------------------------+
+| 6        | 6               | 1                        |
++----------+-----------------+--------------------------+
+
+SELECT k, count(DISTINCT 1) FROM count_distinct_literal GROUP BY k ORDER BY k;
+
++---+--------------------------+
+| k | count(DISTINCT Int64(1)) |
++---+--------------------------+
+| a | 1                        |
+| b | 1                        |
+| y | 1                        |
+| z | 1                        |
++---+--------------------------+
+
+SELECT k, count(DISTINCT *) FROM count_distinct_literal GROUP BY k ORDER BY k;
+
++---+-------------------+
+| k | count(DISTINCT *) |
++---+-------------------+
+| a | 2                 |
+| b | 1                 |
+| y | 1                 |
+| z | 2                 |
++---+-------------------+
+
+SELECT count(DISTINCT 1) FILTER (WHERE v >= 30) FROM count_distinct_literal WHERE true;
+
++-------------------------------------------------------------------------------+
+| count(DISTINCT Int64(1)) FILTER (WHERE count_distinct_literal.v >= Int64(30)) |
++-------------------------------------------------------------------------------+
+| 1                                                                             |
++-------------------------------------------------------------------------------+
+
+SELECT count(DISTINCT 1) FILTER (WHERE v >= 100) FROM count_distinct_literal WHERE true;
+
++--------------------------------------------------------------------------------+
+| count(DISTINCT Int64(1)) FILTER (WHERE count_distinct_literal.v >= Int64(100)) |
++--------------------------------------------------------------------------------+
+| 0                                                                              |
++--------------------------------------------------------------------------------+
+
+SELECT count(DISTINCT *) FILTER (WHERE v >= 30) FROM count_distinct_literal WHERE true;
+
++------------------------------------------------------------------------+
+| count(DISTINCT *) FILTER (WHERE count_distinct_literal.v >= Int64(30)) |
++------------------------------------------------------------------------+
+| 2                                                                      |
++------------------------------------------------------------------------+
+
+SELECT DISTINCT count(DISTINCT 1) OVER () FROM count_distinct_literal WHERE true;
+
++-----------------------------------------------------------------------------------+
+| count(DISTINCT Int64(1)) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING |
++-----------------------------------------------------------------------------------+
+| 1                                                                                 |
++-----------------------------------------------------------------------------------+
+
+SELECT DISTINCT count(DISTINCT *) OVER () FROM count_distinct_literal WHERE true;
+
++----------------------------------------------------------------------------+
+| count(DISTINCT *) ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING |
++----------------------------------------------------------------------------+
+| 4                                                                          |
++----------------------------------------------------------------------------+
+
+SELECT ts, k, count(DISTINCT 1) RANGE '4ms' FROM count_distinct_literal ALIGN '4ms' BY (k) ORDER BY k, ts;
+
++-------------------------+---+------------------------------------+
+| ts                      | k | count(DISTINCT Int64(1)) RANGE 4ms |
++-------------------------+---+------------------------------------+
+| 1970-01-01T00:00:00     | a | 1                                  |
+| 1970-01-01T00:00:00.004 | b | 1                                  |
+| 1970-01-01T00:00:00.004 | y | 1                                  |
+| 1970-01-01T00:00:00     | z | 1                                  |
+| 1970-01-01T00:00:00.004 | z | 1                                  |
++-------------------------+---+------------------------------------+
+
+SELECT ts, k, count(DISTINCT *) RANGE '4ms' FROM count_distinct_literal ALIGN '4ms' BY (k) ORDER BY k, ts;
+
++-------------------------+---+------------------------------------+
+| ts                      | k | count(DISTINCT Int64(1)) RANGE 4ms |
++-------------------------+---+------------------------------------+
+| 1970-01-01T00:00:00     | a | 2                                  |
+| 1970-01-01T00:00:00.004 | b | 1                                  |
+| 1970-01-01T00:00:00.004 | y | 1                                  |
+| 1970-01-01T00:00:00     | z | 1                                  |
+| 1970-01-01T00:00:00.004 | z | 1                                  |
++-------------------------+---+------------------------------------+
+
+DROP TABLE count_distinct_literal;
+
+Affected Rows: 0
+
