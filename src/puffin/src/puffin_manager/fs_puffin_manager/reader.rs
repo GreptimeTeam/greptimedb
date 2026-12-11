@@ -41,9 +41,7 @@ use crate::puffin_manager::file_key::PuffinFileKey;
 use crate::puffin_manager::fs_puffin_manager::PuffinMetadataCacheRef;
 use crate::puffin_manager::fs_puffin_manager::dir_meta::DirMetadata;
 use crate::puffin_manager::stager::{BoxWriter, DirWriterProviderRef, Stager};
-use crate::puffin_manager::{
-    BlobGuard, BlobReadBudget, DirMetrics, GuardWithMetadata, PuffinReader,
-};
+use crate::puffin_manager::{BlobGuard, DirMetrics, GuardWithMetadata, PuffinReader};
 
 /// `FsPuffinReader` is a `PuffinReader` that provides fs readers for puffin files.
 /// Metadata is retained for this immutable file identity until the reader is dropped.
@@ -81,70 +79,6 @@ where
     /// Returns this reader's storage-scoped file identity without opening the file.
     pub fn file_key(&self) -> PuffinFileKey<F::FileHandle> {
         self.puffin_file_accessor.file_key(&self.handle)
-    }
-
-    /// Reads complete uncompressed blobs in request order through one range-read batch.
-    /// Missing or ambiguous keys, compressed blobs and invalid ranges fail before payload I/O.
-    /// `max_bytes` applies to this batch; `budget`, if supplied, applies across batches and files.
-    pub async fn read_uncompressed_blobs(
-        &self,
-        keys: &[&str],
-        max_bytes: u64,
-        budget: Option<&BlobReadBudget>,
-    ) -> Result<Vec<Bytes>>
-    where
-        S: Stager<FileHandle = F::FileHandle>,
-    {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let footer = self.metadata().await?;
-        let index = footer.index_blob_keys();
-        let mut ranges = Vec::with_capacity(keys.len());
-        let mut total = 0_u64;
-        for key in keys {
-            let blob = index.get(key)?.context(BlobNotFoundSnafu { blob: *key })?;
-            if let Some(codec) = blob.compression_codec {
-                return UnsupportedDecompressionSnafu {
-                    decompression: codec.to_string(),
-                }
-                .fail();
-            }
-            let range = (|| {
-                let start = u64::try_from(blob.offset).ok()?;
-                let length = u64::try_from(blob.length).ok()?;
-                total = total.checked_add(length)?;
-                Some(start..start.checked_add(length)?)
-            })()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid blob range"))
-            .context(ReadSnafu)?;
-            ranges.push(range);
-        }
-        ensure!(
-            total <= max_bytes,
-            crate::error::ReadBudgetExceededSnafu {
-                requested: total,
-                remaining: max_bytes
-            }
-        );
-        if let Some(budget) = budget {
-            budget.reserve(total)?;
-        }
-        let reader = self.puffin_file_accessor.reader(&self.handle).await?;
-        let payloads = reader.read_vec(&ranges).await.context(ReadSnafu)?;
-        if payloads.len() != ranges.len()
-            || payloads
-                .iter()
-                .zip(&ranges)
-                .any(|(bytes, range)| bytes.len() as u64 != range.end - range.start)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Incomplete blob batch",
-            ))
-            .context(ReadSnafu);
-        }
-        Ok(payloads)
     }
 
     pub(crate) fn new(

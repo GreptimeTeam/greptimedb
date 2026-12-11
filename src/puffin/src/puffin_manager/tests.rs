@@ -747,12 +747,6 @@ async fn test_blob_metadata_rejects_duplicate_keys() {
     let reader = manager.reader(&file).await.unwrap();
     let error = reader.blob_metadata("duplicate").await.unwrap_err();
     assert!(matches!(error, crate::error::Error::AmbiguousBlob { .. }));
-    assert!(matches!(
-        reader
-            .read_uncompressed_blobs(&["duplicate"], 100, None)
-            .await,
-        Err(crate::error::Error::AmbiguousBlob { .. })
-    ));
     assert!(reader.blob_metadata("missing").await.unwrap().is_none());
     let footer = reader.metadata().await.unwrap();
     let keys = footer.index_blob_keys();
@@ -762,62 +756,6 @@ async fn test_blob_metadata_rejects_duplicate_keys() {
     ));
     assert!(keys.get("missing").unwrap().is_none());
     check_blob(&file, "duplicate", b"first", &stager, &reader, false).await;
-}
-
-#[tokio::test]
-async fn test_bounded_blob_batch_preflights_all_keys() {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    let (_dir, stager) = new_bounded_stager("bounded_blob_batch", 1024 * 1024).await;
-    let reads = Arc::new(AtomicUsize::new(0));
-    let accessor = Arc::new(FooterGuardAccessor {
-        inner: MockFileAccessor::new("bounded_blob_batch"),
-        blob_end: Arc::new(AtomicU64::new(u64::MAX)),
-        reads: reads.clone(),
-    });
-    let manager = FsPuffinManager::new(stager, accessor);
-    let file = "batch".to_string();
-    let mut writer = manager.writer(&file).await.unwrap();
-    for (key, data, compression) in [
-        ("a", b"first".as_slice(), None),
-        ("b", b"second".as_slice(), None),
-        (
-            "compressed",
-            b"third".as_slice(),
-            Some(CompressionCodec::Zstd),
-        ),
-    ] {
-        put_blob(key, data, compression, &mut writer).await;
-    }
-    writer.finish().await.unwrap();
-    let reader = manager.reader(&file).await.unwrap();
-    reader.metadata().await.unwrap();
-    reads.store(0, Ordering::Relaxed);
-    for (keys, budget) in [
-        (["a", "b"], 10),
-        (["a", "missing"], 100),
-        (["a", "compressed"], 100),
-    ] {
-        assert!(
-            reader
-                .read_uncompressed_blobs(&keys, budget, None)
-                .await
-                .is_err()
-        );
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-    }
-    let result = reader
-        .read_uncompressed_blobs(&["b", "a", "a"], 16, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        result.iter().map(|b| b.as_ref()).collect::<Vec<_>>(),
-        [
-            b"second".as_slice(),
-            b"first".as_slice(),
-            b"first".as_slice()
-        ]
-    );
 }
 
 /// Reads 1024 adjacent windows from one local Puffin file. Each variant reads the same

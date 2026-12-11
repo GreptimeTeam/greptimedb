@@ -33,14 +33,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Blob read requires {requested} bytes; {remaining} bytes remain"))]
-    ReadBudgetExceeded {
-        requested: u64,
-        remaining: u64,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to write"))]
     Write {
         #[snafu(source)]
@@ -283,7 +275,6 @@ impl ErrorExt for Error {
             }
 
             DuplicateBlob { .. } => StatusCode::InvalidArguments,
-            ReadBudgetExceeded { .. } => StatusCode::RuntimeResourcesExhausted,
 
             CacheGet { source } => source.status_code(),
 

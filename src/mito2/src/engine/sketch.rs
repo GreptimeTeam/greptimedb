@@ -31,9 +31,7 @@ impl SketchReader for MitoEngine {
         request: SketchRequest,
     ) -> Result<SketchResponse, BoxedError> {
         request.validate()?;
-        let snapshot = self
-            .build_index_snapshot(region_id)?
-            .with_payload_budget(request.max_read_bytes);
+        let snapshot = self.build_index_snapshot(region_id)?;
         let handler = self
             .inner
             .sketch_read_handler

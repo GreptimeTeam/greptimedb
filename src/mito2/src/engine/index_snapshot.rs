@@ -18,7 +18,7 @@ use common_base::file_key::StorageFileKey;
 use common_base::range_read::RangeReader;
 use common_error::ext::BoxedError;
 use common_time::range::TimestampRange;
-use puffin::puffin_manager::{BlobReadBudget, PuffinManager, PuffinReader};
+use puffin::puffin_manager::{PuffinManager, PuffinReader};
 use snafu::{OptionExt, ResultExt};
 use store_api::index_snapshot::{IndexBlobMetadata, RegionIndexSnapshot, SnapshotFile};
 use store_api::metadata::RegionMetadataRef;
@@ -35,7 +35,6 @@ pub(crate) struct MitoIndexSnapshot {
     metadata: RegionMetadataRef,
     ssts: SstVersionRef,
     manager: SstPuffinManager,
-    budget: Option<BlobReadBudget>,
 }
 
 impl MitoEngine {
@@ -73,13 +72,7 @@ impl MitoIndexSnapshot {
             metadata,
             ssts,
             manager,
-            budget: None,
         }
-    }
-
-    pub(super) fn with_payload_budget(mut self, max_bytes: Option<u64>) -> Self {
-        self.budget = max_bytes.map(BlobReadBudget::new);
-        self
     }
 
     fn indexed_file(&self, file: &FileRef) -> Result<&FileHandle, BoxedError> {
@@ -188,31 +181,6 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
 
     async fn read_blob(&self, file: &FileRef, key: &str) -> Result<Bytes, BoxedError> {
         let reader = self.reader(file).await?;
-        if let Some(budget) = &self.budget {
-            // A compressed blob's stored length does not bound its decoded size.
-            let meta = reader
-                .blob_metadata(key)
-                .await
-                .map_err(BoxedError::new)?
-                .context(puffin::error::BlobNotFoundSnafu { blob: key })
-                .map_err(BoxedError::new)?;
-            if let Some(codec) = meta.compression_codec {
-                return Err(BoxedError::new(
-                    puffin::error::UnsupportedDecompressionSnafu {
-                        decompression: codec.to_string(),
-                    }
-                    .build(),
-                ));
-            }
-            let length = u64::try_from(meta.length)
-                .ok()
-                .with_context(|| InvalidRequestSnafu {
-                    region_id: self.metadata.region_id,
-                    reason: format!("Negative stored length for blob {key}"),
-                })
-                .map_err(BoxedError::new)?;
-            budget.reserve(length).map_err(BoxedError::new)?;
-        }
         let blob = reader.blob(key).await.map_err(BoxedError::new)?;
         let payload = blob.reader().await.map_err(BoxedError::new)?;
         let length = payload
@@ -228,19 +196,6 @@ impl RegionIndexSnapshot for MitoIndexSnapshot {
             .read(0..length)
             .await
             .context(puffin::error::ReadSnafu)
-            .map_err(BoxedError::new)
-    }
-
-    async fn read_uncompressed_blobs(
-        &self,
-        file: &FileRef,
-        keys: &[&str],
-        max_bytes: u64,
-    ) -> Result<Vec<Bytes>, BoxedError> {
-        self.reader(file)
-            .await?
-            .read_uncompressed_blobs(keys, max_bytes, self.budget.as_ref())
-            .await
             .map_err(BoxedError::new)
     }
 }
@@ -316,70 +271,6 @@ mod tests {
             Bytes::new()
         );
         assert!(snapshot.read_blob(&file, "missing").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_budget_is_shared_by_batch_and_single_reads() {
-        use common_error::ext::ErrorExt;
-        use common_error::status_code::StatusCode;
-        use puffin::puffin_manager::PuffinWriter;
-
-        let mut env = TestEnv::new().await;
-        let region_id = RegionId::new(1, 1);
-        let meta = FileMeta {
-            region_id,
-            file_id: FileId::random(),
-            available_indexes: [IndexType::InvertedIndex].into_iter().collect(),
-            ..Default::default()
-        };
-        let id = meta.index_id();
-        let file = FileRef::new(region_id, meta.file_id, meta.index_version());
-        let snapshot = snapshot_with_files(&mut env, region_id, vec![meta])
-            .await
-            .with_payload_budget(Some(7));
-        let mut writer = snapshot.manager.writer(&id).await.unwrap();
-        for (key, data) in [("a", b"ab".as_slice()), ("b", b"123".as_slice())] {
-            writer
-                .put_blob(key, data, Default::default(), Default::default())
-                .await
-                .unwrap();
-        }
-        writer.finish().await.unwrap();
-        assert_eq!(
-            snapshot
-                .read_uncompressed_blobs(&file, &["b", "a"], 4)
-                .await
-                .unwrap_err()
-                .status_code(),
-            StatusCode::RuntimeResourcesExhausted
-        );
-        assert_eq!(
-            snapshot
-                .read_uncompressed_blobs(&file, &["b", "a"], 5)
-                .await
-                .unwrap(),
-            [Bytes::from_static(b"123"), Bytes::from_static(b"ab")]
-        );
-        assert_eq!(
-            snapshot
-                .read_blob(&file, "b")
-                .await
-                .unwrap_err()
-                .status_code(),
-            StatusCode::RuntimeResourcesExhausted
-        );
-        assert_eq!(
-            snapshot.read_blob(&file, "a").await.unwrap(),
-            Bytes::from_static(b"ab")
-        );
-        assert_eq!(
-            snapshot
-                .read_uncompressed_blobs(&file, &["a"], 10)
-                .await
-                .unwrap_err()
-                .status_code(),
-            StatusCode::RuntimeResourcesExhausted
-        );
     }
 
     #[tokio::test]

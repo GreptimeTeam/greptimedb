@@ -24,7 +24,6 @@ mod tests;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use common_base::range_read::RangeReader;
@@ -34,31 +33,6 @@ use crate::blob_metadata::{BlobMetadata, CompressionCodec};
 use crate::error::Result;
 use crate::file_metadata::FileMetadata;
 use crate::puffin_manager::file_key::PuffinFileKey;
-
-/// Request-wide cap on uncompressed payload bytes. Footer lookup does not consume it.
-pub struct BlobReadBudget(AtomicU64);
-
-impl BlobReadBudget {
-    pub fn new(max_bytes: u64) -> Self {
-        Self(AtomicU64::new(max_bytes))
-    }
-
-    /// Reserves bytes before issuing a payload read, including concurrent reads.
-    pub fn reserve(&self, requested: u64) -> Result<()> {
-        self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(requested)
-            })
-            .map(|_| ())
-            .map_err(|remaining| {
-                crate::error::ReadBudgetExceededSnafu {
-                    requested,
-                    remaining,
-                }
-                .build()
-            })
-    }
-}
 
 /// Metrics returned by `PuffinReader::dir` operations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
