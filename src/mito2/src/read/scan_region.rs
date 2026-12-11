@@ -1768,7 +1768,9 @@ impl ScanInput {
             .compaction(self.compaction)
             .pre_filter_mode(pre_filter_mode)
             .postpone_time_index_filter(postpone_time_index_filter)
-            .skip_fixed_columns(self.skip_fixed_columns && !self.compaction)
+            .skip_fixed_columns(
+                (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
+            )
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {

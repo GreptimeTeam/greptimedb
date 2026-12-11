@@ -63,7 +63,8 @@ use crate::error::{
     UnexpectedSnafu,
 };
 use crate::metrics::{READ_ROWS_TOTAL, READ_STAGE_ELAPSED};
-use crate::read::compat::read_format_matches_projection;
+use crate::read::compat::read_format_matches_mapper;
+use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::prune::FlatPruneReader;
 use crate::read::read_columns::ReadColumns;
 use crate::sst::file::FileHandle;
@@ -226,9 +227,9 @@ pub struct ParquetReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
-    /// Whether batches may leave out the time index and internal columns when the
-    /// file allows it. See [Self::skip_fixed_columns].
-    skip_fixed_columns: bool,
+    /// Mapper of the scan, set when its batches may leave out the time index and
+    /// internal columns. See [Self::skip_fixed_columns].
+    fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
 }
 
 impl ParquetReaderBuilder {
@@ -266,17 +267,17 @@ impl ParquetReaderBuilder {
             page_index_policy: Default::default(),
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
-            skip_fixed_columns: false,
+            fixed_columns_mapper: None,
         }
     }
 
     /// Leaves the time index and internal columns out of the batches of a flat SST
-    /// with dense primary keys whose projected columns match the expected metadata,
-    /// unless the read columns include the time index. The caller must not read these
-    /// columns from the batches.
+    /// with dense primary keys whose projected columns match the batches `mapper`
+    /// converts, unless the read columns include the time index. The caller must not
+    /// read these columns from the batches.
     #[must_use]
-    pub(crate) fn skip_fixed_columns(mut self, skip: bool) -> Self {
-        self.skip_fixed_columns = skip;
+    pub(crate) fn skip_fixed_columns(mut self, mapper: Option<Arc<FlatProjectionMapper>>) -> Self {
+        self.fixed_columns_mapper = mapper;
         self
     }
 
@@ -488,17 +489,15 @@ impl ParquetReaderBuilder {
         );
         let mut read_format = FlatReadFormat::new(
             region_meta.clone(),
-            read_cols.clone(),
+            read_cols,
             Some(file_schema.clone()),
             &file_path,
             skip_auto_convert,
         )?;
-        if self.skip_fixed_columns
+        if let Some(mapper) = &self.fixed_columns_mapper
             && region_meta.primary_key_encoding == PrimaryKeyEncoding::Dense
             && read_format.batch_has_raw_pk_columns()
-            && self.expected_metadata.as_ref().is_some_and(|expected| {
-                read_format_matches_projection(expected, &read_cols, &read_format)
-            })
+            && read_format_matches_mapper(mapper, &read_format)
         {
             read_format.skip_fixed_columns();
         }

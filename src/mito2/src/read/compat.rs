@@ -41,10 +41,7 @@ use crate::error::{
     CompatReaderSnafu, ComputeArrowSnafu, CreateDefaultSnafu, DecodeSnafu, EncodeSnafu,
     NewRecordBatchSnafu, Result, UnexpectedSnafu, UnsupportedOperationSnafu,
 };
-use crate::read::flat_projection::{
-    FlatProjectionMapper, flat_projected_columns, mapper_format_projection,
-};
-use crate::read::read_columns::ReadColumns;
+use crate::read::flat_projection::{FlatProjectionMapper, flat_projected_columns};
 use crate::sst::internal_fields;
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, PrimaryKeyArray};
@@ -81,24 +78,23 @@ pub(crate) fn has_same_columns_and_pk_encoding(
 }
 
 /// Returns whether batches read with `read_format` need no [FlatCompatBatch] to match
-/// the batches of a [FlatProjectionMapper] for `read_cols` on `expected` metadata.
-pub(crate) fn read_format_matches_projection(
-    expected: &RegionMetadataRef,
-    read_cols: &ReadColumns,
+/// the batches `mapper` converts.
+pub(crate) fn read_format_matches_mapper(
+    mapper: &FlatProjectionMapper,
     read_format: &FlatReadFormat,
 ) -> bool {
-    let expect_schema = flat_projected_columns(
-        expected,
-        &mapper_format_projection(expected, read_cols),
-        read_cols.json_target_types(),
-    );
     let actual = read_format.metadata();
     let actual_schema = flat_projected_columns(
         actual,
         read_format.format_projection(),
         read_format.json_target_types(),
     );
-    same_projected_columns(expected, &expect_schema, actual, &actual_schema)
+    same_projected_columns(
+        mapper.metadata(),
+        mapper.batch_schema(),
+        actual,
+        &actual_schema,
+    )
 }
 
 fn same_projected_columns(

@@ -2984,9 +2984,22 @@ mod tests {
                 handle.clone(),
                 object_store.clone(),
             )
-            .projection(Some(ReadColumns::new(column_ids)))
-            .expected_metadata(Some(expected))
-            .skip_fixed_columns(skip);
+            .projection(Some(ReadColumns::new(column_ids.clone())))
+            .expected_metadata(Some(expected.clone()))
+            .skip_fixed_columns(skip.then(|| {
+                let projection = column_ids
+                    .iter()
+                    .map(|id| expected.column_index_by_id(*id).unwrap())
+                    .collect();
+                Arc::new(
+                    crate::read::flat_projection::FlatProjectionMapper::new_with_read_columns(
+                        &expected,
+                        projection,
+                        ReadColumns::new(column_ids),
+                    )
+                    .unwrap(),
+                )
+            }));
             async move {
                 let mut reader = builder.build().await.unwrap().unwrap();
                 let mut batches = Vec::new();

@@ -135,7 +135,17 @@ impl FlatProjectionMapper {
             col_schemas.push(schema);
         }
 
-        let format_projection = mapper_format_projection(metadata, &read_cols);
+        // Creates a map to lookup index.
+        let id_to_index = sst_column_id_indices(metadata);
+
+        // TODO(yingwen): Support different flat schema options.
+        let format_projection = FormatProjection::compute_format_projection(
+            metadata,
+            &id_to_index,
+            // All columns with internal columns.
+            metadata.column_metadatas.len() + 3,
+            read_cols.clone(),
+        );
         let batch_schema =
             flat_projected_columns(metadata, &format_projection, read_cols.json_target_types());
 
@@ -386,22 +396,6 @@ fn single_value_string_dictionary<'a>(
         >>()?;
 
     (dict_array.values().len() == 1 && dict_array.null_count() == 0).then_some(dict_array)
-}
-
-/// Returns the projection of the batches a [FlatProjectionMapper] for `read_cols`
-/// converts.
-pub(crate) fn mapper_format_projection(
-    metadata: &RegionMetadataRef,
-    read_cols: &ReadColumns,
-) -> FormatProjection {
-    // TODO(yingwen): Support different flat schema options.
-    FormatProjection::compute_format_projection(
-        metadata,
-        &sst_column_id_indices(metadata),
-        // All columns with internal columns.
-        metadata.column_metadatas.len() + 3,
-        read_cols.clone(),
-    )
 }
 
 /// Returns ids and datatypes of columns after applying the projection and JSON2 target types.
