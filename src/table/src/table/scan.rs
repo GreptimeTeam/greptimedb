@@ -74,7 +74,7 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BoundTag, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream,
-    RegionScannerRef, SendableRawSeriesStream, TimeRangeFingerprint,
+    RegionScannerRef, SendableRawSeriesStream, TimeRangeRows,
 };
 use store_api::storage::{ScanRequest, TimeSeriesDistribution};
 
@@ -397,16 +397,9 @@ impl RegionScanExec {
         !self.pushed_dyn_filters.lock().unwrap().is_empty()
     }
 
-    /// See [store_api::region_engine::RegionScanner::time_range_fingerprint].
-    pub fn time_range_fingerprint(
-        &self,
-        start: Timestamp,
-        end: Timestamp,
-    ) -> Option<TimeRangeFingerprint> {
-        self.scanner
-            .lock()
-            .unwrap()
-            .time_range_fingerprint(start, end)
+    /// See [store_api::region_engine::RegionScanner::time_range_fingerprints].
+    pub fn time_range_fingerprints(&self, ranges: &[(Timestamp, Timestamp)]) -> Vec<TimeRangeRows> {
+        self.scanner.lock().unwrap().time_range_fingerprints(ranges)
     }
 
     pub fn scanner_type(&self) -> String {

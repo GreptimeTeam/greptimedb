@@ -28,7 +28,6 @@ mod writer;
 
 use std::sync::Arc;
 
-use crate::sst::file::{FileMeta, FileTimeRange};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -37,6 +36,7 @@ use store_api::storage::FileId;
 
 use crate::error::{InvalidMetaSnafu, Result};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
+use crate::sst::file::WindowSequence;
 
 pub(crate) const VERSION: u32 = 1;
 
@@ -71,15 +71,17 @@ impl ColumnarSeriesFormat {
         &self,
         metadata: RegionMetadataRef,
         store: ObjectStore,
-        file: &FileMeta,
+        file_id: FileId,
         region_dir: &str,
+        window: WindowSequence,
     ) -> Result<Box<writer::ColumnarWriter>> {
         Ok(Box::new(writer::ColumnarWriter::new(
             self.clone(),
             metadata,
             store,
-            file,
+            file_id,
             region_dir,
+            window,
         )?))
     }
 }
@@ -103,7 +105,6 @@ pub(crate) struct Part {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Descriptor {
-    pub(crate) time_range: FileTimeRange,
     pub(crate) parts: Vec<Part>,
 }
 
@@ -111,7 +112,6 @@ pub(crate) struct Descriptor {
 pub(crate) struct Catalog {
     pub(crate) generation: FileId,
     pub(crate) tags: Vec<Tag>,
-    pub(crate) time_range: FileTimeRange,
     pub(crate) files: Vec<Part>,
     pub(crate) final_trailer: Trailer,
 }

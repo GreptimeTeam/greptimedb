@@ -21,9 +21,10 @@ use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
 use object_store::ObjectStore;
 use store_api::metadata::RegionMetadataRef;
+use store_api::storage::FileId;
 
+use crate::cache::file_cache::FileType;
 use crate::error::Result;
-use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactObject};
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integers};
 use crate::series_index::columnar::metadata::{
@@ -35,7 +36,7 @@ use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::identity::decode_series_identity;
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
-use crate::sst::file::FileMeta;
+use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta, WindowSequence};
 
 /// Maximum owned row bytes per block; a single larger row is flushed on its own.
 const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
@@ -51,8 +52,8 @@ struct Row {
 pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
     prefix: String,
-    generation: store_api::storage::FileId,
-    time_range: crate::sst::file::FileTimeRange,
+    generation: FileId,
+    window: WindowSequence,
     parts: Vec<Part>,
     outputs: Outputs,
     tags: Vec<(u32, std::sync::Arc<str>)>,
@@ -78,11 +79,12 @@ impl ColumnarWriter {
         options: ColumnarSeriesFormat,
         metadata: RegionMetadataRef,
         store: ObjectStore,
-        file: &FileMeta,
+        file_id: FileId,
         region_dir: &str,
+        window: WindowSequence,
     ) -> Result<Self> {
         validate_metadata(&metadata)?;
-        let prefix = crate::sst::location::narthex_series_index_dir(region_dir, file.file_id);
+        let prefix = crate::sst::location::narthex_series_index_dir(region_dir, file_id);
         require(
             prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
             "invalid narthex series prefix",
@@ -99,8 +101,8 @@ impl ColumnarWriter {
         Ok(Self {
             options,
             prefix,
-            generation: file.file_id,
-            time_range: file.time_range,
+            generation: file_id,
+            window,
             parts: Vec::new(),
             outputs: Outputs {
                 store,
@@ -357,13 +359,7 @@ impl ColumnarWriter {
         }
         let metadata_start = self.position;
         if final_part {
-            catalog::write_descriptor(
-                &mut self.outputs,
-                &mut self.position,
-                self.time_range,
-                &self.parts,
-            )
-            .await?;
+            catalog::write_descriptor(&mut self.outputs, &mut self.position, &self.parts).await?;
         }
         let file_length = self
             .position
@@ -381,7 +377,7 @@ impl ColumnarWriter {
             extension_size: 0,
         };
         self.outputs.write(trailer.encode()).await?;
-        self.outputs.close().await?;
+        self.outputs.close(FileType::Series(part_id)).await?;
         self.parts[part_id as usize].file_size = file_length;
         self.position = 0;
         self.part_rows = 0;
@@ -390,43 +386,38 @@ impl ColumnarWriter {
         Ok(trailer)
     }
 
-    async fn complete(&mut self) -> Result<ArtifactMetadata> {
+    async fn complete(&mut self) -> Result<(u64, NarthexSeriesIndexMeta)> {
         require(!self.failed, "series writer failed previously")?;
         self.push_current().await?;
         self.flush_block().await?;
         let trailer = self.finish_part(true).await?;
         let mut file_size = 0u64;
-        let mut objects = Vec::with_capacity(self.parts.len());
+        let mut parts = smallvec::SmallVec::with_capacity(self.parts.len());
         for part in &self.parts {
-            objects.push(ArtifactObject {
-                path: crate::sst::location::narthex_part_path(
-                    &self.prefix,
-                    part.part_id as usize,
-                    "series",
-                ),
-                file_size: part.file_size,
-                tail_size: if part.part_id == trailer.part_id {
-                    Some(trailer.file_length - trailer.catalog_start()?)
-                } else {
-                    None
-                },
-            });
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("series artifact length overflow"))?;
+            parts.push(NarthexPartMeta {
+                file_size: part.file_size,
+            });
         }
+        let catalog_tail_size = trailer.file_length - trailer.catalog_start()?;
         self.outputs.commit().await;
-        Ok(ArtifactMetadata {
-            format: ArtifactFormat::ColumnarSeries,
-            generation: self.generation,
-            objects,
+        Ok((
             file_size,
-        })
+            NarthexSeriesIndexMeta {
+                parts,
+                catalog_tail_size,
+                window: self.window,
+            },
+        ))
     }
 }
 
 #[async_trait]
 impl FormatWriter for ColumnarWriter {
+    type Output = (u64, NarthexSeriesIndexMeta);
+
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         require(!self.failed, "series writer failed previously")?;
         // A cancelled write must not allow a later finish to publish partial input.
@@ -437,7 +428,7 @@ impl FormatWriter for ColumnarWriter {
         }
         result
     }
-    async fn finish(mut self: Box<Self>) -> Result<ArtifactMetadata> {
+    async fn finish(mut self: Box<Self>) -> Result<Self::Output> {
         let result = self.complete().await;
         if result.is_err()
             && let Err(error) = self.outputs.cleanup().await

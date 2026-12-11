@@ -829,21 +829,21 @@ impl IndexKey {
     pub(crate) fn narthex_objects(
         file: &crate::sst::file::FileMeta,
         region_dir: &str,
-    ) -> Vec<(Self, crate::series_index::artifact::ArtifactObject)> {
+    ) -> Vec<(Self, String, u64)> {
         let Some(objects) = file.narthex_objects(region_dir) else {
             return Vec::new();
         };
         objects
             .into_iter()
             .enumerate()
-            .map(|(i, object)| {
+            .map(|(i, (path, size))| {
                 let part = i as u32;
                 let kind = match &file.format {
                     crate::sst::file::FileFormat::NarthexSamples(_) => FileType::Samples(part),
                     crate::sst::file::FileFormat::NarthexSeriesIndex(_) => FileType::Series(part),
                     _ => unreachable!(),
                 };
-                (Self::new(file.region_id, file.file_id, kind), object)
+                (Self::new(file.region_id, file.file_id, kind), path, size)
             })
             .collect()
     }

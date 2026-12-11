@@ -220,6 +220,8 @@ macro_rules! http_tests {
                 test_remote_write_v2_histogram_native_nullable_tag_boundary,
                 test_prometheus_remote_write_batched,
                 test_prometheus_remote_write_batched_mixed_time_index_units,
+                test_prometheus_remote_write_experimental_narthex,
+                test_prometheus_narthex_checks_resolved_destinations,
                 test_prometheus_remote_write_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_v2_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_batched_microsecond_physical_table,
@@ -5117,8 +5119,6 @@ enable_per_region_metrics = false
 worker_channel_size = 128
 worker_request_batch_size = 64
 manifest_checkpoint_distance = 10
-experimental_manifest_keep_removed_file_count = 256
-experimental_manifest_keep_removed_file_ttl = "1h"
 compress_manifest = false
 experimental_enable_series_index = false
 experimental_series_index_maintenance_interval = "5m"
@@ -5222,7 +5222,6 @@ ttl = "2months 29days 2h 52m 48s"
 
 [promql_rollup_cache]
 enable = false
-chunk = "5m"
 tail = "5m"
 ttl = "30m"
 "#,
@@ -9172,6 +9171,215 @@ pub async fn test_prometheus_remote_write_batched_mixed_time_index_units(store_t
     .await;
 
     guard.remove_all().await;
+}
+
+pub async fn test_prometheus_remote_write_experimental_narthex(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    // The batched app takes the bulk path for eligible writes; the other one
+    // writes rows directly. Both must create and enforce Narthex storage.
+    for batched in [false, true] {
+        let name = format!("prom_rw_narthex_{batched}");
+        let (app, mut guard) = if batched {
+            setup_test_prom_app_with_frontend_batched(store_type, &name).await
+        } else {
+            setup_test_prom_app_with_frontend(store_type, &name).await
+        };
+        let client = TestClient::new(app).await;
+
+        let write = |metric: &str| {
+            let write_request = WriteRequest {
+                timeseries: vec![TimeSeries {
+                    labels: vec![
+                        Label {
+                            name: prom_store::METRIC_NAME_LABEL.to_string(),
+                            value: metric.to_string(),
+                        },
+                        Label {
+                            name: "job".to_string(),
+                            value: "demo".to_string(),
+                        },
+                    ],
+                    samples: vec![Sample {
+                        value: 2.5,
+                        timestamp: 1000,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap()
+        };
+        let post = |path: &'static str, metric: &str| {
+            client
+                .post(path)
+                .header("Content-Encoding", "snappy")
+                .body(write(metric))
+                .send()
+        };
+
+        let res = post(
+            "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+            "nx_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "batched={batched}");
+        // Only the URL parameter selects Narthex: a misspelled value is
+        // rejected, and a hint with the same key is ignored.
+        let res = post(
+            "/v1/prometheus/write?physical_table=typo_phy&experimental_narthex=ture",
+            "typo_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let res = client
+            .post("/v1/prometheus/write?physical_table=hint_phy")
+            .header("Content-Encoding", "snappy")
+            .header("x-greptime-hints", "experimental_narthex=true")
+            .body(write("hint_metric"))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        let res = client
+            .get("/v1/sql?sql=SHOW CREATE TABLE hint_phy")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(!body.contains("narthex"), "{body}");
+
+        let res = client
+            .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(body.contains("sst_format = 'narthex'"), "{body}");
+
+        let res = client
+            .get("/v1/prometheus/api/v1/query?query=nx_metric&time=1&experimental_narthex=true")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.text().await;
+        assert!(body.contains(r#"[1.0,"2.5"]"#), "{body}");
+
+        // A write without the parameter creates the default Parquet physical table.
+        let res = post("/v1/prometheus/write", "pq_metric").await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        // The selected physical table is Parquet.
+        let res = post(
+            "/v1/prometheus/write?experimental_narthex=true",
+            "new_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "batched={batched}");
+        let body = res.text().await;
+        assert!(
+            body.contains("Physical table `greptime_physical_table` does not use Narthex storage"),
+            "{body}"
+        );
+
+        // The destination already lives on the Parquet physical table.
+        let res = post(
+            "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+            "pq_metric",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "batched={batched}");
+
+        validate_data(
+            &name,
+            &client,
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%_metric' ORDER BY table_name",
+            "[[\"hint_metric\"],[\"nx_metric\"],[\"pq_metric\"]]",
+        )
+        .await;
+        validate_data(&name, &client, "SELECT COUNT(*) FROM pq_metric", "[[1]]").await;
+
+        guard.remove_all().await;
+    }
+}
+
+/// `pre_write` skips destinations that do not exist yet; one created on a
+/// Parquet physical table before the write resolves it must still be rejected.
+pub async fn test_prometheus_narthex_checks_resolved_destinations(store_type: StorageType) {
+    use api::v1::value::ValueData;
+    use api::v1::{ColumnDataType, ColumnSchema, Row, RowInsertRequest, Rows, SemanticType, Value};
+
+    common_telemetry::init_default_ut_logging();
+    let standalone =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("prom_narthex_resolved")
+            .with_default_store_type(store_type)
+            .build()
+            .await;
+    let instance = standalone.fe_instance().clone();
+    for sql in [
+        "CREATE TABLE nx_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        "CREATE TABLE pq_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE cpu (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE, \
+         job STRING PRIMARY KEY) ENGINE=metric WITH ('on_physical_table'='pq_phy')",
+    ] {
+        tests_integration::test_util::execute_sql(&instance, sql).await;
+    }
+
+    let column = |name: &str, datatype: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+        column_name: name.to_string(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type as i32,
+        ..Default::default()
+    };
+    let requests = RowInsertRequests {
+        inserts: vec![RowInsertRequest {
+            table_name: "cpu".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    column(
+                        "greptime_timestamp",
+                        ColumnDataType::TimestampMillisecond,
+                        SemanticType::Timestamp,
+                    ),
+                    column(
+                        "greptime_value",
+                        ColumnDataType::Float64,
+                        SemanticType::Field,
+                    ),
+                    column("job", ColumnDataType::String, SemanticType::Tag),
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::TimestampMillisecondValue(1000)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::F64Value(1.0)),
+                        },
+                        Value {
+                            value_data: Some(ValueData::StringValue("demo".to_string())),
+                        },
+                    ],
+                }],
+            }),
+        }],
+    };
+    let ctx = session::context::QueryContextBuilder::default()
+        .set_extension(
+            session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY.to_string(),
+            "true".to_string(),
+        )
+        .build()
+        .into();
+    let error = instance
+        .handle_metric_row_inserts(requests, ctx, "nx_phy".to_string())
+        .await
+        .unwrap_err();
+    let error = format!("{error:?}");
+    assert!(
+        error.contains("Physical table `pq_phy` does not use Narthex storage"),
+        "{error}"
+    );
 }
 
 /// A Prometheus write interceptor that redirects every remote write to the

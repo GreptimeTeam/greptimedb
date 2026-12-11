@@ -83,6 +83,13 @@ Or skip the install and try the [Live Demo](https://live.greptime.cloud/dashboar
 
 Next: [Quickstart](https://docs.greptime.com/getting-started/quick-start), the [full Install Guide](https://docs.greptime.com/getting-started/installation/overview), [Demo Scenes](https://github.com/GreptimeTeam/demo-scene), and the [FAQ](https://docs.greptime.com/faq-and-others/faq).
 
+### Server configuration
+
+Unknown server settings in the TOML file are ignored and reported as errors in
+the startup log, which lists the file and the invalid key paths without printing
+their values. Start the server with `--strict` to reject them and exit instead.
+Plugin options are handled separately by the build's plugin parser.
+
 ## Why You Might Use It
 
 - You run Prometheus plus Loki or Elasticsearch and want one backend instead of three

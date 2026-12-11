@@ -77,6 +77,7 @@ use meter_core::data::MeterRecord;
 use meter_macros::write_meter;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::QueryContextRef;
+use session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY;
 use snafu::ResultExt;
 use snafu::prelude::*;
 use sql::partition::partition_rule_for_hexstring;
@@ -88,7 +89,7 @@ use store_api::metric_engine_consts::{
 };
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, COMPACTION_OPTION_KEYS, COMPACTION_TWCS_PREFIX, COMPACTION_TYPE,
-    COMPACTION_TYPE_TWCS, MERGE_MODE_KEY, TTL_KEY,
+    COMPACTION_TYPE_TWCS, MERGE_MODE_KEY, SST_FORMAT_KEY, TTL_KEY,
 };
 use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{RegionId, RegionNumber, TableId};
@@ -1085,6 +1086,12 @@ impl Inserter {
                 new_table_unit,
             )
             .await?;
+        if narthex_requested(&ctx) {
+            // Another writer may have created a destination on a non-Narthex
+            // physical table after the preflight check.
+            self.ensure_narthex_backing(&ctx, None, table_infos.values().map(|info| info.as_ref()))
+                .await?;
+        }
         let name_to_info = table_infos
             .values()
             .map(|info| (info.name.clone(), info.clone()))
@@ -2437,10 +2444,93 @@ impl Inserter {
         physical_table: String,
         statement_executor: &StatementExecutor,
     ) -> Result<TableRef> {
+        let table = self
+            .get_or_create_physical_table(ctx, physical_table, statement_executor)
+            .await?;
+        // Also covers a table another request created concurrently without Narthex.
+        if narthex_requested(ctx) {
+            ensure_narthex_physical_table(&table.table_info())?;
+        }
+        Ok(table)
+    }
+
+    /// Rejects an `experimental_narthex` write when the selected physical table
+    /// or an existing destination's physical table is not stored in Narthex.
+    /// A missing physical table passes: it is created with Narthex storage.
+    pub async fn ensure_narthex_metric_targets(
+        &self,
+        requests: &RowInsertRequests,
+        ctx: &QueryContextRef,
+        physical_table: &str,
+    ) -> Result<()> {
+        if !narthex_requested(ctx) {
+            return Ok(());
+        }
+        let mut destinations = Vec::new();
+        for request in &requests.inserts {
+            if let Some(table) = self
+                .get_table(
+                    ctx.current_catalog(),
+                    &ctx.current_schema(),
+                    &request.table_name,
+                )
+                .await?
+            {
+                destinations.push(table.table_info());
+            }
+        }
+        self.ensure_narthex_backing(
+            ctx,
+            Some(physical_table),
+            destinations.iter().map(|info| info.as_ref()),
+        )
+        .await
+    }
+
+    async fn ensure_narthex_backing<'a>(
+        &self,
+        ctx: &QueryContextRef,
+        selected_physical_table: Option<&str>,
+        destinations: impl IntoIterator<Item = &'a TableInfo>,
+    ) -> Result<()> {
+        let mut physical_tables = HashSet::new();
+        if let Some(physical_table) = selected_physical_table {
+            physical_tables.insert(physical_table.to_string());
+        }
+        for info in destinations {
+            let physical = info
+                .meta
+                .options
+                .extra_options
+                .get(LOGICAL_TABLE_METADATA_KEY)
+                .with_context(|| InvalidInsertRequestSnafu {
+                    reason: format!(
+                        "Table `{}` is not a metric logical table; \
+                         write experimental_narthex requests to a new database",
+                        info.name
+                    ),
+                })?;
+            physical_tables.insert(physical.clone());
+        }
+        let catalog = ctx.current_catalog();
+        let schema = ctx.current_schema();
+        for physical in physical_tables {
+            if let Some(table) = self.get_table(catalog, &schema, &physical).await? {
+                ensure_narthex_physical_table(&table.table_info())?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_or_create_physical_table(
+        &self,
+        ctx: &QueryContextRef,
+        physical_table: String,
+        statement_executor: &StatementExecutor,
+    ) -> Result<TableRef> {
         let catalog_name = ctx.current_catalog();
         let schema_name = ctx.current_schema();
 
-        // check if exist
         if let Some(table) = self
             .get_table(catalog_name, &schema_name, &physical_table)
             .await?
@@ -2464,6 +2554,7 @@ impl Inserter {
         let create_table_expr = &mut build_metric_physical_create_table_expr(
             &table_reference,
             self.auto_create_physical_table_timestamp_unit,
+            narthex_requested(ctx),
         )?;
         apply_retention_ttl_hint(&mut create_table_expr.table_options, ctx);
 
@@ -3258,19 +3349,15 @@ pub fn apply_per_table_semantic_options(
 }
 
 /// Builds a `CreateTableExpr` for an auto-created physical metric table with
-/// the given time index unit and both the float (`greptime_value`) and native
-/// histogram (`greptime_native_histogram`) sample fields.
+/// the given time index unit and the float (`greptime_value`) sample field.
+/// A Parquet table also gets the native histogram (`greptime_native_histogram`)
+/// field; Narthex storage accepts only one value field.
 pub fn build_metric_physical_create_table_expr(
     table: &TableReference<'_>,
     unit: TimeUnit,
+    narthex: bool,
 ) -> Result<CreateTableExpr> {
-    let histogram_column = native_histogram_column_schema().map_err(|err| {
-        InvalidInsertRequestSnafu {
-            reason: err.to_string(),
-        }
-        .build()
-    })?;
-    let default_schema = [
+    let mut default_schema = vec![
         ColumnSchema {
             column_name: greptime_timestamp().to_string(),
             datatype: api::helper::timestamp_datatype(unit) as _,
@@ -3285,14 +3372,52 @@ pub fn build_metric_physical_create_table_expr(
             datatype_extension: None,
             options: None,
         },
-        histogram_column,
     ];
+    if !narthex {
+        default_schema.push(native_histogram_column_schema().map_err(|err| {
+            InvalidInsertRequestSnafu {
+                reason: err.to_string(),
+            }
+            .build()
+        })?);
+    }
     let mut create_table_expr =
         build_create_table_expr(table, &default_schema, METRIC_ENGINE_NAME)?;
     create_table_expr
         .table_options
         .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+    if narthex {
+        create_table_expr
+            .table_options
+            .insert(SST_FORMAT_KEY.to_string(), NARTHEX_SST_FORMAT.to_string());
+    }
     Ok(create_table_expr)
+}
+
+const NARTHEX_SST_FORMAT: &str = "narthex";
+
+fn narthex_requested(ctx: &QueryContextRef) -> bool {
+    ctx.extension(EXPERIMENTAL_NARTHEX_EXTENSION_KEY) == Some("true")
+}
+
+fn ensure_narthex_physical_table(info: &TableInfo) -> Result<()> {
+    let narthex = info
+        .meta
+        .options
+        .extra_options
+        .get(SST_FORMAT_KEY)
+        .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT));
+    ensure!(
+        narthex,
+        InvalidInsertRequestSnafu {
+            reason: format!(
+                "Physical table `{}` does not use Narthex storage; \
+                 write experimental_narthex requests to a new physical table or database",
+                info.name
+            ),
+        }
+    );
+    Ok(())
 }
 
 pub fn build_create_table_expr(

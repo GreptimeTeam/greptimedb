@@ -1458,6 +1458,7 @@ mod remote_units {
             plan_id,
             result,
             applied,
+            ..
         } = recv_unit(worker).await
         else {
             panic!("expected Finished")

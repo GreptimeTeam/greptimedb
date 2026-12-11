@@ -362,11 +362,13 @@ fn prepare_narthex_copy(
     let descriptors = source_objects
         .into_iter()
         .zip(targets)
-        .map(|(object, target)| FileDescriptor::NarthexObject {
-            source: object.path,
-            target: target.path,
-            size: target.file_size,
-        })
+        .map(
+            |((source, _), (target, size))| FileDescriptor::NarthexObject {
+                source,
+                target,
+                size,
+            },
+        )
         .collect();
     Ok((copied, descriptors))
 }

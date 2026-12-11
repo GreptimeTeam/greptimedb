@@ -1884,7 +1884,7 @@ async fn narthex_index_open_error_falls_back_to_samples() {
         .unwrap()
         .pop()
         .unwrap()
-        .path;
+        .0;
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await

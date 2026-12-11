@@ -363,15 +363,14 @@ impl RegionScanner for UnorderedScan {
         predicate.is_some()
     }
 
-    fn time_range_fingerprint(
+    fn time_range_fingerprints(
         &self,
-        start: common_time::Timestamp,
-        end: common_time::Timestamp,
-    ) -> Option<store_api::region_engine::TimeRangeFingerprint> {
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<store_api::region_engine::TimeRangeRows> {
         if self.ranges_narrowed {
-            return None;
+            return vec![store_api::region_engine::TimeRangeRows::Unknown; ranges.len()];
         }
-        self.stream_ctx.time_range_fingerprint(start, end)
+        self.stream_ctx.time_range_fingerprints(ranges)
     }
 
     fn add_dyn_filter_to_predicate(

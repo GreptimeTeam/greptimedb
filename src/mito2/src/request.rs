@@ -1459,6 +1459,7 @@ pub(crate) enum CompactionUnitNotification {
     /// A persisted edit or error awaits worker apply or failure acknowledgement.
     Finished {
         plan_id: u64,
+        remote: bool,
         result: std::result::Result<RegionEdit, Arc<Error>>,
         applied: tokio::sync::oneshot::Sender<()>,
     },
@@ -1469,7 +1470,7 @@ pub(crate) enum CompactionUnitNotification {
     },
 }
 
-/// Notifies a compaction job has finished.
+/// Whole-plan remote completion from the remote job notifier. Local tasks use unit notifications.
 #[derive(Debug)]
 pub(crate) struct CompactionFinished {
     /// Region id.
@@ -1613,8 +1614,9 @@ impl Waiters {
 }
 
 /// Transient execution semantics; this is never serialized into the manifest.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionEditKind {
+    Ingest { partition_expr_version: u64 },
     Import { external: bool },
 }
 

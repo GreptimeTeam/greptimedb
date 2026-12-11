@@ -2428,8 +2428,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_uncommitted_ssts_cleanup_cancelled_narthex_series() {
-        use crate::series_index::artifact::ArtifactFormat;
-        use crate::sst::file::RegionFileId;
+        use crate::sst::file::{NarthexFileKind, RegionFileId};
         use crate::sst::location;
         use crate::sst::parquet::writer::SstWriteGuard;
 
@@ -2453,7 +2452,7 @@ mod tests {
                 uncommitted
                     .before_create_narthex(
                         RegionFileId::new(region_id, file_id),
-                        ArtifactFormat::ColumnarSeries,
+                        NarthexFileKind::SeriesIndex,
                     )
                     .await
                     .unwrap();

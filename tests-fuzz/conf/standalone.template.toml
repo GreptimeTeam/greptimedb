@@ -1,7 +1,3 @@
-mode = 'standalone'
-enable_memory_catalog = false
-require_lease_before_startup = true
-
 [wal]
 provider = "raft_engine"
 file_size = '1GB'
@@ -13,10 +9,6 @@ sync_write = false
 [storage]
 type = 'File'
 data_home = '{data_home}'
-
-[grpc_options]
-bind_addr = '127.0.0.1:4001'
-runtime_size = 8
 
 [procedure]
 max_retry_times = 3

@@ -1,0 +1,7 @@
+{
+  "parts": [{
+    "num_series": 1,
+    "first": {"table_id": 1, "tsid": 1},
+    "last": {"table_id": 1, "tsid": 1}
+  }]
+}
