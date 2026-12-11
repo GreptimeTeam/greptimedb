@@ -276,7 +276,7 @@ impl RemotePublication {
                     manifest
                         .files
                         .get(&f.file_id)
-                        .is_some_and(|current| same_data_file(f, current))
+                        .is_some_and(|current| f.same_compaction_data(current))
                 }),
             StaleCompactionExecutionSnafu { region_id }
         );
@@ -294,23 +294,4 @@ impl RemotePublication {
         );
         Ok(())
     }
-}
-
-/// Returns whether two entries describe the same data file.
-///
-/// Async index builds republish an existing SST with only index metadata changed,
-/// and that publication can land between the pick and this unit's commit. The
-/// merge and its removal depend on the data file, so compare everything except
-/// the index generation the pick cannot freeze.
-fn same_data_file(picked: &FileMeta, current: &FileMeta) -> bool {
-    let mut picked = picked.clone();
-    let mut current = current.clone();
-    for meta in [&mut picked, &mut current] {
-        meta.available_indexes = Default::default();
-        meta.indexes = Default::default();
-        meta.json_path_index_skips.clear();
-        meta.index_file_size = 0;
-        meta.index_version = 0;
-    }
-    picked == current
 }

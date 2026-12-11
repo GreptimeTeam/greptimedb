@@ -91,7 +91,7 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
 - **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
   [series](../../docs/formats/mito-series.md) descriptors live in part tails.
-  The region manifest owns the inventory and certified series window. Verify
+  The region manifest owns the file inventory and time bounds. Verify
   reader, writer, and byte-copy behavior when changing descriptors.
   [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
   Arrow IPC with a shared part tail. The region manifest records each part and
@@ -107,11 +107,10 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
-- **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
-  Narthex files and publishes index replacements through a region manifest edit.
-  The last numbered series part holds the inline catalog. The region manifest
-  owns part sizes and certified coverage. Reader handles pin retired files.
-- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
+- **Narthex series maintenance** (`series_index/task.rs`) merges and expires
+  series files independently of sample SSTs. The last numbered series part holds
+  the inline catalog. Reader handles pin retired files.
+- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks time bounds,
   schema and required artifacts before skipping sample keys. Samples and live memtables
   determine visibility. The series and sample wire formats are documented in
   `docs/formats/mito-series.md` and `docs/formats/mito-samples.md`.
@@ -138,7 +137,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
-- Narthex series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
+- Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
