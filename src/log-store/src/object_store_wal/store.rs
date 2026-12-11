@@ -62,7 +62,7 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_RELEASE_RECORDS_TOTAL, METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS,
     METRIC_OBJECT_STORE_WAL_SEALED_BATCHES, METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS, METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL,
-    METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES,
+    METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES, init_object_store_wal_metrics,
 };
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
 use crate::object_store_wal::catalog::ObjectCatalog;
@@ -516,11 +516,7 @@ impl ObjectStoreLogStore {
         };
         #[cfg(test)]
         LIVE_ACTORS.fetch_add(1, Ordering::SeqCst);
-        // Registered now, so that the gauges are exported at 0 from the
-        // start, not only after their first change.
-        lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT);
-        lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_SEALED_BATCHES);
-        lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES);
+        init_object_store_wal_metrics();
         common_runtime::spawn_global(actor.run());
         let storage = match config.storage_provider.as_str() {
             "" => format!("the default storage ({})", io.storage()),
@@ -8226,23 +8222,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_exports_the_queue_gauges_while_idle() {
+    async fn test_store_exports_its_metrics_while_idle() {
         let _serialized = SERIALIZED.lock().await;
         wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
         // The actor of a manual store handles nothing before the scrape, and
-        // the scrape comes before the test reads the gauges itself.
+        // the scrape comes before the test reads the metrics itself.
         let store = open(memory_store(), &manual()).await;
         let families = prometheus::gather();
+        let family = |name: &str| {
+            families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not exported"))
+        };
         for name in [
             "greptime_logstore_object_store_wal_creates_in_flight",
             "greptime_logstore_object_store_wal_sealed_batches",
             "greptime_logstore_object_store_wal_unpersisted_bytes",
+            "greptime_logstore_object_store_wal_failing",
         ] {
-            let family = families
-                .iter()
-                .find(|family| family.name() == name)
-                .unwrap_or_else(|| panic!("{name} is not exported"));
-            assert_eq!(0.0, family.get_metric()[0].get_gauge().value(), "{name}");
+            assert_eq!(
+                0.0,
+                family(name).get_metric()[0].get_gauge().value(),
+                "{name}"
+            );
+        }
+        for name in [
+            "greptime_logstore_object_store_wal_created_objects_total",
+            "greptime_logstore_object_store_wal_create_failures_total",
+            "greptime_logstore_object_store_wal_create_conflicts_total",
+            "greptime_logstore_object_store_wal_poisoned_total",
+            "greptime_logstore_object_store_wal_rejected_appends_total",
+            "greptime_logstore_object_store_wal_stalled_appends_total",
+        ] {
+            family(name);
         }
         store.stop().await.unwrap();
     }

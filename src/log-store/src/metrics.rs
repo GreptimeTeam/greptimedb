@@ -366,3 +366,34 @@ lazy_static! {
     )
     .unwrap();
 }
+
+/// Registers the object store WAL metrics, so they are exported at 0 before their first change.
+pub(crate) fn init_object_store_wal_metrics() {
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_MISSING_HISTORY_ACCEPTED_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_RELEASE_RECORDS_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATE_SECONDS);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_SEALED_BATCHES);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_OBJECT_BYTES);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATED_OBJECTS_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_INDEXED_BYTES);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_RECOVERY_SECONDS);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_READ_SECONDS);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_POISONED_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_FAILING);
+    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL);
+}
