@@ -31,9 +31,10 @@ use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::arrow::compute::kernels::cmp;
 use datafusion_common::cast::as_string_array;
 use datatypes::arrow::array::{
-    Array, ArrayAccessor, ArrayData, BooleanArray, BooleanBufferBuilder, DictionaryArray,
+    Array, ArrayAccessor, ArrayData, AsArray, BooleanArray, BooleanBufferBuilder, DictionaryArray,
     RecordBatch, StringArrayType,
 };
+use datatypes::arrow::compute::take;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::error::ArrowError;
 use datatypes::compute::or_kleene;
@@ -379,8 +380,10 @@ impl EqChain {
     pub(crate) fn new(literals: Vec<Scalar<ArrayRef>>, column_type: Option<&DataType>) -> Self {
         let membership = EqMembership::try_new(&literals);
         let in_list = match (&membership, column_type) {
+            // The expression works on the logical value type; a dictionary batch is gathered
+            // through its keys here, so DataFusion never sees the dictionary indirection.
             (Some(membership), Some(column_type)) if membership.accepts(column_type) => {
-                Self::build_in_list(&literals, column_type)
+                Self::build_in_list(&literals, &membership.value_type)
             }
             _ => None,
         };
@@ -439,6 +442,13 @@ impl EqChain {
         self.in_list.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_list_accepts(&self, data_type: &DataType) -> bool {
+        self.in_list
+            .as_ref()
+            .is_some_and(|in_list| in_list.accepts(data_type))
+    }
+
     /// Whether the set can answer for a column of `column_type`, directly or through the supported
     /// dictionary wrapper. `true` for a chain with no set, which never probes.
     fn accepts_column(&self, column_type: &DataType) -> bool {
@@ -461,7 +471,7 @@ impl EqChain {
                 return Ok(matched);
             }
         } else if let Some(in_list) = &self.in_list
-            && array.data_type() == in_list.schema.field(0).data_type()
+            && in_list.accepts(array.data_type())
         {
             return in_list.evaluate(array, len);
         }
@@ -481,9 +491,44 @@ impl EqChain {
 const IN_LIST_COLUMN: &str = "value";
 
 impl InList {
+    /// Whether a batch of `data_type` can be evaluated by this expression.
+    ///
+    /// A dictionary batch holds the expression's value type, so it is evaluated through its value
+    /// array instead of falling back to one comparison per literal.
+    fn accepts(&self, data_type: &DataType) -> bool {
+        if data_type == self.schema.field(0).data_type() {
+            return true;
+        }
+        match data_type {
+            DataType::Dictionary(_, value_type) => {
+                value_type.as_ref() == self.schema.field(0).data_type()
+            }
+            _ => false,
+        }
+    }
+
     fn evaluate(&self, array: &dyn Array, len: usize) -> Result<BooleanArray> {
-        let batch = RecordBatch::try_new(self.schema.clone(), vec![array.slice(0, len)])
+        let DataType::Dictionary(..) = array.data_type() else {
+            return self.evaluate_values(array.slice(0, len), len);
+        };
+        // A tag column arrives dictionary encoded: mask the distinct values once, then gather that
+        // mask through the keys. `take` carries a `NULL` key and a `NULL` value through as `NULL`.
+        let dictionary = array.as_any_dictionary();
+        let values = dictionary.values();
+        let mask = self.evaluate_values(values.clone(), values.len())?;
+        let gathered = take(&mask, dictionary.keys(), None).context(ArrowComputeSnafu)?;
+        let gathered = gathered
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| ArrowError::CastError(format!("take gave {:?}", gathered.data_type())))
             .context(ArrowComputeSnafu)?;
+        Ok(gathered.clone())
+    }
+
+    /// Evaluates the expression on a batch of the expression's own value type.
+    fn evaluate_values(&self, array: ArrayRef, len: usize) -> Result<BooleanArray> {
+        let batch =
+            RecordBatch::try_new(self.schema.clone(), vec![array]).context(ArrowComputeSnafu)?;
         let matched = self
             .expr
             .evaluate(&batch)
@@ -1488,6 +1533,54 @@ mod tests {
                 .unwrap();
         assert!(!evaluator.is_or_eq_chain());
         assert!(evaluator.literal_list_values().is_none());
+    }
+
+    #[test]
+    fn dictionary_batch_of_a_utf8_chain_takes_the_in_list_route() {
+        let literals = vec![
+            ScalarValue::Utf8(Some("eth0".to_string()))
+                .to_scalar()
+                .unwrap(),
+            ScalarValue::Utf8(Some("absent".to_string()))
+                .to_scalar()
+                .unwrap(),
+        ];
+        // The evaluator sees a `Utf8` column type, while a flat tag column arrives dictionary
+        // encoded; the route must accept that batch instead of comparing per literal.
+        let chain = EqChain::new(literals.clone(), Some(&DataType::Utf8));
+        let dictionary = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        assert!(chain.has_in_list());
+        assert!(
+            chain.in_list_accepts(&dictionary),
+            "a dictionary tag batch must reach the expression"
+        );
+
+        let input: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![Some(0), Some(1), Some(2), None, Some(3)]),
+            Arc::new(StringArray::from(vec![
+                Some("eth0"),
+                Some("lo"),
+                None,
+                Some("eth0"),
+            ])),
+        ));
+        let expected = vec![Some(true), Some(false), None, None, Some(true)];
+        assert_eq!(
+            expected,
+            linear_equality_chain(&literals, &input)
+                .iter()
+                .collect::<Vec<_>>(),
+            "the per-literal comparison is the reference"
+        );
+        assert_eq!(
+            expected,
+            chain
+                .evaluate(&input, input.len())
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            "the dictionary batch is masked once and gathered through its keys"
+        );
     }
 
     #[test]
