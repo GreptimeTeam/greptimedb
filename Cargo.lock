@@ -8689,7 +8689,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typetag",
- "url",
  "uuid",
 ]
 

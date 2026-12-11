@@ -14,19 +14,14 @@
 
 use std::collections::HashMap;
 
-use axum::Json;
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
-use tonic::codegen::http;
 
 use crate::cluster::MetaPeerClientRef;
 use crate::discovery::lease::{LeaseValueAccessor, LeaseValueType};
-use crate::error::{self, Result};
+use crate::error::Result;
 use crate::key::{DatanodeLeaseKey, LeaseValue};
-use crate::service::admin::HttpHandler;
-use crate::service::admin::util::ErrorHandler;
+use crate::service::admin::util::{AdminReply, AdminResult};
 
 #[derive(Clone)]
 pub struct NodeLeaseHandler {
@@ -56,31 +51,8 @@ impl NodeLeaseHandler {
 }
 
 /// Get the node lease handler.
-#[axum_macros::debug_handler]
-pub(crate) async fn get(State(handler): State<NodeLeaseHandler>) -> Response {
-    handler
-        .get_node_lease()
-        .await
-        .map_err(ErrorHandler::new)
-        .map(Json)
-        .into_response()
-}
-
-#[async_trait::async_trait]
-impl HttpHandler for NodeLeaseHandler {
-    async fn handle(
-        &self,
-        _: &str,
-        _: http::Method,
-        _: &HashMap<String, String>,
-    ) -> Result<http::Response<String>> {
-        let result = self.get_node_lease().await?.try_into()?;
-
-        http::Response::builder()
-            .status(http::StatusCode::OK)
-            .body(result)
-            .context(error::InvalidHttpBodySnafu)
-    }
+pub(crate) async fn get(State(handler): State<NodeLeaseHandler>) -> AdminResult {
+    Ok(AdminReply::new(handler.get_node_lease().await?))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -94,14 +66,4 @@ pub struct HumanLease {
 #[serde(transparent)]
 pub struct LeaseValues {
     pub leases: Vec<HumanLease>,
-}
-
-impl TryFrom<LeaseValues> for String {
-    type Error = error::Error;
-
-    fn try_from(vals: LeaseValues) -> Result<Self> {
-        serde_json::to_string(&vals).context(error::SerializeToJsonSnafu {
-            input: format!("{vals:?}"),
-        })
-    }
 }

@@ -15,19 +15,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::{Query, State};
-use axum::response::{IntoResponse, Response};
+use axum::extract::State;
 use common_procedure::ProcedureContext;
 use serde::{Deserialize, Serialize};
-use servers::http::result::error_result::ErrorResponse;
 
 use crate::key::NodeSchedulingRole;
 use crate::metasrv::Metasrv;
 use crate::procedure::drain_datanode::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_PARALLELISM, DrainDatanodeProcedureTask, DrainDatanodeStrategy,
 };
-use crate::service::admin::util;
+use crate::service::admin::util::{self, AdminJson, AdminQuery, AdminReply, AdminResult};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DrainDatanodeRequest {
@@ -100,71 +97,50 @@ fn default_timeout() -> Duration {
 
 /// Submits an asynchronous datanode drain.
 /// Rejects requests for a datanode already being drained.
-#[axum_macros::debug_handler]
 pub(crate) async fn drain(
     State(metasrv): State<Arc<Metasrv>>,
-    Json(request): Json<DrainDatanodeRequest>,
-) -> Response {
-    async {
-        util::ensure_leader(&metasrv)?;
-        let procedure_id = metasrv
-            .drain_datanode_manager()
-            .submit_procedure(ProcedureContext::default(), request.into())
-            .await?;
-        Ok::<_, crate::error::Error>(DrainDatanodeResponse {
-            procedure_id: procedure_id.to_string(),
-        })
-    }
-    .await
-    .map(Json)
-    .map_err(ErrorResponse::from_error)
-    .into_response()
+    AdminJson(request): AdminJson<DrainDatanodeRequest>,
+) -> AdminResult {
+    util::ensure_leader(&metasrv)?;
+    let procedure_id = metasrv
+        .drain_datanode_manager()
+        .submit_procedure(ProcedureContext::default(), request.into())
+        .await?;
+    Ok(AdminReply::new(DrainDatanodeResponse {
+        procedure_id: procedure_id.to_string(),
+    }))
 }
 
 /// Restores scheduling; an active drain must finish before the node can receive regions.
-#[axum_macros::debug_handler]
 pub(crate) async fn mark_schedulable(
     State(metasrv): State<Arc<Metasrv>>,
-    Json(request): Json<DatanodeRequest>,
-) -> Response {
-    async {
-        util::ensure_leader(&metasrv)?;
-        metasrv
-            .drain_datanode_manager()
-            .mark_schedulable(request.node_id)
-            .await?;
-        Ok::<_, crate::error::Error>(DatanodeSchedulingResponse {
-            node_id: request.node_id,
-            schedulable: true,
-        })
-    }
-    .await
-    .map(Json)
-    .map_err(ErrorResponse::from_error)
-    .into_response()
+    AdminJson(request): AdminJson<DatanodeRequest>,
+) -> AdminResult {
+    util::ensure_leader(&metasrv)?;
+    metasrv
+        .drain_datanode_manager()
+        .mark_schedulable(request.node_id)
+        .await?;
+    Ok(AdminReply::new(DatanodeSchedulingResponse {
+        node_id: request.node_id,
+        schedulable: true,
+    }))
 }
 
 /// Reads the node's scheduling state from the leader.
-#[axum_macros::debug_handler]
 pub(crate) async fn scheduling_status(
     State(metasrv): State<Arc<Metasrv>>,
-    Query(request): Query<DatanodeRequest>,
-) -> Response {
-    async {
-        util::ensure_leader(&metasrv)?;
-        let schedulable = metasrv
-            .node_scheduling_manager()
-            .is_schedulable(NodeSchedulingRole::Datanode, request.node_id)
-            .await?;
-        Ok::<_, crate::error::Error>(DatanodeSchedulingResponse {
-            node_id: request.node_id,
-            schedulable,
-        })
-    }
-    .await
-    .map(Json)
-    .map_err(ErrorResponse::from_error)
-    .into_response()
+    AdminQuery(request): AdminQuery<DatanodeRequest>,
+) -> AdminResult {
+    util::ensure_leader(&metasrv)?;
+    let schedulable = metasrv
+        .node_scheduling_manager()
+        .is_schedulable(NodeSchedulingRole::Datanode, request.node_id)
+        .await?;
+    Ok(AdminReply::new(DatanodeSchedulingResponse {
+        node_id: request.node_id,
+        schedulable,
+    }))
 }
 
 #[cfg(test)]
@@ -180,7 +156,7 @@ mod tests {
 
     use super::*;
     use crate::metasrv::builder::MetasrvBuilder;
-    use crate::service::admin::{admin_axum_router, make_admin_service};
+    use crate::service::admin::admin_axum_router;
 
     struct TestElection(AtomicBool);
 
@@ -356,6 +332,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_http_invalid_json_body_returns_json_error() {
+        let metasrv = Arc::new(MetasrvBuilder::new().build().await.unwrap());
+        let app = admin_axum_router(metasrv);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/datanode/drain")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"node_id":"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::BAD_REQUEST, response.status());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["error"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
     async fn test_http_scheduling_is_idempotent() {
         let metasrv = Arc::new(MetasrvBuilder::new().build().await.unwrap());
         let app = admin_axum_router(metasrv.clone());
@@ -442,6 +439,49 @@ mod tests {
             assert_eq!(Some(1012), body["code"].as_u64(), "{body}");
             assert!(body["error"].as_str().unwrap().contains("not leader"));
         }
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/datanode/drain")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/plain")
+                    .body(Body::from(
+                        json!({"node_id": 1, "target_node_id": 2}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::SERVICE_UNAVAILABLE, response.status());
+        assert_eq!(
+            response.headers()[common_error::GREPTIME_DB_HEADER_ERROR_CODE],
+            "1012"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("not leader"), "{body}");
+
+        // A wrong content type keeps the extractor's status inside the envelope.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/datanode/drain")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::UNSUPPORTED_MEDIA_TYPE, response.status());
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(Some(1004), body["code"].as_u64(), "{body}");
+
         assert!(
             metasrv
                 .procedure_manager()
@@ -509,37 +549,20 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert_eq!(StatusCode::SERVICE_UNAVAILABLE, response.status(), "{uri}");
             assert_eq!(
-                if uri == "/admin/sequence/table/set-next-id" {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                },
-                response.status(),
+                Some("1012"),
+                response
+                    .headers()
+                    .get("x-greptime-err-code")
+                    .and_then(|value| value.to_str().ok()),
                 "{uri}"
             );
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            assert!(
-                String::from_utf8_lossy(&body).contains("not leader"),
-                "{uri}"
-            );
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("\"code\":1012"), "{uri}: {body}");
+            assert!(body.contains("not leader"), "{uri}: {body}");
         }
-        // The deprecated admin service on the gRPC port shares these handlers.
-        let response = make_admin_service(metasrv.clone())
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/admin/maintenance?enable=true")
-                    .body(tonic::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(StatusCode::INTERNAL_SERVER_ERROR, response.status());
-        let body = to_bytes(Body::new(response.into_body()), usize::MAX)
-            .await
-            .unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("not leader"));
 
         assert!(!switches.maintenance_mode().await.unwrap());
         assert!(!switches.is_procedure_paused().await.unwrap());
