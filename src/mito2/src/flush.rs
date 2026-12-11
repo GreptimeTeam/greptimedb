@@ -552,7 +552,9 @@ impl RegionFlushTask {
             }
             Err(e) => {
                 if e.may_have_persisted_manifest_update() {
-                    version_data.version.memtables.mark_possibly_flushed();
+                    for (memtable, _) in version_data.version.memtables.immutables() {
+                        memtable.mark_possibly_flushed();
+                    }
                     uncommitted.disarm_cleanup();
                 } else {
                     info!(
@@ -827,7 +829,7 @@ impl MemtableSstWriter {
                     mem_ranges,
                     state,
                     uncommitted,
-                    version.memtables.is_possibly_flushed(memtable_id),
+                    mem.is_possibly_flushed(),
                 )
                 .await?;
             encoded_part_count += num_encoded;

@@ -320,6 +320,17 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Turns a mutable memtable into an immutable memtable.
     fn freeze(&self) -> Result<()>;
 
+    /// Marks that a flush may have published this memtable's encoded SSTs.
+    ///
+    /// Implementations that return encoded SSTs with reusable file IDs must
+    /// override this method and [Self::is_possibly_flushed].
+    fn mark_possibly_flushed(&self) {}
+
+    /// Returns whether retry cleanup must preserve this memtable's encoded SSTs.
+    fn is_possibly_flushed(&self) -> bool {
+        false
+    }
+
     /// Returns the [MemtableStats] info of Memtable.
     fn stats(&self) -> MemtableStats;
 
