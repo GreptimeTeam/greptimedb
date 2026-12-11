@@ -149,6 +149,13 @@ doc = false
 required-features = ["unstable"]
 
 [[bin]]
+name = "fuzz_gc_repartition_chaos"
+path = "targets/gc/fuzz_gc_repartition_chaos.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
 name = "fuzz_failover_mito_regions"
 path = "targets/failover/fuzz_failover_mito_regions.rs"
 test = false
