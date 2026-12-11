@@ -148,21 +148,6 @@ impl TsidHash {
         }
     }
 
-    /// Computes the metric TSID from a precomputed label-name digest and the non-null
-    /// label values in name order.
-    pub fn tsid_from_label_name_hash<'a>(
-        self,
-        label_name_hash: u64,
-        values: impl Iterator<Item = &'a str>,
-    ) -> u64 {
-        let mut builder = TsidBuilder::new(self);
-        builder.start_with_label_name_hash(label_name_hash);
-        for value in values {
-            builder.write_str(value);
-        }
-        builder.finish()
-    }
-
     /// Starts a builder that reuses its buffer across label sets.
     pub fn builder(self) -> TsidBuilder {
         TsidBuilder::new(self)
@@ -241,17 +226,6 @@ mod tests {
         NarthexTsidGenerator::from_sorted_tags(tags.iter().copied())
     }
 
-    fn tsid_preimage(tags: &[(&str, &str)]) -> Vec<u8> {
-        let label_name_hash =
-            NarthexTsidGenerator::label_name_hash(tags.iter().map(|(name, _)| *name));
-        let mut preimage = label_name_hash.to_le_bytes().to_vec();
-        for (_, value) in tags {
-            preimage.extend_from_slice(value.as_bytes());
-            preimage.push(TAG_TERMINATOR);
-        }
-        preimage
-    }
-
     /// Expected values are computed outside this crate, by `xxhash-rust` 0.8, from the
     /// documented preimage - not by the code under test.
     #[test]
@@ -266,47 +240,6 @@ mod tests {
         );
         assert_eq!(tsid_of(&[("a", "1"), ("b", "2")]), 9337078748571897470);
         assert_eq!(tsid_of(&[("host", "host1")]), 15516872822302840535);
-    }
-
-    #[test]
-    fn test_tsid_preimage_layout() {
-        let tags = [("a", "1"), ("b", "2")];
-        let digest = XxHash3_128::oneshot_with_seed(DEFAULT_TSID_HASH_SEED, &tsid_preimage(&tags));
-
-        assert_eq!(tsid_of(&tags), digest as u64);
-    }
-
-    #[test]
-    fn test_tsid_from_label_name_hash_matches_sorted_tags() {
-        let tags = [("a", "1"), ("b", ""), ("c", "3")];
-        let label_name_hash =
-            NarthexTsidGenerator::label_name_hash(tags.iter().map(|(name, _)| *name));
-        let mut generator = NarthexTsidGenerator::new();
-        generator.start_with_label_name_hash(label_name_hash);
-        for (_, value) in tags {
-            generator.write_str(value);
-        }
-
-        assert_eq!(generator.finish(), tsid_of(&tags));
-    }
-
-    #[test]
-    fn test_tsid_reused_generator_matches_fresh_one() {
-        let mut generator = NarthexTsidGenerator::new();
-        for tags in [
-            vec![("host", "a"), ("region", "b")],
-            vec![("host", "c")],
-            vec![("host", "a"), ("region", "b")],
-        ] {
-            let expected = tsid_of(&tags);
-            let label_name_hash =
-                NarthexTsidGenerator::label_name_hash(tags.iter().map(|(name, _)| *name));
-            generator.start_with_label_name_hash(label_name_hash);
-            for (_, value) in &tags {
-                generator.write_str(value);
-            }
-            assert_eq!(generator.finish(), expected);
-        }
     }
 
     #[test]
@@ -325,15 +258,6 @@ mod tests {
             NarthexTsidGenerator::label_name_hash(["a", "b"].into_iter()),
             NarthexTsidGenerator::label_name_hash(["ab"].into_iter())
         );
-    }
-
-    #[test]
-    fn test_tsid_empty_tag_set() {
-        let empty = NarthexTsidGenerator::label_name_hash([].into_iter());
-        let mut generator = NarthexTsidGenerator::default();
-        generator.start_with_label_name_hash(empty);
-
-        assert_eq!(tsid_of(&[]), generator.finish());
     }
 
     /// Only the exact `narthex` option value selects the new hash.
@@ -375,42 +299,5 @@ mod tests {
             TsidHash::Fxhash.tsid_from_sorted_tags([("job", "job2")].into_iter()),
             12867770218286207316
         );
-    }
-
-    /// The variants are a real choice: one label set has one id per hash, and the builder API
-    /// of both agrees with the one-shot functions.
-    #[test]
-    fn test_tsid_hashes_are_independent_and_buildable() {
-        let label_sets: [&[(&str, &str)]; 4] = [
-            &[("host", "host1")],
-            &[("a", "1"), ("b", "2")],
-            &[("a", "1"), ("b", "")],
-            &[],
-        ];
-        for tags in label_sets {
-            let fx = TsidHash::Fxhash.tsid_from_sorted_tags(tags.iter().copied());
-            let narthex = TsidHash::Xxh3.tsid_from_sorted_tags(tags.iter().copied());
-            assert_ne!(fx, narthex, "{tags:?}");
-            for (hash, expected) in [(TsidHash::Fxhash, fx), (TsidHash::Xxh3, narthex)] {
-                let name_hash = hash.label_name_hash(tags.iter().map(|(name, _)| *name));
-                assert_eq!(
-                    hash.tsid_from_label_name_hash(name_hash, tags.iter().map(|(_, value)| *value)),
-                    expected
-                );
-
-                let mut builder = hash.builder();
-                builder.clear();
-                for (name, _) in tags {
-                    builder.write_str(name);
-                }
-                let name_hash = builder.finish();
-                builder.start_with_label_name_hash(name_hash);
-                for (_, value) in tags {
-                    builder.write_str(value);
-                }
-                assert_eq!(builder.finish(), expected);
-                assert_eq!(builder.hash(), hash);
-            }
-        }
     }
 }

@@ -54,7 +54,6 @@ log-store = { workspace = true, features = ["testing"] }
 mito2 = { workspace = true, features = ["test"] }
 partition = { workspace = true }
 rstest = { workspace = true }
-twox-hash.workspace = true
 
 [[bench]]
 name = "bench_tsid_generator"

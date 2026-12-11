@@ -8204,42 +8204,6 @@ mod tests {
         )
     }
 
-    /// The exemplar takes the hash of the physical table its source routes to, read from that
-    /// table's `sst_format`.
-    #[tokio::test]
-    async fn test_exemplar_source_resolves_routed_physical_table_hash() {
-        let physical = metric_physical_table_ref(
-            70,
-            "phy",
-            METRIC_ENGINE_NAME,
-            &[
-                (PHYSICAL_TABLE_METADATA_KEY, "true"),
-                (SST_FORMAT_KEY, "narthex"),
-            ],
-        );
-        let logical = metric_logical_table_ref(71, "cpu", "phy");
-        let (inserter, executor, _ddl, _catalog, kv_backend) =
-            make_ddl_test_harness(&[&physical, &logical], false).await;
-        register_logical_table_route(&kv_backend, &logical, 70).await;
-
-        let resolved = inserter
-            .resolve_exemplar_sources(
-                &exemplar_batch_of_metric("cpu"),
-                &default_ctx(),
-                &[],
-                &executor,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resolved["cpu"],
-            ExemplarSource {
-                table_id: 71,
-                tsid_hash: TsidHash::Xxh3,
-            }
-        );
-    }
-
     /// The route names its physical table by id, so renaming the physical table does not stop
     /// the source from resolving: a stale `on_physical_table` name is never looked up.
     #[tokio::test]

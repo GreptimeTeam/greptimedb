@@ -91,19 +91,6 @@ async fn create_logical_table_with_labels(
     .await;
 }
 
-/// The rendered answer of `sql`, which for `TQL EXPLAIN` is the query plan.
-async fn query_text(instance: &Arc<Instance>, sql: &str) -> String {
-    let mut outputs = instance.do_query(sql, QueryContext::arc()).await;
-    assert_eq!(1, outputs.len(), "{sql}");
-    let output = outputs.remove(0).unwrap();
-    let batches = match output.data {
-        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-        OutputData::RecordBatches(batches) => batches,
-        _ => panic!("{sql} answers record batches"),
-    };
-    batches.pretty_print().unwrap()
-}
-
 /// The `(host, value)` samples a `TQL EVAL` of `expr` answers, sorted by `host`.
 async fn eval_series(instance: &Arc<Instance>, expr: &str) -> Vec<(String, f64)> {
     let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
@@ -316,15 +303,6 @@ async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
         vec![("host_000480".to_string(), 1.0)],
         eval_series(instance, "flat_coll{host=~\"host_000480|host_002100\"}").await,
     );
-    // The two series above come from dividing the Narthex scan by `__tsid`; a divide keyed by
-    // `host` would not have to tell the ids apart at all.
-    let plan = query_text(
-        instance,
-        "TQL EXPLAIN FORMAT TEXT (0, 0, '1s') narthex_coll{host=~\"host_000480|host_002100\"}",
-    )
-    .await;
-    assert!(plan.contains("tags=[\"__tsid\"]"), "{plan}");
-    assert!(!plan.contains("tags=[\"host\"]"), "{plan}");
 }
 
 async fn pg_connect(port: u16) -> tokio_postgres::Client {

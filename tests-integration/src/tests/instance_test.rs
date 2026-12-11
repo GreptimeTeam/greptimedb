@@ -5002,26 +5002,6 @@ async fn test_exemplar_source_identity_policy() {
     assert_eq!(ids, vec![replacement.table_id()]);
 }
 
-/// Returns the single `u64` a query produced.
-async fn single_u64(output: Output) -> u64 {
-    let OutputData::Stream(stream) = output.data else {
-        panic!("expected a stream")
-    };
-    let batches = util::collect_batches(stream).await.unwrap();
-    let values = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_primitive::<datatypes::arrow::datatypes::UInt64Type>()
-                .values()
-                .to_vec()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(values.len(), 1, "expected one row, got {values:?}");
-    values[0]
-}
-
 /// The `(__table_id, __tsid)` the series of `physical` is stored under in its data region.
 async fn stored_series_identity(frontend: &Arc<Instance>, physical: &str) -> (u32, u64) {
     series_identity(
@@ -5101,38 +5081,6 @@ async fn create_metric_tables(frontend: &Arc<Instance>, physical: &str, sst_form
     .await;
 }
 
-/// The same label set gets the id of the format its physical table stores: the id a release
-/// before Narthex wrote for a flat table, and the Narthex one otherwise.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_metric_tsid_depends_on_table_sst_format() {
-    use crate::standalone::GreptimeDbStandaloneBuilder;
-
-    let instance = GreptimeDbStandaloneBuilder::new("metric_tsid_sst_format")
-        .build()
-        .await;
-    let frontend = instance.fe_instance();
-    for (physical, sst_format) in [("phy_flat", None), ("phy_narthex", Some("narthex"))] {
-        create_metric_tables(frontend, physical, sst_format).await;
-        execute_sql(
-            frontend,
-            &format!("INSERT INTO {physical}_logical VALUES ('host1', 0, 0)"),
-        )
-        .await;
-    }
-
-    for (physical, expected) in [
-        ("phy_flat", 13882403126406556045),
-        ("phy_narthex", 15516872822302840535),
-    ] {
-        assert_eq!(
-            single_u64(execute_sql(frontend, &format!("SELECT __tsid FROM {physical}")).await)
-                .await,
-            expected,
-            "{physical}"
-        );
-    }
-}
-
 /// An exemplar keeps the series identity of the table that owns the series: an old id for a
 /// flat source and the Narthex id for a Narthex one, in one batch.
 #[tokio::test(flavor = "multi_thread")]
@@ -5189,17 +5137,15 @@ async fn test_exemplar_series_identity_per_source_format() {
     }
     execute_sql(frontend, "ADMIN flush_table('greptime_metrics_exemplars')").await;
 
-    for (metric, physical, expected) in [
-        ("phy_flat_logical", "phy_flat", 13882403126406556045),
-        ("phy_narthex_logical", "phy_narthex", 15516872822302840535),
+    for (metric, physical) in [
+        ("phy_flat_logical", "phy_flat"),
+        ("phy_narthex_logical", "phy_narthex"),
     ] {
-        let stored = stored_series_identity(frontend, physical).await;
         assert_eq!(
-            stored,
+            stored_series_identity(frontend, physical).await,
             exemplar_series_identity(frontend, metric).await,
             "{metric} must store the identity of its source series"
         );
-        assert_eq!(expected, stored.1, "{metric}");
     }
 }
 

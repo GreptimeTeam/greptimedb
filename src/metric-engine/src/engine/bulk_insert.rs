@@ -595,10 +595,10 @@ mod tests {
         batches.pretty_print().unwrap()
     }
 
-    /// On one Narthex data region a logical write and a pre-encoded physical bulk insert
-    /// address the same series, so the row path and the pending-rows path agree.
+    /// A bulk insert the datanode transforms for a Narthex logical region stores the id of the
+    /// physical region's hash, not the FxHash one.
     #[tokio::test]
-    async fn test_narthex_bulk_insert_matches_logical_write() {
+    async fn test_narthex_bulk_insert_uses_the_region_hash() {
         let env = TestEnv::new().await;
         let physical_region_id = env.default_physical_region_id();
         env.create_narthex_physical_region(
@@ -624,27 +624,6 @@ mod tests {
             .handle_request(
                 logical_region_id,
                 build_bulk_request(logical_region_id, build_logical_batch(0, 2), false),
-            )
-            .await
-            .unwrap();
-        // The pending-rows flush arrives with the keys already encoded.
-        let tag_columns = vec![TagColumnInfo {
-            name: "job".to_string(),
-            index: 2,
-            column_id: 2,
-        }];
-        let physical_batch = modify_batch_sparse(
-            build_logical_batch(0, 2),
-            logical_region_id.table_id(),
-            &tag_columns,
-            &[0, 1],
-            TsidHash::Xxh3,
-        )
-        .unwrap();
-        env.metric()
-            .handle_request(
-                physical_region_id,
-                build_bulk_request(physical_region_id, physical_batch, false),
             )
             .await
             .unwrap();

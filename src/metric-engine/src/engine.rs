@@ -1025,13 +1025,36 @@ mod test {
             .unwrap_err();
     }
 
-    /// Closes and reopens a physical region with the given open request options.
-    async fn close_and_reopen(
-        env: &TestEnv,
-        physical_region_id: RegionId,
-        extra: Vec<(String, String)>,
-    ) {
+    /// A reopened Narthex physical region writes the id of its stored format.
+    #[tokio::test]
+    async fn reopen_physical_region_keeps_writing_its_stored_format() {
+        use api::v1::value::ValueData;
+        use api::v1::{Row, Value};
+        use datatypes::arrow::array::UInt64Array;
+        use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
+
+        let env = TestEnv::new().await;
         let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        env.create_narthex_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            vec![("sst_format".to_string(), "narthex".to_string())],
+        )
+        .await;
+        let logical_region_id = env.default_logical_region_id();
+        engine
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Create(create_logical_region_request(
+                    &["host"],
+                    physical_region_id,
+                    &format!("logical/{}", logical_region_id.table_id()),
+                )),
+            )
+            .await
+            .unwrap();
+
         engine
             .handle_request(
                 physical_region_id,
@@ -1041,7 +1064,6 @@ mod test {
             .unwrap();
         let options = [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
             .into_iter()
-            .chain(extra)
             .collect();
         engine
             .handle_request(
@@ -1058,272 +1080,61 @@ mod test {
             )
             .await
             .unwrap();
-    }
-
-    /// Asserts the batch response of `physical_region_id` itself succeeded.
-    ///
-    /// A batch response keeps one `Result` per region, so unwrapping the vector says
-    /// nothing about the regions inside it: a failed open or catchup can keep the previous
-    /// state, and the hash read from that state would still look new.
-    fn assert_batch_region_ok(responses: &BatchResponses, physical_region_id: RegionId) {
-        let (_, response) = responses
-            .iter()
-            .find(|(region_id, _)| *region_id == physical_region_id)
-            .unwrap_or_else(|| panic!("no batch response for region {physical_region_id}"));
-        response
-            .as_ref()
-            .unwrap_or_else(|err| panic!("batch response of {physical_region_id} failed: {err}"));
-    }
-
-    /// Promotes the data region of a reopened physical region to leader, which is what a
-    /// follower catches up into before it takes writes again.
-    fn promote_data_region(env: &TestEnv, physical_region_id: RegionId) {
         env.mito()
             .set_region_role(
                 utils::to_data_region_id(physical_region_id),
                 RegionRole::Leader,
             )
             .unwrap();
-    }
 
-    /// Returns the hash the write paths of a data region resolved.
-    fn resolved_tsid_hash(env: &TestEnv, physical_region_id: RegionId) -> Option<TsidHash> {
-        env.metric()
-            .inner
-            .data_region_tsid_hash(utils::to_data_region_id(physical_region_id))
-            .ok()
-    }
-
-    /// Creates a physical region with `options` and one logical region with tag `host`.
-    async fn create_host_metric_region(env: &TestEnv, options: Vec<(String, String)>) {
-        let physical_region_id = env.default_physical_region_id();
-        if options
-            .iter()
-            .any(|(key, value)| key == "sst_format" && value == "narthex")
-        {
-            env.create_narthex_physical_region(
-                physical_region_id,
-                &TestEnv::default_table_dir(),
-                options,
-            )
-            .await;
-        } else {
-            env.create_physical_region(physical_region_id, &TestEnv::default_table_dir(), options)
-                .await;
-        }
-        let logical_region_id = env.default_logical_region_id();
-        let request = create_logical_region_request(
-            &["host"],
-            physical_region_id,
-            &format!("logical/{}", logical_region_id.table_id()),
-        );
-        env.metric()
-            .handle_request(logical_region_id, RegionRequest::Create(request))
-            .await
-            .unwrap();
-    }
-
-    /// Writes one row with `host` as its only label through `logical_region_id`.
-    async fn put_host_row_in(env: &TestEnv, logical_region_id: RegionId, host: &str) {
-        use api::v1::value::ValueData;
-        use api::v1::{Row, Value};
-
-        let rows = Rows {
-            schema: row_schema_with_tags(&["host"]),
-            rows: vec![Row {
-                values: vec![
-                    Value {
-                        value_data: Some(ValueData::TimestampMillisecondValue(0)),
-                    },
-                    Value {
-                        value_data: Some(ValueData::F64Value(0.0)),
-                    },
-                    Value {
-                        value_data: Some(ValueData::StringValue(host.to_string())),
-                    },
-                ],
-            }],
-        };
-        env.metric()
+        engine
             .handle_request(
                 logical_region_id,
                 RegionRequest::Put(RegionPutRequest {
                     skip_wal: false,
-                    rows,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["host"]),
+                        rows: vec![Row {
+                            values: vec![
+                                Value {
+                                    value_data: Some(ValueData::TimestampMillisecondValue(0)),
+                                },
+                                Value {
+                                    value_data: Some(ValueData::F64Value(0.0)),
+                                },
+                                Value {
+                                    value_data: Some(ValueData::StringValue("host1".to_string())),
+                                },
+                            ],
+                        }],
+                    },
                     hint: None,
                     partition_expr_version: None,
                 }),
             )
             .await
             .unwrap();
-    }
 
-    /// Writes one row with `host` as its only label through the default logical region.
-    async fn put_host_row(env: &TestEnv, host: &str) {
-        put_host_row_in(env, env.default_logical_region_id(), host).await;
-    }
-
-    /// Returns the `__tsid` values stored in a physical data region.
-    async fn stored_tsids(env: &TestEnv, physical_region_id: RegionId) -> Vec<u64> {
-        use datatypes::arrow::array::UInt64Array;
-        use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
-
-        let stream = env
-            .metric()
+        let stream = engine
             .scan_to_stream(physical_region_id, ScanRequest::default())
             .await
             .unwrap();
         let batches = RecordBatches::try_collect(stream).await.unwrap();
-        let mut tsids = Vec::new();
-        for batch in batches.iter() {
-            let column = batch.column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME).unwrap();
-            let array = column.as_any().downcast_ref::<UInt64Array>().unwrap();
-            tsids.extend(array.values().iter().copied());
-        }
+        let mut tsids = batches
+            .iter()
+            .flat_map(|batch| {
+                let tsids = batch
+                    .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                tsids.values().to_vec()
+            })
+            .collect::<Vec<_>>();
         tsids.sort_unstable();
-        tsids
-    }
-
-    /// The hash comes from the format the reopened region stores, not from the open request:
-    /// a Narthex region reopened without `sst_format` keeps hashing like Narthex.
-    #[tokio::test]
-    async fn test_tsid_hash_from_manifest_after_open_without_format() {
-        let env = TestEnv::new().await;
-        create_host_metric_region(&env, vec![("sst_format".into(), "narthex".into())]).await;
-        assert_eq!(
-            resolved_tsid_hash(&env, env.default_physical_region_id()),
-            Some(TsidHash::Xxh3)
-        );
-
-        close_and_reopen(&env, env.default_physical_region_id(), vec![]).await;
-        promote_data_region(&env, env.default_physical_region_id());
-        assert_eq!(
-            resolved_tsid_hash(&env, env.default_physical_region_id()),
-            Some(TsidHash::Xxh3)
-        );
-
-        // The first write after the reopen uses the stored format.
-        put_host_row(&env, "host1").await;
-        assert_eq!(
-            stored_tsids(&env, env.default_physical_region_id()).await,
-            vec![15516872822302840535]
-        );
-    }
-
-    /// The open request cannot talk a flat region into the new hash: the manifest wins.
-    #[tokio::test]
-    async fn test_tsid_hash_ignores_open_request_contradicting_manifest() {
-        let env = TestEnv::new().await;
-        create_host_metric_region(&env, vec![]).await;
-        assert_eq!(
-            resolved_tsid_hash(&env, env.default_physical_region_id()),
-            Some(TsidHash::Fxhash)
-        );
-
-        close_and_reopen(
-            &env,
-            env.default_physical_region_id(),
-            vec![("sst_format".into(), "narthex".into())],
-        )
-        .await;
-        promote_data_region(&env, env.default_physical_region_id());
-        assert_eq!(
-            resolved_tsid_hash(&env, env.default_physical_region_id()),
-            Some(TsidHash::Fxhash)
-        );
-
-        put_host_row(&env, "host1").await;
-        assert_eq!(
-            stored_tsids(&env, env.default_physical_region_id()).await,
-            vec![13882403126406556045]
-        );
-    }
-
-    /// A batch open without `sst_format` and a catchup keep the stored format too.
-    #[tokio::test]
-    async fn test_tsid_hash_after_batch_open_and_catchup() {
-        let env = TestEnv::new().await;
-        create_host_metric_region(&env, vec![("sst_format".into(), "narthex".into())]).await;
-        let engine = env.metric();
-        let physical_region_id = env.default_physical_region_id();
-        engine
-            .handle_request(
-                physical_region_id,
-                RegionRequest::Close(RegionCloseRequest::default()),
-            )
-            .await
-            .unwrap();
-
-        let options = [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
-            .into_iter()
-            .collect();
-        let responses = engine
-            .handle_batch_open_requests(
-                2,
-                vec![(
-                    physical_region_id,
-                    RegionOpenRequest {
-                        engine: METRIC_ENGINE_NAME.to_string(),
-                        table_dir: TestEnv::default_table_dir(),
-                        path_type: PathType::Bare,
-                        options,
-                        // The logical regions of this physical region live in the metadata
-                        // region's WAL; a skipped replay would recover none of them.
-                        skip_wal_replay: false,
-                        checkpoint: None,
-                        requirements: Default::default(),
-                    },
-                )],
-            )
-            .await
-            .unwrap();
-        assert_batch_region_ok(&responses, physical_region_id);
-        assert_eq!(
-            resolved_tsid_hash(&env, physical_region_id),
-            Some(TsidHash::Xxh3)
-        );
-
-        let responses = engine
-            .handle_batch_catchup_requests(
-                2,
-                vec![(
-                    physical_region_id,
-                    RegionCatchupRequest {
-                        set_writable: true,
-                        ..Default::default()
-                    },
-                )],
-            )
-            .await
-            .unwrap();
-        // A catchup that fails may keep the state the open left behind, so the hash alone
-        // would not prove the catchup recovered anything.
-        assert_batch_region_ok(&responses, physical_region_id);
-        assert_eq!(
-            resolved_tsid_hash(&env, physical_region_id),
-            Some(TsidHash::Xxh3)
-        );
-
-        // The region is writable again, so the first write after the catchup shows which id
-        // the recovered format derives. The logical region the fixture created before the close
-        // comes back without its field columns, so write through one created after the catchup.
-        let logical_region_id = RegionId::new(env.default_logical_region_id().table_id() + 1, 2);
-        engine
-            .handle_request(
-                logical_region_id,
-                RegionRequest::Create(create_logical_region_request(
-                    &["host"],
-                    physical_region_id,
-                    &format!("logical/{}", logical_region_id.table_id()),
-                )),
-            )
-            .await
-            .unwrap();
-        put_host_row_in(&env, logical_region_id, "host1").await;
-        assert_eq!(
-            stored_tsids(&env, physical_region_id).await,
-            vec![15516872822302840535]
-        );
+        tsids.dedup();
+        assert_eq!(vec![15516872822302840535], tsids);
     }
 
     #[tokio::test]

@@ -8757,7 +8757,6 @@ dependencies = [
  "store-api",
  "tokio",
  "tracing",
- "twox-hash",
 ]
 
 [[package]]
