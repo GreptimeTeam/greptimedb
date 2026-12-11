@@ -34,6 +34,7 @@ pub mod scan_region;
 pub mod scan_util;
 pub(crate) mod seq_scan;
 pub mod series_scan;
+pub(crate) mod shard_cursor;
 pub mod stream;
 pub(crate) mod unordered_scan;
 

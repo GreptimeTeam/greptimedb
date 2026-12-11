@@ -78,6 +78,14 @@ mod row_selector_test;
 #[cfg(test)]
 mod scan_corrupt;
 #[cfg(test)]
+mod scan_slice_bounds_test;
+#[cfg(test)]
+mod scan_slice_cache_test;
+#[cfg(test)]
+mod scan_slice_fail_closed_test;
+#[cfg(test)]
+mod scan_slice_test;
+#[cfg(test)]
 mod scan_test;
 #[cfg(test)]
 mod sequence_test;
