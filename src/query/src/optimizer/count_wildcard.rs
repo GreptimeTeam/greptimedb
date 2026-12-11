@@ -306,7 +306,7 @@ mod test {
                 .build()
                 .unwrap();
 
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
         assert_eq!(
             time_index,
             Some(Column::new(Some(table_ref), "greptime_timestamp"))
@@ -333,7 +333,7 @@ mod test {
                 .build()
                 .unwrap();
 
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
         assert_eq!(
             time_index,
             Some(Column::new(Some(table_ref), "greptime_timestamp"))
@@ -364,7 +364,7 @@ mod test {
                 .build()
                 .unwrap();
 
-        let time_index = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
+        let (time_index, _) = CountWildcardToTimeIndexRule::try_find_time_index_col(&plan);
         assert_eq!(
             time_index,
             Some(Column::new(Some(table_ref), "greptime_timestamp"))
