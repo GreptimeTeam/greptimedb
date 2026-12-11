@@ -614,7 +614,7 @@ impl DirtyTimeWindows {
         task_ctx: Option<&BatchingTask>,
     ) -> Result<Option<FilterExprInfo>, Error> {
         ensure!(
-            window_size > chrono::Duration::zero(),
+            window_size.num_seconds() > 0,
             UnexpectedSnafu {
                 reason: "window_size is zero, can't generate filter exprs",
             }
@@ -693,13 +693,11 @@ impl DirtyTimeWindows {
                 // too large a window, split it
                 // split at window_size * times
                 let surplus = max_time_range - cur_time_range;
-                if surplus <= window_size {
+                if surplus.num_seconds() < window_size.num_seconds() {
                     // Skip splitting if surplus is smaller than window_size
                     break;
                 }
-                // Both are positive here.
-                let times =
-                    surplus.to_std().unwrap().as_nanos() / window_size.to_std().unwrap().as_nanos();
+                let times = surplus.num_seconds() / window_size.num_seconds();
 
                 let split_offset = window_size * times as i32;
                 let split_at = start
@@ -730,7 +728,7 @@ impl DirtyTimeWindows {
                     acc + window_size
                 }
             })
-            .as_seconds_f64();
+            .num_seconds() as f64;
         METRIC_FLOW_BATCHING_ENGINE_QUERY_WINDOW_SIZE
             .with_label_values(&[flow_id.to_string().as_str()])
             .observe(full_time_range);
@@ -748,7 +746,7 @@ impl DirtyTimeWindows {
 
         METRIC_FLOW_BATCHING_ENGINE_STALLED_WINDOW_SIZE
             .with_label_values(&[flow_id.to_string().as_str()])
-            .observe(stalled_time_range.as_seconds_f64());
+            .observe(stalled_time_range.num_seconds() as f64);
 
         let std_window_size = window_size.to_std().map_err(|e| {
             InternalSnafu {
@@ -1229,30 +1227,22 @@ mod test {
     }
 
     #[test]
-    fn test_sub_second_window_splits_by_window_size() {
-        let window_size = chrono::Duration::milliseconds(500);
+    fn test_one_window_budget_takes_prefix_of_wider_range() {
+        // A failed query retries with a budget of one window.
+        let window_size = chrono::Duration::seconds(5);
         let mut dirty = DirtyTimeWindows::default();
-        dirty.add_window(
-            Timestamp::new_millisecond(0),
-            Some(Timestamp::new_millisecond(3000)),
-        );
+        dirty.add_window(Timestamp::new_second(0), Some(Timestamp::new_second(15)));
 
         let filter = dirty
-            .gen_filter_exprs("ts", None, window_size, 2, 0, None)
+            .gen_filter_exprs("ts", None, window_size, 1, 0, None)
             .unwrap()
             .unwrap();
         assert_eq!(
-            vec![(
-                Timestamp::new_millisecond(0),
-                Timestamp::new_millisecond(1000)
-            )],
+            vec![(Timestamp::new_second(0), Timestamp::new_second(5))],
             filter.time_ranges
         );
         assert_eq!(
-            BTreeMap::from([(
-                Timestamp::new_millisecond(1000),
-                Some(Timestamp::new_millisecond(3000))
-            )]),
+            BTreeMap::from([(Timestamp::new_second(5), Some(Timestamp::new_second(15)))]),
             dirty.windows
         );
     }
