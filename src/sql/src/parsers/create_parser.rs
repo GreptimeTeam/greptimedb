@@ -720,7 +720,7 @@ impl<'a> ParserContext<'a> {
                 time_index_opt_idx = Some(index);
 
                 let constraint = TableConstraint::TimeIndex {
-                    column: Ident::new(column.name().value.clone()),
+                    column: column.name().clone(),
                 };
                 constraints.push(constraint);
             }
@@ -1353,7 +1353,7 @@ fn validate_time_index(columns: &[Column], constraints: &[TableConstraint]) -> R
             TableConstraint::TimeIndex { column } => Some(column),
             _ => None,
         })
-        .unique()
+        .unique_by(|column| &column.value)
         .collect();
 
     ensure!(!time_index_constraints.is_empty(), MissingTimeIndexSnafu);
