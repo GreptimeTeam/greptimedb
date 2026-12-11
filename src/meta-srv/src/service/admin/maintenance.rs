@@ -18,7 +18,6 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use common_telemetry::{info, warn};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
@@ -34,7 +33,6 @@ use crate::service::admin::util::{self, ErrorHandler, to_json_response, to_not_f
 
 #[derive(Clone)]
 pub struct MaintenanceHandler {
-    pub manager: RuntimeSwitchManagerRef,
     pub metasrv: Arc<Metasrv>,
 }
 
@@ -89,7 +87,8 @@ impl TryFrom<MaintenanceResponse> for String {
 impl MaintenanceHandler {
     pub(crate) async fn get_maintenance(&self) -> crate::Result<MaintenanceResponse> {
         let enabled = self
-            .manager
+            .metasrv
+            .runtime_switch_manager()
             .maintenance_mode()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -98,7 +97,8 @@ impl MaintenanceHandler {
 
     pub(crate) async fn set_maintenance(&self) -> crate::Result<MaintenanceResponse> {
         util::ensure_leader(&self.metasrv)?;
-        self.manager
+        self.metasrv
+            .runtime_switch_manager()
             .set_maintenance_mode()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -109,7 +109,8 @@ impl MaintenanceHandler {
 
     pub(crate) async fn unset_maintenance(&self) -> crate::Result<MaintenanceResponse> {
         util::ensure_leader(&self.metasrv)?;
-        self.manager
+        self.metasrv
+            .runtime_switch_manager()
             .unset_maintenance_mode()
             .await
             .context(RuntimeSwitchManagerSnafu)?;

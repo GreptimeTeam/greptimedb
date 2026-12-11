@@ -82,7 +82,6 @@ pub fn make_admin_service(metasrv: Arc<Metasrv>) -> Admin {
             "/maintenance/disable",
         ],
         maintenance::MaintenanceHandler {
-            manager: metasrv.runtime_switch_manager().clone(),
             metasrv: metasrv.clone(),
         },
     );
@@ -93,7 +92,6 @@ pub fn make_admin_service(metasrv: Arc<Metasrv>) -> Admin {
             "/procedure-manager/status",
         ],
         procedure::ProcedureManagerHandler {
-            manager: metasrv.runtime_switch_manager().clone(),
             metasrv: metasrv.clone(),
         },
     );
@@ -278,20 +276,15 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
         election: metasrv.election().cloned(),
     };
     let maintenance_handler = MaintenanceHandler {
-        manager: metasrv.runtime_switch_manager().clone(),
         metasrv: metasrv.clone(),
     };
     let procedure_handler = ProcedureManagerHandler {
-        manager: metasrv.runtime_switch_manager().clone(),
         metasrv: metasrv.clone(),
     };
     let recovery_handler = RecoveryHandler {
-        manager: metasrv.runtime_switch_manager().clone(),
         metasrv: metasrv.clone(),
     };
     let table_id_allocator_handler = TableIdAllocatorHandler {
-        table_id_allocator: metasrv.table_id_allocator().clone(),
-        runtime_switch_manager: metasrv.runtime_switch_manager().clone(),
         metasrv: metasrv.clone(),
     };
 

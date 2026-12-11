@@ -486,7 +486,10 @@ mod tests {
         let app = admin_axum_router(metasrv.clone());
         for (uri, body) in [
             ("/admin/maintenance/enable", ""),
+            ("/admin/maintenance/disable", ""),
             ("/admin/procedure-manager/pause", ""),
+            ("/admin/procedure-manager/resume", ""),
+            ("/admin/recovery/enable", ""),
             ("/admin/recovery/disable", ""),
             (
                 "/admin/sequence/table/set-next-id",

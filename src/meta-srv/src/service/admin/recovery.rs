@@ -17,7 +17,6 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use serde::{Deserialize, Serialize};
 
 use crate::metasrv::Metasrv;
@@ -25,7 +24,6 @@ use crate::service::admin::util::{self, ErrorHandler};
 
 #[derive(Clone)]
 pub(crate) struct RecoveryHandler {
-    pub(crate) manager: RuntimeSwitchManagerRef,
     pub(crate) metasrv: Arc<Metasrv>,
 }
 
@@ -38,7 +36,8 @@ pub(crate) struct RecoveryResponse {
 #[axum_macros::debug_handler]
 pub(crate) async fn status(State(handler): State<RecoveryHandler>) -> Response {
     handler
-        .manager
+        .metasrv
+        .runtime_switch_manager()
         .recovery_mode()
         .await
         .map(|enabled| Json(RecoveryResponse { enabled }))
@@ -53,7 +52,8 @@ pub(crate) async fn set(State(handler): State<RecoveryHandler>) -> Response {
         return ErrorHandler::new(e).into_response();
     }
     handler
-        .manager
+        .metasrv
+        .runtime_switch_manager()
         .set_recovery_mode()
         .await
         .map(|_| Json(RecoveryResponse { enabled: true }))
@@ -68,7 +68,8 @@ pub(crate) async fn unset(State(handler): State<RecoveryHandler>) -> Response {
         return ErrorHandler::new(e).into_response();
     }
     handler
-        .manager
+        .metasrv
+        .runtime_switch_manager()
         .unset_recovery_mode()
         .await
         .map(|_| Json(RecoveryResponse { enabled: false }))

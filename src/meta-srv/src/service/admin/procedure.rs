@@ -18,7 +18,6 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use common_meta::rpc::procedure;
 use common_procedure::ProcedureId;
 use common_telemetry::info;
@@ -35,7 +34,6 @@ use crate::service::admin::util::{ErrorHandler, to_json_response, to_not_found_r
 
 #[derive(Clone)]
 pub struct ProcedureManagerHandler {
-    pub manager: RuntimeSwitchManagerRef,
     pub metasrv: Arc<Metasrv>,
 }
 
@@ -89,7 +87,8 @@ impl ProcedureManagerHandler {
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
         util::ensure_leader(&self.metasrv)?;
-        self.manager
+        self.metasrv
+            .runtime_switch_manager()
             .pasue_procedure()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -104,7 +103,8 @@ impl ProcedureManagerHandler {
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
         util::ensure_leader(&self.metasrv)?;
-        self.manager
+        self.metasrv
+            .runtime_switch_manager()
             .resume_procedure()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -119,7 +119,8 @@ impl ProcedureManagerHandler {
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
         let is_paused = self
-            .manager
+            .metasrv
+            .runtime_switch_manager()
             .is_procedure_paused()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
