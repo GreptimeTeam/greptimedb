@@ -4180,6 +4180,7 @@ mod tests {
     use common_meta::cache_invalidator::DummyCacheInvalidator;
     use common_meta::ddl::test_util::datanode_handler::NaiveDatanodeHandler;
     use common_meta::instruction::{CacheIdent, CreateFlow};
+    use common_meta::key::table_route::TableRouteValue;
     use common_meta::node_manager::{
         Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef,
     };
@@ -8213,7 +8214,7 @@ mod tests {
             METRIC_ENGINE_NAME,
             &[
                 (PHYSICAL_TABLE_METADATA_KEY, "true"),
-                (store_api::metric_engine_consts::SST_FORMAT_KEY, "narthex"),
+                (SST_FORMAT_KEY, "narthex"),
             ],
         );
         let logical = metric_logical_table_ref(71, "cpu", "phy");
@@ -8249,7 +8250,7 @@ mod tests {
             METRIC_ENGINE_NAME,
             &[
                 (PHYSICAL_TABLE_METADATA_KEY, "true"),
-                (store_api::metric_engine_consts::SST_FORMAT_KEY, "narthex"),
+                (SST_FORMAT_KEY, "narthex"),
             ],
         );
         let logical = metric_logical_table_ref(71, "cpu", "phy");
