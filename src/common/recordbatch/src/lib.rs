@@ -751,8 +751,16 @@ impl QueryMemoryTrackerBuilder {
 
     /// Sets aside `percent` of a nonzero limit for [`QueryMemoryTracker::try_reserve_optional`];
     /// required reservations get the rest. Without a limit, both are unlimited.
+    ///
+    /// # Panics
+    /// Panics if `percent` is 100 or more, which would leave required reservations a
+    /// zero limit, and zero means unlimited.
     pub fn optional_percent(mut self, percent: usize) -> Self {
-        self.optional_percent = percent.min(100);
+        assert!(
+            percent < 100,
+            "optional share must leave room for required work"
+        );
+        self.optional_percent = percent;
         self
     }
 
