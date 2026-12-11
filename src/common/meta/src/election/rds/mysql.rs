@@ -270,6 +270,11 @@ impl ElectionMysqlClient {
         )
     }
 
+    /// Discards the cached connection. The next operation acquires a replacement.
+    fn reset_client(&mut self) {
+        self.current = None;
+    }
+
     async fn ensure_table_exists(&mut self) -> Result<()> {
         let create_table_sql = self.create_table_sql();
         let query = template_query(&create_table_sql);
@@ -695,6 +700,7 @@ impl Election for MySqlElection {
             }
             info!("Step down without lock successfully, due to reset campaign");
         }
+        self.client.lock().await.reset_client();
     }
 
     async fn leader(&self) -> Result<Self::Leader> {
@@ -1763,17 +1769,17 @@ mod tests {
             meta_lease_ttl,
             sql_set: ElectionSqlFactory::new(table_name).build(),
         };
-        leader_mysql_election
-            .is_leader
-            .store(true, Ordering::Relaxed);
-        let id = connection_id(&mut *leader_mysql_election.client.lock().await).await;
-        leader_mysql_election.reset_campaign().await;
-        assert!(!leader_mysql_election.is_leader());
-        // A late campaign reset must not close another caller's healthy session.
-        assert_eq!(
-            connection_id(&mut *leader_mysql_election.client.lock().await).await,
-            id
-        );
+        for is_leader in [true, false] {
+            leader_mysql_election
+                .is_leader
+                .store(is_leader, Ordering::Relaxed);
+            let id = connection_id(&mut *leader_mysql_election.client.lock().await).await;
+            leader_mysql_election.reset_campaign().await;
+            assert!(!leader_mysql_election.is_leader());
+            let mut client = leader_mysql_election.client.lock().await;
+            assert!(client.current.is_none());
+            assert_ne!(connection_id(&mut client).await, id);
+        }
         drop_table(&leader_mysql_election.client, table_name).await;
     }
 
