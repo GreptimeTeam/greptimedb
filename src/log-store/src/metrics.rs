@@ -145,6 +145,43 @@ lazy_static! {
     )
     .unwrap();
 
+    /// How long one conditional create of the object store logstore takes at
+    /// the object store, from issuing it to its result, client retries and the
+    /// read that settles a refused create included, sampled for every create
+    /// that returns. Unlike the seal-to-durable time above, it leaves out the
+    /// wait for an upload slot and the delay before a repeated attempt.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATE_SECONDS: Histogram = register_histogram!(
+        "greptime_logstore_object_store_wal_create_seconds",
+        "object store logstore seconds of one conditional create at the object store, excluding upload slot waits and the delays before a repeated attempt",
+        exponential_buckets(0.001, 2.0, 14).unwrap(),
+    )
+    .unwrap();
+
+    /// Number of conditional creates of the object store logstore that hold
+    /// an upload slot, a create waiting to repeat a failed attempt included.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_creates_in_flight",
+        "object store logstore conditional creates holding an upload slot",
+    )
+    .unwrap();
+
+    /// Number of sealed batches of the object store logstore not indexed yet.
+    /// Appends of a store stall when it nears its limit of sealed batches.
+    pub static ref METRIC_OBJECT_STORE_WAL_SEALED_BATCHES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_sealed_batches",
+        "object store logstore sealed batches not indexed yet",
+    )
+    .unwrap();
+
+    /// Bytes of the object store logstore in the `enqueued` mode that are not
+    /// durable and indexed yet, the open batch included. Appends of a store
+    /// stall once its backlog reaches `max_unpersisted_bytes`.
+    pub static ref METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_unpersisted_bytes",
+        "object store logstore bytes of the enqueued backlog not durable and indexed yet",
+    )
+    .unwrap();
+
     /// How long an append of the object store logstore waits for its
     /// acknowledgement in the `durable` mode, which is the write latency a
     /// caller sees.

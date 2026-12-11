@@ -15,6 +15,8 @@
 //! Object store access for WAL objects: a deterministic key layout and
 //! conditional creates that make a retry of the same object a no-op.
 
+use std::time::Instant;
+
 use async_stream::try_stream;
 use bytes::Bytes;
 use common_telemetry::warn;
@@ -30,6 +32,7 @@ use crate::error::{
     CorruptedWalObjectSnafu, InvalidWalObjectStoreSnafu, Result, WalObjectConflictSnafu,
     WalObjectStoreSnafu,
 };
+use crate::metrics::METRIC_OBJECT_STORE_WAL_CREATE_SECONDS;
 
 /// Width of the zero-padded object sequence in an object key, wide enough for
 /// [`u64::MAX`] so that lexicographic and numeric order agree.
@@ -148,8 +151,12 @@ impl ObjectStoreIo {
     /// Creates the object `object_seq` unless it already exists, see
     /// [`Self::put_path_if_absent`].
     pub(crate) async fn put_if_absent(&self, object_seq: u64, content: Bytes) -> Result<PutResult> {
-        self.put_path_if_absent(self.object_path(object_seq), content)
-            .await
+        let started = Instant::now();
+        let result = self
+            .put_path_if_absent(self.object_path(object_seq), content)
+            .await;
+        METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.observe(started.elapsed().as_secs_f64());
+        result
     }
 
     /// Creates `path` unless it already exists. A retry with the same content
