@@ -97,10 +97,9 @@ impl NarthexTsidGenerator {
 /// The variant is a property of the region the key is stored in, never of the write
 /// request: read it from the opened region's effective SST format, so that a series
 /// keeps the identity of the keys already on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TsidHash {
     /// FxHash, the algorithm of every storage format except Narthex.
-    #[default]
     Fxhash,
     /// XXH3-128 low 64 bits, the algorithm of Narthex.
     Xxh3,

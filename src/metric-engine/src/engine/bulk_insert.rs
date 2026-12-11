@@ -650,9 +650,9 @@ mod tests {
         tsids.sort_unstable();
         tsids.dedup();
         assert_eq!(tsids.len(), 1, "{tsids:?}");
-        assert_ne!(
+        assert_eq!(
             tsids[0],
-            TsidHash::Fxhash.tsid_from_sorted_tags([("job", "tag_0")].into_iter())
+            TsidHash::Xxh3.tsid_from_sorted_tags([("job", "tag_0")].into_iter())
         );
     }
 

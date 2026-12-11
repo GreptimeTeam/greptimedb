@@ -498,7 +498,7 @@ async fn batched_and_sql_writes_share_one_narthex_tsid() {
     };
     let response = app
         .oneshot(
-            Request::post("/v1/prometheus/write")
+            Request::post("/v1/prometheus/write?physical_table=phy_narthex")
                 .header("Content-Encoding", "snappy")
                 .header("Content-Type", "application/x-protobuf")
                 .body(Body::from(snappy_compress(&write.encode_to_vec()).unwrap()))

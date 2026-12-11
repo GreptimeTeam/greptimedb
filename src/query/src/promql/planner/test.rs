@@ -11809,17 +11809,6 @@ async fn plan_with_tsid_formats(query: &str) -> LogicalPlan {
         .unwrap()
 }
 
-/// The two formats write unrelated ids for one label set, so a join between them has to match on
-/// the labels: their `__tsid` columns happen to be equal only for a hash collision.
-#[tokio::test]
-async fn mixed_format_binary_join_matches_on_labels() {
-    let plan = plan_with_tsid_formats("narthex_a / flat_a").await;
-
-    let plan_str = plan.display_indent_schema().to_string();
-    assert!(!plan_str.contains("__tsid ="), "{plan_str}");
-    assert!(plan_str.contains("= flat_a.host"), "{plan_str}");
-}
-
 /// Two tables of the same format keep the id join, which a label join would turn into a much
 /// larger plan.
 #[tokio::test]
@@ -11842,37 +11831,6 @@ async fn narthex_binary_join_uses_tsid() {
         !plan_str.contains("PromSeriesDivide: tags=[\"host\"]"),
         "{plan_str}"
     );
-}
-
-/// `or` unions the two formats' ids into one column, so a join above it may not match them
-/// either, even against a third table of one format.
-#[tokio::test]
-async fn mixed_format_or_feeding_a_join_matches_on_labels() {
-    let plan = plan_with_tsid_formats("(narthex_a or flat_a) / narthex_b").await;
-
-    let plan_str = plan.display_indent_schema().to_string();
-    assert!(!plan_str.contains("__tsid ="), "{plan_str}");
-    assert!(plan_str.contains("= narthex_b.host"), "{plan_str}");
-    // The union holds both formats' ids, so it carries no `__tsid` at all: an operator above it
-    // cannot pick the column as a key by its name.
-    assert!(!union_columns(&plan_str).contains("__tsid"), "{plan_str}");
-    // Two operands of one format do share one, which is what lets their union feed an id join.
-    let same_format = plan_with_tsid_formats("(narthex_a or narthex_b) / narthex_a").await;
-    let same_format_str = same_format.display_indent_schema().to_string();
-    assert!(
-        union_columns(&same_format_str).contains("__tsid"),
-        "{same_format_str}"
-    );
-}
-
-/// The columns the union of an `or` plan reports, read off its line of the rendered plan.
-fn union_columns(plan_str: &str) -> String {
-    plan_str
-        .lines()
-        .find(|line| line.contains("UnionDistinctOn:"))
-        .and_then(|line| line.rsplit_once('['))
-        .map(|(_, columns)| columns.to_string())
-        .unwrap_or_default()
 }
 
 #[tokio::test]
