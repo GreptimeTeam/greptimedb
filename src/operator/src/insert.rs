@@ -8221,6 +8221,15 @@ mod tests {
         let (inserter, executor, _ddl, _catalog, kv_backend) =
             make_ddl_test_harness(&[&physical, &logical], false).await;
         register_logical_table_route(&kv_backend, &logical, 70).await;
+        // The source reads the physical table's `sst_format` from the metadata manager.
+        common_meta::key::TableMetadataManager::new(kv_backend.clone())
+            .create_table_metadata(
+                physical.table_info().as_ref().clone(),
+                TableRouteValue::physical(vec![]),
+                std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
 
         let resolved = inserter
             .resolve_exemplar_sources(
