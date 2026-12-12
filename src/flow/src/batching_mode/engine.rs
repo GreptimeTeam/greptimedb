@@ -24,6 +24,7 @@ use common_error::ext::BoxedError;
 use common_meta::ddl::create_flow::{
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_SEQUENCE_RANGE, FLOW_MAX_MEMORY_OPTION_KEY, FlowType,
+    NATIVE_PROMQL_OPTION_KEY,
 };
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::flow::FlowMetadataManagerRef;
@@ -52,7 +53,7 @@ use crate::batching_mode::frontend_client::FrontendClient;
 use crate::batching_mode::state::{DRAIN_ALL_WINDOWS, DirtyTimeWindows};
 use crate::batching_mode::task::{BatchingTask, TaskArgs};
 use crate::batching_mode::time_window::{TimeWindowExpr, find_time_window_expr};
-use crate::batching_mode::utils::sql_to_df_plan;
+use crate::batching_mode::utils::{METRIC_NAME_COLUMN, sql_to_df_plan_for_flow};
 use crate::engine::{FlowEngine, FlowStatProvider};
 use crate::error::{
     CreateFlowSnafu, DatafusionSnafu, ExternalSnafu, FlowAlreadyExistSnafu, FlowNotFoundSnafu,
@@ -701,7 +702,40 @@ impl BatchingEngine {
 
         let (tx, rx) = oneshot::channel();
 
-        let plan = sql_to_df_plan(query_ctx.clone(), self.query_engine.clone(), &sql, true).await?;
+        // The route this flow plans on is the one chosen when it was created, persisted in
+        // `flow_options`; a later session's query options cannot change what an existing flow
+        // writes. A flow created before that key existed is read from the sink it already has (the
+        // same `__name__` marker the write path uses), so an older native-shaped sink keeps
+        // planning the way it was created.
+        let pinned_native = match flow_options.get(NATIVE_PROMQL_OPTION_KEY) {
+            Some(value) => value.eq_ignore_ascii_case("true"),
+            None => self
+                .catalog_manager
+                .table(
+                    &sink_table_name[0],
+                    &sink_table_name[1],
+                    &sink_table_name[2],
+                    None,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|sink| {
+                    sink.schema()
+                        .column_schema_by_name(METRIC_NAME_COLUMN)
+                        .is_some()
+                }),
+        };
+        let mut flow_ctx = query_ctx.as_ref().clone();
+        flow_ctx.set_extension(
+            query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY,
+            if pinned_native { "true" } else { "false" },
+        );
+        let query_ctx = Arc::new(flow_ctx);
+
+        let plan =
+            sql_to_df_plan_for_flow(query_ctx.clone(), self.query_engine.clone(), &sql, true)
+                .await?;
 
         if is_tql {
             self.check_is_tql_table(&plan, &query_ctx).await?;
@@ -1133,6 +1167,7 @@ impl FlowEngine for BatchingEngine {
 
 #[cfg(test)]
 mod tests {
+    use crate::batching_mode::utils::sql_to_df_plan;
     use api::v1::flow::{DirtyWindowRequest, TimeRange};
     use catalog::RegisterTableRequest;
     use catalog::memory::{MemoryCatalogManager, new_memory_catalog_manager};

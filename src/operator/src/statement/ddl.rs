@@ -43,6 +43,7 @@ use common_meta::cache_invalidator::Context;
 use common_meta::ddl::create_flow::{
     DEFER_ON_MISSING_SOURCE_KEY, FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY, FlowType,
     INTERNAL_ALLOW_SINK_CREATE_KEY, INTERNAL_EVAL_OFFSET_KEY, INTERNAL_EVAL_SCHEDULE_KEY,
+    NATIVE_PROMQL_OPTION_KEY,
 };
 use common_meta::instruction::CacheIdent;
 #[cfg(feature = "enterprise")]
@@ -238,6 +239,7 @@ fn validate_and_normalize_flow_options(
             if matches!(
                 key.as_str(),
                 FlowType::FLOW_TYPE_KEY
+                    | NATIVE_PROMQL_OPTION_KEY
                     | INTERNAL_EVAL_OFFSET_KEY
                     | INTERNAL_EVAL_SCHEDULE_KEY
                     | INTERNAL_ALLOW_SINK_CREATE_KEY
@@ -1011,6 +1013,22 @@ impl StatementExecutor {
 
         expr.flow_options
             .insert(FlowType::FLOW_TYPE_KEY.to_string(), flow_type.to_string());
+
+        // The flow's route is the one chosen when it is created, and it is persisted with the
+        // flow: its plan and the sink table built from that plan outlive this session, so a
+        // later session's options must not be able to change what the flow writes. Resolution
+        // is the same one planning uses (request over session `SET` over the engine default).
+        let native_promql = query::promql::planner::native_promql_resolved(
+            &query_context,
+            self.query_engine
+                .engine_state()
+                .experimental_native_promql(),
+        )
+        .context(error::PlanStatementSnafu)?;
+        expr.flow_options.insert(
+            NATIVE_PROMQL_OPTION_KEY.to_string(),
+            native_promql.to_string(),
+        );
 
         let mut task = CreateFlowTask::try_from(PbCreateFlowTask {
             create_flow: Some(expr),

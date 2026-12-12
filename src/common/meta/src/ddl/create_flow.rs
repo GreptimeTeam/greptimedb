@@ -578,6 +578,14 @@ pub const INTERNAL_EVAL_SCHEDULE_KEY: &str = "__greptime_internal_eval_schedule"
 /// `FlowInfoValue.options`.
 pub const INTERNAL_ALLOW_SINK_CREATE_KEY: &str = "__greptime_internal_allow_sink_create";
 
+/// The route a flow was created with, persisted in `FlowInfoValue.options` under an internal key:
+/// the user never writes it, so `SHOW CREATE FLOW` does not echo it.
+///
+/// A flow's plan and the sink table built from it outlive the session that created them, so the
+/// route is resolved once at creation and recorded here: a later session's query options must not
+/// change what an existing flow writes, and its sink was created with the columns of this route.
+pub const NATIVE_PROMQL_OPTION_KEY: &str = "__greptime_internal_native_promql";
+
 const FLOW_SCHEDULED_TIME_MILLIS_EXTENSION_KEY: &str = "flow.scheduled_time_millis";
 
 fn without_scheduled_time_extension(mut query_context: QueryContext) -> QueryContext {
@@ -681,7 +689,8 @@ pub fn validate_flow_options(flow_task: &CreateFlowTask) -> Result<()> {
         match key.as_str() {
             DEFER_ON_MISSING_SOURCE_KEY
             | FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY
-            | FlowType::FLOW_TYPE_KEY => {}
+            | FlowType::FLOW_TYPE_KEY
+            | NATIVE_PROMQL_OPTION_KEY => {}
             // Enterprise-only flow option: the default build rejects it through
             // the unknown-option branch below.
             #[cfg(feature = "enterprise")]
@@ -1068,7 +1077,7 @@ impl From<&CreateFlowData> for (FlowInfoValue, Vec<(FlowPartitionId, FlowRouteVa
                     INTERNAL_EVAL_SCHEDULE_KEY
                         | INTERNAL_EVAL_OFFSET_KEY
                         | INTERNAL_ALLOW_SINK_CREATE_KEY
-                )
+                ) || k.as_str() == NATIVE_PROMQL_OPTION_KEY
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
