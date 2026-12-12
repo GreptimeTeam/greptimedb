@@ -39,7 +39,10 @@ pub mod create_database;
 pub mod create_flow;
 pub mod create_logical_tables;
 pub mod create_table;
-pub(crate) use create_table::{CreateRequestBuilder, build_template_from_raw_table_info};
+pub(crate) use create_table::{
+    CreateRequestBuilder, FIRST_COLUMN_ID, build_template_from_persisted_table_info,
+    build_template_from_raw_table_info,
+};
 pub mod create_view;
 pub mod drop_database;
 pub mod drop_flow;

@@ -176,8 +176,8 @@ GROUP BY target_type, target_json ORDER BY target_type, target_json;
 +-------------+---------------------------------------------+-------------+
 | target_type | target_json                                 | index_count |
 +-------------+---------------------------------------------+-------------+
-| column      | {"column":2}                                | 3           |
-| json_path   | {"json_path":{"column":1,"path":["value"]}} | 2           |
+| column      | {"column":3}                                | 3           |
+| json_path   | {"json_path":{"column":2,"path":["value"]}} | 2           |
 +-------------+---------------------------------------------+-------------+
 
 -- The DOUBLE hint matches old integer values and new fractional values.
@@ -341,8 +341,8 @@ GROUP BY target_type, target_json ORDER BY target_type, target_json;
 +-------------+---------------------------------------------+-------------+
 | target_type | target_json                                 | index_count |
 +-------------+---------------------------------------------+-------------+
-| column      | {"column":2}                                | 1           |
-| json_path   | {"json_path":{"column":1,"path":["value"]}} | 1           |
+| column      | {"column":3}                                | 1           |
+| json_path   | {"json_path":{"column":2,"path":["value"]}} | 1           |
 +-------------+---------------------------------------------+-------------+
 
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_inverted_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
@@ -560,7 +560,7 @@ GROUP BY target_type, target_json ORDER BY target_type, target_json;
 +-------------+--------------+-------------+
 | target_type | target_json  | index_count |
 +-------------+--------------+-------------+
-| column      | {"column":2} | 1           |
+| column      | {"column":3} | 1           |
 +-------------+--------------+-------------+
 
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_inverted_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
@@ -679,8 +679,8 @@ GROUP BY target_type, target_json ORDER BY target_type, target_json;
 +-------------+---------------------------------------------+-------------+
 | target_type | target_json                                 | index_count |
 +-------------+---------------------------------------------+-------------+
-| column      | {"column":2}                                | 2           |
-| json_path   | {"json_path":{"column":1,"path":["value"]}} | 1           |
+| column      | {"column":3}                                | 2           |
+| json_path   | {"json_path":{"column":2,"path":["value"]}} | 1           |
 +-------------+---------------------------------------------+-------------+
 
 -- Neither SST uses the disabled JSON index.

@@ -117,7 +117,7 @@ fn test_region_request_builder() {
                     comment: String::new(),
                     ..Default::default()
                 }),
-                column_id: 0,
+                column_id: 1,
             },
             RegionColumnDef {
                 column_def: Some(PbColumnDef {
@@ -129,7 +129,7 @@ fn test_region_request_builder() {
                     comment: String::new(),
                     ..Default::default()
                 }),
-                column_id: 1,
+                column_id: 2,
             },
             RegionColumnDef {
                 column_def: Some(PbColumnDef {
@@ -141,7 +141,7 @@ fn test_region_request_builder() {
                     comment: String::new(),
                     ..Default::default()
                 }),
-                column_id: 2,
+                column_id: 3,
             },
             RegionColumnDef {
                 column_def: Some(PbColumnDef {
@@ -153,10 +153,10 @@ fn test_region_request_builder() {
                     comment: String::new(),
                     ..Default::default()
                 }),
-                column_id: 3,
+                column_id: 4,
             },
         ],
-        primary_key: vec![2, 1],
+        primary_key: vec![3, 2],
         path: String::new(),
         options: HashMap::new(),
         partition: None,

@@ -14,9 +14,10 @@
 
 use std::assert_matches;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use api::region::RegionResponse;
+use api::v1::column_def::try_as_column_schema;
 use api::v1::meta::{Partition, Peer};
 use api::v1::region::{RegionRequest, region_request};
 use api::v1::{ColumnDataType, SemanticType};
@@ -27,8 +28,6 @@ use common_procedure_test::{
     MockContextProvider, execute_procedure_until, execute_procedure_until_done,
 };
 use common_wal::options::{KafkaWalOptions, WalOptions};
-use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::ColumnSchema;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
 use store_api::region_engine::RegionRole;
@@ -52,42 +51,41 @@ use crate::rpc::ddl::CreateTableTask;
 use crate::test_util::{MockDatanodeManager, new_ddl_context, new_ddl_context_with_kv_backend};
 
 fn create_request_handler(_peer: Peer, request: RegionRequest) -> Result<RegionResponse> {
+    create_request_handler_with(None, _peer, request)
+}
+
+type CreateRequestObserver = Box<dyn FnOnce(&api::v1::region::CreateRequest) + Send>;
+
+/// Handles a `Create` request like a real datanode: echoes the requested column ids back as
+/// column metadata, optionally forwarding the request to `on_request` first.
+fn create_request_handler_with(
+    on_request: Option<CreateRequestObserver>,
+    _peer: Peer,
+    request: RegionRequest,
+) -> Result<RegionResponse> {
     let _ = _peer;
-    if let region_request::Body::Create(_) = request.body.unwrap() {
+    if let region_request::Body::Create(create) = request.body.unwrap() {
+        if let Some(on_request) = on_request {
+            on_request(&create);
+        }
+        let column_metadatas = create
+            .column_defs
+            .into_iter()
+            .map(|def| {
+                let column_def = def.column_def.unwrap();
+                ColumnMetadata {
+                    column_schema: try_as_column_schema(&column_def).unwrap(),
+                    semantic_type: SemanticType::try_from(column_def.semantic_type).unwrap(),
+                    column_id: def.column_id,
+                }
+            })
+            .collect::<Vec<_>>();
+
         let mut response = RegionResponse::new(0);
 
         response.extensions.insert(
             TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
-            ColumnMetadata::encode_list(&[
-                ColumnMetadata {
-                    column_schema: ColumnSchema::new(
-                        "ts",
-                        ConcreteDataType::timestamp_millisecond_datatype(),
-                        false,
-                    ),
-                    semantic_type: SemanticType::Timestamp,
-                    column_id: 0,
-                },
-                ColumnMetadata {
-                    column_schema: ColumnSchema::new(
-                        "host",
-                        ConcreteDataType::float64_datatype(),
-                        false,
-                    ),
-                    semantic_type: SemanticType::Tag,
-                    column_id: 1,
-                },
-                ColumnMetadata {
-                    column_schema: ColumnSchema::new(
-                        "cpu",
-                        ConcreteDataType::float64_datatype(),
-                        false,
-                    ),
-                    semantic_type: SemanticType::Tag,
-                    column_id: 2,
-                },
-            ])
-            .unwrap(),
+            ColumnMetadata::encode_list(&column_metadatas).unwrap(),
         );
         return Ok(response);
     }
@@ -354,7 +352,52 @@ async fn test_on_create_metadata() {
 
     let table_info = get_raw_table_info(&ddl_context, table_id).await;
     assert_column_name(&table_info, &["ts", "host", "cpu"]);
-    assert_eq!(table_info.meta.column_ids, vec![0, 1, 2]);
+    assert_eq!(table_info.meta.column_ids, vec![1, 2, 3]);
+    assert_eq!(table_info.meta.next_column_id, 4);
+}
+
+#[tokio::test]
+async fn test_replay_legacy_procedure_keeps_zero_based_column_ids() {
+    common_telemetry::init_default_ut_logging();
+    let (tx, mut rx) = mpsc::channel(8);
+    let requested_ids = Arc::new(Mutex::new(Vec::new()));
+    let capture_ids = requested_ids.clone();
+    let handler = move |peer: Peer, request: RegionRequest| {
+        let requested_ids = capture_ids.clone();
+        create_request_handler_with(
+            Some(Box::new(move |create: &api::v1::region::CreateRequest| {
+                *requested_ids.lock().unwrap() =
+                    create.column_defs.iter().map(|c| c.column_id).collect();
+            })),
+            peer,
+            request,
+        )
+    };
+    let datanode_handler = DatanodeWatcher::new(tx).with_handler(handler);
+    let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
+    let ddl_context = new_ddl_context(node_manager);
+    let task = test_create_table_task("foo");
+    let mut procedure = CreateTableProcedure::new(task, ddl_context.clone()).unwrap();
+    procedure.on_prepare().await.unwrap();
+    assert_eq!(procedure.data.first_column_id, 1);
+
+    // A procedure persisted by a release before column ids became 1-based has no
+    // `first_column_id`; its regions were created with zero-based ids and the replayed
+    // `Create` must match them or the datanode reports `RegionCorrupted`.
+    let mut json = serde_json::to_value(&procedure.data).unwrap();
+    json.as_object_mut().unwrap().remove("first_column_id");
+    let json = serde_json::to_string(&json).unwrap();
+    let mut procedure = CreateTableProcedure::from_json(&json, ddl_context).unwrap();
+    assert_eq!(procedure.data.first_column_id, 0);
+
+    let ctx = ProcedureContext {
+        procedure_id: ProcedureId::random(),
+        provider: Arc::new(MockContextProvider::default()),
+        event_context: None,
+    };
+    procedure.execute(&ctx).await.unwrap();
+    assert_eq!(*requested_ids.lock().unwrap(), vec![0, 1, 2]);
+    let _ = rx.try_recv().unwrap();
 }
 
 #[tokio::test]

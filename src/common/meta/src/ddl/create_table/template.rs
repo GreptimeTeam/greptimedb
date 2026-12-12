@@ -27,12 +27,19 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_request::RegionRequirements;
 use store_api::storage::consts::ReservedColumnId;
-use store_api::storage::{RegionId, RegionNumber};
+use store_api::storage::{ColumnId, RegionId, RegionNumber};
 use table::metadata::{TableId, TableInfo};
 
 use crate::error::{self, Result, SerializeWalOptionsSnafu};
 use crate::reconciliation::utils::build_column_metadata_from_table_info;
 use crate::wal_provider::{RegionWalOptions, serialize_wal_options};
+
+/// First column id of a new table. Must be positive so it can be an Iceberg field id.
+///
+/// Procedures persisted before this rule carry no `first_column_id`, so they default to `0`
+/// and keep allocating zero-based ids on replay. A logical metric table created over a legacy
+/// physical table also inherits the physical column ids, which may include `0`.
+pub(crate) const FIRST_COLUMN_ID: ColumnId = 1;
 
 /// Constructs a [CreateRequest] based on the provided [TableInfo].
 ///
@@ -41,7 +48,43 @@ use crate::wal_provider::{RegionWalOptions, serialize_wal_options};
 /// Logical table templates keep the original column order and primary key indices from
 /// `TableInfo` (including internal columns when present), because these are used to
 /// reconstruct the logical schema on the engine side.
-pub fn build_template_from_raw_table_info(table_info: &TableInfo) -> Result<CreateRequest> {
+///
+/// User column ids are `first_column_id + index`; pass `FIRST_COLUMN_ID` for new tables and the
+/// persisted value when replaying a procedure. Use [build_template_from_persisted_table_info]
+/// when the table info comes from stored metadata instead.
+pub fn build_template_from_raw_table_info(
+    table_info: &TableInfo,
+    first_column_id: ColumnId,
+) -> Result<CreateRequest> {
+    build_template_with_column_ids(table_info, |i| first_column_id + i as ColumnId)
+}
+
+/// Builds a logical-table template from a persisted [TableInfo], keeping its recorded column ids
+/// so the request matches the regions that already exist (or are being reopened). Tables too old
+/// to carry ids fall back to the index-based scheme implied by their `next_column_id`.
+pub fn build_template_from_persisted_table_info(table_info: &TableInfo) -> Result<CreateRequest> {
+    let column_ids = table_info.name_to_ids();
+    let base = if table_info.meta.next_column_id > table_info.meta.schema.num_columns() as ColumnId
+    {
+        FIRST_COLUMN_ID
+    } else {
+        0
+    };
+    build_template_with_column_ids(table_info, |i| {
+        column_ids
+            .as_ref()
+            .and_then(|ids| {
+                ids.get(&table_info.meta.schema.column_schemas()[i].name)
+                    .copied()
+            })
+            .unwrap_or(base + i as ColumnId)
+    })
+}
+
+fn build_template_with_column_ids(
+    table_info: &TableInfo,
+    column_id_of: impl Fn(usize) -> ColumnId,
+) -> Result<CreateRequest> {
     let primary_key_indices = &table_info.meta.primary_key_indices;
     let column_defs = table_info
         .meta
@@ -55,9 +98,7 @@ pub fn build_template_from_raw_table_info(table_info: &TableInfo) -> Result<Crea
                 .context(error::ConvertColumnDefSnafu { column: &c.name })?;
             Ok(RegionColumnDef {
                 column_def: Some(column_def),
-                // The column id will be overridden by the metric engine.
-                // So we just use the index as the column id.
-                column_id: i as u32,
+                column_id: column_id_of(i),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -67,11 +108,9 @@ pub fn build_template_from_raw_table_info(table_info: &TableInfo) -> Result<Crea
         region_id: 0,
         engine: table_info.meta.engine.clone(),
         column_defs,
-        primary_key: table_info
-            .meta
-            .primary_key_indices
+        primary_key: primary_key_indices
             .iter()
-            .map(|i| *i as u32)
+            .map(|i| column_id_of(*i))
             .collect(),
         path: String::new(),
         options,
@@ -139,7 +178,11 @@ pub fn build_template_from_raw_table_info_for_physical_table(
     Ok(template)
 }
 
-pub(crate) fn build_template(create_table_expr: &CreateTableExpr) -> Result<CreateRequest> {
+/// Builds the region template for a `CreateTableExpr`. User column ids are `first_column_id + index`.
+pub(crate) fn build_template(
+    create_table_expr: &CreateTableExpr,
+    first_column_id: ColumnId,
+) -> Result<CreateRequest> {
     // Explicit sparse identity columns use the same IDs as metric physical regions.
     let reserved_prefix = matches!(
         create_table_expr.engine.as_str(),
@@ -191,7 +234,7 @@ pub(crate) fn build_template(create_table_expr: &CreateTableExpr) -> Result<Crea
                 } else if reserved_prefix && c.name == DATA_SCHEMA_TSID_COLUMN_NAME {
                     ReservedColumnId::tsid()
                 } else {
-                    i as u32
+                    first_column_id + i as ColumnId
                 },
             }
         })
@@ -340,10 +383,10 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        let template = build_template(&expr).unwrap();
+        let template = build_template(&expr, FIRST_COLUMN_ID).unwrap();
         assert_eq!(
             template.primary_key,
-            vec![ReservedColumnId::table_id(), ReservedColumnId::tsid(), 3]
+            vec![ReservedColumnId::table_id(), ReservedColumnId::tsid(), 4]
         );
         assert_eq!(
             template.column_defs[1].column_id,
@@ -352,7 +395,38 @@ mod tests {
         assert_eq!(template.column_defs[2].column_id, ReservedColumnId::tsid());
         // The names alone must not change ordinary dense-table column allocation.
         expr.table_options.clear();
-        assert_eq!(build_template(&expr).unwrap().primary_key, vec![1, 2, 3]);
+        assert_eq!(
+            build_template(&expr, FIRST_COLUMN_ID).unwrap().primary_key,
+            vec![2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn test_build_template_column_ids_start_from_one() {
+        let expr = CreateTableExpr {
+            engine: MITO_ENGINE.into(),
+            time_index: "ts".into(),
+            primary_keys: vec!["host".into()],
+            column_defs: [
+                ("host", ColumnDataType::String),
+                ("ts", ColumnDataType::TimestampMillisecond),
+                ("cpu", ColumnDataType::Float64),
+            ]
+            .into_iter()
+            .map(|(name, data_type)| ColumnDef {
+                name: name.into(),
+                data_type: data_type as i32,
+                is_nullable: false,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+
+        let template = build_template(&expr, FIRST_COLUMN_ID).unwrap();
+        let column_ids: Vec<ColumnId> = template.column_defs.iter().map(|c| c.column_id).collect();
+        assert_eq!(column_ids, vec![1, 2, 3]);
+        assert_eq!(template.primary_key, vec![1]);
     }
 
     #[test]
@@ -418,6 +492,43 @@ mod tests {
             request.requirements.map(RegionRequirements::from),
             Some(RegionRequirements::object_storage())
         );
+    }
+
+    fn template_column_ids(template: &CreateRequest) -> (Vec<ColumnId>, Vec<ColumnId>) {
+        (
+            template.column_defs.iter().map(|c| c.column_id).collect(),
+            template.primary_key.clone(),
+        )
+    }
+
+    #[test]
+    fn test_build_template_from_persisted_table_info_keeps_recorded_ids() {
+        let mut table_info = test_utils::new_test_table_info(42);
+        table_info.meta.column_ids = vec![10, 20, 30];
+        table_info.meta.next_column_id = 31;
+        let template = build_template_from_persisted_table_info(&table_info).unwrap();
+        assert_eq!(template_column_ids(&template), (vec![10, 20, 30], vec![10]));
+
+        // Tables created after ids became 1-based.
+        table_info.meta.column_ids = vec![1, 2, 3];
+        table_info.meta.next_column_id = 4;
+        let template = build_template_from_persisted_table_info(&table_info).unwrap();
+        assert_eq!(template_column_ids(&template), (vec![1, 2, 3], vec![1]));
+
+        // Legacy tables without recorded ids: `next_column_id == num_columns` means zero-based.
+        table_info.meta.column_ids = vec![];
+        table_info.meta.next_column_id = 3;
+        let template = build_template_from_persisted_table_info(&table_info).unwrap();
+        assert_eq!(template_column_ids(&template), (vec![0, 1, 2], vec![0]));
+    }
+
+    #[test]
+    fn test_build_template_from_raw_table_info_honors_first_column_id() {
+        let table_info = test_utils::new_test_table_info(42);
+        let template = build_template_from_raw_table_info(&table_info, 0).unwrap();
+        assert_eq!(template_column_ids(&template), (vec![0, 1, 2], vec![0]));
+        let template = build_template_from_raw_table_info(&table_info, FIRST_COLUMN_ID).unwrap();
+        assert_eq!(template_column_ids(&template), (vec![1, 2, 3], vec![1]));
     }
 
     #[test]

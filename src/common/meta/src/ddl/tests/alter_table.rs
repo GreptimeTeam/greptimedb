@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use api::region::RegionResponse;
 use api::v1::alter_table_expr::Kind;
+use api::v1::column_def::try_as_column_schema;
 use api::v1::region::sync_request::ManifestInfo;
 use api::v1::region::{RegionRequest, alter_request, region_request};
 use api::v1::{
@@ -30,6 +31,8 @@ use common_error::status_code::StatusCode;
 use common_procedure::store::poison_store::PoisonStore;
 use common_procedure::{Procedure, ProcedureId, Status, StringKey};
 use common_procedure_test::{MockContextProvider, execute_procedure_until_done};
+use common_query::request::QueryRequest;
+use common_recordbatch::SendableRecordBatchStream;
 use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WalOptions};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
@@ -62,7 +65,7 @@ use crate::peer::Peer;
 use crate::poison_key::table_poison_key;
 use crate::rpc::ddl::AlterTableTask;
 use crate::rpc::router::{Region, RegionRoute};
-use crate::test_util::{MockDatanodeManager, new_ddl_context};
+use crate::test_util::{MockDatanodeHandler, MockDatanodeManager, new_ddl_context};
 
 fn prepare_table_route(table_id: u32) -> TableRouteValue {
     TableRouteValue::physical(vec![
@@ -439,109 +442,172 @@ async fn test_on_update_metadata_rename() {
     assert_eq!(value.table_id(), table_id);
 }
 
+/// Answers an `Alter` request like a real datanode: reports the table's existing columns plus
+/// every added column, each with the column id the request carried.
+#[derive(Clone, Default)]
+struct AddColumnDatanodeHandler {
+    existing_columns: Arc<Vec<ColumnMetadata>>,
+}
+
+#[async_trait::async_trait]
+impl MockDatanodeHandler for AddColumnDatanodeHandler {
+    async fn handle(&self, _peer: &Peer, request: RegionRequest) -> Result<RegionResponse> {
+        let Some(region_request::Body::Alter(alter)) = request.body else {
+            unreachable!()
+        };
+        let Some(alter_request::Kind::AddColumns(add_columns)) = alter.kind else {
+            unreachable!()
+        };
+        let mut column_metadatas = (*self.existing_columns).clone();
+        for add_column in add_columns.add_columns {
+            let region_column_def = add_column.column_def.unwrap();
+            let column_def = region_column_def.column_def.unwrap();
+            column_metadatas.push(ColumnMetadata {
+                column_schema: try_as_column_schema(&column_def).unwrap(),
+                semantic_type: SemanticType::try_from(column_def.semantic_type).unwrap(),
+                column_id: region_column_def.column_id,
+            });
+        }
+        let mut response = RegionResponse::new(0);
+        response.extensions.insert(
+            TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
+            ColumnMetadata::encode_list(&column_metadatas).unwrap(),
+        );
+        Ok(response)
+    }
+
+    async fn handle_query(
+        &self,
+        _peer: &Peer,
+        _request: QueryRequest,
+    ) -> Result<SendableRecordBatchStream> {
+        unreachable!()
+    }
+}
+
 #[tokio::test]
 async fn test_on_update_metadata_add_columns() {
-    common_telemetry::init_default_ut_logging();
-    let node_manager = Arc::new(MockDatanodeManager::new(()));
-    let ddl_context = new_ddl_context(node_manager);
-    let table_name = "foo";
-    let table_id = 1024;
-    let task = test_create_table_task(table_name, table_id);
-
-    let region_id = RegionId::new(table_id, 0);
-    let mock_table_routes = vec![RegionRoute {
-        region: Region::new_test(region_id),
-        leader_peer: Some(Peer::default()),
-        follower_peers: vec![],
-        leader_state: None,
-        leader_down_since: None,
-        write_route_policy: None,
-    }];
-    // Puts a value to table name key.
-    ddl_context
-        .table_metadata_manager
-        .create_table_metadata(
-            task.table_info.clone(),
-            TableRouteValue::physical(mock_table_routes),
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
-
-    let task = AlterTableTask {
-        alter_table: AlterTableExpr {
-            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
-            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
-            table_name: table_name.to_string(),
-            kind: Some(Kind::AddColumns(AddColumns {
-                add_columns: vec![AddColumn {
-                    column_def: Some(PbColumnDef {
-                        name: "my_tag3".to_string(),
-                        data_type: ColumnDataType::String as i32,
-                        semantic_type: SemanticType::Tag as i32,
-                        is_nullable: true,
-                        ..Default::default()
-                    }),
-                    location: None,
-                    add_if_not_exists: false,
-                }],
-            })),
-        },
-    };
-    let procedure_id = ProcedureId::random();
-    let provider = Arc::new(MockContextProvider::default());
-    let mut procedure = AlterTableProcedure::new(table_id, task, ddl_context.clone()).unwrap();
-    procedure.on_prepare().await.unwrap();
-    procedure
-        .submit_alter_region_requests(procedure_id, provider.as_ref())
-        .await
-        .unwrap();
-    // Returned column metadatas is empty.
-    assert!(procedure.data().column_metadatas().is_empty());
-    procedure.mut_data().set_column_metadatas(vec![
-        ColumnMetadata {
-            column_schema: ColumnSchema::new(
+    // (existing column ids, next_column_id, id allocated for the added column)
+    let cases = [
+        (vec![1, 2, 3], 4, 4), // table created after ids became 1-based
+        (vec![0, 1, 2], 3, 3), // legacy table keeps allocating zero-based ids
+    ];
+    for (column_ids, next_column_id, added_column_id) in cases {
+        common_telemetry::init_default_ut_logging();
+        let mut existing_columns = Vec::new();
+        for ((name, data_type, semantic_type), column_id) in [
+            (
                 "ts",
                 ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
+                SemanticType::Timestamp,
             ),
-            semantic_type: SemanticType::Timestamp,
-            column_id: 0,
-        },
-        ColumnMetadata {
-            column_schema: ColumnSchema::new("host", ConcreteDataType::float64_datatype(), false),
-            semantic_type: SemanticType::Tag,
-            column_id: 1,
-        },
-        ColumnMetadata {
-            column_schema: ColumnSchema::new("cpu", ConcreteDataType::float64_datatype(), false),
-            semantic_type: SemanticType::Tag,
-            column_id: 2,
-        },
-        ColumnMetadata {
-            column_schema: ColumnSchema::new("my_tag3", ConcreteDataType::string_datatype(), true),
-            semantic_type: SemanticType::Tag,
-            column_id: 3,
-        },
-    ]);
-    procedure.on_update_metadata().await.unwrap();
+            (
+                "host",
+                ConcreteDataType::string_datatype(),
+                SemanticType::Tag,
+            ),
+            (
+                "cpu",
+                ConcreteDataType::float64_datatype(),
+                SemanticType::Field,
+            ),
+        ]
+        .into_iter()
+        .zip(&column_ids)
+        {
+            existing_columns.push(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, data_type, true),
+                semantic_type,
+                column_id: *column_id,
+            });
+        }
+        let node_manager = Arc::new(MockDatanodeManager::new(AddColumnDatanodeHandler {
+            existing_columns: Arc::new(existing_columns),
+        }));
+        let ddl_context = new_ddl_context(node_manager);
+        let table_name = "foo";
+        let table_id = 1024;
+        let mut task = test_create_table_task(table_name, table_id);
+        task.table_info.meta.column_ids = column_ids.clone();
+        task.table_info.meta.next_column_id = next_column_id;
 
-    let table_info = ddl_context
-        .table_metadata_manager
-        .table_info_manager()
-        .get(table_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .into_inner()
-        .table_info;
+        let region_id = RegionId::new(table_id, 0);
+        let mock_table_routes = vec![RegionRoute {
+            region: Region::new_test(region_id),
+            leader_peer: Some(Peer::default()),
+            follower_peers: vec![],
+            leader_state: None,
+            leader_down_since: None,
+            write_route_policy: None,
+        }];
+        // Puts a value to table name key.
+        ddl_context
+            .table_metadata_manager
+            .create_table_metadata(
+                task.table_info.clone(),
+                TableRouteValue::physical(mock_table_routes),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
 
-    assert_eq!(
-        table_info.meta.schema.column_schemas().len() as u32,
-        table_info.meta.next_column_id
-    );
-    assert_column_name(&table_info, &["ts", "host", "cpu", "my_tag3"]);
-    assert_eq!(table_info.meta.column_ids, vec![0, 1, 2, 3]);
+        let task = AlterTableTask {
+            alter_table: AlterTableExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: table_name.to_string(),
+                kind: Some(Kind::AddColumns(AddColumns {
+                    add_columns: vec![AddColumn {
+                        column_def: Some(PbColumnDef {
+                            name: "my_tag3".to_string(),
+                            data_type: ColumnDataType::String as i32,
+                            semantic_type: SemanticType::Tag as i32,
+                            is_nullable: true,
+                            ..Default::default()
+                        }),
+                        location: None,
+                        add_if_not_exists: false,
+                    }],
+                })),
+            },
+        };
+        let procedure_id = ProcedureId::random();
+        let provider = Arc::new(MockContextProvider::default());
+        let mut procedure = AlterTableProcedure::new(table_id, task, ddl_context.clone()).unwrap();
+        procedure.on_prepare().await.unwrap();
+        procedure
+            .submit_alter_region_requests(procedure_id, provider.as_ref())
+            .await
+            .unwrap();
+        // The datanode echoes the id the region request allocated from `next_column_id`.
+        let column_metadatas = procedure.data().column_metadatas();
+        assert_column_name_and_id(
+            column_metadatas,
+            &[
+                ("ts", column_ids[0]),
+                ("host", column_ids[1]),
+                ("cpu", column_ids[2]),
+                ("my_tag3", added_column_id),
+            ],
+        );
+        procedure.on_update_metadata().await.unwrap();
+
+        let table_info = ddl_context
+            .table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner()
+            .table_info;
+
+        let mut expected_ids = column_ids;
+        expected_ids.push(added_column_id);
+        assert_eq!(table_info.meta.column_ids, expected_ids);
+        assert_eq!(table_info.meta.next_column_id, added_column_id + 1);
+        assert_column_name(&table_info, &["ts", "host", "cpu", "my_tag3"]);
+    }
 }
 
 #[tokio::test]

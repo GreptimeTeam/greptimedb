@@ -25,7 +25,7 @@ use store_api::storage::{RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 
 use crate::ddl::utils::{add_peer_context_if_needed, region_storage_path};
-use crate::ddl::{CreateRequestBuilder, build_template_from_raw_table_info};
+use crate::ddl::{CreateRequestBuilder, build_template_from_persisted_table_info};
 use crate::error::Result;
 use crate::reconciliation::reconcile_logical_tables::update_table_infos::UpdateTableInfos;
 use crate::reconciliation::reconcile_logical_tables::{ReconcileLogicalTablesContext, State};
@@ -150,7 +150,7 @@ fn create_region_request_from_raw_table_info(
     table_info: &TableInfo,
     physical_table_id: TableId,
 ) -> Result<CreateRequestBuilder> {
-    let template = build_template_from_raw_table_info(table_info)?;
+    let template = build_template_from_persisted_table_info(table_info)?;
     Ok(CreateRequestBuilder::new(template, Some(physical_table_id)))
 }
 

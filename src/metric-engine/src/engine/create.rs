@@ -1142,6 +1142,42 @@ mod test {
         assert!(is_tsid_col(tsid_metadata));
     }
 
+    /// A logical table created after column ids became 1-based inherits the ids of the legacy
+    /// physical region it lands on, including `0` for the shared time index. Iceberg export must
+    /// remap based on the actual ids rather than assume every id is positive.
+    #[tokio::test]
+    async fn test_create_logical_regions_over_legacy_physical_inherits_column_ids() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        // Legacy physical region: time index has column id 0.
+        let physical_region_id = RegionId::new(1024, 0);
+        let logical_region_id = RegionId::new(1025, 0);
+        env.create_physical_region(physical_region_id, "/test_dir", vec![])
+            .await;
+
+        // The logical request allocates its own columns from 1.
+        let request = create_logical_region_request(&["job"], physical_region_id, "logical1");
+        assert_column_name_and_id(
+            &request.column_metadatas,
+            &[(greptime_timestamp(), 1), (greptime_value(), 2), ("job", 3)],
+        );
+        engine
+            .handle_request(logical_region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+
+        // The persisted logical metadata is re-keyed to the physical columns by name.
+        let logical_metadata = engine
+            .inner
+            .logical_region_metadata(physical_region_id, logical_region_id)
+            .await
+            .unwrap();
+        assert_column_name_and_id(
+            &logical_metadata.column_metadatas,
+            &[(greptime_timestamp(), 0), (greptime_value(), 1), ("job", 2)],
+        );
+    }
+
     #[tokio::test]
     async fn test_create_logical_regions() {
         let env = TestEnv::new().await;

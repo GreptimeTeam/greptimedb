@@ -122,7 +122,7 @@ pub fn build_raw_table_info_from_expr(expr: &CreateTableExpr) -> TableInfo {
                 .collect(),
             value_indices: vec![],
             engine: expr.engine.clone(),
-            next_column_id: expr.column_defs.len() as u32,
+            next_column_id: expr.column_defs.len() as u32 + 1,
             options: TableOptions::try_from_iter(&expr.table_options).unwrap(),
             created_on: DateTime::default(),
             updated_on: DateTime::default(),

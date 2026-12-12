@@ -8179,12 +8179,44 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
         }
     };
 
+    // The collision checks below need two `probe` series that the scan places in different
+    // execution partitions. Which series share a partition follows the series index order, which
+    // is an engine detail (it moved when column ids changed), so discover such a pair instead of
+    // fixing one: probe each host on the fresh-destination form the route admits, and read the
+    // partition that produced its row.
+    let hosts: Vec<String> = (0..16)
+        .map(|index| ((b'a' + index) as char).to_string())
+        .collect();
+    let value_of = |host: &str| (host.as_bytes()[0] - b'a') as f64 + 1.0;
+    let mut partition_of = Vec::with_capacity(hosts.len());
+    for host in &hosts {
+        observer.clear();
+        let probe = run(
+            &format!(r#"label_replace(probe{{host="{host}"}}, "dst", "$1", "host", "(.*)")"#),
+            "(0, 0, '1s')",
+        )
+        .await
+        .unwrap();
+        assert_eq!(native_result_rows(probe).await.len(), 1);
+        let partitions = nonempty_partitions(&observer.take(), "native.root.output_values");
+        assert_eq!(partitions.len(), 1, "one series lives in one partition");
+        partition_of.push(partitions[0]);
+    }
+    let (x, y) = (0..hosts.len())
+        .flat_map(|i| (i + 1..hosts.len()).map(move |j| (i, j)))
+        .find(|(i, j)| partition_of[*i] != partition_of[*j])
+        .map(|(i, j)| (hosts[i].clone(), hosts[j].clone()))
+        .expect("sixteen series over four partitions must hold a split pair");
+    let (vx, vy) = (value_of(&x), value_of(&y));
+    let xy = format!("{x}|{y}");
+
     // `without(host)` keys the cut state by the prefix's `dst` labels. The statement's
     // declared output schema provides `dst`, which the native label walker cannot infer.
-    let without_expr =
-        r#"sum without (host) (label_replace(probe{host=~"a|b"}, "dst", "$1", "host", "(.*)"))"#;
+    let without_expr = format!(
+        r#"sum without (host) (label_replace(probe{{host=~"{xy}"}}, "dst", "$1", "host", "(.*)"))"#
+    );
     observer.clear();
-    let without_native = run(without_expr, "(0, 0, '1s')").await.unwrap();
+    let without_native = run(&without_expr, "(0, 0, '1s')").await.unwrap();
     let native_plan = observer.root_plan();
     assert!(
         holds_split_merge(&native_plan),
@@ -8206,16 +8238,8 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
         "native rows must match legacy exactly"
     );
     assert_eq!(native_rows.len(), 2);
-    assert!(
-        native_rows
-            .iter()
-            .any(|row| row.1.get("dst") == Some(&"a".to_string()))
-    );
-    assert!(
-        native_rows
-            .iter()
-            .any(|row| row.1.get("dst") == Some(&"b".to_string()))
-    );
+    assert!(native_rows.iter().any(|row| row.1.get("dst") == Some(&x)));
+    assert!(native_rows.iter().any(|row| row.1.get("dst") == Some(&y)));
 
     // A fresh destination cannot make two series equal, so the rewrite is safe to spread and the
     // scan keeps all four partitions.
@@ -8241,7 +8265,9 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     // The aggregate boundary must carry the label created by the prefix, not only scan tags.
     observer.clear();
     let grouped = run(
-        r#"sum by (dst) (label_replace(probe{host=~"a|b"}, "dst", "$1", "host", "(.*)"))"#,
+        &format!(
+            r#"sum by (dst) (label_replace(probe{{host=~"{xy}"}}, "dst", "$1", "host", "(.*)"))"#
+        ),
         "(0, 0, '1s')",
     )
     .await
@@ -8257,10 +8283,7 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     grouped.sort_by(|left, right| left.1.cmp(&right.1));
     assert_eq!(
         grouped,
-        vec![
-            (0, Some("a".to_string()), 1.0),
-            (0, Some("b".to_string()), 2.0)
-        ],
+        vec![(0, Some(x.clone()), vx), (0, Some(y.clone()), vy)],
         "the aggregate boundary must carry the label the prefix created"
     );
 
@@ -8274,7 +8297,9 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
 
     observer.clear();
     let matched = run(
-        r#"label_replace(probe{host=~"a|b"}, "dst", "$1", "host", "(.*)") + on(dst) label_replace(probe{host=~"a|b"}, "dst", "$1", "host", "(.*)")"#,
+        &format!(
+            r#"label_replace(probe{{host=~"{xy}"}}, "dst", "$1", "host", "(.*)") + on(dst) label_replace(probe{{host=~"{xy}"}}, "dst", "$1", "host", "(.*)")"#
+        ),
         "(0, 0, '1s')",
     )
     .await
@@ -8290,7 +8315,7 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
             .iter()
             .map(|row| (row.1.get("dst").unwrap().clone(), row.2))
             .collect::<Vec<_>>(),
-        vec![("a".to_string(), 2.0), ("b".to_string(), 4.0)]
+        vec![(x.clone(), 2.0 * vx), (y.clone(), 2.0 * vy)]
     );
 
     observer.clear();
@@ -8311,7 +8336,7 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     // the route does admit, so this is not a test that would pass because they landed together.
     observer.clear();
     let split_parts = run(
-        r#"label_replace(probe{host=~"a|b"}, "dst", "$1", "host", "(.*)")"#,
+        &format!(r#"label_replace(probe{{host=~"{xy}"}}, "dst", "$1", "host", "(.*)")"#),
         "(0, 0, '1s')",
     )
     .await
@@ -8345,7 +8370,9 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     // this is the Prometheus error contract, which the native route owes on its own.
     observer.clear();
     let histogram = run(
-        r#"histogram_count(label_replace(probe{host=~"a|b"}, "host", "same", "host", ".*"))"#,
+        &format!(
+            r#"histogram_count(label_replace(probe{{host=~"{xy}"}}, "host", "same", "host", ".*"))"#
+        ),
         "(0, 0, '1s')",
     )
     .await;

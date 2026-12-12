@@ -37,7 +37,7 @@ use crate::ddl::utils::{
     add_peer_context_if_needed, convert_region_routes_to_detecting_regions,
     is_metric_engine_logical_table, map_to_procedure_error, region_storage_path,
 };
-use crate::ddl::{CreateRequestBuilder, DdlContext, build_template_from_raw_table_info};
+use crate::ddl::{CreateRequestBuilder, DdlContext, build_template_from_persisted_table_info};
 use crate::error::{self, Result};
 use crate::instruction::CacheIdent;
 use crate::key::table_name::TableNameKey;
@@ -506,7 +506,7 @@ async fn open_regions_inner(
     region_routes: &[RegionRoute],
     region_wal_options: &HashMap<RegionNumber, WalOptions>,
 ) -> Result<()> {
-    let template = build_template_from_raw_table_info(table_info)?;
+    let template = build_template_from_persisted_table_info(table_info)?;
     let builder = CreateRequestBuilder::new(template, None);
     let storage_path = region_storage_path(&table_name.catalog_name, &table_name.schema_name);
     let mut seen_peer_ids = HashSet::new();
