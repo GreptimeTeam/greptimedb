@@ -184,7 +184,7 @@ sequenceDiagram
     loop each planned chunk
         C->>S: COPY DATABASE with START_TIME and END_TIME
         S->>O: data files in a new chunk directory
-        C->>O: schema files, add tables created since staging, if any
+        C->>O: schema files, add new tables and columns, if any
         C->>O: manifest, add the new chunk and remove the replaced one
         C->>O: delete the directory of the replaced chunk
     end
@@ -411,7 +411,8 @@ creating it again with `--force`, which deletes it first.
 | Files admitted by a region edit into a region that is not flushed afterwards | They stay above the watermark and are in `K(r)` after the first run that lists them as visible |
 | A node that lost the region still has it open and answers scans from its older state | Not detected; see [What the argument assumes](#what-the-argument-assumes) |
 | A table is repartitioned or renamed while a run exports it | Not detected; it must not happen during a run |
-| A table is created while a run exports it | Its definition is added to the DDL before a chunk holding its data commits |
+| A table is created, or gains columns, while a run exports it | The DDL gets its current definition before a chunk holding its data commits |
+| A table changes in any other way, or is dropped and created again incompatibly, while a run exports it | The DDL keeps the staged definition; import can fail or drop columns on the chunks holding new data until the next run exports them again |
 | The `append_mode` of a table changes | The region is treated as having no watermark and no known files |
 | A table drops or retypes a column, changes engine/role, is recreated incompatibly, or has its dropped name reused by a view | Every existing `Completed` chunk that holds data for the affected table(s) is exported again; purely additive `ADD COLUMN` (nullable or with a `DEFAULT`) keeps existing chunks |
 | Staging files listed with `visible = false` | Counted like any other file; the files admitted later get a sequence above the watermark |
@@ -444,18 +445,29 @@ and table name it was exported under.
 - **Created table.** Its regions have no watermark, so every file of the table
   is dirty and the chunks that hold its data are exported. Chunks that are kept
   have no file for it, which is valid: it had no data there.
-- **Table created during a run.** `COPY DATABASE` enumerates the tables of a
-  schema when it runs, so a chunk can hold a table that was created after the
-  DDL was staged, most often a Metric logical table. Before such a chunk
-  commits, the CLI fetches the definition of every table that the chunk holds
-  and the staged DDL lacks, and of its physical table when the DDL lacks that
-  too, adds them to the staged schema files in dependency order, and copies
-  those to `schema/`. If such a table has been dropped by then, the export is
-  retried under a new id. The regions of such a table were not in scope for the
-  run, so the next run finds them without a watermark and exports all of their
-  files. A table dropped and created again under the same name during a run is
-  exported under the staged definition, so import can fail on the chunks that
-  hold its new data until the next run exports them again.
+- **Table created or altered during a run.** `COPY DATABASE` enumerates the
+  tables of a schema and reads their definitions when it runs, so a chunk can
+  hold a table that was created after the DDL was staged, or columns that a
+  table gained since then, most often a Metric logical table that gained a
+  label. Before a chunk commits, the CLI fetches the current definition of
+  every table that the chunk holds and compares it with the staged DDL:
+  - A table that the staged DDL lacks is added. If the table has been dropped
+    by then, the export is retried under a new id. Its regions were not in
+    scope for the run, so the next run finds them without a watermark and
+    exports all of their files.
+  - A table whose current definition is a purely additive change over the
+    staged one, as defined under **Column changes** below, gets the current
+    definition. Every chunk written before holds a subset of its columns and
+    stays importable.
+  - Any other change, including a table dropped and created again with
+    incompatible columns, keeps the staged definition. Until the next run
+    detects the change and exports the affected chunks again, import can fail
+    on the chunks that hold data written under the new definition, or drop the
+    columns that the staged definition lacks.
+
+  The physical table of a Metric logical table that the chunk holds is compared
+  the same way. The CLI writes these changes to the staged schema files in
+  dependency order and copies those to `schema/` before the commit.
 - **Dropped table.** Its definition stays in the DDL and its data stays in the
   chunks that are kept. A chunk that is exported again no longer contains it.
 - **Renamed table.** A rename keeps the table id and region ids, but the
@@ -659,11 +671,11 @@ of its latest export attempt. `pending` is `null` between runs.
 4. Copy the staged schema files for `manifest.schemas` (and `schemas.json`)
    from `schema/pending/` to `schema/`, leaving `schema/pending/` intact so a
    crash mid-copy is idempotent on resume. Live source DDLs are not fetched
-   again on resume, except for tables created during the run. From here on the
-   DDL describes every table that a kept chunk can hold.
+   again on resume, except for tables created or altered during the run. From
+   here on the DDL describes every table that a kept chunk can hold.
 5. For each planned chunk not yet committed: export it under the id rules of
-   [Replacing a chunk](#replacing-a-chunk), add the definitions of tables
-   created during the run that it holds, as described in
+   [Replacing a chunk](#replacing-a-chunk), update the DDL for tables that it
+   holds and that were created or altered during the run, as described in
    [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change),
    then commit the replacement and remove it from `pending`. Chunks may be
    exported concurrently under `--chunk-parallelism`; commits are serialized.
@@ -968,6 +980,10 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
 - A table created while a run exports, including while the run is pending, is
   in the DDL of every committed chunk that holds its data, in both layouts, and
   the next run exports its files again.
+- A nullable or `DEFAULT` column added to a table while a run exports,
+  including a Metric tag column, is in the DDL when the run completes, and its
+  values in the chunks of that run import, in both layouts. A non-additive
+  change during a run is exported again by the next run.
 - A fresh import of an updated snapshot equals the source for the exported
   range, when all rows were flushed before the run, the source did not change
   during it, and nothing was removed.
