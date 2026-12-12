@@ -5926,11 +5926,9 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
         assert_eq!(value["status"], "success", "{phase}: {value}");
         for series in value["data"].as_array().unwrap() {
             let labels = &series["seriesLabels"];
-            let source = get_table(&context.frontend(), labels["__name__"].as_str().unwrap())
-                .await
-                .table_info();
-            assert_eq!(labels["__table_id"], source.table_id().to_string());
-            assert!(labels["__tsid"].as_str().unwrap().parse::<u64>().is_ok());
+            // Internal source IDs stay out of the label set a client sees.
+            assert!(labels.get("__table_id").is_none(), "{phase}: {value}");
+            assert!(labels.get("__tsid").is_none(), "{phase}: {value}");
         }
         assert_eq!(
             value["data"].as_array().unwrap().len(),
