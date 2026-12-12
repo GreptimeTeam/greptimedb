@@ -23,12 +23,26 @@ use store_api::storage::RegionId;
 use table::metadata::TableId;
 
 use crate::error::Result;
+use crate::gc::options::TICKER_INTERVAL;
 use crate::gc::scheduler::GcScheduler;
+
+/// Weight of one tick of age in the GC priority score.
+const AGE_WEIGHT: f64 = 1.0;
+
+/// Age, in ticks, attributed to a region that has never been dispatched.
+///
+/// Larger than the age any dispatched region can reach (10^9 ticks is ~9500 years
+/// at `TICKER_INTERVAL`), so "never dispatched" is the oldest state there is; small
+/// enough that the `base_score` of a never-dispatched region still survives the
+/// addition in `f64` and keeps ordering such regions among themselves.
+const NEVER_DISPATCHED_AGE_TICKS: f64 = 1.0e9;
 
 /// Represents a region candidate for GC with its priority score.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GcCandidate {
     pub(crate) region_id: RegionId,
+    /// Ranking score: `base_score + AGE_WEIGHT * age_ticks`, see
+    /// [`GcScheduler::select_gc_candidates`].
     pub(crate) score: OrderedFloat<f64>,
     pub(crate) region_stat: RegionStat,
 }
@@ -65,16 +79,44 @@ impl GcScheduler {
     }
 
     /// Filter and score regions that are candidates for GC, grouped by table.
+    ///
+    /// ```text
+    /// effective_score = base_score + AGE_WEIGHT * age_ticks
+    /// base_score      = sst_num * sst_count_weight
+    ///                 + file_removed_cnt * file_removed_count_weight
+    /// age_ticks       = ticks (TICKER_INTERVAL) since RegionGcInfo::last_gc_time
+    /// ```
+    ///
+    /// A table yields at most `regions_per_table_threshold` candidates: its eligible
+    /// regions with the highest effective score, region id only to break ties.
+    ///
+    /// The age term resets only on dispatch: `Self::update_full_listing_time` moves
+    /// `last_gc_time` forward after every dispatch attempt, fast listing included, so a
+    /// dispatched region falls back to age 0 while a region nobody dispatches keeps
+    /// gaining `AGE_WEIGHT` per tick. The wait that produces is bounded.
+    ///
+    /// A region that has never been dispatched is treated as
+    /// [`NEVER_DISPATCHED_AGE_TICKS`] old, i.e. older than any region that has ever been
+    /// dispatched.
+    ///
+    /// The base score alone decides eligibility: the `base_score > 0` gate runs before
+    /// the age term is added, so aging can never promote a region with nothing to collect.
+    ///
+    /// Only dispatchable regions reach this pool: the caller,
+    /// [`GcScheduler::restrict_to_dispatchable_regions`], drops the regions the table
+    /// route cannot reach before they get here.
     pub(crate) async fn select_gc_candidates(
         &self,
         table_to_region_stats: &HashMap<TableId, Vec<RegionStat>>,
     ) -> Result<HashMap<TableId, Vec<GcCandidate>>> {
         let mut table_candidates: HashMap<TableId, Vec<GcCandidate>> = HashMap::new();
         let now = Instant::now();
+        let threshold = self.config.regions_per_table_threshold;
+        let ticker_interval_secs = TICKER_INTERVAL.as_secs_f64();
 
         for (table_id, region_stats) in table_to_region_stats {
-            let mut candidates = Vec::new();
             let tracker = self.region_gc_tracker.lock().await;
+            let mut candidates: Vec<GcCandidate> = Vec::with_capacity(region_stats.len());
 
             for region_stat in region_stats {
                 if region_stat.role != RegionRole::Leader {
@@ -86,43 +128,60 @@ impl GcScheduler {
                     continue;
                 }
 
+                let last_dispatch = tracker
+                    .get(&region_stat.id)
+                    .map(|gc_info| gc_info.last_gc_time);
+
                 // Skip regions that are in cooldown period
-                if let Some(gc_info) = tracker.get(&region_stat.id)
-                    && now.saturating_duration_since(gc_info.last_gc_time)
-                        < self.config.gc_cooldown_period
+                if let Some(last_gc_time) = last_dispatch
+                    && now.saturating_duration_since(last_gc_time) < self.config.gc_cooldown_period
                 {
                     debug!("Skipping region {} due to cooldown", region_stat.id);
                     continue;
                 }
 
-                let score = self.calculate_gc_score(region_stat);
+                let base_score = self.calculate_gc_score(region_stat);
+
+                // Only consider regions with a meaningful score. The gate is on the
+                // base score so that age alone cannot make a region eligible.
+                if base_score <= 0.0 {
+                    continue;
+                }
+
+                let age_ticks = match last_dispatch {
+                    Some(last_gc_time) => {
+                        now.saturating_duration_since(last_gc_time).as_secs_f64()
+                            / ticker_interval_secs
+                    }
+                    None => NEVER_DISPATCHED_AGE_TICKS,
+                };
+                let score = base_score + AGE_WEIGHT * age_ticks;
 
                 debug!(
-                    "Region {} (table {}) has GC score {:.4}",
-                    region_stat.id, table_id, score
+                    "Region {} (table {}) has GC score {:.4} (base {:.4}, age {:.4} ticks)",
+                    region_stat.id, table_id, score, base_score, age_ticks
                 );
 
-                // Only consider regions with a meaningful score
-                if score > 0.0 {
-                    candidates.push(GcCandidate::new(region_stat.id, score, region_stat.clone()));
-                }
+                candidates.push(GcCandidate::new(region_stat.id, score, region_stat.clone()));
             }
+            drop(tracker);
 
-            // Sort candidates by score in descending order and take top N
-            candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
-            let top_candidates: Vec<GcCandidate> = candidates
-                .into_iter()
-                .take(self.config.regions_per_table_threshold)
-                .collect();
+            // Highest effective score first; region id only breaks ties.
+            candidates.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.region_id.cmp(&b.region_id))
+            });
+            candidates.truncate(threshold);
 
-            if !top_candidates.is_empty() {
+            if !candidates.is_empty() {
                 info!(
-                    "Selected {} GC candidates for table {} (top {} out of all qualified)",
-                    top_candidates.len(),
-                    table_id,
-                    self.config.regions_per_table_threshold
+                    "Selected {} of at most {} GC candidates for table {}",
+                    candidates.len(),
+                    threshold,
+                    table_id
                 );
-                table_candidates.insert(*table_id, top_candidates);
+                table_candidates.insert(*table_id, candidates);
             }
         }
 
