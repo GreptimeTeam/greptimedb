@@ -442,8 +442,9 @@ pub(crate) struct RegionGcOutcome {
     /// `true` when the pass is not settled and the caller must retry the region
     /// next pass: a registered extension's `on_region_gc` returned `Err`, the
     /// protection snapshot changed, a narthex artifact directory still holds
-    /// objects this pass did not judge, or an open region has no collected
-    /// manifest version.
+    /// objects this pass did not judge, an open region has no collected
+    /// manifest version, or a dropped region's directory holds an SST object
+    /// written after the listing.
     pub extension_cleanup_failed: bool,
     /// `true` if the manifest snapshot or leadership changed before deletion;
     /// the caller retries the region next pass.
@@ -689,20 +690,22 @@ impl LocalGcWorker {
         // Nothing else reclaims the manifest and the drop marker of a dropped region. Remove the
         // directory before notifying extensions, which may check whether it is gone. A
         // referenced SST keeps it until the pass after the reference goes away.
-        if region.is_none()
-            && !remove_region_dir_once(
-                &self.access_layer.build_region_dir(region_id),
-                self.access_layer.object_store(),
-                false,
-            )
-            .await?
-            && tmp_ref_files.is_empty()
-            && !narthex_cleanup_pending
-        {
-            warn!(
-                "gc: dropped region {} keeps SST objects no region references, its directory is left behind",
-                region_id
-            );
+        let mut dropped_dir_pending = false;
+        if region.is_none() {
+            let region_dir = self.access_layer.build_region_dir(region_id);
+            if !remove_region_dir_once(&region_dir, self.access_layer.object_store(), false).await?
+                && tmp_ref_files.is_empty()
+                && !narthex_cleanup_pending
+            {
+                // An SST object written after the listing is reclaimed by the next pass.
+                dropped_dir_pending = self.has_listed_sst_object(&region_dir).await?;
+                if !dropped_dir_pending {
+                    warn!(
+                        "gc: dropped region {} keeps SST objects outside the paths GC lists, its directory is left behind",
+                        region_id
+                    );
+                }
+            }
         }
 
         // Notify extensions so they can clean up sidecar files. Fire when there
@@ -761,9 +764,38 @@ impl LocalGcWorker {
             removed_files: deletable_files,
             extension_cleanup_failed: extension_cleanup_failed
                 || dropped_files_deferred
-                || narthex_cleanup_pending,
+                || narthex_cleanup_pending
+                || dropped_dir_pending,
             snapshot_changed,
         })
+    }
+
+    /// Whether `region_dir` holds a Parquet or narthex object that a full listing judges.
+    async fn has_listed_sst_object(&self, region_dir: &str) -> Result<bool> {
+        let mut lister = self
+            .access_layer
+            .object_store()
+            .lister_with(region_dir)
+            .recursive(true)
+            .await
+            .context(OpenDalSnafu)?;
+        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+            let listed = if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
+                narthex_object_dir(region_dir, file_id, entry.path()).is_some()
+            } else {
+                // The full listing collects Parquet files only from the region root.
+                location::parent_dir(entry.path().trim_start_matches('/'))
+                    == Some(region_dir.trim_start_matches('/'))
+                    && matches!(
+                        location::parse_sst_object_path(entry.name()),
+                        Ok((_, SstObjectType::Parquet))
+                    )
+            };
+            if listed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Deletes `removed_files` and reclaims their narthex artifacts.

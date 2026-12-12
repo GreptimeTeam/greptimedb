@@ -1770,6 +1770,92 @@ async fn test_gc_removes_dropped_region_dir_after_last_sst() {
     }
 }
 
+/// Hides one object from the listings it wraps.
+struct HidingLister {
+    inner: oio::Lister,
+    hidden: String,
+}
+
+impl oio::List for HidingLister {
+    async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
+        loop {
+            match self.inner.next().await? {
+                Some(entry) if entry.path().ends_with(&self.hidden) => continue,
+                entry => return Ok(entry),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
+    let sst = format!("{}.parquet", FileId::random());
+    let hide = Arc::new(AtomicBool::new(true));
+    let (hidden, hide_factory) = (sst.clone(), hide.clone());
+    // The full listing lists the region root non-recursively; removing the directory lists recursively.
+    let mock_layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |_, args, inner| {
+            if hide_factory.load(Ordering::Relaxed) && !args.recursive() {
+                Box::new(HidingLister {
+                    inner,
+                    hidden: hidden.clone(),
+                })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(mock_layer);
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    store
+        .write(
+            &object_store::util::join_path(&region_dir, &sst),
+            Bytes::from_static(b"sst"),
+        )
+        .await
+        .unwrap();
+
+    for (hidden_from_listing, retry) in [(true, true), (false, false)] {
+        hide.store(hidden_from_listing, Ordering::Relaxed);
+        let worker = LocalGcWorker::try_new(
+            layer.clone(),
+            Some(engine.cache_manager()),
+            BTreeMap::from([(region_id, None)]),
+            engine.mito_config().gc.clone(),
+            FileRefsManifest::default(),
+            &engine.gc_limiter(),
+            true,
+            engine.region_hook(),
+        )
+        .await
+        .unwrap();
+        let report = worker.run().await.unwrap();
+        assert_eq!(report.need_retry_regions.contains(&region_id), retry);
+        assert_eq!(store.exists(&region_dir).await.unwrap(), retry);
+    }
+}
+
 #[tokio::test]
 async fn test_partial_drop_after_gc_removes_dropped_region_dir() {
     use store_api::region_request::RegionDropRequest;
