@@ -28,7 +28,7 @@ pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>
 
 /// Completes with the outcome of an append admitted by [`LogStore::submit_batch`].
 pub type AppendTicket<E> =
-    Pin<Box<dyn std::future::Future<Output = Result<AppendBatchResponse, E>> + Send>>;
+    Pin<Box<dyn std::future::Future<Output = Result<AppendBatchResponse, E>> + Send + Sync>>;
 
 pub use crate::logstore::entry::Id as EntryId;
 use crate::logstore::provider::Provider;

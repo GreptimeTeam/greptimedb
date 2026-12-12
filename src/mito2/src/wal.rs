@@ -386,7 +386,8 @@ impl<S: LogStore> Wal<S> {
 }
 
 /// Completes with the outcome of a submitted WAL batch.
-pub type WalTicket = BoxFuture<'static, Result<AppendBatchResponse>>;
+pub type WalTicket =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<AppendBatchResponse>> + Send + Sync>>;
 
 /// WAL batch writer.
 pub struct WalWriter<S: LogStore> {
