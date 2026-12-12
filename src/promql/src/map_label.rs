@@ -244,6 +244,41 @@ impl std::hash::Hash for LabelRewrite {
     }
 }
 
+/// Why `label_replace` or `label_join` refuses the arguments it was given.
+#[derive(Debug)]
+pub enum LabelRewriteError {
+    /// `label_replace`'s expression does not compile.
+    Expression { regex: String },
+    /// A source label name of `label_join` is empty.
+    Source { label: String },
+    /// A destination label name is empty.
+    Destination { function: &'static str },
+}
+
+impl fmt::Display for LabelRewriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Expression { regex } => {
+                write!(f, "invalid regular expression in label_replace(): {regex}")
+            }
+            Self::Source { label } => {
+                write!(f, "invalid source label name in label_join(): {label}")
+            }
+            Self::Destination { function } => {
+                write!(f, "invalid destination label name in {function}(): ")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LabelRewriteError {}
+
+impl From<LabelRewriteError> for DataFusionError {
+    fn from(error: LabelRewriteError) -> Self {
+        DataFusionError::Plan(error.to_string())
+    }
+}
+
 impl LabelRewrite {
     /// The label this rewrite writes.
     pub fn destination(&self) -> &str {
@@ -262,16 +297,20 @@ impl LabelRewrite {
     }
 
     /// `label_replace`'s change, failing on an invalid expression or an empty destination.
-    pub fn replace(dst: &str, replacement: &str, src: &str, regex: &str) -> Result<Self> {
-        let compiled = Regex::new(&format!("^(?s:{regex})$")).map_err(|_| {
-            DataFusionError::Plan(format!(
-                "invalid regular expression in label_replace(): {regex}"
-            ))
-        })?;
+    pub fn replace(
+        dst: &str,
+        replacement: &str,
+        src: &str,
+        regex: &str,
+    ) -> std::result::Result<Self, LabelRewriteError> {
+        let compiled =
+            Regex::new(&format!("^(?s:{regex})$")).map_err(|_| LabelRewriteError::Expression {
+                regex: regex.to_string(),
+            })?;
         if dst.is_empty() {
-            return Err(DataFusionError::Plan(
-                "invalid destination label name in label_replace(): ".into(),
-            ));
+            return Err(LabelRewriteError::Destination {
+                function: "label_replace",
+            });
         }
         Ok(Self(Change::Replace {
             dst: Arc::from(dst),
@@ -283,16 +322,20 @@ impl LabelRewrite {
     }
 
     /// `label_join`'s change, failing on an empty source or destination.
-    pub fn join(dst: &str, separator: &str, src: &[&str]) -> Result<Self> {
+    pub fn join(
+        dst: &str,
+        separator: &str,
+        src: &[&str],
+    ) -> std::result::Result<Self, LabelRewriteError> {
         if let Some(src) = src.iter().find(|src| src.is_empty()) {
-            return Err(DataFusionError::Plan(format!(
-                "invalid source label name in label_join(): {src}"
-            )));
+            return Err(LabelRewriteError::Source {
+                label: (*src).to_string(),
+            });
         }
         if dst.is_empty() {
-            return Err(DataFusionError::Plan(
-                "invalid destination label name in label_join(): ".into(),
-            ));
+            return Err(LabelRewriteError::Destination {
+                function: "label_join",
+            });
         }
         Ok(Self(Change::Join {
             dst: Arc::from(dst),

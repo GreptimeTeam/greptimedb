@@ -1737,22 +1737,20 @@ fn info_refuses_info_metrics_it_cannot_read_as_one_table() {
 
 #[test]
 fn a_statement_without_values_on_a_grid_is_refused() {
-    for (query, found) in [
-        ("x[5m]", "which is a matrix"),
-        ("\"a\"", "which is a string"),
-    ] {
-        let error = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
-            .expect_err(&format!("`{query}` compiled, and it should not have"));
-        assert!(
-            matches!(error, DataFusionError::NotImplemented(_)),
-            "`{query}` did not report NotImplemented: {error}"
-        );
-        let message = error.to_string();
-        assert!(
-            message.contains(found),
-            "`{query}` did not name the type it found: {message}"
-        );
-    }
+    // A string literal root is refused as an invalid argument before it reaches the type gate;
+    // `planner::test::a_string_literal_root_is_an_invalid_argument` covers that path.
+    let (query, found) = ("x[5m]", "which is a matrix");
+    let error = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
+        .expect_err(&format!("`{query}` compiled, and it should not have"));
+    assert!(
+        matches!(error, DataFusionError::NotImplemented(_)),
+        "`{query}` did not report NotImplemented: {error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(found),
+        "`{query}` did not name the type it found: {message}"
+    );
 }
 
 #[test]
@@ -4168,7 +4166,18 @@ fn an_invalid_label_replace_expression_fails_the_statement() {
         SeriesOrdering::KeyThenTime,
     )
     .unwrap_err();
-    assert!(matches!(error, DataFusionError::Plan(_)), "{error}");
+    // The compiler answers the planner's own error, so the statement keeps its `InvalidArguments`
+    // status instead of becoming a planning failure.
+    let DataFusionError::External(source) = &error else {
+        panic!("the refusal must carry the planner's error: {error}");
+    };
+    assert!(
+        matches!(
+            source.downcast_ref::<crate::promql::error::Error>(),
+            Some(crate::promql::error::Error::InvalidRegularExpression { regex, .. }) if regex == "("
+        ),
+        "{error}"
+    );
 }
 
 /// A multi-field row is one sample to `timestamp`, as in the existing planner.
