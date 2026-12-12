@@ -46,6 +46,11 @@ a fixed trailing window does not close the gap.
   late it was written. This holds under the assumptions stated in
   [What the argument assumes](#what-the-argument-assumes), and it excludes a row
   that becomes readable again through a removal, as described under Non-goals.
+- Each run extends the range to the run's end time. Besides the chunks of the
+  added range, a run exports again only the existing chunks whose time ranges
+  were written since the previous run, at the granularity of SST file time
+  ranges. The data a run exports therefore follows those writes, not the size
+  of the snapshot. Table changes are the exception; see [Cost](#cost).
 - All Mito table types are covered: last-row and last-non-null tables,
   append-mode tables, and Metric tables in both layouts.
 - No server change is required. The CLI keeps talking SQL over HTTP. What only
@@ -171,7 +176,7 @@ sequenceDiagram
     C->>S: region_info, giving F(r) and the leader node
     C->>S: ssts_manifest, giving the time range and sequence of each file
     C->>S: region_info again, to check the leader did not change
-    C->>S: region_peers and partitions, for the peers and the partitioning
+    C->>S: region_peers, for the regions of each table
     Note over C: dirty files = sequence above W(r) or NULL, and not in K(r)<br/>plan = added range + dirty chunks + non-additive DDL chunks
     C->>O: stage merged schema files under schema/pending/
     C->>O: manifest, record the plan as pending
@@ -179,11 +184,11 @@ sequenceDiagram
     loop each planned chunk
         C->>S: COPY DATABASE with START_TIME and END_TIME
         S->>O: data files in a new chunk directory
+        C->>O: schema files, add tables created since staging, if any
         C->>O: manifest, add the new chunk and remove the replaced one
         C->>O: delete the directory of the replaced chunk
     end
-    C->>S: region_info and partitions again, to compare the partitioning
-    C->>O: manifest, store F(r) as W(r) unless the table changed, new range end, clear pending
+    C->>O: manifest, store F(r) as W(r), new range end, clear pending
     C->>O: delete schema/pending/
 ```
 
@@ -197,9 +202,7 @@ The CLI reads these existing tables through the default `greptime` catalog:
 - `information_schema.ssts_manifest`: `region_id`, `table_id`, `file_id`,
   `min_ts`, `max_ts`, `sequence`, `visible`, `node_id`.
 - `information_schema.tables` and `information_schema.region_peers`, to resolve
-  tables, their regions and the peers of each region.
-- `information_schema.partitions`: `greptime_partition_id` and
-  `partition_description`, the partition rule of each region.
+  tables and their regions.
 
 The `region_info` and `ssts_manifest` queries are restricted by `table_id`. For
 `ssts_manifest` the datanodes use that predicate to skip the manifests of other
@@ -207,10 +210,9 @@ regions. `region_info` builds an entry for every open region on each datanode
 and filters afterwards, so the CLI reads it for all tables in scope at once, not
 once per table. `region_peers` has no `table_id` column and resolves the routes
 of every table before it filters, so the CLI also reads it once for all tables.
-`partitions` is read per table, with `table_schema` and `table_name` given. Both
-are served from caches of the frontend, which a route change refreshes by a
-broadcast from the metasrv or, failing that, when the entry expires, by default
-ten minutes after it was loaded. The CLI does not
+It is served from the route cache of the frontend, which a route change
+refreshes by a broadcast from the metasrv or, failing that, when the entry
+expires, by default ten minutes after it was loaded. The CLI does not
 filter on `sequence` in SQL, because it also needs the files whose sequence is
 `NULL`. Listing reads in-memory manifest metadata and does no object-store IO.
 
@@ -230,7 +232,7 @@ the CLI puts every Metric physical table of each snapshot schema in scope
 directly (enumerated the same way as during schema export) instead of resolving
 `on_physical_table` from logical tables. The Mito data region of each physical
 table has the same table id and region sequence with `region_group = 0`.
-Metadata regions are ignored. The peers of a data region are read from the
+Metadata regions are ignored. The data regions are taken from the
 `region_peers` rows of the physical table.
 
 ## Detection
@@ -259,20 +261,9 @@ The leader row is the single row of the region whose `role` starts with
 - a region in scope has no leader row, or more than one, in step 1 or step 3;
 - the `state` of that row is not `Leader(Writable)` in step 1 or step 3. This
   includes staging, editing, altering, truncating and downgrading states;
-- the leader's `node_id` differs between step 1 and step 3;
-- the `region_info` result of step 1 or step 3 shows the region, in any role,
-  on a node that the `region_peers` result does not list as a peer of the
-  region. Such a node can be a migration candidate that is not in the route
-  yet, or a node that lost the region and can still answer a scan from its
-  older state.
+- the leader's `node_id` differs between step 1 and step 3.
 
 A failed detection changes nothing and can be retried.
-
-Detection also records the partitioning of each table: the regions that
-`region_info` reports for it and the `partition_description` of each, with a
-`NULL` description kept as such. For a Metric logical table this is the
-partitioning of its physical table. The check after the export compares against
-it; see [Run lifecycle](#run-lifecycle-and-interruption).
 
 A region that is closed or still reopening during step 2 returns no rows, which
 looks the same as a region without files. A run therefore never advances a
@@ -388,11 +379,8 @@ assumption:
   registered datanode, but the export scan is routed by the route cache of the
   frontend. A frontend with a stale cache can send the scan to a node that lost
   the region's leadership and still has the region open, to a follower that has
-  not caught up, or to the regions of a route from before a split. The check
-  in detection for a region on a node that is not a peer fails a run in which
-  the two `region_info` reads show such a node. It says nothing about a node
-  that is not registered, about a follower peer, or about the time between
-  detection and the scans.
+  not caught up, or to the regions of a route from before a split. The CLI
+  cannot see which node answered a scan.
 - **A table that changes while a run exports it.** The regions of a table are
   scanned separately. A repartition that takes effect between two of those
   scans can move a row from a region that is scanned later to one that was
@@ -408,21 +396,6 @@ and so is a file that a region newly admits and does not know. A file that the
 region already knows is not, whatever its sequence. Whether the row is repaired
 therefore depends on where its file ended up.
 
-The check after the export covers part of this. It compares the partitioning
-that detection recorded with the partitioning after the last chunk, and a table
-for which the two differ loses its state, so that all of its files are dirty in
-the next run. The two can be equal although the partitioning changed in
-between:
-
-- the cache of the frontend held the same route at both reads;
-- both reads saw a route that the metasrv had published and the regions had not
-  applied yet;
-- two different partition rules have the same description text;
-- the change was reversed before the second read.
-
-They can also differ although nothing relevant changed, which costs one more
-export of the table.
-
 A snapshot with a missed row that no later run repairs can only be repaired by
 creating it again with `--force`, which deletes it first.
 
@@ -436,9 +409,9 @@ creating it again with `--force`, which deletes it first.
 | `min_ts` or `max_ts` is `NULL` (the value does not fit in nanoseconds) | Unbounded on that side |
 | A file above the watermark, or with a `NULL` sequence, that is listed but not yet visible to scans | Not added to `K(r)`, so it stays dirty in the next run |
 | Files admitted by a region edit into a region that is not flushed afterwards | They stay above the watermark and are in `K(r)` after the first run that lists them as visible |
-| A node that lost the region still has it open and answers scans from its older state | Detection fails while `region_info` shows the region on a node that is not a peer; see [What the argument assumes](#what-the-argument-assumes) for what this does not catch |
-| A table is repartitioned while a run exports it | The check after the export resets the table when the partitioning it reads differs from the one detection recorded; it must not happen during a run |
-| A table is renamed while a run exports it | Not reliably detected; it must not happen during a run |
+| A node that lost the region still has it open and answers scans from its older state | Not detected; see [What the argument assumes](#what-the-argument-assumes) |
+| A table is repartitioned or renamed while a run exports it | Not detected; it must not happen during a run |
+| A table is created while a run exports it | Its definition is added to the DDL before a chunk holding its data commits |
 | The `append_mode` of a table changes | The region is treated as having no watermark and no known files |
 | A table drops or retypes a column, changes engine/role, is recreated incompatibly, or has its dropped name reused by a view | Every existing `Completed` chunk that holds data for the affected table(s) is exported again; purely additive `ADD COLUMN` (nullable or with a `DEFAULT`) keeps existing chunks |
 | Staging files listed with `visible = false` | Counted like any other file; the files admitted later get a sequence above the watermark |
@@ -471,6 +444,18 @@ and table name it was exported under.
 - **Created table.** Its regions have no watermark, so every file of the table
   is dirty and the chunks that hold its data are exported. Chunks that are kept
   have no file for it, which is valid: it had no data there.
+- **Table created during a run.** `COPY DATABASE` enumerates the tables of a
+  schema when it runs, so a chunk can hold a table that was created after the
+  DDL was staged, most often a Metric logical table. Before such a chunk
+  commits, the CLI fetches the definition of every table that the chunk holds
+  and the staged DDL lacks, and of its physical table when the DDL lacks that
+  too, adds them to the staged schema files in dependency order, and copies
+  those to `schema/`. If such a table has been dropped by then, the export is
+  retried under a new id. The regions of such a table were not in scope for the
+  run, so the next run finds them without a watermark and exports all of their
+  files. A table dropped and created again under the same name during a run is
+  exported under the staged definition, so import can fail on the chunks that
+  hold its new data until the next run exports them again.
 - **Dropped table.** Its definition stays in the DDL and its data stays in the
   chunks that are kept. A chunk that is exported again no longer contains it.
 - **Renamed table.** A rename keeps the table id and region ids, but the
@@ -560,7 +545,13 @@ causes that time range to be exported again for every schema.
 
 A chunk that is exported again gets a new chunk id and is written to its own
 directory, `data/<schema>/<new_id>/`. Ids come from a counter stored in the
-manifest and are never reused. When the export of the new chunk is complete, a
+manifest and are never reused. A planned chunk gets its id when the plan is
+recorded. A packed export keeps writing the objects it has started after the
+request is dropped, so an attempt must not write into the directory of an
+earlier one. A resumed run
+therefore gives every chunk that is not committed a new id, in one manifest
+write before it exports any, and a retry of a failed export takes a new id the
+same way. When the export of the new chunk is complete, a
 single manifest write adds the new chunk and removes the chunk it replaces. In
 the default layout the new chunk is `Completed` when any data file is produced,
 or `Skipped` when none is (for Parquet, `COPY DATABASE TO` writes a zero-row
@@ -584,8 +575,8 @@ tasks by chunk id and does not depend on either.
 
 The storage layer needs two operations it does not have today: delete all
 objects under a chunk prefix regardless of file names, and list the chunk
-directories of a schema. Both layouts use the first to clear the directory of a
-chunk before exporting it.
+directories of a schema. Together they delete the directories of replaced
+chunks and of interrupted attempts.
 
 ## Manifest
 
@@ -610,7 +601,7 @@ them, with two version-3 rules for pending runs: `chunks` may be empty when
 first run before any chunk commits), and `time_range.end` may be absent while
 `incremental.pending` is present. `pending.chunks` itself may be empty (for
 example on a no-op run with `E == E0`, or between the last chunk commit and step
-7). `from_json` requires the `chunks` and `files` arrays for version 3 too, and
+6). `from_json` requires the `chunks` and `files` arrays for version 3 too, and
 `is_packed()` must test `data_layout`, since version no longer implies the
 layout. `is_complete()` and `export-v2 list` treat a version-3 snapshot with
 `pending != null` as incomplete. For version-3 snapshots the resume validation
@@ -637,9 +628,6 @@ manifest are replaced by the rules of this RFC.
     "pending": {
       "range_end": "2026-11-26T11:00:00Z",
       "regions": { "...": "same shape as above, the state to commit" },
-      "tables": {
-        "1024": { "partitions": { "4398046511104": "host < m", "4398046511105": "host >= m" } }
-      },
       "chunks": [
         { "id": 612, "time_range": { "start": "...", "end": "..." }, "replaces": [588] },
         { "id": 613, "time_range": { "start": "...", "end": "..." }, "replaces": [] }
@@ -654,11 +642,8 @@ exported live in `pending`. `regions` is keyed by region id; `schema` and
 `table` are recorded for regions of ordinary tables. `pending.regions` holds the
 state to commit for every region in scope. For a region whose listing was empty
 that is its unchanged entry, or no entry when it had none or when its recorded
-name or `append_mode` no longer matches. `pending.tables` holds the partitioning
-that detection recorded, keyed by the id of the table that owns the regions, the
-physical table for a Metric table. Each region id maps to its partition
-description, or to `null` when the description is `NULL`. `pending` is `null`
-between runs.
+name or `append_mode` no longer matches. The `id` of a pending chunk is the id
+of its latest export attempt. `pending` is `null` between runs.
 
 ## Run lifecycle and interruption
 
@@ -673,30 +658,24 @@ between runs.
 3. Write `pending` and the advanced `next_chunk_id` in one manifest write.
 4. Copy the staged schema files for `manifest.schemas` (and `schemas.json`)
    from `schema/pending/` to `schema/`, leaving `schema/pending/` intact so a
-   crash mid-copy is idempotent on resume. Never re-fetch live source DDLs on
-   resume. From here on the DDL describes every table that a kept or a new chunk
-   can hold.
-5. For each planned chunk not yet committed: clear its directory, export it,
-   then commit the replacement as described above and remove it from `pending`.
-   Chunks may be exported concurrently under `--chunk-parallelism`; commits are
-   serialized.
-6. Check the partitioning. Read the regions of every table from `region_info`
-   and their partition rules from `partitions` again, and compare them with
-   `pending.tables`. Tables are looked up by id, so that a rename does not hide
-   them. A table that differs, that no longer exists, or whose regions do not
-   match loses its state: the run stores no entry for its regions, so the next
-   run finds them without a watermark and without known files, and all of their
-   files are dirty. This step also runs when a resumed run has no chunk left to
-   export.
-7. Commit the remaining `regions` and the range end, drop the entries of regions
+   crash mid-copy is idempotent on resume. Live source DDLs are not fetched
+   again on resume, except for tables created during the run. From here on the
+   DDL describes every table that a kept chunk can hold.
+5. For each planned chunk not yet committed: export it under the id rules of
+   [Replacing a chunk](#replacing-a-chunk), add the definitions of tables
+   created during the run that it holds, as described in
+   [Tables that appear, disappear or change](#tables-that-appear-disappear-or-change),
+   then commit the replacement and remove it from `pending`. Chunks may be
+   exported concurrently under `--chunk-parallelism`; commits are serialized.
+6. Commit the remaining `regions` and the range end, drop the entries of regions
    that are no longer in scope, and clear `pending`, in one manifest write; then
    delete `schema/pending/`.
 
 After finishing a pending run, the same invocation starts a new run. The first
 run has no previous DDL baseline to protect, so it writes `schema/` directly
 before writing the initial manifest (preserving the manifest as the commit
-point, as today) and then runs steps 5 through 7 with `time_range.end` unset
-until step 7.
+point, as today) and then runs steps 5 and 6 with `time_range.end` unset
+until step 6.
 
 After the manifest is read, chunk directories that belong neither to `chunks`
 nor to `pending` are deleted; if `pending` is `null`, any leftover
@@ -708,10 +687,9 @@ and data chunks unchanged (at most a stray `schema/pending/` directory remains,
 which the next run deletes). A run interrupted later is finished by the next
 invocation without detecting again. The plan, the staged schema files, and the
 recorded state are used as they are, which rests on the assumption in
-[What the argument assumes](#what-the-argument-assumes). A long interruption
-gives a table more time to change, and step 6 compares against the partitioning
-that detection recorded before it. Chunks that were committed before a table
-lost its state stay as they are until a later run replaces them.
+[What the argument assumes](#what-the-argument-assumes). A run is in progress
+until step 6, so a long interruption extends the time in which tables must not
+be repartitioned or renamed.
 
 A snapshot with a pending run can be imported once at least one run has
 completed (`time_range.end` is set and `chunks` is non-empty). If `pending` is
@@ -816,11 +794,38 @@ do today when the same snapshot is imported twice.
   After a repartition it can hold every file of the affected regions, until a
   flush raises the watermark above them or compaction replaces them. Files with
   a `NULL` sequence stay in it until compaction replaces them.
-- **Detection queries.** Three `region_info` reads and one `region_peers` read
-  for the whole run, and one `ssts_manifest` read and two `partitions` reads per
-  table. `region_info` is evaluated on every datanode for all of its open
-  regions, and `region_peers` resolves the routes of every table of the
-  catalog.
+- **Detection queries.** Two `region_info` reads and one `region_peers` read
+  for the whole run, and one `ssts_manifest` read per table. `region_info` is
+  evaluated on every datanode for all of its open regions, and `region_peers`
+  resolves the routes of every table of the catalog.
+
+A prototype measured these costs on a local standalone instance, a debug build
+of `main` at `8aeb7ed4e2`. It wrote one table with one region and five series,
+one row per series per minute, flushed four times per hour, ran an incremental
+run every 30 minutes, and used 30-minute chunks. After every run it compared the
+snapshot with a full scan, and no run missed a row. The table counts the
+existing chunks exported again, not the added range, and their rows as a share
+of all rows written.
+
+| Case | Compaction window | Exported again |
+| --- | --- | --- |
+| In-order writes for 12 hours | 2h | 12 chunks, 50% |
+| In-order writes for 30 hours | 1d | 60 chunks, 100% |
+| In-order writes for 16 hours, three late rows and one overwrite after hour 8 | 2h | 18 chunks, 56% |
+| In-order writes for 8 hours, then `ADMIN compact_table` with a one-day strict window and no writes | 2h | 8 chunks, 50% |
+| In-order writes for 9 hours, late rows left in the memtable across a restart | 2h | 20 chunks, 111% |
+
+In-order writes cost one chunk per hour. Each hourly compaction merges the two
+files that the previous run exported with two new ones, and the output has a
+sequence above the watermark. With the one-day window, one merge of the
+window's L1 files that included a new file exported the 31 chunks of the day so
+far again. The late rows cost two chunks in the run after their flush. The
+compaction that later merged the late files with their windows produced files
+at or below the watermark and cost nothing, and so did the manual compaction.
+Neither a graceful nor a killed restart flushed the memtable. The late rows
+were missing until the first run after the next flush. By then compaction had
+merged them with their windows, so that run exported both two-hour windows
+again.
 
 # Drawbacks
 
@@ -849,6 +854,20 @@ enabled, a late file compacted with an older file yields an output the engine no
 longer trusts, which is the case this RFC is about. Deletes, TTL and `TRUNCATE`
 are invisible to such a scan, a sequence is meaningful only inside one region,
 and the watermark cannot be returned to an HTTP SQL client today.
+
+## Detect new files by id
+
+A run could store the ids of all visible files and treat every listed file that
+it has not seen as dirty. That needs no sequence, no `region_info` read and none
+of the watermark rules. Compaction gives every output a new id, so a file that
+compaction rewrote without new rows is dirty as well. In the prototype described
+under [Cost](#cost), this rule exported 26 chunks again instead of 18 in the
+late-write case, because the merge of the late files with their windows ran
+after the run that detected them. With the one-day window it exported 108
+instead of 60. When the day ended, its nine L1 files were merged, and the whole
+day was exported once more. After the manual compaction, with no writes, it
+exported every chunk again. Its cost follows the compaction policy, not the
+writes.
 
 ## Delay the export or re-export a trailing window
 
@@ -887,17 +906,17 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
 2. **Scans answered by an older copy of a region.** The first assumption in
    [What the argument assumes](#what-the-argument-assumes) can only be enforced
    by the server, for example by a datanode that rejects a scan for a region it
-   does not lead unless the request asks for a follower read. The check on the
-   client side misses an old leader whose registration expired, a follower peer
-   that has not caught up, and a route from before a split. See
+   does not lead unless the request asks for a follower read. The CLI cannot
+   detect an old leader that still has the region open, a follower peer that
+   has not caught up, or a route from before a split. See
    [#10719](https://github.com/GreptimeTeam/greptimedb/issues/10719).
-3. **Tables that change during a run.** No datanode reports the partition rule
-   of a region over SQL, and `information_schema.partitions` is served from the
-   route cache of the frontend, so the check after the export can miss a
-   repartition. A counter in `region_info` that advances whenever a region
-   installs a new partition rule, compared before detection and after the last
-   scan, would make it reliable. A rename leaves no trace on the regions at
-   all.
+3. **Tables that change during a run.** The CLI cannot detect a repartition or
+   a rename while a run exports. No datanode reports the partition rule of a
+   region over SQL, and `information_schema.partitions` is served from the
+   route cache of the frontend. A counter in `region_info` that advances
+   whenever a region installs a new partition rule, compared before detection
+   and after the last scan, would let a run detect a repartition. A rename
+   leaves no trace on the regions at all.
 4. **Replacement granularity.** Replacing a chunk for all schemas is simple but
    exports schemas that did not change. Per-schema replacement would need chunk
    metadata per schema.
@@ -916,12 +935,8 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
   applied, is exported.
 - A table that is repartitioned and not written afterwards is not exported
   again by every run.
-- A table loses its state when the partitioning read after the export differs
-  from the one detection recorded, and the next run exports its files again.
 - A table whose `append_mode` changes between two runs is exported again,
   including the rows that deduplication hid before.
-- Detection fails when a `region_info` read shows a region in scope on a node
-  that `region_peers` does not list as a peer.
 - A region whose table was renamed loses its stored state even when its listing
   is empty.
 - Detection fails without changing the snapshot when a region in scope has no
@@ -948,6 +963,11 @@ Rejected for the reasons given in [Replacing a chunk](#replacing-a-chunk).
   each completed by the next invocation. `verify` fails while `pending` is
   present and passes afterwards, and `import-v2` rejects an interrupted first
   run.
+- A resumed run and a retried chunk export write only into chunk directories
+  that no earlier attempt used.
+- A table created while a run exports, including while the run is pending, is
+  in the DDL of every committed chunk that holds its data, in both layouts, and
+  the next run exports its files again.
 - A fresh import of an updated snapshot equals the source for the exported
   range, when all rows were flushed before the run, the source did not change
   during it, and nothing was removed.
