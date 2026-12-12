@@ -427,6 +427,7 @@ cell() {
         -e "ENDPOINT=http://127.0.0.1:4000/v1/sql?db=public&format=greptimedb_v1" \
         -e "TARGET_IMAGE=$GREPTIMEDB_IMAGE" -e "TARGET_VERSION=$version" -e "TARGET_DIGEST=${GREPTIMEDB_IMAGE##*@}" \
         -e "TARGET_ID=$name" -e TARGET_HOST=127.0.0.1 -e PREPARE_WORKERS= -e "MAX_IN_FLIGHT=$concurrency" \
+        -e "SKIP_FLUSH_TABLE=$(jq -r .restart <<< "$spec")" \
         -e "GREPTIMEDB_BATCH_SIZE=$(jq -r .batch_rows "$PLAN")" --entrypoint /bin/bash \
         "$RUNTIME_IMAGE" "${load[@]}" > "$dir/load.log" 2>&1
     load_seconds=$(elapsed "$started")
