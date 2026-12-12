@@ -27,11 +27,10 @@ use axum_extra::TypedHeader;
 use bytes::Bytes;
 use chrono::DateTime;
 use common_query::prelude::greptime_timestamp;
-use common_telemetry::{error, warn};
 use headers::ContentType;
 use jsonb::Value;
 use lazy_static::lazy_static;
-use loki_proto::logproto::LabelPairAdapter;
+use loki_proto::logproto::{EntryAdapter, LabelPairAdapter, StreamAdapter};
 use loki_proto::prost_types::Timestamp as LokiTimestamp;
 use pipeline::util::to_pipeline_version;
 use pipeline::{
@@ -46,7 +45,7 @@ use table::requests::{SEMANTIC_SIGNAL_TYPE, SEMANTIC_SOURCE, SIGNAL_TYPE_LOG, SO
 use vrl::value::{KeyString, Value as VrlValue};
 
 use crate::error::{
-    DecodeLokiRequestSnafu, DecompressSnappyLokiRequestSnafu, InvalidLokiLabelsSnafu,
+    DecodeLokiRequestSnafu, DecompressSnappyLokiRequestSnafu, Error, InvalidLokiLabelsSnafu,
     InvalidLokiPayloadSnafu, ParseJsonSnafu, PipelineSnafu, Result, UnsupportedContentTypeSnafu,
 };
 use crate::http::HttpResponse;
@@ -229,10 +228,10 @@ async fn build_loki_pipeline_context_req(
         PipelineDefinition::from_name(&pipeline_name, version, None).context(PipelineSnafu)?;
     let pipeline_ctx = PipelineContext::new(&def, &pipeline_params, Channel::Loki);
 
-    let values = extract_item::<LokiPipeline>(content_type, bytes, memory_limiter)
-        .await?
-        .map(|item| item.map)
-        .collect::<Vec<_>>();
+    let mut values = Vec::new();
+    for item in extract_item::<LokiPipeline>(content_type, bytes, memory_limiter).await? {
+        values.push(item?.map);
+    }
 
     let req = PipelineIngestRequest {
         table: table_name,
@@ -252,6 +251,7 @@ async fn build_loki_raw_insert_request(
     let mut rows = Vec::with_capacity(256);
     let loki_rows = extract_item::<LokiRawItem>(content_type, bytes, memory_limiter).await?;
     for loki_row in loki_rows {
+        let loki_row = loki_row?;
         let mut row = init_row(
             schema_info.schema.len(),
             loki_row.ts,
@@ -288,26 +288,33 @@ async fn extract_item<T>(
     content_type: ContentType,
     bytes: Bytes,
     memory_limiter: &crate::request_memory_limiter::ServerMemoryLimiter,
-) -> Result<Box<dyn Iterator<Item = T>>>
+) -> Result<Box<dyn Iterator<Item = Result<T>>>>
 where
     LokiMiddleItem<VrlValue>: Into<T>,
     LokiMiddleItem<Vec<LabelPairAdapter>>: Into<T>,
 {
     match content_type {
         x if x == *JSON_CONTENT_TYPE => Ok(Box::new(
-            LokiJsonParser::from_bytes(bytes)?.flat_map(|item| item.into_iter().map(|i| i.into())),
+            LokiJsonParser::from_bytes(bytes)?.map(|item| item.map(Into::into)),
         )),
         x if x == *PB_CONTENT_TYPE => Ok(Box::new(
             LokiPbParser::from_bytes(bytes, memory_limiter)
                 .await?
-                .flat_map(|item| item.into_iter().map(|i| i.into())),
+                .map(|item| item.map(Into::into)),
         )),
         _ => UnsupportedContentTypeSnafu { content_type }.fail(),
     }
 }
 
 struct LokiJsonParser {
-    pub streams: VecDeque<VrlValue>,
+    streams: std::iter::Enumerate<std::vec::IntoIter<VrlValue>>,
+    current_stream: Option<JsonStreamParser>,
+}
+
+struct JsonStreamParser {
+    stream_index: usize,
+    lines: std::iter::Enumerate<std::vec::IntoIter<VrlValue>>,
+    labels: BTreeMap<String, String>,
 }
 
 impl LokiJsonParser {
@@ -333,110 +340,139 @@ impl LokiJsonParser {
         };
 
         Ok(Self {
-            streams: streams.into(),
+            streams: streams.into_iter().enumerate(),
+            current_stream: None,
         })
     }
 }
 
-impl Iterator for LokiJsonParser {
-    type Item = JsonStreamItem;
+fn invalid_loki_payload<T>(msg: String) -> Result<T> {
+    InvalidLokiPayloadSnafu { msg }.fail()
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some(stream) = self.streams.pop_front() {
-            // get lines from the map
-            let VrlValue::Object(mut map) = stream else {
-                warn!("stream is not an object, {:?}", stream);
-                continue;
-            };
-            let Some(lines) = map.remove(LINES_KEY) else {
-                warn!("missing lines on stream, {:?}", map);
-                continue;
-            };
-            let VrlValue::Array(lines) = lines else {
-                warn!("lines is not an array, {:?}", lines);
-                continue;
-            };
+fn parse_json_stream(stream_index: usize, stream: VrlValue) -> Result<JsonStreamParser> {
+    let VrlValue::Object(mut map) = stream else {
+        return invalid_loki_payload(format!("stream {stream_index} is not an object"));
+    };
 
-            // get labels
-            let labels = map
-                .remove(LABEL_KEY)
-                .and_then(|m| match m {
-                    VrlValue::Object(labels) => Some(labels),
-                    _ => None,
-                })
-                .map(|m| {
-                    m.into_iter()
-                        .filter_map(|(k, v)| match v {
-                            VrlValue::Bytes(v) => {
-                                Some((k.into(), String::from_utf8_lossy(&v).to_string()))
-                            }
-                            _ => None,
-                        })
-                        .collect::<BTreeMap<String, String>>()
-                });
+    let lines = map
+        .remove(LINES_KEY)
+        .with_context(|| InvalidLokiPayloadSnafu {
+            msg: format!("stream {stream_index} is missing `{LINES_KEY}`"),
+        })?;
+    let VrlValue::Array(lines) = lines else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} field `{LINES_KEY}` is not an array"
+        ));
+    };
 
-            return Some(JsonStreamItem {
-                lines: lines.into(),
-                labels,
-            });
-        }
-        None
+    let labels_value = map
+        .remove(LABEL_KEY)
+        .with_context(|| InvalidLokiPayloadSnafu {
+            msg: format!("stream {stream_index} is missing `{LABEL_KEY}`"),
+        })?;
+    let VrlValue::Object(label_map) = labels_value else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} field `{LABEL_KEY}` is not an object"
+        ));
+    };
+    let mut labels = BTreeMap::new();
+    for (key, value) in label_map {
+        let key: String = key.into();
+        let VrlValue::Bytes(value) = value else {
+            return invalid_loki_payload(format!(
+                "stream {stream_index} label `{key}` value is not a string"
+            ));
+        };
+        labels.insert(key, String::from_utf8_lossy(&value).to_string());
     }
+
+    Ok(JsonStreamParser {
+        stream_index,
+        lines: lines.into_iter().enumerate(),
+        labels,
+    })
 }
 
-struct JsonStreamItem {
-    pub lines: VecDeque<VrlValue>,
-    pub labels: Option<BTreeMap<String, String>>,
+fn parse_json_line(
+    stream_index: usize,
+    line_index: usize,
+    line: VrlValue,
+    labels: &BTreeMap<String, String>,
+) -> Result<LokiMiddleItem<VrlValue>> {
+    let VrlValue::Array(line) = line else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} is not an array"
+        ));
+    };
+    if line.len() < 2 {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} has fewer than two elements"
+        ));
+    }
+    let mut line: VecDeque<VrlValue> = line.into();
+
+    let Some(ts_value) = line.pop_front() else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} has fewer than two elements"
+        ));
+    };
+    let VrlValue::Bytes(ts) = ts_value else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} timestamp is not a string"
+        ));
+    };
+    let ts = String::from_utf8_lossy(&ts);
+    let Ok(ts) = ts.parse::<i64>() else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} timestamp is not an integer string"
+        ));
+    };
+
+    let Some(line_value) = line.pop_front() else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} has fewer than two elements"
+        ));
+    };
+    let VrlValue::Bytes(line_text) = line_value else {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} body is not a string"
+        ));
+    };
+
+    let structured_metadata = line.pop_front();
+
+    Ok(LokiMiddleItem {
+        ts,
+        line: String::from_utf8_lossy(&line_text).to_string(),
+        structured_metadata,
+        labels: Some(labels.clone()),
+    })
 }
 
-impl Iterator for JsonStreamItem {
-    type Item = LokiMiddleItem<VrlValue>;
+impl Iterator for LokiJsonParser {
+    type Item = Result<LokiMiddleItem<VrlValue>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(line) = self.lines.pop_front() {
-            let VrlValue::Array(line) = line else {
-                warn!("line is not an array, {:?}", line);
-                continue;
-            };
-            if line.len() < 2 {
-                warn!("line is too short, {:?}", line);
-                continue;
+        loop {
+            if let Some(stream) = self.current_stream.as_mut() {
+                if let Some((line_index, line)) = stream.lines.next() {
+                    return Some(parse_json_line(
+                        stream.stream_index,
+                        line_index,
+                        line,
+                        &stream.labels,
+                    ));
+                }
+                self.current_stream = None;
             }
-            let mut line: VecDeque<VrlValue> = line.into();
 
-            // get ts
-            let ts = line.pop_front().and_then(|ts| match ts {
-                VrlValue::Bytes(ts) => String::from_utf8_lossy(&ts).parse::<i64>().ok(),
-                _ => {
-                    warn!("missing or invalid timestamp, {:?}", ts);
-                    None
-                }
-            });
-            let Some(ts) = ts else {
-                continue;
-            };
-
-            let line_text = line.pop_front().and_then(|l| match l {
-                VrlValue::Bytes(l) => Some(String::from_utf8_lossy(&l).to_string()),
-                _ => {
-                    warn!("missing or invalid line, {:?}", l);
-                    None
-                }
-            });
-            let Some(line_text) = line_text else {
-                continue;
-            };
-
-            let structured_metadata = line.pop_front();
-
-            return Some(LokiMiddleItem {
-                ts,
-                line: line_text,
-                structured_metadata,
-                labels: self.labels.clone(),
-            });
+            let (stream_index, stream) = self.streams.next()?;
+            match parse_json_stream(stream_index, stream) {
+                Ok(stream) => self.current_stream = Some(stream),
+                Err(error) => return Some(Err(error)),
+            }
         }
-        None
     }
 }
 
@@ -565,7 +601,14 @@ impl From<LokiMiddleItem<VrlValue>> for LokiPipeline {
 }
 
 pub struct LokiPbParser {
-    pub streams: VecDeque<loki_proto::logproto::StreamAdapter>,
+    streams: std::iter::Enumerate<std::vec::IntoIter<StreamAdapter>>,
+    current_stream: Option<LokiPbStreamParser>,
+}
+
+struct LokiPbStreamParser {
+    stream_index: usize,
+    entries: std::iter::Enumerate<std::vec::IntoIter<EntryAdapter>>,
+    labels: BTreeMap<String, String>,
 }
 
 impl LokiPbParser {
@@ -580,9 +623,47 @@ impl LokiPbParser {
             .context(DecodeLokiRequestSnafu)?;
 
         Ok(Self {
-            streams: req.streams.into(),
+            streams: req.streams.into_iter().enumerate(),
+            current_stream: None,
         })
     }
+}
+
+fn parse_pb_stream(stream_index: usize, stream: StreamAdapter) -> Result<LokiPbStreamParser> {
+    let labels = parse_loki_labels(&stream.labels).map_err(|error| match error {
+        Error::InvalidLokiLabels { msg, location } => Error::InvalidLokiLabels {
+            msg: format!("stream {stream_index}: {msg}"),
+            location,
+        },
+        error => error,
+    })?;
+
+    Ok(LokiPbStreamParser {
+        stream_index,
+        entries: stream.entries.into_iter().enumerate(),
+        labels,
+    })
+}
+
+fn parse_pb_entry(
+    stream_index: usize,
+    entry_index: usize,
+    entry: EntryAdapter,
+    labels: &BTreeMap<String, String>,
+) -> Result<LokiMiddleItem<Vec<LabelPairAdapter>>> {
+    let Some(ts) = entry.timestamp else {
+        return InvalidLokiPayloadSnafu {
+            msg: format!("stream {stream_index} entry {entry_index} is missing a timestamp"),
+        }
+        .fail();
+    };
+
+    Ok(LokiMiddleItem {
+        ts: prost_ts_to_nano(&ts),
+        line: entry.line,
+        structured_metadata: Some(entry.structured_metadata),
+        labels: Some(labels.clone()),
+    })
 }
 
 async fn snappy_decompress_loki_request(
@@ -616,52 +697,28 @@ async fn snappy_decompress_loki_request(
 }
 
 impl Iterator for LokiPbParser {
-    type Item = PbStreamItem;
+    type Item = Result<LokiMiddleItem<Vec<LabelPairAdapter>>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let stream = self.streams.pop_front()?;
+        loop {
+            if let Some(stream) = self.current_stream.as_mut() {
+                if let Some((entry_index, entry)) = stream.entries.next() {
+                    return Some(parse_pb_entry(
+                        stream.stream_index,
+                        entry_index,
+                        entry,
+                        &stream.labels,
+                    ));
+                }
+                self.current_stream = None;
+            }
 
-        let labels = parse_loki_labels(&stream.labels)
-            .inspect_err(|e| {
-                error!(e; "failed to parse loki labels, {:?}", stream.labels);
-            })
-            .ok();
-
-        Some(PbStreamItem {
-            entries: stream.entries.into(),
-            labels,
-        })
-    }
-}
-
-pub struct PbStreamItem {
-    pub entries: VecDeque<loki_proto::logproto::EntryAdapter>,
-    pub labels: Option<BTreeMap<String, String>>,
-}
-
-impl Iterator for PbStreamItem {
-    type Item = LokiMiddleItem<Vec<LabelPairAdapter>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some(entry) = self.entries.pop_front() {
-            let ts = if let Some(ts) = entry.timestamp {
-                ts
-            } else {
-                warn!("missing timestamp, {:?}", entry);
-                continue;
-            };
-            let line = entry.line;
-
-            let structured_metadata = entry.structured_metadata;
-
-            return Some(LokiMiddleItem {
-                ts: prost_ts_to_nano(&ts),
-                line,
-                structured_metadata: Some(structured_metadata),
-                labels: self.labels.clone(),
-            });
+            let (stream_index, stream) = self.streams.next()?;
+            match parse_pb_stream(stream_index, stream) {
+                Ok(stream) => self.current_stream = Some(stream),
+                Err(error) => return Some(Err(error)),
+            }
         }
-        None
     }
 }
 
@@ -702,9 +759,10 @@ impl From<LokiMiddleItem<Vec<LabelPairAdapter>>> for LokiPipeline {
     }
 }
 
-/// since we're hand-parsing the labels, if any error is encountered, we'll just skip the label
-/// note: pub here for bench usage
-/// ref:
+/// Parses Loki stream labels into key-value pairs.
+///
+/// Public for benchmark usage.
+/// References:
 /// 1. encoding: https://github.com/grafana/alloy/blob/be34410b9e841cc0c37c153f9550d9086a304bca/internal/component/common/loki/client/batch.go#L114-L145
 /// 2. test data: https://github.com/grafana/loki/blob/a24ef7b206e0ca63ee74ca6ecb0a09b745cd2258/pkg/push/types_test.go
 pub fn parse_loki_labels(labels: &str) -> Result<BTreeMap<String, String>> {
@@ -853,12 +911,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use bytes::Bytes;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use loki_proto::logproto::{EntryAdapter, PushRequest, StreamAdapter};
     use loki_proto::prost_types::Timestamp;
     use prost::Message;
 
     use super::*;
-    use crate::error::Error::{DecompressSnappyLokiRequest, InvalidLokiLabels};
+    use crate::error::Error::{DecompressSnappyLokiRequest, InvalidLokiLabels, InvalidLokiPayload};
     use crate::prom_store::snappy_compress;
     use crate::request_memory_limiter::ServerMemoryLimiter;
 
@@ -969,7 +1029,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
 
         assert_eq!(items.len(), 2);
         let VrlValue::Object(map) = &items[0].map else {
@@ -1026,7 +1087,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].ts, 1731748568804293888);
@@ -1089,12 +1151,177 @@ mod tests {
 
         // The same payload fits an adequately sized quota.
         let limiter = ServerMemoryLimiter::new(64 * 1024, OnExhaustedPolicy::Fail);
-        let parser = LokiPbParser::from_bytes(bytes, &limiter).await.unwrap();
-        assert_eq!(1, parser.streams.len());
+        let items = LokiPbParser::from_bytes(bytes, &limiter)
+            .await
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(8, items.len());
         assert_eq!(
             0,
             limiter.used_bytes(),
             "guards must be released after decode"
+        );
+    }
+
+    async fn insert_error(content_type: ContentType, bytes: Bytes) -> crate::error::Error {
+        match build_loki_raw_insert_request(
+            content_type,
+            "custom_loki".to_string(),
+            bytes,
+            &ServerMemoryLimiter::default(),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected malformed payload to fail"),
+            Err(err) => {
+                assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+                err
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_parser_rejects_malformed_streams_and_lines() {
+        let cases: [(&str, &[u8]); 11] = [
+            ("stream is not an object", br#"{"streams":[1]}"#),
+            (
+                "stream labels are missing",
+                br#"{"streams":[{"values":[["1700000000000000000","x"]]}]}"#,
+            ),
+            (
+                "stream labels are not an object",
+                br#"{"streams":[{"stream":[],"values":[["1700000000000000000","x"]]}]}"#,
+            ),
+            (
+                "stream is missing values",
+                br#"{"streams":[{"stream":{"job":"a"}}]}"#,
+            ),
+            (
+                "values is not an array",
+                br#"{"streams":[{"stream":{"job":"a"},"values":{}}]}"#,
+            ),
+            (
+                "line is not an array",
+                br#"{"streams":[{"stream":{"job":"a"},"values":["line"]}]}"#,
+            ),
+            (
+                "line has fewer than two elements",
+                br#"{"streams":[{"stream":{"job":"a"},"values":[["1700000000000000000"]]}]}"#,
+            ),
+            (
+                "timestamp is not a string",
+                br#"{"streams":[{"stream":{"job":"a"},"values":[[1700000000000000000,"x"]]}]}"#,
+            ),
+            (
+                "timestamp is not an integer string",
+                br#"{"streams":[{"stream":{"job":"a"},"values":[["not-a-ts","x"]]}]}"#,
+            ),
+            (
+                "line body is not a string",
+                br#"{"streams":[{"stream":{"job":"a"},"values":[["1700000000000000000",{}]]}]}"#,
+            ),
+            (
+                "label value is not a string",
+                br#"{"streams":[{"stream":{"job":1},"values":[["1700000000000000000","x"]]}]}"#,
+            ),
+        ];
+
+        for (case, payload) in cases {
+            let err = insert_error(JSON_CONTENT_TYPE.clone(), Bytes::from_static(payload)).await;
+            assert!(
+                matches!(err, InvalidLokiPayload { .. }),
+                "case `{case}` returned {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_parser_rejects_malformed_line_after_valid_prefix() {
+        let err = insert_error(
+            JSON_CONTENT_TYPE.clone(),
+            Bytes::from_static(
+                br#"{"streams":[{"stream":{"job":"a"},"values":[["1700000000000000000","valid"],["not-a-ts","bad"]]}]}"#,
+            ),
+        )
+        .await;
+
+        assert!(matches!(err, InvalidLokiPayload { .. }), "{err}");
+        assert!(
+            err.to_string().contains("stream 0 line 1"),
+            "error does not identify the second line: {err}"
+        );
+    }
+
+    fn protobuf_push_bytes(stream: StreamAdapter) -> Bytes {
+        let request = PushRequest {
+            streams: vec![stream],
+        };
+        Bytes::from(snappy_compress(&request.encode_to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_protobuf_parser_rejects_invalid_stream_labels() {
+        let bytes = protobuf_push_bytes(StreamAdapter {
+            labels: "not-labels".to_string(),
+            entries: vec![EntryAdapter {
+                timestamp: Some(Timestamp {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+                line: "line".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let err = insert_error(PB_CONTENT_TYPE.clone(), bytes).await;
+        assert!(matches!(err, InvalidLokiLabels { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_protobuf_parser_rejects_entry_without_timestamp() {
+        let bytes = protobuf_push_bytes(StreamAdapter {
+            labels: r#"{job="api"}"#.to_string(),
+            entries: vec![EntryAdapter {
+                timestamp: None,
+                line: "line".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let err = insert_error(PB_CONTENT_TYPE.clone(), bytes).await;
+        assert!(matches!(err, InvalidLokiPayload { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_protobuf_parser_rejects_malformed_entry_after_valid_prefix() {
+        let bytes = protobuf_push_bytes(StreamAdapter {
+            labels: r#"{job="api"}"#.to_string(),
+            entries: vec![
+                EntryAdapter {
+                    timestamp: Some(Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                    line: "valid".to_string(),
+                    ..Default::default()
+                },
+                EntryAdapter {
+                    timestamp: None,
+                    line: "bad".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let err = insert_error(PB_CONTENT_TYPE.clone(), bytes).await;
+        assert!(matches!(err, InvalidLokiPayload { .. }), "{err}");
+        assert!(
+            err.to_string().contains("stream 0 entry 1"),
+            "error does not identify the second entry: {err}"
         );
     }
 
