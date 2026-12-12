@@ -45,7 +45,9 @@ use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
 use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
 use crate::http::splunk::is_splunk_request;
-use crate::http::{AUTHORIZATION_HEADER, HTTP_API_PREFIX, PUBLIC_API_PREFIX, is_namespace};
+use crate::http::{
+    AUTHORIZATION_HEADER, HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH, PUBLIC_API_PREFIX, is_namespace,
+};
 use crate::influxdb::{is_influxdb_request, is_influxdb_v2_request};
 
 /// AuthState is a holder state for [`UserProviderRef`]
@@ -181,6 +183,19 @@ pub async fn inner_auth<B>(
             }
             Err(err_response(e))
         }
+    }
+}
+
+/// Bind authenticated /v1 routes while preserving public and operational routes.
+pub(crate) async fn bind_v1_schema_scope(req: Request, next: Next) -> Response {
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.path());
+    if is_authenticated_v1_path(path) {
+        bind_schema_scope(req, next).await
+    } else {
+        next.run(req).await
     }
 }
 
@@ -634,16 +649,14 @@ fn decode_basic(credential: Credential) -> Result<(Username, Password)> {
     InvalidAuthHeaderSnafu {}.fail()
 }
 
+fn is_authenticated_v1_path(path: &str) -> bool {
+    is_namespace(path, HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH)
+        && !PUBLIC_API_PREFIX.iter().any(|api| is_namespace(path, api))
+}
+
 fn need_auth<B>(req: &Request<B>) -> bool {
     let path = req.uri().path();
-
-    for api in PUBLIC_API_PREFIX {
-        if path.starts_with(api) {
-            return false;
-        }
-    }
-
-    path.starts_with(HTTP_API_PREFIX) || is_namespace(path, "/debug")
+    is_authenticated_v1_path(path) || is_namespace(path, "/debug")
 }
 
 fn extract_param_from_query<'a>(query: &'a str, param: &'a str) -> Option<&'a str> {
@@ -763,7 +776,7 @@ pub(crate) mod tests {
         }
 
         // Supply catalog-scoped routes even when the dashboard feature is off.
-        let routes = Router::new()
+        let catalog_routes = Router::new()
             .nest(
                 "/v1/dashboards",
                 Router::new().route("/", routing::get(authenticated)).route(
@@ -771,20 +784,18 @@ pub(crate) mod tests {
                     routing::post(authenticated).delete(authenticated),
                 ),
             )
-            .nest(
-                "/v1",
-                Router::new()
-                    .route("/users/current", routing::get(authenticated))
-                    .route(
-                        "/schema-scoped",
-                        routing::get(authenticated)
-                            .post(authenticated)
-                            .route_layer(axum::middleware::from_fn(bind_schema_scope)),
-                    ),
-            );
+            .route("/v1/users/current", routing::get(authenticated));
+        let schema_routes = Router::new().nest(
+            "/v1",
+            Router::new().route(
+                "/schema-scoped",
+                routing::get(authenticated).post(authenticated),
+            ),
+        );
         let server = HttpServerBuilder::new(HttpOptions::default())
             .with_user_provider(std::sync::Arc::new(CatalogOnlyUserProvider))
-            .with_extra_router(routes)
+            .with_catalog_scoped_router(catalog_routes)
+            .with_extra_router(schema_routes)
             .build();
         let app = server.build(server.make_app()).unwrap();
 
@@ -1048,6 +1059,17 @@ pub(crate) mod tests {
 
     #[test]
     fn test_need_auth() {
+        for (path, expected) in [
+            ("/v1", true),
+            ("/v1/health", false),
+            ("/v1/health/extra", false),
+            ("/v1/health-data", true),
+            ("/v10/foo", false),
+        ] {
+            let req = Request::builder().uri(path).body(()).unwrap();
+            assert_eq!(need_auth(&req), expected, "{path}");
+        }
+
         let req = Request::builder()
             .uri("http://127.0.0.1/v1/influxdb/ping")
             .body(())

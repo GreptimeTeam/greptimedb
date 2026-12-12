@@ -998,7 +998,6 @@ impl Instance {
 
     #[tracing::instrument(skip_all, name = "SqlQueryHandler::do_query")]
     async fn do_query_inner(&self, query: &str, query_ctx: QueryContextRef) -> Vec<Result<Output>> {
-        let allow_default_fallback = query_ctx.take_allow_default_schema_fallback();
         if self.is_suspended() {
             return vec![error::SuspendedSnafu {}.fail()];
         }
@@ -1012,6 +1011,10 @@ impl Instance {
             Err(e) => return vec![Err(e)],
         };
 
+        if let Err(e) = self.maybe_bind_default_schema(&query_ctx).await {
+            return vec![Err(e)];
+        }
+
         let query_interceptor_opt = self.plugins.get::<SqlQueryInterceptorRef<Error>>();
         let query_interceptor = query_interceptor_opt.as_ref();
         let query = match query_interceptor.pre_parsing(query, query_ctx.clone()) {
@@ -1023,12 +1026,6 @@ impl Instance {
             Ok(stmts) => stmts,
             Err(e) => return vec![Err(e)],
         };
-        if let Err(e) = self
-            .maybe_bind_default_schema(&stmts, allow_default_fallback, &query_ctx)
-            .await
-        {
-            return vec![Err(e)];
-        }
 
         match query_interceptor.post_parsing(stmts, query_ctx.clone()) {
             Ok(stmts) => {
@@ -9904,7 +9901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_grpc_sql_lazy_default_schema_resolution() -> TestResult<()> {
+    async fn test_grpc_sql_eager_default_schema_resolution() -> TestResult<()> {
         use api::v1::greptime_request::Request as GrpcRequest;
         use api::v1::query_request::Query as GrpcQuery;
         use api::v1::{GreptimeRequest, QueryRequest as ApiQueryRequest};
@@ -9913,32 +9910,92 @@ mod tests {
         use servers::grpc::FlightCompression;
         use servers::grpc::flight::FlightCraft;
         use servers::grpc::greptime_handler::GreptimeRequestHandler;
+        use servers::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
+        use servers::metrics::METRIC_SERVER_GRPC_DB_REQUEST_TIMER;
 
-        struct RecordingPostParseInterceptor {
-            seen_schemas: std::sync::Mutex<Vec<String>>,
+        #[derive(Default)]
+        struct Recorder {
+            schemas: std::sync::Mutex<Vec<(&'static str, String)>>,
         }
 
-        impl SqlQueryInterceptor for RecordingPostParseInterceptor {
+        impl GrpcQueryInterceptor for Recorder {
             type Error = Error;
+
+            fn pre_execute(&self, _: &GrpcRequest, ctx: QueryContextRef) -> Result<()> {
+                self.schemas
+                    .lock()
+                    .unwrap()
+                    .push(("grpc", ctx.current_schema()));
+                Ok(())
+            }
+        }
+
+        impl SqlQueryInterceptor for Recorder {
+            type Error = Error;
+
+            fn pre_parsing<'a>(
+                &self,
+                query: &'a str,
+                ctx: QueryContextRef,
+            ) -> Result<std::borrow::Cow<'a, str>> {
+                self.schemas
+                    .lock()
+                    .unwrap()
+                    .push(("pre", ctx.current_schema()));
+                Ok(query.into())
+            }
 
             fn post_parsing(
                 &self,
                 statements: Vec<Statement>,
-                query_ctx: QueryContextRef,
+                ctx: QueryContextRef,
             ) -> Result<Vec<Statement>> {
-                self.seen_schemas
+                self.schemas
                     .lock()
                     .unwrap()
-                    .push(query_ctx.current_schema());
+                    .push(("post", ctx.current_schema()));
                 Ok(statements)
             }
         }
 
-        let interceptor = Arc::new(RecordingPostParseInterceptor {
-            seen_schemas: std::sync::Mutex::new(Vec::new()),
-        });
+        impl PermissionChecker for Recorder {
+            fn check_permission(
+                &self,
+                _: UserInfoRef,
+                _: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                Ok(PermissionResp::Allow)
+            }
+
+            fn check_permission_with_context(
+                &self,
+                _: UserInfoRef,
+                _: PermissionReq,
+                schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                self.schemas
+                    .lock()
+                    .unwrap()
+                    .push(("permission", schema.unwrap().to_string()));
+                Ok(PermissionResp::Allow)
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                _: UserInfoRef,
+                _: PermissionReq,
+                _: PermissionTableTargets,
+                _: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                Ok(PermissionResp::Allow)
+            }
+        }
+
+        let recorder = Arc::new(Recorder::default());
         let plugins = Plugins::new();
-        plugins.insert::<SqlQueryInterceptorRef<Error>>(interceptor.clone());
+        plugins.insert::<SqlQueryInterceptorRef<Error>>(recorder.clone());
+        plugins.insert::<GrpcQueryInterceptorRef<Error>>(recorder.clone());
+        plugins.insert::<PermissionCheckerRef>(recorder.clone());
 
         let catalog =
             catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "source")?);
@@ -10005,25 +10062,51 @@ mod tests {
             }
         };
 
-        // 1. Schema-independent statements and invalid SQL trigger 0 `schema_exists` calls.
-        run_flight_sql("SELECT 1").await.unwrap();
-        run_flight_sql("SHOW DATABASES").await.unwrap();
-        assert!(run_flight_sql("SELECT FROM").await.is_err());
-        assert_eq!(0, counting_catalog.schema_exists_calls());
-        assert_eq!(vec!["", ""], *interceptor.seen_schemas.lock().unwrap());
+        for (index, sql) in [
+            "SELECT 1",
+            "SHOW DATABASES",
+            "SELECT DATABASE()",
+            "SELECT * FROM source",
+            "SELECT FROM",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let status = if sql == "SELECT FROM" {
+                StatusCode::InvalidSyntax
+            } else {
+                StatusCode::Success
+            };
+            let timer = METRIC_SERVER_GRPC_DB_REQUEST_TIMER.with_label_values(&[
+                "public",
+                "query.sql",
+                status.as_ref(),
+            ]);
+            let before = timer.get_sample_count();
+            let result = run_flight_sql(sql).await;
+            let mut expected = vec![
+                ("grpc", "public".to_string()),
+                ("pre", "public".to_string()),
+            ];
+            if status == StatusCode::InvalidSyntax {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                expected.extend([
+                    ("post", "public".to_string()),
+                    ("permission", "public".to_string()),
+                ]);
+            }
+            assert!(timer.get_sample_count() > before, "{sql}");
+            assert_eq!(index + 1, counting_catalog.schema_exists_calls(), "{sql}");
+            assert_eq!(
+                expected,
+                std::mem::take(&mut *recorder.schemas.lock().unwrap()),
+                "{sql}"
+            );
+        }
 
-        // 2. Statements needing or observing the default schema resolve `public`
-        // BEFORE `SqlQueryInterceptor::post_parsing`.
-        run_flight_sql("SELECT DATABASE()").await.unwrap();
-        run_flight_sql("SELECT * FROM source").await.unwrap();
-        assert_eq!(2, counting_catalog.schema_exists_calls());
-        assert_eq!(
-            vec!["", "", "public", "public"],
-            *interceptor.seen_schemas.lock().unwrap()
-        );
-
-        // Verify `SELECT DATABASE()` actually returns "public" when `public` exists,
-        // and `NULL` (with `SELECT * FROM source` returning NoDatabaseSelected) when `public` is absent.
+        // Direct SQL callers also resolve the schema before pre_parsing.
         let ctx_with_public = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
         ctx_with_public.set_allow_default_schema_fallback(true);
         let output = instance
@@ -10032,6 +10115,10 @@ mod tests {
             .remove(0)
             .unwrap();
         assert!(output.data.pretty_print().await.contains("public"));
+        assert_eq!(
+            recorder.schemas.lock().unwrap()[0],
+            ("pre", "public".to_string())
+        );
 
         let missing_catalog = catalog::memory::MemoryCatalogManager::new();
         missing_catalog.register_catalog_sync("greptime").unwrap();
@@ -10050,11 +10137,12 @@ mod tests {
         let ctx_select_1 = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
         ctx_select_1.set_allow_default_schema_fallback(true);
         missing_instance
-            .do_query_inner("SELECT 1", ctx_select_1)
+            .do_query_inner("SELECT 1", ctx_select_1.clone())
             .await
             .remove(0)
             .unwrap();
-        assert_eq!(0, counting_missing.schema_exists_calls());
+        assert_eq!("", ctx_select_1.current_schema());
+        assert_eq!(1, counting_missing.schema_exists_calls());
 
         let ctx_db = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
         ctx_db.set_allow_default_schema_fallback(true);
@@ -10064,7 +10152,7 @@ mod tests {
             .remove(0)
             .unwrap();
         assert!(db_out.data.pretty_print().await.contains("true"));
-        assert_eq!(1, counting_missing.schema_exists_calls());
+        assert_eq!(2, counting_missing.schema_exists_calls());
 
         let ctx_table = Arc::new(QueryContext::with_channel("greptime", "", Channel::Grpc));
         ctx_table.set_allow_default_schema_fallback(true);
@@ -10074,7 +10162,7 @@ mod tests {
             .remove(0)
             .unwrap_err();
         assert_eq!(StatusCode::DatabaseNotFound, err.status_code());
-        assert_eq!(2, counting_missing.schema_exists_calls());
+        assert_eq!(3, counting_missing.schema_exists_calls());
         Ok(())
     }
 }

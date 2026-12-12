@@ -149,10 +149,8 @@ impl GreptimeRequestHandler {
             return Err(error).context(AuthSnafu);
         }
 
-        // Defer `public` existence checking until after the frontend parses the SQL once:
-        // schema-independent statements (e.g. `SELECT 1`, plain `SHOW DATABASES`) can run
-        // with zero catalog lookups even on a cold frontend, while statements that need or
-        // observe a default schema resolve `public` via cached KV `get` before rewrites.
+        // The frontend checks DEFAULT_SCHEMA_NAME via cached schema_exists before
+        // GrpcQueryInterceptor::pre_execute and SqlQueryInterceptor::pre_parsing.
         query_ctx.set_allow_default_schema_fallback(true);
         Ok(())
     }
@@ -1227,7 +1225,7 @@ mod tests {
         );
 
         // 8. When `public` is allowed (or no user provider), omitted-db SQL leaves
-        // `current_schema == ""` and marks lazy default-schema fallback for the frontend.
+        // `current_schema == ""` and authorizes the frontend to resolve the default schema.
         let open_inner = Arc::new(RecordingGrpcHandler {
             seen_schemas: std::sync::Mutex::new(Vec::new()),
         });

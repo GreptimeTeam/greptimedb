@@ -185,7 +185,7 @@ where
 
         if let Some(configurator) = self.plugins.get::<RouterConfigurator>() {
             info!("Adding extra router from plugins");
-            builder = builder.with_extra_router(configurator.router());
+            builder = builder.with_router_configurator(&configurator);
         }
 
         builder.add_layer(axum::middleware::from_fn_with_state(
@@ -1345,15 +1345,13 @@ mod tests {
         let plugins = Plugins::new();
         plugins.insert::<UserProviderRef>(Arc::new(AnalyticsOnlyProvider));
         let configurator = plugins.get_or_insert(RouterConfigurator::default);
+        configurator.configure_catalog_scoped(|router| {
+            router.route("/v1/test/catalog-scoped", get(|| async { "ok" }))
+        });
         configurator.configure(|router| {
             router
-                .route("/v1/test/catalog-scoped", get(|| async { "ok" }))
-                .route(
-                    "/v1/test/schema-scoped",
-                    get(|| async { "ok" }).route_layer(axum::middleware::from_fn(
-                        servers::http::authorize::bind_schema_scope,
-                    )),
-                )
+                .route("/v1/test/schema-scoped", get(|| async { "ok" }))
+                .route("/status/test/extra", get(|| async { "ok" }))
         });
 
         let services = Services::new(options.clone(), instance, plugins);
@@ -1361,6 +1359,18 @@ mod tests {
             .http_server_builder(&options, services.server_memory_limiter.clone())
             .build();
         let app = server.build(server.make_app()).unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/status/test/extra")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
 
         // Catalog-scoped route: 401 without auth, 200 for analytics-only user without db.
         let resp = app

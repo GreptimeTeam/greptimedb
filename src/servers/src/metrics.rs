@@ -483,14 +483,14 @@ pub(crate) async fn http_metrics_layer(req: Request, next: Next) -> impl IntoRes
     };
     let method = req.method().clone();
 
-    let db = req
-        .extensions()
-        .get::<QueryContext>()
-        .map(|ctx| ctx.get_db_string())
-        .unwrap_or_else(|| "unknown".to_string());
-
+    let query_ctx = req.extensions().get::<QueryContext>().cloned();
     let response = next.run(req).await;
 
+    // Schema admission and form selection run inside this layer.
+    let db = query_ctx
+        .as_ref()
+        .map(QueryContext::get_db_string)
+        .unwrap_or_else(|| "unknown".to_string());
     let latency = start.elapsed().as_secs_f64();
     let status = response.status();
     let status = status.as_str();
@@ -503,6 +503,56 @@ pub(crate) async fn http_metrics_layer(req: Request, next: Next) -> impl IntoRes
         .observe(latency);
 
     response
+}
+
+#[tokio::test]
+async fn test_http_metrics_deferred_schema_selection() {
+    use axum::body::Body;
+    use axum::routing::get;
+    use axum::{Extension, Router, middleware};
+    use tower::ServiceExt;
+
+    use crate::http::authorize::{AuthState, bind_schema_scope, check_http_auth};
+
+    let bound = "/v1/test_metrics_deferred_bind_schema";
+    let selected = "/v1/test_metrics_deferred_handler_schema";
+    let app = Router::new()
+        .route(
+            bound,
+            get(|| async {}).route_layer(middleware::from_fn(bind_schema_scope)),
+        )
+        .route(
+            selected,
+            get(|Extension(mut ctx): Extension<QueryContext>| async move {
+                crate::http::authorize::select_database(&mut ctx, Some("analytics"), None)
+                    .await
+                    .unwrap();
+            }),
+        )
+        .layer(middleware::from_fn(http_metrics_layer))
+        .layer(middleware::from_fn_with_state(
+            AuthState::new(None),
+            check_http_auth,
+        ));
+
+    for (path, db) in [(bound, "public"), (selected, "analytics")] {
+        let count = |db: &str| {
+            let labels = ["GET", path, "200", db];
+            (
+                METRIC_HTTP_REQUESTS_TOTAL.with_label_values(&labels).get(),
+                METRIC_HTTP_REQUESTS_ELAPSED
+                    .with_label_values(&labels)
+                    .get_sample_count(),
+            )
+        };
+        let (total, elapsed) = count(db);
+        let empty = count("");
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(count(db), (total + 1, elapsed + 1));
+        assert_eq!(count(""), empty);
+    }
 }
 
 /// Re-executes the calling test in an isolated child process when running under a

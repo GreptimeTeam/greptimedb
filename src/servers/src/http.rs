@@ -72,6 +72,7 @@ use crate::http::result::greptime_result_v1::GreptimedbV1Response;
 use crate::http::result::influxdb_result_v1::InfluxdbV1Response;
 use crate::http::result::json_result::JsonResponse;
 use crate::http::result::null_result::NullResponse;
+use crate::http::utils::router::{RouterConfigurator, scope_v1_routes};
 use crate::interceptor::LogIngestInterceptorRef;
 use crate::metrics::http_metrics_layer;
 use crate::metrics_handler::MetricsHandler;
@@ -897,11 +898,24 @@ impl HttpServerBuilder {
         self
     }
 
+    /// Requires schema admission for authenticated `/v1/*` routes only.
+    /// Use [`Self::with_catalog_scoped_router`] for catalog-scoped APIs.
     pub fn with_extra_router(self, router: Router) -> Self {
+        self.with_catalog_scoped_router(scope_v1_routes(router))
+    }
+
+    /// Merges routes that skip schema admission and authorize their own resources.
+    pub fn with_catalog_scoped_router(self, router: Router) -> Self {
         Self {
             router: self.router.merge(router),
             ..self
         }
+    }
+
+    /// Merges plugin routes according to their registered scopes.
+    pub fn with_router_configurator(self, configurator: &RouterConfigurator) -> Self {
+        self.with_extra_router(configurator.schema_scoped_router())
+            .with_catalog_scoped_router(configurator.catalog_scoped_router())
     }
 
     pub fn add_layer<L>(self, layer: L) -> Self
@@ -2106,6 +2120,128 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_extra_router_schema_defaults() {
+        async fn schema(Extension(ctx): Extension<QueryContext>) -> String {
+            ctx.current_schema()
+        }
+
+        let server = HttpServerBuilder::new(HttpOptions::default())
+            .with_user_provider(Arc::new(auth::tests::MockUserProvider::default()))
+            .with_extra_router(
+                Router::new()
+                    .route("/v1/schema-scoped", get(schema))
+                    .route("/v1/health/extra", get(schema))
+                    .route("/status/extra", get(schema))
+                    .route("/debug/extra", get(schema)),
+            )
+            .with_catalog_scoped_router(Router::new().route("/v1/catalog-scoped", get(schema)))
+            .build();
+        let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+        for (path, expected) in [
+            ("/v1/schema-scoped", "public"),
+            ("/v1/health/extra", ""),
+            ("/status/extra", ""),
+            ("/debug/extra", ""),
+            ("/v1/catalog-scoped", ""),
+            ("/v1/catalog-scoped?db=denied", "denied"),
+        ] {
+            let response = client
+                .get(path)
+                .header("Authorization", "Basic Z3JlcHRpbWU6Z3JlcHRpbWU=")
+                .send()
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.text().await, expected, "{path}");
+        }
+        let denied = client
+            .get("/v1/schema-scoped?db=denied")
+            .header("Authorization", "Basic Z3JlcHRpbWU6Z3JlcHRpbWU=")
+            .send()
+            .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_extra_router_fallbacks_enforce_v1_schema_scope() {
+        use auth::tests::MockUserProvider;
+
+        async fn schema(Extension(ctx): Extension<QueryContext>) -> String {
+            ctx.current_schema()
+        }
+
+        async fn check(
+            router: Router,
+            provider: MockUserProvider,
+            cases: &[(&str, StatusCode, &str)],
+        ) {
+            let server = HttpServerBuilder::new(HttpOptions::default())
+                .with_user_provider(Arc::new(provider))
+                .with_extra_router(router)
+                .build();
+            let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+            for &(path, status, body) in cases {
+                let response = client
+                    .get(path)
+                    .header("Authorization", "Basic Z3JlcHRpbWU6Z3JlcHRpbWU=")
+                    .send()
+                    .await;
+                assert_eq!(response.status(), status, "{path}");
+                if status == StatusCode::OK {
+                    assert_eq!(response.text().await, body, "{path}");
+                }
+            }
+        }
+
+        let denied = || MockUserProvider {
+            schema: "operations".to_string(),
+            ..Default::default()
+        };
+        let nested = Router::new().nest("/v1/custom", Router::new().fallback(schema));
+        check(
+            nested.clone(),
+            MockUserProvider::default(),
+            &[
+                ("/v1/custom/write", StatusCode::OK, "public"),
+                ("/v1/custom/write?db=denied", StatusCode::FORBIDDEN, ""),
+            ],
+        )
+        .await;
+        check(
+            nested.clone(),
+            denied(),
+            &[("/v1/custom/write", StatusCode::FORBIDDEN, "")],
+        )
+        .await;
+        check(
+            nested.route("/v1/ordinary", get(schema)),
+            denied(),
+            &[
+                ("/v1/ordinary", StatusCode::FORBIDDEN, ""),
+                ("/v1/custom/write", StatusCode::FORBIDDEN, ""),
+                ("/v1/does-not-exist", StatusCode::NOT_FOUND, ""),
+            ],
+        )
+        .await;
+
+        let root = Router::new().fallback(schema);
+        check(
+            root.clone(),
+            MockUserProvider::default(),
+            &[("/v1/anything", StatusCode::OK, "public")],
+        )
+        .await;
+        check(
+            root,
+            denied(),
+            &[
+                ("/v1/anything", StatusCode::FORBIDDEN, ""),
+                ("/status/anything", StatusCode::OK, ""),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn admin_auth_is_independent_of_debug_database_access() {
         let provider = auth::tests::MockUserProvider {
             schema: "operations".to_string(),
@@ -2117,11 +2253,7 @@ mod test {
             .with_extra_router(
                 Router::new()
                     .route("/admin/plugin", routing::get(|| async { StatusCode::OK }))
-                    .route(
-                        "/v1/scoped",
-                        routing::get(|| async { StatusCode::OK })
-                            .route_layer(middleware::from_fn(authorize::bind_schema_scope)),
-                    ),
+                    .route("/v1/scoped", routing::get(|| async { StatusCode::OK })),
             )
             .build();
         let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
