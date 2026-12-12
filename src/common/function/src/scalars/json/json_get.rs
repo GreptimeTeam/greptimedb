@@ -14,14 +14,21 @@
 
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{ArrayRef, BinaryViewArray, new_null_array};
+use arrow::array::{
+    ArrayRef, BinaryViewArray, BooleanArray, DictionaryArray, PrimitiveArray, new_null_array,
+};
+use arrow::buffer::NullBuffer;
 use arrow::compute;
+use arrow::datatypes::ArrowDictionaryKeyType;
+use arrow::downcast_dictionary_array;
 use arrow_schema::Field;
 use datafusion_common::arrow::array::{
     Array, AsArray, BinaryViewBuilder, BooleanBuilder, Float64Builder, StringViewBuilder,
 };
 use datafusion_common::arrow::datatypes::DataType;
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, plan_err,
+};
 use datafusion_expr::{
     ColumnarValue, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF, Signature, Volatility,
 };
@@ -299,10 +306,12 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
         return exec_err!("JSONPath {path:?} is not supported for Struct input");
     };
 
-    let mut curr = array.clone();
+    let mut curr = Arc::clone(array);
+    let mut parent_nulls = None;
 
     for (idx, segment) in segments.iter().enumerate() {
         if curr.data_type().is_binary() {
+            curr = apply_parent_nulls(curr, parent_nulls.take())?;
             let target = nested_projection_type(&segments[idx..], with_type);
             curr = JsonArray::from(&curr)
                 .project_to(&target)
@@ -312,12 +321,16 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
         let Some(json) = curr.as_struct_opt() else {
             return exec_err!("unknown JSON array datatype: {}", curr.data_type());
         };
-        let Some(sub_json) = json.column_by_name(segment.as_ref()) else {
+        let Some(child) = json.column_by_name(segment) else {
             return Ok(new_null_array(with_type, array.len()));
         };
-        curr = sub_json.clone();
+        if json.null_count() != 0 {
+            parent_nulls = NullBuffer::union(parent_nulls.as_ref(), json.nulls());
+        }
+        curr = Arc::clone(child);
     }
 
+    let curr = apply_parent_nulls(curr, parent_nulls)?;
     if curr.data_type() == with_type {
         Ok(curr)
     } else {
@@ -325,6 +338,29 @@ fn json_struct_get(array: &ArrayRef, path: &str, with_type: &DataType) -> Result
             .project_to(with_type)
             .map_err(|e| exec_datafusion_err!("{e}"))
     }
+}
+
+/// Masks only the selected leaf, preserving the values shared by dictionary batches.
+fn apply_parent_nulls(array: ArrayRef, parent: Option<NullBuffer>) -> Result<ArrayRef> {
+    let Some(parent) = parent else {
+        return Ok(array);
+    };
+    let array = array.as_ref();
+    downcast_dictionary_array!(
+        array => Ok(mask_dictionary_keys(array, &parent)),
+        _ => Ok(compute::nullif(array, &BooleanArray::from(!parent.inner()))?)
+    )
+}
+
+fn mask_dictionary_keys<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+    parent: &NullBuffer,
+) -> ArrayRef {
+    let keys = dict.keys();
+    let nulls = NullBuffer::union(Some(parent), keys.nulls());
+    let keys = PrimitiveArray::<K>::new(keys.values().clone(), nulls);
+    // SAFETY: The key values and dictionary are unchanged. The mask only makes more keys null.
+    Arc::new(unsafe { DictionaryArray::new_unchecked(keys, Arc::clone(dict.values())) })
 }
 
 /// Builds a nested struct type for projecting the remaining JSON path.
@@ -392,17 +428,14 @@ impl Function for JsonGetWithType {
         &self,
         args: datafusion_expr::ReturnFieldArgs<'_>,
     ) -> datafusion_common::Result<Arc<Field>> {
-        match args.scalar_arguments.get(2) {
-            Some(Some(v)) => {
-                let mut data_type = v.data_type();
-                if matches!(data_type, DataType::Utf8 | DataType::LargeUtf8) {
-                    data_type = DataType::Utf8View;
-                }
-
-                Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        let ty = match args.arg_fields.get(2).map(|f| f.data_type()) {
+            Some(DataType::Dictionary(_, _)) => {
+                return plan_err!("json_get does not accept a dictionary return type hint");
             }
-            _ => Ok(Arc::new(Field::new(self.name(), DataType::Utf8View, true))),
-        }
+            None | Some(DataType::Utf8 | DataType::LargeUtf8) => DataType::Utf8View,
+            Some(ty) => ty.clone(),
+        };
+        Ok(Arc::new(Field::new(self.name(), ty, true)))
     }
 
     fn signature(&self) -> &Signature {
@@ -432,31 +465,26 @@ impl Function for JsonGetWithType {
             );
         };
 
-        let with_type = args
-            .args
-            .get(2)
-            .map(|x| x.data_type())
-            .unwrap_or(DataType::Utf8View);
-
+        let with_type = args.return_field.data_type();
         let result = match arg0.data_type() {
             DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
                 let arg0 = compute::cast(&arg0, &DataType::BinaryView)?;
                 let is_json2 = args.arg_fields.first().is_some_and(is_json2_extension_type);
 
                 // Share integer conversion with JSON2: truncate floats and reject decimal strings.
-                if is_json2 || with_type == DataType::Int64 {
+                if is_json2 || with_type == &DataType::Int64 {
                     let mut builder = BinaryViewBuilder::with_capacity(len);
                     jsonb_get(arg0.as_binary_view(), path, &mut builder)?;
                     JsonArray::from(&builder.build())
-                        .project_to(&with_type)
+                        .project_to(with_type)
                         .map_err(|e| exec_datafusion_err!("{e}"))?
                 } else {
-                    let mut builder = result_builder(len, &with_type)?;
+                    let mut builder = result_builder(len, with_type)?;
                     jsonb_get(arg0.as_binary_view(), path, builder.as_mut())?;
                     builder.build()
                 }
             }
-            DataType::Struct(_) => json_struct_get(&arg0, path, &with_type)?,
+            DataType::Struct(_) => json_struct_get(&arg0, path, with_type)?,
             _ => {
                 return exec_err!("JSON_GET not supported argument type {}", arg0.data_type());
             }
@@ -547,7 +575,8 @@ impl Function for JsonGetObject {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{BooleanArray, Int64Array, StructArray};
+    use arrow::array::{BooleanArray, Int64Array, StructArray, UInt16Array};
+    use arrow::datatypes::UInt16Type;
     use arrow_schema::{Field, Fields};
     use datafusion_common::ScalarValue;
     use datafusion_common::arrow::array::{BinaryArray, BinaryViewArray, StringArray};
@@ -557,6 +586,48 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn nested_parent_nulls_preserve_dictionary_values() -> Result<()> {
+        let leaf: ArrayRef = Arc::new(DictionaryArray::try_new(
+            UInt16Array::from(vec![Some(0), Some(0), Some(0), None]),
+            Arc::new(StringArray::from(vec!["post"])),
+        )?);
+
+        let wrap = |name: &str, child: ArrayRef, validity: Vec<bool>| -> Result<ArrayRef> {
+            Ok(Arc::new(StructArray::try_new(
+                vec![Field::new(name, child.data_type().clone(), true)].into(),
+                vec![child],
+                Some(NullBuffer::from(validity)),
+            )?))
+        };
+        for child in [
+            Arc::clone(&leaf),
+            compute::cast(&leaf, &DataType::Utf8View)?,
+        ] {
+            let is_dictionary = child.data_type() == leaf.data_type();
+            let event = wrap("kind", child, vec![true, true, false, true])?;
+            let payload = wrap("event", event, vec![true, false, true, true])?;
+            let plain = json_struct_get(&payload, "$.event.kind", &DataType::Utf8View)?;
+            assert_eq!(
+                plain.as_string_view().iter().collect::<Vec<_>>(),
+                [Some("post"), None, None, None]
+            );
+            if is_dictionary {
+                let result = json_struct_get(&payload, "$.event.kind", leaf.data_type())?;
+                let dictionary = result.as_dictionary::<UInt16Type>();
+                assert_eq!(
+                    dictionary.keys().iter().collect::<Vec<_>>(),
+                    [Some(0), None, None, None]
+                );
+                assert!(Arc::ptr_eq(
+                    dictionary.values(),
+                    leaf.as_dictionary::<UInt16Type>().values()
+                ));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_json_get_int_conversion() -> Result<()> {

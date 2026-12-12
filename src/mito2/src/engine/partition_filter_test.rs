@@ -15,9 +15,15 @@
 //! Tests for partition expression filtering in SST readers.
 
 use api::v1::Rows;
+use api::v1::helper::row;
+use api::v1::value::ValueData;
 use common_recordbatch::RecordBatches;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datatypes::arrow::array::AsArray;
+use datatypes::prelude::ConcreteDataType;
+use datatypes::schema::STRING_DICTIONARY_TYPE;
 use datatypes::value::Value;
+use futures::TryStreamExt;
 use partition::expr::{Operand, col};
 use partition::function::IcebergHash;
 use store_api::region_engine::{RegionEngine, RemapManifestsRequest};
@@ -29,7 +35,9 @@ use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::test_util::{
+    CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema,
+};
 
 /// Helper to create a partition expression for testing.
 /// Creates `col_name >= start AND col_name < end`.
@@ -64,6 +72,84 @@ async fn apply_staging(engine: &MitoEngine, region_id: RegionId, partition_expr:
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_partition_filter_declines_dictionary_override()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1024, 0);
+    let request = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::string_datatype())
+        .insert_option("append_mode", "true")
+        .insert_option("sst_format", "flat")
+        .partition_expr_json(Some(col("tag_0").eq(Value::from("tag")).as_json_str()?))
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await?;
+    let rows = (0..256)
+        .map(|i| {
+            row(vec![
+                ValueData::StringValue("tag".into()),
+                ValueData::StringValue(if i % 2 == 0 { "keep" } else { "drop" }.into()),
+                ValueData::TimestampMillisecondValue(i),
+            ])
+        })
+        .collect();
+    put_rows(&engine, region_id, Rows { schema, rows }).await;
+    flush_region(&engine, region_id, None).await;
+
+    let scanner = engine
+        .handle_query(region_id, ScanRequest::default())
+        .await?;
+    let id = scanner
+        .metadata()
+        .column_by_name("field_0")
+        .ok_or("missing field_0")?
+        .column_id;
+    assert!(
+        scanner
+            .with_output_field_type(id, &STRING_DICTIONARY_TYPE)
+            .is_some()
+    );
+
+    let expr = col("field_0").eq(Value::from("keep")).as_json_str()?;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(expr.clone()),
+            }),
+        )
+        .await?;
+    apply_staging(&engine, region_id, expr).await;
+
+    let scanner = engine
+        .handle_query(region_id, ScanRequest::default())
+        .await?;
+    assert!(
+        scanner
+            .with_output_field_type(id, &STRING_DICTIONARY_TYPE)
+            .is_none()
+    );
+    let batches: Vec<_> = scanner
+        .scan_partition(&Default::default(), &ExecutionPlanMetricsSet::new(), 0)?
+        .try_collect()
+        .await?;
+    let mut count = 0;
+    for batch in batches {
+        let field = batch
+            .column_by_name("field_0")
+            .ok_or("missing field_0")?
+            .as_string::<i32>();
+        assert!(field.iter().all(|v| v == Some("keep")));
+        count += batch.num_rows();
+    }
+    assert_eq!(count, 128);
+    Ok(())
 }
 
 #[tokio::test]

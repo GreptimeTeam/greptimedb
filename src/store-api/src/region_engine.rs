@@ -32,6 +32,7 @@ use common_time::Timestamp;
 use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::schema::SchemaRef;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::LabelDecodeSpec;
@@ -326,7 +327,7 @@ pub struct PartitionRange {
 }
 
 /// Properties of the [RegionScanner].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ScannerProperties {
     /// A 2-dim partition ranges.
     ///
@@ -755,6 +756,16 @@ pub struct StatisticsSplit {
 /// You can use this trait to implement an [`ExecutionPlan`](datafusion_physical_plan::ExecutionPlan).
 pub trait RegionScanner: Debug + DisplayAs + Send {
     fn name(&self) -> &str;
+
+    /// Derives a scan of the same read view with the requested physical type for one output column.
+    /// Returns None if the scanner cannot guarantee this layout with the same logical values.
+    fn with_output_field_type(
+        &self,
+        _column_id: ColumnId,
+        _ty: &ArrowDataType,
+    ) -> Option<RegionScannerRef> {
+        None
+    }
 
     /// Takes the source split an engine prepared for a scalar COUNT of a scan
     /// hinted with `metadata_aggr_hint`. On success the caller must replace
