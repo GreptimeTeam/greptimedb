@@ -288,22 +288,23 @@ impl MetricEngineInner {
             Self::align_requests_to_schema(requests, &merged_schema)?;
 
         // Batch-modify all rows (add __table_id and __tsid columns)
+        let tsid_hash = self.data_region_tsid_hash(data_region_id)?;
         let final_rows = {
             let state = self.state.read().unwrap();
-            let physical_columns = state
+            let physical_region = state
                 .physical_region_states()
                 .get(&data_region_id)
                 .with_context(|| PhysicalRegionNotFoundSnafu {
                     region_id: data_region_id,
-                })?
-                .physical_columns();
+                })?;
 
             let iter = RowsIter::new(
                 Rows {
                     schema: merged_schema,
                     rows: merged_rows,
                 },
-                physical_columns,
+                physical_region.physical_columns(),
+                tsid_hash,
             );
 
             self.row_modifier.modify_rows(
@@ -794,16 +795,16 @@ impl MetricEngineInner {
         encoding: PrimaryKeyEncoding,
     ) -> Result<()> {
         let input = std::mem::take(rows);
+        let tsid_hash = self.data_region_tsid_hash(physical_region_id)?;
         let iter = {
             let state = self.state.read().unwrap();
-            let physical_columns = state
+            let physical_region = state
                 .physical_region_states()
                 .get(&physical_region_id)
                 .with_context(|| PhysicalRegionNotFoundSnafu {
                     region_id: physical_region_id,
-                })?
-                .physical_columns();
-            RowsIter::new(input, physical_columns)
+                })?;
+            RowsIter::new(input, physical_region.physical_columns(), tsid_hash)
         };
         let output =
             self.row_modifier

@@ -38,6 +38,7 @@ use async_trait::async_trait;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
+use mito_codec::tsid::TsidHash;
 use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
@@ -771,6 +772,21 @@ struct MetricEngineInner {
 }
 
 impl MetricEngineInner {
+    /// Returns the hash that produces the `__tsid` keys of a data region.
+    ///
+    /// It comes from the SST format the opened region stores, never from the options of the
+    /// request that opened it: reopening an existing region takes its format from the
+    /// manifest, so the request's copy may be missing or stale.
+    fn data_region_tsid_hash(&self, data_region_id: RegionId) -> Result<TsidHash> {
+        let format =
+            self.mito
+                .get_sst_format(data_region_id)
+                .context(PhysicalRegionNotFoundSnafu {
+                    region_id: data_region_id,
+                })?;
+        Ok(TsidHash::from_sst_format(Some(format.as_str())))
+    }
+
     /// Adds columns to the physical region while holding its column-add lock.
     ///
     /// Column ids are derived from the metadata of the physical region, so requests
@@ -1007,6 +1023,118 @@ mod test {
             )
             .await
             .unwrap_err();
+    }
+
+    /// A reopened Narthex physical region writes the id of its stored format.
+    #[tokio::test]
+    async fn reopen_physical_region_keeps_writing_its_stored_format() {
+        use api::v1::value::ValueData;
+        use api::v1::{Row, Value};
+        use datatypes::arrow::array::UInt64Array;
+        use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
+
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        env.create_narthex_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            vec![("sst_format".to_string(), "narthex".to_string())],
+        )
+        .await;
+        let logical_region_id = env.default_logical_region_id();
+        engine
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Create(create_logical_region_request(
+                    &["host"],
+                    physical_region_id,
+                    &format!("logical/{}", logical_region_id.table_id()),
+                )),
+            )
+            .await
+            .unwrap();
+
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        let options = [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+            .into_iter()
+            .collect();
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Open(RegionOpenRequest {
+                    engine: METRIC_ENGINE_NAME.to_string(),
+                    table_dir: TestEnv::default_table_dir(),
+                    path_type: PathType::Bare,
+                    options,
+                    skip_wal_replay: false,
+                    checkpoint: None,
+                    requirements: Default::default(),
+                }),
+            )
+            .await
+            .unwrap();
+        env.mito()
+            .set_region_role(
+                utils::to_data_region_id(physical_region_id),
+                RegionRole::Leader,
+            )
+            .unwrap();
+
+        engine
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows {
+                        schema: row_schema_with_tags(&["host"]),
+                        rows: vec![Row {
+                            values: vec![
+                                Value {
+                                    value_data: Some(ValueData::TimestampMillisecondValue(0)),
+                                },
+                                Value {
+                                    value_data: Some(ValueData::F64Value(0.0)),
+                                },
+                                Value {
+                                    value_data: Some(ValueData::StringValue("host1".to_string())),
+                                },
+                            ],
+                        }],
+                    },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let stream = engine
+            .scan_to_stream(physical_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut tsids = batches
+            .iter()
+            .flat_map(|batch| {
+                let tsids = batch
+                    .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                tsids.values().to_vec()
+            })
+            .collect::<Vec<_>>();
+        tsids.sort_unstable();
+        tsids.dedup();
+        assert_eq!(vec![15516872822302840535], tsids);
     }
 
     #[tokio::test]

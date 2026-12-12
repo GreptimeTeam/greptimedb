@@ -419,7 +419,6 @@ impl MetricEngineInner {
             .context(PhysicalRegionNotFoundSnafu {
                 region_id: physical_region_id,
             })?;
-
         let time_index_unit = physical_metadata.time_index_type().unit();
         let physical_columns = physical_metadata
             .column_metadatas

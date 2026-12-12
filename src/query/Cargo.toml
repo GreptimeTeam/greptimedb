@@ -59,6 +59,7 @@ lazy_static.workspace = true
 log-query.workspace = true
 meter-core.workspace = true
 meter-macros.workspace = true
+mito-codec.workspace = true
 moka = { workspace = true, features = ["sync"] }
 object-store.workspace = true
 once_cell.workspace = true

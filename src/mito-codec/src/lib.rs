@@ -20,6 +20,7 @@ pub mod key_values;
 pub mod labels;
 pub mod primary_key_filter;
 pub mod row_converter;
+pub mod tsid;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod test_util;

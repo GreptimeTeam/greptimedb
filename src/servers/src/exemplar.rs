@@ -124,7 +124,7 @@ pub fn timestamp_from_millis(timestamp: i64) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use common_query::prelude::{EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels};
-    use metric_engine::row_modifier::TsidGenerator;
+    use metric_engine::batch_modifier::TsidHash;
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
     };
@@ -198,8 +198,20 @@ mod tests {
         other.labels.insert("trace_id".into(), "b".into());
         let batch = ExemplarBatch::try_new(vec![exemplar, other]).unwrap();
         assert_eq!(batch.sources().len(), 2);
-        let tsids: Vec<u64> = batch.exemplars().iter().map(Exemplar::tsid).collect();
-        let expected = TsidGenerator::from_sorted_tags([("job", "api")].into_iter());
-        assert_eq!(tsids, vec![expected, expected]);
+        let expected_fx = TsidHash::Fxhash.tsid_from_sorted_tags([("job", "api")].into_iter());
+        let expected_narthex = TsidHash::Xxh3.tsid_from_sorted_tags([("job", "api")].into_iter());
+        assert_ne!(expected_fx, expected_narthex);
+        let tsids: Vec<u64> = batch
+            .exemplars()
+            .iter()
+            .map(|exemplar| exemplar.tsid(TsidHash::Fxhash))
+            .collect();
+        assert_eq!(tsids, vec![expected_fx, expected_fx]);
+        let tsids: Vec<u64> = batch
+            .exemplars()
+            .iter()
+            .map(|exemplar| exemplar.tsid(TsidHash::Xxh3))
+            .collect();
+        assert_eq!(tsids, vec![expected_narthex, expected_narthex]);
     }
 }
