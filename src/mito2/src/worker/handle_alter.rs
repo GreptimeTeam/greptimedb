@@ -645,6 +645,17 @@ fn set_twcs_options(
             );
             options.experimental_max_groups_per_window = groups;
         }
+        mito_engine_options::TWCS_REMOTE_COMPACTION => {
+            let enabled = if value.is_empty() {
+                default_option.remote_compaction
+            } else {
+                value
+                    .parse::<bool>()
+                    .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?
+            };
+            log_option_update(region_id, key, options.remote_compaction, enabled);
+            options.remote_compaction = enabled;
+        }
         mito_engine_options::TWCS_MAX_OUTPUT_FILE_SIZE => {
             let size = if value.is_empty() {
                 default_option.max_output_file_size
@@ -761,6 +772,25 @@ fn need_change_index(kind: &AlterKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_set_twcs_remote_compaction() {
+        let defaults = TwcsOptions::default();
+        let mut options = defaults.clone();
+        let region_id = RegionId::new(1, 1);
+        let key = mito_engine_options::TWCS_REMOTE_COMPACTION;
+        for (value, expected) in [
+            ("true", true),
+            ("false", false),
+            ("true", true),
+            ("", false),
+        ] {
+            set_twcs_options(&mut options, &defaults, key, value, region_id).unwrap();
+            assert_eq!(expected, options.remote_compaction);
+        }
+        assert!(set_twcs_options(&mut options, &defaults, key, "invalid", region_id).is_err());
+        assert!(!options.remote_compaction);
+    }
 
     #[test]
     fn test_set_twcs_window_trigger_options() {

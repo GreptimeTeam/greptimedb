@@ -4756,7 +4756,6 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
         .insert_option("compaction.type", "twcs")
         .insert_option("compaction.twcs.time_window", "1h")
         .insert_option("compaction.twcs.experimental_max_groups_per_window", "2")
-        .insert_option("compaction.twcs.remote_compaction", "true")
         .insert_option("ttl", "forever")
         .build();
     let columns = crate::test_util::rows_schema(&create);
@@ -4764,6 +4763,22 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
         .handle_request(region_id, RegionRequest::Create(create))
         .await
         .unwrap();
+    let option = api::v1::Option {
+        key: store_api::mito_engine_options::TWCS_REMOTE_COMPACTION.to_string(),
+        value: "true".to_string(),
+    };
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: SetRegionOptions {
+                    options: vec![SetRegionOption::try_from(&option).unwrap()],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+
     // The default 16-input cap leaves enough L0 peers for another group in this window.
     for ts in 0..20 {
         put_and_flush(&engine, region_id, &columns, ts..ts + 1).await;
