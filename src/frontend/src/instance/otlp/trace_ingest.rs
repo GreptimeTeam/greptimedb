@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::mem;
 use std::sync::Arc;
 
@@ -628,19 +628,20 @@ impl TraceRequestSchema {
         batch_index: usize,
         schema: &[ColumnSchema],
         batch_schema: &TraceBatchSchema,
-    ) {
+    ) -> ServerResult<()> {
         for column in schema {
             if batch_schema.has_incompatible_logical_types_for(&column.column_name) {
                 continue;
             }
             let observed_types = batch_schema.value_types(&column.column_name);
-            self.observe_trace_column(batch_index, column, None);
+            self.observe_trace_column(batch_index, column, None)?;
             if let Some(observed_types) = observed_types {
                 for value_type in observed_types {
-                    self.observe_trace_column(batch_index, column, Some(*value_type));
+                    self.observe_trace_column(batch_index, column, Some(*value_type))?;
                 }
             }
         }
+        Ok(())
     }
 
     fn observe_retry_chunk(
@@ -666,7 +667,7 @@ impl TraceRequestSchema {
                     .value_data
                     .as_ref()
                     .and_then(trace_value_datatype);
-                self.observe_trace_column(batch_index, column, value_type);
+                self.observe_trace_column(batch_index, column, value_type)?;
             }
         }
         Ok(())
@@ -677,23 +678,27 @@ impl TraceRequestSchema {
         batch_index: usize,
         schema: &ColumnSchema,
         value_type: Option<ColumnDataType>,
-    ) {
+    ) -> ServerResult<()> {
         let column_schema = self.observe_column(schema);
         if let Ok(current_type) = ColumnDataType::try_from(schema.datatype) {
-            let observation = column_schema.batches.entry(batch_index).or_insert_with(|| {
-                let wrapper =
-                    ColumnDataTypeWrapper::new(current_type, schema.datatype_extension.clone());
-                TraceBatchColumnObservation {
-                    value_types: Vec::new(),
-                    schema_type: current_type,
-                    concrete_type: ConcreteDataType::from(wrapper),
+            let observation = match column_schema.batches.entry(batch_index) {
+                btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                btree_map::Entry::Vacant(entry) => {
+                    let wrapper =
+                        ColumnDataTypeWrapper::new(current_type, schema.datatype_extension.clone());
+                    entry.insert(TraceBatchColumnObservation {
+                        value_types: Vec::new(),
+                        schema_type: current_type,
+                        concrete_type: ConcreteDataType::try_from(wrapper)?,
+                    })
                 }
-            });
+            };
             push_observed_trace_type(&mut observation.value_types, current_type);
         }
         if let Some(value_type) = value_type {
             column_schema.observe_type(batch_index, value_type);
         }
+        Ok(())
     }
 
     fn incompatible_schema_observations(
@@ -706,11 +711,11 @@ impl TraceRequestSchema {
                 .and_then(|schema| schema.column_schema_by_name(&column.schema.column_name))
                 .and_then(|table_col| {
                     ColumnDataTypeWrapper::try_from(table_col.data_type.clone())
-                        .ok()
-                        .map(|wrapper| {
+                        .and_then(|wrapper| {
                             let datatype = wrapper.datatype();
-                            (datatype, ConcreteDataType::from(wrapper))
+                            Ok((datatype, ConcreteDataType::try_from(wrapper)?))
                         })
+                        .ok()
                 });
             let incompatible_batches = column.incompatible_schema_batches(existing_type);
             if !incompatible_batches.is_empty() {
@@ -1123,7 +1128,7 @@ impl Instance {
                     let has_incompatible_logical_types =
                         batch_schema.has_incompatible_logical_types();
                     if !has_incompatible_logical_types {
-                        request_schema.observe_batch_schema(batch_index, &schema, &batch_schema);
+                        request_schema.observe_batch_schema(batch_index, &schema, &batch_schema)?;
                     }
                     let retry = TraceChunkRetry::try_new(
                         ingest_ctx.table_name.to_string(),
@@ -2288,16 +2293,15 @@ impl Instance {
                     .and_then(|schema| schema.column_schema_by_name(&col_schema.column_name))
                     .and_then(|table_col| {
                         ColumnDataTypeWrapper::try_from(table_col.data_type.clone())
-                            .ok()
-                            .map(|wrapper| {
+                            .and_then(|wrapper| {
                                 let datatype = wrapper.datatype();
-                                (datatype, ConcreteDataType::from(wrapper))
+                                Ok((datatype, ConcreteDataType::try_from(wrapper)?))
                             })
+                            .ok()
                     });
-                let request_concrete_type = ConcreteDataType::from(ColumnDataTypeWrapper::new(
-                    current_type,
-                    col_schema.datatype_extension.clone(),
-                ));
+                let request_concrete_type = ConcreteDataType::try_from(
+                    ColumnDataTypeWrapper::new(current_type, col_schema.datatype_extension.clone()),
+                )?;
                 if let Some((existing_datatype, existing_concrete_type)) =
                     existing_schema_type.as_ref()
                     && trace_logical_types_incompatible(

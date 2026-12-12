@@ -172,6 +172,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to decode row value"))]
+    DecodeRowValue {
+        source: api::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Mito write operation fails"))]
     MitoWriteOperation {
         source: BoxedError,
@@ -502,6 +509,7 @@ impl ErrorExt for Error {
             | MitoEditRegion { source, .. } => source.status_code(),
 
             EncodePrimaryKey { source, .. } => source.status_code(),
+            DecodeRowValue { source, .. } => source.status_code(),
 
             CollectRecordBatchStream { source, .. } => source.status_code(),
 

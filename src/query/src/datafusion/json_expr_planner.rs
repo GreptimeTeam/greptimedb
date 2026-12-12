@@ -272,7 +272,7 @@ fn json_type_hint(field: &Field, path: &[String]) -> Result<Option<JsonNativeTyp
             .type_hints()
             .iter()
             .find(|hint| hint.path == path)
-            .map(|hint| JsonNativeType::from(&hint.data_type))
+            .map(|hint| hint.native_type())
     }))
 }
 

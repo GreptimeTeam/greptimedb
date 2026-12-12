@@ -82,7 +82,9 @@ pub(crate) fn decode_optional_value(
                     let ext = v1::ColumnDataTypeExtension {
                         type_ext: Some(v1::column_data_type_extension::TypeExt::DecimalType(ty)),
                     };
-                    helper::pb_value_to_value_ref(&value, Some(&ext)).into()
+                    helper::pb_value_to_value_ref(&value, Some(&ext))
+                        .map_err(BoxedError::new)?
+                        .into()
                 }
             },
         )),
@@ -113,7 +115,9 @@ fn decode_plain_value(value: v1::Value) -> Result<Value, BoxedError> {
         }
         _ => {}
     }
-    Ok(helper::pb_value_to_value_ref(&value, None).into())
+    Ok(helper::pb_value_to_value_ref(&value, None)
+        .map_err(BoxedError::new)?
+        .into())
 }
 
 #[cfg(test)]

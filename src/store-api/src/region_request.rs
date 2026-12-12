@@ -1458,8 +1458,8 @@ impl TryFrom<alter_request::Kind> for AlterKind {
                 let columns = x
                     .modify_column_types
                     .into_iter()
-                    .map(|x| x.into())
-                    .collect::<Vec<_>>();
+                    .map(|x| x.try_into())
+                    .collect::<Result<Vec<_>>>()?;
                 AlterKind::ModifyColumnTypes { columns }
             }
             alter_request::Kind::SetJsonSettings(x) => {
@@ -1758,18 +1758,20 @@ impl ModifyColumnType {
     }
 }
 
-impl From<v1::ModifyColumnType> for ModifyColumnType {
-    fn from(modify_column_type: v1::ModifyColumnType) -> Self {
-        let target_type = ColumnDataTypeWrapper::new(
+impl TryFrom<v1::ModifyColumnType> for ModifyColumnType {
+    type Error = MetadataError;
+
+    fn try_from(modify_column_type: v1::ModifyColumnType) -> Result<Self> {
+        let target_type = ConcreteDataType::try_from(ColumnDataTypeWrapper::new(
             modify_column_type.target_type(),
             modify_column_type.target_type_extension,
-        )
-        .into();
+        ))
+        .map_err(|e| InvalidRawRegionRequestSnafu { err: e.to_string() }.build())?;
 
-        ModifyColumnType {
+        Ok(ModifyColumnType {
             column_name: modify_column_type.column_name,
             target_type,
-        }
+        })
     }
 }
 
@@ -1778,14 +1780,14 @@ fn json_settings_from_proto(settings: v1::JsonSettings) -> Result<JsonSettings> 
         .type_hints
         .into_iter()
         .map(|hint| {
-            let wrapper = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
+            let data_type = ColumnDataTypeWrapper::try_new(hint.data_type, hint.datatype_extension)
+                .and_then(ConcreteDataType::try_from)
                 .map_err(|err| {
-                InvalidRawRegionRequestSnafu {
-                    err: err.to_string(),
-                }
-                .build()
-            })?;
-            let data_type = ConcreteDataType::from(wrapper);
+                    InvalidRawRegionRequestSnafu {
+                        err: err.to_string(),
+                    }
+                    .build()
+                })?;
 
             Ok(JsonTypeHint {
                 path: hint.path,

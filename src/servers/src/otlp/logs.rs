@@ -592,7 +592,7 @@ fn extract_field_from_attr_and_combine_schema(
             );
             extracted_values[*index] = value;
         } else {
-            select_schema.schema.push(schema.into());
+            select_schema.schema.push(schema.try_into()?);
             select_schema
                 .index
                 .insert(key.clone(), select_schema.schema.len() - 1);

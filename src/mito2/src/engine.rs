@@ -93,6 +93,8 @@ mod sync_test;
 mod tail_replay_test;
 #[cfg(test)]
 mod truncate_test;
+#[cfg(test)]
+mod wal_replay_test;
 
 #[cfg(test)]
 mod copy_region_from_test;
