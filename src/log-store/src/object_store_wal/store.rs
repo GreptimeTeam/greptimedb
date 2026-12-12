@@ -150,7 +150,6 @@ pub struct ObjectStoreLogStore {
     started_regions: StartedRegions,
     io: Arc<dyn WalObjectIo>,
     catalog: Arc<RwLock<ObjectCatalog>>,
-    obsolete_entry_ids: ObsoleteEntryIds,
     /// Segments that reads skipped, per region and by object sequence.
     wal_holes: WalHoles,
     /// Objects with a delete in flight, which a read consults.
@@ -177,8 +176,6 @@ pub struct ObjectStoreLogStore {
     #[cfg(any(test, feature = "testing"))]
     durability_waits: watch::Receiver<usize>,
 }
-
-type ObsoleteEntryIds = Arc<Mutex<HashMap<RegionId, EntryId>>>;
 
 /// Regions whose history starts in the store: those created on it and those
 /// it opened by accepting a missing history. The store registers a region and
@@ -428,12 +425,11 @@ impl ObjectStoreLogStore {
         METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS.inc();
         METRIC_OBJECT_STORE_WAL_INDEXED_BYTES.add(object_len(&[]) as i64);
         // The release records are the only watermarks recorded yet.
-        for (&region_id, &entry_id) in &released_entry_ids {
+        for (region_id, entry_id) in released_entry_ids {
             catalog.obsolete(region_id, entry_id);
         }
         let writer_reclaim_boundary = catalog.reclaim_boundary(reclaim_boundary);
         let catalog = Arc::new(RwLock::new(catalog));
-        let obsolete_entry_ids = Arc::new(Mutex::new(released_entry_ids));
         let wal_holes = WalHoles::default();
         let deleting = Arc::new(DeletingObjects::default());
         let terminal_error = TerminalError::default();
@@ -460,7 +456,6 @@ impl ObjectStoreLogStore {
             started_regions: started_regions.clone(),
             withdrawal: Withdrawal::Kept,
             catalog: catalog.clone(),
-            obsolete_entry_ids: obsolete_entry_ids.clone(),
             wal_holes: wal_holes.clone(),
             terminal_error: terminal_error.clone(),
             stopped: stopped.clone(),
@@ -536,7 +531,6 @@ impl ObjectStoreLogStore {
             started_regions,
             io,
             catalog,
-            obsolete_entry_ids,
             wal_holes,
             deleting,
             read_prefetch_budget: Arc::new(Semaphore::new(READ_PREFETCH_BYTES)),
@@ -777,20 +771,9 @@ fn injected_create_failure(io: &dyn WalObjectIo, object_seq: u64) -> Result<PutR
     })
 }
 
-/// Records the obsolete watermark of `region_id`, which never moves down, for
-/// reads and in the catalog for the reclaim boundary.
-fn record_obsolete(
-    obsolete_entry_ids: &ObsoleteEntryIds,
-    catalog: &RwLock<ObjectCatalog>,
-    region_id: RegionId,
-    entry_id: EntryId,
-) {
-    obsolete_entry_ids
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(region_id)
-        .and_modify(|current| *current = (*current).max(entry_id))
-        .or_insert(entry_id);
+/// Records the obsolete watermark of `region_id`, which never moves down, in
+/// the catalog for reads and the reclaim boundary.
+fn record_obsolete(catalog: &RwLock<ObjectCatalog>, region_id: RegionId, entry_id: EntryId) {
     catalog
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1068,17 +1051,12 @@ impl LogStore for ObjectStoreLogStore {
     ) -> Result<SendableEntryStream<'static, Entry, Error>> {
         self.check_terminal()?;
         let region_id = self.region_of(provider)?;
-        let obsolete = self
-            .obsolete_entry_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&region_id)
-            .copied();
-        let start_entry_id =
-            entry_id.max(obsolete.map_or(0, |obsolete| obsolete.saturating_add(1)));
-        let objects = {
+        let (start_entry_id, objects) = {
             let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
-            match catalog.region_max_entry_id(region_id) {
+            let obsolete = catalog.watermark(region_id);
+            let start_entry_id =
+                entry_id.max(obsolete.map_or(0, |obsolete| obsolete.saturating_add(1)));
+            let objects = match catalog.region_max_entry_id(region_id) {
                 Some(max_entry_id)
                     if start_entry_id <= max_entry_id && obsolete != Some(EntryId::MAX) =>
                 {
@@ -1089,7 +1067,8 @@ impl LogStore for ObjectStoreLogStore {
                         .collect::<Vec<_>>()
                 }
                 _ => Vec::new(),
-            }
+            };
+            (start_entry_id, objects)
         };
 
         let io = self.io.clone();
@@ -1221,12 +1200,7 @@ impl LogStore for ObjectStoreLogStore {
             // still queued behind the stop: nothing is assigned an id any
             // more, so the watermark alone is consistent.
             None => {
-                record_obsolete(
-                    &self.obsolete_entry_ids,
-                    &self.catalog,
-                    region_id,
-                    watermark,
-                );
+                record_obsolete(&self.catalog, region_id, watermark);
                 Ok(())
             }
         }
@@ -1703,7 +1677,6 @@ struct Actor {
     started_regions: StartedRegions,
     withdrawal: Withdrawal,
     catalog: Arc<RwLock<ObjectCatalog>>,
-    obsolete_entry_ids: ObsoleteEntryIds,
     wal_holes: WalHoles,
     terminal_error: TerminalError,
     stopped: Arc<AtomicBool>,
@@ -2805,12 +2778,7 @@ impl Actor {
         response: oneshot::Sender<Result<()>>,
     ) {
         let result = self.raise_sequence_floor(region_id, entry_id).map(|_| {
-            record_obsolete(
-                &self.obsolete_entry_ids,
-                &self.catalog,
-                region_id,
-                watermark,
-            );
+            record_obsolete(&self.catalog, region_id, watermark);
         });
         if result.is_ok() {
             self.update_reclaim_boundary();
@@ -2840,12 +2808,7 @@ impl Actor {
                     .unwrap_or(0),
             ),
         };
-        record_obsolete(
-            &self.obsolete_entry_ids,
-            &self.catalog,
-            region_id,
-            watermark,
-        );
+        record_obsolete(&self.catalog, region_id, watermark);
         self.keep_release(Release {
             region_id,
             entry_id: watermark,
@@ -2900,11 +2863,10 @@ impl Actor {
     /// without one, for the next sealed batch.
     fn keep_watermark_record(&mut self, region_id: RegionId) {
         let watermark = self
-            .obsolete_entry_ids
-            .lock()
+            .catalog
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&region_id)
-            .copied()
+            .watermark(region_id)
             .unwrap_or(0);
         self.keep_release(Release {
             region_id,
@@ -2942,7 +2904,7 @@ impl Actor {
         } else {
             self.issued_entry_ids.get(&region_id).copied().unwrap_or(0)
         };
-        record_obsolete(&self.obsolete_entry_ids, &self.catalog, region_id, entry_id);
+        record_obsolete(&self.catalog, region_id, entry_id);
         self.update_reclaim_boundary();
         self.collect();
         let release = Release {
@@ -5970,7 +5932,6 @@ mod tests {
             started_regions: StartedRegions::default(),
             io: Arc::new(ObjectStoreIo::new(memory_store(), PREFIX).unwrap()),
             catalog: Arc::default(),
-            obsolete_entry_ids: ObsoleteEntryIds::default(),
             wal_holes: WalHoles::default(),
             deleting: Arc::default(),
             read_prefetch_budget: Arc::new(Semaphore::new(READ_PREFETCH_BYTES)),
@@ -6049,7 +6010,7 @@ mod tests {
                 error => panic!("{error:?}"),
             }
         }
-        assert!(store.obsolete_entry_ids.lock().unwrap().is_empty());
+        assert!(store.catalog.read().unwrap().watermarks().is_empty());
         store.stop().await.unwrap();
     }
 
@@ -6555,7 +6516,7 @@ mod tests {
                 error.status_code()
             );
         }
-        assert!(store.obsolete_entry_ids.lock().unwrap().is_empty());
+        assert!(store.catalog.read().unwrap().watermarks().is_empty());
         assert_eq!(
             expected_entries(region(2), &[(7, "payload")]),
             vec![store.entry(b"payload".to_vec(), 7, region(2), &p).unwrap()]
@@ -7726,14 +7687,7 @@ mod tests {
             "unexpected error: {error:?}"
         );
         assert_eq!(RetryHint::Retryable, error.retry_hint());
-        assert!(
-            store
-                .obsolete_entry_ids
-                .lock()
-                .unwrap()
-                .get(&region_two)
-                .is_none()
-        );
+        assert_eq!(None, watermark(&store, region_two));
 
         // Once the batch is durable the sequence moves above that object, so
         // the region's next id is greater than the watermark.
@@ -7754,10 +7708,7 @@ mod tests {
             .obsolete(&provider(region_two), region_two, id(3, 7))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(3, 7)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_two)
-        );
+        assert_eq!(Some(id(3, 7)), watermark(&store, region_two));
         let (fourth, count) = spawn_append(region_two, "b1");
         store.wait_for_admitted_appends(count).await.unwrap();
         store.seal_open_batch().await.unwrap();
@@ -7880,10 +7831,7 @@ mod tests {
             ));
         });
         result.unwrap();
-        assert_eq!(
-            Some(&1),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(1), watermark(&store, region_id));
 
         // The same holds for a call that finds the actor gone.
         drop(command_rx);
@@ -7891,10 +7839,7 @@ mod tests {
             .obsolete(&provider(region(2)), region(2), id(1, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(1, 1)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region(2))
-        );
+        assert_eq!(Some(id(1, 1)), watermark(&store, region(2)));
     }
 
     #[tokio::test]
@@ -8656,10 +8601,7 @@ mod tests {
             .obsolete(&provider(region(2)), region(2), id(9, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(9, 1)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region(2))
-        );
+        assert_eq!(Some(id(9, 1)), watermark(&store, region(2)));
 
         // The creates in flight run to completion in any order and are
         // acknowledged; the batch that never started learns of the stop.
@@ -9373,10 +9315,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(1, 2))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&0),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(0), watermark(&store, region_id));
         store.seal_open_batch().await.unwrap();
         assert_eq!(
             expected_entries(region_id, &[(id(1, 1), "a1"), (id(1, 2), "a2")]),
@@ -9386,10 +9325,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(1, 2))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&id(1, 2)),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(id(1, 2)), watermark(&store, region_id));
         assert!(read_entries(&store, region_id, 1).await.is_empty());
     }
 
@@ -10047,10 +9983,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(1, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&0),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(0), watermark(&store, region_id));
         let error = store
             .obsolete(&provider(region_id), region_id, id(1, 2))
             .await
@@ -10093,10 +10026,7 @@ mod tests {
             .obsolete(&provider(region_id), region_id, id(5, 1))
             .await
             .unwrap();
-        assert_eq!(
-            Some(&0),
-            store.obsolete_entry_ids.lock().unwrap().get(&region_id)
-        );
+        assert_eq!(Some(0), watermark(&store, region_id));
         let response = append(&store, region_id, "r1").await.unwrap();
         assert_eq!(
             HashMap::from([(region_id, id(6, 1))]),
@@ -10693,12 +10623,7 @@ mod tests {
     }
 
     fn watermark(store: &ObjectStoreLogStore, region_id: RegionId) -> Option<EntryId> {
-        store
-            .obsolete_entry_ids
-            .lock()
-            .unwrap()
-            .get(&region_id)
-            .copied()
+        store.catalog.read().unwrap().watermark(region_id)
     }
 
     #[tokio::test]
@@ -12724,12 +12649,7 @@ mod tests {
                 let mut pauses = Vec::with_capacity(regions as usize);
                 for number in 1..=regions {
                     let started_at = Instant::now();
-                    record_obsolete(
-                        &store.obsolete_entry_ids,
-                        &store.catalog,
-                        region(number),
-                        id(1, 1),
-                    );
+                    record_obsolete(&store.catalog, region(number), id(1, 1));
                     boundary = store.catalog.read().unwrap().reclaim_boundary(boundary);
                     pauses.push(started_at.elapsed());
                 }
