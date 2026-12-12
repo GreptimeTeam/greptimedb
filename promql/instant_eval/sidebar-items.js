@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["INSTANT_BATCH"],"fn":["answers_fields","collapsed","info_sample_times","instant_candidate_span","project_selection","row_read","select_dense_instants","select_instant_at","select_instants","timestamp_of_evaluated","timestamp_of_selection"],"struct":["DenseInstantInput","InstantCandidateSpan"]};

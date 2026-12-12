@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_BROADCAST_BUILD_BYTES"],"fn":["aggregate_region_stats","candidate_joins","expected_region_ids","has_join_equality","physical_base_table_id","restore_join_schema","side_base_table_id"],"struct":["CandidateJoin","DistJoinStats","DistJoinTableStats"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SAMPLES_RESPONSE_TYPE"],"fn":["ensure_string_label_columns","is_supported","negotiate_response_type","resolve_remote_query_target","resolve_value_column_name","to_query_result"],"struct":["ExportMetricHandler","RemoteQueryOutput"]};

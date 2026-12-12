@@ -1,0 +1,233 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/mito2/src/sst/index/sketch_reader.rs`."><title>sketch_reader.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-1ed95124.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="mito2" data-themes="" data-resource-suffix="" data-rustdoc-version="1.98.1 (48a229cea 2026-09-01)" data-channel="1.98.1" data-search-js="search-9944d736.js" data-stringdex-js="stringdex-2da4960a.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../../static.files/src-script-813739b1.js"></script><script defer src="../../../../src-files.js"></script><script defer src="../../../../static.files/main-417ebf0a.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">mito2/sst/index/</div>sketch_reader.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="comment">// Copyright 2023 Greptime Team
+<a href=#2 id=2 data-nosnippet>2</a>//
+<a href=#3 id=3 data-nosnippet>3</a>// Licensed under the Apache License, Version 2.0 (the "License");
+<a href=#4 id=4 data-nosnippet>4</a>// you may not use this file except in compliance with the License.
+<a href=#5 id=5 data-nosnippet>5</a>// You may obtain a copy of the License at
+<a href=#6 id=6 data-nosnippet>6</a>//
+<a href=#7 id=7 data-nosnippet>7</a>//     http://www.apache.org/licenses/LICENSE-2.0
+<a href=#8 id=8 data-nosnippet>8</a>//
+<a href=#9 id=9 data-nosnippet>9</a>// Unless required by applicable law or agreed to in writing, software
+<a href=#10 id=10 data-nosnippet>10</a>// distributed under the License is distributed on an "AS IS" BASIS,
+<a href=#11 id=11 data-nosnippet>11</a>// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+<a href=#12 id=12 data-nosnippet>12</a>// See the License for the specific language governing permissions and
+<a href=#13 id=13 data-nosnippet>13</a>// limitations under the License.
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a></span><span class="doccomment">//! Inputs for a node's persisted sketch implementation.
+<a href=#16 id=16 data-nosnippet>16</a>
+<a href=#17 id=17 data-nosnippet>17</a></span><span class="kw">use </span>std::collections::BTreeMap;
+<a href=#18 id=18 data-nosnippet>18</a><span class="kw">use </span>std::fmt::Debug;
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span>std::hash::Hasher;
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span>std::sync::Arc;
+<a href=#21 id=21 data-nosnippet>21</a>
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span>async_trait::async_trait;
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span>common_error::ext::BoxedError;
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span>common_time::range::TimestampRange;
+<a href=#25 id=25 data-nosnippet>25</a><span class="kw">use </span>partition::expr::PartitionExpr;
+<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span>store_api::index_snapshot::{RegionIndexSnapshot, SnapshotFile};
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span>store_api::sketch::{SketchRequest, SketchResponse, SketchSamplingInfo, SketchSamplingOptions};
+<a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span>store_api::storage::FileId;
+<a href=#29 id=29 data-nosnippet>29</a><span class="kw">use </span>twox_hash::XxHash64;
+<a href=#30 id=30 data-nosnippet>30</a>
+<a href=#31 id=31 data-nosnippet>31</a><span class="doccomment">/// One selection for all columns and operations in this call. Missing indexes are not replaced.
+<a href=#32 id=32 data-nosnippet>32</a>/// Read index generations through `snapshot` using the canonical references from `files`.
+<a href=#33 id=33 data-nosnippet>33</a></span><span class="kw">pub struct </span>SketchReadContext&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#34 id=34 data-nosnippet>34</a>    <span class="kw">pub </span>snapshot: <span class="kw-2">&amp;</span><span class="lifetime">'a </span><span class="kw">dyn </span>RegionIndexSnapshot,
+<a href=#35 id=35 data-nosnippet>35</a>    <span class="kw">pub </span>files: Box&lt;<span class="kw">dyn </span>Iterator&lt;Item = <span class="prelude-ty">Result</span>&lt;SnapshotFile, BoxedError&gt;&gt; + Send + <span class="lifetime">'a</span>&gt;,
+<a href=#36 id=36 data-nosnippet>36</a>    <span class="doccomment">/// Sample identity. The handler supplies the per-file row diagnostics after reading coverage.
+<a href=#37 id=37 data-nosnippet>37</a>    </span><span class="kw">pub </span>sampling: <span class="prelude-ty">Option</span>&lt;SketchSamplingInfo&gt;,
+<a href=#38 id=38 data-nosnippet>38</a>}
+<a href=#39 id=39 data-nosnippet>39</a>
+<a href=#40 id=40 data-nosnippet>40</a><span class="kw">impl</span>&lt;<span class="lifetime">'a</span>&gt; SketchReadContext&lt;<span class="lifetime">'a</span>&gt; {
+<a href=#41 id=41 data-nosnippet>41</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>new(
+<a href=#42 id=42 data-nosnippet>42</a>        snapshot: <span class="kw-2">&amp;</span><span class="lifetime">'a </span><span class="kw">dyn </span>RegionIndexSnapshot,
+<a href=#43 id=43 data-nosnippet>43</a>        range: TimestampRange,
+<a href=#44 id=44 data-nosnippet>44</a>        sampling: <span class="prelude-ty">Option</span>&lt;SketchSamplingOptions&gt;,
+<a href=#45 id=45 data-nosnippet>45</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>, BoxedError&gt; {
+<a href=#46 id=46 data-nosnippet>46</a>        <span class="kw">let </span>scope = snapshot.metadata().partition_expr.as_deref();
+<a href=#47 id=47 data-nosnippet>47</a>        <span class="kw">let </span>region_expr = scope
+<a href=#48 id=48 data-nosnippet>48</a>            .map(PartitionExpr::from_json_str)
+<a href=#49 id=49 data-nosnippet>49</a>            .transpose()
+<a href=#50 id=50 data-nosnippet>50</a>            .map_err(BoxedError::new)<span class="question-mark">?
+<a href=#51 id=51 data-nosnippet>51</a>            </span>.flatten();
+<a href=#52 id=52 data-nosnippet>52</a>        <span class="kw">let </span><span class="kw-2">mut </span>previous = <span class="prelude-val">None</span>;
+<a href=#53 id=53 data-nosnippet>53</a>        <span class="kw">let </span>files = snapshot.files(range, <span class="prelude-val">None</span>).filter_map(<span class="kw">move </span>|file| {
+<a href=#54 id=54 data-nosnippet>54</a>            file.and_then(|file| {
+<a href=#55 id=55 data-nosnippet>55</a>                <span class="kw">let </span>eligible = overlaps_region(
+<a href=#56 id=56 data-nosnippet>56</a>                    scope,
+<a href=#57 id=57 data-nosnippet>57</a>                    region_expr.as_ref(),
+<a href=#58 id=58 data-nosnippet>58</a>                    file.partition_expr.as_deref(),
+<a href=#59 id=59 data-nosnippet>59</a>                    <span class="kw-2">&amp;mut </span>previous,
+<a href=#60 id=60 data-nosnippet>60</a>                )<span class="question-mark">?</span>;
+<a href=#61 id=61 data-nosnippet>61</a>                <span class="prelude-val">Ok</span>(eligible.then_some(file))
+<a href=#62 id=62 data-nosnippet>62</a>            })
+<a href=#63 id=63 data-nosnippet>63</a>            .transpose()
+<a href=#64 id=64 data-nosnippet>64</a>        });
+<a href=#65 id=65 data-nosnippet>65</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(opts) = sampling {
+<a href=#66 id=66 data-nosnippet>66</a>            <span class="kw">let </span>(files, sampling) = sample_files(files, opts)<span class="question-mark">?</span>;
+<a href=#67 id=67 data-nosnippet>67</a>            <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#68 id=68 data-nosnippet>68</a>                snapshot,
+<a href=#69 id=69 data-nosnippet>69</a>                files: Box::new(files.into_values().map(<span class="prelude-val">Ok</span>)),
+<a href=#70 id=70 data-nosnippet>70</a>                sampling: <span class="prelude-val">Some</span>(sampling),
+<a href=#71 id=71 data-nosnippet>71</a>            })
+<a href=#72 id=72 data-nosnippet>72</a>        } <span class="kw">else </span>{
+<a href=#73 id=73 data-nosnippet>73</a>            <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#74 id=74 data-nosnippet>74</a>                snapshot,
+<a href=#75 id=75 data-nosnippet>75</a>                files: Box::new(files),
+<a href=#76 id=76 data-nosnippet>76</a>                sampling: <span class="prelude-val">None</span>,
+<a href=#77 id=77 data-nosnippet>77</a>            })
+<a href=#78 id=78 data-nosnippet>78</a>        }
+<a href=#79 id=79 data-nosnippet>79</a>    }
+<a href=#80 id=80 data-nosnippet>80</a>}
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a><span class="comment">// Unknown scopes stay visible for the handler to report coverage gaps. Shared SSTs may have
+<a href=#83 id=83 data-nosnippet>83</a>// different serialized bounds even when their ranges overlap the current partition.
+<a href=#84 id=84 data-nosnippet>84</a></span><span class="kw">fn </span>overlaps_region(
+<a href=#85 id=85 data-nosnippet>85</a>    region_scope: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#86 id=86 data-nosnippet>86</a>    region: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>PartitionExpr&gt;,
+<a href=#87 id=87 data-nosnippet>87</a>    file_scope: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;,
+<a href=#88 id=88 data-nosnippet>88</a>    previous: <span class="kw-2">&amp;mut </span><span class="prelude-ty">Option</span>&lt;(String, bool)&gt;,
+<a href=#89 id=89 data-nosnippet>89</a>) -&gt; <span class="prelude-ty">Result</span>&lt;bool, BoxedError&gt; {
+<a href=#90 id=90 data-nosnippet>90</a>    <span class="kw">let </span>(<span class="prelude-val">Some</span>(region), <span class="prelude-val">Some</span>(scope)) = (region, file_scope) <span class="kw">else </span>{
+<a href=#91 id=91 data-nosnippet>91</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="bool-val">true</span>);
+<a href=#92 id=92 data-nosnippet>92</a>    };
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="kw">if </span>region_scope == <span class="prelude-val">Some</span>(scope) {
+<a href=#94 id=94 data-nosnippet>94</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="bool-val">true</span>);
+<a href=#95 id=95 data-nosnippet>95</a>    }
+<a href=#96 id=96 data-nosnippet>96</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>((last, overlaps)) = previous
+<a href=#97 id=97 data-nosnippet>97</a>        &amp;&amp; last == scope
+<a href=#98 id=98 data-nosnippet>98</a>    {
+<a href=#99 id=99 data-nosnippet>99</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="kw-2">*</span>overlaps);
+<a href=#100 id=100 data-nosnippet>100</a>    }
+<a href=#101 id=101 data-nosnippet>101</a>    <span class="kw">let </span>overlaps = <span class="kw">match </span>PartitionExpr::from_json_str(scope).map_err(BoxedError::new)<span class="question-mark">? </span>{
+<a href=#102 id=102 data-nosnippet>102</a>        <span class="prelude-val">Some</span>(file) <span class="kw">if </span>file != <span class="kw-2">*</span>region =&gt; partition::overlap::associate_from_to(
+<a href=#103 id=103 data-nosnippet>103</a>            std::slice::from_ref(<span class="kw-2">&amp;</span>file),
+<a href=#104 id=104 data-nosnippet>104</a>            std::slice::from_ref(region),
+<a href=#105 id=105 data-nosnippet>105</a>        )
+<a href=#106 id=106 data-nosnippet>106</a>        .map_err(BoxedError::new)<span class="question-mark">?
+<a href=#107 id=107 data-nosnippet>107</a>        </span>.iter()
+<a href=#108 id=108 data-nosnippet>108</a>        .any(|targets| !targets.is_empty()),
+<a href=#109 id=109 data-nosnippet>109</a>        <span class="kw">_ </span>=&gt; <span class="bool-val">true</span>,
+<a href=#110 id=110 data-nosnippet>110</a>    };
+<a href=#111 id=111 data-nosnippet>111</a>    <span class="kw-2">*</span>previous = <span class="prelude-val">Some</span>((scope.to_owned(), overlaps));
+<a href=#112 id=112 data-nosnippet>112</a>    <span class="prelude-val">Ok</span>(overlaps)
+<a href=#113 id=113 data-nosnippet>113</a>}
+<a href=#114 id=114 data-nosnippet>114</a>
+<a href=#115 id=115 data-nosnippet>115</a><span class="kw">type </span>Sample = BTreeMap&lt;(u64, FileId), SnapshotFile&gt;;
+<a href=#116 id=116 data-nosnippet>116</a>
+<a href=#117 id=117 data-nosnippet>117</a><span class="comment">// Keep the lowest seeded priorities, including unindexed files. Memory scales with the
+<a href=#118 id=118 data-nosnippet>118</a>// number actually selected, not the caller's limit or the number of files in the region.
+<a href=#119 id=119 data-nosnippet>119</a></span><span class="kw">fn </span>sample_files(
+<a href=#120 id=120 data-nosnippet>120</a>    files: <span class="kw">impl </span>Iterator&lt;Item = <span class="prelude-ty">Result</span>&lt;SnapshotFile, BoxedError&gt;&gt;,
+<a href=#121 id=121 data-nosnippet>121</a>    opts: SketchSamplingOptions,
+<a href=#122 id=122 data-nosnippet>122</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(Sample, SketchSamplingInfo), BoxedError&gt; {
+<a href=#123 id=123 data-nosnippet>123</a>    <span class="kw">let </span><span class="kw-2">mut </span>selected = Sample::new();
+<a href=#124 id=124 data-nosnippet>124</a>    <span class="kw">let </span><span class="kw-2">mut </span>candidate_files = <span class="number">0</span>;
+<a href=#125 id=125 data-nosnippet>125</a>    <span class="kw">for </span>file <span class="kw">in </span>files {
+<a href=#126 id=126 data-nosnippet>126</a>        <span class="kw">let </span>file = file<span class="question-mark">?</span>;
+<a href=#127 id=127 data-nosnippet>127</a>        candidate_files += <span class="number">1</span>;
+<a href=#128 id=128 data-nosnippet>128</a>        <span class="kw">let </span>id = file.file.file_id;
+<a href=#129 id=129 data-nosnippet>129</a>        <span class="kw">let </span>key = (XxHash64::oneshot(opts.seed, id.as_bytes()), id);
+<a href=#130 id=130 data-nosnippet>130</a>        <span class="kw">if </span>selected.len() == opts.max_files <span class="kw">as </span>usize {
+<a href=#131 id=131 data-nosnippet>131</a>            <span class="kw">if </span>selected
+<a href=#132 id=132 data-nosnippet>132</a>                .last_key_value()
+<a href=#133 id=133 data-nosnippet>133</a>                .is_none_or(|(last, <span class="kw">_</span>)| key &gt;= <span class="kw-2">*</span>last)
+<a href=#134 id=134 data-nosnippet>134</a>            {
+<a href=#135 id=135 data-nosnippet>135</a>                <span class="kw">continue</span>;
+<a href=#136 id=136 data-nosnippet>136</a>            }
+<a href=#137 id=137 data-nosnippet>137</a>            selected.pop_last();
+<a href=#138 id=138 data-nosnippet>138</a>        }
+<a href=#139 id=139 data-nosnippet>139</a>        selected.insert(key, file);
+<a href=#140 id=140 data-nosnippet>140</a>    }
+<a href=#141 id=141 data-nosnippet>141</a>    <span class="comment">// Commutative aggregation identifies the set, even if another seed selects it in a different order.
+<a href=#142 id=142 data-nosnippet>142</a>    </span><span class="kw">let </span>fingerprint = selected.values().fold(<span class="number">0u64</span>, |fingerprint, file| {
+<a href=#143 id=143 data-nosnippet>143</a>        <span class="kw">let </span><span class="kw-2">mut </span>hash = XxHash64::with_seed(<span class="number">0</span>);
+<a href=#144 id=144 data-nosnippet>144</a>        hash.write(<span class="kw-2">&amp;</span>file.file.region_id.as_u64().to_le_bytes());
+<a href=#145 id=145 data-nosnippet>145</a>        hash.write(file.file.file_id.as_bytes());
+<a href=#146 id=146 data-nosnippet>146</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(version) = file.file.index_version {
+<a href=#147 id=147 data-nosnippet>147</a>            hash.write(<span class="kw-2">&amp;</span>version.to_le_bytes());
+<a href=#148 id=148 data-nosnippet>148</a>        }
+<a href=#149 id=149 data-nosnippet>149</a>        fingerprint.wrapping_add(hash.finish())
+<a href=#150 id=150 data-nosnippet>150</a>    });
+<a href=#151 id=151 data-nosnippet>151</a>    <span class="kw">let </span>info = SketchSamplingInfo {
+<a href=#152 id=152 data-nosnippet>152</a>        candidate_files,
+<a href=#153 id=153 data-nosnippet>153</a>        sampled_files: selected.len() <span class="kw">as </span>u64,
+<a href=#154 id=154 data-nosnippet>154</a>        fingerprint,
+<a href=#155 id=155 data-nosnippet>155</a>        rows_squared_sum: <span class="number">0.0</span>,
+<a href=#156 id=156 data-nosnippet>156</a>        max_file_rows: <span class="number">0</span>,
+<a href=#157 id=157 data-nosnippet>157</a>    };
+<a href=#158 id=158 data-nosnippet>158</a>    <span class="prelude-val">Ok</span>((selected, info))
+<a href=#159 id=159 data-nosnippet>159</a>}
+<a href=#160 id=160 data-nosnippet>160</a>
+<a href=#161 id=161 data-nosnippet>161</a><span class="doccomment">/// Node-scoped semantic reader. It uses the engine's file selection without opening another
+<a href=#162 id=162 data-nosnippet>162</a>/// snapshot, resampling per operation, or replacing files that lack an index.
+<a href=#163 id=163 data-nosnippet>163</a></span><span class="attr">#[async_trait]
+<a href=#164 id=164 data-nosnippet>164</a></span><span class="kw">pub trait </span>SketchReadHandler: Send + Sync + Debug {
+<a href=#165 id=165 data-nosnippet>165</a>    <span class="doccomment">/// Merges complete buckets across the selected files, preserving per-operation coverage gaps.
+<a href=#166 id=166 data-nosnippet>166</a>    </span><span class="kw">async fn </span>query(
+<a href=#167 id=167 data-nosnippet>167</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#168 id=168 data-nosnippet>168</a>        context: SketchReadContext&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#169 id=169 data-nosnippet>169</a>        request: <span class="kw-2">&amp;</span>SketchRequest,
+<a href=#170 id=170 data-nosnippet>170</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;SketchResponse, BoxedError&gt;;
+<a href=#171 id=171 data-nosnippet>171</a>}
+<a href=#172 id=172 data-nosnippet>172</a>
+<a href=#173 id=173 data-nosnippet>173</a><span class="doccomment">/// Registration type for [`common_base::Plugins`].
+<a href=#174 id=174 data-nosnippet>174</a></span><span class="kw">pub type </span>SketchReadHandlerRef = Arc&lt;<span class="kw">dyn </span>SketchReadHandler&gt;;
+<a href=#175 id=175 data-nosnippet>175</a>
+<a href=#176 id=176 data-nosnippet>176</a><span class="attr">#[cfg(test)]
+<a href=#177 id=177 data-nosnippet>177</a></span><span class="kw">mod </span>tests {
+<a href=#178 id=178 data-nosnippet>178</a>    <span class="kw">use </span>common_time::Timestamp;
+<a href=#179 id=179 data-nosnippet>179</a>    <span class="kw">use </span>datatypes::value::Value;
+<a href=#180 id=180 data-nosnippet>180</a>    <span class="kw">use </span>partition::expr::col;
+<a href=#181 id=181 data-nosnippet>181</a>    <span class="kw">use </span>store_api::storage::{FileRef, RegionId};
+<a href=#182 id=182 data-nosnippet>182</a>
+<a href=#183 id=183 data-nosnippet>183</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#184 id=184 data-nosnippet>184</a>
+<a href=#185 id=185 data-nosnippet>185</a>    <span class="kw">fn </span>file(id: u8, version: <span class="prelude-ty">Option</span>&lt;u64&gt;) -&gt; SnapshotFile {
+<a href=#186 id=186 data-nosnippet>186</a>        SnapshotFile {
+<a href=#187 id=187 data-nosnippet>187</a>            file: FileRef::new(RegionId::new(<span class="number">1</span>, <span class="number">2</span>), FileId::from_bytes([id; <span class="number">16</span>]), version),
+<a href=#188 id=188 data-nosnippet>188</a>            level: <span class="number">1</span>,
+<a href=#189 id=189 data-nosnippet>189</a>            time_range: (Timestamp::new_second(<span class="number">0</span>), Timestamp::new_second(<span class="number">1</span>)),
+<a href=#190 id=190 data-nosnippet>190</a>            file_size: <span class="number">1</span>,
+<a href=#191 id=191 data-nosnippet>191</a>            num_rows: <span class="number">1</span>,
+<a href=#192 id=192 data-nosnippet>192</a>            partition_expr: <span class="prelude-val">None</span>,
+<a href=#193 id=193 data-nosnippet>193</a>        }
+<a href=#194 id=194 data-nosnippet>194</a>    }
+<a href=#195 id=195 data-nosnippet>195</a>
+<a href=#196 id=196 data-nosnippet>196</a>    <span class="attr">#[test]
+<a href=#197 id=197 data-nosnippet>197</a>    </span><span class="kw">fn </span>test_file_sample_ignores_order_and_keeps_missing_indexes() {
+<a href=#198 id=198 data-nosnippet>198</a>        <span class="kw">let </span>opts = SketchSamplingOptions {
+<a href=#199 id=199 data-nosnippet>199</a>            max_files: <span class="number">3</span>,
+<a href=#200 id=200 data-nosnippet>200</a>            seed: <span class="number">17</span>,
+<a href=#201 id=201 data-nosnippet>201</a>        };
+<a href=#202 id=202 data-nosnippet>202</a>        <span class="kw">let </span>(sample, info) = sample_files((<span class="number">0</span>..<span class="number">10</span>).map(|id| <span class="prelude-val">Ok</span>(file(id, <span class="prelude-val">None</span>))), opts).unwrap();
+<a href=#203 id=203 data-nosnippet>203</a>        <span class="kw">let </span>(reversed, same) =
+<a href=#204 id=204 data-nosnippet>204</a>            sample_files((<span class="number">0</span>..<span class="number">10</span>).rev().map(|id| <span class="prelude-val">Ok</span>(file(id, <span class="prelude-val">None</span>))), opts).unwrap();
+<a href=#205 id=205 data-nosnippet>205</a>        <span class="macro">assert_eq!</span>(info, same);
+<a href=#206 id=206 data-nosnippet>206</a>        <span class="macro">assert_eq!</span>((info.candidate_files, info.sampled_files), (<span class="number">10</span>, <span class="number">3</span>));
+<a href=#207 id=207 data-nosnippet>207</a>        <span class="macro">assert!</span>(sample.keys().eq(reversed.keys()));
+<a href=#208 id=208 data-nosnippet>208</a>        <span class="comment">// Rebuilding every index changes the reported generations but never the file membership.
+<a href=#209 id=209 data-nosnippet>209</a>        </span><span class="kw">let </span>(rebuilt, info2) = sample_files((<span class="number">0</span>..<span class="number">10</span>).map(|id| <span class="prelude-val">Ok</span>(file(id, <span class="prelude-val">Some</span>(<span class="number">0</span>)))), opts).unwrap();
+<a href=#210 id=210 data-nosnippet>210</a>        <span class="macro">assert!</span>(sample.keys().eq(rebuilt.keys()));
+<a href=#211 id=211 data-nosnippet>211</a>        <span class="macro">assert_ne!</span>(info.fingerprint, info2.fingerprint);
+<a href=#212 id=212 data-nosnippet>212</a>    }
+<a href=#213 id=213 data-nosnippet>213</a>
+<a href=#214 id=214 data-nosnippet>214</a>    <span class="attr">#[test]
+<a href=#215 id=215 data-nosnippet>215</a>    </span><span class="kw">fn </span>test_excludes_only_provably_disjoint_files() {
+<a href=#216 id=216 data-nosnippet>216</a>        <span class="kw">let </span>region = col(<span class="string">"key"</span>).lt(Value::Int64(<span class="number">10</span>));
+<a href=#217 id=217 data-nosnippet>217</a>        <span class="kw">let </span>outside = col(<span class="string">"key"</span>).gt_eq(Value::Int64(<span class="number">10</span>)).as_json_str().unwrap();
+<a href=#218 id=218 data-nosnippet>218</a>        <span class="kw">let </span>inside = col(<span class="string">"key"</span>).eq(Value::Int64(<span class="number">7</span>)).as_json_str().unwrap();
+<a href=#219 id=219 data-nosnippet>219</a>        <span class="kw">let </span><span class="kw-2">mut </span>previous = <span class="prelude-val">None</span>;
+<a href=#220 id=220 data-nosnippet>220</a>        <span class="kw">for </span>(scope, eligible) <span class="kw">in </span>[
+<a href=#221 id=221 data-nosnippet>221</a>            (<span class="prelude-val">Some</span>(outside.as_str()), <span class="bool-val">false</span>),
+<a href=#222 id=222 data-nosnippet>222</a>            (<span class="prelude-val">Some</span>(outside.as_str()), <span class="bool-val">false</span>),
+<a href=#223 id=223 data-nosnippet>223</a>            (<span class="prelude-val">Some</span>(inside.as_str()), <span class="bool-val">true</span>),
+<a href=#224 id=224 data-nosnippet>224</a>            (<span class="prelude-val">None</span>, <span class="bool-val">true</span>),
+<a href=#225 id=225 data-nosnippet>225</a>        ] {
+<a href=#226 id=226 data-nosnippet>226</a>            <span class="macro">assert_eq!</span>(
+<a href=#227 id=227 data-nosnippet>227</a>                overlaps_region(<span class="prelude-val">None</span>, <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>region), scope, <span class="kw-2">&amp;mut </span>previous).unwrap(),
+<a href=#228 id=228 data-nosnippet>228</a>                eligible
+<a href=#229 id=229 data-nosnippet>229</a>            );
+<a href=#230 id=230 data-nosnippet>230</a>        }
+<a href=#231 id=231 data-nosnippet>231</a>    }
+<a href=#232 id=232 data-nosnippet>232</a>}
+</code></pre></div></section></main></body></html>

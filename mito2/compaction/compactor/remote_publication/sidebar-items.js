@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PublicationPhase"],"struct":["RemotePublication","RemotePublicationInner"]};

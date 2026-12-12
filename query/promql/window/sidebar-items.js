@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["WindowError"],"fn":["admit","grid_last_ms","grid_spec","is_windowable","max_input_range_ms","millis","named_selector","range_millis","step_millis","system_time","unparen","windowed_eval_stmt","windowed_source_table"],"struct":["Admitted","WindowGrid"]};

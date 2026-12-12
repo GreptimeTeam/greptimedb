@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RangeScanStage"],"fn":["build_range_cache_key","implied_time_range_from_exprs","load_shared_range","may_cache_range_results"],"struct":["CachedRangeReader","FileReadFingerprint","RangeScanCacheKey","ScanRequestFingerprint","ScanRequestFingerprintBuilder","SharedScanRequestFingerprint"]};

@@ -1,0 +1,981 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/mito2/src/series_index/samples/metadata.rs`."><title>metadata.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../static.files/rustdoc-1ed95124.css"><meta name="rustdoc-vars" data-root-path="../../../../" data-static-root-path="../../../../static.files/" data-current-crate="mito2" data-themes="" data-resource-suffix="" data-rustdoc-version="1.98.1 (48a229cea 2026-09-01)" data-channel="1.98.1" data-search-js="search-9944d736.js" data-stringdex-js="stringdex-2da4960a.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../../static.files/src-script-813739b1.js"></script><script defer src="../../../../src-files.js"></script><script defer src="../../../../static.files/main-417ebf0a.js"></script><noscript><link rel="stylesheet" href="../../../../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">mito2/series_index/samples/</div>metadata.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="comment">// Copyright 2023 Greptime Team
+<a href=#2 id=2 data-nosnippet>2</a>//
+<a href=#3 id=3 data-nosnippet>3</a>// Licensed under the Apache License, Version 2.0 (the "License");
+<a href=#4 id=4 data-nosnippet>4</a>// you may not use this file except in compliance with the License.
+<a href=#5 id=5 data-nosnippet>5</a>// You may obtain a copy of the License at
+<a href=#6 id=6 data-nosnippet>6</a>//
+<a href=#7 id=7 data-nosnippet>7</a>//     http://www.apache.org/licenses/LICENSE-2.0
+<a href=#8 id=8 data-nosnippet>8</a>//
+<a href=#9 id=9 data-nosnippet>9</a>// Unless required by applicable law or agreed to in writing, software
+<a href=#10 id=10 data-nosnippet>10</a>// distributed under the License is distributed on an "AS IS" BASIS,
+<a href=#11 id=11 data-nosnippet>11</a>// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+<a href=#12 id=12 data-nosnippet>12</a>// See the License for the specific language governing permissions and
+<a href=#13 id=13 data-nosnippet>13</a>// limitations under the License.
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a></span><span class="doccomment">//! Explicit sample framing and bounded two-level metadata pages.
+<a href=#16 id=16 data-nosnippet>16</a>
+<a href=#17 id=17 data-nosnippet>17</a></span><span class="kw">use </span><span class="kw">crate</span>::error::Result;
+<a href=#18 id=18 data-nosnippet>18</a><span class="kw">use </span><span class="kw">crate</span>::series_index::samples::codec::{<span class="self">self</span>, Cursor, put_u32, put_u64};
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">use </span><span class="kw">crate</span>::series_index::samples::{
+<a href=#20 id=20 data-nosnippet>20</a>    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
+<a href=#21 id=21 data-nosnippet>21</a>    invalid, require, unsupported, valid_rows,
+<a href=#22 id=22 data-nosnippet>22</a>};
+<a href=#23 id=23 data-nosnippet>23</a>
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>HEADER_SIZE: u64 = <span class="number">16</span>;
+<a href=#25 id=25 data-nosnippet>25</a><span class="doccomment">/// Limit a single directory fetch even for a malformed footer.
+<a href=#26 id=26 data-nosnippet>26</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>MAX_GROUPS: usize = (<span class="number">8 </span>* <span class="number">1024 </span>* <span class="number">1024</span>) / GROUP_BYTES;
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>PAGE_LIMIT: usize = <span class="number">65536</span>;
+<a href=#28 id=28 data-nosnippet>28</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>ROOT_CAPACITY: usize = (PAGE_LIMIT - <span class="number">12</span>) / <span class="number">64</span>;
+<a href=#29 id=29 data-nosnippet>29</a><span class="doccomment">/// Largest decoded block payload, and therefore the largest frame a decoder has to decompress.
+<a href=#30 id=30 data-nosnippet>30</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>CHUNK_LIMIT: usize = <span class="number">1024 </span>* <span class="number">1024</span>;
+<a href=#31 id=31 data-nosnippet>31</a><span class="doccomment">/// Fixed part of a block descriptor, before its 36-byte column descriptors.
+<a href=#32 id=32 data-nosnippet>32</a>///
+<a href=#33 id=33 data-nosnippet>33</a>/// The exact series key is not part of it. A descriptor keeps a fixed-size [`KeyRef`] into
+<a href=#34 id=34 data-nosnippet>34</a>/// the group's key area instead, so descriptor size is independent of key length and a key
+<a href=#35 id=35 data-nosnippet>35</a>/// longer than a metadata page is representable.
+<a href=#36 id=36 data-nosnippet>36</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>BLOCK_FIXED_BYTES: usize = <span class="number">56</span>;
+<a href=#37 id=37 data-nosnippet>37</a><span class="doccomment">/// Smallest possible block descriptor: the fixed part plus its three mandatory columns.
+<a href=#38 id=38 data-nosnippet>38</a></span><span class="kw">const </span>MIN_BLOCK_BYTES: usize = BLOCK_FIXED_BYTES + <span class="number">3 </span>* <span class="number">36</span>;
+<a href=#39 id=39 data-nosnippet>39</a>
+<a href=#40 id=40 data-nosnippet>40</a><span class="doccomment">/// Descriptor bytes for a block with `columns` column descriptors.
+<a href=#41 id=41 data-nosnippet>41</a>///
+<a href=#42 id=42 data-nosnippet>42</a>/// Independent of the key's length: the descriptor references the key, it does not hold it.
+<a href=#43 id=43 data-nosnippet>43</a>/// This is the one place the descriptor size formula lives, for the writer's page planning
+<a href=#44 id=44 data-nosnippet>44</a>/// and for readers that inspect decoded pages.
+<a href=#45 id=45 data-nosnippet>45</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>descriptor_bytes(columns: usize) -&gt; usize {
+<a href=#46 id=46 data-nosnippet>46</a>    BLOCK_FIXED_BYTES + <span class="number">36 </span>* columns
+<a href=#47 id=47 data-nosnippet>47</a>}
+<a href=#48 id=48 data-nosnippet>48</a>
+<a href=#49 id=49 data-nosnippet>49</a><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+<a href=#50 id=50 data-nosnippet>50</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>PayloadReference {
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="kw">pub </span>offset: u64,
+<a href=#52 id=52 data-nosnippet>52</a>    <span class="kw">pub </span>stored: u32,
+<a href=#53 id=53 data-nosnippet>53</a>    <span class="kw">pub </span>decoded: u32,
+<a href=#54 id=54 data-nosnippet>54</a>    <span class="kw">pub </span>encoding: u16,
+<a href=#55 id=55 data-nosnippet>55</a>    <span class="kw">pub </span>compression: u16,
+<a href=#56 id=56 data-nosnippet>56</a>}
+<a href=#57 id=57 data-nosnippet>57</a><span class="kw">impl </span>PayloadReference {
+<a href=#58 id=58 data-nosnippet>58</a>    <span class="kw">pub fn </span>end(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;u64&gt; {
+<a href=#59 id=59 data-nosnippet>59</a>        <span class="self">self</span>.offset
+<a href=#60 id=60 data-nosnippet>60</a>            .checked_add(u64::from(<span class="self">self</span>.stored))
+<a href=#61 id=61 data-nosnippet>61</a>            .ok_or_else(|| invalid(<span class="string">"sample payload offset overflow"</span>))
+<a href=#62 id=62 data-nosnippet>62</a>    }
+<a href=#63 id=63 data-nosnippet>63</a>    <span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>, start: u64, end: u64, page: bool) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#64 id=64 data-nosnippet>64</a>        <span class="kw">let </span>limit = <span class="kw">if </span>page { PAGE_LIMIT } <span class="kw">else </span>{ CHUNK_LIMIT };
+<a href=#65 id=65 data-nosnippet>65</a>        require(
+<a href=#66 id=66 data-nosnippet>66</a>            <span class="self">self</span>.stored &gt; <span class="number">0
+<a href=#67 id=67 data-nosnippet>67</a>                </span>&amp;&amp; <span class="self">self</span>.decoded &gt; <span class="number">0
+<a href=#68 id=68 data-nosnippet>68</a>                </span>&amp;&amp; <span class="self">self</span>.decoded <span class="kw">as </span>usize &lt;= limit
+<a href=#69 id=69 data-nosnippet>69</a>                &amp;&amp; <span class="self">self</span>.stored <span class="kw">as </span>usize &lt;= limit + <span class="number">65536</span>,
+<a href=#70 id=70 data-nosnippet>70</a>            <span class="string">"sample payload exceeds limits"</span>,
+<a href=#71 id=71 data-nosnippet>71</a>        )<span class="question-mark">?</span>;
+<a href=#72 id=72 data-nosnippet>72</a>        require(
+<a href=#73 id=73 data-nosnippet>73</a>            <span class="self">self</span>.offset &gt;= start &amp;&amp; <span class="self">self</span>.end()<span class="question-mark">? </span>&lt;= end,
+<a href=#74 id=74 data-nosnippet>74</a>            <span class="string">"sample payload outside area"</span>,
+<a href=#75 id=75 data-nosnippet>75</a>        )<span class="question-mark">?</span>;
+<a href=#76 id=76 data-nosnippet>76</a>        <span class="kw">if </span><span class="self">self</span>.compression == <span class="number">0 </span>{
+<a href=#77 id=77 data-nosnippet>77</a>            require(<span class="self">self</span>.stored == <span class="self">self</span>.decoded, <span class="string">"raw samples length mismatch"</span>)<span class="question-mark">?</span>;
+<a href=#78 id=78 data-nosnippet>78</a>        }
+<a href=#79 id=79 data-nosnippet>79</a>        <span class="prelude-val">Ok</span>(())
+<a href=#80 id=80 data-nosnippet>80</a>    }
+<a href=#81 id=81 data-nosnippet>81</a>    <span class="kw">fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;) {
+<a href=#82 id=82 data-nosnippet>82</a>        put_u64(out, <span class="self">self</span>.offset);
+<a href=#83 id=83 data-nosnippet>83</a>        put_u32(out, <span class="self">self</span>.stored);
+<a href=#84 id=84 data-nosnippet>84</a>        put_u32(out, <span class="self">self</span>.decoded);
+<a href=#85 id=85 data-nosnippet>85</a>        out.extend(<span class="self">self</span>.encoding.to_le_bytes());
+<a href=#86 id=86 data-nosnippet>86</a>        out.extend(<span class="self">self</span>.compression.to_le_bytes());
+<a href=#87 id=87 data-nosnippet>87</a>        put_u32(out, <span class="number">0</span>);
+<a href=#88 id=88 data-nosnippet>88</a>    }
+<a href=#89 id=89 data-nosnippet>89</a>    <span class="kw">fn </span>decode(c: <span class="kw-2">&amp;mut </span>Cursor&lt;<span class="lifetime">'_</span>&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#90 id=90 data-nosnippet>90</a>        <span class="kw">let </span>result = <span class="self">Self </span>{
+<a href=#91 id=91 data-nosnippet>91</a>            offset: c.u64()<span class="question-mark">?</span>,
+<a href=#92 id=92 data-nosnippet>92</a>            stored: c.u32()<span class="question-mark">?</span>,
+<a href=#93 id=93 data-nosnippet>93</a>            decoded: c.u32()<span class="question-mark">?</span>,
+<a href=#94 id=94 data-nosnippet>94</a>            encoding: c.u16()<span class="question-mark">?</span>,
+<a href=#95 id=95 data-nosnippet>95</a>            compression: c.u16()<span class="question-mark">?</span>,
+<a href=#96 id=96 data-nosnippet>96</a>        };
+<a href=#97 id=97 data-nosnippet>97</a>        require(c.u32()<span class="question-mark">? </span>== <span class="number">0</span>, <span class="string">"nonzero sample payload reserved field"</span>)<span class="question-mark">?</span>;
+<a href=#98 id=98 data-nosnippet>98</a>        <span class="prelude-val">Ok</span>(result)
+<a href=#99 id=99 data-nosnippet>99</a>    }
+<a href=#100 id=100 data-nosnippet>100</a>    <span class="kw">fn </span>validate_payload(<span class="kw-2">&amp;</span><span class="self">self</span>, bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#101 id=101 data-nosnippet>101</a>        require(
+<a href=#102 id=102 data-nosnippet>102</a>            bytes.len() == <span class="self">self</span>.stored <span class="kw">as </span>usize,
+<a href=#103 id=103 data-nosnippet>103</a>            <span class="string">"sample stored length mismatch"</span>,
+<a href=#104 id=104 data-nosnippet>104</a>        )
+<a href=#105 id=105 data-nosnippet>105</a>    }
+<a href=#106 id=106 data-nosnippet>106</a>    <span class="kw">pub fn </span>unpack(<span class="kw-2">&amp;</span><span class="self">self</span>, bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;u8&gt;&gt; {
+<a href=#107 id=107 data-nosnippet>107</a>        <span class="self">self</span>.validate_payload(bytes)<span class="question-mark">?</span>;
+<a href=#108 id=108 data-nosnippet>108</a>        codec::decompress(bytes, <span class="self">self</span>.compression, <span class="self">self</span>.decoded <span class="kw">as </span>usize)
+<a href=#109 id=109 data-nosnippet>109</a>    }
+<a href=#110 id=110 data-nosnippet>110</a>    <span class="kw">pub fn </span>unpack_with_decoder&lt;<span class="lifetime">'a</span>&gt;(
+<a href=#111 id=111 data-nosnippet>111</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#112 id=112 data-nosnippet>112</a>        bytes: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>[u8],
+<a href=#113 id=113 data-nosnippet>113</a>        decoder: <span class="kw-2">&amp;</span><span class="lifetime">'a </span><span class="kw-2">mut </span>codec::PayloadDecoder,
+<a href=#114 id=114 data-nosnippet>114</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="kw-2">&amp;</span><span class="lifetime">'a </span>[u8]&gt; {
+<a href=#115 id=115 data-nosnippet>115</a>        <span class="self">self</span>.validate_payload(bytes)<span class="question-mark">?</span>;
+<a href=#116 id=116 data-nosnippet>116</a>        decoder.decompress(bytes, <span class="self">self</span>.compression, <span class="self">self</span>.decoded <span class="kw">as </span>usize)
+<a href=#117 id=117 data-nosnippet>117</a>    }
+<a href=#118 id=118 data-nosnippet>118</a>}
+<a href=#119 id=119 data-nosnippet>119</a><span class="kw">const </span>SMALL_CHUNK_BYTES: usize = <span class="number">128</span>;
+<a href=#120 id=120 data-nosnippet>120</a>
+<a href=#121 id=121 data-nosnippet>121</a><span class="doccomment">/// Pack the last encoded column in place, keeping its offset within the block buffer.
+<a href=#122 id=122 data-nosnippet>122</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>pack_chunk_tail(
+<a href=#123 id=123 data-nosnippet>123</a>    compressor: <span class="kw-2">&amp;mut </span>zstd::bulk::Compressor&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#124 id=124 data-nosnippet>124</a>    buffer: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;,
+<a href=#125 id=125 data-nosnippet>125</a>    compressed: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;,
+<a href=#126 id=126 data-nosnippet>126</a>    start: usize,
+<a href=#127 id=127 data-nosnippet>127</a>    encoding: u16,
+<a href=#128 id=128 data-nosnippet>128</a>) -&gt; <span class="prelude-ty">Result</span>&lt;PayloadReference&gt; {
+<a href=#129 id=129 data-nosnippet>129</a>    <span class="kw">let </span>raw = <span class="kw-2">&amp;</span>buffer[start..];
+<a href=#130 id=130 data-nosnippet>130</a>    <span class="kw">let </span>decoded = raw.len();
+<a href=#131 id=131 data-nosnippet>131</a>    require(
+<a href=#132 id=132 data-nosnippet>132</a>        decoded &gt; <span class="number">0 </span>&amp;&amp; decoded &lt;= CHUNK_LIMIT,
+<a href=#133 id=133 data-nosnippet>133</a>        <span class="string">"sample encoded payload exceeds limit"</span>,
+<a href=#134 id=134 data-nosnippet>134</a>    )<span class="question-mark">?</span>;
+<a href=#135 id=135 data-nosnippet>135</a>    <span class="kw">let </span><span class="kw-2">mut </span>compression = <span class="number">0</span>;
+<a href=#136 id=136 data-nosnippet>136</a>    <span class="kw">if </span>decoded &gt; SMALL_CHUNK_BYTES {
+<a href=#137 id=137 data-nosnippet>137</a>        compressed.clear();
+<a href=#138 id=138 data-nosnippet>138</a>        compressed.reserve(zstd::zstd_safe::compress_bound(decoded));
+<a href=#139 id=139 data-nosnippet>139</a>        compressor
+<a href=#140 id=140 data-nosnippet>140</a>            .compress_to_buffer(raw, compressed)
+<a href=#141 id=141 data-nosnippet>141</a>            .map_err(|e| invalid(<span class="macro">format!</span>(<span class="string">"sample compression: {e}"</span>)))<span class="question-mark">?</span>;
+<a href=#142 id=142 data-nosnippet>142</a>        <span class="kw">if </span>compressed.len() &lt; decoded {
+<a href=#143 id=143 data-nosnippet>143</a>            compression = <span class="number">1</span>;
+<a href=#144 id=144 data-nosnippet>144</a>            buffer.truncate(start);
+<a href=#145 id=145 data-nosnippet>145</a>            buffer.extend_from_slice(compressed);
+<a href=#146 id=146 data-nosnippet>146</a>        }
+<a href=#147 id=147 data-nosnippet>147</a>    }
+<a href=#148 id=148 data-nosnippet>148</a>    <span class="kw">let </span>stored = <span class="kw-2">&amp;</span>buffer[start..];
+<a href=#149 id=149 data-nosnippet>149</a>    <span class="kw">let </span>reference = PayloadReference {
+<a href=#150 id=150 data-nosnippet>150</a>        offset: start <span class="kw">as </span>u64,
+<a href=#151 id=151 data-nosnippet>151</a>        stored: stored.len() <span class="kw">as </span>u32,
+<a href=#152 id=152 data-nosnippet>152</a>        decoded: decoded <span class="kw">as </span>u32,
+<a href=#153 id=153 data-nosnippet>153</a>        encoding,
+<a href=#154 id=154 data-nosnippet>154</a>        compression,
+<a href=#155 id=155 data-nosnippet>155</a>    };
+<a href=#156 id=156 data-nosnippet>156</a>    reference.validate(reference.offset, reference.end()<span class="question-mark">?</span>, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
+<a href=#157 id=157 data-nosnippet>157</a>    <span class="prelude-val">Ok</span>(reference)
+<a href=#158 id=158 data-nosnippet>158</a>}
+<a href=#159 id=159 data-nosnippet>159</a>
+<a href=#160 id=160 data-nosnippet>160</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>pack_page_into&lt;<span class="lifetime">'a</span>&gt;(
+<a href=#161 id=161 data-nosnippet>161</a>    compressor: <span class="kw-2">&amp;mut </span>zstd::bulk::Compressor&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#162 id=162 data-nosnippet>162</a>    raw: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>[u8],
+<a href=#163 id=163 data-nosnippet>163</a>    compressed: <span class="kw-2">&amp;</span><span class="lifetime">'a </span><span class="kw-2">mut </span>Vec&lt;u8&gt;,
+<a href=#164 id=164 data-nosnippet>164</a>    offset: u64,
+<a href=#165 id=165 data-nosnippet>165</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(PayloadReference, <span class="kw-2">&amp;</span><span class="lifetime">'a </span>[u8])&gt; {
+<a href=#166 id=166 data-nosnippet>166</a>    require(
+<a href=#167 id=167 data-nosnippet>167</a>        !raw.is_empty() &amp;&amp; raw.len() &lt;= PAGE_LIMIT,
+<a href=#168 id=168 data-nosnippet>168</a>        <span class="string">"sample encoded payload exceeds limit"</span>,
+<a href=#169 id=169 data-nosnippet>169</a>    )<span class="question-mark">?</span>;
+<a href=#170 id=170 data-nosnippet>170</a>    compressed.clear();
+<a href=#171 id=171 data-nosnippet>171</a>    compressed.reserve(zstd::zstd_safe::compress_bound(raw.len()));
+<a href=#172 id=172 data-nosnippet>172</a>    compressor
+<a href=#173 id=173 data-nosnippet>173</a>        .compress_to_buffer(raw, compressed)
+<a href=#174 id=174 data-nosnippet>174</a>        .map_err(|e| invalid(<span class="macro">format!</span>(<span class="string">"sample compression: {e}"</span>)))<span class="question-mark">?</span>;
+<a href=#175 id=175 data-nosnippet>175</a>    <span class="kw">let </span>(compression, stored) = <span class="kw">if </span>compressed.len() &lt; raw.len() {
+<a href=#176 id=176 data-nosnippet>176</a>        (<span class="number">1</span>, compressed.as_slice())
+<a href=#177 id=177 data-nosnippet>177</a>    } <span class="kw">else </span>{
+<a href=#178 id=178 data-nosnippet>178</a>        (<span class="number">0</span>, raw)
+<a href=#179 id=179 data-nosnippet>179</a>    };
+<a href=#180 id=180 data-nosnippet>180</a>    <span class="kw">let </span>reference = PayloadReference {
+<a href=#181 id=181 data-nosnippet>181</a>        offset,
+<a href=#182 id=182 data-nosnippet>182</a>        stored: stored.len() <span class="kw">as </span>u32,
+<a href=#183 id=183 data-nosnippet>183</a>        decoded: raw.len() <span class="kw">as </span>u32,
+<a href=#184 id=184 data-nosnippet>184</a>        encoding: <span class="number">1</span>,
+<a href=#185 id=185 data-nosnippet>185</a>        compression,
+<a href=#186 id=186 data-nosnippet>186</a>    };
+<a href=#187 id=187 data-nosnippet>187</a>    reference.validate(offset, reference.end()<span class="question-mark">?</span>, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#188 id=188 data-nosnippet>188</a>    <span class="prelude-val">Ok</span>((reference, stored))
+<a href=#189 id=189 data-nosnippet>189</a>}
+<a href=#190 id=190 data-nosnippet>190</a>
+<a href=#191 id=191 data-nosnippet>191</a><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+<a href=#192 id=192 data-nosnippet>192</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>Bounds {
+<a href=#193 id=193 data-nosnippet>193</a>    <span class="kw">pub </span>first: MetricSeriesId,
+<a href=#194 id=194 data-nosnippet>194</a>    <span class="kw">pub </span>last: MetricSeriesId,
+<a href=#195 id=195 data-nosnippet>195</a>    <span class="kw">pub </span>min: i64,
+<a href=#196 id=196 data-nosnippet>196</a>    <span class="kw">pub </span>max: i64,
+<a href=#197 id=197 data-nosnippet>197</a>}
+<a href=#198 id=198 data-nosnippet>198</a><span class="kw">impl </span>Bounds {
+<a href=#199 id=199 data-nosnippet>199</a>    <span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#200 id=200 data-nosnippet>200</a>        require(
+<a href=#201 id=201 data-nosnippet>201</a>            <span class="self">self</span>.first &lt;= <span class="self">self</span>.last &amp;&amp; <span class="self">self</span>.min &lt;= <span class="self">self</span>.max,
+<a href=#202 id=202 data-nosnippet>202</a>            <span class="string">"reversed sample bounds"</span>,
+<a href=#203 id=203 data-nosnippet>203</a>        )
+<a href=#204 id=204 data-nosnippet>204</a>    }
+<a href=#205 id=205 data-nosnippet>205</a>    <span class="kw">pub fn </span>extend(<span class="kw-2">&amp;mut </span><span class="self">self</span>, next: <span class="self">Self</span>) {
+<a href=#206 id=206 data-nosnippet>206</a>        <span class="self">self</span>.last = next.last;
+<a href=#207 id=207 data-nosnippet>207</a>        <span class="self">self</span>.min = <span class="self">self</span>.min.min(next.min);
+<a href=#208 id=208 data-nosnippet>208</a>        <span class="self">self</span>.max = <span class="self">self</span>.max.max(next.max);
+<a href=#209 id=209 data-nosnippet>209</a>    }
+<a href=#210 id=210 data-nosnippet>210</a>    <span class="kw">fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;) {
+<a href=#211 id=211 data-nosnippet>211</a>        <span class="kw">for </span>id <span class="kw">in </span>[<span class="self">self</span>.first, <span class="self">self</span>.last] {
+<a href=#212 id=212 data-nosnippet>212</a>            put_u32(out, id.table_id);
+<a href=#213 id=213 data-nosnippet>213</a>            put_u64(out, id.tsid);
+<a href=#214 id=214 data-nosnippet>214</a>        }
+<a href=#215 id=215 data-nosnippet>215</a>        put_u64(out, <span class="self">self</span>.min <span class="kw">as </span>u64);
+<a href=#216 id=216 data-nosnippet>216</a>        put_u64(out, <span class="self">self</span>.max <span class="kw">as </span>u64);
+<a href=#217 id=217 data-nosnippet>217</a>    }
+<a href=#218 id=218 data-nosnippet>218</a>    <span class="kw">fn </span>decode(c: <span class="kw-2">&amp;mut </span>Cursor&lt;<span class="lifetime">'_</span>&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#219 id=219 data-nosnippet>219</a>        <span class="kw">let </span>result = <span class="self">Self </span>{
+<a href=#220 id=220 data-nosnippet>220</a>            first: MetricSeriesId {
+<a href=#221 id=221 data-nosnippet>221</a>                table_id: c.u32()<span class="question-mark">?</span>,
+<a href=#222 id=222 data-nosnippet>222</a>                tsid: c.u64()<span class="question-mark">?</span>,
+<a href=#223 id=223 data-nosnippet>223</a>            },
+<a href=#224 id=224 data-nosnippet>224</a>            last: MetricSeriesId {
+<a href=#225 id=225 data-nosnippet>225</a>                table_id: c.u32()<span class="question-mark">?</span>,
+<a href=#226 id=226 data-nosnippet>226</a>                tsid: c.u64()<span class="question-mark">?</span>,
+<a href=#227 id=227 data-nosnippet>227</a>            },
+<a href=#228 id=228 data-nosnippet>228</a>            min: c.u64()<span class="question-mark">? </span><span class="kw">as </span>i64,
+<a href=#229 id=229 data-nosnippet>229</a>            max: c.u64()<span class="question-mark">? </span><span class="kw">as </span>i64,
+<a href=#230 id=230 data-nosnippet>230</a>        };
+<a href=#231 id=231 data-nosnippet>231</a>        result.validate()<span class="question-mark">?</span>;
+<a href=#232 id=232 data-nosnippet>232</a>        <span class="prelude-val">Ok</span>(result)
+<a href=#233 id=233 data-nosnippet>233</a>    }
+<a href=#234 id=234 data-nosnippet>234</a>}
+<a href=#235 id=235 data-nosnippet>235</a><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+<a href=#236 id=236 data-nosnippet>236</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>PageReference {
+<a href=#237 id=237 data-nosnippet>237</a>    <span class="kw">pub </span>bounds: Bounds,
+<a href=#238 id=238 data-nosnippet>238</a>    <span class="kw">pub </span>payload: PayloadReference,
+<a href=#239 id=239 data-nosnippet>239</a>}
+<a href=#240 id=240 data-nosnippet>240</a><span class="kw">impl </span>PageReference {
+<a href=#241 id=241 data-nosnippet>241</a>    <span class="kw">fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;) {
+<a href=#242 id=242 data-nosnippet>242</a>        <span class="self">self</span>.bounds.encode(out);
+<a href=#243 id=243 data-nosnippet>243</a>        <span class="self">self</span>.payload.encode(out);
+<a href=#244 id=244 data-nosnippet>244</a>    }
+<a href=#245 id=245 data-nosnippet>245</a>    <span class="kw">fn </span>decode(c: <span class="kw-2">&amp;mut </span>Cursor&lt;<span class="lifetime">'_</span>&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#246 id=246 data-nosnippet>246</a>        <span class="kw">let </span>reference = <span class="self">Self </span>{
+<a href=#247 id=247 data-nosnippet>247</a>            bounds: Bounds::decode(c)<span class="question-mark">?</span>,
+<a href=#248 id=248 data-nosnippet>248</a>            payload: PayloadReference::decode(c)<span class="question-mark">?</span>,
+<a href=#249 id=249 data-nosnippet>249</a>        };
+<a href=#250 id=250 data-nosnippet>250</a>        <span class="kw">if </span>reference.payload.encoding != <span class="number">1 </span>|| reference.payload.compression &gt; <span class="number">1 </span>{
+<a href=#251 id=251 data-nosnippet>251</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(unsupported(<span class="string">"samples metadata codec"</span>));
+<a href=#252 id=252 data-nosnippet>252</a>        }
+<a href=#253 id=253 data-nosnippet>253</a>        <span class="prelude-val">Ok</span>(reference)
+<a href=#254 id=254 data-nosnippet>254</a>    }
+<a href=#255 id=255 data-nosnippet>255</a>}
+<a href=#256 id=256 data-nosnippet>256</a><span class="attr">#[derive(Debug, Clone)]
+<a href=#257 id=257 data-nosnippet>257</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>Column {
+<a href=#258 id=258 data-nosnippet>258</a>    <span class="kw">pub </span>role: u32,
+<a href=#259 id=259 data-nosnippet>259</a>    <span class="kw">pub </span>id: u32,
+<a href=#260 id=260 data-nosnippet>260</a>    <span class="kw">pub </span>payload: PayloadReference,
+<a href=#261 id=261 data-nosnippet>261</a>    <span class="kw">pub </span>nulls: u32,
+<a href=#262 id=262 data-nosnippet>262</a>}
+<a href=#263 id=263 data-nosnippet>263</a><span class="doccomment">/// The location of one exact series key inside a group's key area.
+<a href=#264 id=264 data-nosnippet>264</a>///
+<a href=#265 id=265 data-nosnippet>265</a>/// This reference is the descriptor's whole identity. The key bytes themselves are stored
+<a href=#266 id=266 data-nosnippet>266</a>/// once per series in the group's key area, outside every bounded metadata page, so a key may
+<a href=#267 id=267 data-nosnippet>267</a>/// be longer than a page and the descriptor stays 12 bytes whatever its length is.
+<a href=#268 id=268 data-nosnippet>268</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+<a href=#269 id=269 data-nosnippet>269</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>KeyRef {
+<a href=#270 id=270 data-nosnippet>270</a>    <span class="doccomment">/// On disk, the group's `payload_end` plus the first key byte's offset in the decompressed key stream.
+<a href=#271 id=271 data-nosnippet>271</a>    </span><span class="kw">pub </span>offset: u64,
+<a href=#272 id=272 data-nosnippet>272</a>    <span class="doccomment">/// Key length in bytes; nonzero.
+<a href=#273 id=273 data-nosnippet>273</a>    </span><span class="kw">pub </span>length: u32,
+<a href=#274 id=274 data-nosnippet>274</a>}
+<a href=#275 id=275 data-nosnippet>275</a>
+<a href=#276 id=276 data-nosnippet>276</a><span class="kw">impl </span>KeyRef {
+<a href=#277 id=277 data-nosnippet>277</a>    <span class="kw">pub fn </span>end(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;u64&gt; {
+<a href=#278 id=278 data-nosnippet>278</a>        <span class="self">self</span>.offset
+<a href=#279 id=279 data-nosnippet>279</a>            .checked_add(u64::from(<span class="self">self</span>.length))
+<a href=#280 id=280 data-nosnippet>280</a>            .ok_or_else(|| invalid(<span class="string">"sample key offset overflow"</span>))
+<a href=#281 id=281 data-nosnippet>281</a>    }
+<a href=#282 id=282 data-nosnippet>282</a>
+<a href=#283 id=283 data-nosnippet>283</a>    <span class="kw">fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;) {
+<a href=#284 id=284 data-nosnippet>284</a>        put_u64(out, <span class="self">self</span>.offset);
+<a href=#285 id=285 data-nosnippet>285</a>        put_u32(out, <span class="self">self</span>.length);
+<a href=#286 id=286 data-nosnippet>286</a>    }
+<a href=#287 id=287 data-nosnippet>287</a>
+<a href=#288 id=288 data-nosnippet>288</a>    <span class="kw">fn </span>decode(c: <span class="kw-2">&amp;mut </span>Cursor&lt;<span class="lifetime">'_</span>&gt;) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#289 id=289 data-nosnippet>289</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#290 id=290 data-nosnippet>290</a>            offset: c.u64()<span class="question-mark">?</span>,
+<a href=#291 id=291 data-nosnippet>291</a>            length: c.u32()<span class="question-mark">?</span>,
+<a href=#292 id=292 data-nosnippet>292</a>        })
+<a href=#293 id=293 data-nosnippet>293</a>    }
+<a href=#294 id=294 data-nosnippet>294</a>
+<a href=#295 id=295 data-nosnippet>295</a>    <span class="doccomment">/// Requires this reference to name a nonempty key entry inside `area`.
+<a href=#296 id=296 data-nosnippet>296</a>    ///
+<a href=#297 id=297 data-nosnippet>297</a>    </span><span class="kw">pub fn </span>validate(<span class="kw-2">&amp;</span><span class="self">self</span>, area: KeyArea) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#298 id=298 data-nosnippet>298</a>        require(
+<a href=#299 id=299 data-nosnippet>299</a>            <span class="self">self</span>.length &gt; <span class="number">0 </span>&amp;&amp; <span class="self">self</span>.offset &gt;= area.start &amp;&amp; <span class="self">self</span>.end()<span class="question-mark">? </span>&lt;= area.end,
+<a href=#300 id=300 data-nosnippet>300</a>            <span class="string">"sample key reference outside key area"</span>,
+<a href=#301 id=301 data-nosnippet>301</a>        )
+<a href=#302 id=302 data-nosnippet>302</a>    }
+<a href=#303 id=303 data-nosnippet>303</a>}
+<a href=#304 id=304 data-nosnippet>304</a>
+<a href=#305 id=305 data-nosnippet>305</a><span class="doccomment">/// A group's key area: exact series keys stored back to back, outside every metadata page.
+<a href=#306 id=306 data-nosnippet>306</a>///
+<a href=#307 id=307 data-nosnippet>307</a>/// Keys are appended in block order and are never page-bounded, so their length is bounded by
+<a href=#308 id=308 data-nosnippet>308</a>/// the part, not by `PAGE_LIMIT`. Because blocks are
+<a href=#309 id=309 data-nosnippet>309</a>/// ordered by exact key, every block of one series is adjacent and shares a single copy of the
+<a href=#310 id=310 data-nosnippet>310</a>/// key, which makes an equal [`KeyRef`] mean "the same exact series".
+<a href=#311 id=311 data-nosnippet>311</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+<a href=#312 id=312 data-nosnippet>312</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>KeyArea {
+<a href=#313 id=313 data-nosnippet>313</a>    <span class="kw">pub </span>start: u64,
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="kw">pub </span>end: u64,
+<a href=#315 id=315 data-nosnippet>315</a>}
+<a href=#316 id=316 data-nosnippet>316</a>
+<a href=#317 id=317 data-nosnippet>317</a><span class="doccomment">/// The three regions of one group, in file order: column payloads, exact series keys, pages.
+<a href=#318 id=318 data-nosnippet>318</a></span><span class="attr">#[derive(Debug, Clone, Copy)]
+<a href=#319 id=319 data-nosnippet>319</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>Areas {
+<a href=#320 id=320 data-nosnippet>320</a>    <span class="kw">pub </span>payload_start: u64,
+<a href=#321 id=321 data-nosnippet>321</a>    <span class="doccomment">/// End of the column payload area and start of the key area.
+<a href=#322 id=322 data-nosnippet>322</a>    </span><span class="kw">pub </span>payload_end: u64,
+<a href=#323 id=323 data-nosnippet>323</a>    <span class="doccomment">/// The key area every block descriptor references.
+<a href=#324 id=324 data-nosnippet>324</a>    </span><span class="kw">pub </span>keys: KeyArea,
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="doccomment">/// Start of the metadata area, which is the end of the key area.
+<a href=#326 id=326 data-nosnippet>326</a>    </span><span class="kw">pub </span>metadata_start: u64,
+<a href=#327 id=327 data-nosnippet>327</a>}
+<a href=#328 id=328 data-nosnippet>328</a>
+<a href=#329 id=329 data-nosnippet>329</a><span class="attr">#[derive(Debug, Clone)]
+<a href=#330 id=330 data-nosnippet>330</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>Block {
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="doccomment">/// Coarse `(table_id, tsid)` prefix decoded from the block's exact key.
+<a href=#332 id=332 data-nosnippet>332</a>    ///
+<a href=#333 id=333 data-nosnippet>333</a>    /// It prunes candidates but never names the owner: `(table_id, tsid)` is a hash, so two
+<a href=#334 id=334 data-nosnippet>334</a>    /// distinct series can share it. The owner is the key [`Self::key`] references.
+<a href=#335 id=335 data-nosnippet>335</a>    </span><span class="kw">pub </span>id: MetricSeriesId,
+<a href=#336 id=336 data-nosnippet>336</a>    <span class="doccomment">/// Fixed-size reference to the block's exact key in the group's key area.
+<a href=#337 id=337 data-nosnippet>337</a>    ///
+<a href=#338 id=338 data-nosnippet>338</a>    /// Equal references mean the same exact series; a different series that collides on the
+<a href=#339 id=339 data-nosnippet>339</a>    /// identifier always carries a different reference.
+<a href=#340 id=340 data-nosnippet>340</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) key: KeyRef,
+<a href=#341 id=341 data-nosnippet>341</a>    <span class="kw">pub </span>min: i64,
+<a href=#342 id=342 data-nosnippet>342</a>    <span class="kw">pub </span>max: i64,
+<a href=#343 id=343 data-nosnippet>343</a>    <span class="kw">pub </span>ordinal: u64,
+<a href=#344 id=344 data-nosnippet>344</a>    <span class="kw">pub </span>rows: u32,
+<a href=#345 id=345 data-nosnippet>345</a>    <span class="kw">pub</span>(<span class="kw">super</span>) columns: Vec&lt;Column&gt;,
+<a href=#346 id=346 data-nosnippet>346</a>}
+<a href=#347 id=347 data-nosnippet>347</a><span class="doccomment">/// The ordering boundary retained between pages and groups, without column descriptors.
+<a href=#348 id=348 data-nosnippet>348</a>///
+<a href=#349 id=349 data-nosnippet>349</a>/// A [`KeyRef`] is an offset inside one group's key area, so two references are comparable only
+<a href=#350 id=350 data-nosnippet>350</a>/// when they belong to the same group; `group` carries that scope in the boundary itself so no
+<a href=#351 id=351 data-nosnippet>351</a>/// caller can compare references across a group boundary by accident. Two groups hold unrelated
+<a href=#352 id=352 data-nosnippet>352</a>/// key areas, which is why a series that spans groups is recognised by [`BlockOrder::continues`]
+<a href=#353 id=353 data-nosnippet>353</a>/// on the exact key bytes instead.
+<a href=#354 id=354 data-nosnippet>354</a></span><span class="attr">#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+<a href=#355 id=355 data-nosnippet>355</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>BlockOrder {
+<a href=#356 id=356 data-nosnippet>356</a>    group: u64,
+<a href=#357 id=357 data-nosnippet>357</a>    id: MetricSeriesId,
+<a href=#358 id=358 data-nosnippet>358</a>    key: KeyRef,
+<a href=#359 id=359 data-nosnippet>359</a>    min: i64,
+<a href=#360 id=360 data-nosnippet>360</a>    max: i64,
+<a href=#361 id=361 data-nosnippet>361</a>    ordinal: u64,
+<a href=#362 id=362 data-nosnippet>362</a>}
+<a href=#363 id=363 data-nosnippet>363</a>
+<a href=#364 id=364 data-nosnippet>364</a><span class="kw">impl </span>BlockOrder {
+<a href=#365 id=365 data-nosnippet>365</a>    <span class="doccomment">/// The group this block belongs to.
+<a href=#366 id=366 data-nosnippet>366</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>group(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
+<a href=#367 id=367 data-nosnippet>367</a>        <span class="self">self</span>.group
+<a href=#368 id=368 data-nosnippet>368</a>    }
+<a href=#369 id=369 data-nosnippet>369</a>
+<a href=#370 id=370 data-nosnippet>370</a>    <span class="doccomment">/// The coarse `(table_id, tsid)` prefix, which is ordered across groups as well.
+<a href=#371 id=371 data-nosnippet>371</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>id(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; MetricSeriesId {
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="self">self</span>.id
+<a href=#373 id=373 data-nosnippet>373</a>    }
+<a href=#374 id=374 data-nosnippet>374</a>
+<a href=#375 id=375 data-nosnippet>375</a>    <span class="doccomment">/// The block's key reference, a location inside [`Self::group`]'s key area.
+<a href=#376 id=376 data-nosnippet>376</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>key(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; KeyRef {
+<a href=#377 id=377 data-nosnippet>377</a>        <span class="self">self</span>.key
+<a href=#378 id=378 data-nosnippet>378</a>    }
+<a href=#379 id=379 data-nosnippet>379</a>
+<a href=#380 id=380 data-nosnippet>380</a>    <span class="doccomment">/// Checks the next block of the *same* group against this boundary.
+<a href=#381 id=381 data-nosnippet>381</a>    ///
+<a href=#382 id=382 data-nosnippet>382</a>    /// Ownership and ordering of a group are decided on the exact `(table_id, tsid)` and on the
+<a href=#383 id=383 data-nosnippet>383</a>    /// key reference only: two blocks of one group that share one reference share one key copy,
+<a href=#384 id=384 data-nosnippet>384</a>    /// so they are one exact series, while a different series always has its own copy, placed
+<a href=#385 id=385 data-nosnippet>385</a>    /// after the previous one and restarting the ordinal. Only descriptor fields are read, so a
+<a href=#386 id=386 data-nosnippet>386</a>    /// block this request prunes is never fetched and its key content is not validated.
+<a href=#387 id=387 data-nosnippet>387</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>precedes(<span class="kw-2">&amp;</span><span class="self">self</span>, next: <span class="kw-2">&amp;</span><span class="self">Self</span>, adjacent: bool) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#388 id=388 data-nosnippet>388</a>        require(
+<a href=#389 id=389 data-nosnippet>389</a>            <span class="self">self</span>.group == next.group,
+<a href=#390 id=390 data-nosnippet>390</a>            <span class="string">"sample key references compared across groups"</span>,
+<a href=#391 id=391 data-nosnippet>391</a>        )<span class="question-mark">?</span>;
+<a href=#392 id=392 data-nosnippet>392</a>        require(<span class="self">self</span>.id &lt;= next.id, <span class="string">"unordered sample series keys"</span>)<span class="question-mark">?</span>;
+<a href=#393 id=393 data-nosnippet>393</a>        <span class="kw">if </span>next.key == <span class="self">self</span>.key {
+<a href=#394 id=394 data-nosnippet>394</a>            <span class="self">self</span>.continues(next, adjacent)<span class="question-mark">?</span>;
+<a href=#395 id=395 data-nosnippet>395</a>        } <span class="kw">else </span>{
+<a href=#396 id=396 data-nosnippet>396</a>            <span class="comment">// A different series must place its one key copy after the previous series' copy.
+<a href=#397 id=397 data-nosnippet>397</a>            // Overlap, or a second copy of a key that is still current, is a corrupt reference
+<a href=#398 id=398 data-nosnippet>398</a>            // rather than a silent second read of the same bytes.
+<a href=#399 id=399 data-nosnippet>399</a>            </span>require(
+<a href=#400 id=400 data-nosnippet>400</a>                <span class="self">self</span>.key.end()<span class="question-mark">? </span>&lt;= next.key.offset,
+<a href=#401 id=401 data-nosnippet>401</a>                <span class="string">"overlapping sample key references"</span>,
+<a href=#402 id=402 data-nosnippet>402</a>            )<span class="question-mark">?</span>;
+<a href=#403 id=403 data-nosnippet>403</a>            <span class="kw">if </span>adjacent {
+<a href=#404 id=404 data-nosnippet>404</a>                require(next.ordinal == <span class="number">0</span>, <span class="string">"first sample block has nonzero ordinal"</span>)<span class="question-mark">?</span>;
+<a href=#405 id=405 data-nosnippet>405</a>            }
+<a href=#406 id=406 data-nosnippet>406</a>        }
+<a href=#407 id=407 data-nosnippet>407</a>        <span class="prelude-val">Ok</span>(())
+<a href=#408 id=408 data-nosnippet>408</a>    }
+<a href=#409 id=409 data-nosnippet>409</a>
+<a href=#410 id=410 data-nosnippet>410</a>    <span class="doccomment">/// Requires `next` to continue one exact series in time and ordinal.
+<a href=#411 id=411 data-nosnippet>411</a>    ///
+<a href=#412 id=412 data-nosnippet>412</a>    /// Equal exact key bytes are what make two blocks the same series across a group boundary,
+<a href=#413 id=413 data-nosnippet>413</a>    /// where their references belong to different key areas. A repeated key that restarts its
+<a href=#414 id=414 data-nosnippet>414</a>    /// ordinal or goes back in time is a corrupt group, not a second series.
+<a href=#415 id=415 data-nosnippet>415</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>continues(<span class="kw-2">&amp;</span><span class="self">self</span>, next: <span class="kw-2">&amp;</span><span class="self">Self</span>, adjacent: bool) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#416 id=416 data-nosnippet>416</a>        require(
+<a href=#417 id=417 data-nosnippet>417</a>            <span class="self">self</span>.max &lt;= next.min &amp;&amp; <span class="self">self</span>.ordinal &lt; next.ordinal,
+<a href=#418 id=418 data-nosnippet>418</a>            <span class="string">"unordered sample blocks"</span>,
+<a href=#419 id=419 data-nosnippet>419</a>        )<span class="question-mark">?</span>;
+<a href=#420 id=420 data-nosnippet>420</a>        <span class="kw">if </span>adjacent {
+<a href=#421 id=421 data-nosnippet>421</a>            require(
+<a href=#422 id=422 data-nosnippet>422</a>                <span class="self">self</span>.ordinal.checked_add(<span class="number">1</span>) == <span class="prelude-val">Some</span>(next.ordinal),
+<a href=#423 id=423 data-nosnippet>423</a>                <span class="string">"nonconsecutive sample ordinal"</span>,
+<a href=#424 id=424 data-nosnippet>424</a>            )<span class="question-mark">?</span>;
+<a href=#425 id=425 data-nosnippet>425</a>        }
+<a href=#426 id=426 data-nosnippet>426</a>        <span class="prelude-val">Ok</span>(())
+<a href=#427 id=427 data-nosnippet>427</a>    }
+<a href=#428 id=428 data-nosnippet>428</a>}
+<a href=#429 id=429 data-nosnippet>429</a>
+<a href=#430 id=430 data-nosnippet>430</a><span class="kw">impl </span>Block {
+<a href=#431 id=431 data-nosnippet>431</a>    <span class="doccomment">/// Finds a value column using the projection's position in the validated manifest.
+<a href=#432 id=432 data-nosnippet>432</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>field_column(
+<a href=#433 id=433 data-nosnippet>433</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#434 id=434 data-nosnippet>434</a>        field_index: usize,
+<a href=#435 id=435 data-nosnippet>435</a>        manifest_fields: <span class="kw-2">&amp;</span>[ValueColumn],
+<a href=#436 id=436 data-nosnippet>436</a>    ) -&gt; <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>Column&gt; {
+<a href=#437 id=437 data-nosnippet>437</a>        <span class="kw">let </span>fields = <span class="kw-2">&amp;</span><span class="self">self</span>.columns[<span class="number">3</span>..];
+<a href=#438 id=438 data-nosnippet>438</a>        <span class="kw">if </span>fields.len() == manifest_fields.len() {
+<a href=#439 id=439 data-nosnippet>439</a>            <span class="kw">return </span>fields.get(field_index);
+<a href=#440 id=440 data-nosnippet>440</a>        }
+<a href=#441 id=441 data-nosnippet>441</a>        <span class="kw">let </span>id = manifest_fields.get(field_index)<span class="question-mark">?</span>.column_id;
+<a href=#442 id=442 data-nosnippet>442</a>        <span class="comment">// Descriptors preserve manifest order and omit all-null fields. At most this many
+<a href=#443 id=443 data-nosnippet>443</a>        // omitted columns can shift the target to an earlier position.
+<a href=#444 id=444 data-nosnippet>444</a>        </span><span class="kw">let </span>omitted = manifest_fields.len() - fields.len();
+<a href=#445 id=445 data-nosnippet>445</a>        <span class="kw">let </span>start = field_index.saturating_sub(omitted);
+<a href=#446 id=446 data-nosnippet>446</a>        <span class="kw">let </span>end = (field_index + <span class="number">1</span>).min(fields.len());
+<a href=#447 id=447 data-nosnippet>447</a>        fields[start..end].iter().find(|column| column.id == id)
+<a href=#448 id=448 data-nosnippet>448</a>    }
+<a href=#449 id=449 data-nosnippet>449</a>
+<a href=#450 id=450 data-nosnippet>450</a>    <span class="doccomment">/// The ordering boundary this block contributes, scoped to its group.
+<a href=#451 id=451 data-nosnippet>451</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>order(<span class="kw-2">&amp;</span><span class="self">self</span>, group: u64) -&gt; BlockOrder {
+<a href=#452 id=452 data-nosnippet>452</a>        BlockOrder {
+<a href=#453 id=453 data-nosnippet>453</a>            group,
+<a href=#454 id=454 data-nosnippet>454</a>            id: <span class="self">self</span>.id,
+<a href=#455 id=455 data-nosnippet>455</a>            key: <span class="self">self</span>.key,
+<a href=#456 id=456 data-nosnippet>456</a>            min: <span class="self">self</span>.min,
+<a href=#457 id=457 data-nosnippet>457</a>            max: <span class="self">self</span>.max,
+<a href=#458 id=458 data-nosnippet>458</a>            ordinal: <span class="self">self</span>.ordinal,
+<a href=#459 id=459 data-nosnippet>459</a>        }
+<a href=#460 id=460 data-nosnippet>460</a>    }
+<a href=#461 id=461 data-nosnippet>461</a>
+<a href=#462 id=462 data-nosnippet>462</a>    <span class="doccomment">/// Checks this block against the previous block of the same page.
+<a href=#463 id=463 data-nosnippet>463</a>    ///
+<a href=#464 id=464 data-nosnippet>464</a>    /// A page never spans groups, so both references name one key area and are comparable; a block
+<a href=#465 id=465 data-nosnippet>465</a>    /// in another group is compared through [`BlockOrder::continues`] and its exact key instead.
+<a href=#466 id=466 data-nosnippet>466</a>    </span><span class="kw">fn </span>follows_in_page(<span class="kw-2">&amp;</span><span class="self">self</span>, previous: <span class="kw-2">&amp;</span><span class="self">Self</span>, adjacent: bool) -&gt; <span class="prelude-ty">Result</span>&lt;()&gt; {
+<a href=#467 id=467 data-nosnippet>467</a>        <span class="comment">// One scope for both sides: a page belongs to exactly one group, and no reference built
+<a href=#468 id=468 data-nosnippet>468</a>        // here outlives the page.
+<a href=#469 id=469 data-nosnippet>469</a>        </span><span class="kw">const </span>PAGE_SCOPE: u64 = <span class="number">0</span>;
+<a href=#470 id=470 data-nosnippet>470</a>        previous
+<a href=#471 id=471 data-nosnippet>471</a>            .order(PAGE_SCOPE)
+<a href=#472 id=472 data-nosnippet>472</a>            .precedes(<span class="kw-2">&amp;</span><span class="self">self</span>.order(PAGE_SCOPE), adjacent)
+<a href=#473 id=473 data-nosnippet>473</a>    }
+<a href=#474 id=474 data-nosnippet>474</a>
+<a href=#475 id=475 data-nosnippet>475</a>    <span class="doccomment">/// The coarse bounds used for pruning. Exact ownership lives in `key`.
+<a href=#476 id=476 data-nosnippet>476</a>    </span><span class="kw">pub fn </span>bounds(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Bounds {
+<a href=#477 id=477 data-nosnippet>477</a>        Bounds {
+<a href=#478 id=478 data-nosnippet>478</a>            first: <span class="self">self</span>.id,
+<a href=#479 id=479 data-nosnippet>479</a>            last: <span class="self">self</span>.id,
+<a href=#480 id=480 data-nosnippet>480</a>            min: <span class="self">self</span>.min,
+<a href=#481 id=481 data-nosnippet>481</a>            max: <span class="self">self</span>.max,
+<a href=#482 id=482 data-nosnippet>482</a>        }
+<a href=#483 id=483 data-nosnippet>483</a>    }
+<a href=#484 id=484 data-nosnippet>484</a>    <span class="kw">pub fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;) {
+<a href=#485 id=485 data-nosnippet>485</a>        put_u32(out, <span class="self">self</span>.id.table_id);
+<a href=#486 id=486 data-nosnippet>486</a>        put_u64(out, <span class="self">self</span>.id.tsid);
+<a href=#487 id=487 data-nosnippet>487</a>        <span class="self">self</span>.key.encode(out);
+<a href=#488 id=488 data-nosnippet>488</a>        put_u64(out, <span class="self">self</span>.min <span class="kw">as </span>u64);
+<a href=#489 id=489 data-nosnippet>489</a>        put_u64(out, <span class="self">self</span>.max <span class="kw">as </span>u64);
+<a href=#490 id=490 data-nosnippet>490</a>        put_u64(out, <span class="self">self</span>.ordinal);
+<a href=#491 id=491 data-nosnippet>491</a>        put_u32(out, <span class="self">self</span>.rows);
+<a href=#492 id=492 data-nosnippet>492</a>        put_u32(out, <span class="self">self</span>.columns.len() <span class="kw">as </span>u32);
+<a href=#493 id=493 data-nosnippet>493</a>        <span class="kw">for </span>column <span class="kw">in </span><span class="kw-2">&amp;</span><span class="self">self</span>.columns {
+<a href=#494 id=494 data-nosnippet>494</a>            put_u32(out, column.role);
+<a href=#495 id=495 data-nosnippet>495</a>            put_u32(out, column.id);
+<a href=#496 id=496 data-nosnippet>496</a>            column.payload.encode(out);
+<a href=#497 id=497 data-nosnippet>497</a>            put_u32(out, column.nulls);
+<a href=#498 id=498 data-nosnippet>498</a>        }
+<a href=#499 id=499 data-nosnippet>499</a>    }
+<a href=#500 id=500 data-nosnippet>500</a>    <span class="kw">fn </span>decode(
+<a href=#501 id=501 data-nosnippet>501</a>        c: <span class="kw-2">&amp;mut </span>Cursor&lt;<span class="lifetime">'_</span>&gt;,
+<a href=#502 id=502 data-nosnippet>502</a>        manifest: <span class="kw-2">&amp;</span>Manifest,
+<a href=#503 id=503 data-nosnippet>503</a>        areas: Areas,
+<a href=#504 id=504 data-nosnippet>504</a>        previous_end: <span class="kw-2">&amp;mut </span>u64,
+<a href=#505 id=505 data-nosnippet>505</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#506 id=506 data-nosnippet>506</a>        <span class="kw">let </span>id = MetricSeriesId {
+<a href=#507 id=507 data-nosnippet>507</a>            table_id: c.u32()<span class="question-mark">?</span>,
+<a href=#508 id=508 data-nosnippet>508</a>            tsid: c.u64()<span class="question-mark">?</span>,
+<a href=#509 id=509 data-nosnippet>509</a>        };
+<a href=#510 id=510 data-nosnippet>510</a>        <span class="comment">// Only the key's location is decoded here. The bytes stay in the key area, so a
+<a href=#511 id=511 data-nosnippet>511</a>        // descriptor never grows with the key and a request that prunes this block never
+<a href=#512 id=512 data-nosnippet>512</a>        // reads it; the reader validates the reference and its `(table_id, tsid)` prefix
+<a href=#513 id=513 data-nosnippet>513</a>        // when it fetches the key for a block it actually selects.
+<a href=#514 id=514 data-nosnippet>514</a>        </span><span class="kw">let </span>key = KeyRef::decode(c)<span class="question-mark">?</span>;
+<a href=#515 id=515 data-nosnippet>515</a>        key.validate(areas.keys)<span class="question-mark">?</span>;
+<a href=#516 id=516 data-nosnippet>516</a>        <span class="kw">let </span>min = c.u64()<span class="question-mark">? </span><span class="kw">as </span>i64;
+<a href=#517 id=517 data-nosnippet>517</a>        <span class="kw">let </span>max = c.u64()<span class="question-mark">? </span><span class="kw">as </span>i64;
+<a href=#518 id=518 data-nosnippet>518</a>        <span class="kw">let </span>ordinal = c.u64()<span class="question-mark">?</span>;
+<a href=#519 id=519 data-nosnippet>519</a>        <span class="kw">let </span>rows = c.u32()<span class="question-mark">?</span>;
+<a href=#520 id=520 data-nosnippet>520</a>        <span class="kw">let </span>count = c.u32()<span class="question-mark">? </span><span class="kw">as </span>usize;
+<a href=#521 id=521 data-nosnippet>521</a>        require(
+<a href=#522 id=522 data-nosnippet>522</a>            min &lt;= max &amp;&amp; valid_rows(rows <span class="kw">as </span>usize, manifest.schema.fields.len()),
+<a href=#523 id=523 data-nosnippet>523</a>            <span class="string">"invalid sample block bounds/count"</span>,
+<a href=#524 id=524 data-nosnippet>524</a>        )<span class="question-mark">?</span>;
+<a href=#525 id=525 data-nosnippet>525</a>        require(
+<a href=#526 id=526 data-nosnippet>526</a>            count &gt;= <span class="number">3 </span>&amp;&amp; count &lt;= manifest.schema.fields.len() + <span class="number">3 </span>&amp;&amp; count &lt;= c.remaining() / <span class="number">36</span>,
+<a href=#527 id=527 data-nosnippet>527</a>            <span class="string">"invalid sample column count"</span>,
+<a href=#528 id=528 data-nosnippet>528</a>        )<span class="question-mark">?</span>;
+<a href=#529 id=529 data-nosnippet>529</a>        <span class="kw">let </span><span class="kw-2">mut </span>columns = Vec::with_capacity(count);
+<a href=#530 id=530 data-nosnippet>530</a>        <span class="kw">let </span><span class="kw-2">mut </span>next_field = <span class="number">0</span>;
+<a href=#531 id=531 data-nosnippet>531</a>        <span class="kw">for </span>index <span class="kw">in </span><span class="number">0</span>..count {
+<a href=#532 id=532 data-nosnippet>532</a>            <span class="kw">let </span>role = c.u32()<span class="question-mark">?</span>;
+<a href=#533 id=533 data-nosnippet>533</a>            <span class="kw">let </span>column_id = c.u32()<span class="question-mark">?</span>;
+<a href=#534 id=534 data-nosnippet>534</a>            <span class="kw">let </span>payload = PayloadReference::decode(c)<span class="question-mark">?</span>;
+<a href=#535 id=535 data-nosnippet>535</a>            <span class="kw">let </span>nulls = c.u32()<span class="question-mark">?</span>;
+<a href=#536 id=536 data-nosnippet>536</a>            <span class="kw">let </span>known_encoding = payload.encoding &lt;= histogram::ENCODING
+<a href=#537 id=537 data-nosnippet>537</a>                || payload.encoding == SHUFFLED_FLOAT64_ENCODING;
+<a href=#538 id=538 data-nosnippet>538</a>            <span class="kw">if </span>index &lt; <span class="number">3 </span>{
+<a href=#539 id=539 data-nosnippet>539</a>                require(
+<a href=#540 id=540 data-nosnippet>540</a>                    role == index <span class="kw">as </span>u32 + <span class="number">1
+<a href=#541 id=541 data-nosnippet>541</a>                        </span>&amp;&amp; column_id
+<a href=#542 id=542 data-nosnippet>542</a>                            == <span class="kw">if </span>index == <span class="number">0 </span>{
+<a href=#543 id=543 data-nosnippet>543</a>                                manifest.schema.timestamp.column_id
+<a href=#544 id=544 data-nosnippet>544</a>                            } <span class="kw">else </span>{
+<a href=#545 id=545 data-nosnippet>545</a>                                <span class="number">0
+<a href=#546 id=546 data-nosnippet>546</a>                            </span>}
+<a href=#547 id=547 data-nosnippet>547</a>                        &amp;&amp; nulls == <span class="number">0</span>,
+<a href=#548 id=548 data-nosnippet>548</a>                    <span class="string">"invalid mandatory sample column"</span>,
+<a href=#549 id=549 data-nosnippet>549</a>                )<span class="question-mark">?</span>;
+<a href=#550 id=550 data-nosnippet>550</a>            } <span class="kw">else </span>{
+<a href=#551 id=551 data-nosnippet>551</a>                require(
+<a href=#552 id=552 data-nosnippet>552</a>                    role == <span class="number">4 </span>&amp;&amp; nulls &lt; rows,
+<a href=#553 id=553 data-nosnippet>553</a>                    <span class="string">"invalid sample field role/null count"</span>,
+<a href=#554 id=554 data-nosnippet>554</a>                )<span class="question-mark">?</span>;
+<a href=#555 id=555 data-nosnippet>555</a>                <span class="kw">let </span>position = manifest.schema.fields[next_field..]
+<a href=#556 id=556 data-nosnippet>556</a>                    .iter()
+<a href=#557 id=557 data-nosnippet>557</a>                    .position(|f| f.column_id == column_id)
+<a href=#558 id=558 data-nosnippet>558</a>                    .ok_or_else(|| invalid(<span class="string">"unknown or unordered sample field"</span>))<span class="question-mark">?
+<a href=#559 id=559 data-nosnippet>559</a>                    </span>+ next_field;
+<a href=#560 id=560 data-nosnippet>560</a>                next_field = position + <span class="number">1</span>;
+<a href=#561 id=561 data-nosnippet>561</a>                <span class="comment">// A known value encoding must be the one its field's type is stored with, so a
+<a href=#562 id=562 data-nosnippet>562</a>                // chunk is never decoded as another kind of value.
+<a href=#563 id=563 data-nosnippet>563</a>                </span><span class="kw">if </span>known_encoding {
+<a href=#564 id=564 data-nosnippet>564</a>                    <span class="kw">let </span>field_encoding = manifest.schema.fields[position].encoding()<span class="question-mark">?</span>;
+<a href=#565 id=565 data-nosnippet>565</a>                    require(
+<a href=#566 id=566 data-nosnippet>566</a>                        payload.encoding == field_encoding
+<a href=#567 id=567 data-nosnippet>567</a>                            || (payload.encoding == SHUFFLED_FLOAT64_ENCODING
+<a href=#568 id=568 data-nosnippet>568</a>                                &amp;&amp; field_encoding == FLOAT64_ENCODING
+<a href=#569 id=569 data-nosnippet>569</a>                                &amp;&amp; nulls == <span class="number">0
+<a href=#570 id=570 data-nosnippet>570</a>                                </span>&amp;&amp; payload.decoded == rows * <span class="number">8</span>),
+<a href=#571 id=571 data-nosnippet>571</a>                        <span class="string">"sample field codec does not match its field type, null count, or length"</span>,
+<a href=#572 id=572 data-nosnippet>572</a>                    )<span class="question-mark">?</span>;
+<a href=#573 id=573 data-nosnippet>573</a>                }
+<a href=#574 id=574 data-nosnippet>574</a>            }
+<a href=#575 id=575 data-nosnippet>575</a>            <span class="kw">if </span>known_encoding {
+<a href=#576 id=576 data-nosnippet>576</a>                <span class="kw">let </span>valid = <span class="kw">match </span>role {
+<a href=#577 id=577 data-nosnippet>577</a>                    <span class="number">1 </span>=&gt; <span class="macro">matches!</span>(payload.encoding, <span class="number">1 </span>| <span class="number">2</span>),
+<a href=#578 id=578 data-nosnippet>578</a>                    <span class="number">2 </span>=&gt; <span class="macro">matches!</span>(payload.encoding, <span class="number">3 </span>| <span class="number">4</span>),
+<a href=#579 id=579 data-nosnippet>579</a>                    <span class="number">3 </span>=&gt; <span class="macro">matches!</span>(payload.encoding, <span class="number">6 </span>| <span class="number">7</span>),
+<a href=#580 id=580 data-nosnippet>580</a>                    <span class="number">4 </span>=&gt; <span class="macro">matches!</span>(
+<a href=#581 id=581 data-nosnippet>581</a>                        payload.encoding,
+<a href=#582 id=582 data-nosnippet>582</a>                        FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
+<a href=#583 id=583 data-nosnippet>583</a>                    ),
+<a href=#584 id=584 data-nosnippet>584</a>                    <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
+<a href=#585 id=585 data-nosnippet>585</a>                };
+<a href=#586 id=586 data-nosnippet>586</a>                require(valid, <span class="string">"sample codec role mismatch"</span>)<span class="question-mark">?</span>;
+<a href=#587 id=587 data-nosnippet>587</a>            }
+<a href=#588 id=588 data-nosnippet>588</a>            payload.validate(<span class="kw-2">*</span>previous_end, areas.payload_end, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
+<a href=#589 id=589 data-nosnippet>589</a>            <span class="kw-2">*</span>previous_end = payload.end()<span class="question-mark">?</span>;
+<a href=#590 id=590 data-nosnippet>590</a>            columns.push(Column {
+<a href=#591 id=591 data-nosnippet>591</a>                role,
+<a href=#592 id=592 data-nosnippet>592</a>                id: column_id,
+<a href=#593 id=593 data-nosnippet>593</a>                payload,
+<a href=#594 id=594 data-nosnippet>594</a>                nulls,
+<a href=#595 id=595 data-nosnippet>595</a>            });
+<a href=#596 id=596 data-nosnippet>596</a>        }
+<a href=#597 id=597 data-nosnippet>597</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#598 id=598 data-nosnippet>598</a>            id,
+<a href=#599 id=599 data-nosnippet>599</a>            key,
+<a href=#600 id=600 data-nosnippet>600</a>            min,
+<a href=#601 id=601 data-nosnippet>601</a>            max,
+<a href=#602 id=602 data-nosnippet>602</a>            ordinal,
+<a href=#603 id=603 data-nosnippet>603</a>            rows,
+<a href=#604 id=604 data-nosnippet>604</a>            columns,
+<a href=#605 id=605 data-nosnippet>605</a>        })
+<a href=#606 id=606 data-nosnippet>606</a>    }
+<a href=#607 id=607 data-nosnippet>607</a>}
+<a href=#608 id=608 data-nosnippet>608</a><span class="attr">#[derive(Debug)]
+<a href=#609 id=609 data-nosnippet>609</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">enum </span>Page {
+<a href=#610 id=610 data-nosnippet>610</a>    Leaf(Vec&lt;Block&gt;),
+<a href=#611 id=611 data-nosnippet>611</a>    Internal(Vec&lt;PageReference&gt;),
+<a href=#612 id=612 data-nosnippet>612</a>}
+<a href=#613 id=613 data-nosnippet>613</a><span class="kw">impl </span>Page {
+<a href=#614 id=614 data-nosnippet>614</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>retained_size(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
+<a href=#615 id=615 data-nosnippet>615</a>        std::mem::size_of::&lt;<span class="self">Self</span>&gt;()
+<a href=#616 id=616 data-nosnippet>616</a>            + <span class="kw">match </span><span class="self">self </span>{
+<a href=#617 id=617 data-nosnippet>617</a>                <span class="self">Self</span>::Internal(children) =&gt; {
+<a href=#618 id=618 data-nosnippet>618</a>                    children.capacity() * std::mem::size_of::&lt;PageReference&gt;()
+<a href=#619 id=619 data-nosnippet>619</a>                }
+<a href=#620 id=620 data-nosnippet>620</a>                <span class="self">Self</span>::Leaf(blocks) =&gt; {
+<a href=#621 id=621 data-nosnippet>621</a>                    blocks.capacity() * std::mem::size_of::&lt;Block&gt;()
+<a href=#622 id=622 data-nosnippet>622</a>                        <span class="comment">// Each block owns its column descriptors on the heap. Its exact
+<a href=#623 id=623 data-nosnippet>623</a>                        // series key is not retained: it stays in the group's key area.
+<a href=#624 id=624 data-nosnippet>624</a>                        </span>+ blocks
+<a href=#625 id=625 data-nosnippet>625</a>                            .iter()
+<a href=#626 id=626 data-nosnippet>626</a>                            .map(|block| block.columns.capacity() * std::mem::size_of::&lt;Column&gt;())
+<a href=#627 id=627 data-nosnippet>627</a>                            .sum::&lt;usize&gt;()
+<a href=#628 id=628 data-nosnippet>628</a>                }
+<a href=#629 id=629 data-nosnippet>629</a>            }
+<a href=#630 id=630 data-nosnippet>630</a>    }
+<a href=#631 id=631 data-nosnippet>631</a>
+<a href=#632 id=632 data-nosnippet>632</a>    <span class="kw">pub fn </span>bounds(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="prelude-ty">Result</span>&lt;Bounds&gt; {
+<a href=#633 id=633 data-nosnippet>633</a>        <span class="kw">let </span>bounds: Vec&lt;<span class="kw">_</span>&gt; = <span class="kw">match </span><span class="self">self </span>{
+<a href=#634 id=634 data-nosnippet>634</a>            <span class="self">Self</span>::Leaf(v) =&gt; v.iter().map(Block::bounds).collect(),
+<a href=#635 id=635 data-nosnippet>635</a>            <span class="self">Self</span>::Internal(v) =&gt; v.iter().map(|c| c.bounds).collect(),
+<a href=#636 id=636 data-nosnippet>636</a>        };
+<a href=#637 id=637 data-nosnippet>637</a>        <span class="kw">let </span><span class="kw-2">mut </span>result = <span class="kw-2">*</span>bounds.first().ok_or_else(|| invalid(<span class="string">"empty sample page"</span>))<span class="question-mark">?</span>;
+<a href=#638 id=638 data-nosnippet>638</a>        <span class="kw">for </span>bound <span class="kw">in </span><span class="kw-2">&amp;</span>bounds[<span class="number">1</span>..] {
+<a href=#639 id=639 data-nosnippet>639</a>            result.extend(<span class="kw-2">*</span>bound);
+<a href=#640 id=640 data-nosnippet>640</a>        }
+<a href=#641 id=641 data-nosnippet>641</a>        <span class="prelude-val">Ok</span>(result)
+<a href=#642 id=642 data-nosnippet>642</a>    }
+<a href=#643 id=643 data-nosnippet>643</a>    <span class="attr">#[cfg(test)]
+<a href=#644 id=644 data-nosnippet>644</a>    </span><span class="kw">pub fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Vec&lt;u8&gt; {
+<a href=#645 id=645 data-nosnippet>645</a>        <span class="kw">let </span><span class="kw-2">mut </span>out = Vec::new();
+<a href=#646 id=646 data-nosnippet>646</a>        <span class="self">self</span>.encode_into(<span class="kw-2">&amp;mut </span>out);
+<a href=#647 id=647 data-nosnippet>647</a>        out
+<a href=#648 id=648 data-nosnippet>648</a>    }
+<a href=#649 id=649 data-nosnippet>649</a>
+<a href=#650 id=650 data-nosnippet>650</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>encode_into(<span class="kw-2">&amp;</span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;) {
+<a href=#651 id=651 data-nosnippet>651</a>        out.clear();
+<a href=#652 id=652 data-nosnippet>652</a>        <span class="kw">match </span><span class="self">self </span>{
+<a href=#653 id=653 data-nosnippet>653</a>            <span class="self">Self</span>::Leaf(v) =&gt; {
+<a href=#654 id=654 data-nosnippet>654</a>                put_u32(out, <span class="number">0</span>);
+<a href=#655 id=655 data-nosnippet>655</a>                put_u64(out, v.len() <span class="kw">as </span>u64);
+<a href=#656 id=656 data-nosnippet>656</a>                <span class="kw">for </span>block <span class="kw">in </span>v {
+<a href=#657 id=657 data-nosnippet>657</a>                    block.encode(out);
+<a href=#658 id=658 data-nosnippet>658</a>                }
+<a href=#659 id=659 data-nosnippet>659</a>            }
+<a href=#660 id=660 data-nosnippet>660</a>            <span class="self">Self</span>::Internal(v) =&gt; {
+<a href=#661 id=661 data-nosnippet>661</a>                put_u32(out, <span class="number">1</span>);
+<a href=#662 id=662 data-nosnippet>662</a>                put_u64(out, v.len() <span class="kw">as </span>u64);
+<a href=#663 id=663 data-nosnippet>663</a>                <span class="kw">for </span>child <span class="kw">in </span>v {
+<a href=#664 id=664 data-nosnippet>664</a>                    child.encode(out);
+<a href=#665 id=665 data-nosnippet>665</a>                }
+<a href=#666 id=666 data-nosnippet>666</a>            }
+<a href=#667 id=667 data-nosnippet>667</a>        }
+<a href=#668 id=668 data-nosnippet>668</a>    }
+<a href=#669 id=669 data-nosnippet>669</a>    <span class="doccomment">/// Decodes one metadata page.
+<a href=#670 id=670 data-nosnippet>670</a>    ///
+<a href=#671 id=671 data-nosnippet>671</a>    /// `areas` bounds what the page may reference: column payloads end where the key area
+<a href=#672 id=672 data-nosnippet>672</a>    /// starts, keys live in their own area, and the page area starts at `areas.metadata_start`
+<a href=#673 id=673 data-nosnippet>673</a>    /// so every child page must lie after it and before its parent.
+<a href=#674 id=674 data-nosnippet>674</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>decode(
+<a href=#675 id=675 data-nosnippet>675</a>        bytes: <span class="kw-2">&amp;</span>[u8],
+<a href=#676 id=676 data-nosnippet>676</a>        reference: <span class="kw-2">&amp;</span>PageReference,
+<a href=#677 id=677 data-nosnippet>677</a>        depth: u32,
+<a href=#678 id=678 data-nosnippet>678</a>        areas: Areas,
+<a href=#679 id=679 data-nosnippet>679</a>        manifest: <span class="kw-2">&amp;</span>Manifest,
+<a href=#680 id=680 data-nosnippet>680</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#681 id=681 data-nosnippet>681</a>        require(bytes.len() &lt;= PAGE_LIMIT, <span class="string">"sample page exceeds limit"</span>)<span class="question-mark">?</span>;
+<a href=#682 id=682 data-nosnippet>682</a>        <span class="kw">let </span><span class="kw-2">mut </span>c = Cursor::new(bytes);
+<a href=#683 id=683 data-nosnippet>683</a>        <span class="kw">let </span>kind = c.u32()<span class="question-mark">?</span>;
+<a href=#684 id=684 data-nosnippet>684</a>        <span class="kw">let </span>count = c.length()<span class="question-mark">?</span>;
+<a href=#685 id=685 data-nosnippet>685</a>        require(count &gt; <span class="number">0</span>, <span class="string">"empty sample page"</span>)<span class="question-mark">?</span>;
+<a href=#686 id=686 data-nosnippet>686</a>        <span class="kw">let </span>page = <span class="kw">match </span>(kind, depth) {
+<a href=#687 id=687 data-nosnippet>687</a>            (<span class="number">0</span>, <span class="number">1</span>) =&gt; {
+<a href=#688 id=688 data-nosnippet>688</a>                require(
+<a href=#689 id=689 data-nosnippet>689</a>                    count &lt;= c.remaining() / MIN_BLOCK_BYTES,
+<a href=#690 id=690 data-nosnippet>690</a>                    <span class="string">"sample block count exceeds page"</span>,
+<a href=#691 id=691 data-nosnippet>691</a>                )<span class="question-mark">?</span>;
+<a href=#692 id=692 data-nosnippet>692</a>                <span class="kw">let </span><span class="kw-2">mut </span>blocks: Vec&lt;Block&gt; = Vec::with_capacity(count);
+<a href=#693 id=693 data-nosnippet>693</a>                <span class="kw">let </span><span class="kw-2">mut </span>end = areas.payload_start;
+<a href=#694 id=694 data-nosnippet>694</a>                <span class="kw">for _ in </span><span class="number">0</span>..count {
+<a href=#695 id=695 data-nosnippet>695</a>                    <span class="kw">let </span>block = Block::decode(<span class="kw-2">&amp;mut </span>c, manifest, areas, <span class="kw-2">&amp;mut </span>end)<span class="question-mark">?</span>;
+<a href=#696 id=696 data-nosnippet>696</a>                    <span class="kw">if let </span><span class="prelude-val">Some</span>(previous) = blocks.last() {
+<a href=#697 id=697 data-nosnippet>697</a>                        block.follows_in_page(previous, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#698 id=698 data-nosnippet>698</a>                    }
+<a href=#699 id=699 data-nosnippet>699</a>                    blocks.push(block);
+<a href=#700 id=700 data-nosnippet>700</a>                }
+<a href=#701 id=701 data-nosnippet>701</a>                <span class="self">Self</span>::Leaf(blocks)
+<a href=#702 id=702 data-nosnippet>702</a>            }
+<a href=#703 id=703 data-nosnippet>703</a>            (<span class="number">1</span>, <span class="number">2</span>) =&gt; {
+<a href=#704 id=704 data-nosnippet>704</a>                require(
+<a href=#705 id=705 data-nosnippet>705</a>                    count &lt;= ROOT_CAPACITY &amp;&amp; count &lt;= c.remaining() / <span class="number">64</span>,
+<a href=#706 id=706 data-nosnippet>706</a>                    <span class="string">"sample root exceeds capacity"</span>,
+<a href=#707 id=707 data-nosnippet>707</a>                )<span class="question-mark">?</span>;
+<a href=#708 id=708 data-nosnippet>708</a>                <span class="kw">let </span><span class="kw-2">mut </span>children: Vec&lt;PageReference&gt; = Vec::with_capacity(count);
+<a href=#709 id=709 data-nosnippet>709</a>                <span class="kw">let </span><span class="kw-2">mut </span>end = areas.metadata_start;
+<a href=#710 id=710 data-nosnippet>710</a>                <span class="kw">for _ in </span><span class="number">0</span>..count {
+<a href=#711 id=711 data-nosnippet>711</a>                    <span class="kw">let </span>child = PageReference::decode(<span class="kw-2">&amp;mut </span>c)<span class="question-mark">?</span>;
+<a href=#712 id=712 data-nosnippet>712</a>                    child
+<a href=#713 id=713 data-nosnippet>713</a>                        .payload
+<a href=#714 id=714 data-nosnippet>714</a>                        .validate(end, reference.payload.offset, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#715 id=715 data-nosnippet>715</a>                    end = child.payload.end()<span class="question-mark">?</span>;
+<a href=#716 id=716 data-nosnippet>716</a>                    <span class="kw">if let </span><span class="prelude-val">Some</span>(previous) = children.last() {
+<a href=#717 id=717 data-nosnippet>717</a>                        require(
+<a href=#718 id=718 data-nosnippet>718</a>                            previous.bounds.last &lt;= child.bounds.first,
+<a href=#719 id=719 data-nosnippet>719</a>                            <span class="string">"unordered sample child ranges"</span>,
+<a href=#720 id=720 data-nosnippet>720</a>                        )<span class="question-mark">?</span>;
+<a href=#721 id=721 data-nosnippet>721</a>                    }
+<a href=#722 id=722 data-nosnippet>722</a>                    children.push(child);
+<a href=#723 id=723 data-nosnippet>723</a>                }
+<a href=#724 id=724 data-nosnippet>724</a>                <span class="self">Self</span>::Internal(children)
+<a href=#725 id=725 data-nosnippet>725</a>            }
+<a href=#726 id=726 data-nosnippet>726</a>            <span class="kw">_ </span>=&gt; <span class="kw">return </span><span class="prelude-val">Err</span>(unsupported(<span class="string">"samples metadata kind/depth"</span>)),
+<a href=#727 id=727 data-nosnippet>727</a>        };
+<a href=#728 id=728 data-nosnippet>728</a>        c.end()<span class="question-mark">?</span>;
+<a href=#729 id=729 data-nosnippet>729</a>        require(
+<a href=#730 id=730 data-nosnippet>730</a>            page.bounds()<span class="question-mark">? </span>== reference.bounds,
+<a href=#731 id=731 data-nosnippet>731</a>            <span class="string">"samples page bounds disagree with parent"</span>,
+<a href=#732 id=732 data-nosnippet>732</a>        )<span class="question-mark">?</span>;
+<a href=#733 id=733 data-nosnippet>733</a>        <span class="prelude-val">Ok</span>(page)
+<a href=#734 id=734 data-nosnippet>734</a>    }
+<a href=#735 id=735 data-nosnippet>735</a>}
+<a href=#736 id=736 data-nosnippet>736</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>HEADER: <span class="kw-2">&amp;</span>[u8; HEADER_SIZE <span class="kw">as </span>usize] = <span class="string">b"GTSAMPLE\0\0\0\0\0\0\0\0"</span>;
+<a href=#737 id=737 data-nosnippet>737</a>
+<a href=#738 id=738 data-nosnippet>738</a><span class="doccomment">/// One part-directory entry. The first group starts after the header; subsequent
+<a href=#739 id=739 data-nosnippet>739</a>/// groups start at the end of the preceding root page.
+<a href=#740 id=740 data-nosnippet>740</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>GROUP_BYTES: usize = <span class="number">64 </span>+ <span class="number">4 </span>+ <span class="number">5 </span>* <span class="number">8</span>;
+<a href=#741 id=741 data-nosnippet>741</a><span class="attr">#[derive(Debug, Clone)]
+<a href=#742 id=742 data-nosnippet>742</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>Group {
+<a href=#743 id=743 data-nosnippet>743</a>    <span class="kw">pub </span>start: u64,
+<a href=#744 id=744 data-nosnippet>744</a>    <span class="kw">pub </span>rows: u64,
+<a href=#745 id=745 data-nosnippet>745</a>    <span class="kw">pub </span>blocks: u64,
+<a href=#746 id=746 data-nosnippet>746</a>    <span class="kw">pub </span>root: PageReference,
+<a href=#747 id=747 data-nosnippet>747</a>    <span class="kw">pub </span>depth: u32,
+<a href=#748 id=748 data-nosnippet>748</a>    <span class="kw">pub </span>payload_end: u64,
+<a href=#749 id=749 data-nosnippet>749</a>    <span class="kw">pub </span>key_end: u64,
+<a href=#750 id=750 data-nosnippet>750</a>    <span class="kw">pub </span>logical_key_end: u64,
+<a href=#751 id=751 data-nosnippet>751</a>}
+<a href=#752 id=752 data-nosnippet>752</a><span class="kw">impl </span>Group {
+<a href=#753 id=753 data-nosnippet>753</a>    <span class="kw">pub fn </span>keys(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; KeyArea {
+<a href=#754 id=754 data-nosnippet>754</a>        KeyArea {
+<a href=#755 id=755 data-nosnippet>755</a>            start: <span class="self">self</span>.payload_end,
+<a href=#756 id=756 data-nosnippet>756</a>            end: <span class="self">self</span>.logical_key_end,
+<a href=#757 id=757 data-nosnippet>757</a>        }
+<a href=#758 id=758 data-nosnippet>758</a>    }
+<a href=#759 id=759 data-nosnippet>759</a>
+<a href=#760 id=760 data-nosnippet>760</a>    <span class="doccomment">/// The group's three regions, as page decoding needs them.
+<a href=#761 id=761 data-nosnippet>761</a>    </span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>areas(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; Areas {
+<a href=#762 id=762 data-nosnippet>762</a>        Areas {
+<a href=#763 id=763 data-nosnippet>763</a>            payload_start: <span class="self">self</span>.start,
+<a href=#764 id=764 data-nosnippet>764</a>            payload_end: <span class="self">self</span>.payload_end,
+<a href=#765 id=765 data-nosnippet>765</a>            keys: <span class="self">self</span>.keys(),
+<a href=#766 id=766 data-nosnippet>766</a>            metadata_start: <span class="self">self</span>.key_end,
+<a href=#767 id=767 data-nosnippet>767</a>        }
+<a href=#768 id=768 data-nosnippet>768</a>    }
+<a href=#769 id=769 data-nosnippet>769</a>
+<a href=#770 id=770 data-nosnippet>770</a>    <span class="kw">fn </span>encode(<span class="kw-2">&amp;</span><span class="self">self</span>, out: <span class="kw-2">&amp;mut </span>Vec&lt;u8&gt;) {
+<a href=#771 id=771 data-nosnippet>771</a>        <span class="self">self</span>.root.encode(out);
+<a href=#772 id=772 data-nosnippet>772</a>        put_u32(out, <span class="self">self</span>.depth);
+<a href=#773 id=773 data-nosnippet>773</a>        <span class="kw">for </span>value <span class="kw">in </span>[
+<a href=#774 id=774 data-nosnippet>774</a>            <span class="self">self</span>.payload_end,
+<a href=#775 id=775 data-nosnippet>775</a>            <span class="self">self</span>.key_end,
+<a href=#776 id=776 data-nosnippet>776</a>            <span class="self">self</span>.logical_key_end,
+<a href=#777 id=777 data-nosnippet>777</a>            <span class="self">self</span>.rows,
+<a href=#778 id=778 data-nosnippet>778</a>            <span class="self">self</span>.blocks,
+<a href=#779 id=779 data-nosnippet>779</a>        ] {
+<a href=#780 id=780 data-nosnippet>780</a>            put_u64(out, value);
+<a href=#781 id=781 data-nosnippet>781</a>        }
+<a href=#782 id=782 data-nosnippet>782</a>    }
+<a href=#783 id=783 data-nosnippet>783</a>}
+<a href=#784 id=784 data-nosnippet>784</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">const </span>TAIL_TRAILER_SIZE: usize = <span class="number">24</span>;
+<a href=#785 id=785 data-nosnippet>785</a><span class="kw">const </span>TAIL_MAGIC: <span class="kw-2">&amp;</span>[u8; <span class="number">8</span>] = <span class="string">b"NXSAMPLE"</span>;
+<a href=#786 id=786 data-nosnippet>786</a>
+<a href=#787 id=787 data-nosnippet>787</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>encode_part_tail(groups: <span class="kw-2">&amp;</span>[Group], descriptor: <span class="kw-2">&amp;</span>[u8]) -&gt; Vec&lt;u8&gt; {
+<a href=#788 id=788 data-nosnippet>788</a>    <span class="kw">let </span><span class="kw-2">mut </span>bytes =
+<a href=#789 id=789 data-nosnippet>789</a>        Vec::with_capacity(groups.len() * GROUP_BYTES + descriptor.len() + TAIL_TRAILER_SIZE);
+<a href=#790 id=790 data-nosnippet>790</a>    <span class="kw">for </span>group <span class="kw">in </span>groups {
+<a href=#791 id=791 data-nosnippet>791</a>        group.encode(<span class="kw-2">&amp;mut </span>bytes);
+<a href=#792 id=792 data-nosnippet>792</a>    }
+<a href=#793 id=793 data-nosnippet>793</a>    <span class="kw">let </span>index_len = bytes.len();
+<a href=#794 id=794 data-nosnippet>794</a>    bytes.extend_from_slice(descriptor);
+<a href=#795 id=795 data-nosnippet>795</a>    bytes.extend_from_slice(TAIL_MAGIC);
+<a href=#796 id=796 data-nosnippet>796</a>    put_u64(<span class="kw-2">&amp;mut </span>bytes, index_len <span class="kw">as </span>u64);
+<a href=#797 id=797 data-nosnippet>797</a>    put_u64(<span class="kw-2">&amp;mut </span>bytes, descriptor.len() <span class="kw">as </span>u64);
+<a href=#798 id=798 data-nosnippet>798</a>    bytes
+<a href=#799 id=799 data-nosnippet>799</a>}
+<a href=#800 id=800 data-nosnippet>800</a>
+<a href=#801 id=801 data-nosnippet>801</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>decode_part_tail(bytes: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;(<span class="kw-2">&amp;</span>[u8], <span class="kw-2">&amp;</span>[u8])&gt; {
+<a href=#802 id=802 data-nosnippet>802</a>    <span class="kw">let </span>data_len = bytes
+<a href=#803 id=803 data-nosnippet>803</a>        .len()
+<a href=#804 id=804 data-nosnippet>804</a>        .checked_sub(TAIL_TRAILER_SIZE)
+<a href=#805 id=805 data-nosnippet>805</a>        .ok_or_else(|| invalid(<span class="string">"truncated sample part tail"</span>))<span class="question-mark">?</span>;
+<a href=#806 id=806 data-nosnippet>806</a>    <span class="kw">let </span>(data, trailer) = bytes.split_at(data_len);
+<a href=#807 id=807 data-nosnippet>807</a>    <span class="kw">let </span>(index_len, descriptor_len) = decode_tail_trailer(trailer)<span class="question-mark">?</span>;
+<a href=#808 id=808 data-nosnippet>808</a>    require(
+<a href=#809 id=809 data-nosnippet>809</a>        index_len.checked_add(descriptor_len) == <span class="prelude-val">Some</span>(data_len <span class="kw">as </span>u64),
+<a href=#810 id=810 data-nosnippet>810</a>        <span class="string">"invalid sample part tail lengths"</span>,
+<a href=#811 id=811 data-nosnippet>811</a>    )<span class="question-mark">?</span>;
+<a href=#812 id=812 data-nosnippet>812</a>    <span class="prelude-val">Ok</span>(data.split_at(index_len <span class="kw">as </span>usize))
+<a href=#813 id=813 data-nosnippet>813</a>}
+<a href=#814 id=814 data-nosnippet>814</a>
+<a href=#815 id=815 data-nosnippet>815</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>decode_tail_trailer(trailer: <span class="kw-2">&amp;</span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;(u64, u64)&gt; {
+<a href=#816 id=816 data-nosnippet>816</a>    <span class="kw">let </span><span class="kw-2">mut </span>trailer = Cursor::new(trailer);
+<a href=#817 id=817 data-nosnippet>817</a>    require(
+<a href=#818 id=818 data-nosnippet>818</a>        trailer.take(<span class="number">8</span>)<span class="question-mark">? </span>== TAIL_MAGIC,
+<a href=#819 id=819 data-nosnippet>819</a>        <span class="string">"invalid sample part tail magic"</span>,
+<a href=#820 id=820 data-nosnippet>820</a>    )<span class="question-mark">?</span>;
+<a href=#821 id=821 data-nosnippet>821</a>    <span class="kw">let </span>index_len = trailer.u64()<span class="question-mark">?</span>;
+<a href=#822 id=822 data-nosnippet>822</a>    <span class="kw">let </span>descriptor_len = trailer.u64()<span class="question-mark">?</span>;
+<a href=#823 id=823 data-nosnippet>823</a>    require(
+<a href=#824 id=824 data-nosnippet>824</a>        index_len &gt; <span class="number">0
+<a href=#825 id=825 data-nosnippet>825</a>            </span>&amp;&amp; index_len &lt;= (MAX_GROUPS * GROUP_BYTES) <span class="kw">as </span>u64
+<a href=#826 id=826 data-nosnippet>826</a>            &amp;&amp; index_len.is_multiple_of(GROUP_BYTES <span class="kw">as </span>u64)
+<a href=#827 id=827 data-nosnippet>827</a>            &amp;&amp; descriptor_len &gt; <span class="number">0
+<a href=#828 id=828 data-nosnippet>828</a>            </span>&amp;&amp; descriptor_len &lt;= <span class="kw">super</span>::MANIFEST_LIMIT <span class="kw">as </span>u64,
+<a href=#829 id=829 data-nosnippet>829</a>        <span class="string">"invalid sample part tail lengths"</span>,
+<a href=#830 id=830 data-nosnippet>830</a>    )<span class="question-mark">?</span>;
+<a href=#831 id=831 data-nosnippet>831</a>    <span class="prelude-val">Ok</span>((index_len, descriptor_len))
+<a href=#832 id=832 data-nosnippet>832</a>}
+<a href=#833 id=833 data-nosnippet>833</a>
+<a href=#834 id=834 data-nosnippet>834</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>decode_groups(bytes: <span class="kw-2">&amp;</span>[u8], end: u64) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;Group&gt;&gt; {
+<a href=#835 id=835 data-nosnippet>835</a>    <span class="kw">let </span><span class="kw-2">mut </span>start = HEADER_SIZE;
+<a href=#836 id=836 data-nosnippet>836</a>    <span class="kw">let </span><span class="kw-2">mut </span>groups: Vec&lt;Group&gt; = Vec::with_capacity(bytes.len() / GROUP_BYTES);
+<a href=#837 id=837 data-nosnippet>837</a>    <span class="comment">// The trailer already fixes the entry width. Decode the fixed offsets
+<a href=#838 id=838 data-nosnippet>838</a>    // after checking that width once, then validate the decoded references.
+<a href=#839 id=839 data-nosnippet>839</a>    </span><span class="kw">let </span>(entries, remainder) = bytes.as_chunks::&lt;GROUP_BYTES&gt;();
+<a href=#840 id=840 data-nosnippet>840</a>    require(remainder.is_empty(), <span class="string">"truncated sample directory entry"</span>)<span class="question-mark">?</span>;
+<a href=#841 id=841 data-nosnippet>841</a>    <span class="kw">for </span>entry <span class="kw">in </span>entries {
+<a href=#842 id=842 data-nosnippet>842</a>        <span class="kw">let </span>group = decode_group(entry, start, end)<span class="question-mark">?</span>;
+<a href=#843 id=843 data-nosnippet>843</a>        <span class="kw">let </span>next = group.root.payload.end()<span class="question-mark">?</span>;
+<a href=#844 id=844 data-nosnippet>844</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(previous) = groups.last() {
+<a href=#845 id=845 data-nosnippet>845</a>            require(
+<a href=#846 id=846 data-nosnippet>846</a>                previous.root.bounds.last &lt;= group.root.bounds.first,
+<a href=#847 id=847 data-nosnippet>847</a>                <span class="string">"unordered sample groups"</span>,
+<a href=#848 id=848 data-nosnippet>848</a>            )<span class="question-mark">?</span>;
+<a href=#849 id=849 data-nosnippet>849</a>        }
+<a href=#850 id=850 data-nosnippet>850</a>        groups.push(group);
+<a href=#851 id=851 data-nosnippet>851</a>        start = next;
+<a href=#852 id=852 data-nosnippet>852</a>    }
+<a href=#853 id=853 data-nosnippet>853</a>    require(start == end, <span class="string">"sample directory does not follow last group"</span>)<span class="question-mark">?</span>;
+<a href=#854 id=854 data-nosnippet>854</a>    <span class="prelude-val">Ok</span>(groups)
+<a href=#855 id=855 data-nosnippet>855</a>}
+<a href=#856 id=856 data-nosnippet>856</a>
+<a href=#857 id=857 data-nosnippet>857</a><span class="kw">fn </span>decode_group(entry: <span class="kw-2">&amp;</span>[u8; GROUP_BYTES], start: u64, end: u64) -&gt; <span class="prelude-ty">Result</span>&lt;Group&gt; {
+<a href=#858 id=858 data-nosnippet>858</a>    <span class="kw">let </span>u16_at = |offset| u16::from_le_bytes(entry[offset..][..<span class="number">2</span>].try_into().unwrap());
+<a href=#859 id=859 data-nosnippet>859</a>    <span class="kw">let </span>u32_at = |offset| u32::from_le_bytes(entry[offset..][..<span class="number">4</span>].try_into().unwrap());
+<a href=#860 id=860 data-nosnippet>860</a>    <span class="kw">let </span>u64_at = |offset| u64::from_le_bytes(entry[offset..][..<span class="number">8</span>].try_into().unwrap());
+<a href=#861 id=861 data-nosnippet>861</a>    <span class="kw">let </span>root = PageReference {
+<a href=#862 id=862 data-nosnippet>862</a>        bounds: Bounds {
+<a href=#863 id=863 data-nosnippet>863</a>            first: MetricSeriesId {
+<a href=#864 id=864 data-nosnippet>864</a>                table_id: u32_at(<span class="number">0</span>),
+<a href=#865 id=865 data-nosnippet>865</a>                tsid: u64_at(<span class="number">4</span>),
+<a href=#866 id=866 data-nosnippet>866</a>            },
+<a href=#867 id=867 data-nosnippet>867</a>            last: MetricSeriesId {
+<a href=#868 id=868 data-nosnippet>868</a>                table_id: u32_at(<span class="number">12</span>),
+<a href=#869 id=869 data-nosnippet>869</a>                tsid: u64_at(<span class="number">16</span>),
+<a href=#870 id=870 data-nosnippet>870</a>            },
+<a href=#871 id=871 data-nosnippet>871</a>            min: u64_at(<span class="number">24</span>) <span class="kw">as </span>i64,
+<a href=#872 id=872 data-nosnippet>872</a>            max: u64_at(<span class="number">32</span>) <span class="kw">as </span>i64,
+<a href=#873 id=873 data-nosnippet>873</a>        },
+<a href=#874 id=874 data-nosnippet>874</a>        payload: PayloadReference {
+<a href=#875 id=875 data-nosnippet>875</a>            offset: u64_at(<span class="number">40</span>),
+<a href=#876 id=876 data-nosnippet>876</a>            stored: u32_at(<span class="number">48</span>),
+<a href=#877 id=877 data-nosnippet>877</a>            decoded: u32_at(<span class="number">52</span>),
+<a href=#878 id=878 data-nosnippet>878</a>            encoding: u16_at(<span class="number">56</span>),
+<a href=#879 id=879 data-nosnippet>879</a>            compression: u16_at(<span class="number">58</span>),
+<a href=#880 id=880 data-nosnippet>880</a>        },
+<a href=#881 id=881 data-nosnippet>881</a>    };
+<a href=#882 id=882 data-nosnippet>882</a>    root.bounds.validate()<span class="question-mark">?</span>;
+<a href=#883 id=883 data-nosnippet>883</a>    require(u32_at(<span class="number">60</span>) == <span class="number">0</span>, <span class="string">"nonzero sample payload reserved field"</span>)<span class="question-mark">?</span>;
+<a href=#884 id=884 data-nosnippet>884</a>    <span class="kw">if </span>root.payload.encoding != <span class="number">1 </span>|| root.payload.compression &gt; <span class="number">1 </span>{
+<a href=#885 id=885 data-nosnippet>885</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(unsupported(<span class="string">"samples metadata codec"</span>));
+<a href=#886 id=886 data-nosnippet>886</a>    }
+<a href=#887 id=887 data-nosnippet>887</a>    <span class="kw">let </span>depth = u32_at(<span class="number">64</span>);
+<a href=#888 id=888 data-nosnippet>888</a>    <span class="kw">let </span>payload_end = u64_at(<span class="number">68</span>);
+<a href=#889 id=889 data-nosnippet>889</a>    <span class="kw">let </span>key_end = u64_at(<span class="number">76</span>);
+<a href=#890 id=890 data-nosnippet>890</a>    <span class="kw">let </span>logical_key_end = u64_at(<span class="number">84</span>);
+<a href=#891 id=891 data-nosnippet>891</a>    <span class="kw">let </span>rows = u64_at(<span class="number">92</span>);
+<a href=#892 id=892 data-nosnippet>892</a>    <span class="kw">let </span>blocks = u64_at(<span class="number">100</span>);
+<a href=#893 id=893 data-nosnippet>893</a>    <span class="kw">let </span>next = root.payload.end()<span class="question-mark">?</span>;
+<a href=#894 id=894 data-nosnippet>894</a>    require(
+<a href=#895 id=895 data-nosnippet>895</a>        (<span class="number">1</span>..=<span class="number">2</span>).contains(<span class="kw-2">&amp;</span>depth)
+<a href=#896 id=896 data-nosnippet>896</a>            &amp;&amp; rows &gt;= blocks
+<a href=#897 id=897 data-nosnippet>897</a>            &amp;&amp; blocks &gt; <span class="number">0
+<a href=#898 id=898 data-nosnippet>898</a>            </span>&amp;&amp; start &lt; payload_end
+<a href=#899 id=899 data-nosnippet>899</a>            &amp;&amp; payload_end &lt; key_end
+<a href=#900 id=900 data-nosnippet>900</a>            &amp;&amp; payload_end &lt; logical_key_end
+<a href=#901 id=901 data-nosnippet>901</a>            &amp;&amp; next &lt;= end,
+<a href=#902 id=902 data-nosnippet>902</a>        <span class="string">"invalid sample group boundaries"</span>,
+<a href=#903 id=903 data-nosnippet>903</a>    )<span class="question-mark">?</span>;
+<a href=#904 id=904 data-nosnippet>904</a>    root.payload.validate(key_end, next, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#905 id=905 data-nosnippet>905</a>    <span class="prelude-val">Ok</span>(Group {
+<a href=#906 id=906 data-nosnippet>906</a>        start,
+<a href=#907 id=907 data-nosnippet>907</a>        rows,
+<a href=#908 id=908 data-nosnippet>908</a>        blocks,
+<a href=#909 id=909 data-nosnippet>909</a>        root,
+<a href=#910 id=910 data-nosnippet>910</a>        depth,
+<a href=#911 id=911 data-nosnippet>911</a>        payload_end,
+<a href=#912 id=912 data-nosnippet>912</a>        key_end,
+<a href=#913 id=913 data-nosnippet>913</a>        logical_key_end,
+<a href=#914 id=914 data-nosnippet>914</a>    })
+<a href=#915 id=915 data-nosnippet>915</a>}
+<a href=#916 id=916 data-nosnippet>916</a>
+<a href=#917 id=917 data-nosnippet>917</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">struct </span>PartTailIndex {
+<a href=#918 id=918 data-nosnippet>918</a>    bytes: bytes::Bytes,
+<a href=#919 id=919 data-nosnippet>919</a>    end: u64,
+<a href=#920 id=920 data-nosnippet>920</a>}
+<a href=#921 id=921 data-nosnippet>921</a>
+<a href=#922 id=922 data-nosnippet>922</a><span class="kw">impl </span>PartTailIndex {
+<a href=#923 id=923 data-nosnippet>923</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>new(bytes: bytes::Bytes, end: u64, part: <span class="kw-2">&amp;</span><span class="kw">super</span>::Part) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="self">Self</span>&gt; {
+<a href=#924 id=924 data-nosnippet>924</a>        <span class="kw">let </span>(entries, remainder) = bytes.as_chunks::&lt;GROUP_BYTES&gt;();
+<a href=#925 id=925 data-nosnippet>925</a>        require(
+<a href=#926 id=926 data-nosnippet>926</a>            !entries.is_empty() &amp;&amp; remainder.is_empty(),
+<a href=#927 id=927 data-nosnippet>927</a>            <span class="string">"invalid sample tail index length"</span>,
+<a href=#928 id=928 data-nosnippet>928</a>        )<span class="question-mark">?</span>;
+<a href=#929 id=929 data-nosnippet>929</a>        require(
+<a href=#930 id=930 data-nosnippet>930</a>            <span class="self">Self</span>::id(<span class="kw-2">&amp;</span>entries[<span class="number">0</span>], <span class="number">0</span>) == part.first
+<a href=#931 id=931 data-nosnippet>931</a>                &amp;&amp; <span class="self">Self</span>::id(entries.last().unwrap(), <span class="number">12</span>) == part.last
+<a href=#932 id=932 data-nosnippet>932</a>                &amp;&amp; <span class="self">Self</span>::group_end(entries.last().unwrap())<span class="question-mark">? </span>== end,
+<a href=#933 id=933 data-nosnippet>933</a>            <span class="string">"sample tail index bounds mismatch"</span>,
+<a href=#934 id=934 data-nosnippet>934</a>        )<span class="question-mark">?</span>;
+<a href=#935 id=935 data-nosnippet>935</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{ bytes, end })
+<a href=#936 id=936 data-nosnippet>936</a>    }
+<a href=#937 id=937 data-nosnippet>937</a>
+<a href=#938 id=938 data-nosnippet>938</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>retained_size(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; usize {
+<a href=#939 id=939 data-nosnippet>939</a>        std::mem::size_of::&lt;<span class="self">Self</span>&gt;() + <span class="self">self</span>.bytes.len()
+<a href=#940 id=940 data-nosnippet>940</a>    }
+<a href=#941 id=941 data-nosnippet>941</a>
+<a href=#942 id=942 data-nosnippet>942</a>    <span class="kw">fn </span>id(entry: <span class="kw-2">&amp;</span>[u8; GROUP_BYTES], offset: usize) -&gt; MetricSeriesId {
+<a href=#943 id=943 data-nosnippet>943</a>        MetricSeriesId {
+<a href=#944 id=944 data-nosnippet>944</a>            table_id: u32::from_le_bytes(entry[offset..offset + <span class="number">4</span>].try_into().unwrap()),
+<a href=#945 id=945 data-nosnippet>945</a>            tsid: u64::from_le_bytes(entry[offset + <span class="number">4</span>..offset + <span class="number">12</span>].try_into().unwrap()),
+<a href=#946 id=946 data-nosnippet>946</a>        }
+<a href=#947 id=947 data-nosnippet>947</a>    }
+<a href=#948 id=948 data-nosnippet>948</a>
+<a href=#949 id=949 data-nosnippet>949</a>    <span class="kw">fn </span>group_end(entry: <span class="kw-2">&amp;</span>[u8; GROUP_BYTES]) -&gt; <span class="prelude-ty">Result</span>&lt;u64&gt; {
+<a href=#950 id=950 data-nosnippet>950</a>        <span class="kw">let </span>offset = u64::from_le_bytes(entry[<span class="number">40</span>..<span class="number">48</span>].try_into().unwrap());
+<a href=#951 id=951 data-nosnippet>951</a>        <span class="kw">let </span>size = u32::from_le_bytes(entry[<span class="number">48</span>..<span class="number">52</span>].try_into().unwrap());
+<a href=#952 id=952 data-nosnippet>952</a>        offset
+<a href=#953 id=953 data-nosnippet>953</a>            .checked_add(u64::from(size))
+<a href=#954 id=954 data-nosnippet>954</a>            .ok_or_else(|| invalid(<span class="string">"sample group offset overflow"</span>))
+<a href=#955 id=955 data-nosnippet>955</a>    }
+<a href=#956 id=956 data-nosnippet>956</a>
+<a href=#957 id=957 data-nosnippet>957</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>point(<span class="kw-2">&amp;</span><span class="self">self</span>, id: MetricSeriesId) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;Group&gt;&gt; {
+<a href=#958 id=958 data-nosnippet>958</a>        <span class="kw">let </span>(entries, <span class="kw">_</span>) = <span class="self">self</span>.bytes.as_chunks::&lt;GROUP_BYTES&gt;();
+<a href=#959 id=959 data-nosnippet>959</a>        <span class="kw">let </span>start = entries.partition_point(|entry| <span class="self">Self</span>::id(entry, <span class="number">12</span>) &lt; id);
+<a href=#960 id=960 data-nosnippet>960</a>        <span class="kw">let </span>end = entries.partition_point(|entry| <span class="self">Self</span>::id(entry, <span class="number">0</span>) &lt;= id);
+<a href=#961 id=961 data-nosnippet>961</a>        require(start &lt;= end, <span class="string">"unordered sample groups"</span>)<span class="question-mark">?</span>;
+<a href=#962 id=962 data-nosnippet>962</a>        (start..end)
+<a href=#963 id=963 data-nosnippet>963</a>            .map(|index| {
+<a href=#964 id=964 data-nosnippet>964</a>                <span class="kw">let </span>offset = <span class="kw">if </span>index == <span class="number">0 </span>{
+<a href=#965 id=965 data-nosnippet>965</a>                    HEADER_SIZE
+<a href=#966 id=966 data-nosnippet>966</a>                } <span class="kw">else </span>{
+<a href=#967 id=967 data-nosnippet>967</a>                    <span class="self">Self</span>::group_end(<span class="kw-2">&amp;</span>entries[index - <span class="number">1</span>])<span class="question-mark">?
+<a href=#968 id=968 data-nosnippet>968</a>                </span>};
+<a href=#969 id=969 data-nosnippet>969</a>                decode_group(<span class="kw-2">&amp;</span>entries[index], offset, <span class="self">self</span>.end)
+<a href=#970 id=970 data-nosnippet>970</a>            })
+<a href=#971 id=971 data-nosnippet>971</a>            .collect()
+<a href=#972 id=972 data-nosnippet>972</a>    }
+<a href=#973 id=973 data-nosnippet>973</a>
+<a href=#974 id=974 data-nosnippet>974</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>all(<span class="kw-2">&amp;</span><span class="self">self</span>, part: <span class="kw-2">&amp;</span><span class="kw">super</span>::Part) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;Group&gt;&gt; {
+<a href=#975 id=975 data-nosnippet>975</a>        <span class="kw">let </span>groups = decode_groups(<span class="kw-2">&amp;</span><span class="self">self</span>.bytes, <span class="self">self</span>.end)<span class="question-mark">?</span>;
+<a href=#976 id=976 data-nosnippet>976</a>        <span class="kw">let </span>expected = <span class="kw">super</span>::Part::from_groups(part.part_id, <span class="kw-2">&amp;</span>groups)<span class="question-mark">?</span>;
+<a href=#977 id=977 data-nosnippet>977</a>        require(<span class="kw-2">*</span>part == expected, <span class="string">"sample tail part inventory mismatch"</span>)<span class="question-mark">?</span>;
+<a href=#978 id=978 data-nosnippet>978</a>        <span class="prelude-val">Ok</span>(groups)
+<a href=#979 id=979 data-nosnippet>979</a>    }
+<a href=#980 id=980 data-nosnippet>980</a>}
+</code></pre></div></section></main></body></html>

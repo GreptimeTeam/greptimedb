@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FINGERPRINT_BATCH","MAX_PRUNED_RANGES"],"struct":["Collected","ExecState","SliceAggExec","SliceColumn","SliceLookup","SliceStartExpr"]};

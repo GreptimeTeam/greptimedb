@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KEY_BYTES","KEY_COUNT","MAX_COALESCED_GROUP","MAX_KEY_AREA_BYTES","MAX_SAMPLE_BYTES","PAGE_ROWS","TARGET_SAMPLE_BYTES"],"fn":["decode_batch","disk_schema","failure","flat_page_schema","input_columns","key_window_range","number","record_group_io","series_id"],"struct":["Chunk","Decoder","EncodedPage","Encoder","ReadChunk","Run"]};

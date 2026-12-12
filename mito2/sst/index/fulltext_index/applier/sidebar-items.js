@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_OR_GROUP_CLAUSES"],"mod":["builder"],"struct":["FulltextIndexApplier","FulltextIndexApplyMetrics","IndexSource"],"type":["FulltextIndexApplierRef"]};

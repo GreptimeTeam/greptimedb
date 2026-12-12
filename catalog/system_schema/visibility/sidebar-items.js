@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MetadataObject","MetadataResource"],"fn":["bind_caller_scan","project_listing","restrict_resource_table"],"struct":["CallerDataSource","CallerPartition","ResourceTable","RowVisibility"],"trait":["MetadataVisibilityProvider"],"type":["CallerScan","MetadataVisibilityProviderRef"]};

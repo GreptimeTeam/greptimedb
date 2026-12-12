@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["HANDOVER_SEQUENCE_GAP","MAX_HANDOVER_SEQUENCE"],"fn":["discard","hand_over","handoff_entry_id","handover_edit","replay_source","replayed_handover_edit","source_tail","takeover_source"],"struct":["CandidateLease","RegionCatchupTask","TakeoverPrepared"]};

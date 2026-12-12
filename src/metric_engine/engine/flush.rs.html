@@ -1,0 +1,395 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/metric-engine/src/engine/flush.rs`."><title>flush.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-1ed95124.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="metric_engine" data-themes="" data-resource-suffix="" data-rustdoc-version="1.98.1 (48a229cea 2026-09-01)" data-channel="1.98.1" data-search-js="search-9944d736.js" data-stringdex-js="stringdex-2da4960a.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-417ebf0a.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">metric_engine/engine/</div>flush.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-3"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="comment">// Copyright 2023 Greptime Team
+<a href=#2 id=2 data-nosnippet>2</a>//
+<a href=#3 id=3 data-nosnippet>3</a>// Licensed under the Apache License, Version 2.0 (the "License");
+<a href=#4 id=4 data-nosnippet>4</a>// you may not use this file except in compliance with the License.
+<a href=#5 id=5 data-nosnippet>5</a>// You may obtain a copy of the License at
+<a href=#6 id=6 data-nosnippet>6</a>//
+<a href=#7 id=7 data-nosnippet>7</a>//     http://www.apache.org/licenses/LICENSE-2.0
+<a href=#8 id=8 data-nosnippet>8</a>//
+<a href=#9 id=9 data-nosnippet>9</a>// Unless required by applicable law or agreed to in writing, software
+<a href=#10 id=10 data-nosnippet>10</a>// distributed under the License is distributed on an "AS IS" BASIS,
+<a href=#11 id=11 data-nosnippet>11</a>// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+<a href=#12 id=12 data-nosnippet>12</a>// See the License for the specific language governing permissions and
+<a href=#13 id=13 data-nosnippet>13</a>// limitations under the License.
+<a href=#14 id=14 data-nosnippet>14</a>
+<a href=#15 id=15 data-nosnippet>15</a></span><span class="kw">use </span>snafu::ResultExt;
+<a href=#16 id=16 data-nosnippet>16</a><span class="kw">use </span>store_api::region_engine::{RegionEngine, RegionRole};
+<a href=#17 id=17 data-nosnippet>17</a><span class="kw">use </span>store_api::region_request::{
+<a href=#18 id=18 data-nosnippet>18</a>    AffectedRows, RegionFlushReason, RegionFlushRequest, RegionRequest,
+<a href=#19 id=19 data-nosnippet>19</a>};
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">use </span>store_api::storage::RegionId;
+<a href=#21 id=21 data-nosnippet>21</a>
+<a href=#22 id=22 data-nosnippet>22</a><span class="kw">use </span><span class="kw">crate</span>::engine::MetricEngineInner;
+<a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span><span class="kw">crate</span>::error::{MitoFlushOperationSnafu, <span class="prelude-ty">Result</span>, UnsupportedRegionRequestSnafu};
+<a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span><span class="kw">crate</span>::utils;
+<a href=#25 id=25 data-nosnippet>25</a>
+<a href=#26 id=26 data-nosnippet>26</a><span class="kw">impl </span>MetricEngineInner {
+<a href=#27 id=27 data-nosnippet>27</a>    <span class="kw">pub async fn </span>flush_region(
+<a href=#28 id=28 data-nosnippet>28</a>        <span class="kw-2">&amp;</span><span class="self">self</span>,
+<a href=#29 id=29 data-nosnippet>29</a>        region_id: RegionId,
+<a href=#30 id=30 data-nosnippet>30</a>        req: RegionFlushRequest,
+<a href=#31 id=31 data-nosnippet>31</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;AffectedRows&gt; {
+<a href=#32 id=32 data-nosnippet>32</a>        <span class="kw">if </span>!<span class="self">self</span>.is_physical_region(region_id) {
+<a href=#33 id=33 data-nosnippet>33</a>            <span class="kw">return </span>UnsupportedRegionRequestSnafu {
+<a href=#34 id=34 data-nosnippet>34</a>                request: RegionRequest::Flush(req),
+<a href=#35 id=35 data-nosnippet>35</a>            }
+<a href=#36 id=36 data-nosnippet>36</a>            .fail();
+<a href=#37 id=37 data-nosnippet>37</a>        }
+<a href=#38 id=38 data-nosnippet>38</a>
+<a href=#39 id=39 data-nosnippet>39</a>        <span class="kw">let </span>metadata_region_id = utils::to_metadata_region_id(region_id);
+<a href=#40 id=40 data-nosnippet>40</a>        <span class="comment">// Flushes the metadata region as well, in full on a downgrade, as a downgrading region
+<a href=#41 id=41 data-nosnippet>41</a>        // flushes a request without a reason. Its next leader's catchup would replay what is left
+<a href=#42 id=42 data-nosnippet>42</a>        // (see `mito_catchup_requests`), but a full flush leaves that replay nothing to read and
+<a href=#43 id=43 data-nosnippet>43</a>        // lets a candidate that opens from the SSTs load every logical region and none that the
+<a href=#44 id=44 data-nosnippet>44</a>        // source dropped.
+<a href=#45 id=45 data-nosnippet>45</a>        // A downgrade retried after an earlier attempt flushed the metadata region and made only
+<a href=#46 id=46 data-nosnippet>46</a>        // it a Follower skips it, as a Follower is not flushable; a Follower that still holds rows
+<a href=#47 id=47 data-nosnippet>47</a>        // gets the flush, which fails.
+<a href=#48 id=48 data-nosnippet>48</a>        </span><span class="kw">let </span>downgrading = req.reason == <span class="prelude-val">Some</span>(RegionFlushReason::Downgrading);
+<a href=#49 id=49 data-nosnippet>49</a>        <span class="kw">let </span>skip_metadata = downgrading
+<a href=#50 id=50 data-nosnippet>50</a>            &amp;&amp; <span class="self">self</span>.mito.role(metadata_region_id) == <span class="prelude-val">Some</span>(RegionRole::Follower)
+<a href=#51 id=51 data-nosnippet>51</a>            &amp;&amp; <span class="self">self</span>.mito.is_memtable_empty(metadata_region_id) == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>);
+<a href=#52 id=52 data-nosnippet>52</a>        <span class="kw">if </span>!skip_metadata {
+<a href=#53 id=53 data-nosnippet>53</a>            <span class="kw">let </span>metadata_req = RegionFlushRequest {
+<a href=#54 id=54 data-nosnippet>54</a>                reason: req.reason.filter(|<span class="kw">_</span>| !downgrading),
+<a href=#55 id=55 data-nosnippet>55</a>                ..req.clone()
+<a href=#56 id=56 data-nosnippet>56</a>            };
+<a href=#57 id=57 data-nosnippet>57</a>            <span class="self">self</span>.mito
+<a href=#58 id=58 data-nosnippet>58</a>                .handle_request(metadata_region_id, RegionRequest::Flush(metadata_req))
+<a href=#59 id=59 data-nosnippet>59</a>                .<span class="kw">await
+<a href=#60 id=60 data-nosnippet>60</a>                </span>.context(MitoFlushOperationSnafu)
+<a href=#61 id=61 data-nosnippet>61</a>                .map(|response| response.affected_rows)<span class="question-mark">?</span>;
+<a href=#62 id=62 data-nosnippet>62</a>        }
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a>        <span class="kw">let </span>data_region_id = utils::to_data_region_id(region_id);
+<a href=#65 id=65 data-nosnippet>65</a>        <span class="self">self</span>.mito
+<a href=#66 id=66 data-nosnippet>66</a>            .handle_request(data_region_id, RegionRequest::Flush(req.clone()))
+<a href=#67 id=67 data-nosnippet>67</a>            .<span class="kw">await
+<a href=#68 id=68 data-nosnippet>68</a>            </span>.context(MitoFlushOperationSnafu)
+<a href=#69 id=69 data-nosnippet>69</a>            .map(|response| response.affected_rows)
+<a href=#70 id=70 data-nosnippet>70</a>    }
+<a href=#71 id=71 data-nosnippet>71</a>}
+<a href=#72 id=72 data-nosnippet>72</a>
+<a href=#73 id=73 data-nosnippet>73</a><span class="attr">#[cfg(test)]
+<a href=#74 id=74 data-nosnippet>74</a></span><span class="kw">mod </span>tests {
+<a href=#75 id=75 data-nosnippet>75</a>    <span class="kw">use </span>std::time::{Duration, Instant};
+<a href=#76 id=76 data-nosnippet>76</a>
+<a href=#77 id=77 data-nosnippet>77</a>    <span class="kw">use </span>api::v1::Rows;
+<a href=#78 id=78 data-nosnippet>78</a>    <span class="kw">use </span>common_wal::config::object_store::{FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="kw">use </span>common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
+<a href=#80 id=80 data-nosnippet>80</a>    <span class="kw">use </span>futures_util::TryStreamExt;
+<a href=#81 id=81 data-nosnippet>81</a>    <span class="kw">use </span>itertools::Itertools <span class="kw">as _</span>;
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="kw">use </span>log_store::ObjectStoreLogStore;
+<a href=#83 id=83 data-nosnippet>83</a>    <span class="kw">use </span>mito2::config::MitoConfig;
+<a href=#84 id=84 data-nosnippet>84</a>    <span class="kw">use </span>mito2::test_util::TestEnv <span class="kw">as </span>MitoTestEnv;
+<a href=#85 id=85 data-nosnippet>85</a>    <span class="kw">use </span>object_store::ObjectStore;
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="kw">use </span>object_store::services::Memory;
+<a href=#87 id=87 data-nosnippet>87</a>    <span class="kw">use </span>store_api::region_engine::{
+<a href=#88 id=88 data-nosnippet>88</a>        RegionRole, SetRegionRoleStateResponse, SettableRegionRoleState,
+<a href=#89 id=89 data-nosnippet>89</a>    };
+<a href=#90 id=90 data-nosnippet>90</a>    <span class="kw">use </span>store_api::region_request::RegionPutRequest;
+<a href=#91 id=91 data-nosnippet>91</a>
+<a href=#92 id=92 data-nosnippet>92</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#93 id=93 data-nosnippet>93</a>    <span class="kw">use </span><span class="kw">crate</span>::test_util::{TestEnv, build_rows, row_schema_with_tags};
+<a href=#94 id=94 data-nosnippet>94</a>
+<a href=#95 id=95 data-nosnippet>95</a>    <span class="attr">#[tokio::test]
+<a href=#96 id=96 data-nosnippet>96</a>    </span><span class="kw">async fn </span>test_list_ssts_after_write_and_flush_metric() {
+<a href=#97 id=97 data-nosnippet>97</a>        <span class="kw">let </span>env = TestEnv::new().<span class="kw">await</span>;
+<a href=#98 id=98 data-nosnippet>98</a>        <span class="kw">let </span>engine = env.metric();
+<a href=#99 id=99 data-nosnippet>99</a>
+<a href=#100 id=100 data-nosnippet>100</a>        <span class="kw">let </span>phy_to_logi = <span class="macro">vec!</span>[
+<a href=#101 id=101 data-nosnippet>101</a>            (
+<a href=#102 id=102 data-nosnippet>102</a>                RegionId::new(<span class="number">11</span>, <span class="number">1</span>),
+<a href=#103 id=103 data-nosnippet>103</a>                <span class="macro">vec!</span>[RegionId::new(<span class="number">1111</span>, <span class="number">11</span>), RegionId::new(<span class="number">1111</span>, <span class="number">12</span>)],
+<a href=#104 id=104 data-nosnippet>104</a>            ),
+<a href=#105 id=105 data-nosnippet>105</a>            (RegionId::new(<span class="number">11</span>, <span class="number">2</span>), <span class="macro">vec!</span>[RegionId::new(<span class="number">1111</span>, <span class="number">2</span>)]),
+<a href=#106 id=106 data-nosnippet>106</a>            (RegionId::new(<span class="number">22</span>, <span class="number">42</span>), <span class="macro">vec!</span>[RegionId::new(<span class="number">2222</span>, <span class="number">42</span>)]),
+<a href=#107 id=107 data-nosnippet>107</a>        ];
+<a href=#108 id=108 data-nosnippet>108</a>
+<a href=#109 id=109 data-nosnippet>109</a>        <span class="kw">for </span>(phy_region_id, logi_region_ids) <span class="kw">in </span><span class="kw-2">&amp;</span>phy_to_logi {
+<a href=#110 id=110 data-nosnippet>110</a>            env.create_physical_region(<span class="kw-2">*</span>phy_region_id, <span class="kw-2">&amp;</span>TestEnv::default_table_dir(), <span class="macro">vec!</span>[])
+<a href=#111 id=111 data-nosnippet>111</a>                .<span class="kw">await</span>;
+<a href=#112 id=112 data-nosnippet>112</a>            <span class="kw">for </span>logi_region_id <span class="kw">in </span>logi_region_ids {
+<a href=#113 id=113 data-nosnippet>113</a>                env.create_logical_region(<span class="kw-2">*</span>phy_region_id, <span class="kw-2">*</span>logi_region_id)
+<a href=#114 id=114 data-nosnippet>114</a>                    .<span class="kw">await</span>;
+<a href=#115 id=115 data-nosnippet>115</a>            }
+<a href=#116 id=116 data-nosnippet>116</a>        }
+<a href=#117 id=117 data-nosnippet>117</a>
+<a href=#118 id=118 data-nosnippet>118</a>        <span class="comment">// write to logical regions
+<a href=#119 id=119 data-nosnippet>119</a>        </span><span class="kw">for </span>(<span class="kw">_</span>, logi_region_ids) <span class="kw">in </span><span class="kw-2">&amp;</span>phy_to_logi {
+<a href=#120 id=120 data-nosnippet>120</a>            <span class="kw">for </span>logi_region_id <span class="kw">in </span>logi_region_ids {
+<a href=#121 id=121 data-nosnippet>121</a>                <span class="kw">let </span>schema = row_schema_with_tags(<span class="kw-2">&amp;</span>[<span class="string">"job"</span>]);
+<a href=#122 id=122 data-nosnippet>122</a>                <span class="kw">let </span>rows = build_rows(<span class="number">1</span>, <span class="number">10</span>);
+<a href=#123 id=123 data-nosnippet>123</a>                <span class="kw">let </span>request = RegionRequest::Put(RegionPutRequest {
+<a href=#124 id=124 data-nosnippet>124</a>                    skip_wal: <span class="bool-val">false</span>,
+<a href=#125 id=125 data-nosnippet>125</a>                    rows: Rows { schema, rows },
+<a href=#126 id=126 data-nosnippet>126</a>                    hint: <span class="prelude-val">None</span>,
+<a href=#127 id=127 data-nosnippet>127</a>                    partition_expr_version: <span class="prelude-val">None</span>,
+<a href=#128 id=128 data-nosnippet>128</a>                });
+<a href=#129 id=129 data-nosnippet>129</a>                engine
+<a href=#130 id=130 data-nosnippet>130</a>                    .handle_request(<span class="kw-2">*</span>logi_region_id, request)
+<a href=#131 id=131 data-nosnippet>131</a>                    .<span class="kw">await
+<a href=#132 id=132 data-nosnippet>132</a>                    </span>.unwrap();
+<a href=#133 id=133 data-nosnippet>133</a>            }
+<a href=#134 id=134 data-nosnippet>134</a>        }
+<a href=#135 id=135 data-nosnippet>135</a>
+<a href=#136 id=136 data-nosnippet>136</a>        <span class="kw">for </span>(phy_region_id, <span class="kw">_</span>) <span class="kw">in </span><span class="kw-2">&amp;</span>phy_to_logi {
+<a href=#137 id=137 data-nosnippet>137</a>            engine
+<a href=#138 id=138 data-nosnippet>138</a>                .handle_request(<span class="kw-2">*</span>phy_region_id, RegionRequest::Flush(Default::default()))
+<a href=#139 id=139 data-nosnippet>139</a>                .<span class="kw">await
+<a href=#140 id=140 data-nosnippet>140</a>                </span>.unwrap();
+<a href=#141 id=141 data-nosnippet>141</a>        }
+<a href=#142 id=142 data-nosnippet>142</a>
+<a href=#143 id=143 data-nosnippet>143</a>        <span class="comment">// list from manifest
+<a href=#144 id=144 data-nosnippet>144</a>        </span><span class="kw">let </span>mito = env.mito();
+<a href=#145 id=145 data-nosnippet>145</a>        <span class="kw">let </span>debug_format = mito
+<a href=#146 id=146 data-nosnippet>146</a>            .all_ssts_from_manifest()
+<a href=#147 id=147 data-nosnippet>147</a>            .<span class="kw">await
+<a href=#148 id=148 data-nosnippet>148</a>            </span>.into_iter()
+<a href=#149 id=149 data-nosnippet>149</a>            .map(|<span class="kw-2">mut </span>e| {
+<a href=#150 id=150 data-nosnippet>150</a>                e.file_path = e.file_path.replace(<span class="kw-2">&amp;</span>e.file_id, <span class="string">"&lt;file_id&gt;"</span>);
+<a href=#151 id=151 data-nosnippet>151</a>                e.index_file_path = e
+<a href=#152 id=152 data-nosnippet>152</a>                    .index_file_path
+<a href=#153 id=153 data-nosnippet>153</a>                    .map(|path| path.replace(<span class="kw-2">&amp;</span>e.file_id, <span class="string">"&lt;file_id&gt;"</span>));
+<a href=#154 id=154 data-nosnippet>154</a>                e.file_id = <span class="string">"&lt;file_id&gt;"</span>.to_string();
+<a href=#155 id=155 data-nosnippet>155</a>                e.index_version = <span class="number">0</span>;
+<a href=#156 id=156 data-nosnippet>156</a>                e.max_row_group_uncompressed_size = <span class="number">0</span>;
+<a href=#157 id=157 data-nosnippet>157</a>                <span class="comment">// Round down sizes to nearest 1000 to avoid exact size
+<a href=#158 id=158 data-nosnippet>158</a>                // comparisons that break when the SST format changes.
+<a href=#159 id=159 data-nosnippet>159</a>                </span>e.file_size = e.file_size / <span class="number">1000 </span>* <span class="number">1000</span>;
+<a href=#160 id=160 data-nosnippet>160</a>                e.index_file_size = e.index_file_size.map(|s| s / <span class="number">1000 </span>* <span class="number">1000</span>);
+<a href=#161 id=161 data-nosnippet>161</a>                <span class="macro">format!</span>(<span class="string">"\n{:?}"</span>, e)
+<a href=#162 id=162 data-nosnippet>162</a>            })
+<a href=#163 id=163 data-nosnippet>163</a>            .sorted()
+<a href=#164 id=164 data-nosnippet>164</a>            .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#165 id=165 data-nosnippet>165</a>            .join(<span class="string">""</span>);
+<a href=#166 id=166 data-nosnippet>166</a>        <span class="macro">assert_eq!</span>(
+<a href=#167 id=167 data-nosnippet>167</a>            debug_format,
+<a href=#168 id=168 data-nosnippet>168</a>            <span class="string">r#"
+<a href=#169 id=169 data-nosnippet>169</a>ManifestSstEntry { table_dir: "test_metric_region/", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "&lt;file_id&gt;", index_version: 0, level: 0, file_path: "test_metric_region/11_0000000001/data/&lt;file_id&gt;.parquet", file_size: 3000, max_row_group_uncompressed_size: 0, index_file_path: Some("test_metric_region/11_0000000001/data/index/&lt;file_id&gt;.puffin"), index_file_size: Some(0), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9::Millisecond, sequence: Some(20), partition_expr: None, origin_region_id: 47244640257(11, 1), node_id: None, visible: true, primary_key_min: Some(b"\x80\0\0\x04\x01\0\0\x04W\x80\0\0\x03\x01)\x02K\x9f\xa5A\xb7\xb3\0\0\0\x02\x01\x01tag_0\0\0\0\x05"), primary_key_max: Some(b"\x80\0\0\x04\x01\0\0\x04W\x80\0\0\x03\x01)\x02K\x9f\xa5A\xb7\xb3\0\0\0\x02\x01\x01tag_0\0\0\0\x05") }
+<a href=#170 id=170 data-nosnippet>170</a>ManifestSstEntry { table_dir: "test_metric_region/", region_id: 47244640258(11, 2), table_id: 11, region_number: 2, region_group: 0, region_sequence: 2, file_id: "&lt;file_id&gt;", index_version: 0, level: 0, file_path: "test_metric_region/11_0000000002/data/&lt;file_id&gt;.parquet", file_size: 3000, max_row_group_uncompressed_size: 0, index_file_path: Some("test_metric_region/11_0000000002/data/index/&lt;file_id&gt;.puffin"), index_file_size: Some(0), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 47244640258(11, 2), node_id: None, visible: true, primary_key_min: Some(b"\x80\0\0\x04\x01\0\0\x04W\x80\0\0\x03\x01)\x02K\x9f\xa5A\xb7\xb3\0\0\0\x02\x01\x01tag_0\0\0\0\x05"), primary_key_max: Some(b"\x80\0\0\x04\x01\0\0\x04W\x80\0\0\x03\x01)\x02K\x9f\xa5A\xb7\xb3\0\0\0\x02\x01\x01tag_0\0\0\0\x05") }
+<a href=#171 id=171 data-nosnippet>171</a>ManifestSstEntry { table_dir: "test_metric_region/", region_id: 47261417473(11, 16777217), table_id: 11, region_number: 16777217, region_group: 1, region_sequence: 1, file_id: "&lt;file_id&gt;", index_version: 0, level: 0, file_path: "test_metric_region/11_0000000001/metadata/&lt;file_id&gt;.parquet", file_size: 4000, max_row_group_uncompressed_size: 0, index_file_path: None, index_file_size: None, num_rows: 8, num_row_groups: 1, num_series: Some(8), min_ts: 0::Millisecond, max_ts: 0::Millisecond, sequence: Some(8), partition_expr: None, origin_region_id: 47261417473(11, 16777217), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01__column\t_4771708\t665867_Z\t3JlcHRpb\tWVfdGltZ\tXN0YW1w\0\x07"), primary_key_max: Some(b"\x01\x01__region\t_4771708\t665868\0\0\x06") }
+<a href=#172 id=172 data-nosnippet>172</a>ManifestSstEntry { table_dir: "test_metric_region/", region_id: 47261417474(11, 16777218), table_id: 11, region_number: 16777218, region_group: 1, region_sequence: 2, file_id: "&lt;file_id&gt;", index_version: 0, level: 0, file_path: "test_metric_region/11_0000000002/metadata/&lt;file_id&gt;.parquet", file_size: 4000, max_row_group_uncompressed_size: 0, index_file_path: None, index_file_size: None, num_rows: 4, num_row_groups: 1, num_series: Some(4), min_ts: 0::Millisecond, max_ts: 0::Millisecond, sequence: Some(4), partition_expr: None, origin_region_id: 47261417474(11, 16777218), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01__column\t_4771708\t665858_Z\t3JlcHRpb\tWVfdGltZ\tXN0YW1w\0\x07"), primary_key_max: Some(b"\x01\x01__region\t_4771708\t665858\0\0\x06") }
+<a href=#173 id=173 data-nosnippet>173</a>ManifestSstEntry { table_dir: "test_metric_region/", region_id: 94489280554(22, 42), table_id: 22, region_number: 42, region_group: 0, region_sequence: 42, file_id: "&lt;file_id&gt;", index_version: 0, level: 0, file_path: "test_metric_region/22_0000000042/data/&lt;file_id&gt;.parquet", file_size: 3000, max_row_group_uncompressed_size: 0, index_file_path: Some("test_metric_region/22_0000000042/data/index/&lt;file_id&gt;.puffin"), index_file_size: Some(0), num_rows: 10, num_row_groups: 1, num_series: Some(1), min_ts: 0::Millisecond, max_ts: 9::Millisecond, sequence: Some(10), partition_expr: None, origin_region_id: 94489280554(22, 42), node_id: None, visible: true, primary_key_min: Some(b"\x80\0\0\x04\x01\0\0\x08\xae\x80\0\0\x03\x01)\x02K\x9f\xa5A\xb7\xb3\0\0\0\x02\x01\x01tag_0\0\0\0\x05"), primary_key_max: Some(b"\x80\0\0\x04\x01\0\0\x08\xae\x80\0\0\x03\x01)\x02K\x9f\xa5A\xb7\xb3\0\0\0\x02\x01\x01tag_0\0\0\0\x05") }
+<a href=#174 id=174 data-nosnippet>174</a>ManifestSstEntry { table_dir: "test_metric_region/", region_id: 94506057770(22, 16777258), table_id: 22, region_number: 16777258, region_group: 1, region_sequence: 42, file_id: "&lt;file_id&gt;", index_version: 0, level: 0, file_path: "test_metric_region/22_0000000042/metadata/&lt;file_id&gt;.parquet", file_size: 4000, max_row_group_uncompressed_size: 0, index_file_path: None, index_file_size: None, num_rows: 4, num_row_groups: 1, num_series: Some(4), min_ts: 0::Millisecond, max_ts: 0::Millisecond, sequence: Some(4), partition_expr: None, origin_region_id: 94506057770(22, 16777258), node_id: None, visible: true, primary_key_min: Some(b"\x01\x01__column\t_9543417\t331754_Z\t3JlcHRpb\tWVfdGltZ\tXN0YW1w\0\x07"), primary_key_max: Some(b"\x01\x01__region\t_9543417\t331754\0\0\x06") }"#</span>,
+<a href=#175 id=175 data-nosnippet>175</a>        );
+<a href=#176 id=176 data-nosnippet>176</a>        <span class="comment">// list from storage
+<a href=#177 id=177 data-nosnippet>177</a>        </span><span class="kw">let </span>storage_entries = mito
+<a href=#178 id=178 data-nosnippet>178</a>            .all_ssts_from_storage()
+<a href=#179 id=179 data-nosnippet>179</a>            .try_collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#180 id=180 data-nosnippet>180</a>            .<span class="kw">await
+<a href=#181 id=181 data-nosnippet>181</a>            </span>.unwrap();
+<a href=#182 id=182 data-nosnippet>182</a>        <span class="kw">let </span>debug_format = storage_entries
+<a href=#183 id=183 data-nosnippet>183</a>            .into_iter()
+<a href=#184 id=184 data-nosnippet>184</a>            .map(|<span class="kw-2">mut </span>e| {
+<a href=#185 id=185 data-nosnippet>185</a>                <span class="kw">let </span>i = e.file_path.rfind(<span class="string">'/'</span>).unwrap();
+<a href=#186 id=186 data-nosnippet>186</a>                e.file_path.replace_range(i..(i + <span class="number">37</span>), <span class="string">"/&lt;file_id&gt;"</span>);
+<a href=#187 id=187 data-nosnippet>187</a>                e.file_size = <span class="prelude-val">None</span>;
+<a href=#188 id=188 data-nosnippet>188</a>                e.last_modified_ms = <span class="prelude-val">None</span>;
+<a href=#189 id=189 data-nosnippet>189</a>                <span class="macro">format!</span>(<span class="string">"\n{:?}"</span>, e)
+<a href=#190 id=190 data-nosnippet>190</a>            })
+<a href=#191 id=191 data-nosnippet>191</a>            .sorted()
+<a href=#192 id=192 data-nosnippet>192</a>            .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#193 id=193 data-nosnippet>193</a>            .join(<span class="string">""</span>);
+<a href=#194 id=194 data-nosnippet>194</a>        <span class="macro">assert_eq!</span>(
+<a href=#195 id=195 data-nosnippet>195</a>            debug_format,
+<a href=#196 id=196 data-nosnippet>196</a>            <span class="string">r#"
+<a href=#197 id=197 data-nosnippet>197</a>StorageSstEntry { file_path: "test_metric_region/11_0000000001/data/&lt;file_id&gt;.parquet", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#198 id=198 data-nosnippet>198</a>StorageSstEntry { file_path: "test_metric_region/11_0000000001/data/index/&lt;file_id&gt;.puffin", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#199 id=199 data-nosnippet>199</a>StorageSstEntry { file_path: "test_metric_region/11_0000000001/metadata/&lt;file_id&gt;.parquet", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#200 id=200 data-nosnippet>200</a>StorageSstEntry { file_path: "test_metric_region/11_0000000002/data/&lt;file_id&gt;.parquet", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#201 id=201 data-nosnippet>201</a>StorageSstEntry { file_path: "test_metric_region/11_0000000002/data/index/&lt;file_id&gt;.puffin", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#202 id=202 data-nosnippet>202</a>StorageSstEntry { file_path: "test_metric_region/11_0000000002/metadata/&lt;file_id&gt;.parquet", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#203 id=203 data-nosnippet>203</a>StorageSstEntry { file_path: "test_metric_region/22_0000000042/data/&lt;file_id&gt;.parquet", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#204 id=204 data-nosnippet>204</a>StorageSstEntry { file_path: "test_metric_region/22_0000000042/data/index/&lt;file_id&gt;.puffin", file_size: None, last_modified_ms: None, node_id: None }
+<a href=#205 id=205 data-nosnippet>205</a>StorageSstEntry { file_path: "test_metric_region/22_0000000042/metadata/&lt;file_id&gt;.parquet", file_size: None, last_modified_ms: None, node_id: None }"#
+<a href=#206 id=206 data-nosnippet>206</a>        </span>);
+<a href=#207 id=207 data-nosnippet>207</a>    }
+<a href=#208 id=208 data-nosnippet>208</a>
+<a href=#209 id=209 data-nosnippet>209</a>    <span class="doccomment">/// A downgrade's flush of a physical region whose regions publish their manifests
+<a href=#210 id=210 data-nosnippet>210</a>    /// conditionally flushes the metadata region, whose next leader replays none of this node's
+<a href=#211 id=211 data-nosnippet>211</a>    /// WAL, and the data region only if it holds rows that are not in the WAL.
+<a href=#212 id=212 data-nosnippet>212</a>    </span><span class="attr">#[rstest::rstest]
+<a href=#213 id=213 data-nosnippet>213</a>    #[case::logged(<span class="bool-val">false</span>)]
+<a href=#214 id=214 data-nosnippet>214</a>    #[case::skip_wal(<span class="bool-val">true</span>)]
+<a href=#215 id=215 data-nosnippet>215</a>    #[tokio::test]
+<a href=#216 id=216 data-nosnippet>216</a>    </span><span class="kw">async fn </span>test_downgrade_flushes_metadata_region(<span class="attr">#[case] </span>skip_wal: bool) {
+<a href=#217 id=217 data-nosnippet>217</a>        <span class="kw">let </span>config = ObjectStoreWalConfig::default();
+<a href=#218 id=218 data-nosnippet>218</a>        <span class="kw">let </span>wal = ObjectStoreLogStore::try_new(
+<a href=#219 id=219 data-nosnippet>219</a>            ObjectStore::new(Memory::default()).unwrap(),
+<a href=#220 id=220 data-nosnippet>220</a>            <span class="kw-2">&amp;</span>config,
+<a href=#221 id=221 data-nosnippet>221</a>            <span class="number">0</span>,
+<a href=#222 id=222 data-nosnippet>222</a>            FIXED_DIRECTORY_GENERATION,
+<a href=#223 id=223 data-nosnippet>223</a>        )
+<a href=#224 id=224 data-nosnippet>224</a>        .<span class="kw">await
+<a href=#225 id=225 data-nosnippet>225</a>        </span>.unwrap();
+<a href=#226 id=226 data-nosnippet>226</a>        <span class="kw">let </span><span class="kw-2">mut </span>mito_env = MitoTestEnv::with_prefix(<span class="string">"metric-downgrade-flush"</span>).<span class="kw">await</span>;
+<a href=#227 id=227 data-nosnippet>227</a>        <span class="kw">let </span>mito = mito_env
+<a href=#228 id=228 data-nosnippet>228</a>            .create_engine_with_log_store(MitoConfig::default(), wal)
+<a href=#229 id=229 data-nosnippet>229</a>            .<span class="kw">await</span>;
+<a href=#230 id=230 data-nosnippet>230</a>        mito.require_write_lease();
+<a href=#231 id=231 data-nosnippet>231</a>        <span class="kw">let </span>now = Instant::now();
+<a href=#232 id=232 data-nosnippet>232</a>        mito.freeze_lease_clock(now);
+<a href=#233 id=233 data-nosnippet>233</a>        <span class="kw">let </span>env = TestEnv::with_mito_engine(mito_env, mito.clone());
+<a href=#234 id=234 data-nosnippet>234</a>        <span class="kw">let </span>region_id = RegionId::new(<span class="number">1</span>, <span class="number">1</span>);
+<a href=#235 id=235 data-nosnippet>235</a>        <span class="kw">let </span>wal_options = WalOptions::ObjectStore(ObjectStoreWalOptions::new(
+<a href=#236 id=236 data-nosnippet>236</a>            config.node_prefix(<span class="number">0</span>, FIXED_DIRECTORY_GENERATION),
+<a href=#237 id=237 data-nosnippet>237</a>        ));
+<a href=#238 id=238 data-nosnippet>238</a>        env.create_physical_region(
+<a href=#239 id=239 data-nosnippet>239</a>            region_id,
+<a href=#240 id=240 data-nosnippet>240</a>            <span class="string">"test_metric_table"</span>,
+<a href=#241 id=241 data-nosnippet>241</a>            <span class="macro">vec!</span>[(
+<a href=#242 id=242 data-nosnippet>242</a>                WAL_OPTIONS_KEY.to_string(),
+<a href=#243 id=243 data-nosnippet>243</a>                serde_json::to_string(<span class="kw-2">&amp;</span>wal_options).unwrap(),
+<a href=#244 id=244 data-nosnippet>244</a>            )],
+<a href=#245 id=245 data-nosnippet>245</a>        )
+<a href=#246 id=246 data-nosnippet>246</a>        .<span class="kw">await</span>;
+<a href=#247 id=247 data-nosnippet>247</a>        <span class="kw">let </span>engine = env.metric();
+<a href=#248 id=248 data-nosnippet>248</a>        engine
+<a href=#249 id=249 data-nosnippet>249</a>            .set_region_role_with_lease(
+<a href=#250 id=250 data-nosnippet>250</a>                region_id,
+<a href=#251 id=251 data-nosnippet>251</a>                RegionRole::Leader,
+<a href=#252 id=252 data-nosnippet>252</a>                now,
+<a href=#253 id=253 data-nosnippet>253</a>                now + Duration::from_secs(<span class="number">10</span>),
+<a href=#254 id=254 data-nosnippet>254</a>                <span class="prelude-val">None</span>,
+<a href=#255 id=255 data-nosnippet>255</a>            )
+<a href=#256 id=256 data-nosnippet>256</a>            .unwrap();
+<a href=#257 id=257 data-nosnippet>257</a>        <span class="comment">// The logical region's creation writes to the metadata region, its rows to the data region.
+<a href=#258 id=258 data-nosnippet>258</a>        </span><span class="kw">let </span>logical_region_id = RegionId::new(<span class="number">1024</span>, <span class="number">1</span>);
+<a href=#259 id=259 data-nosnippet>259</a>        env.create_logical_region(region_id, logical_region_id)
+<a href=#260 id=260 data-nosnippet>260</a>            .<span class="kw">await</span>;
+<a href=#261 id=261 data-nosnippet>261</a>        <span class="kw">let </span>request = RegionRequest::Put(RegionPutRequest {
+<a href=#262 id=262 data-nosnippet>262</a>            skip_wal,
+<a href=#263 id=263 data-nosnippet>263</a>            rows: Rows {
+<a href=#264 id=264 data-nosnippet>264</a>                schema: row_schema_with_tags(<span class="kw-2">&amp;</span>[<span class="string">"job"</span>]),
+<a href=#265 id=265 data-nosnippet>265</a>                rows: build_rows(<span class="number">1</span>, <span class="number">10</span>),
+<a href=#266 id=266 data-nosnippet>266</a>            },
+<a href=#267 id=267 data-nosnippet>267</a>            hint: <span class="prelude-val">None</span>,
+<a href=#268 id=268 data-nosnippet>268</a>            partition_expr_version: <span class="prelude-val">None</span>,
+<a href=#269 id=269 data-nosnippet>269</a>        });
+<a href=#270 id=270 data-nosnippet>270</a>        engine
+<a href=#271 id=271 data-nosnippet>271</a>            .handle_request(logical_region_id, request)
+<a href=#272 id=272 data-nosnippet>272</a>            .<span class="kw">await
+<a href=#273 id=273 data-nosnippet>273</a>            </span>.unwrap();
+<a href=#274 id=274 data-nosnippet>274</a>        <span class="macro">assert_eq!</span>(skip_wal, engine.has_skip_wal_writes(region_id));
+<a href=#275 id=275 data-nosnippet>275</a>        <span class="kw">let </span>memtable_size = |region_id| mito.region_statistic(region_id).unwrap().memtable_size;
+<a href=#276 id=276 data-nosnippet>276</a>        <span class="kw">let </span>metadata_region_id = utils::to_metadata_region_id(region_id);
+<a href=#277 id=277 data-nosnippet>277</a>        <span class="macro">assert_ne!</span>(<span class="number">0</span>, memtable_size(metadata_region_id));
+<a href=#278 id=278 data-nosnippet>278</a>
+<a href=#279 id=279 data-nosnippet>279</a>        set_role(
+<a href=#280 id=280 data-nosnippet>280</a>            <span class="kw-2">&amp;</span>engine,
+<a href=#281 id=281 data-nosnippet>281</a>            region_id,
+<a href=#282 id=282 data-nosnippet>282</a>            SettableRegionRoleState::DowngradingLeader,
+<a href=#283 id=283 data-nosnippet>283</a>        )
+<a href=#284 id=284 data-nosnippet>284</a>        .<span class="kw">await</span>;
+<a href=#285 id=285 data-nosnippet>285</a>        <span class="kw">let </span>flush = RegionFlushRequest {
+<a href=#286 id=286 data-nosnippet>286</a>            reason: <span class="prelude-val">Some</span>(RegionFlushReason::Downgrading),
+<a href=#287 id=287 data-nosnippet>287</a>            ..Default::default()
+<a href=#288 id=288 data-nosnippet>288</a>        };
+<a href=#289 id=289 data-nosnippet>289</a>        engine
+<a href=#290 id=290 data-nosnippet>290</a>            .handle_request(region_id, RegionRequest::Flush(flush.clone()))
+<a href=#291 id=291 data-nosnippet>291</a>            .<span class="kw">await
+<a href=#292 id=292 data-nosnippet>292</a>            </span>.unwrap();
+<a href=#293 id=293 data-nosnippet>293</a>        <span class="macro">assert_eq!</span>(<span class="number">0</span>, memtable_size(metadata_region_id));
+<a href=#294 id=294 data-nosnippet>294</a>        <span class="macro">assert_eq!</span>(
+<a href=#295 id=295 data-nosnippet>295</a>            skip_wal,
+<a href=#296 id=296 data-nosnippet>296</a>            memtable_size(utils::to_data_region_id(region_id)) == <span class="number">0
+<a href=#297 id=297 data-nosnippet>297</a>        </span>);
+<a href=#298 id=298 data-nosnippet>298</a>        <span class="macro">assert!</span>(!engine.has_skip_wal_writes(region_id));
+<a href=#299 id=299 data-nosnippet>299</a>
+<a href=#300 id=300 data-nosnippet>300</a>        <span class="comment">// An attempt that timed out after making only the metadata region a Follower is retried;
+<a href=#301 id=301 data-nosnippet>301</a>        // only a downgrade's flush skips that Follower.
+<a href=#302 id=302 data-nosnippet>302</a>        </span>set_role(<span class="kw-2">&amp;</span>mito, metadata_region_id, SettableRegionRoleState::Follower).<span class="kw">await</span>;
+<a href=#303 id=303 data-nosnippet>303</a>        <span class="kw">let </span>err = engine
+<a href=#304 id=304 data-nosnippet>304</a>            .handle_request(region_id, RegionRequest::Flush(Default::default()))
+<a href=#305 id=305 data-nosnippet>305</a>            .<span class="kw">await
+<a href=#306 id=306 data-nosnippet>306</a>            </span>.unwrap_err();
+<a href=#307 id=307 data-nosnippet>307</a>        <span class="macro">assert!</span>(
+<a href=#308 id=308 data-nosnippet>308</a>            <span class="macro">format!</span>(<span class="string">"{err:?}"</span>).contains(<span class="string">"is in Follower state"</span>),
+<a href=#309 id=309 data-nosnippet>309</a>            <span class="string">"{err:?}"
+<a href=#310 id=310 data-nosnippet>310</a>        </span>);
+<a href=#311 id=311 data-nosnippet>311</a>        engine
+<a href=#312 id=312 data-nosnippet>312</a>            .handle_request(region_id, RegionRequest::Flush(flush))
+<a href=#313 id=313 data-nosnippet>313</a>            .<span class="kw">await
+<a href=#314 id=314 data-nosnippet>314</a>            </span>.unwrap();
+<a href=#315 id=315 data-nosnippet>315</a>        set_role(<span class="kw-2">&amp;</span>engine, region_id, SettableRegionRoleState::Follower).<span class="kw">await</span>;
+<a href=#316 id=316 data-nosnippet>316</a>    }
+<a href=#317 id=317 data-nosnippet>317</a>
+<a href=#318 id=318 data-nosnippet>318</a>    <span class="kw">async fn </span>set_role(
+<a href=#319 id=319 data-nosnippet>319</a>        engine: <span class="kw-2">&amp;</span><span class="kw">dyn </span>RegionEngine,
+<a href=#320 id=320 data-nosnippet>320</a>        region_id: RegionId,
+<a href=#321 id=321 data-nosnippet>321</a>        state: SettableRegionRoleState,
+<a href=#322 id=322 data-nosnippet>322</a>    ) {
+<a href=#323 id=323 data-nosnippet>323</a>        <span class="kw">let </span>response = engine
+<a href=#324 id=324 data-nosnippet>324</a>            .set_region_role_state_gracefully(region_id, state)
+<a href=#325 id=325 data-nosnippet>325</a>            .<span class="kw">await</span>;
+<a href=#326 id=326 data-nosnippet>326</a>        <span class="macro">assert!</span>(
+<a href=#327 id=327 data-nosnippet>327</a>            <span class="macro">matches!</span>(response, <span class="prelude-val">Ok</span>(SetRegionRoleStateResponse::Success(<span class="kw">_</span>))),
+<a href=#328 id=328 data-nosnippet>328</a>            <span class="string">"{response:?}"
+<a href=#329 id=329 data-nosnippet>329</a>        </span>);
+<a href=#330 id=330 data-nosnippet>330</a>    }
+<a href=#331 id=331 data-nosnippet>331</a>
+<a href=#332 id=332 data-nosnippet>332</a>    <span class="doccomment">/// A downgrade's flush does not skip a metadata region that became a Follower while it still
+<a href=#333 id=333 data-nosnippet>333</a>    /// holds rows: the flush fails, as a Follower is not flushable.
+<a href=#334 id=334 data-nosnippet>334</a>    </span><span class="attr">#[tokio::test]
+<a href=#335 id=335 data-nosnippet>335</a>    </span><span class="kw">async fn </span>test_downgrade_flush_fails_on_metadata_follower_with_rows() {
+<a href=#336 id=336 data-nosnippet>336</a>        <span class="kw">let </span>env = TestEnv::new().<span class="kw">await</span>;
+<a href=#337 id=337 data-nosnippet>337</a>        <span class="kw">let </span>region_id = RegionId::new(<span class="number">1</span>, <span class="number">1</span>);
+<a href=#338 id=338 data-nosnippet>338</a>        env.create_physical_region(region_id, <span class="string">"test_metric_table"</span>, <span class="macro">vec!</span>[])
+<a href=#339 id=339 data-nosnippet>339</a>            .<span class="kw">await</span>;
+<a href=#340 id=340 data-nosnippet>340</a>        env.create_logical_region(region_id, RegionId::new(<span class="number">1024</span>, <span class="number">1</span>))
+<a href=#341 id=341 data-nosnippet>341</a>            .<span class="kw">await</span>;
+<a href=#342 id=342 data-nosnippet>342</a>        <span class="kw">let </span>metadata_region_id = utils::to_metadata_region_id(region_id);
+<a href=#343 id=343 data-nosnippet>343</a>        <span class="kw">let </span>mito = env.mito();
+<a href=#344 id=344 data-nosnippet>344</a>        <span class="macro">assert_eq!</span>(<span class="prelude-val">Some</span>(<span class="bool-val">false</span>), mito.is_memtable_empty(metadata_region_id));
+<a href=#345 id=345 data-nosnippet>345</a>        <span class="kw">let </span>engine = env.metric();
+<a href=#346 id=346 data-nosnippet>346</a>        <span class="comment">// A downgrade that made only the metadata region a Follower is retried.
+<a href=#347 id=347 data-nosnippet>347</a>        </span>set_role(<span class="kw-2">&amp;</span>mito, metadata_region_id, SettableRegionRoleState::Follower).<span class="kw">await</span>;
+<a href=#348 id=348 data-nosnippet>348</a>        set_role(
+<a href=#349 id=349 data-nosnippet>349</a>            <span class="kw-2">&amp;</span>engine,
+<a href=#350 id=350 data-nosnippet>350</a>            region_id,
+<a href=#351 id=351 data-nosnippet>351</a>            SettableRegionRoleState::DowngradingLeader,
+<a href=#352 id=352 data-nosnippet>352</a>        )
+<a href=#353 id=353 data-nosnippet>353</a>        .<span class="kw">await</span>;
+<a href=#354 id=354 data-nosnippet>354</a>        <span class="kw">let </span>flush = RegionFlushRequest {
+<a href=#355 id=355 data-nosnippet>355</a>            reason: <span class="prelude-val">Some</span>(RegionFlushReason::Downgrading),
+<a href=#356 id=356 data-nosnippet>356</a>            ..Default::default()
+<a href=#357 id=357 data-nosnippet>357</a>        };
+<a href=#358 id=358 data-nosnippet>358</a>        <span class="kw">let </span>err = engine
+<a href=#359 id=359 data-nosnippet>359</a>            .handle_request(region_id, RegionRequest::Flush(flush))
+<a href=#360 id=360 data-nosnippet>360</a>            .<span class="kw">await
+<a href=#361 id=361 data-nosnippet>361</a>            </span>.unwrap_err();
+<a href=#362 id=362 data-nosnippet>362</a>        <span class="macro">assert!</span>(
+<a href=#363 id=363 data-nosnippet>363</a>            <span class="macro">format!</span>(<span class="string">"{err:?}"</span>).contains(<span class="string">"is in Follower state"</span>),
+<a href=#364 id=364 data-nosnippet>364</a>            <span class="string">"{err:?}"
+<a href=#365 id=365 data-nosnippet>365</a>        </span>);
+<a href=#366 id=366 data-nosnippet>366</a>    }
+<a href=#367 id=367 data-nosnippet>367</a>
+<a href=#368 id=368 data-nosnippet>368</a>    <span class="doccomment">/// On the Noop WAL the metadata region's rows are outside the WAL, so the physical region
+<a href=#369 id=369 data-nosnippet>369</a>    /// reports skip-WAL writes before any data row, and a flush clears them.
+<a href=#370 id=370 data-nosnippet>370</a>    </span><span class="attr">#[tokio::test]
+<a href=#371 id=371 data-nosnippet>371</a>    </span><span class="kw">async fn </span>test_metadata_rows_on_noop_wal_are_skip_wal_writes() {
+<a href=#372 id=372 data-nosnippet>372</a>        <span class="kw">let </span>env = TestEnv::new().<span class="kw">await</span>;
+<a href=#373 id=373 data-nosnippet>373</a>        <span class="kw">let </span>region_id = RegionId::new(<span class="number">1</span>, <span class="number">1</span>);
+<a href=#374 id=374 data-nosnippet>374</a>        env.create_physical_region(
+<a href=#375 id=375 data-nosnippet>375</a>            region_id,
+<a href=#376 id=376 data-nosnippet>376</a>            <span class="string">"test_metric_table"</span>,
+<a href=#377 id=377 data-nosnippet>377</a>            <span class="macro">vec!</span>[(
+<a href=#378 id=378 data-nosnippet>378</a>                WAL_OPTIONS_KEY.to_string(),
+<a href=#379 id=379 data-nosnippet>379</a>                serde_json::to_string(<span class="kw-2">&amp;</span>WalOptions::Noop).unwrap(),
+<a href=#380 id=380 data-nosnippet>380</a>            )],
+<a href=#381 id=381 data-nosnippet>381</a>        )
+<a href=#382 id=382 data-nosnippet>382</a>        .<span class="kw">await</span>;
+<a href=#383 id=383 data-nosnippet>383</a>        env.create_logical_region(region_id, RegionId::new(<span class="number">1024</span>, <span class="number">1</span>))
+<a href=#384 id=384 data-nosnippet>384</a>            .<span class="kw">await</span>;
+<a href=#385 id=385 data-nosnippet>385</a>        <span class="kw">let </span>engine = env.metric();
+<a href=#386 id=386 data-nosnippet>386</a>        <span class="macro">assert!</span>(engine.has_skip_wal_writes(region_id));
+<a href=#387 id=387 data-nosnippet>387</a>
+<a href=#388 id=388 data-nosnippet>388</a>        engine
+<a href=#389 id=389 data-nosnippet>389</a>            .handle_request(region_id, RegionRequest::Flush(Default::default()))
+<a href=#390 id=390 data-nosnippet>390</a>            .<span class="kw">await
+<a href=#391 id=391 data-nosnippet>391</a>            </span>.unwrap();
+<a href=#392 id=392 data-nosnippet>392</a>        <span class="macro">assert!</span>(!engine.has_skip_wal_writes(region_id));
+<a href=#393 id=393 data-nosnippet>393</a>    }
+<a href=#394 id=394 data-nosnippet>394</a>}
+</code></pre></div></section></main></body></html>

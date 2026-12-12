@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["OrBranchLeaf"],"struct":["FulltextIndexApplierBuilder","FulltextLike","FulltextQuery","FulltextRegex","FulltextRequest","FulltextTerm","OrBranch"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["no_database_selected","reads_catalog_scoped_metadata","resolve_mysql_database_scopes","resolve_statement_database_scope"]};

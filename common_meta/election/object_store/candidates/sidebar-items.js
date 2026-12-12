@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DISCOVERY_CONCURRENCY","DISCOVERY_TIMEOUT","IO_TIMEOUT"],"enum":["PutCandidateOutcome"],"fn":["bounded","bounded_until","expired"],"struct":["CandidateRecord","CandidateStore"]};

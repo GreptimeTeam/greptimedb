@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["SketchGapReason","SketchStatus","SketchValue"],"fn":["check_ranks","is_quantile_successor"],"struct":["ColumnSketchResult","FrequentValue","RankBounds","SketchBucket","SketchCoverage","SketchGap","SketchResponse","SketchSamplingInfo"]};

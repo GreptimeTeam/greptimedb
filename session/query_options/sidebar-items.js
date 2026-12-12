@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DATAFUSION_OPTIMIZER_OPTIONS","MAX_PUBLIC_PARALLELISM"],"fn":["canonical_query_option_name","parse_query_option"]};

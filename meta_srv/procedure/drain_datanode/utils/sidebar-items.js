@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["assign_pinned_peer","build_migration_batches","ensure_drain_deadline","get_region_route","group_regions_by_exclusions","no_migration_target","read_route_to_drain","region_role","select_peers","select_peers_for_group"],"mod":["batch_aggregator","scan"],"struct":["SelectionInputs"]};

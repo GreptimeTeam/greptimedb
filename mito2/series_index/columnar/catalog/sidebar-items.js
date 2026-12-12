@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["HEADER","IO_CHUNK","TARGET"],"fn":["decode_page","delta","header","next_id","varint_size","write","write_descriptor","write_mapping"],"struct":["CatalogReader","DescriptorChunks"]};

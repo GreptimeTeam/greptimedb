@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["build_sst_parquet_record_batch_stream","first_fetch_ranges"],"struct":["Held","ParquetRangeReader","PrefetchedRanges","SstParquetRangeFetcher","StorageReadMetrics"]};

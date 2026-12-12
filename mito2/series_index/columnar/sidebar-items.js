@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["VERSION"],"fn":["invalid","require","unsupported"],"mod":["catalog","codec","metadata","reader","writer"],"struct":["Catalog","ColumnarSeriesFormat","Descriptor","Part","Tag"]};

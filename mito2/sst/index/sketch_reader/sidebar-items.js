@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["overlaps_region","sample_files"],"struct":["SketchReadContext"],"trait":["SketchReadHandler"],"type":["Sample","SketchReadHandlerRef"]};

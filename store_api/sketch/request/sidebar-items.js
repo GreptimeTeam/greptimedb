@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_FREQUENT_VALUES","MAX_QUANTILES","MAX_SAMPLE_FILES"],"enum":["RankPopulation","SketchQuery"],"fn":["population"],"struct":["SketchRequest","SketchSamplingOptions","SketchTimeRange"]};

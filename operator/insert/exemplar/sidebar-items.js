@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["build_json2_column_schema","encode_json2_data_value","encode_json2_value","is_reserved_exemplar_tag"],"struct":["Exemplar","ExemplarBatch"]};
