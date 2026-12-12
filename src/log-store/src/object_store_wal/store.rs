@@ -51,16 +51,18 @@ use crate::error::{
 use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS, METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL, METRIC_OBJECT_STORE_WAL_CREATED_OBJECTS_TOTAL,
-    METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL, METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL,
-    METRIC_OBJECT_STORE_WAL_FAILING, METRIC_OBJECT_STORE_WAL_INDEXED_BYTES,
-    METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS, METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
+    METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT, METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL, METRIC_OBJECT_STORE_WAL_FAILING,
+    METRIC_OBJECT_STORE_WAL_INDEXED_BYTES, METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS,
+    METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
     METRIC_OBJECT_STORE_WAL_MISSING_HISTORY_ACCEPTED_TOTAL, METRIC_OBJECT_STORE_WAL_OBJECT_BYTES,
     METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES, METRIC_OBJECT_STORE_WAL_POISONED_TOTAL,
     METRIC_OBJECT_STORE_WAL_READ_SECONDS, METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_RECOVERY_SECONDS, METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL,
     METRIC_OBJECT_STORE_WAL_RELEASE_RECORDS_TOTAL, METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS,
-    METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL, METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS,
-    METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_SEALED_BATCHES, METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS, METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL,
+    METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES, init_object_store_wal_metrics,
 };
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
 use crate::object_store_wal::catalog::ObjectCatalog;
@@ -340,6 +342,7 @@ impl ObjectStoreLogStore {
                 reason: "max unpersisted age is zero",
             }
         );
+        init_object_store_wal_metrics();
         let recovery_started_at = Instant::now();
         let Recovered {
             mut catalog,
@@ -474,6 +477,7 @@ impl ObjectStoreLogStore {
             pending: Vec::new(),
             sealed: VecDeque::new(),
             creates: FuturesUnordered::new(),
+            published_queue: QueueGauges::default(),
             stalled: None,
             failing: None,
             durable_waiters: Vec::new(),
@@ -1724,6 +1728,8 @@ struct Actor {
     sealed: VecDeque<SealedBatch>,
     /// Creates in flight, including those of batches that already failed.
     creates: FuturesUnordered<BoxFuture<'static, CreateOutcome>>,
+    /// What the actor last added to the upload queue gauges.
+    published_queue: QueueGauges,
     /// The append held back while the sealed batches are full or, in the
     /// `enqueued` mode, the unpersisted backlog is at a threshold, and when
     /// it was held back. Later appends wait in their channel.
@@ -1874,7 +1880,20 @@ impl Actor {
             if self.finish_stop() {
                 return;
             }
+            self.publish_queue();
         }
+    }
+
+    fn publish_queue(&mut self) {
+        let unpersisted_bytes = match self.ack_mode {
+            AckMode::Durable => 0,
+            AckMode::Enqueued => self.unpersisted_bytes(),
+        };
+        self.published_queue.publish(QueueGauges {
+            creates_in_flight: self.creates.len() as i64,
+            sealed_batches: self.sealed.len() as i64,
+            unpersisted_bytes: unpersisted_bytes as i64,
+        });
     }
 
     fn handle_append(&mut self, entries: Vec<Entry>, response: AppendResponse) {
@@ -1972,13 +1991,7 @@ impl Actor {
     /// Returns true once the unpersisted backlog, the open batch and every
     /// sealed batch that is not durable, reaches the size or the age threshold.
     fn backlog_at_threshold(&self) -> bool {
-        let bytes = self.open_batch.estimated_bytes()
-            + self
-                .sealed
-                .iter()
-                .map(|batch| batch.bytes.len())
-                .sum::<usize>();
-        if bytes >= self.max_unpersisted_bytes {
+        if self.unpersisted_bytes() >= self.max_unpersisted_bytes {
             return true;
         }
         let oldest = self
@@ -1987,6 +2000,15 @@ impl Actor {
             .map(|batch| batch.first_admitted_at)
             .or_else(|| self.open_batch.first_admitted_at());
         oldest.is_some_and(|admitted_at| admitted_at.elapsed() >= self.max_unpersisted_age)
+    }
+
+    fn unpersisted_bytes(&self) -> usize {
+        self.open_batch.estimated_bytes()
+            + self
+                .sealed
+                .iter()
+                .map(|batch| batch.bytes.len())
+                .sum::<usize>()
     }
 
     /// Seals the open batch when no create is in flight, so that a stalled
@@ -3302,8 +3324,46 @@ impl Drop for Actor {
         if self.io_permission_unavailable {
             METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE.dec();
         }
+        self.published_queue.publish(QueueGauges::default());
         #[cfg(test)]
         LIVE_ACTORS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What one actor last added to the upload queue gauges. Several stores
+/// share the gauges, so each moves them by its own changes and gives its
+/// contribution back when its actor is dropped.
+#[derive(Default)]
+struct QueueGauges {
+    creates_in_flight: i64,
+    sealed_batches: i64,
+    unpersisted_bytes: i64,
+}
+
+impl QueueGauges {
+    fn publish(&mut self, current: QueueGauges) {
+        for (gauge, published, current) in [
+            (
+                &*METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT,
+                &mut self.creates_in_flight,
+                current.creates_in_flight,
+            ),
+            (
+                &*METRIC_OBJECT_STORE_WAL_SEALED_BATCHES,
+                &mut self.sealed_batches,
+                current.sealed_batches,
+            ),
+            (
+                &*METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES,
+                &mut self.unpersisted_bytes,
+                current.unpersisted_bytes,
+            ),
+        ] {
+            if current != *published {
+                gauge.add(current - *published);
+                *published = current;
+            }
+        }
     }
 }
 
@@ -3826,6 +3886,7 @@ mod tests {
 
     use super::*;
     use crate::error::{WalObjectConflictSnafu, WalObjectStoreSnafu};
+    use crate::metrics::METRIC_OBJECT_STORE_WAL_CREATE_SECONDS;
     use crate::object_store_wal::batch::{POSITION_LIMIT, entry_id};
     use crate::object_store_wal::format::{
         FOOTER_ENTRY_LEN, FixedTrailer, MIN_OBJECT_LEN, TRAILER_LEN, decode_footer, decode_object,
@@ -8114,6 +8175,351 @@ mod tests {
             }
         }
         assert_eq!(MAX_IN_FLIGHT_CREATES + 1, acknowledged);
+    }
+
+    /// The upload queue gauges: creates in flight, sealed batches and
+    /// unpersisted bytes.
+    fn queue_gauges() -> [i64; 3] {
+        [
+            METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT.get(),
+            METRIC_OBJECT_STORE_WAL_SEALED_BATCHES.get(),
+            METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES.get(),
+        ]
+    }
+
+    fn queue_since(base: [i64; 3]) -> [i64; 3] {
+        let current = queue_gauges();
+        [0, 1, 2].map(|index| current[index] - base[index])
+    }
+
+    async fn wait_for_queue(base: [i64; 3], expected: [i64; 3]) {
+        wait_until(|| queue_since(base) == expected).await;
+    }
+
+    async fn unpersisted_bytes(store: &ObjectStoreLogStore) -> i64 {
+        inspect_actor(store, |actor| actor.unpersisted_bytes() as i64).await
+    }
+
+    /// A writer whose close completes `delay` late, like a slow object store.
+    struct DelayedWriter {
+        inner: oio::Writer,
+        delay: Duration,
+    }
+
+    impl oio::Write for DelayedWriter {
+        async fn write(&mut self, buffer: mock::Buffer) -> mock::Result<()> {
+            oio::Write::write(&mut self.inner, buffer).await
+        }
+
+        async fn close(&mut self) -> mock::Result<mock::Metadata> {
+            tokio::time::sleep(self.delay).await;
+            oio::Write::close(&mut self.inner).await
+        }
+
+        async fn abort(&mut self) -> mock::Result<()> {
+            oio::Write::abort(&mut self.inner).await
+        }
+    }
+
+    /// A reader of an object that does not exist, answering `delay` late.
+    struct DelayedMissingReader(Duration);
+
+    impl oio::Read for DelayedMissingReader {
+        async fn open(
+            &self,
+            _range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            tokio::time::sleep(self.0).await;
+            Err(mock::Error::new(ErrorKind::NotFound, "no such object"))
+        }
+
+        async fn read(
+            &self,
+            _range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+            tokio::time::sleep(self.0).await;
+            Err(mock::Error::new(ErrorKind::NotFound, "no such object"))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_exports_its_metrics_while_idle() {
+        const COUNTERS: [&str; 5] = [
+            "greptime_logstore_object_store_wal_create_failures_total",
+            "greptime_logstore_object_store_wal_create_conflicts_total",
+            "greptime_logstore_object_store_wal_poisoned_total",
+            "greptime_logstore_object_store_wal_rejected_appends_total",
+            "greptime_logstore_object_store_wal_stalled_appends_total",
+        ];
+        fn counter(families: &[prometheus::proto::MetricFamily], name: &str) -> Option<f64> {
+            families
+                .iter()
+                .find(|family| family.name() == name)
+                .map(|family| family.get_metric()[0].get_counter().value())
+        }
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        // Counters keep what earlier tests in the same process counted.
+        let before = prometheus::gather();
+
+        // An open whose first listing fails stops before it creates, seals
+        // or recovers anything, and every metric is exported already.
+        let (failing, _) = RecordingIo::over(memory_store());
+        failing.fail_next_list.store(true, Ordering::Relaxed);
+        open_io(failing, &manual()).await.unwrap_err();
+        let abandoned = prometheus::gather();
+        for name in COUNTERS.into_iter().chain([
+            "greptime_logstore_object_store_wal_created_objects_total",
+            "greptime_logstore_object_store_wal_recovery_seconds",
+            "greptime_logstore_object_store_wal_recovered_objects_total",
+            "greptime_logstore_object_store_wal_append_ack_seconds",
+            "greptime_logstore_object_store_wal_create_seconds",
+            "greptime_logstore_object_store_wal_seal_to_durable_seconds",
+            "greptime_logstore_object_store_wal_object_bytes",
+            "greptime_logstore_object_store_wal_stalled_append_seconds",
+            "greptime_logstore_object_store_wal_indexed_bytes",
+            "greptime_logstore_object_store_wal_indexed_objects",
+            "greptime_logstore_object_store_wal_creates_in_flight",
+            "greptime_logstore_object_store_wal_sealed_batches",
+            "greptime_logstore_object_store_wal_unpersisted_bytes",
+            "greptime_logstore_object_store_wal_failing",
+        ]) {
+            assert!(
+                abandoned.iter().any(|family| family.name() == name),
+                "{name} is not exported"
+            );
+        }
+
+        let store = open(memory_store(), &manual()).await;
+        // The actor of a manual store handles nothing before the scrape, and
+        // the scrape comes before the test reads the metrics itself.
+        let families = prometheus::gather();
+        for name in [
+            "greptime_logstore_object_store_wal_creates_in_flight",
+            "greptime_logstore_object_store_wal_sealed_batches",
+            "greptime_logstore_object_store_wal_unpersisted_bytes",
+            "greptime_logstore_object_store_wal_failing",
+        ] {
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not exported"));
+            assert_eq!(0.0, family.get_metric()[0].get_gauge().value(), "{name}");
+        }
+        // A healthy open counts no failure, conflict, poison, rejection or stall.
+        for name in COUNTERS {
+            assert_eq!(
+                counter(&before, name).unwrap_or(0.0),
+                counter(&families, name).unwrap(),
+                "{name}"
+            );
+        }
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_times_each_issued_create_apart_from_its_wait() {
+        const HOLD: Duration = Duration::from_millis(300);
+        const DELAY: Duration = Duration::from_millis(100);
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        // Successful writes take DELAY. While the switch is on, the object
+        // store refuses writes at once, and the read that settles a refused
+        // write takes DELAY.
+        let refusing = Arc::new(AtomicBool::new(false));
+        let refuses = refusing.clone();
+        let refuses_reads = refusing.clone();
+        let mock = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| -> oio::Writer {
+                if refuses.load(Ordering::SeqCst) {
+                    Box::new(RefusedWriter(ErrorKind::Unexpected))
+                } else {
+                    Box::new(DelayedWriter {
+                        inner,
+                        delay: DELAY,
+                    })
+                }
+            }))
+            .reader_factory(Arc::new(move |_, _, inner| -> oio::Reader {
+                if refuses_reads.load(Ordering::SeqCst) {
+                    Box::new(DelayedMissingReader(DELAY))
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let base = queue_gauges();
+        let timed = || METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_count();
+        let before_open = timed();
+        let store = open(memory_store().layer(mock), &eager()).await;
+        // The open creates its epoch start object, timed once.
+        let count = timed();
+        assert_eq!(before_open + 1, count);
+        let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum();
+        let durable = METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS.get_sample_sum();
+
+        // Every slot holds a create parked before it is issued, and one more
+        // batch waits for a slot.
+        store.hold_creates();
+        let batches = MAX_IN_FLIGHT_CREATES + 1;
+        let appends = spawn_appends(&store, region(1), batches).await;
+        timeout(WAIT, store.wait_for_parked_creates(MAX_IN_FLIGHT_CREATES))
+            .await
+            .unwrap()
+            .unwrap();
+        let slots = MAX_IN_FLIGHT_CREATES as i64;
+        wait_for_queue(base, [slots, slots + 1, 0]).await;
+        tokio::time::sleep(HOLD).await;
+        store.release_creates();
+        for append in appends {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap();
+        }
+
+        // Each create is timed once. Every batch waited at least HOLD before
+        // its create was issued, and the last one also waited for a create
+        // to free a slot; only seal-to-durable includes those waits.
+        assert_eq!(count + batches as u64, timed());
+        let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum() - creates;
+        let durable = METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS.get_sample_sum() - durable;
+        assert!(
+            creates >= batches as f64 * DELAY.as_secs_f64() - 0.001,
+            "{creates}"
+        );
+        let waits = batches as f64 * HOLD.as_secs_f64() + DELAY.as_secs_f64();
+        assert!(durable - creates >= waits - 0.001, "{durable} {creates}");
+
+        // A create the object store refuses is timed once, its settling read
+        // included.
+        let creates = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum();
+        refusing.store(true, Ordering::SeqCst);
+        append(&store, region(1), "refused").await.unwrap_err();
+        assert_eq!(count + batches as u64 + 1, timed());
+        let refused = METRIC_OBJECT_STORE_WAL_CREATE_SECONDS.get_sample_sum() - creates;
+        assert!(refused >= DELAY.as_secs_f64() - 0.001, "{refused}");
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_queue_gauges_follow_the_pipeline() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let base = queue_gauges();
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &eager()).await;
+        let region_id = region(1);
+        let slots = MAX_IN_FLIGHT_CREATES as i64;
+
+        // Every slot holds a parked create and two more batches wait for one.
+        // The `durable` mode has no unpersisted backlog.
+        let appends = spawn_appends(&store, region_id, MAX_IN_FLIGHT_CREATES + 2).await;
+        let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
+        wait_for_queue(base, [slots, slots + 2, 0]).await;
+
+        // Object 2 is durable, which frees its slot for the next batch, but it
+        // is not indexed ahead of object 1.
+        let first = MAX_IN_FLIGHT_CREATES as u64 + 1;
+        releases.remove(&2).unwrap().send(true).unwrap();
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(first, object_seq);
+        releases.insert(object_seq, release);
+        wait_for_queue(base, [slots, slots + 2, 0]).await;
+
+        // Every object but object 1 becomes durable, the last batch taking a
+        // freed slot. Only object 1 holds a slot, and every batch still waits
+        // for it to be indexed.
+        let oldest = releases.remove(&1).unwrap();
+        for release in releases.into_values() {
+            release.send(true).unwrap();
+        }
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(first + 1, object_seq);
+        release.send(true).unwrap();
+        wait_for_queue(base, [1, slots + 2, 0]).await;
+
+        oldest.send(true).unwrap();
+        for append in appends {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap();
+        }
+        wait_for_queue(base, [0, 0, 0]).await;
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_enqueued_unpersisted_bytes_follow_the_backlog() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let base = queue_gauges();
+        let store = open(memory_store(), &enqueued(manual())).await;
+        let region_id = region(1);
+
+        // The acknowledged entry waits in the open batch.
+        let first = entry(&store, region_id, "a1");
+        let first_bytes = first.estimated_size() as i64;
+        store.append_batch(vec![first]).await.unwrap();
+        wait_for_queue(base, [0, 0, first_bytes]).await;
+
+        // The create of its sealed batch fails and is repeated after a delay,
+        // holding its slot meanwhile, while the next entry waits in the open
+        // batch.
+        let failures = METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get();
+        store.fail_creates();
+        let seal = {
+            let store = store.clone();
+            tokio::spawn(async move { store.seal_open_batch().await })
+        };
+        wait_until(|| METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get() >= failures + 2).await;
+        let second = entry(&store, region_id, "a2");
+        let second_bytes = second.estimated_size() as i64;
+        store.append_batch(vec![second]).await.unwrap();
+        // The actor published the state after the append before it handles
+        // the next command.
+        inspect_actor(&store, |_| ()).await;
+        let backlog = queue_since(base);
+        store.allow_creates();
+        timeout(WAIT, seal).await.unwrap().unwrap().unwrap();
+        let sealed_bytes = store.io.get(1).await.unwrap().len() as i64;
+        assert_eq!([1, 1, sealed_bytes + second_bytes], backlog);
+
+        // Once both are persisted the backlog is empty.
+        store.seal_open_batch().await.unwrap();
+        wait_for_queue(base, [0, 0, 0]).await;
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_queue_gauges_are_given_back_on_drop() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let initial = queue_gauges();
+        // Another store keeps a batch parked throughout, so the dropped store
+        // has to move the gauges by its own contribution.
+        let (other, _, mut other_parked) =
+            open_parking_creates(memory_store(), &enqueued(eager())).await;
+        append(&other, region(1), "other").await.unwrap();
+        let other_release = next_parked_operation(&mut other_parked).await.1;
+        let other_backlog = unpersisted_bytes(&other).await;
+        wait_for_queue(initial, [1, 1, other_backlog]).await;
+
+        // Two batches are sealed, each with its create parked.
+        let base = queue_gauges();
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &enqueued(eager())).await;
+        append(&store, region(1), "a1").await.unwrap();
+        append(&store, region(1), "a2").await.unwrap();
+        let _releases = parked_operations(&mut parked, 2).await;
+        let backlog = unpersisted_bytes(&store).await;
+        assert!(backlog > 0);
+        wait_for_queue(base, [2, 2, backlog]).await;
+
+        // Its actor exits with the creates still parked and gives the
+        // contribution back.
+        drop(store);
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(base, queue_gauges());
+
+        other_release.send(true).unwrap();
+        other.stop().await.unwrap();
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(initial, queue_gauges());
     }
 
     /// Starts `stop` and waits until it has set the stopped flag.

@@ -2342,6 +2342,143 @@ groups:
                 type: prometheus
                 uid: ${metrics}
               legendFormat: '{{pod}}-{{logstore}}'
+    - title: Object Store WAL
+      panels:
+        - title: Append Ack Latency
+          type: timeseries
+          description: P99 and P50 of how long an append waits for its acknowledgement in the durable mode, the write latency callers see. Appends in the enqueued mode are acknowledged on admission and not sampled.
+          unit: s
+          queries:
+            - expr: histogram_quantile(0.99, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_append_ack_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-p99'
+            - expr: histogram_quantile(0.5, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_append_ack_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-p50'
+        - title: Create and Seal-to-Durable P99
+          type: timeseries
+          description: P99 of one object create at the object store, client retries included, and of seal to durable, which adds the wait for an upload slot and any repeated attempts. Create also counts failed attempts and the create at open, while seal to durable counts only batches that became durable, so a wide gap is a reason to check the Upload Queue and Create Failures panels, not a measure of the slot wait.
+          unit: s
+          queries:
+            - expr: histogram_quantile(0.99, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_create_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-create-p99'
+            - expr: histogram_quantile(0.99, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_seal_to_durable_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-seal-to-durable-p99'
+        - title: Upload Queue
+          type: timeseries
+          description: Creates holding an upload slot and sealed batches not indexed yet, with the unpersisted bytes of the enqueued mode on the right axis. Appends stall when a store nears its limit of sealed batches, or when its unpersisted backlog reaches max_unpersisted_bytes or max_unpersisted_age.
+          unit: short
+          queries:
+            - expr: sum by(instance, pod) (greptime_logstore_object_store_wal_creates_in_flight)
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-creates-in-flight'
+            - expr: sum by(instance, pod) (greptime_logstore_object_store_wal_sealed_batches)
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-sealed-batches'
+            - expr: sum by(instance, pod) (greptime_logstore_object_store_wal_unpersisted_bytes)
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-unpersisted-bytes'
+        - title: Object Rate and Throughput
+          type: timeseries
+          description: Objects created per second, with the bytes of the objects sealed per second on the right axis.
+          unit: ops
+          queries:
+            - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_created_objects_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-objects'
+            - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_object_bytes_sum[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-bytes'
+        - title: Object Size P50
+          type: timeseries
+          description: Median size of the objects sealed. Small objects at a low write rate usually mean batches are sealed by the flush interval.
+          unit: bytes
+          queries:
+            - expr: histogram_quantile(0.5, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_object_bytes_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-p50'
+        - title: Stalled Appends
+          type: timeseries
+          description: Appends held back per second by admission backpressure, with the p99 of how long they were held back on the right axis.
+          unit: ops
+          queries:
+            - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_stalled_appends_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-stalled'
+            - expr: histogram_quantile(0.99, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_stalled_append_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-held-back-p99'
+        - title: Create Failures and Rejections
+          type: timeseries
+          description: Creates that failed or found an object with different content, stores poisoned, and appends, releases and hand-offs rejected while the object store refuses the backlog. The right axis counts stores whose backlog the object store refuses with an error that needs intervention.
+          unit: ops
+          queries:
+            - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_create_failures_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-create-failures'
+            - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_create_conflicts_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-create-conflicts'
+            - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_poisoned_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-poisoned'
+            - expr: sum by(instance, pod) (rate(greptime_logstore_object_store_wal_rejected_appends_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-rejected'
+            - expr: sum by(instance, pod) (greptime_logstore_object_store_wal_failing)
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-failing-stores'
+        - title: WAL Size
+          type: timeseries
+          description: Bytes of the indexed WAL objects, with their number on the right axis. It grows with writes and shrinks as obsolete objects are deleted.
+          unit: bytes
+          queries:
+            - expr: sum by(instance, pod) (greptime_logstore_object_store_wal_indexed_bytes)
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-indexed-bytes'
+            - expr: sum by(instance, pod) (greptime_logstore_object_store_wal_indexed_objects)
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]-indexed-objects'
     - title: Flownode
       panels:
         - title: Flow Ingest / Output Rate
