@@ -1195,9 +1195,8 @@ impl RowWriter {
     }
 
     fn finish(&mut self) -> HashMap<Column, String> {
-        let Some(current) = self.current.take() else {
-            return HashMap::new();
-        };
+        // A row whose tags are all NULL never fills `current`, but it is still a series.
+        let current = self.current.take().unwrap_or_else(|| self.template.clone());
         current
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
@@ -1215,15 +1214,13 @@ impl RowWriter {
             for (j, array) in record_batch.columns().iter().enumerate() {
                 let column = schema.column_name_by_index(j).into();
 
+                // Prometheus has no NULL label value: an absent tag is an absent label.
                 if array.is_null(i) {
-                    self.insert(column, "Null");
                     continue;
                 }
 
                 match array.data_type() {
-                    DataType::Null => {
-                        self.insert(column, "Null");
-                    }
+                    DataType::Null => {}
                     DataType::Boolean => {
                         let array = array.as_boolean();
                         let v = array.value(i);
@@ -2670,6 +2667,20 @@ pub async fn series_query(
             .await
         );
     }
+    // The range query returns a row per step for each series, and several `match[]` can select
+    // the same series. Prometheus lists each series once; sorting by labels keeps the order stable.
+    let mut unique_series = series
+        .into_iter()
+        .map(|labels| {
+            let mut labels = labels.into_iter().collect::<Vec<_>>();
+            labels.sort_unstable();
+            labels
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    unique_series.sort_unstable();
+    let series = unique_series.into_iter().map(HashMap::from_iter).collect();
     let merge_map = merge_map
         .into_iter()
         .map(|(k, v)| (k, Value::from(v)))
@@ -2754,6 +2765,8 @@ mod tests {
         ordered_outputs: Mutex<Vec<bool>>,
         /// Whether each executed query asked the rollup cache to stay out of it.
         nocache: Mutex<Vec<bool>>,
+        /// `host` values every executed query returns, one row each; `None` is a NULL tag.
+        series_hosts: Vec<Option<&'static str>>,
     }
 
     #[async_trait::async_trait]
@@ -2795,7 +2808,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(query.query().query.clone());
-            Ok(Output::new_with_record_batches(RecordBatches::empty()))
+            if self.series_hosts.is_empty() {
+                return Ok(Output::new_with_record_batches(RecordBatches::empty()));
+            }
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "host",
+                ConcreteDataType::string_datatype(),
+                true,
+            )]));
+            let batch = RecordBatch::new(
+                schema.clone(),
+                vec![Arc::new(StringVector::from(self.series_hosts.clone())) as _],
+            )
+            .context(CollectRecordbatchSnafu)?;
+            Ok(Output::new_with_record_batches(
+                RecordBatches::try_new(schema, vec![batch]).context(CollectRecordbatchSnafu)?,
+            ))
         }
 
         async fn check_query_permission(&self, _: &[PromQuery], _: &QueryContextRef) -> Result<()> {
@@ -2973,6 +3001,7 @@ mod tests {
                     queries: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
                     nocache: Mutex::new(Vec::new()),
+                    series_hosts: Vec::new(),
                 });
                 let app = axum::Router::new()
                     .route(
@@ -3058,6 +3087,7 @@ mod tests {
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
+                series_hosts: Vec::new(),
             });
             let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
             if !explicit {
@@ -3094,6 +3124,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let state: PrometheusHandlerRef = handler.clone();
 
@@ -3149,6 +3180,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let state: PrometheusHandlerRef = handler.clone();
         instant_query(
@@ -3207,6 +3239,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let response = range_query(
             None,
@@ -3248,6 +3281,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let query_ctx = QueryContext::with("promql_timer_test", "parse_error");
         let db = query_ctx.get_db_string();
@@ -3301,6 +3335,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -3454,6 +3489,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -3597,6 +3633,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let state: PrometheusHandlerRef = handler.clone();
         let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -3642,6 +3679,76 @@ mod tests {
             .collect_vec();
         targets.sort_unstable();
         assert_eq!(vec!["cpu_system", "cpu_user"], targets);
+    }
+
+    #[tokio::test]
+    async fn test_series_query_lists_each_series_once() {
+        let table_info = prometheus_metric_table_info(1025, "http_requests_total");
+        let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            catalog_manager: MemoryCatalogManager::new_with_table(EmptyTable::from_table_info(
+                &table_info,
+            )),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+            // One row per evaluation step: `b` at one step, `a` at three. A NULL `host` and the
+            // string `"Null"` are different series.
+            series_hosts: vec![
+                Some("a"),
+                Some("b"),
+                Some("a"),
+                Some("a"),
+                None,
+                Some("Null"),
+            ],
+        });
+        let response = series_query(
+            None,
+            State(handler),
+            Query(SeriesQuery {
+                matches: Matches(vec![
+                    "http_requests_total".to_string(),
+                    r#"http_requests_total{host=~"a|b"}"#.to_string(),
+                ]),
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            Form(SeriesQuery::default()),
+        )
+        .await;
+
+        assert!(
+            response.status_code.is_none(),
+            "status={:?}, error={:?}",
+            response.status_code,
+            response.error
+        );
+        let PrometheusResponse::Series(series) = response.data else {
+            panic!("expected series response");
+        };
+        let series_of = |host: &str| {
+            HashMap::from([
+                (Column::from("__name__"), "http_requests_total".to_string()),
+                (Column::from("host"), host.to_string()),
+            ])
+        };
+        assert_eq!(
+            series,
+            vec![
+                HashMap::from([(Column::from("__name__"), "http_requests_total".to_string())]),
+                series_of("Null"),
+                series_of("a"),
+                series_of("b"),
+            ]
+        );
     }
 
     #[test]
@@ -4318,6 +4425,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         let response = labels_query(
@@ -4686,6 +4794,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_record_batches_to_series_omits_null_tags() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("job", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("az", ConcreteDataType::string_datatype(), true),
+        ]));
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![
+                Arc::new(StringVector::from(vec![Some("late"), None])) as _,
+                Arc::new(StringVector::from(vec![None::<&str>, None])) as _,
+            ],
+        )
+        .unwrap();
+        let batches = RecordBatches::try_new(schema, vec![batch]).unwrap();
+        let tag_columns = HashSet::from(["job".to_string(), "az".to_string()]);
+        let mut series = Vec::new();
+
+        record_batches_to_series(batches, &mut series, "series_api", &tag_columns).unwrap();
+
+        assert_eq!(
+            series,
+            vec![
+                HashMap::from([
+                    (Column::from("__name__"), "series_api".to_string()),
+                    (Column::from("job"), "late".to_string()),
+                ]),
+                HashMap::from([(Column::from("__name__"), "series_api".to_string())]),
+            ]
+        );
+    }
+
     fn prometheus_metric_table_info(table_id: u32, name: &str) -> TableInfo {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new(
@@ -4838,6 +4978,7 @@ mod tests {
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
+                series_hosts: Vec::new(),
             })),
             Query(MetadataQuery::default()),
             Extension(query_ctx.clone()),
@@ -4855,6 +4996,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let response = metadata_query(
             None,
