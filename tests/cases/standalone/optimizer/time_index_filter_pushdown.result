@@ -286,18 +286,22 @@ WHERE
 |_|_|_UnorderedScan: REDACTED, "dyn_filters": ["DynamicFilter [ greptime_timestamp@0 IS NULL OR greptime_timestamp@0 > REDACTED ]"]
 |_|_|_|
 | 1_| 1_|_FilterExec: DynamicFilter [ REDACTED ] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SortPreservingMergeExec: [greptime_timestamp@0 DESC], fetch=1 REDACTED
 |_|_|_UnorderedScan: REDACTED, "dyn_filters": ["DynamicFilter [ greptime_timestamp@0 IS NULL OR greptime_timestamp@0 > REDACTED ]"]
 |_|_|_|
 | 1_| 2_|_FilterExec: DynamicFilter [ REDACTED ] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SortPreservingMergeExec: [greptime_timestamp@0 DESC], fetch=1 REDACTED
 |_|_|_UnorderedScan: REDACTED, "dyn_filters": ["DynamicFilter [ greptime_timestamp@0 IS NULL OR greptime_timestamp@0 > REDACTED ]"]
 |_|_|_|
 | 1_| 3_|_FilterExec: DynamicFilter [ REDACTED ] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SortPreservingMergeExec: [greptime_timestamp@0 DESC], fetch=1 REDACTED
 |_|_|_UnorderedScan: REDACTED, "dyn_filters": ["DynamicFilter [ greptime_timestamp@0 IS NULL OR greptime_timestamp@0 > REDACTED ]"]
 |_|_|_|
 | 1_| 4_|_FilterExec: DynamicFilter [ REDACTED ] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SortPreservingMergeExec: [greptime_timestamp@0 DESC], fetch=1 REDACTED
 |_|_|_UnorderedScan: REDACTED, "dyn_filters": ["DynamicFilter [ greptime_timestamp@0 IS NULL OR greptime_timestamp@0 > REDACTED ]"]
 |_|_|_|

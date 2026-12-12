@@ -92,6 +92,15 @@ impl SstVersion {
             let file = file.into();
             indexes
                 .entry(file.file_id)
+                .and_modify(|current| {
+                    if current.file_id() != file.file_id() {
+                        // Reimport can move the UUID to another physical owner. Existing
+                        // readers keep their old handle and its lifetime.
+                        *current = FileHandle::new(file.clone(), purger.clone());
+                    } else if current.meta_ref() != file.as_ref() {
+                        *current = current.with_updated_index(file.clone());
+                    }
+                })
                 .or_insert_with(|| FileHandle::new(file, purger.clone()));
         }
     }
@@ -275,17 +284,7 @@ impl LevelMeta {
     pub fn get_expired_files(&self, now: &Timestamp, ttl: &TimeToLive) -> Vec<FileHandle> {
         self.files
             .values()
-            .filter(|v| {
-                let (_, end) = v.time_range();
-
-                match ttl.is_expired(&end, now) {
-                    Ok(expired) => expired,
-                    Err(e) => {
-                        common_telemetry::error!(e; "Failed to calculate region TTL expire time");
-                        false
-                    }
-                }
-            })
+            .filter(|file| file.is_expired(now, ttl))
             .cloned()
             .collect()
     }

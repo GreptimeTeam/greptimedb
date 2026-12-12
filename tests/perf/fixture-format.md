@@ -58,6 +58,25 @@ warmup = 0
 iterations = 1
 ```
 
+A table can override the volume of the shared layout with its own `sst_count`
+and `rows_per_sst`; the remaining layout fields stay shared. This keeps mixed
+cases, such as a join of a large fact table with a small dimension table, in one
+deterministic layout:
+
+```toml
+[[scenario.tables]]
+database = "public"
+name = "fact"
+sst_count = 32
+rows_per_sst = 8192
+
+[[scenario.tables]]
+database = "public"
+name = "dim"
+sst_count = 1
+rows_per_sst = 16
+```
+
 ### Query kinds
 
 `kind = "prom_http"` runs a Prometheus range query by POSTing form fields to
@@ -94,6 +113,62 @@ SST format is written, each completed generated batch is physically sorted by
 encoded primary key ascending, timestamp ascending, and sequence descending, as
 required by the Mito Parquet writer; sorting preserves every generated column and
 row, including deterministic-wave values.
+
+A query can list `candidate_session_sql` statements that the candidate target
+sends before the query itself, and `base_session_sql` for the base target, for
+example:
+
+```toml
+[[scenario.queries]]
+name = "join_dist_broadcast"
+kind = "sql"
+query = "SELECT f.host, avg(f.value) FROM fact f JOIN dim d ON f.host = d.host GROUP BY f.host"
+candidate_session_sql = ["SET experimental_dist_join = true"]
+base_session_sql = ["SET experimental_dist_join = true"]
+```
+
+Every `/v1/sql` request is answered in its own session context, so a session
+setting only affects the statements of the request that carries it: the runner
+sends the statements and the query as one multi-statement SQL string for the
+validation, warmup, and measurement requests of that query. Only the configured
+target runs each prefix, so a target that does not run the statements measures
+the same query with the default behavior. A `/v1/sql` request that runs a `SET`
+the session does not know answers `NotSupported` instead of ignoring it, so a
+target that runs such a prefix has to support the setting; when a case only needs
+the mechanism, use a setting both builds accept, such as `SET time_zone = 'UTC'`.
+The runner rejects a `require_native` or `prom_http` query that lists session
+statements, because neither request can carry them: the first is answered in the
+default multi-statement format without its hints, the second ignores them.
+
+A query can also require plan nodes of its own untimed plan:
+
+```toml
+candidate_require_plan_contains = ["MaterializeExec"]
+```
+
+Before the first timed sample of the query on the candidate, the runner explains
+the query with the candidate's session statements in the same request
+(`EXPLAIN ANALYZE <query>`) and reads the stage-0 plan text, the plan the frontend
+runs. A plan that names no listed node fails the candidate with a
+`validation_errors` entry and no benchmark measurement for the query. A name only
+matches as the first word of a plan line, so a filter or label value that spells it
+does not count. Only the candidate is asserted: the base usually receives no
+opt-in and is expected to run the un-rewritten plan. A plan requirement on a
+`prom_http` query, or together with `require_native`, is a configuration error.
+
+For a statistics-dependent rewrite, the direct-SST scenario may also set:
+
+```toml
+[scenario]
+kind = "direct_readable_sst"
+require_region_statistics = true
+```
+
+`require_region_statistics` defaults to `false`. When it is set, both direct-SST
+targets wait once, before any timed samples, for every case table's leader reports
+with a non-zero SST size in `information_schema.region_statistics`. The whole wait
+is bounded (60s, polled once per second) and a timeout or a failed request aborts
+all measurements on that target. Cases without the flag do not wait.
 
 `[scenario]` is required. Other scenario variants are intentionally unsupported
 for now, but `scenario.kind` leaves room for future `write_then_query` and

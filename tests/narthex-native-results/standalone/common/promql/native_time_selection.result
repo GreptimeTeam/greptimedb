@@ -1,0 +1,667 @@
+-- A copy of tests/cases/standalone/common/promql/native_time_selection.sql that differs
+-- only in the `-- SQLNESS REPLACE` lines before each `TQL ANALYZE VERBOSE`. The native
+-- route reports, per plan node, how long the node computed and how much memory it
+-- reserved, and both change from run to run; the mainline plan carries neither. Keep
+-- this file in step with the mainline one.
+-- Regression coverage for instant and range selection on native microsecond and
+-- nanosecond time indexes.
+CREATE TABLE native_time_us (
+    ts TIMESTAMP(6) TIME INDEX,
+    series STRING PRIMARY KEY,
+    val DOUBLE,
+);
+
+Affected Rows: 0
+
+INSERT INTO native_time_us VALUES
+    (1000001, 'future', 101),
+    (1000000, 'exact', 201),
+    (1000001, 'exact', 202),
+    (-299000000, 'lowerbound', 301),
+    (-298999999, 'lowerplus', 302),
+    (1000000, 'positive_lowerbound', 701),
+    (1000001, 'positive_lowerplus', 702),
+    (1000001, 'multi', 401),
+    (-1000000, 'offset', 501),
+    (0, 'offset', 502),
+    (1000000, 'offset', 503),
+    (999999, 'past', 602),
+    (999001, 'past', 601),
+    (0, 'window', 1),
+    (1, 'window', 2),
+    (2, 'window', 5),
+    (1000000, 'window', 3),
+    (1000001, 'window', 4);
+
+Affected Rows: 18
+
+-- The native projection and exact 1ms-lookback bounds must reach the scan;
+-- the 1s+tick row must not displace 201.
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (RepartitionExec:.*) RepartitionExec: REDACTED
+-- SQLNESS REPLACE native_time_us.__table_id\s*=\s*UInt32\(\d+\) native_time_us.__table_id=UInt32(REDACTED)
+TQL EXPLAIN (1, 1, '1s', '1ms') native_time_us{series="exact"};
+
++---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                         |
++---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | FusedSeries                                                                                                                                                  |
+|               | native_tree=[                                                                                                                                                |
+|               | Instant: lookback 1ms offset 0 on grid 1000/1000x1 stored rows                                                                                               |
+|               |   Input: raw samples source=0, contiguous                                                                                                                    |
+|               | ]                                                                                                                                                            |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                            |
+|               | RawSeriesSource: metric=native_time_us, tags=[series], fields=[val]                                                                                          |
+|               |   TableScan: native_time_us, partial_filters=[series = Utf8("exact"), ts > TimestampMicrosecond(999000, None) AND ts <= TimestampMicrosecond(1000000, None)] |
+|               | ]]                                                                                                                                                           |
+| physical_plan | FusedSeriesExec                                                                                                                                              |
+|               | native_tree=[                                                                                                                                                |
+|               | Instant: lookback 1ms offset 0 on grid 1000/1000x1 stored rows                                                                                               |
+|               |   Input: raw samples source=0, contiguous                                                                                                                    |
+|               | ]                                                                                                                                                            |
+|               |   SeriesRepartitionExec: REDACTED
+|               |     MergeScanExec: REDACTED
+|               |                                                                                                                                                              |
++---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- The actual memtable scan must use LastRow { after_merge: true } with native
+-- 1ms-lookback bounds; it must select exact 1s rather than the future tick.
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE (flat_format.*) REDACTED
+-- SQLNESS REPLACE (elapsed_compute.*) REDACTED
+-- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
+-- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
+TQL ANALYZE VERBOSE (1, 1, '1s', '1ms') native_time_us{series="exact"};
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_FusedSeriesExec metrics=[]_|
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 1ms offset 0 on grid 1000/1000x1 stored rows, metrics=[input_batches: 1, output_batches: 1, input_samples: 1, evaluated_grid_points: 1, output_values: 1, completed_series: 1, \1: <normalized>, \1: <normalized>]_|
+|_|_|_Input: raw samples source=0, contiguous, metrics=[input_batches: 1, output_batches: 1, input_samples: 1, output_values: 1, completed_series: 1, \1: <normalized>, \1: <normalized>]_|
+|_|_|_]_|
+|_|_|_SeriesRepartitionExec metrics=[]_|
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec metrics=[]_|
+|_|_|_RawSeriesSourceExec metrics=[]_|
+|_|_|_CooperativeExec metrics=[]_|
+|_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 metrics=[output_rows: 1, REDACTED
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- The same-series future tick is in the memtable, while exact 1s remains selected.
+TQL EVAL (1, 1, '1s', '1ms') native_time_us{series="exact"};
+
++---------------------+--------------------------------+--------+----------------+
+| ts                  | native_time_us{series="exact"} | series | __name__       |
++---------------------+--------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 201.0                          | exact  | native_time_us |
++---------------------+--------------------------------+--------+----------------+
+
+-- Future-only selection is empty before flushing, exercising the memtable path.
+TQL EVAL (1, 1, '1s', '300s') native_time_us{series="future"};
+
++----+---------------------------------+--------+----------+
+| ts | native_time_us{series="future"} | series | __name__ |
++----+---------------------------------+--------+----------+
++----+---------------------------------+--------+----------+
+
+ADMIN FLUSH_TABLE('native_time_us');
+
++-------------------------------------+
+| ADMIN FLUSH_TABLE('native_time_us') |
++-------------------------------------+
+| 0                                   |
++-------------------------------------+
+
+-- The exact native sample remains selected from the flushed SST.
+TQL EVAL (1, 1, '1s', '1ms') native_time_us{series="exact"};
+
++---------------------+--------------------------------+--------+----------------+
+| ts                  | native_time_us{series="exact"} | series | __name__       |
++---------------------+--------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 201.0                          | exact  | native_time_us |
++---------------------+--------------------------------+--------+----------------+
+
+TQL EVAL (1, 1, '1s', '300s') timestamp(native_time_us{series="future"});
+
++----+--------------------------------------------+--------+----------+
+| ts | timestamp(native_time_us{series="future"}) | series | __name__ |
++----+--------------------------------------------+--------+----------+
++----+--------------------------------------------+--------+----------+
+
+TQL EVAL (1, 1, '1s', '300s') timestamp(native_time_us{series="exact"});
+
++---------------------+-------------------------------------------+--------+----------+
+| ts                  | timestamp(native_time_us{series="exact"}) | series | __name__ |
++---------------------+-------------------------------------------+--------+----------+
+| 1970-01-01T00:00:01 | 1.0                                       | exact  |          |
++---------------------+-------------------------------------------+--------+----------+
+
+-- Instant lookback bounds are exclusive: these return only 302 and 702.
+TQL EVAL (1, 1, '1s', '300s') native_time_us{series=~"lower.*"};
+
++---------------------+-----------------------------------+-----------+----------------+
+| ts                  | native_time_us{series=~"lower.*"} | series    | __name__       |
++---------------------+-----------------------------------+-----------+----------------+
+| 1970-01-01T00:00:01 | 302.0                             | lowerplus | native_time_us |
++---------------------+-----------------------------------+-----------+----------------+
+
+TQL EVAL (301, 301, '1s', '300s') native_time_us{series=~"positive_lower.*"};
+
++---------------------+--------------------------------------------+--------------------+----------------+
+| ts                  | native_time_us{series=~"positive_lower.*"} | series             | __name__       |
++---------------------+--------------------------------------------+--------------------+----------------+
+| 1970-01-01T00:05:01 | 702.0                                      | positive_lowerplus | native_time_us |
++---------------------+--------------------------------------------+--------------------+----------------+
+
+-- The sub-millisecond point belongs only to the 2s evaluation step.
+-- SQLNESS SORT_RESULT 3 1
+TQL EVAL (1, 2, '1s', '300s') native_time_us{series="multi"};
+
++---------------------+--------------------------------+--------+----------------+
+| ts                  | native_time_us{series="multi"} | series | __name__       |
++---------------------+--------------------------------+--------+----------------+
+| 1970-01-01T00:00:02 | 401.0                          | multi  | native_time_us |
++---------------------+--------------------------------+--------+----------------+
+
+-- The latest native timestamp below 1s is retained even when inserts are unordered.
+TQL EVAL (1, 1, '1s', '300s') native_time_us{series="past"};
+
++---------------------+-------------------------------+--------+----------------+
+| ts                  | native_time_us{series="past"} | series | __name__       |
++---------------------+-------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 602.0                         | past   | native_time_us |
++---------------------+-------------------------------+--------+----------------+
+
+-- Offsets select native timestamps, including stored negative time.
+TQL EVAL (0, 0, '1s', '300s') native_time_us{series="offset"};
+
++---------------------+---------------------------------+--------+----------------+
+| ts                  | native_time_us{series="offset"} | series | __name__       |
++---------------------+---------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 502.0                           | offset | native_time_us |
++---------------------+---------------------------------+--------+----------------+
+
+TQL EVAL (0, 0, '1s', '300s') native_time_us{series="offset"} offset 1s;
+
++---------------------+-------------------------------------------+--------+----------------+
+| ts                  | native_time_us{series="offset"} offset 1s | series | __name__       |
++---------------------+-------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 501.0                                     | offset | native_time_us |
++---------------------+-------------------------------------------+--------+----------------+
+
+TQL EVAL (0, 0, '1s', '300s') native_time_us{series="offset"} offset -1s;
+
++---------------------+--------------------------------------------+--------+----------------+
+| ts                  | native_time_us{series="offset"} offset -1s | series | __name__       |
++---------------------+--------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 503.0                                      | offset | native_time_us |
++---------------------+--------------------------------------------+--------+----------------+
+
+-- [1s] at 1s excludes 0 and 1s+tick, retaining 0+tick, 0+2ticks, and 1s.
+TQL EVAL (1, 1, '1s', '300s') count_over_time(native_time_us{series="window"}[1s]);
+
++---------------------+------------------------------------------------------+--------+----------+
+| ts                  | count_over_time(native_time_us{series="window"}[1s]) | series | __name__ |
++---------------------+------------------------------------------------------+--------+----------+
+| 1970-01-01T00:00:01 | 3.0                                                  | window |          |
++---------------------+------------------------------------------------------+--------+----------+
+
+TQL EVAL (1, 1, '1s', '300s') sum_over_time(native_time_us{series="window"}[1s]);
+
++---------------------+----------------------------------------------------+--------+----------+
+| ts                  | sum_over_time(native_time_us{series="window"}[1s]) | series | __name__ |
++---------------------+----------------------------------------------------+--------+----------+
+| 1970-01-01T00:00:01 | 10.0                                               | window |          |
++---------------------+----------------------------------------------------+--------+----------+
+
+TQL EVAL (1, 1, '1s', '300s') last_over_time(native_time_us{series="window"}[1s]);
+
++---------------------+-----------------------------------------------------+--------+----------------+
+| ts                  | last_over_time(native_time_us{series="window"}[1s]) | series | __name__       |
++---------------------+-----------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 3.0                                                 | window | native_time_us |
++---------------------+-----------------------------------------------------+--------+----------------+
+
+-- The inner selector consumes native time; the subquery consumes ms evaluations.
+TQL EVAL (1, 1, '1s') last_over_time((native_time_us{series="exact"})[1s:1s]);
+
++---------------------+---------------------------------------------------------+--------+----------------+
+| ts                  | last_over_time((native_time_us{series="exact"})[1s:1s]) | series | __name__       |
++---------------------+---------------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 201.0                                                   | exact  | native_time_us |
++---------------------+---------------------------------------------------------+--------+----------------+
+
+-- Inner offsets are applied once when evaluating the subquery selector.
+TQL EVAL (0, 0, '1s') last_over_time((native_time_us{series="offset"} offset 1s)[1s:1s]);
+
++---------------------+--------------------------------------------------------------------+--------+----------------+
+| ts                  | last_over_time((native_time_us{series="offset"} offset 1s)[1s:1s]) | series | __name__       |
++---------------------+--------------------------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 501.0                                                              | offset | native_time_us |
++---------------------+--------------------------------------------------------------------+--------+----------------+
+
+TQL EVAL (0, 0, '1s') last_over_time((native_time_us{series="offset"} offset -1s)[1s:1s]);
+
++---------------------+---------------------------------------------------------------------+--------+----------------+
+| ts                  | last_over_time((native_time_us{series="offset"} offset -1s)[1s:1s]) | series | __name__       |
++---------------------+---------------------------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 503.0                                                               | offset | native_time_us |
++---------------------+---------------------------------------------------------------------+--------+----------------+
+
+DROP TABLE native_time_us;
+
+Affected Rows: 0
+
+CREATE TABLE native_time_ns (
+    ts TIMESTAMP(9) TIME INDEX,
+    series STRING PRIMARY KEY,
+    val DOUBLE,
+);
+
+Affected Rows: 0
+
+INSERT INTO native_time_ns VALUES
+    (1000000001, 'future', 101),
+    (1000000000, 'exact', 201),
+    (1000000001, 'exact', 202),
+    (-299000000000, 'lowerbound', 301),
+    (-298999999999, 'lowerplus', 302),
+    (1000000000, 'positive_lowerbound', 701),
+    (1000000001, 'positive_lowerplus', 702),
+    (1000000001, 'multi', 401),
+    (-1000000000, 'offset', 501),
+    (0, 'offset', 502),
+    (1000000000, 'offset', 503),
+    (999999000, 'past', 602),
+    (999001000, 'past', 601),
+    (0, 'window', 1),
+    (1, 'window', 2),
+    (2, 'window', 5),
+    (1000000000, 'window', 3),
+    (1000000001, 'window', 4);
+
+Affected Rows: 18
+
+-- The native projection and exact 1ms-lookback bounds must reach the scan;
+-- the 1s+tick row must not displace 201.
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (RepartitionExec:.*) RepartitionExec: REDACTED
+-- SQLNESS REPLACE native_time_ns.__table_id\s*=\s*UInt32\(\d+\) native_time_ns.__table_id=UInt32(REDACTED)
+TQL EXPLAIN (1, 1, '1s', '1ms') native_time_ns{series="exact"};
+
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                             |
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | FusedSeries                                                                                                                                                      |
+|               | native_tree=[                                                                                                                                                    |
+|               | Instant: lookback 1ms offset 0 on grid 1000/1000x1 stored rows                                                                                                   |
+|               |   Input: raw samples source=0, contiguous                                                                                                                        |
+|               | ]                                                                                                                                                                |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                                |
+|               | RawSeriesSource: metric=native_time_ns, tags=[series], fields=[val]                                                                                              |
+|               |   TableScan: native_time_ns, partial_filters=[series = Utf8("exact"), ts > TimestampNanosecond(999000000, None) AND ts <= TimestampNanosecond(1000000000, None)] |
+|               | ]]                                                                                                                                                               |
+| physical_plan | FusedSeriesExec                                                                                                                                                  |
+|               | native_tree=[                                                                                                                                                    |
+|               | Instant: lookback 1ms offset 0 on grid 1000/1000x1 stored rows                                                                                                   |
+|               |   Input: raw samples source=0, contiguous                                                                                                                        |
+|               | ]                                                                                                                                                                |
+|               |   SeriesRepartitionExec: REDACTED
+|               |     MergeScanExec: REDACTED
+|               |                                                                                                                                                                  |
++---------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- The actual memtable scan must use LastRow { after_merge: true } with native
+-- 1ms-lookback bounds; it must select exact 1s rather than the future tick.
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE (flat_format.*) REDACTED
+-- SQLNESS REPLACE (elapsed_compute.*) REDACTED
+-- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
+-- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
+TQL ANALYZE VERBOSE (1, 1, '1s', '1ms') native_time_ns{series="exact"};
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_FusedSeriesExec metrics=[]_|
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 1ms offset 0 on grid 1000/1000x1 stored rows, metrics=[input_batches: 1, output_batches: 1, input_samples: 1, evaluated_grid_points: 1, output_values: 1, completed_series: 1, \1: <normalized>, \1: <normalized>]_|
+|_|_|_Input: raw samples source=0, contiguous, metrics=[input_batches: 1, output_batches: 1, input_samples: 1, output_values: 1, completed_series: 1, \1: <normalized>, \1: <normalized>]_|
+|_|_|_]_|
+|_|_|_SeriesRepartitionExec metrics=[]_|
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec metrics=[]_|
+|_|_|_RawSeriesSourceExec metrics=[]_|
+|_|_|_CooperativeExec metrics=[]_|
+|_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 metrics=[output_rows: 1, REDACTED
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- The same-series future tick is in the memtable, while exact 1s remains selected.
+TQL EVAL (1, 1, '1s', '1ms') native_time_ns{series="exact"};
+
++---------------------+--------------------------------+--------+----------------+
+| ts                  | native_time_ns{series="exact"} | series | __name__       |
++---------------------+--------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 201.0                          | exact  | native_time_ns |
++---------------------+--------------------------------+--------+----------------+
+
+-- Future-only selection is empty before flushing, exercising the memtable path.
+TQL EVAL (1, 1, '1s', '300s') native_time_ns{series="future"};
+
++----+---------------------------------+--------+----------+
+| ts | native_time_ns{series="future"} | series | __name__ |
++----+---------------------------------+--------+----------+
++----+---------------------------------+--------+----------+
+
+ADMIN FLUSH_TABLE('native_time_ns');
+
++-------------------------------------+
+| ADMIN FLUSH_TABLE('native_time_ns') |
++-------------------------------------+
+| 0                                   |
++-------------------------------------+
+
+-- The exact native sample remains selected from the flushed SST.
+TQL EVAL (1, 1, '1s', '1ms') native_time_ns{series="exact"};
+
++---------------------+--------------------------------+--------+----------------+
+| ts                  | native_time_ns{series="exact"} | series | __name__       |
++---------------------+--------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 201.0                          | exact  | native_time_ns |
++---------------------+--------------------------------+--------+----------------+
+
+TQL EVAL (1, 1, '1s', '300s') timestamp(native_time_ns{series="future"});
+
++----+--------------------------------------------+--------+----------+
+| ts | timestamp(native_time_ns{series="future"}) | series | __name__ |
++----+--------------------------------------------+--------+----------+
++----+--------------------------------------------+--------+----------+
+
+TQL EVAL (1, 1, '1s', '300s') timestamp(native_time_ns{series="exact"});
+
++---------------------+-------------------------------------------+--------+----------+
+| ts                  | timestamp(native_time_ns{series="exact"}) | series | __name__ |
++---------------------+-------------------------------------------+--------+----------+
+| 1970-01-01T00:00:01 | 1.0                                       | exact  |          |
++---------------------+-------------------------------------------+--------+----------+
+
+-- Instant lookback bounds are exclusive: these return only 302 and 702.
+TQL EVAL (1, 1, '1s', '300s') native_time_ns{series=~"lower.*"};
+
++---------------------+-----------------------------------+-----------+----------------+
+| ts                  | native_time_ns{series=~"lower.*"} | series    | __name__       |
++---------------------+-----------------------------------+-----------+----------------+
+| 1970-01-01T00:00:01 | 302.0                             | lowerplus | native_time_ns |
++---------------------+-----------------------------------+-----------+----------------+
+
+TQL EVAL (301, 301, '1s', '300s') native_time_ns{series=~"positive_lower.*"};
+
++---------------------+--------------------------------------------+--------------------+----------------+
+| ts                  | native_time_ns{series=~"positive_lower.*"} | series             | __name__       |
++---------------------+--------------------------------------------+--------------------+----------------+
+| 1970-01-01T00:05:01 | 702.0                                      | positive_lowerplus | native_time_ns |
++---------------------+--------------------------------------------+--------------------+----------------+
+
+-- The sub-millisecond point belongs only to the 2s evaluation step.
+-- SQLNESS SORT_RESULT 3 1
+TQL EVAL (1, 2, '1s', '300s') native_time_ns{series="multi"};
+
++---------------------+--------------------------------+--------+----------------+
+| ts                  | native_time_ns{series="multi"} | series | __name__       |
++---------------------+--------------------------------+--------+----------------+
+| 1970-01-01T00:00:02 | 401.0                          | multi  | native_time_ns |
++---------------------+--------------------------------+--------+----------------+
+
+-- The latest native timestamp below 1s is retained even when inserts are unordered.
+TQL EVAL (1, 1, '1s', '300s') native_time_ns{series="past"};
+
++---------------------+-------------------------------+--------+----------------+
+| ts                  | native_time_ns{series="past"} | series | __name__       |
++---------------------+-------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 602.0                         | past   | native_time_ns |
++---------------------+-------------------------------+--------+----------------+
+
+-- Offsets select native timestamps, including stored negative time.
+TQL EVAL (0, 0, '1s', '300s') native_time_ns{series="offset"};
+
++---------------------+---------------------------------+--------+----------------+
+| ts                  | native_time_ns{series="offset"} | series | __name__       |
++---------------------+---------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 502.0                           | offset | native_time_ns |
++---------------------+---------------------------------+--------+----------------+
+
+TQL EVAL (0, 0, '1s', '300s') native_time_ns{series="offset"} offset 1s;
+
++---------------------+-------------------------------------------+--------+----------------+
+| ts                  | native_time_ns{series="offset"} offset 1s | series | __name__       |
++---------------------+-------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 501.0                                     | offset | native_time_ns |
++---------------------+-------------------------------------------+--------+----------------+
+
+TQL EVAL (0, 0, '1s', '300s') native_time_ns{series="offset"} offset -1s;
+
++---------------------+--------------------------------------------+--------+----------------+
+| ts                  | native_time_ns{series="offset"} offset -1s | series | __name__       |
++---------------------+--------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 503.0                                      | offset | native_time_ns |
++---------------------+--------------------------------------------+--------+----------------+
+
+-- [1s] at 1s excludes 0 and 1s+tick, retaining 0+tick, 0+2ticks, and 1s.
+TQL EVAL (1, 1, '1s', '300s') count_over_time(native_time_ns{series="window"}[1s]);
+
++---------------------+------------------------------------------------------+--------+----------+
+| ts                  | count_over_time(native_time_ns{series="window"}[1s]) | series | __name__ |
++---------------------+------------------------------------------------------+--------+----------+
+| 1970-01-01T00:00:01 | 3.0                                                  | window |          |
++---------------------+------------------------------------------------------+--------+----------+
+
+TQL EVAL (1, 1, '1s', '300s') sum_over_time(native_time_ns{series="window"}[1s]);
+
++---------------------+----------------------------------------------------+--------+----------+
+| ts                  | sum_over_time(native_time_ns{series="window"}[1s]) | series | __name__ |
++---------------------+----------------------------------------------------+--------+----------+
+| 1970-01-01T00:00:01 | 10.0                                               | window |          |
++---------------------+----------------------------------------------------+--------+----------+
+
+TQL EVAL (1, 1, '1s', '300s') last_over_time(native_time_ns{series="window"}[1s]);
+
++---------------------+-----------------------------------------------------+--------+----------------+
+| ts                  | last_over_time(native_time_ns{series="window"}[1s]) | series | __name__       |
++---------------------+-----------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 3.0                                                 | window | native_time_ns |
++---------------------+-----------------------------------------------------+--------+----------------+
+
+-- The inner selector consumes native time; the subquery consumes ms evaluations.
+TQL EVAL (1, 1, '1s') last_over_time((native_time_ns{series="exact"})[1s:1s]);
+
++---------------------+---------------------------------------------------------+--------+----------------+
+| ts                  | last_over_time((native_time_ns{series="exact"})[1s:1s]) | series | __name__       |
++---------------------+---------------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:01 | 201.0                                                   | exact  | native_time_ns |
++---------------------+---------------------------------------------------------+--------+----------------+
+
+-- Inner offsets are applied once when evaluating the subquery selector.
+TQL EVAL (0, 0, '1s') last_over_time((native_time_ns{series="offset"} offset 1s)[1s:1s]);
+
++---------------------+--------------------------------------------------------------------+--------+----------------+
+| ts                  | last_over_time((native_time_ns{series="offset"} offset 1s)[1s:1s]) | series | __name__       |
++---------------------+--------------------------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 501.0                                                              | offset | native_time_ns |
++---------------------+--------------------------------------------------------------------+--------+----------------+
+
+TQL EVAL (0, 0, '1s') last_over_time((native_time_ns{series="offset"} offset -1s)[1s:1s]);
+
++---------------------+---------------------------------------------------------------------+--------+----------------+
+| ts                  | last_over_time((native_time_ns{series="offset"} offset -1s)[1s:1s]) | series | __name__       |
++---------------------+---------------------------------------------------------------------+--------+----------------+
+| 1970-01-01T00:00:00 | 503.0                                                               | offset | native_time_ns |
++---------------------+---------------------------------------------------------------------+--------+----------------+
+
+DROP TABLE native_time_ns;
+
+Affected Rows: 0
+
+-- An unrepresentable native lower bound must not discard its representable upper bound.
+-- The upper filter must reach LastRow so the 1ms-future row cannot hide the eligible row.
+CREATE TABLE native_time_ns_lower_overflow (
+    ts TIMESTAMP(9) TIME INDEX,
+    series STRING PRIMARY KEY,
+    val DOUBLE,
+);
+
+Affected Rows: 0
+
+INSERT INTO native_time_ns_lower_overflow VALUES
+    (-9223200000000000000, 'exact', 1),
+    (-9223199999999000000, 'exact', 2);
+
+Affected Rows: 2
+
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE native_time_ns_lower_overflow.__table_id\s*=\s*UInt32\(\d+\) native_time_ns_lower_overflow.__table_id=UInt32(REDACTED)
+TQL EXPLAIN (0, 0, '1s', '2d') native_time_ns_lower_overflow{series="exact"} offset 106750d;
+
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                        |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | FusedSeries                                                                                                                                 |
+|               | native_tree=[                                                                                                                               |
+|               | Instant: lookback 172800000ms offset 9223200000000 on grid 0/1000x1 stored rows                                                             |
+|               |   Input: raw samples source=0, contiguous                                                                                                   |
+|               | ]                                                                                                                                           |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                           |
+|               | RawSeriesSource: metric=native_time_ns_lower_overflow, tags=[series], fields=[val]                                                          |
+|               |   TableScan: native_time_ns_lower_overflow, partial_filters=[series = Utf8("exact"), ts <= TimestampNanosecond(-9223200000000000000, None)] |
+|               | ]]                                                                                                                                          |
+| physical_plan | FusedSeriesExec                                                                                                                             |
+|               | native_tree=[                                                                                                                               |
+|               | Instant: lookback 172800000ms offset 9223200000000 on grid 0/1000x1 stored rows                                                             |
+|               |   Input: raw samples source=0, contiguous                                                                                                   |
+|               | ]                                                                                                                                           |
+|               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                      |
+|               |     MergeScanExec: REDACTED
+|               |                                                                                                                                             |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE region=\d+\(\d+,\s+\d+\) region=REDACTED
+-- SQLNESS REPLACE (flat_format.*) REDACTED
+-- SQLNESS REPLACE (elapsed_compute.*) REDACTED
+-- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
+-- SQLNESS REPLACE (self_compute_time_ns|peak_reserved_bytes):\s[0-9.]+[a-zA-Z]* \1: <normalized>
+TQL ANALYZE VERBOSE (0, 0, '1s', '2d') native_time_ns_lower_overflow{series="exact"} offset 106750d;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_FusedSeriesExec metrics=[]_|
+|_|_|_native_tree=[_|
+|_|_|_Instant: lookback 172800000ms offset 9223200000000 on grid 0/1000x1 stored rows, metrics=[input_batches: 1, output_batches: 1, input_samples: 1, evaluated_grid_points: 1, output_values: 1, completed_series: 1, \1: <normalized>, \1: <normalized>]_|
+|_|_|_Input: raw samples source=0, contiguous, metrics=[input_batches: 1, output_batches: 1, input_samples: 1, output_values: 1, completed_series: 1, \1: <normalized>, \1: <normalized>]_|
+|_|_|_]_|
+|_|_|_SeriesRepartitionExec metrics=[]_|
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec metrics=[]_|
+|_|_|_RawSeriesSourceExec metrics=[]_|
+|_|_|_CooperativeExec metrics=[]_|
+|_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 metrics=[output_rows: 1, REDACTED
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- The representable upper bound selects only the exact row.
+TQL EVAL (0, 0, '1s', '2d') native_time_ns_lower_overflow{series="exact"} offset 106750d;
+
++---------------------+-------------------------------------------------------------+--------+-------------------------------+
+| ts                  | native_time_ns_lower_overflow{series="exact"} offset 15250w | series | __name__                      |
++---------------------+-------------------------------------------------------------+--------+-------------------------------+
+| 1970-01-01T00:00:00 | 1.0                                                         | exact  | native_time_ns_lower_overflow |
++---------------------+-------------------------------------------------------------+--------+-------------------------------+
+
+ADMIN FLUSH_TABLE('native_time_ns_lower_overflow');
+
++----------------------------------------------------+
+| ADMIN FLUSH_TABLE('native_time_ns_lower_overflow') |
++----------------------------------------------------+
+| 0                                                  |
++----------------------------------------------------+
+
+TQL EVAL (0, 0, '1s', '2d') native_time_ns_lower_overflow{series="exact"} offset 106750d;
+
++---------------------+-------------------------------------------------------------+--------+-------------------------------+
+| ts                  | native_time_ns_lower_overflow{series="exact"} offset 15250w | series | __name__                      |
++---------------------+-------------------------------------------------------------+--------+-------------------------------+
+| 1970-01-01T00:00:00 | 1.0                                                         | exact  | native_time_ns_lower_overflow |
++---------------------+-------------------------------------------------------------+--------+-------------------------------+
+
+DROP TABLE native_time_ns_lower_overflow;
+
+Affected Rows: 0
+
+-- Second precision is promoted before applying fractional-second offsets.
+CREATE TABLE native_time_sec (ts TIMESTAMP(0) TIME INDEX, val DOUBLE);
+
+Affected Rows: 0
+
+INSERT INTO native_time_sec VALUES (0, 10), (1, 11), (2, 12);
+
+Affected Rows: 3
+
+TQL EVAL (1, 1, '1s', '1s') native_time_sec offset 500ms;
+
++---------------------+------------------------------+-----------------+
+| ts                  | native_time_sec offset 500ms | __name__        |
++---------------------+------------------------------+-----------------+
+| 1970-01-01T00:00:01 | 10.0                         | native_time_sec |
++---------------------+------------------------------+-----------------+
+
+TQL EVAL (1, 1, '1s', '1s') native_time_sec offset -500ms;
+
++---------------------+-------------------------------+-----------------+
+| ts                  | native_time_sec offset -500ms | __name__        |
++---------------------+-------------------------------+-----------------+
+| 1970-01-01T00:00:01 | 11.0                          | native_time_sec |
++---------------------+-------------------------------+-----------------+
+
+-- `timestamp()` reports the timestamp of the selected sample (1s), without the offset applied.
+TQL EVAL (1, 1, '1s', '1s') timestamp(native_time_sec offset -500ms);
+
++---------------------+------------------------------------------+----------+
+| ts                  | timestamp(native_time_sec offset -500ms) | __name__ |
++---------------------+------------------------------------------+----------+
+| 1970-01-01T00:00:01 | 1.0                                      |          |
++---------------------+------------------------------------------+----------+
+
+DROP TABLE native_time_sec;
+
+Affected Rows: 0
+

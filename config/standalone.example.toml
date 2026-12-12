@@ -342,12 +342,12 @@ with_metric_engine = true
 prom_validation_mode = "strict"
 ## Whether to store exemplars received via Prometheus Remote Write (v1 and v2, over HTTP and PostgreSQL COPY).
 ## Exemplar persistence also requires metric-engine ingestion (`with_metric_engine = true`).
-## When disabled, incoming exemplars are skipped and counted in `greptime_servers_exemplars_dropped_total`,
-## while previously stored exemplars remain queryable via `query_exemplars`.
-## For Remote Write v2 compatibility with v1.3.2, requests still return HTTP success with
-## `X-Prometheus-Remote-Write-Exemplars-Written: 0` when storage is disabled: Prometheus counts
-## unacknowledged exemplars in mixed batches as failures and logs an error, and treats an all-zero
-## response to an exemplar-only batch as a non-retryable failure.
+## When disabled, Remote Write skips incoming exemplars without parsing their contents and
+## counts them in `greptime_servers_exemplars_dropped_total`.
+## Remote Write v2 HTTP success responses report the request's discarded exemplar count in
+## `X-Prometheus-Remote-Write-Exemplars-Written`, so Prometheus treats those exemplars
+## as acknowledged.
+## Previously stored exemplars remain queryable via `query_exemplars`.
 store_exemplars = false
 
 
@@ -849,8 +849,8 @@ manifest_checkpoint_distance = 10
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Build certified series indexes for Narthex regions.
-#+ experimental_enable_series_index = false
+## Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
+#+ experimental_series_index_maintenance_interval = "30m"
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"
@@ -966,10 +966,11 @@ max_concurrent_scan_files = 384
 allow_stale_entries = false
 
 ## Memory limit for table scans across all queries and regions.
-## Defaults to 25% of cgroup memory, or host memory when no cgroup limit is available.
+## Defaults to 30% of cgroup memory, or host memory when no cgroup limit is available.
+## 15% of the limit is set aside for reading row groups ahead of scans.
 ## Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "20%").
 ## Setting it to 0 or "unlimited" disables the limit and restores file-count checks.
-scan_memory_limit = "25%"
+scan_memory_limit = "30%"
 
 ## Memory accounting mode: "basic" (default) counts projected Parquet columns'
 ## uncompressed row-group sizes while decoding, including files from older versions.

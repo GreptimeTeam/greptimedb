@@ -74,7 +74,7 @@ use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
+    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -275,6 +275,9 @@ pub(crate) struct ScanRegion {
     exact_selection: Option<(Vec<FileHandle>, Option<SequenceRange>)>,
     /// Counters that should receive query-load metrics.
     query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Whether scanned batches keep the time index and internal columns even if the
+    /// query doesn't need them.
+    keep_fixed_columns: bool,
     #[cfg(feature = "enterprise")]
     extension_range_provider: Option<BoxedExtensionRangeProvider>,
 }
@@ -302,6 +305,7 @@ impl ScanRegion {
             filter_deleted: true,
             exact_selection: None,
             query_stat_counters: None,
+            keep_fixed_columns: false,
             #[cfg(feature = "enterprise")]
             extension_range_provider: None,
         }
@@ -366,6 +370,12 @@ impl ScanRegion {
         self.filter_deleted = filter_deleted;
     }
 
+    /// Keeps the time index and internal columns in scanned batches, for callers that
+    /// read raw batches.
+    pub(crate) fn keep_fixed_columns(&mut self) {
+        self.keep_fixed_columns = true;
+    }
+
     pub(crate) fn with_exact_selection(
         mut self,
         exact_selection: (Vec<FileHandle>, Option<SequenceRange>),
@@ -426,7 +436,17 @@ impl ScanRegion {
     /// Unordered scan.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn unordered_scan(self) -> Result<UnorderedScan> {
-        let input = self.scan_input().await?;
+        let keep_fixed_columns = self.keep_fixed_columns;
+        let mut input = self.scan_input().await?;
+        // The projection mapper only reads the projected columns; nothing else in an
+        // unordered scan reads the fixed columns under these conditions.
+        input.skip_fixed_columns = !keep_fixed_columns
+            && input.series_row_selector.is_none()
+            && input.sequence_range.is_none()
+            && !input
+                .read_cols
+                .column_ids_iter()
+                .any(|id| id == input.region_metadata().time_index_column().column_id);
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
         READ_SST_COUNT.observe(input.num_files() as f64);
@@ -657,7 +677,11 @@ impl ScanRegion {
         };
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
-        if self.experimental_metadata_aggr
+        if input.allows_exact_row_count() && input.files.is_empty() && input.memtables.is_empty() {
+            input.exact_num_rows = Some(0);
+        }
+        if input.exact_num_rows.is_none()
+            && self.experimental_metadata_aggr
             && self.request.metadata_aggr_hint
             && !(input.append_mode
                 && input.predicate_group().predicate_without_region().is_none()
@@ -1039,6 +1063,9 @@ pub struct ScanInput {
     pub(crate) sequence_range: Option<SequenceRange>,
     /// Whether this scan is for compaction.
     pub(crate) compaction: bool,
+    /// Whether SST batches may leave out the time index and internal columns. See
+    /// [ParquetReaderBuilder::skip_fixed_columns](crate::sst::parquet::reader::ParquetReaderBuilder::skip_fixed_columns).
+    pub(crate) skip_fixed_columns: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
     /// Values below 2 decode inputs on the merging task.
     pub(crate) compaction_read_parallelism: usize,
@@ -1115,6 +1142,7 @@ impl ScanInput {
             snapshot_sequence: self.snapshot_sequence,
             sequence_range: self.sequence_range,
             compaction: self.compaction,
+            skip_fixed_columns: self.skip_fixed_columns,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
@@ -1164,6 +1192,7 @@ impl ScanInput {
                 snapshot_sequence: None,
                 sequence_range: None,
                 compaction: false,
+                skip_fixed_columns: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
@@ -1721,12 +1750,6 @@ impl ScanInput {
     ) -> Result<FileRangeBuilder> {
         let may_build_selective_row_selection = predicate.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
-        let decode_pk_values = !self.compaction
-            && self
-                .mapper
-                .read_columns()
-                .column_ids_iter()
-                .any(|column_id| self.mapper.metadata().primary_key.contains(&column_id));
         let reader = self
             .access_layer
             .read_sst(file.clone())
@@ -1749,7 +1772,9 @@ impl ScanInput {
             .compaction(self.compaction)
             .pre_filter_mode(pre_filter_mode)
             .postpone_time_index_filter(postpone_time_index_filter)
-            .decode_primary_key_values(decode_pk_values)
+            .skip_fixed_columns(
+                (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
+            )
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -1781,6 +1806,12 @@ impl ScanInput {
                 file_range_ctx.read_format(),
                 self.compaction,
             )?;
+            ensure!(
+                compat.is_none() || file_range_ctx.read_format().has_fixed_columns(),
+                UnexpectedSnafu {
+                    reason: "schema compatibility needs the fixed columns the reader skipped",
+                }
+            );
             file_range_ctx.set_compat_batch(compat);
         }
         Ok(FileRangeBuilder::new(Arc::new(file_range_ctx), selection))
@@ -1931,6 +1962,10 @@ impl ScanInput {
                     // Historical SSTs can be shared and still need partition filtering.
                     && (self.region_partition_expr.is_none()
                         || self.should_skip_region_partition(file))
+            })
+            && self.memtables.iter().all(|memtable| {
+                memtable.has_fixed_rows()
+                    && (self.region_partition_expr.is_none() || memtable.matches_region_partition())
             })
     }
 

@@ -193,6 +193,7 @@ impl WriteCache {
         upload_request: SstUploadRequest,
         write_buffer_size: ReadableSize,
         index_build_params: Option<EncodedSstIndexBuildParams>,
+        preserve_existing: bool,
         metrics: &mut Metrics,
     ) -> Result<()> {
         let file_id = sst_info.file_id;
@@ -252,7 +253,9 @@ impl WriteCache {
         metrics.upload_parquet = upload_start.elapsed();
 
         if result.is_ok() && sst_info.index_metadata.file_size > 0 {
-            upload_tracker.push_uploaded_file(remote_path);
+            if !preserve_existing {
+                upload_tracker.push_uploaded_file(remote_path);
+            }
             let puffin_key = IndexKey::new(region_id, file_id, FileType::Puffin(0));
             let puffin_path = upload_request
                 .dest_path_provider

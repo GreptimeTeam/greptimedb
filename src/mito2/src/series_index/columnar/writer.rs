@@ -36,7 +36,7 @@ use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::identity::decode_series_identity;
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
-use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta, WindowSequence};
+use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta};
 
 /// Maximum owned row bytes per block; a single larger row is flushed on its own.
 const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
@@ -53,7 +53,6 @@ pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
     prefix: String,
     generation: FileId,
-    window: WindowSequence,
     parts: Vec<Part>,
     outputs: Outputs,
     tags: Vec<(u32, std::sync::Arc<str>)>,
@@ -81,7 +80,6 @@ impl ColumnarWriter {
         store: ObjectStore,
         file_id: FileId,
         region_dir: &str,
-        window: WindowSequence,
     ) -> Result<Self> {
         validate_metadata(&metadata)?;
         let prefix = crate::sst::location::narthex_series_index_dir(region_dir, file_id);
@@ -102,7 +100,6 @@ impl ColumnarWriter {
             options,
             prefix,
             generation: file_id,
-            window,
             parts: Vec::new(),
             outputs: Outputs {
                 store,
@@ -408,7 +405,6 @@ impl ColumnarWriter {
             NarthexSeriesIndexMeta {
                 parts,
                 catalog_tail_size,
-                window: self.window,
             },
         ))
     }
@@ -489,6 +485,7 @@ fn encode_block(
         });
         chunks.push(bytes);
     }
+    let mut tag_bounds = Vec::new();
     for (index, (_, name)) in tags.iter().enumerate() {
         let values: Vec<_> = rows.iter().map(|row| row.tags[index].as_deref()).collect();
         let null_count = values.iter().filter(|v| v.is_none()).count() as u32;
@@ -520,9 +517,20 @@ fn encode_block(
             ordinal: Some(u32::try_from(index).map_err(|_| invalid("series ordinal overflow"))?),
             payload,
             null_count,
-            bounds: Some((min.to_owned(), max.to_owned())),
+            bounds: None,
         });
+        tag_bounds.push((min, max));
         chunks.push(bytes);
+    }
+    // Bounds are optional. Keep them only when the descriptor fits in a metadata page.
+    let bounds_size: usize = tag_bounds
+        .iter()
+        .map(|(min, max)| 2 * size_of::<u64>() + min.len() + max.len())
+        .sum();
+    if 12 + block.encoded_size_without_bounds() + bounds_size <= metadata::PAGE_LIMIT {
+        for (column, (min, max)) in block.columns.iter_mut().skip(2).zip(tag_bounds) {
+            column.bounds = Some((min.to_owned(), max.to_owned()));
+        }
     }
     Ok((block, chunks))
 }
