@@ -2361,11 +2361,11 @@ pub fn check_permission(
             validate_param(&stmt.table_name, query_ctx)?;
         }
         Statement::ShowCreateFlow(stmt) => {
-            validate_flow(&stmt.flow_name, query_ctx)?;
+            validate_catalog_scoped_object(&stmt.flow_name, "flow", query_ctx)?;
         }
         #[cfg(feature = "enterprise")]
         Statement::ShowCreateTrigger(stmt) => {
-            validate_param(&stmt.trigger_name, query_ctx)?;
+            validate_catalog_scoped_object(&stmt.trigger_name, "trigger", query_ctx)?;
         }
         Statement::ShowCreateView(stmt) => {
             validate_param(&stmt.view_name, query_ctx)?;
@@ -2397,7 +2397,7 @@ pub fn check_permission(
         Statement::Comment(comment) => match &comment.object {
             CommentObject::Table(table) => validate_param(table, query_ctx)?,
             CommentObject::Column { table, .. } => validate_param(table, query_ctx)?,
-            CommentObject::Flow(flow) => validate_flow(flow, query_ctx)?,
+            CommentObject::Flow(flow) => validate_catalog_scoped_object(flow, "flow", query_ctx)?,
         },
 
         Statement::Insert(insert) => {
@@ -2494,14 +2494,18 @@ fn validate_param(name: &ObjectName, query_ctx: &QueryContextRef) -> Result<()> 
         .context(SqlExecInterceptedSnafu)
 }
 
-fn validate_flow(name: &ObjectName, query_ctx: &QueryContextRef) -> Result<()> {
+fn validate_catalog_scoped_object(
+    name: &ObjectName,
+    kind: &str,
+    query_ctx: &QueryContextRef,
+) -> Result<()> {
     let catalog = match &name.0[..] {
-        [_flow] => query_ctx.current_catalog().to_string(),
-        [catalog, _flow] => catalog.to_string_unquoted(),
+        [_object] => query_ctx.current_catalog().to_string(),
+        [catalog, _object] => catalog.to_string_unquoted(),
         _ => {
             return InvalidSqlSnafu {
                 err_msg: format!(
-                    "expect flow name to be <catalog>.<flow_name> or <flow_name>, actual: {name}",
+                    "expect {kind} name to be <catalog>.<{kind}_name> or <{kind}_name>, actual: {name}",
                 ),
             }
             .fail();
@@ -5976,6 +5980,109 @@ mod tests {
         assert_eq!(StatusCode::Unexpected, error.status_code());
         assert_eq!("public", ctx.current_schema());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_unselected_database_catalog_scoped_permissions() -> TestResult<()> {
+        struct SqlChecker {
+            allow: bool,
+        }
+
+        impl PermissionChecker for SqlChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                assert!(matches!(req, PermissionReq::SqlStatement(_)));
+                Ok(if self.allow {
+                    PermissionResp::Allow
+                } else {
+                    PermissionResp::Reject
+                })
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                user_info: UserInfoRef,
+                req: PermissionReq,
+                _targets: PermissionTableTargets,
+                current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                assert_eq!(current_schema, Some(""));
+                self.check_permission(user_info, req)
+            }
+        }
+
+        for allow in [false, true] {
+            let plugins = Plugins::new();
+            plugins.insert::<PermissionCheckerRef>(Arc::new(SqlChecker { allow }));
+            let instance = test_instance_with_plugins(
+                test_table(1024, "source")?,
+                test_table(1025, "target")?,
+                plugins,
+            )
+            .await?;
+            for channel in [Channel::Mysql, Channel::HttpSql, Channel::Grpc] {
+                let ctx = Arc::new(QueryContext::with_channel("greptime", "", channel));
+                for sql in [
+                    "SHOW CREATE FLOW greptime.rollup",
+                    "SHOW CREATE FLOW rollup",
+                    "DROP FLOW rollup",
+                    "COMMENT ON FLOW rollup IS 'desc'",
+                    #[cfg(feature = "enterprise")]
+                    "SHOW CREATE TRIGGER greptime.my_trigger",
+                    #[cfg(feature = "enterprise")]
+                    "SHOW CREATE TRIGGER my_trigger",
+                    #[cfg(feature = "enterprise")]
+                    "DROP TRIGGER my_trigger",
+                    #[cfg(feature = "enterprise")]
+                    "ALTER TRIGGER my_trigger RENAME TO renamed_trigger",
+                ] {
+                    let result = instance
+                        .check_sql_permission(&parse_one_sql(sql), &ctx)
+                        .await;
+                    if allow {
+                        assert!(result.is_ok(), "{channel:?} {sql}: {result:?}");
+                    } else {
+                        assert_eq!(
+                            StatusCode::PermissionDenied,
+                            result.unwrap_err().status_code(),
+                            "{channel:?} {sql}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_catalog_scoped_cross_catalog_validation() {
+        let plugins = Plugins::new();
+        plugins.insert(QueryOptions {
+            disallow_cross_catalog_query: true,
+        });
+        let ctx = Arc::new(QueryContext::with("greptime", ""));
+        for (local, foreign) in [
+            (
+                "SHOW CREATE FLOW greptime.rollup",
+                "SHOW CREATE FLOW other.rollup",
+            ),
+            (
+                "COMMENT ON FLOW greptime.rollup IS 'desc'",
+                "COMMENT ON FLOW other.rollup IS 'desc'",
+            ),
+            #[cfg(feature = "enterprise")]
+            (
+                "SHOW CREATE TRIGGER greptime.my_trigger",
+                "SHOW CREATE TRIGGER other.my_trigger",
+            ),
+        ] {
+            check_permission(plugins.clone(), &parse_one_sql(local), &ctx).unwrap();
+            let err = check_permission(plugins.clone(), &parse_one_sql(foreign), &ctx).unwrap_err();
+            assert_eq!(StatusCode::AccessDenied, err.status_code(), "{foreign}");
+        }
     }
 
     #[tokio::test]
