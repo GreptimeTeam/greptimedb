@@ -779,8 +779,12 @@ mod tests {
             col("k0").is_null().or(cast_label.not_eq(lit("lo"))),
             col("k0").is_null().or(col("v0").not_eq(lit(1.0))),
             cast_field.eq(lit("1")),
+            // `IN` is recognized as the same equality chain `OR` produces, and storage evaluates
+            // that chain precisely on tag columns through the same evaluator and encoded-key fast
+            // path, so the tag column is Exact just like the equivalent `OR` form.
             col("k0").in_list(vec![lit(""), lit("lo")], false),
             col("k0").in_list(vec![lit(""), lit("lo")], true),
+            col("v0").in_list(vec![lit(1.0), lit(2.0)], false),
         ];
         assert_eq!(
             provider
@@ -791,8 +795,54 @@ mod tests {
                 TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
                 TableProviderFilterPushDown::Inexact,
+                TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
                 TableProviderFilterPushDown::Inexact,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_float_tag_in_list_is_inexact() {
+        use datafusion_expr::{col, lit};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let region_id = RegionId::new(2, 1);
+        let mut builder = RegionMetadataBuilder::new(region_id);
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("f", ConcreteDataType::float64_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let metadata: RegionMetadataRef = Arc::new(builder.build().unwrap());
+        let engine = Arc::new(
+            crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone()),
+        );
+        let provider = DummyTableProvider::new(region_id, engine, metadata);
+
+        let float_in = col("f").in_list(vec![lit(1.0_f64), lit(2.0_f64)], false);
+        let float_eq = col("f").eq(lit(1.0_f64));
+
+        assert_eq!(
+            provider
+                .supports_filters_pushdown(&[&float_in, &float_eq])
+                .unwrap(),
+            vec![
+                TableProviderFilterPushDown::Inexact,
+                TableProviderFilterPushDown::Exact,
             ]
         );
     }
