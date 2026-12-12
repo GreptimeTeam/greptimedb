@@ -826,6 +826,8 @@ impl<S: LogStore> WorkerStarter<S> {
             receiver,
             wal_flush_receiver: self.wal.subscribe_flush_candidates(),
             wal: self.wal,
+            inflight_writes: Default::default(),
+            defer_write_apply: false,
             object_store_manager: self.object_store_manager.clone(),
             running: running.clone(),
             memtable_builder_provider: MemtableBuilderProvider::new(
@@ -1275,6 +1277,10 @@ struct RegionWorkerLoop<S> {
     sender: Sender<WorkerRequestWithTime>,
     /// Request receiver.
     receiver: Receiver<WorkerRequestWithTime>,
+    /// Writes whose WAL append is in flight, in submission order.
+    inflight_writes: std::collections::VecDeque<handle_write::InFlightWrite>,
+    /// Whether the current write round may leave its writes in flight.
+    defer_write_apply: bool,
     /// WAL of the engine.
     wal: Wal<S>,
     /// Shared WAL pressure candidates, independently of memory-pressure wakeups.
@@ -1475,11 +1481,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                     // Notifications reset the loop's sleep, so they must also
                     // check periodic work even when the candidate list is empty.
+                    self.drain_writes_for_periodical_tasks().await;
                     self.handle_periodical_tasks();
+                    continue;
+                }
+                result = handle_write::wait_front_write(&mut self.inflight_writes) => {
+                    self.apply_front_write(result).await;
                     continue;
                 }
                 _ = &mut sleep => {
                     // Timeout. Checks periodical tasks.
+                    self.drain_writes_for_periodical_tasks().await;
                     self.handle_periodical_tasks();
                     continue;
                 }
@@ -1534,11 +1546,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 &mut bulk_req_buffer,
             )
             .await;
+            if !self.deferred_lease_work.is_empty() {
+                self.drain_writes().await;
+            }
             self.sweep_deferred_lease_work().await;
 
+            self.drain_writes_for_periodical_tasks().await;
             self.handle_periodical_tasks();
         }
 
+        self.drain_writes().await;
         self.clean().await;
 
         info!("Exit region worker thread {}", self.id);
@@ -1579,6 +1596,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         general_requests: &mut Vec<WorkerRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
     ) {
+        // Every request other than a write may change region state.
+        if !general_requests.is_empty() || !ddl_requests.is_empty() {
+            self.drain_writes().await;
+        }
         for worker_req in general_requests.drain(..) {
             match worker_req {
                 WorkerRequest::Write(_) | WorkerRequest::BatchWrite(_) | WorkerRequest::Ddl(_) => {
@@ -1677,8 +1698,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Handles all write requests first. So we can alter regions without
         // considering existing write requests.
+        self.defer_write_apply = ddl_requests.is_empty();
         self.handle_write_requests(write_requests, bulk_requests, true)
             .await;
+        self.defer_write_apply = false;
 
         for ddl in ddl_requests.drain(..) {
             let region_id = ddl.region_id;
@@ -1773,6 +1796,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
 
         ddl.sender.send(res);
+    }
+
+    /// Drains in-flight writes if periodical tasks are due.
+    async fn drain_writes_for_periodical_tasks(&mut self) {
+        if self
+            .time_provider
+            .elapsed_since(self.last_periodical_check_millis)
+            >= CHECK_REGION_INTERVAL.as_millis() as i64
+        {
+            self.drain_writes().await;
+        }
     }
 
     /// Handle periodical tasks such as region auto flush.

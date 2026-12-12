@@ -14,14 +14,16 @@
 
 //! Handling write requests.
 
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::sync::Arc;
+use std::time::Instant;
 
 use api::v1::OpType;
 use common_telemetry::{debug, error};
+use futures::FutureExt;
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::logstore::LogStore;
+use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::storage::RegionId;
 
 use crate::error::{
@@ -38,7 +40,7 @@ use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
 use crate::sst::FormatType;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalTicket};
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
@@ -109,18 +111,85 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.prepare_region_write_ctx(write_requests, bulk_requests)
         };
 
-        // Write to WAL.
-        {
-            let _timer = WRITE_STAGE_ELAPSED
+        // Submit to the WAL. The memtables are written once the append completes, in
+        // submission order.
+        let started = Instant::now();
+        let Some(ticket) = submit_wal(&self.wal, &mut region_ctxs).await else {
+            // Failed to submit to the WAL, all waiters are notified with the error.
+            return;
+        };
+        self.inflight_writes.push_back(InFlightWrite {
+            region_ctxs,
+            ticket,
+            started,
+        });
+        if self.defer_write_apply {
+            self.apply_ready_writes().await;
+        } else {
+            self.drain_writes().await;
+        }
+    }
+
+    /// Applies in-flight writes at the front of the queue whose append already completed.
+    pub(crate) async fn apply_ready_writes(&mut self) {
+        while let Some(front) = self.inflight_writes.front_mut() {
+            let result = match front.ticket.as_mut() {
+                None => None,
+                Some(ticket) => match ticket.now_or_never() {
+                    Some(result) => Some(result),
+                    None => return,
+                },
+            };
+            let write = self.inflight_writes.pop_front().unwrap();
+            self.apply_write(write.region_ctxs, write.started, result)
+                .await;
+        }
+    }
+
+    /// Waits for every in-flight write and applies them in submission order.
+    pub(crate) async fn drain_writes(&mut self) {
+        while let Some(mut write) = self.inflight_writes.pop_front() {
+            let result = match write.ticket.take() {
+                None => None,
+                Some(ticket) => Some(ticket.await),
+            };
+            self.apply_write(write.region_ctxs, write.started, result)
+                .await;
+        }
+    }
+
+    /// Applies the front in-flight write, whose append completed with `result`.
+    pub(crate) async fn apply_front_write(
+        &mut self,
+        result: Option<Result<AppendBatchResponse>>,
+    ) {
+        let write = self.inflight_writes.pop_front().unwrap();
+        self.apply_write(write.region_ctxs, write.started, result)
+            .await;
+        self.apply_ready_writes().await;
+    }
+
+    /// Writes the memtables of a write whose append completed, then answers its waiters.
+    async fn apply_write(
+        &mut self,
+        mut region_ctxs: HashMap<RegionId, RegionWriteCtx>,
+        started: Instant,
+        result: Option<Result<AppendBatchResponse>>,
+    ) {
+        if let Some(result) = result {
+            WRITE_STAGE_ELAPSED
                 .with_label_values(&["write_wal"])
-                .start_timer();
-            if !write_wal(&self.wal, &mut region_ctxs).await {
-                // Failed to write to the WAL, all waiters are notified with the error.
+                .observe(started.elapsed().as_secs_f64());
+            if !complete_wal(result, &mut region_ctxs) {
                 return;
             }
         }
         self.listener.on_write_wal_end().await;
         self.fail_writes_after_lease_expiry(&mut region_ctxs);
+        // A memtable freeze may have happened while the append was in flight.
+        for region_ctx in region_ctxs.values_mut() {
+            region_ctx.refresh_version();
+        }
 
         let (mut put_rows, mut delete_rows) = (0, 0);
         // Write to memtables.
@@ -705,20 +774,41 @@ impl<S> RegionWorkerLoop<S> {
     }
 }
 
-/// Writes WAL entries of all region contexts to the WAL in one batch and updates
-/// the next entry id of each region on success.
+/// A write whose WAL append was submitted but whose memtables are not written yet.
+pub(crate) struct InFlightWrite {
+    region_ctxs: HashMap<RegionId, RegionWriteCtx>,
+    /// `None` if the write has no WAL entry.
+    ticket: Option<WalTicket>,
+    started: Instant,
+}
+
+/// Waits for the append of the front in-flight write; pending forever if there is none.
+pub(crate) async fn wait_front_write(
+    inflight: &mut VecDeque<InFlightWrite>,
+) -> Option<Result<AppendBatchResponse>> {
+    match inflight.front_mut() {
+        None => std::future::pending().await,
+        Some(write) => match write.ticket.as_mut() {
+            None => None,
+            Some(ticket) => Some(ticket.await),
+        },
+    }
+}
+
+/// Submits WAL entries of all region contexts to the WAL in one batch.
 ///
-/// Returns `false` if the batch fails to be written to the WAL. In this case all
-/// contexts are consumed and their waiters are notified with the error, so the
-/// caller should skip the memtable phase.
-async fn write_wal<S: LogStore>(
+/// Returns `None` if the batch fails to be submitted. In this case all contexts are
+/// consumed and their waiters are notified with the error.
+async fn submit_wal<S: LogStore>(
     wal: &Wal<S>,
     region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
-) -> bool {
+) -> Option<Option<WalTicket>> {
     let mut wal_writer = wal.writer();
     let mut has_wal_entries = false;
     for region_ctx in region_ctxs.values_mut() {
         if region_ctx.skip_wal() {
+            // Later writes may be prepared before this one is applied.
+            region_ctx.reserve_sequences();
             continue;
         }
         if let Err(e) = region_ctx.add_wal_entry(&mut wal_writer).map_err(Arc::new) {
@@ -729,9 +819,41 @@ async fn write_wal<S: LogStore>(
     }
     // All-skipped batches should not touch the log store, even with an empty append.
     if !has_wal_entries {
-        return true;
+        return Some(None);
     }
-    match wal_writer.write_to_wal().await.map_err(Arc::new) {
+    match wal_writer.submit_to_wal().await.map_err(Arc::new) {
+        Ok(ticket) => Some(Some(ticket)),
+        Err(e) => {
+            for (_, mut region_ctx) in region_ctxs.drain() {
+                region_ctx.set_error(e.clone());
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+async fn write_wal<S: LogStore>(
+    wal: &Wal<S>,
+    region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+) -> bool {
+    match submit_wal(wal, region_ctxs).await {
+        None => false,
+        Some(None) => true,
+        Some(Some(ticket)) => complete_wal(ticket.await, region_ctxs),
+    }
+}
+
+/// Updates the next entry id of each region from a completed append.
+///
+/// Returns `false` if the append failed. In this case all contexts are consumed and
+/// their waiters are notified with the error, so the caller should skip the memtable
+/// phase.
+fn complete_wal(
+    result: Result<AppendBatchResponse>,
+    region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
+) -> bool {
+    match result.map_err(Arc::new) {
         Ok(response) => {
             for (region_id, region_ctx) in region_ctxs.iter_mut() {
                 if region_ctx.skip_wal() {
@@ -744,7 +866,7 @@ async fn write_wal<S: LogStore>(
                     continue;
                 }
 
-                // Safety: the log store implementation ensures that either the `write_to_wal` fails and no
+                // Safety: the log store implementation ensures that either the append fails and no
                 // response is returned or the last entry ids for each region in the batch do exist.
                 let last_entry_id = response.last_entry_ids.get(region_id).unwrap();
                 region_ctx.set_next_entry_id(last_entry_id + 1);

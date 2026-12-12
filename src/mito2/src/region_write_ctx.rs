@@ -236,6 +236,16 @@ impl RegionWriteCtx {
         Ok(())
     }
 
+    /// Takes the region's current version, whose mutable memtable receives the writes.
+    /// A context without a WAL entry keeps the entry id that earlier writes published.
+    pub(crate) fn refresh_version(&mut self) {
+        let current = self.version_control.current();
+        self.version = current.version;
+        if self.skip_wal() {
+            self.next_entry_id = current.last_entry_id + 1;
+        }
+    }
+
     pub(crate) fn version(&self) -> &VersionRef {
         &self.version
     }
@@ -462,7 +472,7 @@ impl RegionWriteCtx {
         }
     }
 
-    fn reserve_sequences(&self) {
+    pub(crate) fn reserve_sequences(&self) {
         if let Some(sequence) = self.max_sequence {
             self.version_control.update_last_sequence(sequence);
         }

@@ -26,6 +26,10 @@ use futures::Stream;
 
 pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>, E>> + Send + 'a>>;
 
+/// Completes with the outcome of an append admitted by [`LogStore::submit_batch`].
+pub type AppendTicket<E> =
+    Pin<Box<dyn std::future::Future<Output = Result<AppendBatchResponse, E>> + Send>>;
+
 pub use crate::logstore::entry::Id as EntryId;
 use crate::logstore::provider::Provider;
 use crate::storage::RegionId;
@@ -68,6 +72,18 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// Appends a batch of entries and returns a response containing a map where the key is a region id
     /// while the value is the id of the last successfully written entry of the region.
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse, Self::Error>;
+
+    /// Admits a batch in call order and returns a ticket that completes, in
+    /// admission order, with what [`Self::append_batch`] would return.
+    ///
+    /// The default appends now and returns a completed ticket.
+    async fn submit_batch(
+        &self,
+        entries: Vec<Entry>,
+    ) -> Result<AppendTicket<Self::Error>, Self::Error> {
+        let response = self.append_batch(entries).await?;
+        Ok(Box::pin(std::future::ready(Ok(response))))
+    }
 
     /// Creates a new `EntryStream` to asynchronously generates `Entry` with ids
     /// starting from `id`.

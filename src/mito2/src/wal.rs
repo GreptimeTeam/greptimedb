@@ -385,6 +385,9 @@ impl<S: LogStore> Wal<S> {
     }
 }
 
+/// Completes with the outcome of a submitted WAL batch.
+pub type WalTicket = BoxFuture<'static, Result<AppendBatchResponse>>;
+
 /// WAL batch writer.
 pub struct WalWriter<S: LogStore> {
     /// Log store of the WAL.
@@ -422,6 +425,20 @@ impl<S: LogStore> WalWriter<S> {
         self.entries.push(entry);
 
         Ok(())
+    }
+
+    /// Submits all buffered entries and returns a ticket for their outcome.
+    pub async fn submit_to_wal(&mut self) -> Result<WalTicket> {
+        let entries = mem::take(&mut self.entries);
+        let ticket = self
+            .store
+            .submit_batch(entries)
+            .await
+            .map_err(BoxedError::new)
+            .context(WriteWalSnafu)?;
+        Ok(Box::pin(async move {
+            ticket.await.map_err(BoxedError::new).context(WriteWalSnafu)
+        }))
     }
 
     /// Write all buffered entries to the WAL.

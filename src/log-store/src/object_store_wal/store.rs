@@ -652,6 +652,21 @@ impl ObjectStoreLogStore {
         Ok(())
     }
 
+    fn check_append_entries(&self, entries: &[Entry]) -> Result<()> {
+        for entry in entries {
+            let region_id = self.region_of(entry.provider())?;
+            ensure!(
+                region_id == entry.region_id(),
+                MismatchedWalRegionSnafu {
+                    region_id: entry.region_id(),
+                    reason: format!("provider belongs to region {region_id}"),
+                }
+            );
+            ensure!(entry.is_complete(), IncompleteWalEntrySnafu { region_id });
+        }
+        Ok(())
+    }
+
     fn check_terminal(&self) -> Result<()> {
         match terminal(&self.terminal_error) {
             Some(error) => Err(shared(&error)),
@@ -1012,6 +1027,43 @@ impl LogStore for ObjectStoreLogStore {
         Ok(())
     }
 
+    async fn submit_batch(
+        &self,
+        entries: Vec<Entry>,
+    ) -> Result<store_api::logstore::AppendTicket<Error>> {
+        if self.ack_mode != AckMode::Durable {
+            let response = self.append_batch(entries).await?;
+            return Ok(Box::pin(std::future::ready(Ok(response))));
+        }
+        ensure!(
+            !self.stopped.load(Ordering::Acquire),
+            ObjectStoreWalStoppedSnafu
+        );
+        self.check_terminal()?;
+        if entries.is_empty() {
+            return Ok(Box::pin(std::future::ready(Ok(
+                AppendBatchResponse::default(),
+            ))));
+        }
+        self.check_append_entries(&entries)?;
+        let requested_at = Instant::now();
+        let (response_tx, response_rx) = oneshot::channel();
+        // One caller's sends reach the actor, which admits in channel order, in call order.
+        self.append_tx
+            .send((entries, response_tx))
+            .await
+            .ok()
+            .context(ObjectStoreWalStoppedSnafu)?;
+        Ok(Box::pin(async move {
+            let response = response_rx.await.ok().context(ObjectStoreWalStoppedSnafu)?;
+            if response.is_ok() {
+                METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
+                    .observe(requested_at.elapsed().as_secs_f64());
+            }
+            response
+        }))
+    }
+
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse> {
         ensure!(
             !self.stopped.load(Ordering::Acquire),
@@ -1021,17 +1073,7 @@ impl LogStore for ObjectStoreLogStore {
         if entries.is_empty() {
             return Ok(AppendBatchResponse::default());
         }
-        for entry in &entries {
-            let region_id = self.region_of(entry.provider())?;
-            ensure!(
-                region_id == entry.region_id(),
-                MismatchedWalRegionSnafu {
-                    region_id: entry.region_id(),
-                    reason: format!("provider belongs to region {region_id}"),
-                }
-            );
-            ensure!(entry.is_complete(), IncompleteWalEntrySnafu { region_id });
-        }
+        self.check_append_entries(&entries)?;
 
         let requested_at = Instant::now();
         let (response_tx, response_rx) = oneshot::channel();
