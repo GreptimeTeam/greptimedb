@@ -903,14 +903,21 @@ pub struct EnterStagingRegion {
         serialize_with = "serialize_enter_staging_partition_directive"
     )]
     pub partition_directive: StagingPartitionDirective,
+    /// Storage requirement for this staging transition.
+    ///
+    /// Older metasrv instructions omit the field, so it deserializes as empty.
+    /// An older datanode ignores the unknown field and skips the check until it
+    /// is upgraded (`metasrv` rolls out before `datanode`).
+    #[serde(default)]
+    pub requirements: RegionRequirements,
 }
 
 impl Display for EnterStagingRegion {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "EnterStagingRegion(region_id={}, partition_directive={})",
-            self.region_id, self.partition_directive
+            "EnterStagingRegion(region_id={}, partition_directive={}, object_storage={})",
+            self.region_id, self.partition_directive, self.requirements.object_storage
         )
     }
 }
@@ -1945,6 +1952,7 @@ mod tests {
         let legacy = r#"{"region_id":4398046511105,"partition_expr":"{\"Expr\":{\"lhs\":{\"Column\":\"x\"},\"op\":\"GtEq\",\"rhs\":{\"Value\":{\"Int32\":0}}}}"}"#;
         let enter: EnterStagingRegion = serde_json::from_str(legacy).unwrap();
         assert_eq!(enter.region_id, RegionId::new(1024, 1));
+        assert_eq!(enter.requirements, RegionRequirements::empty());
         assert_eq!(
             enter.partition_directive,
             StagingPartitionDirective::UpdatePartitionExpr(
@@ -1959,9 +1967,18 @@ mod tests {
 
         let reject = r#"{"region_id":4398046511105,"partition_expr":{"type":"reject_all_writes"}}"#;
         let enter: EnterStagingRegion = serde_json::from_str(reject).unwrap();
+        assert_eq!(enter.requirements, RegionRequirements::empty());
         assert_eq!(
             enter.partition_directive,
             StagingPartitionDirective::RejectAllWrites
+        );
+
+        let required = r#"{"region_id":4398046511105,"partition_expr":"expr","requirements":{"object_storage":true}}"#;
+        let enter: EnterStagingRegion = serde_json::from_str(required).unwrap();
+        assert_eq!(enter.requirements, RegionRequirements::object_storage());
+        assert_eq!(
+            enter.partition_directive,
+            StagingPartitionDirective::UpdatePartitionExpr("expr".to_string())
         );
     }
 

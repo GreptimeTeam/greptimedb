@@ -812,12 +812,12 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
 }
 
 #[cfg(not(feature = "test-shared-fs-region-migration"))]
-fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
+pub(crate) fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
     is_object_storage(object_store)
 }
 
 #[cfg(feature = "test-shared-fs-region-migration")]
-fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
+pub(crate) fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
     // Integration tests can configure multiple datanodes to share the same
     // temporary home dir. That makes file storage accessible to all test
     // datanodes, but production file storage still does not satisfy this

@@ -373,6 +373,7 @@ async fn test_enter_staging_rejects_region_with_pending_tails() {
     let (_env, engine, region_id) = region_with_pending_tails(1).await;
 
     let request = EnterStagingRequest {
+        requirements: store_api::region_request::RegionRequirements::empty(),
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     };
     let err = engine

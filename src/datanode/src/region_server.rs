@@ -4629,6 +4629,7 @@ mod tests {
                 .handle_request(
                     RegionId::new(table_id, 0),
                     RegionRequest::EnterStaging(EnterStagingRequest {
+                        requirements: store_api::region_request::RegionRequirements::empty(),
                         partition_directive: StagingPartitionDirective::RejectAllWrites,
                     }),
                 )

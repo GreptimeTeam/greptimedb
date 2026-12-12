@@ -1757,12 +1757,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
             DdlRequest::EnterStaging(req) => {
-                self.handle_enter_staging_request(
-                    ddl.region_id,
-                    req.partition_directive,
-                    ddl.sender,
-                )
-                .await;
+                self.handle_enter_staging_request(ddl.region_id, req, ddl.sender)
+                    .await;
                 return;
             }
             DdlRequest::ApplyStagingManifest(req) => {

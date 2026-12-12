@@ -1920,6 +1920,7 @@ async fn test_staging_drains_accepted_edits_before_later_controls() {
         &engine,
         region_id,
         DdlRequest::EnterStaging(EnterStagingRequest {
+            requirements: store_api::region_request::RegionRequirements::empty(),
             partition_directive: StagingPartitionDirective::RejectAllWrites,
         }),
     )

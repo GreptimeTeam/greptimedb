@@ -869,6 +869,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 .handle_request(
                     dest,
                     RegionRequest::EnterStaging(EnterStagingRequest {
+                        requirements: store_api::region_request::RegionRequirements::empty(),
                         partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                             partition_expr.clone(),
                         ),

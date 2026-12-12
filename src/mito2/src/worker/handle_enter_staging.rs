@@ -19,7 +19,9 @@ use store_api::logstore::LogStore;
 use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
 use store_api::storage::RegionId;
 
-use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnafu};
+use crate::error::{
+    RegionNotFoundSnafu, RegionRequirementSnafu, Result, StagingPartitionExprMismatchSnafu,
+};
 use crate::flush::FlushReason;
 use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
 use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo, StagingReentry};
@@ -33,12 +35,33 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_enter_staging_request(
         &mut self,
         region_id: RegionId,
-        partition_directive: StagingPartitionDirective,
+        request: EnterStagingRequest,
         mut sender: OptionOutputTx,
     ) {
+        let EnterStagingRequest {
+            partition_directive,
+            requirements,
+        } = request;
         let Some(region) = self.regions.writable_region_or(region_id, &mut sender) else {
             return;
         };
+
+        // Repartition staging (merge and split) requires object storage so a
+        // later drop cannot delete files the surviving manifest still names.
+        // File storage fails the same check split already applies at allocate.
+        if requirements.object_storage
+            && !crate::region::opener::supports_open_region_object_storage_requirement(
+                region.access_layer.object_store(),
+            )
+        {
+            sender.send(Err(RegionRequirementSnafu {
+                region_id,
+                requirement: "object storage",
+                reason: "region data must be accessible from another datanode",
+            }
+            .build()));
+            return;
+        }
 
         match region.reenter_staging(&partition_directive) {
             StagingReentry::Refreshed => {
@@ -80,6 +103,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             |partition_directive| {
                 DdlRequest::EnterStaging(EnterStagingRequest {
                     partition_directive,
+                    requirements,
                 })
             },
         ) {
@@ -118,6 +142,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     sender,
                     request: DdlRequest::EnterStaging(EnterStagingRequest {
                         partition_directive: partition_directive.clone(),
+                        requirements,
                     }),
                 });
 
