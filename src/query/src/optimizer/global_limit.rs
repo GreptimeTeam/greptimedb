@@ -19,8 +19,11 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::union::InterleaveExec;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
@@ -38,7 +41,7 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if !has_filter_fetch(plan.as_ref()) {
+        if !contains_fetch_to_enforce(plan.as_ref()) {
             return Ok(plan);
         }
         Self::optimize_plan(plan, ParentContext::default())
@@ -53,13 +56,16 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
     }
 }
 
-/// Only filters with an explicit fetch can introduce a global limit in this rule.
-fn has_filter_fetch(plan: &dyn ExecutionPlan) -> bool {
-    (plan.is::<FilterExec>() && plan.fetch().is_some())
+/// True when the plan contains a fetched `FilterExec` or `SortExec`.
+/// Those are the nodes this rule rewrites. A fetched sort often has no filter,
+/// which is the #10727 shape, so the sort has to count or the walk is skipped.
+fn contains_fetch_to_enforce(plan: &dyn ExecutionPlan) -> bool {
+    let enforced = plan.fetch().is_some() && (plan.is::<FilterExec>() || plan.is::<SortExec>());
+    enforced
         || plan
             .children()
             .into_iter()
-            .any(|child| has_filter_fetch(child.as_ref()))
+            .any(|child| contains_fetch_to_enforce(child.as_ref()))
 }
 
 impl EnsureGlobalLimitForFetch {
@@ -74,8 +80,21 @@ impl EnsureGlobalLimitForFetch {
             let required_input_distribution = plan.input_distribution_requirements();
             let required_input_ordering = plan.required_input_ordering();
             let maintains_input_order = plan.maintains_input_order();
+            let is_projection = plan.is::<ProjectionExec>();
+            let own_global_fetch = provided_global_fetch(&plan);
+            let child_global_fetch = match own_global_fetch {
+                Some(fetch) => Some(fetch),
+                None if is_projection => parent.projection_safe_global_fetch,
+                None => None,
+            };
+            let child_projection_safe_global_fetch = match own_global_fetch {
+                Some(fetch) if can_forward_global_fetch_through_projection(&plan) => Some(fetch),
+                None if is_projection => parent.projection_safe_global_fetch,
+                _ => None,
+            };
             let child_parent = ParentContext {
-                global_fetch: provided_global_fetch(&plan),
+                global_fetch: child_global_fetch,
+                projection_safe_global_fetch: child_projection_safe_global_fetch,
                 required_ordering: None,
                 required_distribution: Distribution::UnspecifiedDistribution,
                 partitioning_to_restore: None,
@@ -91,7 +110,8 @@ impl EnsureGlobalLimitForFetch {
                         .unwrap_or(Distribution::UnspecifiedDistribution);
                     let partitioning_to_restore =
                         partitioning_to_restore_for(child, &required_distribution)
-                            .or_else(|| inherited_partitioning_to_restore(&plan, child, &parent));
+                            .or_else(|| inherited_partitioning_to_restore(&plan, child, &parent))
+                            .or_else(|| interleave_partitioning_to_restore(&plan, child));
                     let preserve_hash_partitioning = partitioning_to_restore.is_some();
                     let required_ordering = required_input_ordering
                         .get(idx)
@@ -125,11 +145,21 @@ impl EnsureGlobalLimitForFetch {
             return Ok(plan);
         };
 
-        if parent
-            .global_fetch
-            .is_some_and(|parent_fetch| parent_fetch <= fetch)
-            || !plan.is::<FilterExec>()
-            || plan.output_partitioning().partition_count() <= 1
+        // A fetched sort is only already global when an ordered merge or
+        // `GlobalLimitExec` covers it. `CoalescePartitionsExec` fetch is
+        // unordered, so it must not suppress the TopK merge.
+        let parent_fetch_already_global = if plan.is::<SortExec>() {
+            parent
+                .projection_safe_global_fetch
+                .is_some_and(|parent_fetch| parent_fetch <= fetch)
+        } else {
+            parent
+                .global_fetch
+                .is_some_and(|parent_fetch| parent_fetch <= fetch)
+        };
+        if parent_fetch_already_global
+            || !should_enforce_global_fetch(&plan)
+            || effective_partition_count(&plan) <= 1
         {
             return Ok(plan);
         }
@@ -146,6 +176,7 @@ impl EnsureGlobalLimitForFetch {
 #[derive(Clone)]
 struct ParentContext {
     global_fetch: Option<usize>,
+    projection_safe_global_fetch: Option<usize>,
     required_ordering: Option<OrderingRequirements>,
     required_distribution: Distribution,
     partitioning_to_restore: Option<Partitioning>,
@@ -156,12 +187,46 @@ impl Default for ParentContext {
     fn default() -> Self {
         Self {
             global_fetch: None,
+            projection_safe_global_fetch: None,
             required_ordering: None,
             required_distribution: Distribution::UnspecifiedDistribution,
             partitioning_to_restore: None,
             preserve_hash_partitioning: false,
         }
     }
+}
+
+fn should_enforce_global_fetch(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<FilterExec>() || plan.is::<SortExec>()
+}
+
+/// A `SortExec` without `preserve_partitioning` reports one output partition even
+/// when its input still has several. `execute` only reads that one partition, so
+/// judge the sort by its input.
+fn effective_partition_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        return sort.input().output_partitioning().partition_count();
+    }
+    plan.output_partitioning().partition_count()
+}
+
+/// `SortExec::execute` calls `input.execute(partition)`. With
+/// `preserve_partitioning=false` the sort advertises one output partition, so a
+/// merge above it would only see `execute(0)`. Sort each input partition first.
+fn sort_that_merge_can_read(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    let Some(sort) = plan.downcast_ref::<SortExec>().cloned() else {
+        return plan;
+    };
+    if sort.preserve_partitioning() || sort.input().output_partitioning().partition_count() <= 1 {
+        return plan;
+    }
+    Arc::new(sort.with_preserve_partitioning(true))
+}
+
+fn can_forward_global_fetch_through_projection(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.is::<SortPreservingMergeExec>()
+        || plan.is::<MergeSortExec>()
+        || plan.is::<GlobalLimitExec>()
 }
 
 fn provided_global_fetch(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
@@ -179,9 +244,13 @@ fn add_global_fetch(
     required_ordering: Option<OrderingRequirements>,
     partitioning_to_restore: Option<Partitioning>,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let plan = if required_ordering.is_some()
-        && let Some(ordering) = plan.output_ordering().cloned()
-    {
+    let plan = sort_that_merge_can_read(plan);
+    let ordering = if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        Some(sort.expr().clone())
+    } else {
+        required_ordering.and_then(|_| plan.output_ordering().cloned())
+    };
+    let plan = if let Some(ordering) = ordering {
         Arc::new(SortPreservingMergeExec::new(ordering, plan).with_fetch(Some(fetch)))
             as Arc<dyn ExecutionPlan>
     } else {
@@ -200,7 +269,12 @@ fn restore_required_partitioning(
         return Ok(plan);
     };
 
-    if partitioning.partition_count() <= 1 || !matches!(&partitioning, Partitioning::Hash(_, _)) {
+    if partitioning.partition_count() <= 1
+        || !matches!(
+            &partitioning,
+            Partitioning::Hash(_, _) | Partitioning::Range(_)
+        )
+    {
         return Ok(plan);
     }
 
@@ -231,6 +305,21 @@ fn partitioning_to_restore_for(
                 .clone()
                 .create_partitioning(child.output_partitioning().partition_count()),
         )
+    }
+}
+
+fn interleave_partitioning_to_restore(
+    plan: &Arc<dyn ExecutionPlan>,
+    child: &Arc<dyn ExecutionPlan>,
+) -> Option<Partitioning> {
+    if !plan.is::<InterleaveExec>() || child.output_partitioning().partition_count() <= 1 {
+        return None;
+    }
+    match child.output_partitioning() {
+        Partitioning::Hash(_, _) | Partitioning::Range(_) => {
+            Some(child.output_partitioning().clone())
+        }
+        _ => None,
     }
 }
 
@@ -281,7 +370,6 @@ mod tests {
     use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
-    use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::test::TestMemoryExec;
     use datafusion_common::{JoinType, NullEquality};
     use datafusion_physical_expr::{LexOrdering, Partitioning, PhysicalSortExpr};
@@ -501,6 +589,309 @@ mod tests {
         assert!(optimized.is::<CoalescePartitionsExec>());
         assert_eq!(optimized.fetch(), Some(1));
         assert_eq!(optimized.output_partitioning().partition_count(), 1);
+    }
+
+    #[test]
+    fn adds_global_limit_for_multi_partition_sort_fetch() {
+        let sort = Arc::new(
+            SortExec::new(ordering(schema().as_ref(), false), unordered_input())
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(2)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(sort, ParentContext::default()).unwrap();
+
+        assert!(optimized.is::<SortPreservingMergeExec>());
+        assert_eq!(optimized.fetch(), Some(2));
+        assert_eq!(optimized.output_partitioning().partition_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_partition_sort_fetch_returns_global_top_k() {
+        let schema = schema();
+        let low =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let high = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![100, 101]))],
+        )
+        .unwrap();
+        let input = Arc::new(
+            TestMemoryExec::try_new(&[vec![low], vec![high]], schema.clone(), None).unwrap(),
+        );
+        let sort = Arc::new(
+            SortExec::new(ordering(schema.as_ref(), true), input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(2)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(sort, ParentContext::default()).unwrap();
+        let batches =
+            datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+
+        assert_eq!(values, vec![101, 100]);
+    }
+
+    #[tokio::test]
+    async fn multi_partition_sort_fetch_with_single_reported_partition_returns_global_top_k() {
+        let schema = schema();
+        let low =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let high = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![100, 101]))],
+        )
+        .unwrap();
+        let input = Arc::new(
+            TestMemoryExec::try_new(&[vec![low], vec![high]], schema.clone(), None).unwrap(),
+        );
+        let sort = Arc::new(
+            SortExec::new(ordering(schema.as_ref(), true), input)
+                .with_preserve_partitioning(false)
+                .with_fetch(Some(2)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(sort, ParentContext::default()).unwrap();
+        {
+            let sort = optimized.children()[0].downcast_ref::<SortExec>().unwrap();
+            assert!(optimized.is::<SortPreservingMergeExec>());
+            assert!(sort.preserve_partitioning());
+            assert_eq!(sort.input().output_partitioning().partition_count(), 2);
+        }
+        let batches =
+            datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+
+        assert_eq!(values, vec![101, 100]);
+    }
+
+    #[tokio::test]
+    async fn optimizer_rule_merges_fetched_sort_when_no_filter_has_a_fetch() {
+        let schema = schema();
+        let low =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let high = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![100, 101]))],
+        )
+        .unwrap();
+        let input = Arc::new(
+            TestMemoryExec::try_new(&[vec![low], vec![high]], schema.clone(), None).unwrap(),
+        );
+        let sort = Arc::new(
+            SortExec::new(ordering(schema.as_ref(), true), input)
+                .with_preserve_partitioning(false)
+                .with_fetch(Some(2)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized = EnsureGlobalLimitForFetch
+            .optimize(sort, &ConfigOptions::default())
+            .unwrap();
+        assert!(optimized.is::<SortPreservingMergeExec>());
+        let batches =
+            datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+
+        assert_eq!(values, vec![101, 100]);
+    }
+
+    #[tokio::test]
+    async fn multi_partition_sort_fetch_uses_sort_key_when_other_ordering_is_advertised() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let make_batch = |a: Vec<i32>, b: Vec<i32>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(a)), Arc::new(Int32Array::from(b))],
+            )
+            .unwrap()
+        };
+        let a_ordering =
+            PhysicalSortExpr::new(col("a", schema.as_ref()).unwrap(), SortOptions::default());
+        let b_ordering =
+            PhysicalSortExpr::new(col("b", schema.as_ref()).unwrap(), SortOptions::default());
+        let ordering_ab = LexOrdering::new([a_ordering.clone(), b_ordering.clone()]).unwrap();
+        let ordering_b = LexOrdering::new([b_ordering]).unwrap();
+        let partitions = vec![
+            vec![make_batch(vec![1, 2], vec![100, 101])],
+            vec![make_batch(vec![3, 4], vec![10, 11])],
+        ];
+        let input = Arc::new(
+            TestMemoryExec::try_new(&partitions, schema, None)
+                .unwrap()
+                .try_with_sort_information(vec![ordering_ab, ordering_b.clone()])
+                .unwrap(),
+        );
+        let sort = Arc::new(
+            SortExec::new(ordering_b.clone(), input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(sort, ParentContext::default()).unwrap();
+        {
+            let merge = optimized.downcast_ref::<SortPreservingMergeExec>().unwrap();
+            assert_eq!(merge.expr(), &ordering_b);
+        }
+        let batches =
+            datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+
+        assert_eq!(values, vec![10]);
+    }
+
+    #[test]
+    fn passes_global_fetch_through_projection() {
+        let (input, ordering) = ordered_input();
+        let sort = Arc::new(
+            SortExec::new(ordering.clone(), input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+        let projection = project_a(sort);
+        let merge = Arc::new(SortPreservingMergeExec::new(ordering, projection).with_fetch(Some(1)))
+            as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(merge, ParentContext::default()).unwrap();
+        let projection = optimized.children()[0];
+        let child = projection.children()[0];
+
+        assert!(projection.is::<ProjectionExec>());
+        assert!(child.is::<SortExec>());
+    }
+
+    #[test]
+    fn does_not_pass_coalesce_fetch_through_projection() {
+        let (input, ordering) = ordered_input();
+        let sort = Arc::new(
+            SortExec::new(ordering, input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+        let projection = project_a(sort);
+        let coalesce = Arc::new(CoalescePartitionsExec::new(projection).with_fetch(Some(1)))
+            as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(coalesce, ParentContext::default()).unwrap();
+        let projection = optimized.children()[0];
+        let child = projection.children()[0];
+
+        assert!(optimized.is::<CoalescePartitionsExec>());
+        assert!(projection.is::<ProjectionExec>());
+        assert!(child.is::<SortPreservingMergeExec>());
+        assert_eq!(child.fetch(), Some(1));
+    }
+
+    #[test]
+    fn does_not_treat_coalesce_fetch_as_ordered_global_fetch() {
+        let (input, ordering) = ordered_input();
+        let sort = Arc::new(
+            SortExec::new(ordering, input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+        let coalesce = Arc::new(CoalescePartitionsExec::new(sort).with_fetch(Some(1)))
+            as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(coalesce, ParentContext::default()).unwrap();
+        let child = optimized.children()[0];
+
+        assert!(optimized.is::<CoalescePartitionsExec>());
+        assert!(child.is::<SortPreservingMergeExec>());
+        assert_eq!(child.fetch(), Some(1));
+    }
+
+    #[test]
+    fn restores_hash_partitioning_under_interleave() {
+        let sorted = Arc::new(
+            SortExec::new(
+                ordering(schema().as_ref(), false),
+                hash_repartition(unordered_input()),
+            )
+            .with_preserve_partitioning(true)
+            .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+        let other = hash_repartition(unordered_input());
+        let interleave = Arc::new(InterleaveExec::try_new(vec![sorted, other]).unwrap())
+            as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(interleave, ParentContext::default()).unwrap();
+        let children = optimized.children();
+
+        assert!(optimized.is::<InterleaveExec>());
+        assert!(children[0].is::<RepartitionExec>());
+        assert!(children[0].children()[0].is::<SortPreservingMergeExec>());
+        assert_eq!(
+            children[0].output_partitioning(),
+            children[1].output_partitioning()
+        );
+        assert_eq!(children[0].output_partitioning().partition_count(), 3);
     }
 
     #[test]
