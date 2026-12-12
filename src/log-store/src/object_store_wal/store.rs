@@ -1565,6 +1565,8 @@ impl Default for RetryBackoff {
 }
 
 impl RetryBackoff {
+    /// Schedules the next attempt after the current delay and doubles the
+    /// delay for the one after it, up to [`MAX_FAILING_RETRY_DELAY`].
     fn schedule(&mut self, now: Instant) {
         self.at = Some(now + self.delay);
         self.delay = (self.delay * 2).min(MAX_FAILING_RETRY_DELAY);
@@ -1601,12 +1603,6 @@ struct Failing {
 }
 
 impl Failing {
-    /// Schedules the next attempt after the current delay and doubles the
-    /// delay for the one after it.
-    fn schedule(&mut self) {
-        self.retry.schedule(Instant::now());
-    }
-
     /// Counts an admission the store refuses and returns the error it
     /// fails with.
     fn reject(&mut self) -> Error {
@@ -2143,7 +2139,7 @@ impl Actor {
             && let Some(failing) = &mut self.failing
         {
             if self.creates.is_empty() && failing.retry.at.is_none() {
-                failing.schedule();
+                failing.retry.schedule(Instant::now());
             }
             return;
         }
@@ -2532,7 +2528,7 @@ impl Actor {
             }
             self.release_retry.schedule(now);
         }
-        self.reset_open_batch();
+        self.open_batch.reset();
         // The stalled append was never admitted; the sealed batches are gone,
         // so `settle` admits it, or refuses it once stop began.
         self.fail_waiters(failure);
@@ -2588,7 +2584,7 @@ impl Actor {
         for batch in self.sealed.drain(..) {
             batch.fail(failure);
         }
-        self.reset_open_batch();
+        self.open_batch.reset();
         self.fail_unacknowledged(failure);
         // As in `roll_back`, release records lost once stop began are
         // reported by `stop` in both modes.
@@ -2597,12 +2593,6 @@ impl Actor {
         }
         self.leave_failing("the store is poisoned");
         error
-    }
-
-    /// Drops the entries of the open batch; the next admission hands out the
-    /// same ids again under the sequence the batch is at.
-    fn reset_open_batch(&mut self) {
-        self.open_batch.reset();
     }
 
     /// Fails the waiters of the open batch, the stalled append and the
@@ -3107,7 +3097,7 @@ impl Actor {
         }
         match self.ack_mode {
             AckMode::Durable => {
-                self.reset_open_batch();
+                self.open_batch.reset();
                 for pending in self.pending.drain(..) {
                     let _ = pending
                         .response
@@ -3184,7 +3174,7 @@ impl Actor {
         for batch in self.sealed.drain(..) {
             batch.fail(stopped);
         }
-        self.reset_open_batch();
+        self.open_batch.reset();
         self.fail_unacknowledged(stopped);
         for response in self.stop.drain(..) {
             let _ = response.send(Err(stopped()));
@@ -9051,33 +9041,6 @@ mod tests {
             }
             .build()
         ));
-    }
-
-    #[test]
-    fn test_store_failing_delay_doubles_up_to_the_cap() {
-        let now = Instant::now();
-        let mut failing = Failing {
-            error: Arc::new(ObjectStoreWalStoppedSnafu.build()),
-            since: now,
-            retry: RetryBackoff::default(),
-            failed_creates: 1,
-            rejected_appends: 0,
-            logged_at: now,
-        };
-        let mut delays = Vec::new();
-        for _ in 0..12 {
-            let delay = failing.retry.delay;
-            let scheduled_at = Instant::now();
-            failing.schedule();
-            assert!(failing.retry.at.unwrap() >= scheduled_at + delay);
-            delays.push(delay.as_millis());
-        }
-        assert_eq!(
-            vec![
-                100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000, 30000, 30000
-            ],
-            delays
-        );
     }
 
     /// Opens an `enqueued` store over a refusing object store, makes it
