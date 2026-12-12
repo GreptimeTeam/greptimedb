@@ -29,7 +29,7 @@ use crate::access_layer::{
     EncodedSstIndexBuildParams, FilePathProvider, Metrics, OperationType, RegionFilePathFactory,
     SstInfoArray, SstWriteRequest, TempFileCleaner, WriteCachePathProvider, new_fs_cache_store,
 };
-use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey, IndexValue};
+use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey};
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
@@ -176,7 +176,7 @@ impl WriteCache {
     /// Build the puffin manager
     pub(crate) fn build_puffin_manager(&self) -> SstPuffinManager {
         let store = self.file_cache.local_store();
-        let path_provider = WriteCachePathProvider::new(self.file_cache.clone());
+        let path_provider = WriteCachePathProvider::for_staging(self.file_cache.clone());
         self.puffin_manager_factory.build(store, path_provider)
     }
 
@@ -204,7 +204,7 @@ impl WriteCache {
 
         // Write to cache first
         let cache_start = Instant::now();
-        let cache_path = self.file_cache.cache_file_path(parquet_key);
+        let cache_path = self.file_cache.staging_file_path(parquet_key);
         let store = self.file_cache.local_store();
         let cleaner = TempFileCleaner::new(region_id, store.clone());
         let write_res = store
@@ -306,7 +306,7 @@ impl WriteCache {
         let override_sequence = write_request.sequence_override();
 
         let store = self.file_cache.local_store();
-        let path_provider = WriteCachePathProvider::new(self.file_cache.clone());
+        let path_provider = WriteCachePathProvider::for_staging(self.file_cache.clone());
         let indexer = IndexerBuilderImpl {
             index_build_inputs: write_request.index_build_inputs,
             build_type: write_request.op_type.into(),
@@ -489,19 +489,19 @@ impl WriteCache {
     ) -> Result<()> {
         let region_id = index_key.region_id;
         let file_id = index_key.file_id;
-        let cache_path = self.file_cache.cache_file_path(index_key);
+        let staged_path = self.file_cache.staging_file_path(index_key);
 
         let start = Instant::now();
         let cached_value = self
             .file_cache
             .local_store()
-            .stat(&cache_path)
+            .stat(&staged_path)
             .await
             .context(error::OpenDalSnafu)?;
         let mut reader = self
             .file_cache
             .local_store()
-            .reader_with(&cache_path)
+            .reader_with(&staged_path)
             .chunk(options.write_buffer_size.as_bytes().max(1) as usize)
             .await
             .context(error::OpenDalSnafu)?
@@ -573,11 +573,14 @@ impl WriteCache {
             start.elapsed(),
         );
 
-        let index_value = IndexValue {
-            file_size: bytes_written,
-        };
-        // Register to file cache
-        self.file_cache.put(index_key, index_value).await;
+        if let Err(error) = self
+            .file_cache
+            .publish(index_key, &staged_path, bytes_written)
+            .await
+        {
+            common_telemetry::warn!(error; "Failed to cache uploaded file {staged_path}");
+            self.file_cache.remove_staged(index_key).await;
+        }
 
         Ok(())
     }
@@ -627,7 +630,10 @@ impl NarthexUpload {
         self.uploaded.push(key);
         let disk = self.cache.file_cache();
         disk.local_store()
-            .rename(&WriteCache::narthex_stage(path), &disk.cache_file_path(key))
+            .rename(
+                &WriteCache::narthex_stage(path),
+                &disk.staging_file_path(key),
+            )
             .await
             .context(error::OpenDalSnafu)?;
         self.cache
@@ -821,7 +827,7 @@ mod tests {
         let key = IndexKey::new(RegionId::new(1024, 1), FileId::random(), FileType::Parquet);
         let data = vec![42; 1024 * 1024];
         local_store
-            .write(&cache.file_cache.cache_file_path(key), data.clone())
+            .write(&cache.file_cache.staging_file_path(key), data.clone())
             .await
             .unwrap();
         let result = cache
@@ -922,7 +928,7 @@ mod tests {
             .await;
         let key = IndexKey::new(RegionId::new(1024, 1), FileId::random(), FileType::Parquet);
         local_store
-            .write(&cache.file_cache.cache_file_path(key), vec![42; 4096])
+            .write(&cache.file_cache.staging_file_path(key), vec![42; 4096])
             .await
             .unwrap();
         assert!(!cache.file_cache.contains_key(&key));
@@ -1090,7 +1096,7 @@ mod tests {
             .await;
         let key = IndexKey::new(RegionId::new(1024, 1), FileId::random(), FileType::Parquet);
         local_store
-            .write(&cache.file_cache.cache_file_path(key), vec![42; 4096])
+            .write(&cache.file_cache.staging_file_path(key), vec![42; 4096])
             .await
             .unwrap();
         let err = cache
@@ -1290,7 +1296,7 @@ mod tests {
         assert!(remote_data.len() > chunk_size);
         remote_chunks.assert_chunks(&sst_upload_path, chunk_size, remote_data.len());
         local_chunks.assert_chunks(
-            &write_cache.file_cache.cache_file_path(key),
+            &write_cache.file_cache.staging_file_path(key),
             chunk_size,
             cache_data.len(),
         );

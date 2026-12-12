@@ -75,12 +75,12 @@ impl NarthexBulkPart {
                 let files = cache.file_cache();
                 write_object(
                     &files.local_store(),
-                    &files.cache_file_path(key),
+                    &files.staging_file_path(key),
                     bytes.clone(),
                 )
                 .await
                 .context(OpenDalSnafu)?;
-                cache
+                if let Err(error) = cache
                     .upload(
                         key,
                         &path,
@@ -90,7 +90,11 @@ impl NarthexBulkPart {
                             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
                         },
                     )
-                    .await?;
+                    .await
+                {
+                    files.remove_staged(key).await;
+                    return Err(error);
+                }
             } else if let Err(error) = write_object(store, &path, bytes.clone()).await {
                 if !preserve_existing
                     && let Err(err) = store.delete_with(prefix).recursive(true).await
