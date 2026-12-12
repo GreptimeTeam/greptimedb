@@ -158,7 +158,15 @@ fn scoped_gc_instruction(
                     .map(|version| (*region, *version))
             })
             .collect(),
-        cross_region_refs: HashMap::new(),
+        cross_region_refs: regions
+            .iter()
+            .filter_map(|region| {
+                full_manifest
+                    .cross_region_refs
+                    .get(region)
+                    .map(|referencing| (*region, referencing.clone()))
+            })
+            .collect(),
     };
 
     instruction::Instruction::PackedGcRegions(PackedGcRegions {
@@ -1177,10 +1185,17 @@ mod tests {
     fn test_scoped_gc_instruction_selects_and_scopes_manifest() {
         let region = RegionId::new(7, 3);
         let other = RegionId::new(7, 4);
+        let destination = RegionId::new(7, 5);
         let mut manifest = FileRefsManifest::default();
         manifest.file_refs.insert(region, HashSet::new());
         manifest.file_refs.insert(other, HashSet::new());
         manifest.manifest_version.insert(region, 42);
+        manifest
+            .cross_region_refs
+            .insert(region, HashSet::from([destination]));
+        manifest
+            .cross_region_refs
+            .insert(other, HashSet::from([destination]));
 
         let packed = scoped_gc_instruction(vec![region], &manifest, true);
         let Instruction::PackedGcRegions(packed) = packed else {
@@ -1197,11 +1212,10 @@ mod tests {
                 .file_refs
                 .contains_key(&other)
         );
-        assert!(
-            packed
-                .packed_file_refs_manifest
-                .cross_region_refs
-                .is_empty()
+        assert_eq!(
+            packed.packed_file_refs_manifest.cross_region_refs,
+            HashMap::from([(region, HashSet::from([destination]))]),
+            "a scoped pass must know which regions still import files from its regions"
         );
     }
 

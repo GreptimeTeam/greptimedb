@@ -1539,7 +1539,13 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         )
         .await
         .unwrap();
-        worker.run().await.unwrap();
+        let report = worker.run().await.unwrap();
+        if phase == 0 {
+            assert!(
+                report.need_retry_regions.contains(&owner),
+                "the pass cannot inspect the importing region, so it defers: {report:?}"
+            );
+        }
         let expected = match phase {
             0 => [true, true, true],
             1 => [true, false, true], // Series coverage does not own the unpinned samples.
@@ -1606,6 +1612,275 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         }
     }
     engine.stop().await.unwrap();
+}
+
+// ---- GC closure regression sequences --------------------------------------
+//
+// Sequence 2: a shared artifact lives in its owner's region dir. A snapshot taken
+// while the owner was still open carries no `file_refs[owner]`, so a later pass on
+// the dropped owner must protect the artifact from its cross-region references.
+
+/// Sequence 2: a shared artifact of a dropped source region.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn test_gc_closure_seq2_shared_artifact_after_source_region_drop() {
+    use common_recordbatch::RecordBatches;
+    use store_api::codec::PrimaryKeyEncoding;
+    use store_api::region_request::RegionDropRequest;
+    use store_api::storage::ScanRequest;
+
+    use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    let mut env = TestEnv::new().await;
+    env = env.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                unknown_file_lingering_time: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let src = RegionId::new(5, 1);
+    let dst = RegionId::new(5, 2);
+    let mut request = CreateRequestBuilder::new()
+        .tag_num(1)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .insert_option("append_mode", "true")
+        .insert_option("preserve_row_sequence", "true")
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    request
+        .column_metadatas
+        .extend(reserved.column_metadatas.into_iter().take(2));
+    request
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    for region_id in [src, dst] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let key = crate::test_util::sst_util::new_sparse_primary_key(
+        &["api"],
+        &engine.get_region(src).unwrap().metadata(),
+        src.table_id(),
+        7,
+    );
+    engine
+        .handle_request(
+            src,
+            crate::test_util::sparse_metric_put(key, 1000, Some(1.0)),
+        )
+        .await
+        .unwrap();
+    flush_region(&engine, src, None).await;
+
+    let src_region = engine.get_region(src).unwrap();
+    let source = src_region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .next()
+        .expect("the flush must produce one SST")
+        .meta_ref()
+        .clone();
+    let shared = FileMeta {
+        // Cross-region references come from repartition remap now; the level is incidental.
+        level: 0,
+        ..source.clone()
+    };
+    engine
+        .edit_region(
+            dst,
+            RegionEdit {
+                files_to_add: vec![shared.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dst_region = engine.get_region(dst).unwrap();
+    assert!(
+        dst_region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .any(|level| level.files.contains_key(&shared.file_id)),
+        "the shared import must be visible in dst"
+    );
+    let src_dir = src_region.access_layer.build_region_dir(src);
+    let inventory: Vec<String> = source
+        .narthex_objects(&src_dir)
+        .expect("a Narthex source owns artifact objects")
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    let store = src_region.access_layer.object_store().clone();
+    assert!(!inventory.is_empty());
+    for path in &inventory {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "{path} exists before the drop"
+        );
+    }
+
+    // Control: dst reads the shared artifact while its objects exist.
+    let before = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(dst, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let before_rows: usize = before.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(1, before_rows, "dst reads the shared artifact");
+
+    // (a) the snapshot both regions report, with src -> dst related.
+    let snapshot = engine
+        .get_snapshot_of_file_refs([src, dst], HashMap::from([(src, HashSet::from([dst]))]))
+        .await
+        .unwrap();
+
+    // (b) drop the source region for real.
+    engine
+        .handle_request(
+            src,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(engine.find_region(src).is_none());
+    for path in &inventory {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "{path} survives the drop"
+        );
+    }
+
+    // (c) one real full-listing round: dst still hosts the file, src is dropped.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let worker = LocalGcWorker::try_new(
+        dst_region.access_layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(src, None), (dst, Some(dst_region.clone()))]),
+        engine.mito_config().gc.clone(),
+        snapshot,
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+
+    // (d) the dropped owner keeps every object dst still imports.
+    for path in &inventory {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "{path} survives the dropped owner's pass: {report:?}"
+        );
+    }
+    assert!(
+        !report.need_retry_regions.contains(&src),
+        "the pass verified dst's manifest, so it settled the region: {report:?}"
+    );
+    let read: Result<usize, String> = match engine.scan_to_stream(dst, ScanRequest::default()).await
+    {
+        Ok(stream) => RecordBatches::try_collect(stream)
+            .await
+            .map(|batches| batches.iter().map(|batch| batch.num_rows()).sum())
+            .map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
+    };
+    assert_eq!(read.ok(), Some(1), "dst still reads the shared artifact");
+    let open = match dst_region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .find_map(|level| level.files.get(&shared.file_id))
+        .cloned()
+    {
+        Some(handle) => crate::series_index::samples::reader::SamplesReader::open(
+            store.clone(),
+            handle,
+            &dst_region.access_layer.build_region_dir(src),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string()),
+        None => Ok(()),
+    };
+    assert!(
+        open.is_ok(),
+        "dst's shared artifact stays openable: {open:?}"
+    );
+
+    // (e) once dst releases the shared artifact, the same round reclaims it.
+    engine
+        .handle_request(
+            dst,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(engine.find_region(dst).is_none());
+    let released = engine
+        .get_snapshot_of_file_refs([src, dst], HashMap::new())
+        .await
+        .unwrap();
+    assert!(
+        released.cross_region_refs.is_empty(),
+        "no region imports files from src anymore: {released:?}"
+    );
+    let worker = LocalGcWorker::try_new(
+        src_region.access_layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(src, None)]),
+        engine.mito_config().gc.clone(),
+        released,
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    for path in &inventory {
+        assert!(
+            !store.exists(path).await.unwrap(),
+            "{path} is reclaimed once dst releases it: {report:?}"
+        );
+    }
+    assert!(
+        report
+            .deleted_files
+            .get(&src)
+            .is_some_and(|files| files.contains(&shared.file_id)),
+        "the released artifact is reported as reclaimed: {report:?}"
+    );
 }
 
 /// Helper to write a dummy parquet file to an in-memory object store and
