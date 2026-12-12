@@ -339,7 +339,7 @@ async fn remove_region_with_retry(
                 info!("Region {} is dropped, force: {}", region_path, force);
                 // The region directory has been physically deleted; fire the
                 // terminal file-lifecycle event. The partial-drop/global-GC path
-                // never reaches here (it does not delete the directory itself).
+                // never reaches here.
                 if let Some(hook_payload) = hook_payload {
                     hook_payload
                         .hook
@@ -390,7 +390,12 @@ async fn later_drop_task_with_global_gc(
         )
         .await
     } else {
-        // left for global gc
+        // Global GC may have reclaimed the region on another datanode before this drop wrote the
+        // marker, and it won't find the region again. Remove the directory if no SST is left;
+        // otherwise leave it for global GC.
+        if let Err(err) = remove_region_dir_once(&region_path, &object_store, false).await {
+            warn!(err; "Failed to remove the directory of dropped region {}", region_id);
+        }
         dropping_regions.remove_region(region_id);
         true
     }

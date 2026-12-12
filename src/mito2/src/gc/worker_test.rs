@@ -1771,6 +1771,85 @@ async fn test_gc_removes_dropped_region_dir_after_last_sst() {
 }
 
 #[tokio::test]
+async fn test_partial_drop_after_gc_removes_dropped_region_dir() {
+    use store_api::region_request::RegionDropRequest;
+
+    use crate::engine::listener::DropListener;
+
+    let mut env = TestEnv::new().await;
+    env = env.with_file_ref_manager(Arc::new(
+        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+    ));
+    let listener = Arc::new(DropListener::new(std::time::Duration::from_millis(100)));
+    let engine = env
+        .create_engine_with(
+            MitoConfig {
+                gc: GcConfig {
+                    enable: true,
+                    lingering_time: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    let request = CreateRequestBuilder::new().build();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&request),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    let layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+
+    // GC on another datanode reclaims the retired region before its former leader drops it.
+    let worker = LocalGcWorker::try_new(
+        layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, None)]),
+        engine.mito_config().gc.clone(),
+        FileRefsManifest::default(),
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    assert!(report.need_retry_regions.is_empty());
+    assert!(!store.exists(&region_dir).await.unwrap());
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Drop(RegionDropRequest {
+                partial_drop: true,
+                fast_path: false,
+                force: false,
+            }),
+        )
+        .await
+        .unwrap();
+    listener.wait().await;
+    let marker = object_store::util::join_path(&region_dir, DROPPING_MARKER_FILE);
+    assert!(!store.exists(&marker).await.unwrap());
+}
+
+#[tokio::test]
 async fn test_gc_keeps_tombstone_of_retired_region_until_closed() {
     use store_api::region_request::RegionCloseRequest;
 
