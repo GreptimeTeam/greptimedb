@@ -1806,33 +1806,50 @@ fn assert_finalize_routes_partial_state(
         "{context}: Final node must have one input:\n{plan}"
     );
     let input = through_cooperative(children[0]);
-    assert!(
-        input.is::<SeriesRepartitionExec>(),
-        "{context}: the {stage} Final must route the Partial state through `SeriesRepartitionExec`, \
-         got `{}`:\n{plan}",
-        input.name()
-    );
-    let repartition = input
-        .downcast_ref::<SeriesRepartitionExec>()
-        .expect("the Final's input is a SeriesRepartitionExec");
-    assert_eq!(
-        owners,
-        repartition.outputs(),
-        "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
-    );
-    assert_eq!(
-        owners,
-        input.properties().output_partitioning().partition_count(),
-        "{context}: the {stage} Final's state router must declare {owners} partition(s):\n{plan}"
-    );
-    assert!(
-        matches!(
-            repartition.routing_policy(),
-            SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
+    // A distributed plan runs the Partial on the regions, so the state arrives through
+    // `MergeScanExec`; with one region its single partition already has one owner.
+    let (repartition, routed) = match input.downcast_ref::<SeriesRepartitionExec>() {
+        Some(repartition) => {
+            let routed = repartition.children();
+            assert_eq!(
+                1,
+                routed.len(),
+                "{context}: the state router must have one input:\n{plan}"
+            );
+            (Some(repartition), through_cooperative(routed[0]))
+        }
+        None => (None, input),
+    };
+    match repartition {
+        Some(repartition) => {
+            assert_eq!(
+                owners,
+                repartition.outputs(),
+                "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
+            );
+            assert_eq!(
+                owners,
+                input.properties().output_partitioning().partition_count(),
+                "{context}: the {stage} Final's state router must declare {owners} partition(s):\n{plan}"
+            );
+            assert!(
+                matches!(
+                    repartition.routing_policy(),
+                    SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
+                ),
+                "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
+                repartition.routing_policy()
+            );
+        }
+        None => assert!(
+            routed.is::<MergeScanExec>()
+                && expect_single_owner
+                && routed.properties().output_partitioning().partition_count() == 1,
+            "{context}: the {stage} Final must route the Partial state through \
+             `SeriesRepartitionExec`, got `{}`:\n{plan}",
+            routed.name()
         ),
-        "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
-        repartition.routing_policy()
-    );
+    }
     assert_eq!(
         owners,
         finalize
@@ -1841,34 +1858,41 @@ fn assert_finalize_routes_partial_state(
             .partition_count(),
         "{context}: the {stage} Final must have {owners} partition(s):\n{plan}"
     );
-    let routed = repartition.children();
-    assert_eq!(
-        1,
-        routed.len(),
-        "{context}: the state router must have one input:\n{plan}"
-    );
-    let partial = through_cooperative(routed[0]);
-    assert!(
-        partial.is::<FusedSeriesExec>(),
-        "{context}: the {stage} Final's state router must read the Partial producer itself, got \
-         `{}`:\n{plan}",
-        partial.name()
-    );
-    assert!(
-        Arc::ptr_eq(partial, producer),
-        "{context}: the {stage} Final must fold the captured Partial producer, not a node from \
-         another tree:\n{plan}"
-    );
+    if routed.is::<MergeScanExec>() {
+        assert_eq!(
+            producer.schema(),
+            routed.schema(),
+            "{context}: the merge scan must deliver the region's Partial state-frame schema:\n{plan}"
+        );
+    } else {
+        assert!(
+            routed.is::<FusedSeriesExec>(),
+            "{context}: the {stage} Final's state router must read the Partial producer itself, \
+             got `{}`:\n{plan}",
+            routed.name()
+        );
+        assert!(
+            Arc::ptr_eq(routed, producer),
+            "{context}: the {stage} Final must fold the captured Partial producer, not a node \
+             from another tree:\n{plan}"
+        );
+    }
     assert_eq!(
         SCAN_PARTITIONS,
-        partial.properties().output_partitioning().partition_count(),
+        producer
+            .properties()
+            .output_partitioning()
+            .partition_count(),
         "{context}: the Partial producer must fold on the {SCAN_PARTITIONS} scan partitions:\n{plan}"
     );
-    assert_eq!(
-        producer.schema(),
-        repartition.schema(),
-        "{context}: the state router must preserve the Partial state-frame schema:\n{plan}"
-    );
+
+    if let Some(repartition) = repartition {
+        assert_eq!(
+            producer.schema(),
+            repartition.schema(),
+            "{context}: the state router must preserve the Partial state-frame schema:\n{plan}"
+        );
+    }
 
     let producer_schema = producer.schema();
     let producer_plan = NodeDisplay(producer.as_ref()).to_string();

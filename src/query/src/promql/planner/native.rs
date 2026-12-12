@@ -1838,8 +1838,25 @@ impl PromPlanner {
         // selector too.
         let spans_regions = query_engine_state.with_dist_planner();
         let canonical_merge = contains_canonical_merge(root);
+        // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
+        // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
+        // samples, and the `Final` merges the states above them. A table whose series can span
+        // regions still reads through a source below (`split_series`), which keeps the `Partial`
+        // above the regions. Histogram inputs stay above too: the infos a `Partial` records on
+        // skipped histogram samples go to the collector of the process that runs it.
+        let partial_on_regions = spans_regions
+            && !cross_table
+            && selectors.len() == 1
+            && statement_kind != Some(FieldKind::Histogram)
+            && !canonical_merge
+            && required_placement
+            && !prepared
+                .iter()
+                .any(|(scan, ..)| is_sourced_plan(scan) || is_empty_discovered_input(scan))
+            && native_tree_supported(&tree)
+            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
         let per_source_inputs = cross_table
-            || spans_regions
+            || (spans_regions && !partial_on_regions)
             || (any_partitioned && canonical_merge)
             || (multi_input
                 && (any_partitioned

@@ -29,14 +29,13 @@ tql explain (1752591864, 1752592164, '30s') max by (a, b, c) (max_over_time(aggr
 |               | Aggregate: max by [a, b, c] final                                                                                                                                                    |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   FusedSeries: (output: series_frame)                                                                                                                                                |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                                                    |
+|               | FusedSeries: (output: series_frame)                                                                                                                                                  |
 |               | native_tree=[                                                                                                                                                                        |
 |               | Aggregate: max by [a, b, c] partial                                                                                                                                                  |
 |               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
 |               |     Input: raw samples source=0, contiguous                                                                                                                                          |
 |               | ]                                                                                                                                                                                    |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                                                                                  |
-|               | RawSeriesSource: metric=aggr_optimize_not, tags=[a, b, c, d], fields=[greptime_value]                                                                                                |
 |               |   TableScan: aggr_optimize_not, partial_filters=[greptime_timestamp > TimestampMillisecond(1752591744000, None) AND greptime_timestamp <= TimestampMillisecond(1752592164000, None)] |
 |               | ]]                                                                                                                                                                                   |
 | physical_plan | FusedSeriesExec                                                                                                                                                                      |
@@ -44,15 +43,8 @@ tql explain (1752591864, 1752592164, '30s') max by (a, b, c) (max_over_time(aggr
 |               | Aggregate: max by [a, b, c] final                                                                                                                                                    |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=4                                                                                                                               |
-|               |     FusedSeriesExec: (output: series_frame)                                                                                                                                          |
-|               | native_tree=[                                                                                                                                                                        |
-|               | Aggregate: max by [a, b, c] partial                                                                                                                                                  |
-|               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
-|               |     Input: raw samples source=0, contiguous                                                                                                                                          |
-|               | ]                                                                                                                                                                                    |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                           |
-|               |         MergeScanExec: REDACTED
+|               |   SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                               |
+|               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                                                      |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -75,22 +67,25 @@ tql analyze (1752591864, 1752592164, '30s') max by (a, b, c) (max_over_time(aggr
 |_|_|_Input: aggregate state_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: max by [a, b, c] partial, REDACTED
 |_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: max by [a, b, c] partial, REDACTED
+|_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -111,14 +106,13 @@ tql explain (1752591864, 1752592164, '30s') sum by (a, b) (max_over_time(aggr_op
 |               | Aggregate: sum by [a, b] final                                                                                                                                                       |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   FusedSeries: (output: series_frame)                                                                                                                                                |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                                                    |
+|               | FusedSeries: (output: series_frame)                                                                                                                                                  |
 |               | native_tree=[                                                                                                                                                                        |
 |               | Aggregate: sum by [a, b] partial                                                                                                                                                     |
 |               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
 |               |     Input: raw samples source=0, contiguous                                                                                                                                          |
 |               | ]                                                                                                                                                                                    |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                                                                                  |
-|               | RawSeriesSource: metric=aggr_optimize_not, tags=[a, b, c, d], fields=[greptime_value]                                                                                                |
 |               |   TableScan: aggr_optimize_not, partial_filters=[greptime_timestamp > TimestampMillisecond(1752591744000, None) AND greptime_timestamp <= TimestampMillisecond(1752592164000, None)] |
 |               | ]]                                                                                                                                                                                   |
 | physical_plan | FusedSeriesExec                                                                                                                                                                      |
@@ -126,15 +120,8 @@ tql explain (1752591864, 1752592164, '30s') sum by (a, b) (max_over_time(aggr_op
 |               | Aggregate: sum by [a, b] final                                                                                                                                                       |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=4                                                                                                                               |
-|               |     FusedSeriesExec: (output: series_frame)                                                                                                                                          |
-|               | native_tree=[                                                                                                                                                                        |
-|               | Aggregate: sum by [a, b] partial                                                                                                                                                     |
-|               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
-|               |     Input: raw samples source=0, contiguous                                                                                                                                          |
-|               | ]                                                                                                                                                                                    |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                           |
-|               |         MergeScanExec: REDACTED
+|               |   SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                               |
+|               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                                                      |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -157,22 +144,25 @@ tql analyze (1752591864, 1752592164, '30s') sum by (a, b) (max_over_time(aggr_op
 |_|_|_Input: aggregate state_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: sum by [a, b] partial, REDACTED
 |_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [a, b] partial, REDACTED
+|_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -193,14 +183,13 @@ tql explain (1752591864, 1752592164, '30s') avg by (a) (max_over_time(aggr_optim
 |               | Aggregate: avg by [a] final                                                                                                                                                          |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   FusedSeries: (output: series_frame)                                                                                                                                                |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                                                    |
+|               | FusedSeries: (output: series_frame)                                                                                                                                                  |
 |               | native_tree=[                                                                                                                                                                        |
 |               | Aggregate: avg by [a] partial                                                                                                                                                        |
 |               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
 |               |     Input: raw samples source=0, contiguous                                                                                                                                          |
 |               | ]                                                                                                                                                                                    |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                                                                                  |
-|               | RawSeriesSource: metric=aggr_optimize_not, tags=[a, b, c, d], fields=[greptime_value]                                                                                                |
 |               |   TableScan: aggr_optimize_not, partial_filters=[greptime_timestamp > TimestampMillisecond(1752591744000, None) AND greptime_timestamp <= TimestampMillisecond(1752592164000, None)] |
 |               | ]]                                                                                                                                                                                   |
 | physical_plan | FusedSeriesExec                                                                                                                                                                      |
@@ -208,15 +197,8 @@ tql explain (1752591864, 1752592164, '30s') avg by (a) (max_over_time(aggr_optim
 |               | Aggregate: avg by [a] final                                                                                                                                                          |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=4                                                                                                                               |
-|               |     FusedSeriesExec: (output: series_frame)                                                                                                                                          |
-|               | native_tree=[                                                                                                                                                                        |
-|               | Aggregate: avg by [a] partial                                                                                                                                                        |
-|               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
-|               |     Input: raw samples source=0, contiguous                                                                                                                                          |
-|               | ]                                                                                                                                                                                    |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                           |
-|               |         MergeScanExec: REDACTED
+|               |   SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                               |
+|               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                                                      |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -239,22 +221,25 @@ tql analyze (1752591864, 1752592164, '30s') avg by (a) (max_over_time(aggr_optim
 |_|_|_Input: aggregate state_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: avg by [a] partial, REDACTED
 |_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: avg by [a] partial, REDACTED
+|_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -275,14 +260,13 @@ tql explain (1752591864, 1752592164, '30s') count by (a, b, c, d) (max_over_time
 |               | Aggregate: count by [a, b, c, d] final                                                                                                                                               |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   FusedSeries: (output: series_frame)                                                                                                                                                |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                                                    |
+|               | FusedSeries: (output: series_frame)                                                                                                                                                  |
 |               | native_tree=[                                                                                                                                                                        |
 |               | Aggregate: count by [a, b, c, d] partial                                                                                                                                             |
 |               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
 |               |     Input: raw samples source=0, contiguous                                                                                                                                          |
 |               | ]                                                                                                                                                                                    |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                                                                                  |
-|               | RawSeriesSource: metric=aggr_optimize_not, tags=[a, b, c, d], fields=[greptime_value]                                                                                                |
 |               |   TableScan: aggr_optimize_not, partial_filters=[greptime_timestamp > TimestampMillisecond(1752591744000, None) AND greptime_timestamp <= TimestampMillisecond(1752592164000, None)] |
 |               | ]]                                                                                                                                                                                   |
 | physical_plan | FusedSeriesExec                                                                                                                                                                      |
@@ -290,15 +274,8 @@ tql explain (1752591864, 1752592164, '30s') count by (a, b, c, d) (max_over_time
 |               | Aggregate: count by [a, b, c, d] final                                                                                                                                               |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=4                                                                                                                               |
-|               |     FusedSeriesExec: (output: series_frame)                                                                                                                                          |
-|               | native_tree=[                                                                                                                                                                        |
-|               | Aggregate: count by [a, b, c, d] partial                                                                                                                                             |
-|               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
-|               |     Input: raw samples source=0, contiguous                                                                                                                                          |
-|               | ]                                                                                                                                                                                    |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                           |
-|               |         MergeScanExec: REDACTED
+|               |   SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                               |
+|               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                                                      |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -321,22 +298,25 @@ tql analyze (1752591864, 1752592164, '30s') count by (a, b, c, d) (max_over_time
 |_|_|_Input: aggregate state_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: count by [a, b, c, d] partial, REDACTED
 |_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: count by [a, b, c, d] partial, REDACTED
+|_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -357,14 +337,13 @@ tql explain (1752591864, 1752592164, '30s') min by (b, c, d) (max_over_time(aggr
 |               | Aggregate: min by [b, c, d] final                                                                                                                                                    |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   FusedSeries: (output: series_frame)                                                                                                                                                |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                                                    |
+|               | FusedSeries: (output: series_frame)                                                                                                                                                  |
 |               | native_tree=[                                                                                                                                                                        |
 |               | Aggregate: min by [b, c, d] partial                                                                                                                                                  |
 |               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
 |               |     Input: raw samples source=0, contiguous                                                                                                                                          |
 |               | ]                                                                                                                                                                                    |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                                                                                  |
-|               | RawSeriesSource: metric=aggr_optimize_not, tags=[a, b, c, d], fields=[greptime_value]                                                                                                |
 |               |   TableScan: aggr_optimize_not, partial_filters=[greptime_timestamp > TimestampMillisecond(1752591744000, None) AND greptime_timestamp <= TimestampMillisecond(1752592164000, None)] |
 |               | ]]                                                                                                                                                                                   |
 | physical_plan | FusedSeriesExec                                                                                                                                                                      |
@@ -372,15 +351,8 @@ tql explain (1752591864, 1752592164, '30s') min by (b, c, d) (max_over_time(aggr
 |               | Aggregate: min by [b, c, d] final                                                                                                                                                    |
 |               |   Input: aggregate state                                                                                                                                                             |
 |               | ]                                                                                                                                                                                    |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=4                                                                                                                               |
-|               |     FusedSeriesExec: (output: series_frame)                                                                                                                                          |
-|               | native_tree=[                                                                                                                                                                        |
-|               | Aggregate: min by [b, c, d] partial                                                                                                                                                  |
-|               |   Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11                                                                                                  |
-|               |     Input: raw samples source=0, contiguous                                                                                                                                          |
-|               | ]                                                                                                                                                                                    |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                           |
-|               |         MergeScanExec: REDACTED
+|               |   SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                                               |
+|               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                                                      |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -403,22 +375,25 @@ tql analyze (1752591864, 1752592164, '30s') min by (b, c, d) (max_over_time(aggr
 |_|_|_Input: aggregate state_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: min by [b, c, d] partial, REDACTED
 |_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: min by [b, c, d] partial, REDACTED
+|_|_|_Window: max_over_time [120000ms] offset 0 anchor - on grid 1752591864000/30000x11, REDACTED
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -439,14 +414,13 @@ tql explain sum(aggr_optimize_not);
 |               | Aggregate: sum by [] final                                                                                                                                         |
 |               |   Input: aggregate state                                                                                                                                           |
 |               | ]                                                                                                                                                                  |
-|               |   FusedSeries: (output: series_frame)                                                                                                                              |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                                                                  |
+|               | FusedSeries: (output: series_frame)                                                                                                                                |
 |               | native_tree=[                                                                                                                                                      |
 |               | Aggregate: sum by [] partial                                                                                                                                       |
 |               |   Instant: lookback 300000ms offset 0 on grid 0/300000x1                                                                                                           |
 |               |     Input: raw samples source=0, contiguous                                                                                                                        |
 |               | ]                                                                                                                                                                  |
-|               |     MergeScan [is_placeholder=false, remote_input=[                                                                                                                |
-|               | RawSeriesSource: metric=aggr_optimize_not, tags=[a, b, c, d], fields=[greptime_value]                                                                              |
 |               |   TableScan: aggr_optimize_not, partial_filters=[greptime_timestamp > TimestampMillisecond(-300000, None) AND greptime_timestamp <= TimestampMillisecond(0, None)] |
 |               | ]]                                                                                                                                                                 |
 | physical_plan | FusedSeriesExec                                                                                                                                                    |
@@ -454,15 +428,8 @@ tql explain sum(aggr_optimize_not);
 |               | Aggregate: sum by [] final                                                                                                                                         |
 |               |   Input: aggregate state                                                                                                                                           |
 |               | ]                                                                                                                                                                  |
-|               |   SeriesRepartitionExec: outputs=1, input_partitions=4                                                                                                             |
-|               |     FusedSeriesExec: (output: series_frame)                                                                                                                        |
-|               | native_tree=[                                                                                                                                                      |
-|               | Aggregate: sum by [] partial                                                                                                                                       |
-|               |   Instant: lookback 300000ms offset 0 on grid 0/300000x1                                                                                                           |
-|               |     Input: raw samples source=0, contiguous                                                                                                                        |
-|               | ]                                                                                                                                                                  |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=2                                                                                                         |
-|               |         MergeScanExec: REDACTED
+|               |   SeriesRepartitionExec: outputs=1, input_partitions=2                                                                                                             |
+|               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                                    |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -485,22 +452,25 @@ tql analyze sum(aggr_optimize_not);
 |_|_|_Input: aggregate state_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: sum by [] partial, REDACTED
 |_|_|_Instant: lookback 300000ms offset 0 on grid 0/300000x1_|
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: sum by [] partial, REDACTED
+|_|_|_Instant: lookback 300000ms offset 0 on grid 0/300000x1_|
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
