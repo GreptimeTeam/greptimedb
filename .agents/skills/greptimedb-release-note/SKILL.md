@@ -242,16 +242,25 @@ them; name the user-visible effect instead. Each fact appears in one curated sec
   biggest changes. Do not list every highlight. For a pre-release, the second sentence asks
   readers to try it; the feedback links live in `### Try it`.
 - **Pick highlights with the user first** (minor releases and pre-releases). Group the PRs
-  left after subtraction, before trimming, into clusters by user-facing area and list the candidate clusters (PR count, one-line benefit, whether the
-  feature is enabled, documented, or still experimental). Propose four to six and confirm the
-  pick before writing.
+  left after subtraction, before trimming, into clusters by user-facing area and list the
+  candidate clusters (PR count, one-line benefit, whether the feature is enabled, documented,
+  or still experimental). Propose five to eight subsections, themed ones included, and
+  confirm the pick before writing.
 - **`### 👍 Highlights`** — one `####` subsection per pick, at most four sentences each:
   what users can now do or what gets better, how to turn it on or use it, and its limits.
   Each needs at least one concrete anchor: a minimal SQL/config snippet verified against the
   released version, a measured number with its workload, or a docs link. A highlight that is
-  only a list of PR links has no anchor; cite at most three PRs inline and leave the rest to
-  the changelog. Internal changes qualify only with measured benefit. Distinguish shipped
-  behavior from future plans.
+  only a list of PR links has no anchor; cite the PRs that deliver the behavior and leave
+  follow-ups to the changelog. Internal changes qualify only with measured benefit.
+  Distinguish shipped behavior from future plans.
+  - Changes with one theme (query performance, security) go into one subsection: a short
+    lead and one bullet per change, one or two sentences each, with its number or default.
+    A new mechanism with its own configuration, such as a cache, gets its own subsection.
+  - Leave out interfaces only internal or enterprise builds use (for example
+    `PermissionChecker`), and behavior that depends on them.
+  - End with `#### Other new features`: user-visible features that were not picked, one
+    line each with PR links, at most ten. Skip internal plumbing, skeletons, and
+    enterprise-only features.
 - **Dashboard** subsection — don't just bump the version. Read the dashboard PRs in the bundled
   release (`gh release view <ver> --repo GreptimeTeam/dashboard`; then the linked PRs) and
   describe the user-facing change. Use the names the UI shows, not the PR titles; check them in
