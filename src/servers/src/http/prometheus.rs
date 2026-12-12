@@ -81,7 +81,7 @@ use crate::error::{
     CollectRecordbatchSnafu, ConvertScalarValueSnafu, DataFusionSnafu, Error, InvalidQuerySnafu,
     NotSupportedSnafu, ParseTimestampSnafu, Result, TableNotFoundSnafu, UnexpectedResultSnafu,
 };
-use crate::http::authorize::select_database;
+use crate::http::authorize::{first_non_empty, select_database};
 use crate::http::header::collect_plan_metrics;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
@@ -251,7 +251,7 @@ pub async fn query_exemplars(
 ) -> PrometheusJsonResponse {
     if let Err(error) = select_database(
         &mut ctx,
-        params.db.or(form.db).as_deref(),
+        first_non_empty(params.db.as_deref(), form.db.as_deref()),
         user_provider.as_ref().map(|Extension(provider)| provider),
     )
     .await
@@ -504,7 +504,7 @@ pub async fn instant_query(
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
         &mut query_ctx,
-        params.db.as_deref(),
+        first_non_empty(params.db.as_deref(), form_params.db.as_deref()),
         user_provider.as_ref().map(|Extension(provider)| provider),
     )
     .await
@@ -665,7 +665,7 @@ pub async fn range_query(
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
         &mut query_ctx,
-        params.db.as_deref(),
+        first_non_empty(params.db.as_deref(), form_params.db.as_deref()),
         user_provider.as_ref().map(|Extension(provider)| provider),
     )
     .await
@@ -858,7 +858,7 @@ pub async fn labels_query(
 ) -> PrometheusJsonResponse {
     if let Err(error) = select_database(
         &mut query_ctx,
-        params.db.as_deref(),
+        first_non_empty(params.db.as_deref(), form_params.db.as_deref()),
         user_provider.as_ref().map(|Extension(provider)| provider),
     )
     .await
@@ -2568,7 +2568,7 @@ pub async fn series_query(
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
         &mut query_ctx,
-        params.db.as_deref(),
+        first_non_empty(params.db.as_deref(), form_params.db.as_deref()),
         user_provider.as_ref().map(|Extension(provider)| provider),
     )
     .await
@@ -2761,8 +2761,11 @@ mod tests {
         async fn query_exemplars(
             &self,
             _: crate::exemplar::query::Query,
-            _: QueryContextRef,
+            ctx: QueryContextRef,
         ) -> Result<Vec<crate::exemplar::query::Series>> {
+            if ctx.current_schema() == "analytics" {
+                return Ok(Vec::new());
+            }
             struct Scan<'a>(&'a Mutex<Vec<String>>);
             impl Drop for Scan<'_> {
                 fn drop(&mut self) {
@@ -3043,6 +3046,162 @@ mod tests {
                 assert!(handler.label_lookups.lock().unwrap().is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_prometheus_form_db_and_stateless_routes_for_analytics_only_user() {
+        use axum::http::{Request, StatusCode as HttpStatusCode};
+        use tower::ServiceExt;
+
+        struct AnalyticsOnlyProvider;
+
+        #[async_trait::async_trait]
+        impl auth::UserProvider for AnalyticsOnlyProvider {
+            fn name(&self) -> &str {
+                "analytics-only"
+            }
+
+            async fn authenticate(
+                &self,
+                _: auth::Identity<'_>,
+                _: auth::Password<'_>,
+            ) -> auth::error::Result<auth::UserInfoRef> {
+                Ok(auth::userinfo_by_name(Some("analyst".to_string())))
+            }
+
+            async fn authorize(
+                &self,
+                catalog: &str,
+                schema: &str,
+                user: &auth::UserInfoRef,
+            ) -> auth::error::Result<()> {
+                if catalog == "greptime" && schema == "analytics" {
+                    Ok(())
+                } else {
+                    auth::error::AccessDeniedSnafu {
+                        catalog: catalog.to_string(),
+                        schema: schema.to_string(),
+                        username: user.username().to_string(),
+                    }
+                    .fail()
+                }
+            }
+        }
+
+        let catalog_manager = MemoryCatalogManager::with_default_setup();
+        catalog_manager
+            .register_schema_sync(catalog::RegisterSchemaRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: "analytics".to_string(),
+            })
+            .unwrap();
+        let handler = Arc::new(TestPrometheusHandler {
+            catalog_manager,
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        });
+        let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
+            .with_prometheus_handler(handler.clone())
+            .with_user_provider(Arc::new(AnalyticsOnlyProvider))
+            .build();
+        let app = server.build(server.make_app()).unwrap();
+
+        // Stateless / metadata routes require AuthN only (401 without auth, 200 without public ACL).
+        for (method, uri, body) in [
+            ("GET", "/v1/prometheus/api/v1/status/buildinfo", ""),
+            ("POST", "/v1/prometheus/api/v1/format_query", "query=up"),
+            ("POST", "/v1/prometheus/api/v1/parse_query", "query=up"),
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(HttpStatusCode::UNAUTHORIZED, unauth.status(), "{uri}");
+
+            let authed = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("authorization", "Basic YW5hbHlzdDpwd2Q=")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(HttpStatusCode::OK, authed.status(), "{uri}");
+        }
+
+        // Form-only db=analytics (including with bare empty ?db=) succeeds for non-public user,
+        // while omitted db defaults to public and returns 403.
+        for (path, body) in [
+            (
+                "/v1/prometheus/api/v1/query",
+                "query=requests&time=1&db=analytics",
+            ),
+            (
+                "/v1/prometheus/api/v1/query?db=",
+                "query=requests&time=1&db=analytics",
+            ),
+            (
+                "/v1/prometheus/api/v1/query_range",
+                "query=requests&start=0&end=1&step=1&db=analytics",
+            ),
+            ("/v1/prometheus/api/v1/labels", "start=0&end=1&db=analytics"),
+            (
+                "/v1/prometheus/api/v1/series",
+                "match[]=requests&start=0&end=1&db=analytics",
+            ),
+            (
+                "/v1/prometheus/api/v1/query_exemplars",
+                "query=requests&start=0&end=1&db=analytics",
+            ),
+        ] {
+            let ok_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("authorization", "Basic YW5hbHlzdDpwd2Q=")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(HttpStatusCode::OK, ok_resp.status(), "{path}");
+        }
+
+        let denied_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/prometheus/api/v1/query")
+                    .header("authorization", "Basic YW5hbHlzdDpwd2Q=")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("query=requests&time=1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(HttpStatusCode::FORBIDDEN, denied_resp.status());
     }
 
     #[tokio::test]

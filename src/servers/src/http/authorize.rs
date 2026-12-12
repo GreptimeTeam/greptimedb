@@ -18,14 +18,14 @@ use ::auth::{
 };
 use api::v1::Basic;
 use axum::Json;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{self, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use common_base::secrets::{ExposeSecret, SecretString};
-use common_catalog::consts::DEFAULT_SCHEMA_NAME;
+use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_catalog::parse_catalog_and_schema_from_db_string;
 use common_error::ext::ErrorExt;
 use common_telemetry::warn;
@@ -37,15 +37,17 @@ use session::context::{QueryContext, QueryContextBuilder};
 use snafu::{OptionExt, ResultExt, ensure};
 
 use crate::error::{
-    self, InvalidAuthHeaderInvisibleASCIISnafu, InvalidAuthHeaderSnafu, InvalidParameterSnafu,
-    NotFoundAuthHeaderSnafu, NotFoundInfluxAuthSnafu, Result, UnsupportedAuthSchemeSnafu,
-    UrlDecodeSnafu,
+    self, AuthSnafu, InvalidAuthHeaderInvisibleASCIISnafu, InvalidAuthHeaderSnafu,
+    InvalidParameterSnafu, NotFoundAuthHeaderSnafu, NotFoundInfluxAuthSnafu, Result,
+    UnsupportedAuthSchemeSnafu, UrlDecodeSnafu,
 };
 use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
 use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
 use crate::http::splunk::is_splunk_request;
-use crate::http::{AUTHORIZATION_HEADER, HTTP_API_PREFIX, PUBLIC_API_PREFIX, is_namespace};
+use crate::http::{
+    AUTHORIZATION_HEADER, HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH, PUBLIC_API_PREFIX, is_namespace,
+};
 use crate::influxdb::{is_influxdb_request, is_influxdb_v2_request};
 
 /// AuthState is a holder state for [`UserProviderRef`]
@@ -93,35 +95,29 @@ pub(crate) async fn auth_config(State(auth_state): State<AuthState>) -> Json<Aut
     })
 }
 
-/// Catalog-only handlers do not use the request's schema for database operations.
-fn is_catalog_scoped_route<B>(req: &Request<B>) -> bool {
-    let Some(path) = req.extensions().get::<MatchedPath>() else {
-        return false;
-    };
-    // Use Axum's matched route template, not a URL prefix or client-selected scope.
-    // Axum dispatches HEAD to the corresponding GET handler by default.
-    matches!(
-        (req.method().as_str(), path.as_str()),
-        ("GET" | "HEAD", "/v1/dashboards" | "/v1/users/current")
-            | ("POST" | "DELETE", "/v1/dashboards/{dashboard_name}")
-    )
-}
-
 pub async fn inner_auth<B>(
     user_provider: Option<UserProviderRef>,
     mut req: Request<B>,
 ) -> std::result::Result<Request<B>, Response> {
-    let (catalog, schema) = extract_catalog_and_schema(&req);
+    // 1. prepare
+    let (catalog, schema) = match parse_request_catalog_and_schema(&req) {
+        Ok(scope) => scope,
+        Err(e) => {
+            warn!(e; "extract catalog and schema failed");
+            return Err(ErrorResponse::from_error(e).into_response());
+        }
+    };
     // TODO(ruihang): move this out of auth module
     let timezone = extract_timezone(&req);
     let query_ctx_builder = QueryContextBuilder::default()
         .current_catalog(catalog.clone())
-        .current_schema(schema.clone())
+        .current_schema(schema.unwrap_or_default())
         .timezone(timezone);
 
     let query_ctx = query_ctx_builder.build();
     let need_auth = need_auth(&req);
 
+    // 2. check if auth is needed
     let user_provider = if let Some(user_provider) = user_provider.filter(|_| need_auth) {
         user_provider
     } else {
@@ -130,19 +126,16 @@ pub async fn inner_auth<B>(
         return Ok(req);
     };
 
-    // A Bearer header selects token authentication, with no password fallback.
-    let catalog_only = is_catalog_scoped_route(&req);
+    // 3. authenticate credentials only; schema admission happens in Stage 2.
+    //    A Bearer header selects token authentication via
+    //    [`UserProvider::authenticate_bearer_token`], with no password fallback.
     let (authenticated, failure_message) = if let Some(token) = extract_bearer_token(&req) {
-        let result = if catalog_only {
+        (
             user_provider
-                .auth_bearer_token_catalog(token, &catalog)
-                .await
-        } else {
-            user_provider
-                .auth_bearer_token(token, &catalog, &schema)
-                .await
-        };
-        (result, "bearer token authentication failed")
+                .authenticate_bearer_token(token, &catalog)
+                .await,
+            "bearer token authentication failed",
+        )
     } else {
         let (username, password) = match extract_username_and_password(&req) {
             Ok(credentials) => credentials,
@@ -162,14 +155,15 @@ pub async fn inner_auth<B>(
                 return Err(err_response(e));
             }
         };
-        let id = auth::Identity::UserId(&username, None);
-        let password = auth::Password::PlainText(password);
-        let result = if catalog_only {
-            user_provider.auth_catalog(id, password, &catalog).await
-        } else {
-            user_provider.auth(id, password, &catalog, &schema).await
-        };
-        (result, "authenticate failed")
+        (
+            user_provider
+                .authenticate(
+                    auth::Identity::UserId(&username, None),
+                    auth::Password::PlainText(password),
+                )
+                .await,
+            "authenticate failed",
+        )
     };
     match authenticated {
         Ok(userinfo) => {
@@ -192,19 +186,79 @@ pub async fn inner_auth<B>(
     }
 }
 
+/// Bind authenticated /v1 routes while preserving public and operational routes.
+pub(crate) async fn bind_v1_schema_scope(req: Request, next: Next) -> Response {
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.path());
+    if is_authenticated_v1_path(path) {
+        bind_schema_scope(req, next).await
+    } else {
+        next.run(req).await
+    }
+}
+
+/// Stage 2a middleware for non-form single-schema HTTP routes.
+///
+/// Defaults an omitted schema (`""`) to [`DEFAULT_SCHEMA_NAME`] and authorizes
+/// the resolved `(catalog, schema)` scope when the request was authenticated
+/// in Stage 1 (`UserProviderRef` present in request extensions).
+pub async fn bind_schema_scope(mut req: Request, next: Next) -> Response {
+    let user_provider = req.extensions().get::<UserProviderRef>().cloned();
+    let scope = req.extensions_mut().get_mut::<QueryContext>().map(|ctx| {
+        if ctx.current_schema().is_empty() {
+            ctx.set_current_schema(DEFAULT_SCHEMA_NAME);
+        }
+        (
+            ctx.current_catalog().to_string(),
+            ctx.current_schema(),
+            ctx.current_user(),
+        )
+    });
+    if let (Some(provider), Some((catalog, schema, user))) = (user_provider, scope)
+        && let Err(error) = provider.authorize(&catalog, &schema, &user).await
+    {
+        warn!(error; "schema authorization failed");
+        crate::metrics::METRIC_AUTH_FAILURE
+            .with_label_values(&[error.status_code().as_ref()])
+            .inc();
+        if is_splunk_request(&req)
+            && matches!(
+                error.status_code(),
+                common_error::status_code::StatusCode::AccessDenied
+                    | common_error::status_code::StatusCode::PermissionDenied
+            )
+        {
+            return splunk_hec_err(StatusCode::FORBIDDEN, 4);
+        }
+        return ErrorResponse::from_error(error).into_response();
+    }
+    next.run(req).await
+}
+
+/// Resolves and authorizes the effective database for single-schema form-capable handlers.
+///
+/// Precedence: non-empty `db` parameter -> non-empty `query_ctx.current_schema()` ->
+/// [`DEFAULT_SCHEMA_NAME`]. Authorizes the resolved target before mutating `query_ctx`.
 pub(crate) async fn select_database(
     query_ctx: &mut QueryContext,
     db: Option<&str>,
     user_provider: Option<&UserProviderRef>,
-) -> auth::error::Result<()> {
-    let Some(db) = db else {
-        return Ok(());
+) -> Result<()> {
+    let (catalog, schema) = if let Some((catalog, schema)) = parse_db_selector(db)? {
+        (catalog, schema)
+    } else if !query_ctx.current_schema().is_empty() {
+        (
+            query_ctx.current_catalog().to_string(),
+            query_ctx.current_schema(),
+        )
+    } else {
+        (
+            query_ctx.current_catalog().to_string(),
+            DEFAULT_SCHEMA_NAME.to_string(),
+        )
     };
-    let (catalog, schema) = parse_catalog_and_schema_from_db_string(db);
-    if catalog == query_ctx.current_catalog() && schema == query_ctx.current_schema() {
-        return Ok(());
-    }
-    // Middleware authorized the initial scope; form and query parameters can change it.
     if let Some(provider) = user_provider
         && let Err(error) = provider
             .authorize(&catalog, &schema, &query_ctx.current_user())
@@ -213,11 +267,40 @@ pub(crate) async fn select_database(
         crate::metrics::METRIC_AUTH_FAILURE
             .with_label_values(&[error.status_code().as_ref()])
             .inc();
-        return Err(error);
+        return Err(error).context(AuthSnafu);
     }
     query_ctx.set_current_catalog(&catalog);
     query_ctx.set_current_schema(&schema);
     Ok(())
+}
+
+/// Returns the first non-empty string among `primary` and `fallback`.
+pub(crate) fn first_non_empty<'a>(
+    primary: Option<&'a str>,
+    fallback: Option<&'a str>,
+) -> Option<&'a str> {
+    primary
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback.filter(|s| !s.is_empty()))
+}
+
+/// Parses an optional `[<catalog>-]<schema>` selector.
+///
+/// Bare empty inputs (`None` or `Some("")`) return `Ok(None)`. Non-empty inputs
+/// whose parsed catalog or schema is empty (e.g. `"greptime-"`) are rejected as
+/// `InvalidParameter`.
+pub(crate) fn parse_db_selector(db: Option<&str>) -> Result<Option<(String, String)>> {
+    let Some(db) = db.filter(|db| !db.is_empty()) else {
+        return Ok(None);
+    };
+    let (catalog, schema) = parse_catalog_and_schema_from_db_string(db);
+    ensure!(
+        !catalog.is_empty() && !schema.is_empty(),
+        InvalidParameterSnafu {
+            reason: format!("Invalid database name: {db}"),
+        }
+    );
+    Ok(Some((catalog, schema)))
 }
 
 pub async fn check_http_auth(
@@ -330,6 +413,43 @@ fn err_response(err: impl ErrorExt) -> Response {
     (StatusCode::UNAUTHORIZED, ErrorResponse::from_error(err)).into_response()
 }
 
+/// Extracts `(catalog, Option<schema>)` from HTTP header or query selectors.
+///
+/// Bare empty selectors (`x-greptime-db-name: ""`, `?db=`, `?bucket=`) are treated
+/// as omitted (`None`), while non-empty malformed selectors (e.g. `"greptime-"`)
+/// are rejected immediately with `InvalidParameter`.
+pub(crate) fn parse_request_catalog_and_schema<B>(
+    request: &Request<B>,
+) -> Result<(String, Option<String>)> {
+    if let Some(header_db) = request
+        .headers()
+        .get(GreptimeDbName::name())
+        // eat this invalid ascii error and give user the final IllegalParam error
+        .and_then(|header| header.to_str().ok())
+        .filter(|db| !db.is_empty())
+    {
+        return match parse_db_selector(Some(header_db))? {
+            Some((catalog, schema)) => Ok((catalog, Some(schema))),
+            None => Ok((DEFAULT_CATALOG_NAME.to_string(), None)),
+        };
+    }
+
+    let query = request.uri().query().unwrap_or_default();
+    let raw_query_db = if is_influxdb_v2_request(request) {
+        extract_db_from_query(query).or_else(|| extract_bucket_from_query(query))
+    } else {
+        extract_db_from_query(query)
+    };
+    let Some(raw_query_db) = raw_query_db else {
+        return Ok((DEFAULT_CATALOG_NAME.to_string(), None));
+    };
+    let decoded = urlencoding::decode(raw_query_db).context(UrlDecodeSnafu)?;
+    match parse_db_selector(Some(decoded.as_ref()))? {
+        Some((catalog, schema)) => Ok((catalog, Some(schema))),
+        None => Ok((DEFAULT_CATALOG_NAME.to_string(), None)),
+    }
+}
+
 pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
     // parse database from header
     let dbname = request
@@ -337,6 +457,7 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
         .get(GreptimeDbName::name())
         // eat this invalid ascii error and give user the final IllegalParam error
         .and_then(|header| header.to_str().ok())
+        .filter(|db| !db.is_empty())
         .or_else(|| {
             let query = request.uri().query().unwrap_or_default();
             if is_influxdb_v2_request(request) {
@@ -528,16 +649,14 @@ fn decode_basic(credential: Credential) -> Result<(Username, Password)> {
     InvalidAuthHeaderSnafu {}.fail()
 }
 
+fn is_authenticated_v1_path(path: &str) -> bool {
+    is_namespace(path, HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH)
+        && !PUBLIC_API_PREFIX.iter().any(|api| is_namespace(path, api))
+}
+
 fn need_auth<B>(req: &Request<B>) -> bool {
     let path = req.uri().path();
-
-    for api in PUBLIC_API_PREFIX {
-        if path.starts_with(api) {
-            return false;
-        }
-    }
-
-    path.starts_with(HTTP_API_PREFIX) || is_namespace(path, "/debug")
+    is_authenticated_v1_path(path) || is_namespace(path, "/debug")
 }
 
 fn extract_param_from_query<'a>(query: &'a str, param: &'a str) -> Option<&'a str> {
@@ -652,30 +771,31 @@ pub(crate) mod tests {
 
         async fn authenticated(Extension(ctx): Extension<QueryContext>) -> StatusCode {
             assert_eq!(ctx.current_user().username(), "reader");
+            assert_eq!(ctx.current_schema(), "");
             StatusCode::OK
         }
 
-        // Supply the dashboard route templates even when the dashboard feature is off.
-        let routes = Router::new()
+        // Supply catalog-scoped routes even when the dashboard feature is off.
+        let catalog_routes = Router::new()
             .nest(
                 "/v1/dashboards",
-                Router::new()
-                    .route("/", routing::get(authenticated))
-                    .route(
-                        "/{dashboard_name}",
-                        routing::post(authenticated).delete(authenticated),
-                    )
-                    .route("/tools", routing::get(authenticated)),
+                Router::new().route("/", routing::get(authenticated)).route(
+                    "/{dashboard_name}",
+                    routing::post(authenticated).delete(authenticated),
+                ),
             )
-            .nest(
-                "/v1",
-                Router::new()
-                    .route("/users/current", routing::get(authenticated))
-                    .route("/sql", routing::get(authenticated).post(authenticated)),
-            );
+            .route("/v1/users/current", routing::get(authenticated));
+        let schema_routes = Router::new().nest(
+            "/v1",
+            Router::new().route(
+                "/schema-scoped",
+                routing::get(authenticated).post(authenticated),
+            ),
+        );
         let server = HttpServerBuilder::new(HttpOptions::default())
             .with_user_provider(std::sync::Arc::new(CatalogOnlyUserProvider))
-            .with_extra_router(routes)
+            .with_catalog_scoped_router(catalog_routes)
+            .with_extra_router(schema_routes)
             .build();
         let app = server.build(server.make_app()).unwrap();
 
@@ -686,21 +806,8 @@ pub(crate) mod tests {
             (Method::DELETE, "/v1/dashboards/d1", StatusCode::OK),
             (Method::GET, "/v1/users/current", StatusCode::OK),
             (Method::HEAD, "/v1/users/current", StatusCode::OK),
-            (Method::GET, "/v1/sql", StatusCode::UNAUTHORIZED),
-            (Method::POST, "/v1/sql", StatusCode::UNAUTHORIZED),
-            (Method::POST, "/v1/users/current", StatusCode::UNAUTHORIZED),
-            (Method::GET, "/v1/dashboards/d1", StatusCode::UNAUTHORIZED),
-            (
-                Method::GET,
-                "/v1/dashboards/tools",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (Method::GET, "/v1/dashboards/", StatusCode::UNAUTHORIZED),
-            (
-                Method::GET,
-                "/v1/dashboards?db=other-public",
-                StatusCode::UNAUTHORIZED,
-            ),
+            (Method::GET, "/v1/schema-scoped", StatusCode::FORBIDDEN),
+            (Method::POST, "/v1/schema-scoped", StatusCode::FORBIDDEN),
         ] {
             for (header, value) in [
                 (http::header::AUTHORIZATION.as_str(), "Basic cmVhZGVyOng="),
@@ -715,6 +822,18 @@ pub(crate) mod tests {
                 let response = app.clone().oneshot(req).await.unwrap();
                 assert_eq!(response.status(), status, "{method} {path} via {header}");
             }
+        }
+
+        // Invalid credentials still fail at Stage 1 with 401 on both route tiers.
+        for path in ["/v1/dashboards", "/v1/schema-scoped"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(AUTHORIZATION_HEADER, "Bearer invalid")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "GET {path}");
         }
     }
 
@@ -734,7 +853,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_matches!(
-            provider.auth_catalog(id, password(), "greptime").await,
+            provider
+                .auth_catalog(id.clone(), password(), "greptime")
+                .await,
             Err(auth::error::Error::PermissionDenied { .. })
         );
         assert_matches!(
@@ -742,6 +863,24 @@ pub(crate) mod tests {
                 .auth_bearer_token_catalog("valid", "greptime")
                 .await,
             Err(auth::error::Error::PermissionDenied { .. })
+        );
+
+        let opt_in = CatalogOnlyUserProvider;
+        opt_in
+            .auth_catalog(id.clone(), password(), "greptime")
+            .await
+            .unwrap();
+        opt_in
+            .auth_bearer_token_catalog("valid", "greptime")
+            .await
+            .unwrap();
+        assert_matches!(
+            opt_in.auth_catalog(id, password(), "other").await,
+            Err(auth::error::Error::AccessDenied { .. })
+        );
+        assert_matches!(
+            opt_in.auth_bearer_token_catalog("valid", "other").await,
+            Err(auth::error::Error::AccessDenied { .. })
         );
     }
 
@@ -920,6 +1059,17 @@ pub(crate) mod tests {
 
     #[test]
     fn test_need_auth() {
+        for (path, expected) in [
+            ("/v1", true),
+            ("/v1/health", false),
+            ("/v1/health/extra", false),
+            ("/v1/health-data", true),
+            ("/v10/foo", false),
+        ] {
+            let req = Request::builder().uri(path).body(()).unwrap();
+            assert_eq!(need_auth(&req), expected, "{path}");
+        }
+
         let req = Request::builder()
             .uri("http://127.0.0.1/v1/influxdb/ping")
             .body(())
@@ -1211,10 +1361,9 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        async fn auth_bearer_token(
+        async fn authenticate_bearer_token(
             &self,
             token: &str,
-            _: &str,
             _: &str,
         ) -> auth::error::Result<auth::UserInfoRef> {
             if token == self.token {
@@ -1310,5 +1459,100 @@ pub(crate) mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["code"], 4);
         assert_eq!(payload["text"], "Invalid token");
+    }
+
+    #[tokio::test]
+    async fn test_selector_parsing_bare_empty_vs_malformed_dash() {
+        // Bare empty header falls through to query parameter.
+        let req = Request::builder()
+            .uri("http://localhost/v1/sql?db=analytics")
+            .header(GreptimeDbName::name(), "")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            parse_request_catalog_and_schema(&req).unwrap(),
+            ("greptime".to_string(), Some("analytics".to_string()))
+        );
+
+        // Bare empty header + bare empty query => omitted (None).
+        let req = Request::builder()
+            .uri("http://localhost/v1/sql?db=")
+            .header(GreptimeDbName::name(), "")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            parse_request_catalog_and_schema(&req).unwrap(),
+            ("greptime".to_string(), None)
+        );
+
+        // InfluxDB v2 bare empty db= falls through to bucket=.
+        let req = Request::builder()
+            .uri("http://localhost/v1/influxdb/api/v2/write?db=&bucket=metrics")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            parse_request_catalog_and_schema(&req).unwrap(),
+            ("greptime".to_string(), Some("metrics".to_string()))
+        );
+
+        // Non-empty trailing-dash or leading-dash selectors fail immediately with 400.
+        for bad_uri in [
+            "http://localhost/v1/sql?db=greptime-",
+            "http://localhost/v1/sql?db=greptime%2D",
+            "http://localhost/v1/sql?db=-public",
+        ] {
+            let req = Request::builder().uri(bad_uri).body(()).unwrap();
+            let err = parse_request_catalog_and_schema(&req).unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                common_error::status_code::StatusCode::InvalidArguments,
+                "{bad_uri}"
+            );
+            let resp = inner_auth::<()>(None, req).await.unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad_uri}");
+        }
+
+        let bad_header_req = Request::builder()
+            .uri("http://localhost/v1/sql?db=analytics")
+            .header(GreptimeDbName::name(), "greptime-")
+            .body(())
+            .unwrap();
+        let resp = inner_auth::<()>(None, bad_header_req).await.unwrap_err();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_inner_auth_decouples_authentication_from_schema_authorization() {
+        // ScopedUserProvider denies "analytics", yet Stage 1 authentication succeeds
+        // without running schema authorization and leaves omitted schema as "".
+        let provider: UserProviderRef = std::sync::Arc::new(ScopedUserProvider);
+        let req = mock_http_request(
+            Some(&basic_auth("reader", "pwd")),
+            Some("http://localhost/v1/users/current"),
+        )
+        .unwrap();
+        let authed = inner_auth(Some(provider.clone()), req)
+            .await
+            .expect("Stage 1 must not enforce public schema admission");
+        let ctx = authed
+            .extensions()
+            .get::<session::context::QueryContext>()
+            .unwrap();
+        assert_eq!(ctx.current_schema(), "");
+        assert!(authed.extensions().get::<UserProviderRef>().is_some());
+
+        let denied_req = mock_http_request(
+            Some(&basic_auth("reader", "pwd")),
+            Some("http://localhost/v1/sql?db=denied"),
+        )
+        .unwrap();
+        let authed = inner_auth(Some(provider), denied_req)
+            .await
+            .expect("Stage 1 copies requested schema without authorizing it");
+        let ctx = authed
+            .extensions()
+            .get::<session::context::QueryContext>()
+            .unwrap();
+        assert_eq!(ctx.current_schema(), "denied");
     }
 }

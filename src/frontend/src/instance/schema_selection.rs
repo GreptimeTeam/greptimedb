@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 
+use common_catalog::consts::DEFAULT_SCHEMA_NAME;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_query::Output;
@@ -22,9 +23,11 @@ use session::context::{Channel, QueryContextRef};
 use session::table_name::table_idents_to_full_name;
 use snafu::{IntoError, ResultExt};
 use sql::ast::ObjectNamePartExt;
+use sql::statements::comment::CommentObject;
 use sql::statements::copy::{Copy, CopyDatabase};
 use sql::statements::statement::Statement;
 use sql::util::extract_tables_from_statement_checked;
+use sqlparser::ast::ObjectName;
 
 use crate::error::{
     Error, ExternalSnafu, InvalidSqlSnafu, PermissionSnafu, Result, TableOperationSnafu,
@@ -104,16 +107,39 @@ impl Instance {
         Ok(())
     }
 
+    /// Resolve an authorized stateless request's omitted schema before gRPC
+    /// and SQL interceptors, matching HTTP SQL. Stateful sessions never opt in.
+    pub(crate) async fn maybe_bind_default_schema(
+        &self,
+        query_ctx: &QueryContextRef,
+    ) -> Result<()> {
+        if !query_ctx.take_allow_default_schema_fallback() || !query_ctx.current_schema().is_empty()
+        {
+            return Ok(());
+        }
+        if self
+            .is_valid_schema_inner(query_ctx.current_catalog(), DEFAULT_SCHEMA_NAME)
+            .await?
+        {
+            query_ctx.set_current_schema(DEFAULT_SCHEMA_NAME);
+        }
+        Ok(())
+    }
+
     /// Checks explicit targets before planning when no default scope is authorized.
-    pub(crate) async fn check_unselected_mysql_database(
+    pub(crate) async fn check_unselected_database(
         &self,
         stmt: &Statement,
         query_ctx: &QueryContextRef,
     ) -> Result<()> {
-        if query_ctx.channel() != Channel::Mysql || !query_ctx.current_schema().is_empty() {
+        if !matches!(
+            query_ctx.channel(),
+            Channel::Mysql | Channel::HttpSql | Channel::Grpc
+        ) || !query_ctx.current_schema().is_empty()
+        {
             return Ok(());
         }
-        for (catalog, schema) in resolve_mysql_database_scopes(stmt, query_ctx)? {
+        for (catalog, schema) in resolve_database_scopes(stmt, query_ctx)? {
             self.authorize_database(&catalog, &schema, query_ctx)
                 .await?;
         }
@@ -121,14 +147,10 @@ impl Instance {
     }
 }
 
-fn resolve_mysql_database_scopes(
+fn resolve_database_scopes(
     stmt: &Statement,
     query_ctx: &QueryContextRef,
 ) -> Result<HashSet<(String, String)>> {
-    let mut stmt = stmt;
-    while let Statement::Explain(explain) = stmt {
-        stmt = &explain.statement;
-    }
     let mut scopes = HashSet::new();
     let tables = extract_tables_from_statement_checked(stmt).ok_or_else(no_database_selected)?;
     for table in tables {
@@ -140,72 +162,139 @@ fn resolve_mysql_database_scopes(
         }
         scopes.insert((catalog, schema));
     }
-    if let Some(scope) = resolve_statement_database_scope(stmt, query_ctx)? {
-        scopes.insert(scope);
-    }
-    if scopes.is_empty() && !reads_catalog_scoped_metadata(stmt) {
-        return Err(no_database_selected());
+    match classify_statement_database_scope(stmt, query_ctx)? {
+        StatementDatabaseScope::Explicit(catalog, schema) => {
+            scopes.insert((catalog, schema));
+        }
+        StatementDatabaseScope::NoDatabaseRequired => {}
+        StatementDatabaseScope::TablesRequired
+        | StatementDatabaseScope::RequiresSelectedDatabase => {
+            if scopes.is_empty() {
+                return Err(no_database_selected());
+            }
+        }
     }
     Ok(scopes)
 }
 
-/// Statements that read catalog-scoped metadata, so a session schema is not part
-/// of their scope. `SHOW TRIGGERS` only exists in the enterprise build.
-fn reads_catalog_scoped_metadata(stmt: &Statement) -> bool {
-    if matches!(
-        stmt,
-        Statement::Query(_)
-            | Statement::Use(_)
-            | Statement::SetVariables(_)
-            | Statement::ShowVariables(_)
-            | Statement::ShowDatabases(_)
-            | Statement::ShowCharset(_)
-            | Statement::ShowCollation(_)
-            | Statement::ShowStatus(_)
-            | Statement::ShowProcesslist(_)
-            | Statement::ShowFlows(_)
-            | Statement::ShowFlowStatus(_)
-            | Statement::Kill(_)
-    ) {
-        return true;
-    }
-    #[cfg(feature = "enterprise")]
-    if matches!(stmt, Statement::ShowTriggers(_)) {
-        return true;
-    }
-    false
+enum StatementDatabaseScope {
+    /// The statement explicitly names a database, as in SHOW TABLES FROM db.
+    Explicit(String, String),
+    /// Table extraction must yield at least one target.
+    TablesRequired,
+    /// The statement can run without a database if it references no tables.
+    NoDatabaseRequired,
+    /// The statement can legitimately yield no tables but then needs a selected database.
+    RequiresSelectedDatabase,
 }
 
-fn resolve_statement_database_scope(
+fn classify_statement_database_scope(
     stmt: &Statement,
     query_ctx: &QueryContextRef,
-) -> Result<Option<(String, String)>> {
-    let database = match stmt {
-        Statement::ShowTables(show) => Some(show.database.as_deref()),
-        Statement::ShowTableStatus(show) => Some(show.database.as_deref()),
-        Statement::ShowViews(show) => Some(show.database.as_deref()),
-        _ => None,
-    };
-    if let Some(database) = database {
-        let schema = database
-            .filter(|schema| !schema.is_empty())
-            .ok_or_else(no_database_selected)?;
-        return Ok(Some((
-            query_ctx.current_catalog().to_string(),
-            schema.to_string(),
-        )));
-    }
-    let name = match stmt {
-        Statement::CreateDatabase(create) => &create.name,
-        Statement::AlterDatabase(alter) => alter.database_name(),
-        Statement::DropDatabase(drop) => drop.name(),
-        Statement::ShowCreateDatabase(show) => &show.database_name,
-        Statement::Copy(Copy::CopyDatabase(copy)) => match copy {
-            CopyDatabase::To(args) | CopyDatabase::From(args) => &args.database_name,
+) -> Result<StatementDatabaseScope> {
+    match stmt {
+        Statement::Explain(explain) => {
+            classify_statement_database_scope(&explain.statement, query_ctx)
+        }
+        Statement::ShowTables(show) => {
+            explicit_optional_database(show.database.as_deref(), query_ctx)
+        }
+        Statement::ShowTableStatus(show) => {
+            explicit_optional_database(show.database.as_deref(), query_ctx)
+        }
+        Statement::ShowViews(show) => {
+            explicit_optional_database(show.database.as_deref(), query_ctx)
+        }
+        Statement::CreateDatabase(create) => explicit_database_name(&create.name, query_ctx),
+        Statement::AlterDatabase(alter) => explicit_database_name(alter.database_name(), query_ctx),
+        Statement::DropDatabase(drop) => explicit_database_name(drop.name(), query_ctx),
+        Statement::ShowCreateDatabase(show) => {
+            explicit_database_name(&show.database_name, query_ctx)
+        }
+        Statement::Copy(copy) => match copy {
+            Copy::CopyDatabase(CopyDatabase::To(args) | CopyDatabase::From(args)) => {
+                explicit_database_name(&args.database_name, query_ctx)
+            }
+            Copy::CopyTable(_) => Ok(StatementDatabaseScope::TablesRequired),
+            Copy::CopyQueryTo(_) => Ok(StatementDatabaseScope::RequiresSelectedDatabase),
         },
-        _ => return Ok(None),
-    };
-    let scope = match &name.0[..] {
+        Statement::Comment(comment) => match &comment.object {
+            CommentObject::Flow(_) => Ok(StatementDatabaseScope::NoDatabaseRequired),
+            CommentObject::Table(_) | CommentObject::Column { .. } => {
+                Ok(StatementDatabaseScope::TablesRequired)
+            }
+        },
+        Statement::Query(_)
+        | Statement::Use(_)
+        | Statement::SetVariables(_)
+        | Statement::ShowVariables(_)
+        | Statement::ShowDatabases(_)
+        | Statement::ShowCharset(_)
+        | Statement::ShowCollation(_)
+        | Statement::ShowStatus(_)
+        | Statement::ShowSearchPath(_)
+        | Statement::ShowProcesslist(_)
+        | Statement::ShowFlows(_)
+        | Statement::ShowFlowStatus(_)
+        | Statement::ShowCreateFlow(_)
+        | Statement::DropFlow(_)
+        | Statement::Kill(_) => Ok(StatementDatabaseScope::NoDatabaseRequired),
+        #[cfg(feature = "enterprise")]
+        Statement::ShowTriggers(_)
+        | Statement::ShowCreateTrigger(_)
+        | Statement::DropTrigger(_) => Ok(StatementDatabaseScope::NoDatabaseRequired),
+        #[cfg(feature = "enterprise")]
+        Statement::AlterTrigger(alter) => match &alter.operation.trigger_on {
+            None => Ok(StatementDatabaseScope::NoDatabaseRequired),
+            Some(_) => Ok(StatementDatabaseScope::RequiresSelectedDatabase),
+        },
+        Statement::Insert(_)
+        | Statement::Delete(_)
+        | Statement::CreateTable(_)
+        | Statement::CreateExternalTable(_)
+        | Statement::CreateTableLike(_)
+        | Statement::CreateFlow(_)
+        | Statement::CreateView(_)
+        | Statement::DropTable(_)
+        | Statement::DropView(_)
+        | Statement::AlterTable(_)
+        | Statement::TruncateTable(_)
+        | Statement::DescribeTable(_)
+        | Statement::ShowCreateTable(_)
+        | Statement::ShowCreateView(_)
+        | Statement::ShowColumns(_)
+        | Statement::ShowIndex(_)
+        | Statement::ShowRegion(_) => Ok(StatementDatabaseScope::TablesRequired),
+        #[cfg(feature = "enterprise")]
+        Statement::UndropTable(_) => Ok(StatementDatabaseScope::TablesRequired),
+        Statement::Admin(_)
+        | Statement::Tql(_)
+        | Statement::DeclareCursor(_)
+        | Statement::FetchCursor(_)
+        | Statement::CloseCursor(_) => Ok(StatementDatabaseScope::RequiresSelectedDatabase),
+        #[cfg(feature = "enterprise")]
+        Statement::CreateTrigger(_) => Ok(StatementDatabaseScope::RequiresSelectedDatabase),
+    }
+}
+
+fn explicit_optional_database(
+    database: Option<&str>,
+    query_ctx: &QueryContextRef,
+) -> Result<StatementDatabaseScope> {
+    let schema = database
+        .filter(|schema| !schema.is_empty())
+        .ok_or_else(no_database_selected)?;
+    Ok(StatementDatabaseScope::Explicit(
+        query_ctx.current_catalog().to_string(),
+        schema.to_string(),
+    ))
+}
+
+fn explicit_database_name(
+    name: &ObjectName,
+    query_ctx: &QueryContextRef,
+) -> Result<StatementDatabaseScope> {
+    let (catalog, schema) = match &name.0[..] {
         [schema] => (
             query_ctx.current_catalog().to_string(),
             schema.to_string_unquoted(),
@@ -218,14 +307,108 @@ fn resolve_statement_database_scope(
             .fail();
         }
     };
-    if scope.1.is_empty() {
+    if schema.is_empty() {
         return Err(no_database_selected());
     }
-    Ok(Some(scope))
+    Ok(StatementDatabaseScope::Explicit(catalog, schema))
 }
 
 fn no_database_selected() -> Error {
     ExternalSnafu.into_error(BoxedError::new(
         session::SessionError::NoDatabaseSelected {},
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use common_error::ext::ErrorExt;
+    use session::context::QueryContext;
+    use sql::dialect::GreptimeDbDialect;
+    use sql::parser::{ParseOptions, ParserContext};
+
+    use super::resolve_database_scopes;
+
+    fn parse_one(sql: &str) -> sql::statements::statement::Statement {
+        ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn test_catalog_scoped_and_session_statements() {
+        let ctx = Arc::new(QueryContext::with("greptime", ""));
+        for sql in [
+            "SHOW FLOWS",
+            "SHOW FLOW STATUS",
+            "SHOW CREATE FLOW greptime.rollup",
+            "SHOW CREATE FLOW rollup",
+            "DROP FLOW rollup",
+            "COMMENT ON FLOW rollup IS 'desc'",
+            "COMMENT ON FLOW greptime.rollup IS 'desc'",
+            "SHOW SEARCH_PATH",
+            #[cfg(feature = "enterprise")]
+            "SHOW TRIGGERS",
+            #[cfg(feature = "enterprise")]
+            "SHOW CREATE TRIGGER greptime.my_trigger",
+            #[cfg(feature = "enterprise")]
+            "SHOW CREATE TRIGGER my_trigger",
+            #[cfg(feature = "enterprise")]
+            "DROP TRIGGER my_trigger",
+            #[cfg(feature = "enterprise")]
+            "ALTER TRIGGER my_trigger RENAME TO renamed_trigger",
+        ] {
+            let scopes = resolve_database_scopes(&parse_one(sql), &ctx).unwrap();
+            assert!(scopes.is_empty(), "{sql}: {scopes:?}");
+        }
+    }
+
+    #[test]
+    fn test_explicit_database_scopes() {
+        let ctx = Arc::new(QueryContext::with("greptime", ""));
+        let expected = HashSet::from([("greptime".to_string(), "analytics".to_string())]);
+        for sql in [
+            "CREATE FLOW f SINK TO analytics.sink AS SELECT * FROM analytics.src",
+            "COMMENT ON TABLE analytics.t IS 'desc'",
+            "SHOW TABLES FROM analytics",
+            "EXPLAIN SELECT * FROM analytics.src",
+            #[cfg(feature = "enterprise")]
+            "CREATE TRIGGER my_trigger ON (SELECT * FROM analytics.src) EVERY '1 minute' NOTIFY (WEBHOOK alert URL 'http://127.0.0.1:8080')",
+            #[cfg(feature = "enterprise")]
+            "ALTER TRIGGER my_trigger ON (SELECT * FROM analytics.src) EVERY '1 minute'",
+        ] {
+            assert_eq!(
+                expected,
+                resolve_database_scopes(&parse_one(sql), &ctx).unwrap(),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unselected_database_rejects_missing_scopes() {
+        let ctx = Arc::new(QueryContext::with("greptime", ""));
+        for sql in [
+            "ADMIN flush_table('public.t')",
+            "SHOW TABLES",
+            "SHOW CREATE TABLE t",
+            "COMMENT ON TABLE t IS 'desc'",
+            "CREATE FLOW f SINK TO sink AS SELECT * FROM analytics.src",
+            "CREATE FLOW f SINK TO analytics.sink AS SELECT * FROM src",
+            "COPY (SELECT 1) TO '/tmp/out.parquet'",
+            "TQL EVAL (0, 10, '5s') 1",
+            #[cfg(feature = "enterprise")]
+            "CREATE TRIGGER my_trigger ON (SELECT 1) EVERY '1 minute' NOTIFY (WEBHOOK alert URL 'http://127.0.0.1:8080')",
+            #[cfg(feature = "enterprise")]
+            "ALTER TRIGGER my_trigger ON (SELECT * FROM src) EVERY '1 minute'",
+            #[cfg(feature = "enterprise")]
+            "ALTER TRIGGER my_trigger ON (SELECT 1) EVERY '1 minute'",
+        ] {
+            let err = resolve_database_scopes(&parse_one(sql), &ctx).unwrap_err();
+            let message = err.output_msg();
+            assert!(message.contains("No database selected"), "{sql}: {message}");
+        }
+    }
 }

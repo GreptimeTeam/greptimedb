@@ -44,9 +44,9 @@ including caches owned by pipeline and protocol handlers.
 - **SQL query** (`instance.rs`): `do_query_inner` handles parsing, interceptors,
   permission checks, timeout/cancellation, and delegates planning/execution to
   `StatementExecutor`. Distributed scans enter through `region_query.rs`.
-  MySQL sessions without a selected database validate explicit scopes before
-  planning or executing SQL, including prepared statements; unqualified targets
-  fail without falling back to `public`.
+  MySQL, HTTP SQL, and gRPC SQL requests without a selected database validate
+  explicit scopes before planning or executing SQL, including prepared
+  statements; unqualified targets fail without falling back to `public`.
 - **COPY DATABASE** (`instance.rs`, `instance/export_database.rs`): capture export
   tables or prepare import requests, authorize the complete resolved target set,
   then execute that same set. Export checks both SQL write permission and
