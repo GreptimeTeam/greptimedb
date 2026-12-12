@@ -23,6 +23,7 @@ use common_error::ext::ErrorExt;
 use common_query::Output;
 use mysql::prelude::Queryable;
 use mysql::{Conn as MySqlClient, Row as MySqlRow};
+use tokio_postgres::types::Type as PgType;
 use tokio_postgres::{Client as PgClient, SimpleQueryMessage as PgRow};
 
 use crate::util::retry_with_backoff;
@@ -38,6 +39,15 @@ pub struct MultiProtocolClient {
 pub enum MysqlSqlResult {
     AffectedRows(u64),
     Rows(Vec<MySqlRow>),
+}
+
+/// The result of a PostgreSQL extended-protocol query (Parse -> Describe -> Bind -> Execute).
+pub enum PostgresExtendedResult {
+    AffectedRows(usize),
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<Option<String>>>,
+    },
 }
 
 impl MultiProtocolClient {
@@ -95,6 +105,84 @@ impl MultiProtocolClient {
             Ok(rows) => Ok(rows),
             Err(e) => Err(format!("Failed to execute query, encountered: {:?}", e)),
         }
+    }
+
+    /// Execute a query on the Postgres server using the extended query protocol
+    /// (Parse -> Describe -> Bind -> Execute).
+    pub async fn postgres_extended_query(
+        &mut self,
+        query: &str,
+    ) -> Result<PostgresExtendedResult, String> {
+        let stmt = self
+            .pg_client
+            .prepare(query)
+            .await
+            .map_err(|e| format!("Failed to prepare query, encountered: {:?}", e))?;
+
+        if stmt.columns().is_empty() {
+            let affected = self
+                .pg_client
+                .execute(&stmt, &[])
+                .await
+                .map_err(|e| format!("Failed to execute query, encountered: {:?}", e))?;
+            return Ok(PostgresExtendedResult::AffectedRows(affected as usize));
+        }
+
+        let col_meta: Vec<(String, PgType)> = stmt
+            .columns()
+            .iter()
+            .map(|c| (c.name().to_string(), c.type_().clone()))
+            .collect();
+        let pg_rows = self
+            .pg_client
+            .query(&stmt, &[])
+            .await
+            .map_err(|e| format!("Failed to execute query, encountered: {:?}", e))?;
+
+        let mut rows = Vec::with_capacity(pg_rows.len());
+        for row in pg_rows {
+            let mut values = Vec::with_capacity(col_meta.len());
+            for (idx, (_, pg_type)) in col_meta.iter().enumerate() {
+                let value = match *pg_type {
+                    PgType::BOOL => row
+                        .try_get::<usize, Option<bool>>(idx)
+                        .map_err(|e| format!("Failed to decode bool column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    PgType::INT2 => row
+                        .try_get::<usize, Option<i16>>(idx)
+                        .map_err(|e| format!("Failed to decode int2 column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    PgType::INT4 => row
+                        .try_get::<usize, Option<i32>>(idx)
+                        .map_err(|e| format!("Failed to decode int4 column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    PgType::INT8 => row
+                        .try_get::<usize, Option<i64>>(idx)
+                        .map_err(|e| format!("Failed to decode int8 column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    PgType::OID => row
+                        .try_get::<usize, Option<u32>>(idx)
+                        .map_err(|e| format!("Failed to decode oid column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    PgType::FLOAT4 => row
+                        .try_get::<usize, Option<f32>>(idx)
+                        .map_err(|e| format!("Failed to decode float4 column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    PgType::FLOAT8 => row
+                        .try_get::<usize, Option<f64>>(idx)
+                        .map_err(|e| format!("Failed to decode float8 column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    _ => row
+                        .try_get::<usize, Option<String>>(idx)
+                        .map_err(|e| format!("Failed to decode string column {idx}: {e:?}"))?,
+                };
+                values.push(value);
+            }
+            rows.push(values);
+        }
+
+        let columns = col_meta.into_iter().map(|(name, _)| name).collect();
+        Ok(PostgresExtendedResult::Rows { columns, rows })
     }
 
     /// Execute a query on the MySQL server.

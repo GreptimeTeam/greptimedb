@@ -1880,3 +1880,41 @@ async fn test_copy_in_payload_bound_precedes_memory_quota() -> Result<()> {
     server.shutdown().await.unwrap();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_extended_query_explain_analyze_verbose_format_json() -> Result<()> {
+    let server_port = start_test_server(TlsOption::default()).await?;
+    let client = create_connection_with_given_db(server_port, DEFAULT_SCHEMA_NAME)
+        .await
+        .unwrap();
+
+    let stmt = client
+        .prepare("EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT uint32s FROM numbers LIMIT 5")
+        .await
+        .unwrap();
+    assert_eq!(stmt.columns().len(), 3);
+    assert_eq!(stmt.columns()[0].name(), "stage");
+    assert_eq!(stmt.columns()[1].name(), "node");
+    assert_eq!(stmt.columns()[2].name(), "plan");
+
+    let rows = client.query(&stmt, &[]).await.unwrap();
+    assert!(rows.len() >= 2);
+    assert_eq!(rows[0].get::<usize, Option<i64>>(0), Some(0));
+    assert_eq!(rows[0].get::<usize, Option<i64>>(1), Some(0));
+    let stage_0_plan: String = rows[0].get(2);
+    let parsed: serde_json::Value = serde_json::from_str(&stage_0_plan).unwrap_or_else(|e| {
+        panic!("expected JSON output from extended protocol, got {stage_0_plan:?}: {e}")
+    });
+    assert!(
+        parsed.get("estimated_rows").is_some(),
+        "expected estimated_rows in extended-protocol VERBOSE JSON: {parsed}"
+    );
+    let est = &parsed["estimated_rows"];
+    assert_eq!(est["rows"], serde_json::json!(5));
+    assert!(
+        est["precision"] == "exact" || est["precision"] == "inexact",
+        "unexpected precision: {est}"
+    );
+
+    Ok(())
+}

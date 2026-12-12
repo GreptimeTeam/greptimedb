@@ -486,7 +486,7 @@ impl DfLogicalPlanner {
         explain: &ExplainStatement,
         query_ctx: QueryContextRef,
     ) -> Result<LogicalPlan> {
-        let plan = self.plan_sql(&explain.statement, query_ctx).await?;
+        let plan = self.plan_sql(&explain.statement, query_ctx.clone()).await?;
         if matches!(plan, LogicalPlan::Explain(_)) {
             return plan_err!("Nested EXPLAINs are not supported").context(PlanSqlSnafu);
         }
@@ -499,15 +499,27 @@ impl DfLogicalPlanner {
         let schema = LogicalPlan::explain_schema();
         let schema = ToDFSchema::to_dfschema_ref(schema)?;
 
-        if verbose && format.is_some() {
+        if !analyze && verbose && format.is_some() {
             return plan_err!("EXPLAIN VERBOSE with FORMAT is not supported").context(PlanSqlSnafu);
         }
 
         if analyze {
-            // notice format is already set in query context, so can be ignore here
+            let analyze_explain_format = match explain.format {
+                None | Some(sqlparser::ast::AnalyzeFormat::TEXT) => ExplainFormat::Indent,
+                Some(sqlparser::ast::AnalyzeFormat::JSON) => ExplainFormat::PostgresJSON,
+                Some(other) => {
+                    return plan_err!(
+                        "EXPLAIN ANALYZE does not support FORMAT {other}, expected TEXT or JSON"
+                    )
+                    .context(PlanSqlSnafu);
+                }
+            };
+            if let Some(analyze_format) = explain.format {
+                query_ctx.set_explain_format(analyze_format.to_string());
+            }
             Ok(LogicalPlan::Analyze(Analyze {
                 verbose,
-                format: ExplainFormat::Indent,
+                format: analyze_explain_format,
                 input: plan,
                 schema,
                 analyze_level: None,
@@ -516,7 +528,8 @@ impl DfLogicalPlanner {
         } else {
             let stringified_plans = vec![plan.to_stringified(PlanType::InitialLogicalPlan)];
 
-            let options = self.session_state.config().options();
+            let ctx = self.derive_session_state_with_scheduled_time(query_ctx)?;
+            let options = ctx.state().config().options();
             let format = format
                 .map(|x| ExplainFormat::from_str(&x))
                 .transpose()?

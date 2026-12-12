@@ -375,7 +375,7 @@ impl SqlQueryHandler for DummyInstance {
         stmt: Statement,
         query_ctx: QueryContextRef,
     ) -> Result<Option<DescribeResult>> {
-        if let Statement::Query(_) = stmt {
+        if matches!(stmt, Statement::Query(_) | Statement::Explain(_)) {
             let plan = self
                 .query_engine
                 .planner()
