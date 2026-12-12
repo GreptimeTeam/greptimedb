@@ -1842,10 +1842,12 @@ impl PromPlanner {
         // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
         // samples, and the `Final` merges the states above them. A table whose series can span
         // regions still reads through a source below (`split_series`), which keeps the `Partial`
-        // above the regions.
+        // above the regions. Histogram inputs stay above too: the infos a `Partial` records on
+        // skipped histogram samples go to the collector of the process that runs it.
         let partial_on_regions = spans_regions
             && !cross_table
             && selectors.len() == 1
+            && statement_kind != Some(FieldKind::Histogram)
             && !canonical_merge
             && required_placement
             && !prepared

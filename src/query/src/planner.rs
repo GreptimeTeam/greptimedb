@@ -1492,6 +1492,43 @@ mod tests {
                 table: EmptyTable::from_table_info(&split_info),
             })
             .unwrap();
+        // A plain table of native histograms.
+        let mut hist_info = split_info.clone();
+        hist_info.ident.table_id = 1027;
+        hist_info.name = "hist_metric".to_string();
+        hist_info.meta.partition_key_indices = vec![];
+        hist_info.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                common_query::prelude::greptime_native_histogram(),
+                common_query::native_histogram::native_histogram_value_type().clone(),
+                true,
+            ),
+        ]));
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: hist_info.name.clone(),
+                table_id: hist_info.ident.table_id,
+                table: EmptyTable::from_table_info(&hist_info),
+            })
+            .unwrap();
 
         QueryEngineFactory::try_new_with_plugins(
             catalog_manager,
@@ -1733,8 +1770,8 @@ mod tests {
     }
 
     /// One deployment, one topology: an engine that plans regions reads every selector through one
-    /// source per region, except the one selector of a splittable aggregate whose series each live
-    /// in one region, and either deployment answers a statement it was offered for with the
+    /// source per region, except the one float selector of a splittable aggregate whose series
+    /// each live in one region, and either deployment answers a statement it was offered for with the
     /// route's own fused node - the wrappers a statement root can carry included.
     #[tokio::test]
     async fn test_native_promql_plans_the_same_for_both_deployments() {
@@ -1757,6 +1794,7 @@ mod tests {
                 None,
                 true,
             ),
+            (true, "min(hist_metric)", None, None, true),
             // A statement that reads no table has no region to read, and a wrapper over it - the
             // `EXPLAIN`/`ANALYZE` shell, or the `AS` alias's renamed projection - is planned
             // natively as well.
