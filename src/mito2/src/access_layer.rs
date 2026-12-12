@@ -35,7 +35,7 @@ use store_api::sst_entry::StorageSstEntry;
 use store_api::storage::{FileId, RegionId, SequenceNumber};
 use strum::IntoStaticStr;
 
-use crate::cache::file_cache::{FILE_STAGE_DIR, FileCacheRef, FileType, IndexKey};
+use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::write_cache::SstUploadRequest;
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta_sync};
 use crate::config::{BloomFilterConfig, FulltextIndexConfig, IndexConfig, InvertedIndexConfig};
@@ -911,9 +911,6 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
         Path::new(root).join(crate::cache::write_cache::WriteCache::narthex_stage(""));
     clean_dir(&narthex_stage.to_string_lossy()).await?;
 
-    let file_stage = Path::new(root).join(FILE_STAGE_DIR);
-    clean_dir(&file_stage.to_string_lossy()).await?;
-
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);
     clean_dir(&old_atomic_temp_dir).await?;
@@ -956,39 +953,19 @@ pub trait FilePathProvider: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct WriteCachePathProvider {
     file_cache: FileCacheRef,
-    staging: bool,
 }
 
 impl WriteCachePathProvider {
     /// Creates a new `WriteCachePathProvider` instance.
     pub fn new(file_cache: FileCacheRef) -> Self {
-        Self {
-            file_cache,
-            staging: false,
-        }
-    }
-
-    /// Constructs paths for unpublished SST and index files.
-    pub(crate) fn for_staging(file_cache: FileCacheRef) -> Self {
-        Self {
-            file_cache,
-            staging: true,
-        }
-    }
-
-    fn file_path(&self, key: IndexKey) -> String {
-        if self.staging {
-            self.file_cache.staging_file_path(key)
-        } else {
-            self.file_cache.cache_file_path(key)
-        }
+        Self { file_cache }
     }
 }
 
 impl FilePathProvider for WriteCachePathProvider {
     fn build_index_file_path(&self, file_id: RegionFileId) -> String {
         let puffin_key = IndexKey::new(file_id.region_id(), file_id.file_id(), FileType::Puffin(0));
-        self.file_path(puffin_key)
+        self.file_cache.cache_file_path(puffin_key)
     }
 
     fn build_index_file_path_with_version(&self, index_id: RegionIndexId) -> String {
@@ -997,13 +974,13 @@ impl FilePathProvider for WriteCachePathProvider {
             index_id.file_id(),
             FileType::Puffin(index_id.version),
         );
-        self.file_path(puffin_key)
+        self.file_cache.cache_file_path(puffin_key)
     }
 
     fn build_sst_file_path(&self, file_id: RegionFileId) -> String {
         let parquet_file_key =
             IndexKey::new(file_id.region_id(), file_id.file_id(), FileType::Parquet);
-        self.file_path(parquet_file_key)
+        self.file_cache.cache_file_path(parquet_file_key)
     }
 }
 
@@ -1116,9 +1093,8 @@ mod tests {
         );
         if let Some(write_cache) = write_cache {
             let key = IndexKey::new(file_id.region_id(), file_id.file_id(), FileType::Parquet);
-            let disk = write_cache.file_cache();
-            let cache_path = disk.cache_file_path(key);
-            local_chunks.assert_chunks(&disk.staging_file_path(key), chunk_size, encoded.len());
+            let cache_path = write_cache.file_cache().cache_file_path(key);
+            local_chunks.assert_chunks(&cache_path, chunk_size, encoded.len());
             assert_eq!(
                 local_store.read(&cache_path).await.unwrap().to_bytes(),
                 encoded
@@ -1339,7 +1315,6 @@ mod tests {
         let root = common_test_util::temp_dir::create_temp_dir("fs-cache-store");
         let dirs = [
             root.path().join(ATOMIC_WRITE_DIR),
-            root.path().join(FILE_STAGE_DIR),
             PathBuf::from(join_dir(
                 root.path().to_str().unwrap(),
                 OLD_ATOMIC_WRITE_DIR,

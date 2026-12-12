@@ -32,7 +32,6 @@ use object_store::{ErrorKind, ObjectStore, Reader};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use snafu::ResultExt;
 use store_api::storage::{FileId, RegionId};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::access_layer::TempFileCleaner;
@@ -57,9 +56,6 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 /// This must contain three layers, corresponding to [`build_prometheus_metrics_layer`](object_store::layers::build_prometheus_metrics_layer).
 const FILE_DIR: &str = "cache/object/write/";
 
-/// Files here are invisible to recovery until a completed upload or refill publishes them.
-pub(crate) const FILE_STAGE_DIR: &str = "cache/staging/write/";
-
 /// Default percentage for index (puffin) cache (20% of total capacity).
 pub(crate) const DEFAULT_INDEX_CACHE_PERCENT: u8 = 20;
 
@@ -68,8 +64,6 @@ const MIN_CACHE_CAPACITY: u64 = 512 * 1024 * 1024;
 
 /// Channel capacity for background download tasks.
 const DOWNLOAD_TASK_CHANNEL_SIZE: usize = 64;
-
-const COPY_READ_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// A task to download a file in the background.
 struct DownloadTask {
@@ -95,8 +89,6 @@ struct FileCacheInner {
 struct FileCacheIndex {
     cache: Cache<IndexKey, IndexValue>,
     bytes_per_unit: u64,
-    /// Serializes publication and removal with per-file recovery.
-    mutation: Mutex<()>,
 }
 
 impl FileCacheIndex {
@@ -139,64 +131,11 @@ impl FileCacheInner {
         cache_file_path(FILE_DIR, key)
     }
 
-    /// Publishes a completed staging file and applies the cache's eviction policy.
-    async fn publish(&self, key: IndexKey, staged_path: &str, file_size: u64) -> Result<()> {
+    /// Registers a file already written to its final cache path.
+    async fn put(&self, key: IndexKey, value: IndexValue) {
         let index = self.index(key.file_type);
-        let _guard = index.mutation.lock().await;
-
-        // Drain notifications for any previous copy before replacing its path.
-        // Use a fresh insertion so an oversized replacement follows Moka's admission check.
-        index.cache.invalidate(&key).await;
+        index.insert(key, value, &self.local_store).await;
         index.cache.run_pending_tasks().await;
-        self.move_staged_file(staged_path, &self.cache_file_path(key), file_size)
-            .await
-            .context(OpenDalSnafu)?;
-        index
-            .insert(key, IndexValue { file_size }, &self.local_store)
-            .await;
-        index.cache.run_pending_tasks().await;
-        Ok(())
-    }
-
-    /// Moves a staged file into the cache, copying in bounded chunks on stores without rename.
-    async fn move_staged_file(
-        &self,
-        source: &str,
-        destination: &str,
-        file_size: u64,
-    ) -> object_store::Result<()> {
-        let store = &self.local_store;
-        match store.rename(source, destination).await {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::Unsupported => {}
-            Err(error) => return Err(error),
-        }
-
-        let mut reader = store
-            .reader_with(source)
-            .chunk(COPY_READ_CHUNK_SIZE)
-            .await?
-            .into_stream(0..file_size)
-            .await?;
-        let mut writer = store
-            .writer_with(destination)
-            .chunk(COPY_READ_CHUNK_SIZE)
-            .await?;
-        let result = async {
-            while let Some(chunk) = reader.try_next().await? {
-                writer.write(chunk).await?;
-            }
-            writer.close().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
-            let _ = writer.abort().await;
-            let _ = store.delete(destination).await;
-            return Err(error);
-        }
-        delete_staged_file(store, source).await;
-        Ok(())
     }
 
     /// Recovers the index from local store.
@@ -217,11 +156,9 @@ impl FileCacheInner {
             };
 
             let index = self.index(key.file_type);
-            let _guard = index.mutation.lock().await;
             if index.cache.contains_key(&key) {
                 continue;
             }
-            // A publication or removal may have completed since the directory was listed.
             let file_size = match self.local_store.stat(entry.path()).await {
                 Ok(meta) => meta.content_length(),
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -259,8 +196,9 @@ impl FileCacheInner {
         remote_store: &ObjectStore,
         file_size: u64,
         concurrency: usize,
-        staged_path: &str,
-    ) -> Result<u64> {
+    ) -> Result<()> {
+        const DOWNLOAD_READER_CHUNK_SIZE: ReadableSize = ReadableSize::mb(8);
+
         let file_type = index_key.file_type;
         let timer = WRITE_CACHE_DOWNLOAD_ELAPSED
             .with_label_values(&[match file_type {
@@ -274,16 +212,17 @@ impl FileCacheInner {
         let reader = remote_store
             .reader_with(remote_path)
             .concurrent(concurrency)
-            .chunk(COPY_READ_CHUNK_SIZE)
+            .chunk(DOWNLOAD_READER_CHUNK_SIZE.as_bytes() as usize)
             .await
             .context(error::OpenDalSnafu)?
             .into_futures_async_read(0..file_size)
             .await
             .context(error::OpenDalSnafu)?;
 
+        let cache_path = self.cache_file_path(index_key);
         let mut writer = self
             .local_store
-            .writer(staged_path)
+            .writer(&cache_path)
             .await
             .context(error::OpenDalSnafu)?
             .into_futures_async_write();
@@ -308,10 +247,15 @@ impl FileCacheInner {
 
         let elapsed = timer.stop_and_record();
         debug!(
-            "Downloaded '{}' to '{}', file size: {}, region: {}, cost: {:?}s",
-            remote_path, staged_path, bytes_written, region_id, elapsed,
+            "Successfully download file '{}' to local '{}', file size: {}, region: {}, cost: {:?}s",
+            remote_path, cache_path, bytes_written, region_id, elapsed,
         );
-        Ok(bytes_written)
+
+        let index_value = IndexValue {
+            file_size: bytes_written,
+        };
+        self.put(index_key, index_value).await;
+        Ok(())
     }
 
     /// Downloads a file from remote store to local cache if it fits the selected cache.
@@ -327,27 +271,15 @@ impl FileCacheInner {
             return Ok(false);
         }
 
-        let filename = format!("{index_key}.{}", FileId::random());
-        let staged_path = join_path(FILE_STAGE_DIR, &filename);
-        let result = async {
-            let bytes_written = self
-                .download_without_cleaning(
-                    index_key,
-                    remote_path,
-                    remote_store,
-                    file_size,
-                    concurrency,
-                    &staged_path,
-                )
-                .await?;
-            self.publish(index_key, &staged_path, bytes_written).await
-        }
-        .await;
-
-        if let Err(e) = result {
+        if let Err(e) = self
+            .download_without_cleaning(index_key, remote_path, remote_store, file_size, concurrency)
+            .await
+        {
             error!(e; "Failed to download file '{}' for region {}", remote_path, index_key.region_id);
-            delete_staged_file(&self.local_store, &staged_path).await;
+
+            let filename = index_key.to_string();
             TempFileCleaner::clean_atomic_dir_files(&self.local_store, &[&filename]).await;
+
             return Err(e);
         }
 
@@ -499,22 +431,14 @@ impl FileCache {
         FileCacheIndex {
             cache: builder.build(),
             bytes_per_unit,
-            mutation: Mutex::new(()),
         }
     }
 
-    /// Registers an existing file at its final cache path in tests.
-    #[cfg(test)]
+    /// Puts a file into the cache index.
+    ///
+    /// The `WriteCache` should ensure the file is in the correct path.
     pub(crate) async fn put(&self, key: IndexKey, value: IndexValue) {
-        let index = self.inner.index(key.file_type);
-        let _guard = index.mutation.lock().await;
-        index.insert(key, value, &self.inner.local_store).await;
-        index.cache.run_pending_tasks().await;
-    }
-
-    /// Publishes a local file after its upload succeeds.
-    pub(crate) async fn publish(&self, key: IndexKey, staged_path: &str, size: u64) -> Result<()> {
-        self.inner.publish(key, staged_path, size).await
+        self.inner.put(key, value).await
     }
 
     pub(crate) async fn get(&self, key: IndexKey) -> Option<IndexValue> {
@@ -617,14 +541,13 @@ impl FileCache {
         }
     }
 
-    /// Removes staged and published copies, including files whose upload did not finish.
+    /// Removes a file from the cache explicitly.
+    /// It always tries to remove the file from the local store because we may not have the file
+    /// in the memory index if upload is failed.
     pub(crate) async fn remove(&self, key: IndexKey) {
         let file_path = self.inner.cache_file_path(key);
-        let index = self.inner.index(key.file_type);
-        let _guard = index.mutation.lock().await;
-        self.remove_staged(key).await;
-        index.cache.invalidate(&key).await;
-        // Delete the file even if there was no index entry.
+        self.inner.memory_index(key.file_type).remove(&key).await;
+        // Always delete the file from the local store.
         if let Err(e) = self.inner.local_store.delete(&file_path).await {
             warn!(e; "Failed to delete a cached file {}", file_path);
         }
@@ -666,16 +589,6 @@ impl FileCache {
     /// Returns the cache file path for the key.
     pub(crate) fn cache_file_path(&self, key: IndexKey) -> String {
         self.inner.cache_file_path(key)
-    }
-
-    /// Returns the local path used to stage an upload.
-    pub(crate) fn staging_file_path(&self, key: IndexKey) -> String {
-        cache_file_path(FILE_STAGE_DIR, key)
-    }
-
-    /// Removes a staged copy after an upload failure.
-    pub(crate) async fn remove_staged(&self, key: IndexKey) {
-        delete_staged_file(&self.inner.local_store, &self.staging_file_path(key)).await;
     }
 
     /// Returns the local store of the file cache.
@@ -1011,12 +924,6 @@ pub(crate) struct IndexValue {
     pub(crate) file_size: u64,
 }
 
-async fn delete_staged_file(store: &ObjectStore, path: &str) {
-    if let Err(error) = store.delete(path).await {
-        warn!(error; "Failed to delete staged file {path}");
-    }
-}
-
 /// Removes an evicted file and accounts for its bytes when deletion succeeds.
 async fn delete_cached_file(store: &ObjectStore, key: IndexKey, value: IndexValue) {
     let file_path = cache_file_path(FILE_DIR, key);
@@ -1246,60 +1153,6 @@ mod tests {
         let remaining_probe = ReadableSize::mb(1536).as_bytes();
         assert!(!cache.can_preload(series, remaining_probe));
         assert!(cache.can_preload(samples, remaining_probe));
-    }
-
-    #[tokio::test]
-    async fn test_recovery_does_not_evict_staged_replacement() {
-        use object_store::layers::mock::MockLayerBuilder;
-        use tokio::sync::Notify;
-
-        let dir = create_temp_dir("");
-        let local = new_fs_store(dir.path().to_str().unwrap());
-        let key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
-        let cached_path = cache_file_path(FILE_DIR, key);
-        local.write(&cached_path, vec![0; 32]).await.unwrap();
-
-        let reached_stat = Arc::new(Notify::new());
-        let resume_recovery = Arc::new(Notify::new());
-        let (entered, resume) = (reached_stat.clone(), resume_recovery.clone());
-        let mocked_path = cached_path.clone();
-        let layer = MockLayerBuilder::default()
-            .stat_interceptor(Arc::new(move |path| {
-                let pause = path == mocked_path;
-                let (entered, resume) = (entered.clone(), resume.clone());
-                Box::pin(async move {
-                    if pause {
-                        entered.notify_one();
-                        resume.notified().await;
-                    }
-                })
-            }))
-            .build()
-            .unwrap();
-        let cache = FileCache::new(
-            local.clone().layer(layer),
-            ReadableSize(32),
-            None,
-            None,
-            false,
-        );
-        let inner = cache.inner.clone();
-        let recovery = tokio::spawn(async move { inner.recover().await.unwrap() });
-        tokio::time::timeout(Duration::from_secs(5), reached_stat.notified())
-            .await
-            .unwrap();
-
-        let staged_path = cache.staging_file_path(key);
-        local.write(&staged_path, "new").await.unwrap();
-        resume_recovery.notify_one();
-        recovery.await.unwrap();
-
-        assert!(!local.exists(&cached_path).await.unwrap());
-        assert_eq!(local.read(&staged_path).await.unwrap().to_vec(), b"new");
-        cache.publish(key, &staged_path, 3).await.unwrap();
-        assert!(!local.exists(&staged_path).await.unwrap());
-        assert_eq!(local.read(&cached_path).await.unwrap().to_vec(), b"new");
-        assert_eq!(cache.get(key).await.unwrap().file_size, 3);
     }
 
     #[tokio::test]
