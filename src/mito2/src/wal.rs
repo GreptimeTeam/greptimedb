@@ -304,8 +304,8 @@ impl<S: LogStore> Wal<S> {
     }
 
     /// Scan entries of specific region starting from `start_id` (inclusive).
-    /// Currently only used in tests.
-    pub fn scan<'a>(
+    #[cfg(test)]
+    pub(crate) fn scan<'a>(
         &'a self,
         region_id: RegionId,
         start_id: EntryId,
