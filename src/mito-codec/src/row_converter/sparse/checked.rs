@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use bytes::Buf;
+use fxhash::{FxHashMap, FxHashSet};
 use snafu::{OptionExt, ensure};
 use store_api::storage::ColumnId;
 
@@ -79,13 +80,7 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
             return Ok(None);
         }
         let bytes = &self.pk[self.cache.cursor..];
-        let id =
-            bytes
-                .first_chunk::<COLUMN_ID_ENCODE_SIZE>()
-                .context(InvalidSparsePrimaryKeySnafu {
-                    reason: "truncated label column id",
-                })?;
-        let id = u32::from_be_bytes(*id);
+        let id = label_id(bytes)?;
         let offset = self.cache.cursor + COLUMN_ID_ENCODE_SIZE;
         ensure!(
             id != RESERVED_COLUMN_ID_TABLE_ID
@@ -146,6 +141,87 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
     /// Returns the series id from the non-null prefix validated by [`Self::new`].
     pub fn tsid(&self) -> u64 {
         (&self.pk[TSID_VALUE_OFFSET + 1..]).get_u64()
+    }
+}
+
+#[inline]
+fn label_id(bytes: &[u8]) -> Result<ColumnId> {
+    let id =
+        bytes
+            .first_chunk::<COLUMN_ID_ENCODE_SIZE>()
+            .context(InvalidSparsePrimaryKeySnafu {
+                reason: "truncated label column id",
+            })?;
+    Ok(u32::from_be_bytes(*id))
+}
+
+/// Projects labels during sequential reads without building a random-access offset index.
+/// A prefix of a previously checked layout already has distinct, non-reserved IDs.
+/// Values and their lengths can change independently of the layout.
+pub struct SparseLabelProjection {
+    ordinals: FxHashMap<ColumnId, usize>,
+    positions: Vec<(ColumnId, Option<usize>)>,
+    seen: FxHashSet<ColumnId>,
+}
+
+impl SparseLabelProjection {
+    /// Ordinals are the positions in the supplied schema.
+    pub fn new(ids: impl Iterator<Item = ColumnId>) -> Self {
+        Self {
+            ordinals: ids.enumerate().map(|(i, id)| (id, i)).collect(),
+            positions: Vec::new(),
+            seen: FxHashSet::default(),
+        }
+    }
+
+    /// Visits projected labels in key order. Unknown labels still participate
+    /// in duplicate detection and framing checks.
+    pub fn visit<'a>(
+        &mut self,
+        view: &SparsePrimaryKeyView<'a, '_>,
+        mut visit: impl FnMut(usize, SparseLabel<'a>) -> Result<()>,
+    ) -> Result<()> {
+        let mut bytes = &view.pk[TAGS_START_OFFSET..];
+        let mut position = 0;
+        let mut changed = false;
+        while !bytes.is_empty() {
+            let id = label_id(bytes)?;
+            let ordinal = if let Some(&(expected, ordinal)) = self.positions.get(position)
+                && expected == id
+            {
+                ordinal
+            } else {
+                if !changed {
+                    // Invalidate the suffix before accepting anything new. Even
+                    // an error partway through leaves a valid cached prefix.
+                    self.positions.truncate(position);
+                    self.seen.clear();
+                    self.seen.extend(self.positions.iter().map(|&(id, _)| id));
+                    changed = true;
+                }
+                ensure!(
+                    id != RESERVED_COLUMN_ID_TABLE_ID
+                        && id != RESERVED_COLUMN_ID_TSID
+                        && self.seen.insert(id),
+                    InvalidSparsePrimaryKeySnafu {
+                        reason: "duplicate or reserved label column id"
+                    }
+                );
+                let ordinal = self.ordinals.get(&id).copied();
+                if position < self.ordinals.len() {
+                    self.positions.push((id, ordinal));
+                }
+                ordinal
+            };
+            bytes = &bytes[COLUMN_ID_ENCODE_SIZE..];
+            let value = encoded_label(bytes)?;
+            if let Some(ordinal) = ordinal {
+                visit(ordinal, SparseLabel(value))?;
+            }
+            bytes = &bytes[value.len()..];
+            position += 1;
+        }
+        Ok(())
     }
 }
 
@@ -281,6 +357,30 @@ mod tests {
                 assert!(view.encoded_value(999).unwrap().is_none());
             }
         }
+    }
+
+    #[test]
+    fn projection_validates_changed_suffix_against_cached_prefix() {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut projection = SparseLabelProjection::new([1, 2, 3].into_iter());
+        let mut cache = SparseOffsetsCache::new();
+        let mut check = |ids: &[u32]| {
+            let mut pk = Vec::new();
+            codec.encode_internal(1, 2, &mut pk).unwrap();
+            codec
+                .encode_raw_tag_value(ids.iter().map(|&id| (id, b"a".as_slice())), &mut pk)
+                .unwrap();
+            let view = SparsePrimaryKeyView::new(&pk, &mut cache).unwrap();
+            projection.visit(&view, |_, _| Ok(()))
+        };
+        check(&[1, 2, 3]).unwrap();
+        assert!(check(&[1, 2, 1]).is_err());
+        assert!(check(&[1, 1, 3]).is_err());
+        assert!(check(&[1, 9, 9]).is_err());
+        assert!(check(&[1, RESERVED_COLUMN_ID_TSID]).is_err());
+        check(&[1, 3, 2]).unwrap();
+        check(&[1]).unwrap();
+        check(&[1, 3, 2]).unwrap();
     }
 
     #[test]

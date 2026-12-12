@@ -38,7 +38,9 @@ use crate::error::{
 use crate::key_values::KeyValue;
 use crate::primary_key_filter::SparsePrimaryKeyFilter;
 use crate::row_converter::dense::SortField;
-pub use crate::row_converter::sparse::checked::{SparseLabel, SparsePrimaryKeyView};
+pub use crate::row_converter::sparse::checked::{
+    SparseLabel, SparseLabelProjection, SparsePrimaryKeyView,
+};
 use crate::row_converter::{CompositeValues, PrimaryKeyCodec, PrimaryKeyFilter};
 
 /// A codec for sparse keys with reserved table ID and TSID columns.

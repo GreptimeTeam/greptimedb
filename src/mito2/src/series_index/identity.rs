@@ -19,16 +19,14 @@
 //! whether two rows belong to the same series decides it on [`ExactSeriesKey`].
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use bytes::Bytes;
 use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
-use mito_codec::row_converter::sparse::{SparseLabel, SparsePrimaryKeyView};
+use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
-use store_api::storage::ColumnId;
 
 use crate::error::{DecodeSnafu, Result};
 use crate::series_index::MetricSeriesId;
@@ -206,52 +204,9 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Consecutive series often share a tag layout. Check the column ID at each
-/// position before reusing its ordinal. A changed layout falls back to the schema.
-pub(crate) struct LabelProjection {
-    ordinals: HashMap<ColumnId, usize>,
-    positions: Vec<(ColumnId, Option<usize>)>,
-}
-
-impl LabelProjection {
-    pub(crate) fn new(ids: impl Iterator<Item = ColumnId>) -> Self {
-        Self {
-            ordinals: ids.enumerate().map(|(i, id)| (id, i)).collect(),
-            positions: Vec::new(),
-        }
-    }
-
-    pub(crate) fn visit(
-        &mut self,
-        view: &mut SparsePrimaryKeyView<'_, '_>,
-        mut visit: impl FnMut(usize, SparseLabel<'_>) -> mito_codec::error::Result<()>,
-    ) -> Result<()> {
-        let mut position = 0;
-        view.visit_labels(|id, label| {
-            let ordinal = match self.positions.get_mut(position) {
-                Some((prev, ordinal)) if *prev == id => *ordinal,
-                slot => {
-                    let ordinal = self.ordinals.get(&id).copied();
-                    if let Some(slot) = slot {
-                        *slot = (id, ordinal);
-                    } else if position < self.ordinals.len() {
-                        self.positions.push((id, ordinal));
-                    }
-                    ordinal
-                }
-            };
-            position += 1;
-            if let Some(ordinal) = ordinal {
-                visit(ordinal, label)?;
-            }
-            Ok(())
-        })
-        .context(DecodeSnafu)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use mito_codec::row_converter::sparse::SparseLabelProjection;
     use store_api::codec::PrimaryKeyEncoding;
 
     use super::*;
@@ -348,11 +303,11 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let mut projection = LabelProjection::new([0, 1].into_iter());
-        let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
+        let mut projection = SparseLabelProjection::new([0, 1].into_iter());
+        let view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
         let mut tags = [None, None];
         projection
-            .visit(&mut view, |ordinal, value| {
+            .visit(&view, |ordinal, value| {
                 tags[ordinal] = value.decode(&mut Vec::new())?.map(str::to_owned);
                 Ok(())
             })
@@ -363,7 +318,7 @@ mod tests {
     #[test]
     fn projection_checks_ids_when_label_positions_change() {
         let codec = mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless();
-        let mut projection = LabelProjection::new([9, 5].into_iter());
+        let mut projection = SparseLabelProjection::new([9, 5].into_iter());
         let mut offsets = SparseOffsetsCache::new();
         for (ids, expected) in [
             (vec![5, 9], vec![1, 0]),
@@ -378,10 +333,10 @@ mod tests {
                     &mut encoded,
                 )
                 .unwrap();
-            let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
+            let view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
             let mut actual = Vec::new();
             projection
-                .visit(&mut view, |ordinal, _| {
+                .visit(&view, |ordinal, _| {
                     actual.push(ordinal);
                     Ok(())
                 })
