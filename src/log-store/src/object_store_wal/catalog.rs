@@ -160,6 +160,18 @@ impl ObjectCatalog {
         Some(footer)
     }
 
+    /// Returns the obsolete watermark of `region_id`, see
+    /// [`obsolete`](Self::obsolete).
+    pub(crate) fn watermark(&self, region_id: RegionId) -> Option<EntryId> {
+        self.watermarks.get(&region_id).copied()
+    }
+
+    /// Returns the obsolete watermark of every region that has one.
+    #[cfg(test)]
+    pub(crate) fn watermarks(&self) -> &HashMap<RegionId, EntryId> {
+        &self.watermarks
+    }
+
     /// Returns true while the object `object_seq` is indexed.
     pub(crate) fn contains_object(&self, object_seq: u64) -> bool {
         self.objects.contains_key(&object_seq)
@@ -258,6 +270,11 @@ impl ObjectCatalog {
     /// kept after the object holding it was removed.
     pub(crate) fn region_max_entry_id(&self, region_id: RegionId) -> Option<u64> {
         self.max_entry_ids.get(&region_id).copied()
+    }
+
+    /// Returns the largest entry id ever indexed per region.
+    pub(crate) fn max_entry_ids(&self) -> &HashMap<RegionId, EntryId> {
+        &self.max_entry_ids
     }
 
     /// Returns the largest entry id ever indexed for any region, or zero
