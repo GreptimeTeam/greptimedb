@@ -206,27 +206,22 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Decodes one sparse primary key into its exact identity and its projected labels.
-///
-/// This is the only decoder artifact writers use, so the identity they aggregate and
-/// the labels they persist always come from the same key.
-pub(crate) fn decode_series_identity(
-    primary_key: &[u8],
+/// Visit projected labels without allocating a string per occurrence.
+pub(crate) fn visit_series_labels(
+    view: &mut SparsePrimaryKeyView<'_, '_>,
     ordinals: &HashMap<ColumnId, usize>,
-    offsets: &mut SparseOffsetsCache,
     buf: &mut Vec<u8>,
-) -> Result<(ExactSeriesKey, Vec<Option<String>>)> {
-    let mut view = SparsePrimaryKeyView::new(primary_key, offsets).context(DecodeSnafu)?;
-    let mut tags = vec![None; ordinals.len()];
+    mut visit: impl FnMut(usize, &str),
+) -> Result<()> {
     view.visit_labels(|id, label| {
-        if let Some(&ordinal) = ordinals.get(&id) {
-            tags[ordinal] = label.decode(buf)?.map(str::to_owned);
+        if let Some(&ordinal) = ordinals.get(&id)
+            && let Some(value) = label.decode(buf)?
+        {
+            visit(ordinal, value);
         }
         Ok(())
     })
-    .context(DecodeSnafu)?;
-    let key = ExactSeriesKey::from_view(&view, primary_key);
-    Ok((key, tags))
+    .context(DecodeSnafu)
 }
 
 #[cfg(test)]
@@ -328,9 +323,17 @@ mod tests {
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
         let tag_columns = HashMap::from([(0, 0), (1, 1)]);
-        let (decoded, tags) =
-            decode_series_identity(&encoded, &tag_columns, &mut offsets, &mut Vec::new()).unwrap();
-        assert_eq!(exact, decoded);
+        let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
+        let mut tags = [None, None];
+        visit_series_labels(
+            &mut view,
+            &tag_columns,
+            &mut Vec::new(),
+            |ordinal, value| {
+                tags[ordinal] = Some(value.to_owned());
+            },
+        )
+        .unwrap();
         assert_eq!(Some(label), tags[0]);
     }
 
