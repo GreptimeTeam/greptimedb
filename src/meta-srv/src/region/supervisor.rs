@@ -208,7 +208,13 @@ impl RegionSupervisorTicker {
                 self.initialization_retry_period,
             );
             initialization_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let (clear_sent_tx, clear_sent_rx) = oneshot::channel();
             let initialization_handler = common_runtime::spawn_global(async move {
+                // `Event::Clear` would drop the detectors registered by the initialization,
+                // so the initialization waits until the tick loop has sent it.
+                if clear_sent_rx.await.is_err() {
+                    return;
+                }
                 loop {
                     initialization_interval.tick().await;
                     let (tx, rx) = oneshot::channel();
@@ -235,6 +241,7 @@ impl RegionSupervisorTicker {
                     warn!(err; "EventReceiver is dropped, failed to send Event::Clear");
                     return;
                 }
+                let _ = clear_sent_tx.send(());
                 loop {
                     tick_interval.tick().await;
                     if sender.send(Event::Tick).await.is_err() {
@@ -1781,6 +1788,59 @@ pub(crate) mod tests {
         sender.send(Event::InitializeAllRegions(tx)).await.unwrap();
         // The sender is dropped, so the receiver will receive an error.
         assert!(rx.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_ticker_initialization_waits_for_clear() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let ticker = RegionSupervisorTicker::new(
+            Duration::from_secs(3600),
+            Duration::ZERO,
+            Duration::from_secs(3600),
+            tx,
+        );
+        ticker.start();
+        // This current-thread runtime has not polled the tick loop yet, so
+        // aborting it now means `Event::Clear` is never sent.
+        ticker.tick_handle.lock().unwrap().take().unwrap().abort();
+        let initialization = ticker.initialization_handle.lock().unwrap().take().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = initialization => result.unwrap(),
+                event = rx.recv() => panic!("unexpected event: {event:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ticker_clear_precedes_initialization() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let ticker = RegionSupervisorTicker::new(
+            Duration::from_secs(3600),
+            Duration::ZERO,
+            Duration::from_secs(3600),
+            tx,
+        );
+        ticker.start();
+
+        let mut next_event = async || {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_matches!(next_event().await, Event::Clear);
+        assert_matches!(
+            (next_event().await, next_event().await),
+            (Event::Tick, Event::InitializeAllRegions(_))
+                | (Event::InitializeAllRegions(_), Event::Tick)
+        );
     }
 
     #[tokio::test]
