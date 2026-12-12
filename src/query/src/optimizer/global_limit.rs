@@ -41,7 +41,7 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if !has_filter_fetch(plan.as_ref()) {
+        if !contains_fetch_to_enforce(plan.as_ref()) {
             return Ok(plan);
         }
         Self::optimize_plan(plan, ParentContext::default())
@@ -56,13 +56,16 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
     }
 }
 
-/// Only filters with an explicit fetch can introduce a global limit in this rule.
-fn has_filter_fetch(plan: &dyn ExecutionPlan) -> bool {
-    (plan.is::<FilterExec>() && plan.fetch().is_some())
+/// True when the plan contains a fetched `FilterExec` or `SortExec`.
+/// Those are the nodes this rule rewrites. A fetched sort often has no filter,
+/// which is the #10727 shape, so the sort has to count or the walk is skipped.
+fn contains_fetch_to_enforce(plan: &dyn ExecutionPlan) -> bool {
+    let enforced = plan.fetch().is_some() && (plan.is::<FilterExec>() || plan.is::<SortExec>());
+    enforced
         || plan
             .children()
             .into_iter()
-            .any(|child| has_filter_fetch(child.as_ref()))
+            .any(|child| contains_fetch_to_enforce(child.as_ref()))
 }
 
 impl EnsureGlobalLimitForFetch {
@@ -211,7 +214,7 @@ fn effective_partition_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
 /// `preserve_partitioning=false` the sort advertises one output partition, so a
 /// merge above it would only see `execute(0)`. Sort each input partition first.
 fn sort_that_merge_can_read(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let Some(sort) = plan.downcast_ref::<SortExec>().map(SortExec::clone) else {
+    let Some(sort) = plan.downcast_ref::<SortExec>().cloned() else {
         return plan;
     };
     if sort.preserve_partitioning() || sort.input().output_partitioning().partition_count() <= 1 {
@@ -674,6 +677,50 @@ mod tests {
             assert!(sort.preserve_partitioning());
             assert_eq!(sort.input().output_partitioning().partition_count(), 2);
         }
+        let batches =
+            datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+
+        assert_eq!(values, vec![101, 100]);
+    }
+
+    #[tokio::test]
+    async fn optimizer_rule_merges_fetched_sort_when_no_filter_has_a_fetch() {
+        let schema = schema();
+        let low =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let high = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![100, 101]))],
+        )
+        .unwrap();
+        let input = Arc::new(
+            TestMemoryExec::try_new(&[vec![low], vec![high]], schema.clone(), None).unwrap(),
+        );
+        let sort = Arc::new(
+            SortExec::new(ordering(schema.as_ref(), true), input)
+                .with_preserve_partitioning(false)
+                .with_fetch(Some(2)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let optimized = EnsureGlobalLimitForFetch
+            .optimize(sort, &ConfigOptions::default())
+            .unwrap();
+        assert!(optimized.is::<SortPreservingMergeExec>());
         let batches =
             datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
                 .await
