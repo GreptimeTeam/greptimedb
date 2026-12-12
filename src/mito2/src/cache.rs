@@ -932,6 +932,24 @@ impl CacheStrategy {
         }
     }
 
+    /// Returns whether prefilter results are cached at all.
+    pub(crate) fn has_prefilter_result_cache(&self) -> bool {
+        match self {
+            CacheStrategy::EnableAll(cache_manager) => {
+                cache_manager.prefilter_result_cache.is_some()
+            }
+            CacheStrategy::Compaction(_) | CacheStrategy::Disabled => false,
+        }
+    }
+
+    /// Calls [CacheManager::contains_prefilter_result()].
+    pub(crate) fn contains_prefilter_result(&self, key: &PrefilterKey) -> bool {
+        match self {
+            CacheStrategy::EnableAll(cache_manager) => cache_manager.contains_prefilter_result(key),
+            CacheStrategy::Compaction(_) | CacheStrategy::Disabled => false,
+        }
+    }
+
     /// Calls [CacheManager::put_prefilter_result()].
     /// It does nothing if the strategy isn't [CacheStrategy::EnableAll].
     pub(crate) fn put_prefilter_result(&self, key: PrefilterKey, result: Arc<BooleanBuffer>) {
@@ -1627,6 +1645,13 @@ impl CacheManager {
         self.prefilter_result_cache
             .as_ref()
             .and_then(|cache| update_hit_miss(cache.get(key), PREFILTER_RESULT_TYPE))
+    }
+
+    /// Returns whether a prefilter result is cached, without counting a hit or a miss.
+    pub(crate) fn contains_prefilter_result(&self, key: &PrefilterKey) -> bool {
+        self.prefilter_result_cache
+            .as_ref()
+            .is_some_and(|cache| cache.contains_key(key))
     }
 
     pub(crate) fn put_prefilter_result(&self, key: PrefilterKey, result: Arc<BooleanBuffer>) {
@@ -3302,7 +3327,7 @@ mod tests {
                 .index_metadata_size(index_metadata_size as u64)
                 .index_content_size(128)
                 .index_content_page_size(64)
-                .index_result_cache_size(128)
+                .index_result_cache_size(1024)
                 .puffin_metadata_size(puffin_metadata_size as u64)
                 .build(),
         );
@@ -3325,7 +3350,9 @@ mod tests {
             .await;
         let predicate = PredicateKey::new_bloom(Arc::new(BTreeMap::new()));
         let selection = Arc::new(RowGroupSelection::default());
-        result_cache.put(predicate.clone(), index_id.file_id(), selection);
+        result_cache
+            .put(predicate.clone(), index_id.file_id(), selection)
+            .await;
         let metadata = Arc::new(FileMetadata {
             blobs: Vec::new(),
             properties: HashMap::new(),
@@ -3341,7 +3368,12 @@ mod tests {
                 .await
                 .is_some()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_some());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_some()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)
@@ -3384,7 +3416,12 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_none());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_none()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)
@@ -3399,11 +3436,13 @@ mod tests {
         inverted_cache
             .put_metadata(file_key.clone(), Arc::new(InvertedIndexMetas::default()))
             .await;
-        result_cache.put(
-            predicate.clone(),
-            index_id.file_id(),
-            Arc::new(RowGroupSelection::default()),
-        );
+        result_cache
+            .put(
+                predicate.clone(),
+                index_id.file_id(),
+                Arc::new(RowGroupSelection::default()),
+            )
+            .await;
         puffin_metadata_cache
             .put_metadata(
                 metadata_key.clone(),
@@ -3424,7 +3463,12 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_none());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_none()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)

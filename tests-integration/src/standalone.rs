@@ -46,7 +46,7 @@ use common_telemetry::logging::SlowQueryOptions;
 use common_test_util::find_workspace_path;
 use common_wal::config::DatanodeWalConfig;
 use datanode::datanode::{Datanode, DatanodeBuilder};
-use flow::{FlowDualEngineRef, FlownodeBuilder, FrontendClient, GrpcQueryHandlerWithBoxedError};
+use flow::{FlownodeBuilder, FlownodeEngineRef, FrontendClient, GrpcQueryHandlerWithBoxedError};
 use frontend::frontend::Frontend;
 use frontend::instance::Instance;
 use frontend::instance::builder::FrontendBuilder;
@@ -79,7 +79,7 @@ pub struct GreptimeDbStandalone {
     /// Its consistency-check task is not started: once started it holds the engine on the global
     /// runtime until stopped, past this instance and any rebuild. A test that needs
     /// `ADMIN FLUSH_FLOW` starts the task and stops it before returning.
-    pub flow_engine: FlowDualEngineRef,
+    pub flow_engine: FlownodeEngineRef,
 }
 
 impl GreptimeDbStandalone {
@@ -105,6 +105,7 @@ pub struct GreptimeDbStandaloneBuilder {
     query_options: query::options::QueryOptions,
     pipeline_options: pipeline::PipelineOptions,
     promql_rollup_cache: Option<PromqlRollupCacheOptions>,
+    otlp_store_exemplars: bool,
 }
 
 impl GreptimeDbStandaloneBuilder {
@@ -131,7 +132,15 @@ impl GreptimeDbStandaloneBuilder {
             query_options: query::options::QueryOptions::default(),
             pipeline_options: pipeline::PipelineOptions::default(),
             promql_rollup_cache: None,
+            otlp_store_exemplars: false,
         }
+    }
+
+    /// Enables or disables OTLP exemplar persistence for this standalone test instance.
+    #[must_use]
+    pub fn with_otlp_store_exemplars(mut self, store_exemplars: bool) -> Self {
+        self.otlp_store_exemplars = store_exemplars;
+        self
     }
 
     /// Installs the frontend rollup cache with these options; it is disabled
@@ -472,6 +481,7 @@ impl GreptimeDbStandaloneBuilder {
             // Tests cover the descriptor, so they run with it enabled.
             otlp: frontend::service_config::OtlpOptions {
                 experimental_enable_resource_info: true,
+                store_exemplars: self.otlp_store_exemplars,
                 ..Default::default()
             },
             ..StandaloneOptions::default()

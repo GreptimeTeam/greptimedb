@@ -245,22 +245,18 @@ mod tests {
     use mito2::config::MitoConfig;
     use mito2::sst::parquet::metadata::MetadataLoader;
     use mito2::sst::parquet::reader::MetadataCacheMetrics;
-    use store_api::metric_engine_consts::{
-        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
-        PRIMARY_KEY_ENCODING,
-    };
+    use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, PRIMARY_KEY_ENCODING};
     use store_api::mito_engine_options::EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING;
     use store_api::path_utils::table_dir;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
-        PathType, RegionBulkInsertsRequest, RegionCloseRequest, RegionFlushRequest,
-        RegionOpenRequest, RegionPutRequest, RegionRequest,
+        RegionBulkInsertsRequest, RegionCloseRequest, RegionFlushRequest, RegionPutRequest,
+        RegionRequest,
     };
     use store_api::storage::{RegionId, ScanRequest};
 
     use super::record_batch_to_ipc;
     use crate::batch_modifier::{TagColumnInfo, modify_batch_sparse};
-    use crate::engine::MetricEngine;
     use crate::error::Error;
     use crate::test_util::{self, TestEnv};
 
@@ -556,7 +552,7 @@ mod tests {
 
         let stat = env.mito().region_statistic(physical_region_id).unwrap();
         assert_eq!(stat.sst_num, 0);
-        let reopened = if close {
+        if close {
             env.metric()
                 .handle_request(
                     physical_region_id,
@@ -564,28 +560,16 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Recreating the wrapper prevents its metadata cache from hiding data loss.
-            MetricEngine::try_new(env.mito(), Default::default()).unwrap()
         } else {
             // Stopping workers without Close exercises recovery from WAL alone.
             env.reopen_engine(Default::default()).await;
-            env.metric()
-        };
-        reopened.inner.flush_task.stop().await.unwrap();
+            env.metric().inner.flush_task.stop().await.unwrap();
+        }
+        let reopened = env.metric();
         reopened
             .handle_request(
                 physical_region_id,
-                RegionRequest::Open(RegionOpenRequest {
-                    engine: METRIC_ENGINE_NAME.to_string(),
-                    table_dir: TestEnv::default_table_dir(),
-                    path_type: PathType::Bare,
-                    options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
-                        .into_iter()
-                        .collect(),
-                    skip_wal_replay: false,
-                    checkpoint: None,
-                    requirements: Default::default(),
-                }),
+                RegionRequest::Open(test_util::open_default_physical_region_request()),
             )
             .await
             .unwrap();

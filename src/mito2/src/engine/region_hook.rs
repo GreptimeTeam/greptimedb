@@ -53,7 +53,8 @@
 //! | Flush (memtable → SST)       | ✅ Yes                 | ✅ Yes                |
 //! | Local compaction             | ✅ Yes                 | ✅ Yes                |
 //! | Pending WAL tail replay      | ✅ Yes                 | ✅ Yes                |
-//! | Remote compaction            | ✅ (compactor node) ¹     | ✅ (compactor node) ¹    |
+//! | Remote compaction, per-unit  | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
+//! | Remote compaction, whole-plan | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
 //! | RegionEdit / bulk ingestion  | ❌ (files pre-written)  | ✅ Yes                |
 //! | Copy region                  | ❌ (object-store copy)  | ✅ Yes                |
 //! | Apply staging (promote)      | ❌ (delegates to edit)  | ✅ Yes ²               |
@@ -62,12 +63,15 @@
 //! | Enter staging                | ❌ (no SST files)       | ❌ (in memory)        |
 //! | Operations during staging    | N/A                    | ❌ (in memory)        |
 //! | Async index build            | ❌ (index files only)   | ✅ Yes                |
-//! | Writable catchup ³           | ❌ (no SST files)       | ✅ Yes                |
+//! | Writable catchup ³           | ❌ (no SST files) ⁴     | ✅ Yes                |
 //!
-//! ¹ Remote compaction runs on a dedicated compactor node via `CompactionRegionOpener::open()`;
-//!   pass plugins via `OpenCompactionRegionRequest` to enable hooks there. `sst_infos` is
-//!   `#[serde(skip)]` over the wire, so each [`SstInfo`] is rebuilt from [`FileMeta`] with
-//!   empty footer/index — see [`SstFileInfo`] for field-level detail.
+//! ¹ Remote compaction never writes the region manifest on the Compactor. The owning
+//!   Datanode fires `on_sst_files_written` immediately before its manifest edit: inside
+//!   the guarded per-unit publication after revalidating the selected inputs, or in the
+//!   whole-plan result callback. `on_manifest_updated` fires on that Datanode when the
+//!   edit commits. `sst_infos` is `#[serde(skip)]` over the wire, so each [`SstInfo`] is
+//!   rebuilt from [`FileMeta`] with an empty footer/index — see [`SstFileInfo`] for
+//!   field-level detail.
 //! ² Apply staging fires `on_manifest_updated` once when `end_staging_locked` commits
 //!   all staged manifest actions (including the SST file additions) into the live manifest.
 //!   The intermediate staging `RegionEdit` is staged in memory and does not
@@ -77,6 +81,9 @@
 //!   records this node's handoff floor. If the source bound exceeds its replay start, it also records the
 //!   region's pending tails with the source's new tail appended, and the raised committed
 //!   sequence.
+//! ⁴ Except the handover or takeover of a region at a metadata path (a metric engine's metadata
+//!   region): it replays the source's entries into SSTs, fires `on_sst_files_written` for them,
+//!   and its edit adds them instead of appending a tail.
 //!
 //! The following paths do **not** trigger any hook:
 //! - Follower region sync, and a catchup that does not make the region writable (manifest
@@ -137,11 +144,11 @@
 //! owns the write lock, drops it, and *then* fires the receipt — the hook must
 //! never run under the lock. [`ManifestContext::update_manifest`] is the common
 //! case: it acquires the lock, delegates to `update_locked`, and fires the
-//! receipt in one go. The role-state backfill and the table-compaction publication
-//! call `update_locked` directly under their own held guard; a replay of pending
-//! tails makes the same write without the Leader lease check, the end of
-//! staging builds its receipt in `commit_staged_locked`, and the edit of a catchup
-//! builds its receipt in [`ManifestContext::commit_catchup_locked`].
+//! receipt in one go. The role-state backfill calls `update_locked` directly
+//! under its own held guard; a replay of pending tails makes the same write
+//! without the Leader lease check, the end of staging builds its receipt in
+//! `commit_staged_locked`, and the edit of a catchup builds its receipt in
+//! [`ManifestContext::commit_catchup_locked`].
 //!
 //! Non-logical writes (GC, staging bookkeeping) call the manager's own methods
 //! directly and intentionally do not fire the hook.
@@ -168,20 +175,18 @@
 //! [`ManifestContext::update_manifest`]: crate::region::ManifestContext::update_manifest
 //! [`ManifestContext::commit_catchup_locked`]: crate::region::ManifestContext::commit_catchup_locked
 
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use parquet::file::metadata::ParquetMetaData;
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::RegionId;
 
-use crate::access_layer::{AccessLayer, AccessLayerRef};
+use crate::access_layer::AccessLayerRef;
 use crate::error::Result;
 use crate::manifest::action::{RegionMetaActionList, RemovedFile};
-use crate::sst::file::{FileMeta, RegionFileId};
+use crate::sst::file::FileMeta;
 use crate::sst::parquet::SstInfo;
 
 /// A deferred [`RegionHook::on_manifest_updated`] notification produced by a
@@ -287,13 +292,6 @@ pub struct SstFileInfo<'a> {
     pub file_meta: &'a FileMeta,
 }
 
-/// Externally produced SST with its verified footer. Index-builder statistics
-/// are deliberately absent: they cannot be reconstructed from FileMeta.
-pub struct VerifiedSstFileInfo<'a> {
-    pub file_meta: &'a FileMeta,
-    pub footer: &'a Arc<ParquetMetaData>,
-}
-
 /// Hook for observing region mutations in mito2.
 ///
 /// Implementations can be registered via the `Plugins` system:
@@ -308,8 +306,9 @@ pub struct VerifiedSstFileInfo<'a> {
 pub trait RegionHook: Send + Sync + Debug {
     /// Called after SST **data files** are physically written, before manifest commit.
     ///
-    /// This fires only when mito2 itself writes SST files (flush, compaction and the replay
-    /// of pending WAL tails).
+    /// This fires only when mito2 itself writes SST files (flush, compaction, the replay
+    /// of pending WAL tails, and the replay of a source's WAL in the catchup of a region at a
+    /// metadata path).
     /// It does **not** fire when SST files are pre-written externally (bulk ingestion,
     /// copy region) or when only index files are written (async index build).
     ///
@@ -322,36 +321,6 @@ pub trait RegionHook: Send + Sync + Debug {
         region_id: RegionId,
         region_metadata: &RegionMetadataRef,
         files: &[SstFileInfo<'_>],
-    ) {
-        let _ = (region_id, region_metadata, files);
-    }
-
-    /// Queries durable file protections immediately before deletion. Implementations
-    /// must include pending uploads, inputs and undecided outputs, and fail on
-    /// unavailable/uncertain state. File identities are scoped by the access layer's
-    /// storage, table directory and PathType; protection covers all index generations.
-    /// GC rechecks the manifest after this await. This is not `on_region_gc`, which
-    /// is too late to protect anything. Calls must not retain a manifest lock.
-    async fn protected_sst_files(
-        &self,
-        access: &AccessLayer,
-        files: &[RegionFileId],
-    ) -> Result<HashSet<RegionFileId>> {
-        let _ = (access, files);
-        Ok(HashSet::new())
-    }
-
-    /// Called for verified table-compaction outputs before manifest publication.
-    /// Unlike `on_sst_files_written`, this carries actual remote footers without
-    /// fabricating unavailable index-builder statistics. Retries may repeat it;
-    /// no manifest lock is held and implementations must be idempotent. Publication
-    /// may still fail after this callback; it is not a publication acknowledgement.
-    /// Use `on_manifest_updated` to observe a successful manifest commit.
-    async fn on_sst_files_verified(
-        &self,
-        region_id: RegionId,
-        region_metadata: &RegionMetadataRef,
-        files: &[VerifiedSstFileInfo<'_>],
     ) {
         let _ = (region_id, region_metadata, files);
     }

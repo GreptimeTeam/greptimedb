@@ -3,7 +3,6 @@
 set -euo pipefail
 
 : "${FUZZ_TARGETS:?FUZZ_TARGETS is required}"
-: "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
 targets=()
@@ -25,7 +24,7 @@ fi
 # Corpus identity depends on the targets, not the source revision or their order.
 target_set="$(printf '%s\n' "${targets[@]}" | LC_ALL=C sort -u)"
 target_hash="$(printf '%s\n' "${target_set}" | sha256sum | cut -d ' ' -f 1)"
-corpus_root="${GITHUB_WORKSPACE}/tests-fuzz/corpus"
+corpus_root="${FUZZ_CORPUS_ROOT:-${PWD}/tests-fuzz/corpus}"
 
 {
   printf 'key-prefix=fuzz-corpus-v1-%s-\n' "${target_hash}"

@@ -40,6 +40,7 @@ use common_recordbatch::{
 use datafusion::physical_plan::ExecutionPlan;
 use serde::{Deserialize, Serialize};
 use snafu::IntoError;
+use sqlparser::ast::Ident;
 use sqlparser_derive::{Visit, VisitMut};
 
 /// new Output struct with output data(previously Output) and output meta
@@ -280,12 +281,34 @@ pub enum AddColumnLocation {
     After { column_name: String },
 }
 
+/// Renders a stored name so that re-parsing it yields the same name: plain
+/// lowercase identifiers stay bare, anything else is delimited.
+///
+/// The returned `Ident` carries the delimiters in its `value` with no
+/// `quote_style`, so it is display text only: build an `ObjectName` from it, do
+/// not read `value` back as a name.
+pub fn rendered_ident_for_name(quote: char, name: &str) -> Ident {
+    let mut chars = name.chars();
+    let plain = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+
+    if plain {
+        return Ident::new(name);
+    }
+
+    // `Ident`'s Display escapes via `escape_quoted_string`, which treats an
+    // already-doubled delimiter as escaped and leaves it alone. So double every
+    // delimiter here and hand back the finished text as an unquoted name.
+    let escaped = name.replace(quote, &format!("{quote}{quote}"));
+    Ident::new(format!("{quote}{escaped}{quote}"))
+}
+
 impl Display for AddColumnLocation {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             AddColumnLocation::First => write!(f, r#"FIRST"#),
             AddColumnLocation::After { column_name } => {
-                write!(f, r#"AFTER {column_name}"#)
+                write!(f, r#"AFTER {}"#, rendered_ident_for_name('"', column_name))
             }
         }
     }
@@ -308,3 +331,37 @@ impl From<&AddColumnLocation> for Location {
 
 pub type OutputRows = usize;
 pub type OutputCost = usize;
+
+#[cfg(test)]
+mod tests {
+    use super::rendered_ident_for_name;
+
+    #[test]
+    fn test_rendered_ident_for_name_delimits_only_what_must_be_delimited() {
+        for (name, expected) in [
+            ("", r#""""#),
+            ("_", "_"),
+            ("_1", "_1"),
+            ("a_b", "a_b"),
+            ("A", r#""A""#),
+            ("a.b", r#""a.b""#),
+            (r#"a"b"#, r#""a""b""#),
+            (r#"a""b"#, r#""a""""b""#),
+            (r#"a"""b"#, r#""a""""""b""#),
+            ("0a", r#""0a""#),
+            ("数据库", r#""数据库""#),
+            // Keywords are read as identifiers where a name is expected.
+            ("null", "null"),
+            ("select", "select"),
+            ("interval", "interval"),
+            ("true", "true"),
+            ("time", "time"),
+        ] {
+            assert_eq!(
+                rendered_ident_for_name('"', name).to_string(),
+                expected,
+                "name: {name}"
+            );
+        }
+    }
+}

@@ -750,6 +750,7 @@ impl HttpServerBuilder {
         handler: PromStoreProtocolHandlerRef,
         pipeline_handler: Option<PipelineHandlerRef>,
         prom_store_with_metric_engine: bool,
+        store_exemplars: bool,
         prom_validation_mode: PromValidationMode,
         pending_rows_batcher: Option<Arc<LogicalTablePendingRowsBatcher>>,
     ) -> Self {
@@ -757,6 +758,7 @@ impl HttpServerBuilder {
             prom_store_handler: handler,
             pipeline_handler,
             prom_store_with_metric_engine,
+            store_exemplars,
             prom_validation_mode,
             pending_rows_batcher,
             memory_limiter: self.memory_limiter.clone(),

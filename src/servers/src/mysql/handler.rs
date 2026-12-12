@@ -640,7 +640,14 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
             }
         };
 
-        writer::write_output(w, query_ctx, self.session.clone(), outputs).await?;
+        writer::write_output_with_protocol(
+            w,
+            query_ctx,
+            self.session.clone(),
+            outputs,
+            writer::ResultSetProtocol::Binary,
+        )
+        .await?;
 
         Ok(())
     }

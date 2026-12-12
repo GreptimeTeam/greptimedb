@@ -33,6 +33,7 @@ use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
+use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::storage::{ColumnId, ScanRequest};
 
 use crate::cache::CachedSstMeta;
@@ -91,9 +92,8 @@ pub(crate) async fn prepare(
         verify_residual_bounds(input, &classification.remaining).await?;
     }
     let check_keys = classification.key_filter || check_overlap;
-    let check_rows = !input.append_mode;
     let proven: Vec<_> = futures::stream::iter(classification.exact.iter().copied())
-        .map(|index| file_evidence(input, input.files[index].clone(), check_keys, check_rows))
+        .map(|index| file_evidence(input, input.files[index].clone(), check_keys))
         .buffered(input.max_concurrent_scan_files.max(1))
         .try_collect()
         .await
@@ -168,9 +168,9 @@ fn file_evidence(
     input: &ScanInput,
     file: FileHandle,
     check_keys: bool,
-    check_rows: bool,
 ) -> BoxFuture<'static, Result<bool, ()>> {
     let time_id = input.region_metadata().time_index_column().column_id;
+    let append_mode = input.append_mode;
     let reader = input
         .access_layer
         .read_sst(file.clone())
@@ -185,18 +185,24 @@ fn file_evidence(
         if !bounds_match(&file, &sst, time_id, check_keys) {
             return Err(());
         }
-        Ok(!check_rows || footer_proves_visible_rows(&sst.parquet_metadata(), file.num_rows()))
+        Ok(footer_proves_visible_rows(
+            &sst.parquet_metadata(),
+            file.num_rows(),
+            append_mode,
+        ))
     }
     .boxed()
 }
 
-/// The footer and manifest must agree. Without the writer's uniqueness claim,
-/// only a single physical row is independently known to be unique.
-fn footer_proves_visible_rows(metadata: &ParquetMetaData, manifest_rows: usize) -> bool {
-    let footer = metadata.file_metadata();
-    let unique = manifest_rows == 1 || has_deduped_sst_marker(metadata);
-    unique
-        && usize::try_from(footer.num_rows()) == Ok(manifest_rows)
+/// Checks the physical row count for every candidate whose footer was read.
+/// Non-append files also need evidence of uniqueness and the absence of deletes.
+fn footer_proves_visible_rows(
+    metadata: &ParquetMetaData,
+    manifest_rows: usize,
+    append_mode: bool,
+) -> bool {
+    (append_mode || manifest_rows == 1 || has_deduped_sst_marker(metadata))
+        && usize::try_from(metadata.file_metadata().num_rows()) == Ok(manifest_rows)
         && metadata
             .row_groups()
             .iter()
@@ -204,7 +210,7 @@ fn footer_proves_visible_rows(metadata: &ParquetMetaData, manifest_rows: usize) 
                 total.checked_add(usize::try_from(group.num_rows()).ok()?)
             })
             == Some(manifest_rows)
-        && has_only_puts(metadata.row_groups())
+        && (append_mode || has_only_puts(metadata.row_groups()))
 }
 
 /// Files of one scan classified against its pinned read view.
@@ -396,10 +402,12 @@ impl AggrFilters {
     }
 }
 
-/// The leftmost primary key column. Sparse keys are not supported yet.
+/// The column `PrimaryKeyCodec::decode_leftmost` decodes.
 fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
     match metadata.primary_key_encoding {
-        PrimaryKeyEncoding::Sparse => None,
+        // Sparse keys always start with the metric engine table id, so the
+        // table-id filter of a logical region scan can be absorbed.
+        PrimaryKeyEncoding::Sparse => metadata.column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
         PrimaryKeyEncoding::Dense => metadata.primary_key_columns().next(),
     }
 }
@@ -414,22 +422,70 @@ fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-/// Returns the literal of a non-null, same-type `column = literal` equality.
+fn matching_column<'a>(
+    expr: &'a Expr,
+    name: &str,
+    data_type: &datatypes::arrow::datatypes::DataType,
+) -> Option<&'a datafusion_common::Column> {
+    use datatypes::arrow::datatypes::DataType as ArrowDataType;
+
+    let column = match expr {
+        Expr::Column(column) => column,
+        Expr::Cast(cast)
+            if data_type == &ArrowDataType::Utf8
+                && cast.field.data_type() == &ArrowDataType::Utf8 =>
+        {
+            match cast.expr.as_ref() {
+                Expr::Column(column) => column,
+                _ => return None,
+            }
+        }
+        Expr::TryCast(cast)
+            if data_type == &ArrowDataType::Utf8
+                && cast.field.data_type() == &ArrowDataType::Utf8 =>
+        {
+            match cast.expr.as_ref() {
+                Expr::Column(column) => column,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (column.name == name).then_some(column)
+}
+
+/// Returns the literal of a non-null, same-type `column = literal` equality,
+/// normalizing dictionary string literals and lossless `Utf8` column casts when
+/// the target column's logical type is `Utf8`.
 fn eq_literal<'a>(
     expr: &'a Expr,
     name: &str,
     data_type: &datatypes::arrow::datatypes::DataType,
 ) -> Option<&'a ScalarValue> {
+    use datatypes::arrow::datatypes::DataType as ArrowDataType;
+
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };
     if binary.op != Operator::Eq {
         return None;
     }
-    let (column, value) = match (binary.left.as_ref(), binary.right.as_ref()) {
-        (Expr::Column(column), Expr::Literal(value, _))
-        | (Expr::Literal(value, _), Expr::Column(column)) => (column, value),
+    let value = match (binary.left.as_ref(), binary.right.as_ref()) {
+        (left, Expr::Literal(value, _)) if matching_column(left, name, data_type).is_some() => {
+            value
+        }
+        (Expr::Literal(value, _), right) if matching_column(right, name, data_type).is_some() => {
+            value
+        }
         _ => return None,
+    };
+    let value = match value {
+        ScalarValue::Dictionary(key_type, inner)
+            if data_type == &ArrowDataType::Utf8 && key_type.as_ref() == &ArrowDataType::UInt32 =>
+        {
+            inner.as_ref()
+        }
+        other => other,
     };
     // Arrow uses total ordering for floats. Decoded Values equate NaNs and
     // both signs of zero, so those equalities cannot prove Arrow coverage.
@@ -440,7 +496,7 @@ fn eq_literal<'a>(
     } {
         return None;
     }
-    (column.name == name && !value.is_null() && &value.data_type() == data_type).then_some(value)
+    (!value.is_null() && &value.data_type() == data_type).then_some(value)
 }
 
 fn time_filter(expr: &Expr, name: &str, data_type: &datatypes::arrow::datatypes::DataType) -> bool {
@@ -927,12 +983,23 @@ mod tests {
         ] {
             let rows = ops.len();
             let footer = metadata(name, ops, statistics, certified);
-            assert_eq!(
-                footer_proves_visible_rows(&footer, rows),
-                expected,
-                "{footer:?}"
-            );
-            assert!(!footer_proves_visible_rows(&footer, rows + 1));
+            for (append_mode, visible) in [(false, expected), (true, true)] {
+                assert_eq!(
+                    footer_proves_visible_rows(&footer, rows, append_mode),
+                    visible,
+                    "append_mode={append_mode}, {footer:?}"
+                );
+                assert!(!footer_proves_visible_rows(&footer, rows + 1, append_mode));
+            }
+        }
+
+        let footer = metadata(OP_TYPE_COLUMN_NAME, vec![Some(put); 4], stats, true);
+        let missing_group = ParquetMetaData::new(
+            footer.file_metadata().clone(),
+            vec![footer.row_group(0).clone()],
+        );
+        for append_mode in [false, true] {
+            assert!(!footer_proves_visible_rows(&missing_group, 4, append_mode));
         }
     }
 
@@ -1238,6 +1305,103 @@ mod tests {
             ])
             .await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_aggr_filters_utf8_dictionary_and_cast_normalization() {
+        use api::v1::SemanticType;
+        use datafusion_expr::expr::{Cast, TryCast};
+        use datatypes::arrow::datatypes::DataType as ArrowDataType;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let x = |start, end, rows| keyed_file(start, end, rows, ("x", 1), ("x", 9));
+        let dict_lit = |key_type: ArrowDataType, val: Option<&str>| {
+            lit(ScalarValue::Dictionary(
+                Box::new(key_type),
+                Box::new(ScalarValue::Utf8(val.map(str::to_string))),
+            ))
+        };
+        let utf8_cast = |inner: Expr| Expr::Cast(Cast::new(Box::new(inner), ArrowDataType::Utf8));
+        let utf8_try_cast =
+            |inner: Expr| Expr::TryCast(TryCast::new(Box::new(inner), ArrowDataType::Utf8));
+
+        for (filters, expected) in [
+            // Dictionary(UInt32, Utf8) literal in both operand positions.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::UInt32, Some("x")))],
+                Some(5),
+            ),
+            (
+                vec![dict_lit(ArrowDataType::UInt32, Some("x")).eq(col("k0"))],
+                Some(5),
+            ),
+            // Single-layer lossless Cast / TryCast to Utf8 in both operand positions.
+            (vec![utf8_cast(col("k0")).eq(lit("x"))], Some(5)),
+            (vec![lit("x").eq(utf8_cast(col("k0")))], Some(5)),
+            (vec![utf8_try_cast(col("k0")).eq(lit("x"))], Some(5)),
+            (
+                vec![utf8_cast(col("k0")).eq(dict_lit(ArrowDataType::UInt32, Some("x")))],
+                Some(5),
+            ),
+            // Dictionary-wrapped NULL must be rejected.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::UInt32, None))],
+                None,
+            ),
+            // Non-UInt32 dictionary key type must be rejected.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::Int32, Some("x")))],
+                None,
+            ),
+            // Nested Cast and non-Utf8 target Cast must be rejected.
+            (vec![utf8_cast(utf8_cast(col("k0"))).eq(lit("x"))], None),
+            (
+                vec![
+                    Expr::Cast(Cast::new(Box::new(col("k0")), ArrowDataType::Int64)).eq(lit(1i64)),
+                ],
+                None,
+            ),
+        ] {
+            let files = vec![x(0, 10, 3), x(20, 30, 2)];
+            let input = input(files, &filters).await;
+            let request = ScanRequest {
+                filters,
+                metadata_aggr_hint: true,
+                ..Default::default()
+            };
+            assert_eq!(exact_count(&input, &request), expected, "{request:?}");
+        }
+
+        // Non-Utf8 dense primary key columns must reject Utf8 casts and dictionary literals.
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 789));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("i0", ConcreteDataType::int64_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let int_metadata = builder.build().unwrap();
+        assert!(AggrFilters::new(&int_metadata, &[col("i0").eq(lit(42i64))]).is_some());
+        assert!(AggrFilters::new(&int_metadata, &[utf8_cast(col("i0")).eq(lit("42"))]).is_none());
+        assert!(
+            AggrFilters::new(
+                &int_metadata,
+                &[col("i0").eq(dict_lit(ArrowDataType::UInt32, Some("42")))]
+            )
+            .is_none()
         );
     }
 }

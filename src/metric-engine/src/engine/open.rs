@@ -35,7 +35,6 @@ use crate::error::{
     BatchOpenMitoRegionSnafu, CleanUpMitoRegionSnafu, InvalidRequestSnafu, MitoReadOperationSnafu,
     NoOpenRegionResultSnafu, OpenMitoRegionSnafu, PhysicalRegionNotFoundSnafu, Result,
 };
-use crate::metrics::{LOGICAL_REGION_COUNT, PHYSICAL_REGION_COUNT};
 use crate::utils;
 
 impl MetricEngineInner {
@@ -251,7 +250,6 @@ impl MetricEngineInner {
                 .write()
                 .unwrap()
                 .remove_physical_region(region_id)?;
-            PHYSICAL_REGION_COUNT.dec();
         }
 
         Ok(data_region_response.affected_rows)
@@ -379,7 +377,6 @@ impl MetricEngineInner {
             .context(BatchOpenMitoRegionSnafu {})?;
 
         info!("Opened physical metric region {region_id}");
-        PHYSICAL_REGION_COUNT.inc();
 
         Ok(0)
     }
@@ -397,6 +394,11 @@ impl MetricEngineInner {
         physical_region_id: RegionId,
         physical_region_options: PhysicalRegionOptions,
     ) -> Result<Vec<RegionId>> {
+        // The metadata region may hold rows this engine has not cached: synced from the leader's
+        // manifest, copied from another region, or written by another node before a reopen.
+        self.metadata_region
+            .invalidate_cache(physical_region_id)
+            .await;
         // load logical regions and physical column names
         let logical_regions = self
             .metadata_region
@@ -434,13 +436,40 @@ impl MetricEngineInner {
                 time_index_unit,
             );
             // recover logical regions
-            for logical_region_id in &logical_regions {
-                state.add_logical_region(physical_region_id, *logical_region_id);
-            }
+            state.add_logical_regions(physical_region_id, logical_regions.iter().copied());
+        }
+
+        // Covers every registered logical region, not only those with cached columns: a fill for
+        // an uncached region may have read the stale metadata and not published yet. A physical
+        // region missing from the state was closed concurrently, which drops its columns.
+        let registered_logical_regions = self
+            .state
+            .read()
+            .unwrap()
+            .physical_region_states()
+            .get(&utils::to_data_region_id(physical_region_id))
+            .map(|state| state.logical_regions().iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for logical_region_id in registered_logical_regions {
+            // A fill holds the read lock until it publishes, so none that read the metadata before
+            // the invalidation above publishes after this. A region without a lock is either newly
+            // found in the metadata (its lock is registered below) or being dropped; no fill can hold
+            // its read lock, so there is nothing to wait for.
+            let Ok(_write_guard) = self
+                .metadata_region
+                .write_lock_logical_region(logical_region_id)
+                .await
+            else {
+                continue;
+            };
+            self.state
+                .write()
+                .unwrap()
+                .invalid_logical_regions_cache([logical_region_id]);
         }
 
         let mut opened_logical_region_ids = Vec::new();
-        // The `recover_states` may be called multiple times, we only count the logical regions
+        // The `recover_states` may be called multiple times, we only return the logical regions
         // that are opened for the first time.
         for logical_region_id in logical_regions {
             if self
@@ -451,8 +480,6 @@ impl MetricEngineInner {
                 opened_logical_region_ids.push(logical_region_id);
             }
         }
-
-        LOGICAL_REGION_COUNT.add(opened_logical_region_ids.len() as i64);
 
         Ok(opened_logical_region_ids)
     }

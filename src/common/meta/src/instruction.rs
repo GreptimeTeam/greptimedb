@@ -182,6 +182,12 @@ pub struct DowngradeRegionReply {
     /// both are upgraded. Omitted from the serialized form when false.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_skip_wal_writes: bool,
+    /// Whether the role change that fences a leader's writes ended in an invalid transition or an
+    /// error, so the datanode could not confirm that the region stopped accepting writes; the
+    /// fence may be in place all the same. A datanode that predates the field never sets it, and a
+    /// metasrv that predates it ignores it. Omitted from the serialized form when false.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub write_fence_unconfirmed: bool,
 }
 
 impl Display for DowngradeRegionReply {
@@ -1739,6 +1745,7 @@ mod tests {
                 exists: true,
                 error: None,
                 has_skip_wal_writes: false,
+                write_fence_unconfirmed: false,
             }),
         );
 
@@ -1763,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn test_has_skip_wal_writes_wire() {
+    fn test_downgrade_region_reply_flags_wire() {
         // A generated encoding in the layout before the field (see the fixture's README), not a
         // capture from a release.
         let legacy: &[u8] = include_bytes!(
@@ -1773,14 +1780,20 @@ mod tests {
         assert_eq!(serde_json::to_vec(&reply).unwrap(), legacy);
         let replies = reply.expect_downgrade_regions_reply();
         assert!(!replies[0].has_skip_wal_writes);
+        assert!(!replies[0].write_fence_unconfirmed);
 
         let flagged = DowngradeRegionReply {
             has_skip_wal_writes: true,
+            write_fence_unconfirmed: true,
             ..replies[0].clone()
         };
         let encoded = serde_json::to_value(&flagged).unwrap();
         assert_eq!(
             encoded["has_skip_wal_writes"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            encoded["write_fence_unconfirmed"],
             serde_json::Value::Bool(true)
         );
         #[allow(dead_code)]
@@ -1908,6 +1921,7 @@ mod tests {
                 exists: true,
                 error: None,
                 has_skip_wal_writes: false,
+                write_fence_unconfirmed: false,
             }),
         );
         assert_eq!(downgrade_region_instruction_reply, downgrade_region_reply);

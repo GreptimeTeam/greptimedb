@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use common_meta::DatanodeId;
-use common_meta::affinity::{AffinityFallback, AffinityReference, AffinityResolverRef};
+use common_meta::affinity::{AffinityFallback, AffinityResolverRef};
 use common_meta::datanode::Stat;
 use common_meta::ddl::{DetectingRegion, RegionFailureDetectorController};
 use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
@@ -35,7 +35,7 @@ use common_telemetry::{debug, error, info, warn};
 use common_time::util::current_time_millis;
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
-use snafu::{ResultExt, ensure};
+use snafu::ResultExt;
 use store_api::storage::RegionId;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -55,7 +55,7 @@ use crate::procedure::region_migration::{
     DEFAULT_REGION_MIGRATION_TIMEOUT, RegionMigrationProcedureTask,
 };
 use crate::region::failure_detector::RegionFailureDetector;
-use crate::selector::SelectorOptions;
+use crate::selector::{SelectionAffinity, common};
 use crate::state::StateRef;
 
 /// `DatanodeHeartbeat` represents the heartbeat signal sent from a datanode.
@@ -259,6 +259,11 @@ impl RegionSupervisorTicker {
             initialization_handler.abort();
             info!("The initialization loop is stopped.");
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_tick_handle(&self) -> bool {
+        self.tick_handle.lock().unwrap().is_some()
     }
 }
 
@@ -680,35 +685,9 @@ impl RegionSupervisor {
         failure_datanodes: &[DatanodeId],
         exclude_peer_ids_by_region: &HashMap<RegionId, BTreeSet<DatanodeId>>,
     ) -> Result<Vec<(RegionId, Peer)>> {
-        let affinity = if let Some(resolver) = &self.affinity_resolver {
-            match resolver
-                .resolve(&[AffinityReference::Datanode(from_peer_id)])
-                .await
-            {
-                Ok(mut resolved) => {
-                    ensure!(
-                        resolved.len() == 1,
-                        error::UnexpectedSnafu {
-                            violated: "affinity resolution must preserve the number and order of references",
-                        }
-                    );
-                    let affinity = resolved.pop().flatten();
-                    if affinity.is_none() {
-                        warn!(
-                            "Source affinity unavailable for datanode {}; selecting failover peers without affinity",
-                            from_peer_id
-                        );
-                    }
-                    affinity
-                }
-                Err(error) => {
-                    warn!(error; "Failed to resolve failover affinity for datanode {}; selecting without affinity", from_peer_id);
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let affinity =
+            common::resolve_datanode_affinity(self.affinity_resolver.as_deref(), from_peer_id)
+                .await?;
         let mut exclude_peer_ids: HashSet<u64> =
             HashSet::from_iter(failure_datanodes.iter().copied());
         let unschedulable_datanodes = self
@@ -737,19 +716,16 @@ impl RegionSupervisor {
                 for (excluded, regions) in groups {
                     let mut exclude_peer_ids = exclude_peer_ids.clone();
                     exclude_peer_ids.extend(excluded);
-                    let opts = SelectorOptions {
-                        affinity: affinity.as_ref(),
-                        min_required_items: regions.len(),
-                        allow_duplication: true,
+                    let peers = common::select_peers_for_group(
+                        selector,
+                        &self.selector_context,
+                        SelectionAffinity::from_requirements(affinity.as_ref()),
+                        regions.len(),
                         exclude_peer_ids,
-                        workload_filter: Some(accept_ingest_workload),
-                    };
-                    match selector.select(&self.selector_context, opts).await {
-                        Ok(peers) => region_peers.extend(regions.into_iter().zip(peers)),
-                        // Other groups may still have candidates.
-                        Err(error::Error::NoEnoughAvailableNode { .. }) => {}
-                        Err(err) => return Err(err),
-                    }
+                        Some(accept_ingest_workload),
+                    )
+                    .await?;
+                    region_peers.extend(regions.into_iter().zip(peers));
                 }
                 region_peers
             }
@@ -1189,11 +1165,11 @@ pub(crate) mod tests {
                 opts: SelectorOptions<'_>,
             ) -> Result<Self::Output> {
                 assert_eq!(ctx.affinity_fallback, self.expected_fallback);
-                assert_eq!(opts.exclude_peer_ids, HashSet::from([8]));
-                assert!(opts.workload_filter.is_some());
-                assert!(opts.allow_duplication);
-                assert_eq!(opts.min_required_items, 2);
-                self.select_peers(opts.affinity)
+                assert_eq!(opts.exclude_peer_ids(), &HashSet::from([8]));
+                assert!(opts.workload_filter().is_some());
+                assert!(opts.allow_duplication());
+                assert_eq!(opts.min_required_items(), 2);
+                self.select_peers(opts.affinity())
             }
         }
         #[async_trait::async_trait]
@@ -1317,7 +1293,7 @@ pub(crate) mod tests {
                 _ctx: &Self::Context,
                 opts: SelectorOptions<'_>,
             ) -> crate::error::Result<Self::Output> {
-                assert_eq!(StdHashSet::from([7, 8]), opts.exclude_peer_ids);
+                assert_eq!(&StdHashSet::from([7, 8]), opts.exclude_peer_ids());
                 Ok(vec![Peer::empty(9)])
             }
         }
@@ -1375,12 +1351,12 @@ pub(crate) mod tests {
                 _ctx: &Self::Context,
                 opts: SelectorOptions<'_>,
             ) -> Result<Self::Output> {
-                let required = opts.min_required_items;
-                let no_candidate = opts.exclude_peer_ids.contains(&3);
+                let required = opts.min_required_items();
+                let no_candidate = opts.exclude_peer_ids().contains(&3);
                 self.0
                     .lock()
                     .unwrap()
-                    .push((opts.exclude_peer_ids, required));
+                    .push((opts.exclude_peer_ids().clone(), required));
                 if no_candidate {
                     return error::NoEnoughAvailableNodeSnafu {
                         required,

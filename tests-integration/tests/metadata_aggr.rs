@@ -12,32 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
+use common_base::readable_size::ReadableSize;
 use common_query::{Output, OutputData};
 use common_recordbatch::RecordBatches;
 use datatypes::arrow::array::Int64Array;
 use frontend::instance::Instance;
 use mito2::config::MitoConfig;
+use mito2::sst::file::RegionFileId;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContext;
+use store_api::metric_engine_consts::METRIC_DATA_REGION_GROUP;
 use tests_integration::cluster::GreptimeDbClusterBuilder;
 use tests_integration::standalone::GreptimeDbStandaloneBuilder;
 
 const COUNT_SQL: &str = "SELECT count(*) FROM metadata_count";
 
 #[rstest::rstest]
-#[case::enabled(true)]
-#[case::disabled(false)]
+#[case::default(None)]
+#[case::disabled(Some(false))]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_metadata_count_non_append(#[case] enabled: bool) {
+async fn test_metadata_count_non_append(#[case] configured: Option<bool>) {
     common_telemetry::init_default_ut_logging();
-    let standalone = GreptimeDbStandaloneBuilder::new("metadata_count_non_append")
-        .with_mito_config(MitoConfig {
+    let mut builder = GreptimeDbStandaloneBuilder::new("metadata_count_non_append");
+    if let Some(enabled) = configured {
+        builder = builder.with_mito_config(MitoConfig {
             experimental_metadata_aggr: enabled,
-            schedule_compaction_after_edit: false,
             ..Default::default()
-        })
-        .build()
-        .await;
+        });
+    }
+    let standalone = builder.build().await;
     let frontend = standalone.fe_instance();
 
     execute_sql(
@@ -56,7 +61,7 @@ async fn test_metadata_count_non_append(#[case] enabled: bool) {
 
     // The region has one SST and no mutable rows. Every row can be counted
     // from metadata, but only when the flag is enabled.
-    assert_count_and_scan(frontend, 3, !enabled).await;
+    assert_count_and_scan(frontend, 3, configured == Some(false)).await;
 
     // A tombstone overlaps one of the settled rows. COUNT must fall back to
     // the ordinary scan (with either setting) to reconcile the deletion.
@@ -154,6 +159,198 @@ async fn test_metadata_count_distributed_with_filter_and_memtables(#[case] enabl
         if enabled { 2 } else { 0 },
         "{plan}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metadata_count_logical_metric_skips_other_table_footers() {
+    let standalone = GreptimeDbStandaloneBuilder::new("metadata_count_logical_metric")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: true,
+            sst_meta_cache_size: ReadableSize::mb(64),
+            enable_write_cache: false,
+            preload_index_cache: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let frontend = standalone.fe_instance();
+    execute_sql(
+        frontend,
+        "CREATE TABLE physical_count (ts TIMESTAMP TIME INDEX, v DOUBLE, host STRING PRIMARY KEY)
+         ENGINE=metric WITH (physical_metric_table = 'true', primary_key_encoding = 'sparse',
+                             append_mode = 'false', 'memtable.type' = 'bulk')",
+    )
+    .await;
+    for name in ["logical_a", "logical_b"] {
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {name} (ts TIMESTAMP TIME INDEX, v DOUBLE, host STRING PRIMARY KEY)
+                 ENGINE=metric WITH (on_physical_table = 'physical_count')"
+            ),
+        )
+        .await;
+    }
+
+    // Flush each logical table separately. The two files overlap in time in
+    // the same physical region, but their leading table IDs are disjoint.
+    execute_sql(
+        frontend,
+        "INSERT INTO logical_a (ts, v, host) VALUES (1000, 1, 'a'), (2000, 2, 'a')",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('physical_count')").await;
+    execute_sql(
+        frontend,
+        "INSERT INTO logical_b (ts, v, host) VALUES
+            (1000, 1, 'b'), (1250, 2, 'b'), (1500, 3, 'b'), (2000, 4, 'b')",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('physical_count')").await;
+    execute_sql(
+        frontend,
+        "INSERT INTO logical_a (ts, v, host) VALUES (3000, 3, 'a')",
+    )
+    .await;
+
+    let mut files = standalone
+        .mito_engine
+        .all_ssts_from_manifest()
+        .await
+        .into_iter()
+        .filter(|file| file.region_group == METRIC_DATA_REGION_GROUP && file.visible)
+        .collect::<Vec<_>>();
+    files.sort_unstable_by_key(|file| file.num_rows);
+    let [a, b] = files.as_slice() else {
+        panic!("expected two data SSTs: {files:?}");
+    };
+    assert_eq!(a.region_id, b.region_id);
+    assert_eq!((a.min_ts, a.max_ts), (b.min_ts, b.max_ts));
+    assert_eq!((a.num_rows, b.num_rows), (2, 4));
+    let target = RegionFileId::new(a.origin_region_id, a.file_id.parse().unwrap());
+    let unrelated = RegionFileId::new(b.origin_region_id, b.file_id.parse().unwrap());
+    let cache = standalone.mito_engine.cache_manager();
+    for file in [target, unrelated] {
+        // Flush prewarms the cache asynchronously. Evict after that task has
+        // inserted both the compact and decoded entries.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while cache
+                .get_parquet_meta_data_from_mem_cache(file)
+                .await
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("flush did not cache metadata for {file}"));
+        cache.remove_parquet_meta_data(file).await;
+        assert!(
+            cache
+                .get_parquet_meta_data_from_mem_cache(file)
+                .await
+                .is_none()
+        );
+    }
+
+    let sql = "SELECT count(*) FROM logical_a";
+    assert_count(frontend, sql, 3).await;
+    let plan = explain_count(frontend, sql).await;
+    assert!(plan.contains("PartialStatAggrExec"), "{plan}");
+    assert!(plan.contains("SeqScan:"), "{plan}");
+
+    // Loading a footer through this read path populates the enabled cache.
+    // Only the file whose rows contributed to the metadata count was loaded.
+    assert!(
+        cache
+            .get_parquet_meta_data_from_mem_cache(target)
+            .await
+            .is_some()
+    );
+    assert!(
+        cache
+            .get_parquet_meta_data_from_mem_cache(unrelated)
+            .await
+            .is_none()
+    );
+    assert_count(frontend, "SELECT count(*) FROM logical_b", 4).await;
+    assert!(
+        cache
+            .get_parquet_meta_data_from_mem_cache(unrelated)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_empty_window_folds_without_flag_and_dict_pk_folds_with_flag() {
+    common_telemetry::init_default_ut_logging();
+    let standalone_off = GreptimeDbStandaloneBuilder::new("metadata_count_empty_window_off")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let fe_off = standalone_off.fe_instance();
+
+    execute_sql(
+        fe_off,
+        "CREATE TABLE empty_win (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+        ) ENGINE=mito WITH (append_mode = 'true')",
+    )
+    .await;
+    execute_sql(
+        fe_off,
+        "INSERT INTO empty_win VALUES ('a', 0, 1), ('a', 50, 2), ('a', 99, 3)",
+    )
+    .await;
+    execute_sql(fe_off, "ADMIN FLUSH_TABLE('empty_win')").await;
+
+    // ScanHintRule sets metadata_aggr_hint = true on SQL COUNT(*); even with
+    // experimental_metadata_aggr = false, the empty read set proves Exact(0)
+    // and folds COUNT(*) to PlaceholderRowExec without executing any scan.
+    let empty_sql = "SELECT count(*) FROM empty_win WHERE ts >= 100 AND ts < 101";
+    assert_count(fe_off, empty_sql, 0).await;
+    let empty_plan = explain_count(fe_off, empty_sql).await;
+    assert!(empty_plan.contains("PlaceholderRowExec"), "{empty_plan}");
+    assert!(!empty_plan.contains("UnorderedScan:"), "{empty_plan}");
+    assert!(!empty_plan.contains("SeqScan:"), "{empty_plan}");
+
+    // With experimental_metadata_aggr = true, SQL equality on a dictionary-encoded
+    // STRING PRIMARY KEY normalizes through AggrFilters and folds COUNT(*).
+    let standalone_on = GreptimeDbStandaloneBuilder::new("metadata_count_dict_pk_on")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let fe_on = standalone_on.fe_instance();
+
+    execute_sql(
+        fe_on,
+        "CREATE TABLE dict_pk_count (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+        ) ENGINE=mito WITH (append_mode = 'false')",
+    )
+    .await;
+    execute_sql(
+        fe_on,
+        "INSERT INTO dict_pk_count VALUES ('a', 1000, 1), ('a', 2000, 2)",
+    )
+    .await;
+    execute_sql(fe_on, "ADMIN FLUSH_TABLE('dict_pk_count')").await;
+
+    let dict_sql = "SELECT count(*) FROM dict_pk_count WHERE host = 'a'";
+    assert_count(fe_on, dict_sql, 2).await;
+    let dict_plan = explain_count(fe_on, dict_sql).await;
+    assert!(dict_plan.contains("PlaceholderRowExec"), "{dict_plan}");
+    assert!(!dict_plan.contains("SeqScan:"), "{dict_plan}");
 }
 
 async fn execute_sql(frontend: &Instance, sql: &str) -> Output {

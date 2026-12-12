@@ -52,8 +52,9 @@ use crate::instant_eval::{
 };
 use crate::map::{
     ArithmeticOp, Comparison, ComparisonOp, ParameterizedMath, ScalarOperand, ScalarSeriesOperand,
-    drop_metric_name, is_float_series, map_arithmetic_literal, map_arithmetic_series,
-    map_compare_literal, map_compare_series, map_math, map_math_with_parameters,
+    drop_metric_name, is_float_series, map_arithmetic_literal,
+    map_arithmetic_series_with_histograms, map_compare_literal, map_compare_series, map_math,
+    map_math_with_parameters,
 };
 use crate::map_time::{self, DateFunction};
 use crate::native::aggregate::{AggregateOutput, AggregateRuntime};
@@ -726,34 +727,39 @@ impl InstantRuntime {
         {
             return Err(series_changed());
         }
-        let closing = chunk.is_last;
-        self.held = self.held.saturating_add(raw_bytes(&chunk));
-        self.chunks.push(chunk);
-        if !closing {
+        if !chunk.is_last {
+            self.held = self.held.saturating_add(raw_bytes(&chunk));
+            self.chunks.push(chunk);
             return Ok(None);
         }
-        self.gather().map(Some)
-    }
-
-    /// Selects the instants of the buffered series and frees the buffer.
-    fn gather(&mut self) -> Result<EvaluatedChunk> {
-        let chunk = self.select()?;
-        self.chunks.clear();
-        self.chunks.shrink_to_fit();
+        if self.chunks.is_empty() {
+            return self.select(std::slice::from_ref(&chunk)).map(Some);
+        }
+        let mut chunks = std::mem::take(&mut self.chunks);
+        chunks.push(chunk);
         self.held = 0;
-        Ok(chunk)
+        self.select(&chunks).map(Some)
     }
 
-    /// The last sample at or before each grid point of the buffered series, as one chunk.
-    fn select(&mut self) -> Result<EvaluatedChunk> {
-        let Some(first) = self.chunks.first() else {
+    /// The last sample at or before each grid point of the complete series, as one chunk.
+    fn select(&mut self, chunks: &[RawSeriesChunk]) -> Result<EvaluatedChunk> {
+        let Some(first) = chunks.first() else {
             return Err(DataFusionError::Execution(
                 "the instant selection holds no series to select".to_string(),
             ));
         };
         let metric = first.metric.clone().ok_or_else(no_labels)?;
-        let ticks = buffered_time(&self.chunks)?;
-        let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
+        let field_count = self.schema.fields.len();
+        let (owned_ticks, owned_fields);
+        let (ticks, fields) = if let [chunk] = chunks
+            && chunk.fields.len() == field_count
+        {
+            (&chunk.time, &chunk.fields)
+        } else {
+            owned_ticks = buffered_time(chunks)?;
+            owned_fields = buffered_fields(chunks, field_count)?;
+            (&owned_ticks, &owned_fields)
+        };
         // The selection compares window times, and `timestamp()` reports payloads; on a millisecond
         // input both are the stored ticks.
         let (mut payloads, mut windows) = (Vec::new(), Vec::new());
@@ -778,13 +784,14 @@ impl InstantRuntime {
         };
         // Matrix rows follow `SeriesNormalize`, which drops a row stale in any field; every other
         // selection follows `InstantManipulate`, which reads the marker from the first field only.
-        let staleness = if self.selection.value == InstantValue::MatrixRows {
-            fields.clone()
+        let first_field;
+        let staleness = if self.selection.value != InstantValue::MatrixRows
+            && let [first, _, ..] = fields.as_slice()
+        {
+            first_field = SeriesFields::one(first.clone());
+            &first_field
         } else {
             fields
-                .get(0)
-                .cloned()
-                .map_or_else(|| fields.clone(), SeriesFields::one)
         };
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
@@ -818,7 +825,7 @@ impl InstantRuntime {
             };
             let Some(index) = select_instant_at(
                 window_time,
-                &staleness,
+                staleness,
                 selection_at,
                 selection_lookback,
                 selection_offset,
@@ -839,7 +846,7 @@ impl InstantRuntime {
                     .timestamps()
                     .map_err(crate::grid_series::external)?
                     .to_vec();
-                return self.project(&metric, time, &fields, &indices, &timestamps);
+                return self.project(&metric, time, fields, &indices, &timestamps);
             }
             self.output.begin_series();
             let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -869,7 +876,7 @@ impl InstantRuntime {
         }
         let (mut indices, mut timestamps) = select_instants(
             window_time,
-            &staleness,
+            staleness,
             spec.start_ms..=grid_end_ms(spec),
             spec.step_ms,
             self.selection.lookback_ms,
@@ -884,7 +891,36 @@ impl InstantRuntime {
                 .unzip();
         }
         if !self.selection.value.reports_samples() {
-            return self.project(&metric, time, &fields, &indices, &timestamps);
+            return self.project(&metric, time, fields, &indices, &timestamps);
+        }
+        if let [field] = fields.as_slice()
+            && let Some(DenseSamplesRef::Float(values)) = field.dense()
+            && values.null_count() == 0
+        {
+            if indices.is_empty() {
+                return no_row_chunk(&self.answer, metric);
+            }
+            let values = indices
+                .iter()
+                .map(|&index| {
+                    let index = index as usize;
+                    values
+                        .values()
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| missing_row(index))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let spans = timestamps
+                .chunk_by(|&left, &right| left.checked_add(spec.step_ms) == Some(right))
+                .map(|run| Ok(GridSpan::new(grid_position(&grid, run[0])?, run.len())))
+                .collect::<Result<Vec<_>>>()?;
+            let time =
+                TimeAxis::from_grid_spans(grid, spans).map_err(crate::grid_series::external)?;
+            let fields = SeriesFields::one(Samples::from_float(Float64Array::from(values)));
+            let series = Series::try_new(&self.schema, metric, time, fields)
+                .map_err(crate::grid_series::external)?;
+            return EvaluatedChunk::try_new(series, true);
         }
         self.output.begin_series();
         let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -2065,13 +2101,14 @@ impl BroadcastRuntime {
                 };
                 match self.op {
                     BroadcastOp::Arithmetic(op) => {
-                        if !is_float_series(&chunk.series) {
-                            return Err(DataFusionError::NotImplemented(
-                                "dynamic scalar arithmetic does not support histogram or mixed samples"
-                                    .into(),
-                            ));
-                        }
-                        map_arithmetic_series(&self.sample_schema, &chunk.series, op, operand)?
+                        let (output, dropped_histogram) = map_arithmetic_series_with_histograms(
+                            &self.sample_schema,
+                            &chunk.series,
+                            op,
+                            operand,
+                        )?;
+                        self.record_dropped_histograms(dropped_histogram, op);
+                        output
                     }
                     BroadcastOp::Compare(comparison) => {
                         let (output, dropped_histogram) = map_compare_series(
@@ -2169,6 +2206,21 @@ fn histogram_bytes(view: &HistogramView<'_>) -> usize {
     HISTOGRAM_ROW_HEADER_BYTES
         .saturating_add(custom)
         .saturating_add(sides)
+}
+
+/// An upper bound of what a kernel that rebuilds every histogram of `series` allocates for them:
+/// each output row's entry and the histogram it is copied from, at twice each sample's payload, the
+/// caliber [`window_workspace_bytes`] uses for one row. Arithmetic scales a histogram's buckets and
+/// `compact` merges them, so a row it writes holds no more buckets than the one it read.
+fn histogram_output_bytes(series: &Series) -> usize {
+    field_segments(&series.fields)
+        .flat_map(|segment| segment.iter())
+        .filter_map(|sample| match sample {
+            SampleRef::Histogram(view) => Some(histogram_bytes(&view)),
+            _ => None,
+        })
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(2)
 }
 
 /// The bytes a histogram table row takes before its bucket lists: the schema, zero threshold, sum,
@@ -2329,24 +2381,22 @@ const BUFFER_HEADER_BYTES: usize = 64;
 /// An upper bound of the bytes a [`GridSeriesBuilder`] allocates for a result of `fields` float
 /// fields whose positions are a subset of `rows` positions in `runs` runs.
 ///
-/// Keeping `kept` rows in `split` runs costs `2 * kept + 4` entries per growing column plus a span
-/// per run. Dropping a position splits at most one run, so `split <= min(kept, runs + rows - kept)`
+/// Keeping `kept` rows in `split` runs costs `2 * kept + 4` entries per growing column.
+/// An axis with several runs holds a growing span vector, its shared span array, and the
+/// cumulative row counts. Dropping a position splits at most one run, so
+/// `split <= min(kept, runs + rows - kept)`
 /// and the maximum is at one end of that range. Pass `runs = rows` when the result's positions are
 /// not a subset of the input's.
 fn built_workspace_bytes(rows: usize, runs: usize, fields: usize) -> Result<usize> {
     let cost = |kept: usize, split: usize| {
         let capacity = kept.checked_mul(2)?.checked_add(4)?;
-        let indices = capacity.checked_mul(std::mem::size_of::<usize>())?;
         let validity = kept.div_ceil(8).checked_mul(2)?.checked_add(64)?;
         let field = capacity
             .checked_mul(std::mem::size_of::<f64>())?
             .checked_add(validity)?;
         let spans = split
-            .checked_mul(2 * std::mem::size_of::<GridSpan>() + 2 * std::mem::size_of::<usize>())?;
-        fields
-            .checked_mul(field)?
-            .checked_add(indices)?
-            .checked_add(spans)
+            .checked_mul(3 * std::mem::size_of::<GridSpan>() + 2 * std::mem::size_of::<usize>())?;
+        fields.checked_mul(field)?.checked_add(spans)
     };
     let runs = runs.min(rows);
     let fragmented = rows.checked_add(runs).map(|total| total.div_ceil(2));
@@ -4621,6 +4671,14 @@ impl NodeState {
             }
             _ => built_series_workspace_bytes(&chunk.series)?,
         };
+        // Only arithmetic keeps a histogram sample: a mapped row is billed at its field's widest
+        // payload but not the copy materialized per row, and a built row is billed as a float.
+        let workspace = match broadcast.op {
+            BroadcastOp::Arithmetic(_) => {
+                workspace.saturating_add(histogram_output_bytes(&chunk.series))
+            }
+            BroadcastOp::Compare(_) => workspace,
+        };
         self.buffer.grow(evaluated_bytes(&chunk))?;
         self.buffer.grow(workspace)?;
         let metrics = Arc::clone(&self.buffer.metrics);
@@ -5534,11 +5592,20 @@ fn valid_values(chunk: &EvaluatedChunk) -> usize {
         .series
         .fields
         .iter()
-        .map(|field| {
-            field
+        .flat_map(Samples::segments)
+        .map(|segment| match segment.dense() {
+            Some(DenseSamplesRef::Float(values)) => values.len() - values.null_count(),
+            Some(DenseSamplesRef::Histogram(histograms)) => {
+                histograms.len() - histograms.indices().null_count()
+            }
+            Some(DenseSamplesRef::Mixed(mixed)) => {
+                mixed.len() - mixed.floats().null_count() + mixed.len()
+                    - mixed.histograms().indices().null_count()
+            }
+            None => segment
                 .iter()
                 .filter(|sample| !matches!(sample, SampleRef::Missing))
-                .count()
+                .count(),
         })
         .sum()
 }

@@ -588,27 +588,20 @@ impl BatchGcProcedure {
                 .push(*region_id);
         }
 
-        // Process each table's regions together for efficiency
+        // Process each table's regions together for efficiency.
+        //
+        // A table whose route cannot be read fails the whole discovery: an incomplete route
+        // set must not be turned into a successful acquisition, because GC of dropped source
+        // regions deletes unreferenced files without any age threshold and therefore relies on
+        // a complete cross-region reference list.
         for (table_id, table_regions) in table_to_regions {
-            match self.get_table_route(table_id).await {
-                Ok((_phy_table_id, table_route)) => {
-                    table_route_to_region(
-                        &table_route,
-                        &table_regions,
-                        &mut region_to_peer,
-                        &mut peer_to_regions,
-                    );
-                }
-                Err(e) => {
-                    // Continue with other tables instead of failing completely
-                    // TODO(discord9): consider failing here instead
-                    warn!(
-                        "Failed to get table route for table {}: {}, skipping its regions",
-                        table_id, e
-                    );
-                    continue;
-                }
-            }
+            let (_phy_table_id, table_route) = self.get_table_route(table_id).await?;
+            table_route_to_region(
+                &table_route,
+                &table_regions,
+                &mut region_to_peer,
+                &mut peer_to_regions,
+            );
         }
 
         Ok((region_to_peer, peer_to_regions))
@@ -1161,11 +1154,14 @@ mod tests {
     use api::v1::meta::MailboxMessage;
     use api::v1::meta::mailbox_message::Payload;
     use common_meta::instruction::{GcRegionsReply, Instruction, InstructionReply};
-    use common_meta::key::TableMetadataManager;
     use common_meta::key::runtime_switch::RuntimeSwitchManager;
+    use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+    use common_meta::key::{MetadataKey, TableMetadataManager};
+    use common_meta::kv_backend::KvBackendRef;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::kv_backend::test_util::MockKvBackendBuilder;
     use common_meta::peer::Peer;
+    use common_meta::rpc::router::{Region, RegionRoute};
     use common_meta::sequence::SequenceBuilder;
     use common_procedure::Context as ProcedureContext;
     use common_procedure_test::MockContextProvider;
@@ -1339,7 +1335,16 @@ mod tests {
     }
 
     fn batch_gc_procedure() -> BatchGcProcedure {
-        let kv_backend = Arc::new(MemoryKvBackend::new());
+        batch_gc_procedure_with_kv(
+            Arc::new(MemoryKvBackend::new()),
+            vec![RegionId::new(1024, 1)],
+        )
+    }
+
+    fn batch_gc_procedure_with_kv(
+        kv_backend: KvBackendRef,
+        regions: Vec<RegionId>,
+    ) -> BatchGcProcedure {
         let table_metadata_manager = Arc::new(TableMetadataManager::new(kv_backend.clone()));
         let runtime_switch_manager = Arc::new(RuntimeSwitchManager::new(kv_backend));
         let mailbox_sequence =
@@ -1351,11 +1356,115 @@ mod tests {
             table_metadata_manager,
             runtime_switch_manager,
             "localhost".to_string(),
-            vec![RegionId::new(1024, 1)],
+            regions,
             true,
             Duration::from_secs(10),
             HashMap::new(),
         )
+    }
+
+    fn region_route(region_id: RegionId, leader: &Peer) -> RegionRoute {
+        RegionRoute {
+            region: Region {
+                id: region_id,
+                ..Default::default()
+            },
+            leader_peer: Some(leader.clone()),
+            ..Default::default()
+        }
+    }
+
+    async fn create_table_route(
+        kv_backend: &KvBackendRef,
+        table_id: TableId,
+        region_routes: Vec<RegionRoute>,
+    ) {
+        let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
+        let (txn, _) = table_metadata_manager
+            .table_route_manager()
+            .table_route_storage()
+            .build_create_txn(table_id, &TableRouteValue::physical(region_routes))
+            .unwrap();
+        assert!(kv_backend.txn(txn).await.unwrap().succeeded);
+    }
+
+    #[tokio::test]
+    async fn discover_route_propagates_table_route_error() {
+        let table_id = 1024;
+        let first = RegionId::new(table_id, 1);
+        let second = RegionId::new(table_id, 2);
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        create_table_route(
+            &kv_backend,
+            table_id,
+            vec![
+                region_route(first, &Peer::new(1, "peer-1")),
+                region_route(second, &Peer::new(2, "peer-2")),
+            ],
+        )
+        .await;
+
+        let procedure = batch_gc_procedure_with_kv(kv_backend.clone(), vec![first, second]);
+        assert!(
+            procedure
+                .discover_route_for_regions(&[first, second])
+                .await
+                .is_ok()
+        );
+
+        kv_backend
+            .delete(&TableRouteKey::new(table_id).to_bytes(), false)
+            .await
+            .unwrap();
+
+        let err = procedure
+            .discover_route_for_regions(&[first, second])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, error::Error::TableMetadataManager { .. }),
+            "expected the table route read error to propagate, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_route_returns_all_routable_regions() {
+        let table_id = 1024;
+        let first = RegionId::new(table_id, 1);
+        let second = RegionId::new(table_id, 2);
+        let first_peer = Peer::new(1, "peer-1");
+        let second_peer = Peer::new(2, "peer-2");
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        create_table_route(
+            &kv_backend,
+            table_id,
+            vec![
+                region_route(first, &first_peer),
+                region_route(second, &second_peer),
+            ],
+        )
+        .await;
+
+        let procedure = batch_gc_procedure_with_kv(kv_backend, vec![first, second]);
+        let (region_to_peer, peer_to_regions) = procedure
+            .discover_route_for_regions(&[first, second])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            region_to_peer,
+            HashMap::from([
+                (first, (first_peer.clone(), vec![])),
+                (second, (second_peer.clone(), vec![])),
+            ])
+        );
+        assert_eq!(
+            peer_to_regions,
+            HashMap::from([
+                (first_peer, HashSet::from([first])),
+                (second_peer, HashSet::from([second])),
+            ])
+        );
     }
 
     #[tokio::test]

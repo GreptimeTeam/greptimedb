@@ -1,0 +1,1159 @@
+create table metric (ts timestamp(3) time index, val double);
+
+Affected Rows: 0
+
+create table labels (ts timestamp(3) time index, host string primary key, cpu double);
+
+Affected Rows: 0
+
+insert into metric values
+    (0,0),
+    (10000,8),
+    (20000,8),
+    (30000,2),
+    (40000,3);
+
+Affected Rows: 5
+
+insert into labels values
+    ('1970-01-01 00:00:00', 'host1', 0.1),
+    ('1970-01-01 00:00:10', 'host1', 0.8),
+    ('1970-01-01 00:00:20', 'host1', 0.8),
+    ('1970-01-01 00:00:30', 'host1', 0.2),
+    ('1970-01-01 00:00:40', 'host1', 0.3),
+    ('1970-01-01 00:00:00', 'host2', 0.2),
+    ('1970-01-01 00:00:10', 'host2', 0.9),
+    ('1970-01-01 00:00:20', 'host2', 0.7),
+    ('1970-01-01 00:00:30', 'host2', 0.4),
+    ('1970-01-01 00:00:40', 'host2', 0.5);
+
+Affected Rows: 10
+
+-- Basic TQL CTE without column aliases
+WITH tql as (
+    TQL EVAL (0, 40, '10s') metric
+)
+SELECT * FROM tql;
+
++---------------------+-----+
+| ts                  | val |
++---------------------+-----+
+| 1970-01-01T00:00:00 | 0.0 |
+| 1970-01-01T00:00:10 | 8.0 |
+| 1970-01-01T00:00:20 | 8.0 |
+| 1970-01-01T00:00:30 | 2.0 |
+| 1970-01-01T00:00:40 | 3.0 |
++---------------------+-----+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql as (
+    TQL EVAL (0, 40, '10s') metric
+)
+SELECT * FROM tql;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | SubqueryAlias: tql                                                                                                          |
+|               |   Projection: ts AS ts, metric AS val                                                                                       |
+|               |     FusedSeries                                                                                                             |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                          |
+|               |   FusedSeriesExec                                                                                                           |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
+|               |       MergeScanExec: REDACTED
+|               |                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with column aliases
+WITH tql (the_timestamp, the_value) as (
+    TQL EVAL (0, 40, '10s') metric
+)
+SELECT * FROM tql;
+
++---------------------+-----------+
+| the_timestamp       | the_value |
++---------------------+-----------+
+| 1970-01-01T00:00:00 | 0.0       |
+| 1970-01-01T00:00:10 | 8.0       |
+| 1970-01-01T00:00:20 | 8.0       |
+| 1970-01-01T00:00:30 | 2.0       |
+| 1970-01-01T00:00:40 | 3.0       |
++---------------------+-----------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql (the_timestamp, the_value) as (
+    TQL EVAL (0, 40, '10s') metric
+)
+SELECT * FROM tql;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | SubqueryAlias: tql                                                                                                          |
+|               |   Projection: ts AS the_timestamp, metric AS the_value                                                                      |
+|               |     FusedSeries                                                                                                             |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[ts@0 as the_timestamp, metric@1 as the_value]                                                         |
+|               |   FusedSeriesExec                                                                                                           |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
+|               |       MergeScanExec: REDACTED
+|               |                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+
+-- Explain TQL CTE
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql AS (
+    TQL EVAL (0, 40, '10s') metric
+) SELECT * FROM tql;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | SubqueryAlias: tql                                                                                                          |
+|               |   Projection: ts AS ts, metric AS val                                                                                       |
+|               |     FusedSeries                                                                                                             |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                       |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                          |
+|               |   FusedSeriesExec                                                                                                           |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
+|               |       MergeScanExec: REDACTED
+|               |                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+
+-- Hybrid CTEs (TQL + SQL)
+WITH
+    tql_data (ts, val) AS (TQL EVAL (0, 40, '10s') metric),
+    filtered AS (SELECT * FROM tql_data WHERE val > 5)
+SELECT count(*) FROM filtered;
+
++----------+
+| count(*) |
++----------+
+| 2        |
++----------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH
+    tql_data (ts, val) AS (TQL EVAL (0, 40, '10s') metric),
+    filtered AS (SELECT * FROM tql_data WHERE val > 5)
+SELECT count(*) FROM filtered;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*)                                                                                     |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(filtered.ts) AS count(Int64(1))]]                                                   |
+|               |     SubqueryAlias: filtered                                                                                                 |
+|               |       SubqueryAlias: tql_data                                                                                               |
+|               |         Projection: ts                                                                                                      |
+|               |           Filter: metric > Float64(5)                                                                                       |
+|               |             Projection: ts, metric                                                                                          |
+|               |               FusedSeries                                                                                                   |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                             |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                        |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[count(filtered.ts) as count(Int64(1))]                                           |
+|               |     CoalescePartitionsExec                                                                                                  |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[count(filtered.ts) as count(Int64(1))]                                     |
+|               |         FilterExec: metric@1 > 5, projection=[ts@0]                                                                         |
+|               |           ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                             |
+|               |             FusedSeriesExec                                                                                                 |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                          |
+|               |                 MergeScanExec: REDACTED
+|               |                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with complex PromQL expressions
+WITH
+    tql_data (ts, val) AS (TQL EVAL (0, 40, '10s') rate(metric[20s])),
+    filtered (ts, val) AS (SELECT * FROM tql_data WHERE val > 0)
+SELECT sum(val) FROM filtered;
+
++-------------------+
+| sum(filtered.val) |
++-------------------+
+| 0.7               |
++-------------------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH
+    tql_data (ts, val) AS (TQL EVAL (0, 40, '10s') rate(metric[20s])),
+    filtered (ts, val) AS (SELECT * FROM tql_data WHERE val > 0)
+SELECT sum(val) FROM filtered;
+
++---------------+----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                       |
++---------------+----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Aggregate: groupBy=[[]], aggr=[[sum(filtered.val)]]                                                                        |
+|               |   SubqueryAlias: filtered                                                                                                  |
+|               |     Projection: tql_data.val AS val                                                                                        |
+|               |       SubqueryAlias: tql_data                                                                                              |
+|               |         Projection: rate(metric[20s]) AS val                                                                               |
+|               |           Filter: rate(metric[20s]) > Float64(0)                                                                           |
+|               |             Projection: rate(metric[20s])                                                                                  |
+|               |               FusedSeries                                                                                                  |
+|               | native_tree=[                                                                                                              |
+|               | Window: rate [20000ms] offset 0 anchor - on grid 0/10000x5                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                  |
+|               | ]                                                                                                                          |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                            |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                      |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-20000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                         |
+| physical_plan | AggregateExec: mode=Final, gby=[], aggr=[sum(filtered.val)]                                                                |
+|               |   CoalescePartitionsExec                                                                                                   |
+|               |     AggregateExec: mode=Partial, gby=[], aggr=[sum(filtered.val)]                                                          |
+|               |       ProjectionExec: expr=[rate(metric[20s])@0 as val]                                                                    |
+|               |         FilterExec: rate(metric[20s])@0 > 0                                                                                |
+|               |           ProjectionExec: expr=[rate(metric[20s])@1 as rate(metric[20s])]                                                  |
+|               |             FusedSeriesExec                                                                                                |
+|               | native_tree=[                                                                                                              |
+|               | Window: rate [20000ms] offset 0 anchor - on grid 0/10000x5                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                  |
+|               | ]                                                                                                                          |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                         |
+|               |                 MergeScanExec: REDACTED
+|               |                                                                                                                            |
++---------------+----------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with aggregation functions
+WITH tql_agg(ts, summary) AS (
+    TQL EVAL (0, 40, '10s') sum(labels{host=~"host.*"})
+)
+SELECT round(avg(summary)) as avg_sum FROM tql_agg;
+
++---------+
+| avg_sum |
++---------+
+| 1.0     |
++---------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_agg(ts, summary) AS (
+    TQL EVAL (0, 40, '10s') sum(labels{host=~"host.*"})
+)
+SELECT round(avg(summary)) as avg_sum FROM tql_agg;
+
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                     |
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: round(avg(tql_agg.summary)) AS avg_sum                                                                                                       |
+|               |   Aggregate: groupBy=[[]], aggr=[[avg(tql_agg.summary)]]                                                                                                 |
+|               |     SubqueryAlias: tql_agg                                                                                                                               |
+|               |       Projection: sum(labels{host=~"host.*"}) AS summary                                                                                                 |
+|               |         FusedSeries                                                                                                                                      |
+|               | native_tree=[                                                                                                                                            |
+|               | Aggregate: sum by [] final                                                                                                                               |
+|               |   Input: aggregate state                                                                                                                                 |
+|               | ]                                                                                                                                                        |
+|               |           FusedSeries: (output: series_frame)                                                                                                            |
+|               | native_tree=[                                                                                                                                            |
+|               | Aggregate: sum by [] partial                                                                                                                             |
+|               |   Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                                                  |
+|               |     Input: raw samples source=0, contiguous                                                                                                              |
+|               | ]                                                                                                                                                        |
+|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                              |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                                |
+|               |   TableScan: labels, partial_filters=[host ~ Utf8("^(?:host.*)$"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                                                       |
+| physical_plan | ProjectionExec: expr=[round(avg(tql_agg.summary)@0) as avg_sum]                                                                                          |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[avg(tql_agg.summary)]                                                                                         |
+|               |     CoalescePartitionsExec                                                                                                                               |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[avg(tql_agg.summary)]                                                                                   |
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[sum(labels{host=~"host.*"})@1 as summary]                                                                                |
+|               |             FusedSeriesExec                                                                                                                              |
+|               | native_tree=[                                                                                                                                            |
+|               | Aggregate: sum by [] final                                                                                                                               |
+|               |   Input: aggregate state                                                                                                                                 |
+|               | ]                                                                                                                                                        |
+|               |               SeriesRepartitionExec: outputs=1, input_partitions=4                                                                                       |
+|               |                 FusedSeriesExec: (output: series_frame)                                                                                                  |
+|               | native_tree=[                                                                                                                                            |
+|               | Aggregate: sum by [] partial                                                                                                                             |
+|               |   Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                                                  |
+|               |     Input: raw samples source=0, contiguous                                                                                                              |
+|               | ]                                                                                                                                                        |
+|               |                   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                   |
+|               |                     MergeScanExec: REDACTED
+|               |                                                                                                                                                          |
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with label selectors
+WITH host_metrics AS (
+    TQL EVAL (0, 40, '10s') labels{host="host1"}
+)
+SELECT count(*) as host1_points FROM host_metrics;
+
++--------------+
+| host1_points |
++--------------+
+| 5            |
++--------------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH host_metrics AS (
+    TQL EVAL (0, 40, '10s') labels{host="host1"}
+)
+SELECT count(*) as host1_points FROM host_metrics;
+
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                              |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*) AS host1_points                                                                                           |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(host_metrics.ts) AS count(Int64(1))]]                                                                     |
+|               |     SubqueryAlias: host_metrics                                                                                                                   |
+|               |       Projection: ts AS ts                                                                                                                        |
+|               |         FusedSeries                                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
+|               |   TableScan: labels, partial_filters=[host = Utf8("host1"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                                                |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as host1_points]                                                                                          |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[count(host_metrics.ts) as count(Int64(1))]                                                             |
+|               |     CoalescePartitionsExec                                                                                                                        |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[count(host_metrics.ts) as count(Int64(1))]                                                       |
+|               |         ProjectionExec: expr=[ts@0 as ts]                                                                                                         |
+|               |           FusedSeriesExec                                                                                                                         |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                  |
+|               |               MergeScanExec: REDACTED
+|               |                                                                                                                                                   |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with column reference
+WITH host_metrics AS (
+    TQL EVAL (0, 40, '10s') labels{host="host1"}
+)
+SELECT host_metrics.ts, host_metrics.host FROM host_metrics;
+
++---------------------+-------+
+| ts                  | host  |
++---------------------+-------+
+| 1970-01-01T00:00:00 | host1 |
+| 1970-01-01T00:00:10 | host1 |
+| 1970-01-01T00:00:20 | host1 |
+| 1970-01-01T00:00:30 | host1 |
+| 1970-01-01T00:00:40 | host1 |
++---------------------+-------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH host_metrics AS (
+    TQL EVAL (0, 40, '10s') labels{host="host1"}
+)
+SELECT host_metrics.ts, host_metrics.host FROM host_metrics;
+
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                              |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | SubqueryAlias: host_metrics                                                                                                                       |
+|               |   Projection: ts AS ts, CAST(host AS Dictionary(UInt32, Utf8)) AS host                                                                            |
+|               |     FusedSeries                                                                                                                                   |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                                             |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
+|               |   TableScan: labels, partial_filters=[host = Utf8("host1"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                                                |
+| physical_plan | ProjectionExec: expr=[ts@0 as ts, CAST(host@2 AS Dictionary(UInt32, Utf8)) as host]                                                               |
+|               |   FusedSeriesExec                                                                                                                                 |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                          |
+|               |       MergeScanExec: REDACTED
+|               |                                                                                                                                                   |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- Multiple TQL CTEs referencing different tables
+WITH
+    metric_data(ts, val) AS (TQL EVAL (0, 40, '10s') metric),
+    label_data(ts, host, cpu) AS (TQL EVAL (0, 40, '10s') labels{host="host2"})
+SELECT
+    m.val as metric_val,
+    l.cpu as label_val
+FROM metric_data m, label_data l
+WHERE m.ts = l.ts
+ORDER BY m.ts
+LIMIT 3;
+
++------------+-----------+
+| metric_val | label_val |
++------------+-----------+
+| 0.0        | 0.2       |
+| 8.0        | 0.9       |
+| 8.0        | 0.7       |
++------------+-----------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH
+    metric_data(ts, val) AS (TQL EVAL (0, 40, '10s') metric),
+    label_data(ts, host, cpu) AS (TQL EVAL (0, 40, '10s') labels{host="host2"})
+SELECT
+    m.val as metric_val,
+    l.cpu as label_val
+FROM metric_data m, label_data l
+WHERE m.ts = l.ts
+ORDER BY m.ts
+LIMIT 3;
+
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                              |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: metric_val, label_val                                                                                                                 |
+|               |   Sort: m.ts ASC NULLS LAST, fetch=3                                                                                                              |
+|               |     Projection: m.val AS metric_val, l.cpu AS label_val, m.ts                                                                                     |
+|               |       Inner Join: m.ts = l.ts                                                                                                                     |
+|               |         SubqueryAlias: m                                                                                                                          |
+|               |           SubqueryAlias: metric_data                                                                                                              |
+|               |             Projection: ts, metric AS val                                                                                                         |
+|               |               FusedSeries                                                                                                                         |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                                                   |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                                             |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)]                       |
+|               | ]]                                                                                                                                                |
+|               |         SubqueryAlias: l                                                                                                                          |
+|               |           SubqueryAlias: label_data                                                                                                               |
+|               |             Projection: ts, labels{host="host2"} AS cpu                                                                                           |
+|               |               FusedSeries                                                                                                                         |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                                                   |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
+|               |   TableScan: labels, partial_filters=[host = Utf8("host2"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                                                |
+| physical_plan | ProjectionExec: expr=[metric_val@0 as metric_val, label_val@1 as label_val]                                                                       |
+|               |   SortPreservingMergeExec: [ts@2 ASC NULLS LAST], fetch=3                                                                                         |
+|               |     SortExec: TopK(fetch=3), expr=[ts@2 ASC NULLS LAST], preserve_REDACTED
+|               |       ProjectionExec: expr=[val@0 as metric_val, cpu@1 as label_val, ts@2 as ts]                                                                  |
+|               |         HashJoinExec: mode=Partitioned, join_type=Inner, on=[(ts@0, ts@0)], projection=[val@1, cpu@3, ts@0]                                       |
+|               |           RepartitionExec: REDACTED
+|               |             ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                                    |
+|               |               FusedSeriesExec                                                                                                                     |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |                 SeriesRepartitionExec: outputs=4, input_partitions=1                                                                              |
+|               |                   MergeScanExec: REDACTED
+|               |           RepartitionExec: REDACTED
+|               |             ProjectionExec: expr=[ts@0 as ts, labels{host="host2"}@1 as cpu]                                                                      |
+|               |               FusedSeriesExec                                                                                                                     |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |                 SeriesRepartitionExec: outputs=4, input_partitions=1                                                                              |
+|               |                   MergeScanExec: REDACTED
+|               |                                                                                                                                                   |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with mathematical operations
+WITH computed(ts, val) AS (
+    TQL EVAL (0, 40, '10s') metric * 2 + 1
+)
+SELECT min(val) as min_computed, max(val) as max_computed FROM computed;
+
++--------------+--------------+
+| min_computed | max_computed |
++--------------+--------------+
+| 1.0          | 17.0         |
++--------------+--------------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH computed(ts, val) AS (
+    TQL EVAL (0, 40, '10s') metric * 2 + 1
+)
+SELECT min(val) as min_computed, max(val) as max_computed FROM computed;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: min(computed.val) AS min_computed, max(computed.val) AS max_computed                                            |
+|               |   Aggregate: groupBy=[[]], aggr=[[min(computed.val), max(computed.val)]]                                                    |
+|               |     SubqueryAlias: computed                                                                                                 |
+|               |       Projection: metric * 2 + 1 AS val                                                                                     |
+|               |         FusedSeries                                                                                                         |
+|               | native_tree=[                                                                                                               |
+|               | Binary: + ignoring [] one-to-one                                                                                            |
+|               |   Binary: * ignoring [] one-to-one                                                                                          |
+|               |     Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                   |
+|               |       Input: raw samples source=0, contiguous                                                                               |
+|               |     Scalar: 2                                                                                                               |
+|               |   Scalar: 1                                                                                                                 |
+|               | ]                                                                                                                           |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                   |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[min(computed.val)@0 as min_computed, max(computed.val)@1 as max_computed]                             |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[min(computed.val), max(computed.val)]                                            |
+|               |     CoalescePartitionsExec                                                                                                  |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[min(computed.val), max(computed.val)]                                      |
+|               |         ProjectionExec: expr=[metric * 2 + 1@1 as val]                                                                      |
+|               |           FusedSeriesExec                                                                                                   |
+|               | native_tree=[                                                                                                               |
+|               | Binary: + ignoring [] one-to-one                                                                                            |
+|               |   Binary: * ignoring [] one-to-one                                                                                          |
+|               |     Instant: lookback 300000ms offset 0 on grid 0/10000x5                                                                   |
+|               |       Input: raw samples source=0, contiguous                                                                               |
+|               |     Scalar: 2                                                                                                               |
+|               |   Scalar: 1                                                                                                                 |
+|               | ]                                                                                                                           |
+|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                            |
+|               |               MergeScanExec: REDACTED
+|               |                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with window functions in SQL part
+WITH tql_base(ts, val) AS (
+    TQL EVAL (0, 40, '10s') metric
+)
+SELECT
+    ts,
+    val,
+    LAG(val, 1) OVER (ORDER BY ts) as prev_value
+FROM tql_base
+ORDER BY ts;
+
++---------------------+-----+------------+
+| ts                  | val | prev_value |
++---------------------+-----+------------+
+| 1970-01-01T00:00:00 | 0.0 |            |
+| 1970-01-01T00:00:10 | 8.0 | 0.0        |
+| 1970-01-01T00:00:20 | 8.0 | 8.0        |
+| 1970-01-01T00:00:30 | 2.0 | 8.0        |
+| 1970-01-01T00:00:40 | 3.0 | 2.0        |
++---------------------+-----+------------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_base(ts, val) AS (
+    TQL EVAL (0, 40, '10s') metric
+)
+SELECT
+    ts,
+    val,
+    LAG(val, 1) OVER (ORDER BY ts) as prev_value
+FROM tql_base
+ORDER BY ts;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                                                                                                                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: tql_base.ts ASC NULLS LAST                                                                                                                                                                                                                                                                                                                                            |
+|               |   Projection: tql_base.ts, tql_base.val, lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS prev_value                                                                                                                                                                                                   |
+|               |     WindowAggr: windowExpr=[[lag(tql_base.val, Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]                                                                                                                                                                                                                          |
+|               |       SubqueryAlias: tql_base                                                                                                                                                                                                                                                                                                                                               |
+|               |         Projection: ts, metric AS val                                                                                                                                                                                                                                                                                                                                       |
+|               |           FusedSeries                                                                                                                                                                                                                                                                                                                                                       |
+|               | native_tree=[                                                                                                                                                                                                                                                                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                                                                                                                                                                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                                                                                                                                                                                                                                                                   |
+|               | ]                                                                                                                                                                                                                                                                                                                                                                           |
+|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                                                                                                                                                                                                                                                 |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                                                                                                                                                                                                                                                                       |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)]                                                                                                                                                                                                                                                 |
+|               | ]]                                                                                                                                                                                                                                                                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[ts@0 as ts, val@1 as val, lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as prev_value]                                                                                                                                                                                         |
+|               |   BoundedWindowAggExec: wdw=[lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Float64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted] |
+|               |     SortPreservingMergeExec: [ts@0 ASC NULLS LAST]                                                                                                                                                                                                                                                                                                                          |
+|               |       SortExec: expr=[ts@0 ASC NULLS LAST], preserve_REDACTED
+|               |         ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                                                                                                                                                                                                                                                                  |
+|               |           FusedSeriesExec                                                                                                                                                                                                                                                                                                                                                   |
+|               | native_tree=[                                                                                                                                                                                                                                                                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                                                                                                                                                                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                                                                                                                                                                                                                                                                   |
+|               | ]                                                                                                                                                                                                                                                                                                                                                                           |
+|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                                                                                                                                                                                                                            |
+|               |               MergeScanExec: REDACTED
+|               |                                                                                                                                                                                                                                                                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with HAVING clause
+WITH tql_grouped(ts, host, cpu) AS (
+    TQL EVAL (0, 40, '10s') labels
+)
+SELECT
+    DATE_TRUNC('minute', ts) as minute,
+    count(*) as point_count
+FROM tql_grouped
+GROUP BY minute
+HAVING count(*) > 1;
+
++---------------------+-------------+
+| minute              | point_count |
++---------------------+-------------+
+| 1970-01-01T00:00:00 | 10          |
++---------------------+-------------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_grouped(ts, host, cpu) AS (
+    TQL EVAL (0, 40, '10s') labels
+)
+SELECT
+    DATE_TRUNC('minute', ts) as minute,
+    count(*) as point_count
+FROM tql_grouped
+GROUP BY minute
+HAVING count(*) > 1;
+
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                                      |
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: date_trunc(Utf8("minute"),tql_grouped.ts) AS minute, count(Int64(1)) AS count(*) AS point_count                                                                               |
+|               |   Filter: count(Int64(1)) > Int64(1)                                                                                                                                                      |
+|               |     Aggregate: groupBy=[[date_trunc(Utf8("minute"), tql_grouped.ts)]], aggr=[[count(tql_grouped.ts) AS count(Int64(1))]]                                                                  |
+|               |       SubqueryAlias: tql_grouped                                                                                                                                                          |
+|               |         Projection: ts                                                                                                                                                                    |
+|               |           FusedSeries                                                                                                                                                                     |
+|               | native_tree=[                                                                                                                                                                             |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                         |
+|               |   Input: raw samples source=0, contiguous                                                                                                                                                 |
+|               | ]                                                                                                                                                                                         |
+|               |             MergeScan [is_placeholder=false, remote_input=[                                                                                                                               |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                                                                 |
+|               |   TableScan: labels, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)]                                                               |
+|               | ]]                                                                                                                                                                                        |
+| physical_plan | ProjectionExec: expr=[date_trunc(Utf8("minute"),tql_grouped.ts)@0 as minute, count(Int64(1))@1 as point_count]                                                                            |
+|               |   FilterExec: count(Int64(1))@1 > 1                                                                                                                                                       |
+|               |     AggregateExec: mode=FinalPartitioned, gby=[date_trunc(Utf8("minute"),tql_grouped.ts)@0 as date_trunc(Utf8("minute"),tql_grouped.ts)], aggr=[count(tql_grouped.ts) as count(Int64(1))] |
+|               |       RepartitionExec: REDACTED
+|               |         AggregateExec: mode=Partial, gby=[date_trunc(minute, ts@0) as date_trunc(Utf8("minute"),tql_grouped.ts)], aggr=[count(tql_grouped.ts) as count(Int64(1))]                         |
+|               |           ProjectionExec: expr=[ts@0 as ts]                                                                                                                                               |
+|               |             FusedSeriesExec                                                                                                                                                               |
+|               | native_tree=[                                                                                                                                                                             |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                                                         |
+|               |   Input: raw samples source=0, contiguous                                                                                                                                                 |
+|               | ]                                                                                                                                                                                         |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                                        |
+|               |                 MergeScanExec: REDACTED
+|               |                                                                                                                                                                                           |
++---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with UNION
+-- SQLNESS SORT_RESULT 3 1
+WITH
+    host1_data(ts, host, cpu) AS (TQL EVAL (0, 40, '10s') labels{host="host1"}),
+    host2_data(ts, host, cpu) AS (TQL EVAL (0, 40, '10s') labels{host="host2"})
+SELECT 'host1' as source, ts, cpu FROM host1_data
+UNION ALL
+SELECT 'host2' as source, ts, cpu FROM host2_data;
+
++--------+---------------------+-----+
+| source | ts                  | cpu |
++--------+---------------------+-----+
+| host1  | 1970-01-01T00:00:00 | 0.1 |
+| host1  | 1970-01-01T00:00:10 | 0.8 |
+| host1  | 1970-01-01T00:00:20 | 0.8 |
+| host1  | 1970-01-01T00:00:30 | 0.2 |
+| host1  | 1970-01-01T00:00:40 | 0.3 |
+| host2  | 1970-01-01T00:00:00 | 0.2 |
+| host2  | 1970-01-01T00:00:10 | 0.9 |
+| host2  | 1970-01-01T00:00:20 | 0.7 |
+| host2  | 1970-01-01T00:00:30 | 0.4 |
+| host2  | 1970-01-01T00:00:40 | 0.5 |
++--------+---------------------+-----+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH
+    host1_data(ts, host, cpu) AS (TQL EVAL (0, 40, '10s') labels{host="host1"}),
+    host2_data(ts, host, cpu) AS (TQL EVAL (0, 40, '10s') labels{host="host2"})
+SELECT 'host1' as source, ts, cpu FROM host1_data
+UNION ALL
+SELECT 'host2' as source, ts, cpu FROM host2_data;
+
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                              |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Union                                                                                                                                             |
+|               |   Projection: Utf8("host1") AS source, host1_data.ts, host1_data.cpu                                                                              |
+|               |     SubqueryAlias: host1_data                                                                                                                     |
+|               |       Projection: ts, labels{host="host1"} AS cpu                                                                                                 |
+|               |         FusedSeries                                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
+|               |   TableScan: labels, partial_filters=[host = Utf8("host1"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                                                |
+|               |   Projection: Utf8("host2") AS source, host2_data.ts, host2_data.cpu                                                                              |
+|               |     SubqueryAlias: host2_data                                                                                                                     |
+|               |       Projection: ts, labels{host="host2"} AS cpu                                                                                                 |
+|               |         FusedSeries                                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                                         |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                         |
+|               |   TableScan: labels, partial_filters=[host = Utf8("host2"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                                                |
+| physical_plan | UnionExec                                                                                                                                         |
+|               |   ProjectionExec: expr=[host1 as source, ts@0 as ts, labels{host="host1"}@1 as cpu]                                                               |
+|               |     FusedSeriesExec                                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |       SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                        |
+|               |         MergeScanExec: REDACTED
+|               |   ProjectionExec: expr=[host2 as source, ts@0 as ts, labels{host="host2"}@1 as cpu]                                                               |
+|               |     FusedSeriesExec                                                                                                                               |
+|               | native_tree=[                                                                                                                                     |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                                                 |
+|               |   Input: raw samples source=0, contiguous                                                                                                         |
+|               | ]                                                                                                                                                 |
+|               |       SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                        |
+|               |         MergeScanExec: REDACTED
+|               |                                                                                                                                                   |
++---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- Nested CTEs with TQL
+WITH
+    base_tql(ts, val) AS (TQL EVAL (0, 40, '10s') metric),
+    processed(ts, percent) AS (
+        SELECT ts, val * 100 as percent
+        FROM base_tql
+        WHERE val > 0
+    ),
+    final(ts, percent) AS (
+        SELECT * FROM processed WHERE percent > 200
+    )
+SELECT count(*) as high_values FROM final;
+
++-------------+
+| high_values |
++-------------+
+| 3           |
++-------------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH
+    base_tql(ts, val) AS (TQL EVAL (0, 40, '10s') metric),
+    processed(ts, percent) AS (
+        SELECT ts, val * 100 as percent
+        FROM base_tql
+        WHERE val > 0
+    ),
+    final(ts, percent) AS (
+        SELECT * FROM processed WHERE percent > 200
+    )
+SELECT count(*) as high_values FROM final;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*) AS high_values                                                                      |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(final.ts) AS count(Int64(1))]]                                                      |
+|               |     SubqueryAlias: final                                                                                                    |
+|               |       Projection: processed.ts AS ts                                                                                        |
+|               |         SubqueryAlias: processed                                                                                            |
+|               |           Projection: base_tql.ts AS ts                                                                                     |
+|               |             SubqueryAlias: base_tql                                                                                         |
+|               |               Projection: ts                                                                                                |
+|               |                 Filter: metric > Float64(0) AND metric * Float64(100) > Float64(200)                                        |
+|               |                   Projection: ts, metric                                                                                    |
+|               |                     FusedSeries                                                                                             |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |                       MergeScan [is_placeholder=false, remote_input=[                                                       |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                       |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as high_values]                                                                     |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[count(final.ts) as count(Int64(1))]                                              |
+|               |     CoalescePartitionsExec                                                                                                  |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[count(final.ts) as count(Int64(1))]                                        |
+|               |         FilterExec: metric@1 > 0 AND metric@1 * 100 > 200, projection=[ts@0]                                                |
+|               |           ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                             |
+|               |             FusedSeriesExec                                                                                                 |
+|               | native_tree=[                                                                                                               |
+|               | Instant: lookback 300000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                   |
+|               | ]                                                                                                                           |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                          |
+|               |                 MergeScanExec: REDACTED
+|               |                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with time-based functions
+WITH time_shifted AS (
+    TQL EVAL (0, 40, '10s') metric offset 50s
+)
+SELECT * FROM time_shifted;
+
++----+-----+
+| ts | val |
++----+-----+
++----+-----+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH time_shifted AS (
+    TQL EVAL (0, 40, '10s') metric offset 50s
+)
+SELECT * FROM time_shifted;
+
++---------------+------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                         |
++---------------+------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | SubqueryAlias: time_shifted                                                                                                  |
+|               |   Projection: ts AS ts, metric offset 50s AS val                                                                             |
+|               |     FusedSeries                                                                                                              |
+|               | native_tree=[                                                                                                                |
+|               | Instant: lookback 300000ms offset 50000 on grid 0/10000x5 stored rows                                                        |
+|               |   Input: raw samples source=0, contiguous                                                                                    |
+|               | ]                                                                                                                            |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                        |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                        |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-350000, None) AND ts <= TimestampMillisecond(-10000, None)] |
+|               | ]]                                                                                                                           |
+| physical_plan | ProjectionExec: expr=[ts@0 as ts, metric offset 50s@1 as val]                                                                |
+|               |   FusedSeriesExec                                                                                                            |
+|               | native_tree=[                                                                                                                |
+|               | Instant: lookback 300000ms offset 50000 on grid 0/10000x5 stored rows                                                        |
+|               |   Input: raw samples source=0, contiguous                                                                                    |
+|               | ]                                                                                                                            |
+|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                     |
+|               |       MergeScanExec: REDACTED
+|               |                                                                                                                              |
++---------------+------------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with JOIN between TQL and regular table
+-- SQLNESS SORT_RESULT 3 1
+WITH tql_summary(ts, host, cpu) AS (
+    TQL EVAL (0, 40, '10s') avg_over_time(labels[30s])
+)
+SELECT
+    t.ts,
+    t.cpu as avg_value,
+    l.host
+FROM tql_summary t
+JOIN labels l ON DATE_TRUNC('second', t.ts) = DATE_TRUNC('second', l.ts)
+WHERE l.host = 'host1'
+ORDER BY t.ts, l.host, avg_value
+LIMIT 5;
+
++---------------------+-----------+-------+
+| ts                  | avg_value | host  |
++---------------------+-----------+-------+
+| 1970-01-01T00:00:00 | host1     | host1 |
+| 1970-01-01T00:00:00 | host2     | host1 |
+| 1970-01-01T00:00:10 | host1     | host1 |
+| 1970-01-01T00:00:10 | host2     | host1 |
+| 1970-01-01T00:00:20 | host1     | host1 |
++---------------------+-----------+-------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_summary(ts, host, cpu) AS (
+    TQL EVAL (0, 40, '10s') avg_over_time(labels[30s])
+)
+SELECT
+    t.ts,
+    t.cpu as avg_value,
+    l.host
+FROM tql_summary t
+JOIN labels l ON DATE_TRUNC('second', t.ts) = DATE_TRUNC('second', l.ts)
+WHERE l.host = 'host1'
+ORDER BY t.ts, l.host, avg_value
+LIMIT 5;
+
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                 |
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: t.ts ASC NULLS LAST, l.host ASC NULLS LAST, avg_value ASC NULLS LAST, fetch=5                                                                                  |
+|               |   Projection: t.ts, t.cpu AS avg_value, l.host                                                                                                                       |
+|               |     Inner Join: date_trunc(Utf8("second"), t.ts) = date_trunc(Utf8("second"), l.ts)                                                                                  |
+|               |       SubqueryAlias: t                                                                                                                                               |
+|               |         SubqueryAlias: tql_summary                                                                                                                                   |
+|               |           Projection: ts, CAST(host AS Dictionary(UInt32, Utf8)) AS cpu                                                                                              |
+|               |             FusedSeries                                                                                                                                              |
+|               | native_tree=[                                                                                                                                                        |
+|               | Window: avg_over_time [30000ms] offset 0 anchor - on grid 0/10000x5                                                                                                  |
+|               |   Input: raw samples source=0, contiguous                                                                                                                            |
+|               | ]                                                                                                                                                                    |
+|               |               MergeScan [is_placeholder=false, remote_input=[                                                                                                        |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                                            |
+|               |   TableScan: labels, partial_filters=[ts > TimestampMillisecond(-30000, None) AND ts <= TimestampMillisecond(40000, None)]                                           |
+|               | ]]                                                                                                                                                                   |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                                                                |
+|               | Projection: l.ts, l.host                                                                                                                                             |
+|               |   SubqueryAlias: l                                                                                                                                                   |
+|               |     Filter: labels.host = Utf8("host1")                                                                                                                              |
+|               |       TableScan: labels, partial_filters=[labels.host = Utf8("host1")]                                                                                               |
+|               | ]]                                                                                                                                                                   |
+| physical_plan | SortPreservingMergeExec: [ts@0 ASC NULLS LAST, host@2 ASC NULLS LAST, avg_value@1 ASC NULLS LAST], fetch=5                                                           |
+|               |   SortExec: TopK(fetch=5), expr=[ts@0 ASC NULLS LAST, host@2 ASC NULLS LAST, avg_value@1 ASC NULLS LAST], preserve_REDACTED
+|               |     ProjectionExec: expr=[ts@0 as ts, cpu@1 as avg_value, host@2 as host]                                                                                            |
+|               |       HashJoinExec: mode=Partitioned, join_type=Inner, on=[(date_trunc(Utf8("second"),t.ts)@2, date_trunc(Utf8("second"),l.ts)@2)], projection=[ts@0, cpu@1, host@4] |
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[ts@0 as ts, CAST(host@2 AS Dictionary(UInt32, Utf8)) as cpu, date_trunc(second, ts@0) as date_trunc(Utf8("second"),t.ts)]            |
+|               |             FusedSeriesExec                                                                                                                                          |
+|               | native_tree=[                                                                                                                                                        |
+|               | Window: avg_over_time [30000ms] offset 0 anchor - on grid 0/10000x5                                                                                                  |
+|               |   Input: raw samples source=0, contiguous                                                                                                                            |
+|               | ]                                                                                                                                                                    |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                   |
+|               |                 MergeScanExec: REDACTED
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[ts@0 as ts, host@1 as host, date_trunc(second, ts@0) as date_trunc(Utf8("second"),l.ts)]                                             |
+|               |             RepartitionExec: REDACTED
+|               |               MergeScanExec: REDACTED
+|               |                                                                                                                                                                      |
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- TQL CTE with JOIN and value aliasing
+-- SQLNESS SORT_RESULT 3 1
+WITH tql_summary AS (
+    TQL EVAL (0, 40, '10s') avg_over_time(labels[30s]) AS cpu
+)
+SELECT
+    t.ts,
+    t.cpu as avg_value,
+    l.host
+FROM tql_summary t
+JOIN labels l ON DATE_TRUNC('second', t.ts) = DATE_TRUNC('second', l.ts)
+WHERE l.host = 'host1'
+ORDER BY t.ts, l.host, avg_value
+LIMIT 5;
+
++---------------------+--------------------+-------+
+| ts                  | avg_value          | host  |
++---------------------+--------------------+-------+
+| 1970-01-01T00:00:00 | 0.1                | host1 |
+| 1970-01-01T00:00:00 | 0.2                | host1 |
+| 1970-01-01T00:00:10 | 0.45               | host1 |
+| 1970-01-01T00:00:10 | 0.55               | host1 |
+| 1970-01-01T00:00:20 | 0.5666666666666668 | host1 |
++---------------------+--------------------+-------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_summary AS (
+    TQL EVAL (0, 40, '10s') avg_over_time(labels[30s]) AS cpu
+)
+SELECT
+    t.ts,
+    t.cpu as avg_value,
+    l.host
+FROM tql_summary t
+JOIN labels l ON DATE_TRUNC('second', t.ts) = DATE_TRUNC('second', l.ts)
+WHERE l.host = 'host1'
+ORDER BY t.ts, l.host, avg_value
+LIMIT 5;
+
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                 |
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: t.ts ASC NULLS LAST, l.host ASC NULLS LAST, avg_value ASC NULLS LAST, fetch=5                                                                                  |
+|               |   Projection: t.ts, t.cpu AS avg_value, l.host                                                                                                                       |
+|               |     Inner Join: date_trunc(Utf8("second"), t.ts) = date_trunc(Utf8("second"), l.ts)                                                                                  |
+|               |       SubqueryAlias: t                                                                                                                                               |
+|               |         SubqueryAlias: tql_summary                                                                                                                                   |
+|               |           Projection: avg_over_time(labels[30s]) AS cpu, ts                                                                                                          |
+|               |             FusedSeries                                                                                                                                              |
+|               | native_tree=[                                                                                                                                                        |
+|               | Window: avg_over_time [30000ms] offset 0 anchor - on grid 0/10000x5                                                                                                  |
+|               |   Input: raw samples source=0, contiguous                                                                                                                            |
+|               | ]                                                                                                                                                                    |
+|               |               MergeScan [is_placeholder=false, remote_input=[                                                                                                        |
+|               | RawSeriesSource: metric=labels, tags=[host], fields=[cpu]                                                                                                            |
+|               |   TableScan: labels, partial_filters=[ts > TimestampMillisecond(-30000, None) AND ts <= TimestampMillisecond(40000, None)]                                           |
+|               | ]]                                                                                                                                                                   |
+|               |       MergeScan [is_placeholder=false, remote_input=[                                                                                                                |
+|               | Projection: l.ts, l.host                                                                                                                                             |
+|               |   SubqueryAlias: l                                                                                                                                                   |
+|               |     Filter: labels.host = Utf8("host1")                                                                                                                              |
+|               |       TableScan: labels, partial_filters=[labels.host = Utf8("host1")]                                                                                               |
+|               | ]]                                                                                                                                                                   |
+| physical_plan | SortPreservingMergeExec: [ts@0 ASC NULLS LAST, host@2 ASC NULLS LAST, avg_value@1 ASC NULLS LAST], fetch=5                                                           |
+|               |   SortExec: TopK(fetch=5), expr=[ts@0 ASC NULLS LAST, host@2 ASC NULLS LAST, avg_value@1 ASC NULLS LAST], preserve_REDACTED
+|               |     ProjectionExec: expr=[ts@0 as ts, cpu@1 as avg_value, host@2 as host]                                                                                            |
+|               |       HashJoinExec: mode=Partitioned, join_type=Inner, on=[(date_trunc(Utf8("second"),t.ts)@2, date_trunc(Utf8("second"),l.ts)@2)], projection=[ts@1, cpu@0, host@4] |
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[avg_over_time(labels[30s])@1 as cpu, ts@0 as ts, date_trunc(second, ts@0) as date_trunc(Utf8("second"),t.ts)]                        |
+|               |             FusedSeriesExec                                                                                                                                          |
+|               | native_tree=[                                                                                                                                                        |
+|               | Window: avg_over_time [30000ms] offset 0 anchor - on grid 0/10000x5                                                                                                  |
+|               |   Input: raw samples source=0, contiguous                                                                                                                            |
+|               | ]                                                                                                                                                                    |
+|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                   |
+|               |                 MergeScanExec: REDACTED
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[ts@0 as ts, host@1 as host, date_trunc(second, ts@0) as date_trunc(Utf8("second"),l.ts)]                                             |
+|               |             RepartitionExec: REDACTED
+|               |               MergeScanExec: REDACTED
+|               |                                                                                                                                                                      |
++---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- Error case - TQL ANALYZE should fail
+WITH tql_analyze AS (
+    TQL ANALYZE (0, 40, '10s') metric
+)
+SELECT * FROM tql_analyze limit 1;
+
+Error: 2000(InvalidSyntax), Invalid SQL, error: Only TQL EVAL is supported in CTEs
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_analyze AS (
+    TQL ANALYZE (0, 40, '10s') metric
+)
+SELECT * FROM tql_analyze limit 1;
+
+Error: 2000(InvalidSyntax), Invalid SQL, error: Only TQL EVAL is supported in CTEs
+
+-- Error case - TQL EXPLAIN should fail
+WITH tql_explain AS (
+    TQL EXPLAIN (0, 40, '10s') metric
+)
+SELECT * FROM tql_explain limit 1;
+
+Error: 2000(InvalidSyntax), Invalid SQL, error: Only TQL EVAL is supported in CTEs
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_explain AS (
+    TQL EXPLAIN (0, 40, '10s') metric
+)
+SELECT * FROM tql_explain limit 1;
+
+Error: 2000(InvalidSyntax), Invalid SQL, error: Only TQL EVAL is supported in CTEs
+
+-- TQL CTE with lookback parameter
+WITH tql_lookback AS (
+    TQL EVAL (0, 40, '10s', '15s') metric
+)
+SELECT count(*) FROM tql_lookback;
+
++----------+
+| count(*) |
++----------+
+| 5        |
++----------+
+
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (partitioning.*) REDACTED
+EXPLAIN WITH tql_lookback AS (
+    TQL EVAL (0, 40, '10s', '15s') metric
+)
+SELECT count(*) FROM tql_lookback;
+
++---------------+----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                       |
++---------------+----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: count(Int64(1)) AS count(*)                                                                                    |
+|               |   Aggregate: groupBy=[[]], aggr=[[count(tql_lookback.ts) AS count(Int64(1))]]                                              |
+|               |     SubqueryAlias: tql_lookback                                                                                            |
+|               |       Projection: ts AS ts                                                                                                 |
+|               |         FusedSeries                                                                                                        |
+|               | native_tree=[                                                                                                              |
+|               | Instant: lookback 15000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                  |
+|               | ]                                                                                                                          |
+|               |           MergeScan [is_placeholder=false, remote_input=[                                                                  |
+|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                      |
+|               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-15000, None) AND ts <= TimestampMillisecond(40000, None)] |
+|               | ]]                                                                                                                         |
+| physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]                                                                       |
+|               |   AggregateExec: mode=Final, gby=[], aggr=[count(tql_lookback.ts) as count(Int64(1))]                                      |
+|               |     CoalescePartitionsExec                                                                                                 |
+|               |       AggregateExec: mode=Partial, gby=[], aggr=[count(tql_lookback.ts) as count(Int64(1))]                                |
+|               |         ProjectionExec: expr=[ts@0 as ts]                                                                                  |
+|               |           FusedSeriesExec                                                                                                  |
+|               | native_tree=[                                                                                                              |
+|               | Instant: lookback 15000ms offset 0 on grid 0/10000x5 stored rows                                                           |
+|               |   Input: raw samples source=0, contiguous                                                                                  |
+|               | ]                                                                                                                          |
+|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                           |
+|               |               MergeScanExec: REDACTED
+|               |                                                                                                                            |
++---------------+----------------------------------------------------------------------------------------------------------------------------+
+
+drop table metric;
+
+Affected Rows: 0
+
+drop table labels;
+
+Affected Rows: 0
+

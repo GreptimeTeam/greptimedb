@@ -208,6 +208,22 @@ impl BulkPart {
         }
     }
 
+    /// Extracts inclusive bounds of the leading dense primary key column using `converter`.
+    pub(crate) fn first_dense_pk_bounds_with_codec(
+        &self,
+        metadata: &RegionMetadata,
+        converter: &dyn PrimaryKeyCodec,
+    ) -> Option<(datatypes::value::Value, datatypes::value::Value)> {
+        if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+            return None;
+        }
+        let pk_index = primary_key_column_index(self.batch.num_columns());
+        let (low, high) = BatchStats::extract_first_tag_bounds(&self.batch, pk_index, converter)?;
+        crate::memtable::cmp_partition_values(&low, &high)?
+            .is_le()
+            .then_some((low, high))
+    }
+
     /// Fills missing columns in the BulkPart batch with default values.
     ///
     /// This function checks if the batch schema matches the region metadata schema,
@@ -366,11 +382,21 @@ impl BulkPart {
     }
 }
 
+/// Number of pushed parts [`UnorderedPart::coalesce_pending`] merges into one.
+///
+/// Every query concatenates all buffered parts across all columns, so its cost grows
+/// with the part count. Small writes to a table with many regions leave each region
+/// with thousands of tiny fragments before `compact_threshold` rows seal them; merging
+/// every this many keeps the count near `compact_threshold / 64 + 64` or below.
+const UNORDERED_COALESCE_PARTS: usize = 64;
+
 /// A collection of small unordered bulk parts.
 /// Used to batch small parts together before merging them into a sorted part.
 pub struct UnorderedPart {
-    /// Small bulk parts that haven't been sorted yet.
+    /// Small bulk parts, each sorted, in no order relative to each other. The first
+    /// `num_coalesced` parts are merges of pushed parts.
     parts: Vec<BulkPart>,
+    num_coalesced: usize,
     /// Total number of rows across all parts.
     total_rows: usize,
     /// Total estimated uncompressed bytes across all parts.
@@ -400,6 +426,7 @@ impl UnorderedPart {
     pub fn new() -> Self {
         Self {
             parts: Vec::new(),
+            num_coalesced: 0,
             total_rows: 0,
             total_bytes: 0,
             min_timestamp: i64::MAX,
@@ -477,45 +504,48 @@ impl UnorderedPart {
         self.parts.len()
     }
 
+    /// Returns true if enough parts were pushed since the last merge to merge them.
+    pub(crate) fn should_coalesce(&self) -> bool {
+        self.parts.len() - self.num_coalesced >= UNORDERED_COALESCE_PARTS
+    }
+
+    /// Merges the parts pushed since the last merge into one sorted part.
+    ///
+    /// Returns the number of parts replaced and the estimated size of the new part.
+    pub(crate) fn coalesce_pending(
+        &mut self,
+        metadata: &RegionMetadataRef,
+    ) -> Result<(usize, usize)> {
+        debug_assert!(self.should_coalesce());
+        let pending = &self.parts[self.num_coalesced..];
+        let batch = concat_and_sort_parts(pending, metadata)?;
+        let part = BulkPart {
+            batch,
+            max_timestamp: pending.iter().map(|x| x.max_timestamp).max().unwrap(),
+            min_timestamp: pending.iter().map(|x| x.min_timestamp).min().unwrap(),
+            sequence: pending.iter().map(|x| x.sequence).max().unwrap(),
+            min_sequence: pending.iter().map(|x| x.min_sequence).min().unwrap(),
+            timestamp_index: pending[0].timestamp_index,
+            raw_data: None,
+        };
+        let replaced = pending.len();
+        let replaced_bytes = pending.iter().map(|x| x.estimated_size()).sum::<usize>();
+        let size = part.estimated_size();
+
+        self.parts.truncate(self.num_coalesced);
+        self.parts.push(part);
+        self.num_coalesced += 1;
+        self.total_bytes = self.total_bytes.saturating_sub(replaced_bytes) + size;
+        Ok((replaced, size))
+    }
+
     /// Concatenates and sorts all parts into a single RecordBatch.
     /// Returns None if the collection is empty.
     pub fn concat_and_sort(&self, metadata: &RegionMetadataRef) -> Result<Option<RecordBatch>> {
         if self.parts.is_empty() {
             return Ok(None);
         }
-
-        if self.parts.len() == 1 {
-            // If there's only one part, return its batch directly
-            return Ok(Some(self.parts[0].batch.clone()));
-        }
-
-        let schemas = self
-            .parts
-            .iter()
-            .map(|x| (x.batch.schema(), x.num_rows() as u64))
-            .collect::<Vec<_>>();
-        let plans = collect_json2_rewrite_plans(metadata, &schemas)?;
-
-        debug_assert!(self.parts.windows(2).all(|w| rewrite_json2_schema(
-            &w[0].batch.schema(),
-            &plans
-        ) == rewrite_json2_schema(
-            &w[1].batch.schema(),
-            &plans
-        )));
-        let schema = rewrite_json2_schema(&self.parts[0].batch.schema(), &plans);
-
-        let batches = self
-            .parts
-            .iter()
-            .map(|x| rewrite_json2_batch(x.batch.clone(), &plans))
-            .collect::<Result<Vec<_>>>()?;
-        let concatenated = concat_batches(&schema, &batches).context(ComputeArrowSnafu)?;
-
-        // Sort the concatenated batch
-        let sorted_batch = sort_primary_key_record_batch(&concatenated)?;
-
-        Ok(Some(sorted_batch))
+        concat_and_sort_parts(&self.parts, metadata).map(Some)
     }
 
     /// Converts all parts into a single sorted BulkPart.
@@ -541,6 +571,7 @@ impl UnorderedPart {
     /// Clears all parts from this collection.
     pub fn clear(&mut self) {
         self.parts.clear();
+        self.num_coalesced = 0;
         self.total_rows = 0;
         self.total_bytes = 0;
         self.min_timestamp = i64::MAX;
@@ -548,6 +579,37 @@ impl UnorderedPart {
         self.max_sequence = 0;
         self.min_sequence = SequenceNumber::MAX;
     }
+}
+
+/// Concatenates non-empty sorted `parts` and sorts the result.
+fn concat_and_sort_parts(parts: &[BulkPart], metadata: &RegionMetadataRef) -> Result<RecordBatch> {
+    if parts.len() == 1 {
+        // If there's only one part, return its batch directly
+        return Ok(parts[0].batch.clone());
+    }
+
+    let schemas = parts
+        .iter()
+        .map(|x| (x.batch.schema(), x.num_rows() as u64))
+        .collect::<Vec<_>>();
+    let plans = collect_json2_rewrite_plans(metadata, &schemas)?;
+
+    debug_assert!(
+        parts
+            .windows(2)
+            .all(|w| rewrite_json2_schema(&w[0].batch.schema(), &plans)
+                == rewrite_json2_schema(&w[1].batch.schema(), &plans))
+    );
+    let schema = rewrite_json2_schema(&parts[0].batch.schema(), &plans);
+
+    let batches = parts
+        .iter()
+        .map(|x| rewrite_json2_batch(x.batch.clone(), &plans))
+        .collect::<Result<Vec<_>>>()?;
+    let concatenated = concat_batches(&schema, &batches).context(ComputeArrowSnafu)?;
+
+    // Sort the concatenated batch
+    sort_primary_key_record_batch(&concatenated)
 }
 
 /// More accurate estimation of the size of a record batch.
@@ -1355,6 +1417,28 @@ impl EncodedBulkPart {
         }
     }
 
+    /// Extracts inclusive bounds of the leading dense primary key column from Parquet metadata.
+    pub(crate) fn first_dense_pk_bounds_with_codec(
+        &self,
+        metadata: &RegionMetadata,
+        converter: &dyn PrimaryKeyCodec,
+    ) -> Option<(datatypes::value::Value, datatypes::value::Value)> {
+        if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+            return None;
+        }
+        let parquet_meta = self.parquet_metadata()?;
+        let (min_bytes, max_bytes) =
+            crate::sst::parquet::metadata::extract_primary_key_range(parquet_meta, metadata)?;
+        if min_bytes > max_bytes {
+            return None;
+        }
+        let low = converter.decode_leftmost(&min_bytes).ok()??;
+        let high = converter.decode_leftmost(&max_bytes).ok()??;
+        crate::memtable::cmp_partition_values(&low, &high)?
+            .is_le()
+            .then_some((low, high))
+    }
+
     pub(crate) fn encoded_data(&self) -> EncodedData {
         match &self.payload {
             EncodedBulkPayload::Parquet(part) => EncodedData::Parquet(part.data.clone()),
@@ -1840,6 +1924,9 @@ impl BatchStats {
             .column(pk_index)
             .as_any()
             .downcast_ref::<PrimaryKeyArray>()?;
+        if pk_dict.logical_null_count() != 0 {
+            return None;
+        }
         let pk_values = pk_dict.values().as_any().downcast_ref::<BinaryArray>()?;
 
         let keys = pk_dict.keys();
@@ -1847,6 +1934,9 @@ impl BatchStats {
         let max_key = keys.value(batch.num_rows() - 1);
         let min_bytes = pk_values.value(min_key as usize);
         let max_bytes = pk_values.value(max_key as usize);
+        if min_bytes > max_bytes {
+            return None;
+        }
 
         Some((
             converter.decode_leftmost(min_bytes).ok()??,
@@ -2051,6 +2141,47 @@ impl MultiBulkPart {
     /// Returns the total number of rows across all batches.
     pub fn num_rows(&self) -> usize {
         self.total_rows
+    }
+
+    /// Extracts inclusive bounds of the leading dense primary key column across all batches.
+    pub(crate) fn first_dense_pk_bounds_with_codec(
+        &self,
+        metadata: &RegionMetadata,
+        converter: &dyn PrimaryKeyCodec,
+    ) -> Option<(datatypes::value::Value, datatypes::value::Value)> {
+        if metadata.primary_key_encoding != PrimaryKeyEncoding::Dense {
+            return None;
+        }
+        let mut bounds: Option<(datatypes::value::Value, datatypes::value::Value)> = None;
+        for batch in &self.batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let pk_index = primary_key_column_index(batch.num_columns());
+            let (low, high) = BatchStats::extract_first_tag_bounds(batch, pk_index, converter)?;
+            if !crate::memtable::cmp_partition_values(&low, &high)?.is_le() {
+                return None;
+            }
+            bounds = Some(match bounds {
+                Some((cur_low, cur_high)) => {
+                    let next_low = if crate::memtable::cmp_partition_values(&low, &cur_low)?.is_lt()
+                    {
+                        low
+                    } else {
+                        cur_low
+                    };
+                    let next_high =
+                        if crate::memtable::cmp_partition_values(&high, &cur_high)?.is_gt() {
+                            high
+                        } else {
+                            cur_high
+                        };
+                    (next_low, next_high)
+                }
+                None => (low, high),
+            });
+        }
+        bounds
     }
 
     pub(crate) fn schemas(&self) -> impl Iterator<Item = SchemaRef> + '_ {
@@ -3920,5 +4051,60 @@ mod tests {
         assert_eq!(part.sequence, replayed.min_sequence);
         assert_eq!(2, replayed.num_rows());
         assert!(replayed.batch.column_by_name("v1").is_some());
+    }
+
+    #[test]
+    fn test_extract_first_tag_bounds_rejects_null_dictionary_keys_before_indexing() {
+        let metadata = metadata_for_test();
+        let first_tag_id = metadata.primary_key[0];
+        let first_tag_col = metadata.column_by_id(first_tag_id).unwrap();
+        let converter = build_primary_key_codec_with_fields(
+            PrimaryKeyEncoding::Dense,
+            [(
+                first_tag_id,
+                SortField::new(first_tag_col.column_schema.data_type.clone()),
+            )]
+            .into_iter(),
+        );
+
+        let ts_array = Arc::new(TimestampMillisecondArray::from(vec![1000i64, 2000]));
+        let null_keys = UInt32Array::from(vec![None, None]);
+        let empty_values: ArrayRef = Arc::new(BinaryArray::from_vec(Vec::<&[u8]>::new()));
+        let pk_dict: ArrayRef = Arc::new(DictionaryArray::new(null_keys, empty_values));
+        let seq_array = Arc::new(UInt64Array::from(vec![1u64, 2]));
+        let op_array = Arc::new(UInt8Array::from(vec![1u8, 1]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                ArrowDataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(
+                PRIMARY_KEY_COLUMN_NAME,
+                ArrowDataType::Dictionary(
+                    Box::new(ArrowDataType::UInt32),
+                    Box::new(ArrowDataType::Binary),
+                ),
+                true,
+            ),
+            Field::new("__sequence", ArrowDataType::UInt64, false),
+            Field::new("__op_type", ArrowDataType::UInt8, false),
+        ]));
+        let batch =
+            RecordBatch::try_new(schema, vec![ts_array, pk_dict, seq_array, op_array]).unwrap();
+        let part = BulkPart {
+            batch,
+            max_timestamp: 2000,
+            min_timestamp: 1000,
+            sequence: 2,
+            min_sequence: 1,
+            timestamp_index: 0,
+            raw_data: None,
+        };
+
+        assert_eq!(
+            part.first_dense_pk_bounds_with_codec(&metadata, &*converter),
+            None
+        );
     }
 }

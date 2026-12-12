@@ -163,7 +163,9 @@ pub async fn refresh_partition_columns(
             )
             .await
             .context(CatalogSnafu)?;
-        let Some(current) = current.filter(|t| t.table_info().table_id() == table_id) else {
+        let Some(current) = current
+            .filter(|t| t.table_info().table_id() == table_id && !t.requires_frontend_scan())
+        else {
             continue;
         };
         if has_same_partition_columns(&table, &current) {
@@ -201,7 +203,7 @@ fn scanned_base_table(scan: &TableScan) -> Option<TableRef> {
         .table_provider
         .downcast_ref::<DfTableProviderAdapter>()?;
     let table = provider.table();
-    (table.table_type() == TableType::Base).then_some(table)
+    (table.table_type() == TableType::Base && !table.requires_frontend_scan()).then_some(table)
 }
 
 fn has_same_partition_columns(left: &TableRef, right: &TableRef) -> bool {

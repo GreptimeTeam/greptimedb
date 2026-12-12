@@ -19,7 +19,6 @@ api.workspace = true
 async-trait.workspace = true
 auth.workspace = true
 axum.workspace = true
-axum-macros.workspace = true
 chrono.workspace = true
 clap.workspace = true
 client.workspace = true
@@ -81,7 +80,6 @@ tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 typetag.workspace = true
-url = "2.3"
 uuid.workspace = true
 
 [dev-dependencies]

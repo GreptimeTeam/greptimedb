@@ -48,6 +48,7 @@ impl AuthorityState {
 /// Protocol-specific storage. Writes are never transparently retried.
 pub struct HeadStore {
     pub(crate) operator: ObjectStore,
+    prefix: String,
     pub(crate) head_path: String,
     pub(crate) probe_prefix: String,
     scope: Arc<StoreScope>,
@@ -90,10 +91,15 @@ impl HeadStore {
         let operator = util::with_instrument_layers(operator, false);
         Self {
             operator,
+            prefix: prefix.to_string(),
             head_path: util::join_path(prefix, "authority/head.json"),
             probe_prefix: util::join_dir(prefix, "probes"),
             scope: Arc::new(StoreScope),
         }
+    }
+
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     #[cfg(test)]
