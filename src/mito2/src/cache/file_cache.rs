@@ -17,7 +17,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
@@ -139,7 +139,7 @@ impl FileCacheInner {
     }
 
     /// Recovers the index from local store.
-    async fn recover(&self) -> Result<()> {
+    async fn recover(&self, modified_before: Option<SystemTime>) -> Result<()> {
         let now = Instant::now();
         let mut lister = self
             .local_store
@@ -159,11 +159,19 @@ impl FileCacheInner {
             if index.cache.contains_key(&key) {
                 continue;
             }
-            let file_size = match self.local_store.stat(entry.path()).await {
-                Ok(meta) => meta.content_length(),
+            let metadata = match self.local_store.stat(entry.path()).await {
+                Ok(meta) => meta,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).context(OpenDalSnafu),
             };
+            if let Some(cutoff) = modified_before
+                && !metadata
+                    .last_modified()
+                    .is_some_and(|modified| SystemTime::from(modified) < cutoff)
+            {
+                continue;
+            }
+            let file_size = metadata.content_length();
             index
                 .insert(key, IndexValue { file_size }, &self.local_store)
                 .await;
@@ -562,9 +570,12 @@ impl FileCache {
         sync: bool,
         task_receiver: Option<UnboundedReceiver<RegionLoadCacheTask>>,
     ) {
+        // Capture the cutoff before serving writes. Leave room for filesystems
+        // that round modification timestamps down (FAT has two-second resolution).
+        let modified_before = (!sync).then(|| SystemTime::now() - Duration::from_secs(2));
         let moved_self = self.clone();
         let handle = tokio::spawn(async move {
-            if let Err(err) = moved_self.inner.recover().await {
+            if let Err(err) = moved_self.inner.recover(modified_before).await {
                 error!(err; "Failed to recover file cache.")
             }
 
@@ -1103,6 +1114,43 @@ mod tests {
         assert!(cache.reader(key).await.is_none());
         // Key is removed.
         assert!(!cache.inner.parquet_index.cache.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn test_file_cache_recovery_cutoff() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let region = RegionId::new(2000, 0);
+        let old = IndexKey::new(region, FileId::random(), FileType::Parquet);
+        let at_cutoff = IndexKey::new(region, FileId::random(), FileType::Parquet);
+        let new = IndexKey::new(region, FileId::random(), FileType::Parquet);
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (key, modified) in [
+            (old, cutoff - Duration::from_secs(10)),
+            (at_cutoff, cutoff),
+            (new, cutoff + Duration::from_secs(10)),
+        ] {
+            let path = cache.cache_file_path(key);
+            store.write(&path, b"data".as_slice()).await.unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(path))
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+
+        cache.inner.recover(Some(cutoff)).await.unwrap();
+        assert!(cache.contains_key(&old));
+        for key in [at_cutoff, new] {
+            assert!(!cache.contains_key(&key));
+            assert!(store.exists(&cache.cache_file_path(key)).await.unwrap());
+        }
+
+        cache.recover(true, None).await;
+        assert!(cache.contains_key(&at_cutoff));
+        assert!(cache.contains_key(&new));
     }
 
     #[cfg(unix)]
