@@ -949,6 +949,25 @@ mod tests {
     }
 
     #[test]
+    fn test_rename_table_roundtrips_table_name() {
+        for sql in [
+            "ALTER TABLE t RENAME t_new",
+            r#"ALTER TABLE t RENAME "T_New""#,
+            r#"ALTER TABLE t RENAME "t.new""#,
+        ] {
+            let stmt = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+            assert_eq!(sql, stmt.to_string());
+        }
+    }
+
+    #[test]
     fn test_add_column_rejects_unsupported_attributes() {
         for definition in [
             "payload STRING FULLTEXT INDEX",
