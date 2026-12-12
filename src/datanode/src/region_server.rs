@@ -2750,6 +2750,7 @@ mod tests {
             columns: vec!["v".into()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
+            stop_on_first_gap: false,
         }
         .into_proto(region_id)
         .unwrap();

@@ -483,6 +483,7 @@ mod test {
             columns: vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into()],
             queries: vec![SketchQuery::DistinctCount],
             sampling: None,
+            stop_on_first_gap: false,
         };
         let engine = env.metric();
         let reader = RegionEngine::sketch_reader(&engine).unwrap();

@@ -722,6 +722,7 @@ mod tests {
                 max_files: 512,
                 seed: 42,
             }),
+            stop_on_first_gap: false,
             region_id: 42,
             time_range: Some(api::v1::region::SketchTimeRange {
                 start: 1001,
