@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cost statistics of the materialized broadcast join rewrite for `INNER` joins of two
-//! distributed scans.
+//! Materialized broadcast join rewrite for `INNER`, `LEFT` and `RIGHT` joins of two distributed
+//! scans.
 //!
 //! The rewrite itself lives in
 //! [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine),
@@ -88,8 +88,8 @@ impl DistJoinStats {
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
-    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets here:
-    /// a table with a zero-sized region has no statistics at all.
+    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
+    /// here: a table with a zero-sized region has no statistics at all.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;
@@ -104,18 +104,18 @@ impl DistJoinStats {
     }
 }
 
-/// The base tables of one plausible candidate join of the cost heuristic.
+/// The two base tables of one plausible candidate join of the cost heuristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CandidateJoin {
-    /// The base table of the left side, used as the candidate region-driving side.
-    pub probe: TableId,
-    /// The base table of the right side, considered as the candidate small build side.
-    pub build: TableId,
+    /// The base table of the left side of the join.
+    pub left: TableId,
+    /// The base table of the right side of the join.
+    pub right: TableId,
 }
 
-/// Returns the candidate joins of the analyzed `plan`: the `INNER` joins whose condition
-/// compares two sides that each resolve to a single physical base table, with two different
-/// tables on the two sides.
+/// Returns the candidate joins of the analyzed `plan`, i.e. of its `EXPLAIN`/`EXPLAIN ANALYZE`
+/// input: the `INNER`, `LEFT` and `RIGHT` joins whose condition compares two sides that each
+/// resolve to a single physical base table, with two different tables on the two sides.
 ///
 /// A join of one table with itself, e.g. under two aliases, can never satisfy `N * B < B`, so it
 /// is left out and its statistics are never fetched.
@@ -129,16 +129,19 @@ pub(crate) struct CandidateJoin {
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
-            && join.join_type == JoinType::Inner
+            && matches!(
+                join.join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Right
+            )
             && join.join_constraint != JoinConstraint::Using
             && has_join_equality(join)
-            && let (Some(probe), Some(build)) = (
+            && let (Some(left), Some(right)) = (
                 side_base_table_id(&join.left),
                 side_base_table_id(&join.right),
             )
-            && probe != build
+            && left != right
         {
-            candidates.push(CandidateJoin { probe, build });
+            candidates.push(CandidateJoin { left, right });
         }
 
         for input in plan.inputs() {
@@ -729,7 +732,7 @@ mod tests {
             "expected the equality in `on`, got: {on_shape}"
         );
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&on_shape)
         );
 
@@ -741,7 +744,7 @@ mod tests {
             "expected the join to carry its condition in `filter`, got: {filter_shape}"
         );
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&filter_shape)
         );
 
@@ -765,17 +768,47 @@ mod tests {
             .unwrap();
         assert!(candidate_joins(&cross).is_empty());
 
-        // Only `INNER` joins are candidates.
-        let left = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
-            .join_on(
-                table_scan("t2", 2, "t2"),
-                JoinType::Left,
-                vec![col("t1.number").eq(col("t2.number"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(candidate_joins(&left).is_empty());
+        // `LEFT` and `RIGHT` joins are candidates too: the rewrite materializes the side
+        // opposite to the one the join keeps, so both tables of the pair are priced.
+        for join_type in [JoinType::Left, JoinType::Right] {
+            let outer = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                .join_on(
+                    table_scan("t2", 2, "t2"),
+                    join_type,
+                    vec![col("t1.number").eq(col("t2.number"))],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(
+                vec![CandidateJoin { left: 1, right: 2 }],
+                candidate_joins(&outer),
+                "case: {join_type:?}"
+            );
+        }
+
+        // The joins a broadcast cannot serve are no candidates either.
+        for join_type in [
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ] {
+            let unsupported = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                .join_on(
+                    table_scan("t2", 2, "t2"),
+                    join_type,
+                    vec![col("t1.number").eq(col("t2.number"))],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(
+                candidate_joins(&unsupported).is_empty(),
+                "case: {join_type:?}"
+            );
+        }
 
         // The join of two joins is no candidate itself (its sides are not base tables), while the
         // candidates of its inputs are collected: the rewrite applies at every join node.
@@ -793,8 +826,8 @@ mod tests {
         );
         assert_eq!(
             vec![
-                CandidateJoin { probe: 1, build: 2 },
-                CandidateJoin { probe: 3, build: 4 }
+                CandidateJoin { left: 1, right: 2 },
+                CandidateJoin { left: 3, right: 4 }
             ],
             candidate_joins(&nested)
         );
@@ -819,7 +852,7 @@ mod tests {
         );
 
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&analyzed)
         );
     }
@@ -877,7 +910,7 @@ mod tests {
 
         for (name, on, expected) in cases {
             let expected = if expected {
-                vec![CandidateJoin { probe: 1, build: 2 }]
+                vec![CandidateJoin { left: 1, right: 2 }]
             } else {
                 Vec::new()
             };
@@ -921,12 +954,12 @@ mod tests {
             (
                 "aliased different tables",
                 aliased_tables,
-                vec![CandidateJoin { probe: 7, build: 8 }],
+                vec![CandidateJoin { left: 7, right: 8 }],
             ),
             (
                 "self-join next to a legitimate join",
                 mixed,
-                vec![CandidateJoin { probe: 1, build: 2 }],
+                vec![CandidateJoin { left: 1, right: 2 }],
             ),
         ];
 

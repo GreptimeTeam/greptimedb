@@ -523,16 +523,6 @@ impl MergeScanLogicalPlan {
     }
 }
 
-/// Whether the pinned Substrait producer encodes `plan`, i.e. whether a remote stage can run it.
-///
-/// A broadcast merge stage encodes its remote join only after the build side is materialized, so
-/// a plan the producer rejects would fail the query there. A caller that can keep another plan
-/// (the materialized broadcast join rewrite) checks the same encoding first, and stops at the
-/// conversion the producer rejects on: the bytes themselves are only needed when the stage ships.
-pub(crate) fn encodes_remote_plan(plan: &LogicalPlan) -> bool {
-    DefaultSerializer::encoder().check_encodable(plan).is_ok()
-}
-
 /// Upper bound on the encoded payload of one broadcast build side.
 ///
 /// A region request carries the whole encoded remote join in one gRPC message, and the default
@@ -853,12 +843,14 @@ impl MergeScanExec {
             // the query's read slots or send a probe request. Binding replaces the data
             // slot payload only, so the plan shape stays the one that was analyzed.
             //
-            // Probe-region pruning can leave the stage without a region. The template is an
-            // inner join over the probe fragment, so an empty probe side joins no row whatever
-            // the build side holds: evaluating and encoding it would be work no region can use,
-            // and could surface an error the empty result never raises. The stage keeps its
-            // single empty partition (see `output_partition_count`), so ending here is the
-            // empty result, not a truncated one.
+            // Probe-region pruning can leave the stage without a region. The template keeps the
+            // probe side, and its build side is the data slot: an inner join joins no row
+            // whatever the build side holds, and an outer join preserves the probe side, so an
+            // empty probe side yields no row either way. Evaluating and encoding the build side
+            // would then be work no region can use, and could surface an error the empty result
+            // never raises. The stage keeps its single empty partition (see
+            // `output_partition_count`), so ending here is the empty result, not a truncated
+            // one.
             let (plan, prepared_plan) = match &broadcast {
                 Some(_) if regions.is_empty() => return,
                 Some(broadcast) => {
@@ -2168,7 +2160,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(
-            !encodes_remote_plan(&remote_plan),
+            MergeScanExec::encode_plan(&remote_plan).is_err(),
             "the fixture must be a remote join the producer rejects"
         );
 
