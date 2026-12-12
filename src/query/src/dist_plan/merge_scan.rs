@@ -63,6 +63,7 @@ use session::context::{
 };
 use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
 use store_api::storage::RegionId;
+use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::table_name::TableName;
 use tokio::sync::OnceCell;
 use tokio::time;
@@ -527,10 +528,9 @@ impl MergeScanLogicalPlan {
 ///
 /// A broadcast merge stage encodes its remote join only after the build side is materialized, so
 /// a plan the producer rejects would fail the query there. A caller that can keep another plan
-/// (the materialized broadcast join rewrite) checks the same encoding first, and stops at the
-/// conversion the producer rejects on: the bytes themselves are only needed when the stage ships.
+/// (the materialized broadcast join rewrite) checks the same encoding first.
 pub(crate) fn encodes_remote_plan(plan: &LogicalPlan) -> bool {
-    DefaultSerializer::encoder().check_encodable(plan).is_ok()
+    MergeScanExec::encode_plan(plan).is_ok()
 }
 
 /// Upper bound on the encoded payload of one broadcast build side.
@@ -792,8 +792,8 @@ impl MergeScanExec {
 
     /// Encodes the remote join once per stage; every region request reuses the bytes.
     pub(crate) fn encode_plan(plan: &LogicalPlan) -> Result<Bytes> {
-        DefaultSerializer::encoder()
-            .encode(plan)
+        DFLogicalSubstraitConvertor
+            .encode(plan, DefaultSerializer)
             .map_err(|error| DataFusionError::External(Box::new(error)))
     }
 
