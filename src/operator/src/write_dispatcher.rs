@@ -1155,7 +1155,11 @@ fn split_request(request: RegionRequest) -> Vec<RegionRequest> {
         .collect()
 }
 
-fn write_region_id(request: &RegionRequest) -> Result<RegionId> {
+/// Returns the region targeted by a single-region write request.
+///
+/// An absent body, an empty entry list, a multi-entry request, or a non-write
+/// body has no unambiguous write target and returns an error.
+pub(crate) fn write_region_id(request: &RegionRequest) -> Result<RegionId> {
     let region_id = match &request.body {
         Some(Body::Inserts(inserts)) => match inserts.requests.as_slice() {
             [request] => Some(request.region_id),
