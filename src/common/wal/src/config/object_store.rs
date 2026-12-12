@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt;
 use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
@@ -22,6 +23,9 @@ use serde::{Deserialize, Serialize};
 /// The directory remains stable across process restarts. This is distinct from
 /// both the heartbeat node epoch and the store epoch carried in object headers.
 pub const FIXED_DIRECTORY_GENERATION: u64 = 0;
+
+/// The shortest flush interval the object store WAL runs with.
+pub const MIN_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Plugin marker allowing metasrv and its datanodes to use object-store WAL.
 ///
@@ -73,7 +77,7 @@ pub struct ObjectStoreWalConfig {
     /// [`node_prefix`](Self::node_prefix).
     pub prefix: String,
     /// Interval of flushing buffered entries to the object store, at least
-    /// 10ms, defaults to 100ms.
+    /// [`MIN_FLUSH_INTERVAL`], defaults to 100ms.
     #[serde(with = "humantime_serde")]
     pub flush_interval: Duration,
     /// The max size of a single batch object, defaults to 8MiB.
@@ -114,9 +118,58 @@ impl Default for ObjectStoreWalConfig {
     }
 }
 
+/// A setting of [`ObjectStoreWalConfig`] the object store WAL cannot run with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidSetting {
+    /// The name of the setting in the configuration.
+    pub field: &'static str,
+    /// The value of the setting, as configured.
+    pub value: String,
+    /// Why the value is rejected.
+    pub reason: String,
+}
+
+impl fmt::Display for InvalidSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} = {:?}: {}", self.field, self.value, self.reason)
+    }
+}
+
 impl ObjectStoreWalConfig {
+    /// Validates the flush interval and the sizes and age that bound batches
+    /// and the unpersisted backlog. The prefix is validated by
+    /// [`validate_prefix`](Self::validate_prefix).
+    pub fn validate(&self) -> Result<(), InvalidSetting> {
+        let invalid = |field, value, reason: &str| {
+            Err(InvalidSetting {
+                field,
+                value,
+                reason: reason.to_string(),
+            })
+        };
+        if self.flush_interval < MIN_FLUSH_INTERVAL {
+            let value = format!("{:?}", self.flush_interval);
+            let reason = format!("must be at least {MIN_FLUSH_INTERVAL:?}");
+            return invalid("flush_interval", value, &reason);
+        }
+        if self.max_batch_bytes.as_bytes() == 0 {
+            let value = self.max_batch_bytes.to_string();
+            return invalid("max_batch_bytes", value, "must be greater than 0");
+        }
+        if self.max_unpersisted_bytes.as_bytes() == 0 {
+            let value = self.max_unpersisted_bytes.to_string();
+            return invalid("max_unpersisted_bytes", value, "must be greater than 0");
+        }
+        if self.max_unpersisted_age.is_zero() {
+            let value = format!("{:?}", self.max_unpersisted_age);
+            return invalid("max_unpersisted_age", value, "must be greater than 0");
+        }
+        Ok(())
+    }
+
     /// Validates the public root prefix without changing its stored identity.
-    /// Other WAL settings are irrelevant to metasrv and validated by the datanode.
+    /// Other WAL settings are irrelevant to metasrv; [`validate`](Self::validate)
+    /// checks the flush interval and the limits.
     pub fn validate_prefix(&self) -> Result<(), &'static str> {
         let prefix = self.prefix.trim();
         if prefix.is_empty() {
@@ -176,6 +229,56 @@ mod tests {
             };
             assert_eq!(Ok(()), config.validate_prefix());
             assert_eq!(prefix, config.prefix);
+        }
+    }
+
+    #[test]
+    fn test_validate() {
+        assert_eq!(Ok(()), ObjectStoreWalConfig::default().validate());
+        let config = ObjectStoreWalConfig {
+            flush_interval: MIN_FLUSH_INTERVAL,
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), config.validate());
+        // The prefix is left to `validate_prefix`.
+        let config = ObjectStoreWalConfig {
+            prefix: "/absolute".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), config.validate());
+
+        let cases = [
+            (
+                ObjectStoreWalConfig {
+                    flush_interval: Duration::from_millis(9),
+                    ..Default::default()
+                },
+                "flush_interval",
+            ),
+            (
+                ObjectStoreWalConfig {
+                    max_batch_bytes: ReadableSize(0),
+                    ..Default::default()
+                },
+                "max_batch_bytes",
+            ),
+            (
+                ObjectStoreWalConfig {
+                    max_unpersisted_bytes: ReadableSize(0),
+                    ..Default::default()
+                },
+                "max_unpersisted_bytes",
+            ),
+            (
+                ObjectStoreWalConfig {
+                    max_unpersisted_age: Duration::ZERO,
+                    ..Default::default()
+                },
+                "max_unpersisted_age",
+            ),
+        ];
+        for (config, field) in cases {
+            assert_eq!(field, config.validate().unwrap_err().field);
         }
     }
 
