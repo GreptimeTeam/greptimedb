@@ -97,7 +97,7 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual([c["id"] for c in plan["cells"]], ["1-8-R", "1-8-D"])
                 cells = {c["id"]: c for c in plan["cells"]}
                 self.assertEqual(cells["1-8-D"]["env"], {"RUST_BACKTRACE": "1", "RUST_LOG": "info"})
-                self.assertEqual(cells["1-8-D"]["wal"]["FLUSH_INTERVAL"], "10ms")
+                self.assertEqual(cells["1-8-D"]["wal"]["FLUSH_INTERVAL"], "100ms")
                 self.assertNotIn("FLUSH_INTERVAL", cells["1-8-R"]["wal"])
                 self.assertTrue(all(c["restart"] for c in plan["cells"]))
 
@@ -134,7 +134,7 @@ class PlanTest(unittest.TestCase):
             "recovery-1-8-D", "recovery-1-8-E", "crashe-1-8-E", "pin-1-8-D", "idle-1-8-D"])
         self.assertEqual([c["rows"] for c in plan["corpora"]], [4_000_000, 2_000_000])
         cells = {c["id"]: c for c in plan["cells"]}
-        self.assertEqual(cells["recovery-1-8-D"]["wal"]["FLUSH_INTERVAL"], "10ms")
+        self.assertEqual(cells["recovery-1-8-D"]["wal"]["FLUSH_INTERVAL"], "100ms")
         self.assertEqual((cells["crashe-1-8-E"]["cycles"], cells["crashe-1-8-E"]["kill_after"]), (3, [5, 9]))
         self.assertTrue(cells["pin-1-8-D"]["pin"])
         self.assertNotIn("FLUSH_INTERVAL", cells["pin-1-8-D"]["wal"])
@@ -196,7 +196,7 @@ class PlanTest(unittest.TestCase):
                        [{"name": "a", "mode": "soak"}], [{"name": "a", "idle_seconds": 601}],
                        [{"name": "a", "configs": "D", "min_objects": 6000}],
                        [{"name": "a", "configs": "D", "restart": True, "min_objects": -1}],
-                       [{"name": "a", "configs": "D", "partitions": 65}], [{"name": "a", "configs": "D", "partitions": 0}],
+                       [{"name": "a", "configs": "D", "partitions": 501}], [{"name": "a", "configs": "D", "partitions": 0}],
                        [{"name": "a", "mode": "crash", "configs": "D", "partitions": 8}],
                        [{"name": "a", "mode": "drop", "configs": "R"}],
                        [{"name": "a", "mode": "drop", "configs": "D", "write_seconds": 0}],
@@ -970,7 +970,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertIsInstance(recorded["restart_seconds"], float)
             config = (cell / "config.env").read_text().splitlines()
             self.assertIn("GREPTIMEDB_STANDALONE__STORAGE__DATA_HOME=/oswal_home", config)
-            self.assertIn("GREPTIMEDB_STANDALONE__WAL__FLUSH_INTERVAL=10ms", config)
+            self.assertIn("GREPTIMEDB_STANDALONE__WAL__FLUSH_INTERVAL=100ms", config)
             self.assertIn(f"type=bind,src={root}/wal/1-8-D-home,dst=/oswal_home", log)
             for name in ("metrics.prom", "metrics-restart.prom", "server.log", "server-restart.log"):
                 self.assertTrue((cell / name).exists(), name)

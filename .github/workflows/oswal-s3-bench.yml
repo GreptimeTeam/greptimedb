@@ -31,7 +31,7 @@ on:
         type: string
         default: ''
       restart:
-        description: 'After each load, SIGKILL the server, restart it on the same prefix and data home, and time recovery; object store cells flush every 10ms'
+        description: 'After each load, SIGKILL the server, restart it on the same prefix and data home, and time recovery; object store cells flush every 100ms'
         type: boolean
         default: false
       groups:

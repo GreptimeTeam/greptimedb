@@ -107,7 +107,7 @@ generate() {
 # the loaded server into metrics.prom, a restarted one into metrics-restart.prom.
 scrape_metrics() {
     curl --noproxy '*' -fsS --max-time 30 http://127.0.0.1:4000/metrics > "$dir/metrics.all" || { rm -f "$dir/metrics.all"; return 1; }
-    grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|opendal_operation_(duration_seconds_count|errors_total))' \
+    grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
         "$dir/metrics.all" > "$dir/metrics$phase.prom" || true
     rm -f "$dir/metrics.all"
     case "$phase" in "") metrics_scraped=true ;; -restart) restart_scraped=true ;; esac

@@ -44,8 +44,8 @@ WAL_CONFIGS = {
     "E": {"PROVIDER": "experimental_object_store", "ACK_MODE": "enqueued"},
 }
 BASELINES = ("R", "R0")
-# Restart cells seal ten times as often as the default so recovery has thousands of objects.
-RESTART_FLUSH_INTERVAL = "10ms"
+# Restart cells seal at the default interval; no run may flush faster than 100ms.
+RESTART_FLUSH_INTERVAL = "100ms"
 # The loader's CREATE TABLE for the agent observability workload at the pinned runtime image.
 AGENT_TABLE = """CREATE TABLE `agent_observations` (
   `event_time` TIMESTAMP(3) NOT NULL,
@@ -228,8 +228,8 @@ def group_cells(group: dict, smoke: bool, labels: list) -> list:
     idle = int(group.get("idle_seconds", 0))
     common = {"group": name, "mode": mode, "restart": restart, "idle_seconds": idle}
     partitions = int(group.get("partitions", 1))
-    if partitions != 1 and (mode != "load" or not 2 <= partitions <= 64):
-        raise ValueError(f"group {name!r}: partitions must be in 2..64 and needs mode load")
+    if partitions != 1 and (mode != "load" or not 2 <= partitions <= 500):
+        raise ValueError(f"group {name!r}: partitions must be in 2..500 and needs mode load")
     if mode == "load":
         if not 0 <= idle <= 600:
             raise ValueError(f"group {name!r}: idle_seconds must be in 0..600")
