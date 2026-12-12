@@ -447,15 +447,14 @@ impl WriteCache {
         self.file_cache.remove(index_key).await
     }
 
-    /// Downloads a file in `remote_path` from the remote object store to the local cache
-    /// (specified by `index_key`).
+    /// Downloads a file into the write cache and reports whether it fit and was downloaded.
     pub(crate) async fn download(
         &self,
         index_key: IndexKey,
         remote_path: &str,
         remote_store: &ObjectStore,
         file_size: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.file_cache
             .download(index_key, remote_path, remote_store, file_size)
             .await
@@ -575,7 +574,7 @@ impl WriteCache {
         );
 
         let index_value = IndexValue {
-            file_size: bytes_written as _,
+            file_size: bytes_written,
         };
         // Register to file cache
         self.file_cache.put(index_key, index_value).await;
@@ -1122,48 +1121,59 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::fits(ReadableSize::mb(10), true)]
+    #[case::oversized(ReadableSize(32), false)]
+    #[case::disabled_capacity(ReadableSize(0), false)]
     #[tokio::test]
-    async fn test_upload_uses_wrapped_remote_store() {
+    async fn test_upload_uses_wrapped_remote_store(
+        #[case] capacity: ReadableSize,
+        #[case] retained: bool,
+    ) {
         let env = TestEnv::new().await;
-        let local_store = ObjectStore::new(Memory::default()).unwrap();
+        let dir = create_temp_dir("wrapped-upload-cache");
+        let local_store = new_fs_store(dir.path().to_str().unwrap());
         let original_store = ObjectStore::new(Memory::default()).unwrap();
         let target_store = ObjectStore::new(Memory::default()).unwrap();
         let wrapper = Arc::new(RedirectUploadStoreWrapper {
             target_store: target_store.clone(),
             last_op_type: Mutex::new(None),
         });
-        let write_cache = WriteCache::new(
-            local_store.clone(),
-            ReadableSize::mb(10),
-            None,
-            None,
-            false,
-            env.get_puffin_manager(),
-            env.get_intermediate_manager(),
-            None,
-        )
-        .await
-        .unwrap()
-        .with_upload_store_wrapper(Some(wrapper.clone()));
+        let write_cache = Arc::new(
+            WriteCache::new(
+                local_store.clone(),
+                capacity,
+                None,
+                None,
+                false,
+                env.get_puffin_manager(),
+                env.get_intermediate_manager(),
+                None,
+            )
+            .await
+            .unwrap()
+            .with_upload_store_wrapper(Some(wrapper.clone())),
+        );
 
         let region_id = RegionId::new(1024, 1);
         let file_id = FileId::random();
-        let key = IndexKey::new(region_id, file_id, FileType::Parquet);
-        let cache_path = write_cache.file_cache.cache_file_path(key);
-        let upload_path = "wrapped-upload.parquet";
+        let key = IndexKey::new(region_id, file_id, FileType::Series(0));
+        let artifact_dir = crate::sst::location::narthex_series_index_dir("region", file_id);
+        let upload_path = format!("{artifact_dir}part-0.series");
+        let staged_path = WriteCache::narthex_stage(&upload_path);
         let data = Bytes::from_static(b"wrapped upload data");
-        local_store.write(&cache_path, data.clone()).await.unwrap();
+        local_store.write(&staged_path, data.clone()).await.unwrap();
 
-        write_cache
-            .upload(
-                key,
-                upload_path,
-                &original_store,
-                UploadOptions {
-                    op_type: OperationType::Compact,
-                    write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
-                },
-            )
+        let mut upload = NarthexUpload::new(
+            &write_cache,
+            &original_store,
+            artifact_dir,
+            RegionFileId::new(region_id, file_id),
+            OperationType::Compact,
+            None,
+        );
+        upload
+            .upload_closed(&upload_path, FileType::Series(0))
             .await
             .unwrap();
 
@@ -1172,9 +1182,18 @@ mod tests {
             Some(OperationType::Compact)
         );
 
-        assert!(original_store.stat(upload_path).await.is_err());
+        assert!(!local_store.exists(&staged_path).await.unwrap());
+        assert_eq!(write_cache.file_cache.contains_key(&key), retained);
         assert_eq!(
-            target_store.read(upload_path).await.unwrap().to_vec(),
+            local_store
+                .exists(&write_cache.file_cache.cache_file_path(key))
+                .await
+                .unwrap(),
+            retained
+        );
+        assert!(original_store.stat(&upload_path).await.is_err());
+        assert_eq!(
+            target_store.read(&upload_path).await.unwrap().to_vec(),
             data.to_vec()
         );
     }
