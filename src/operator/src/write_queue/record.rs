@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use api::v1::SemanticType;
 use api::v1::region::RegionRequest;
+use api::v1::region::region_request::Body;
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
 use datatypes::schema::ColumnSchema;
@@ -26,7 +27,9 @@ use store_api::storage::{ColumnId, RegionId};
 use table::metadata::TableIdent;
 
 use crate::write_queue::ledger::ChargeGuard;
-use crate::write_request::{WriteAttribution, WriteRequestTargetError, write_request_target};
+use crate::write_request::{
+    WriteAttribution, WriteRequestTargetError, write_request_target, write_row_count,
+};
 
 /// Identifies one queued record for the lifetime of the admission that
 /// assigned it and that admission's clones.
@@ -532,6 +535,13 @@ pub(crate) enum RecordInitError {
     NotSingleRegionRequest,
     /// The request targets a different region than [`RecordInit::region_id`].
     RegionMismatch,
+    /// A tracked insert or delete request carries a different number of rows
+    /// than [`RecordInit::attribution`] covers.
+    ///
+    /// `expected` is the row count the request carries and `actual` is the row
+    /// count the attribution covers. Bulk inserts are exempt: their rows live
+    /// in the Arrow IPC payload and [`write_row_count`] does not count them.
+    AttributionRowCountMismatch { expected: usize, actual: usize },
 }
 
 /// A record cannot transfer its request allocation to a retained-request
@@ -568,9 +578,11 @@ impl Record {
     /// [`RecordInitError::UnsupportedRequest`],
     /// [`RecordInitError::NotSingleRegionRequest`] or
     /// [`RecordInitError::RegionMismatch`] when the request does not belong to
-    /// the record, and [`RecordInitError::DeadlineOverflow`] when
-    /// `now + retry_budget` is not representable. No path creates a record;
-    /// the consumed inputs, including any shared guards, are dropped.
+    /// the record, [`RecordInitError::AttributionRowCountMismatch`] when a
+    /// tracked insert or delete attribution does not cover the request's rows,
+    /// and [`RecordInitError::DeadlineOverflow`] when `now + retry_budget` is
+    /// not representable. No path creates a record; the consumed inputs,
+    /// including any shared guards, are dropped.
     pub(crate) fn new(init: RecordInit) -> Result<Self, RecordInitError> {
         let RecordInit {
             region_id,
@@ -595,6 +607,20 @@ impl Record {
         })?;
         if target.region_id != region_id {
             return Err(RecordInitError::RegionMismatch);
+        }
+        // Every tracked row of an insert or delete belongs to the acknowledged
+        // row count, so the attribution must cover exactly the request's rows.
+        // Bulk inserts count rows in their Arrow payload, which
+        // `write_row_count` does not read, and untracked requests have no
+        // owner to acknowledge.
+        if attribution.is_tracked()
+            && matches!(&request.body, Some(Body::Inserts(_) | Body::Deletes(_)))
+        {
+            let expected = write_row_count(&request);
+            let actual = attribution.row_count();
+            if actual != expected {
+                return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
+            }
         }
         let deadline = Instant::now()
             .checked_add(retry_budget)
@@ -794,9 +820,14 @@ impl Record {
 pub(crate) mod tests {
     use api::v1::region::region_request::Body;
     use api::v1::region::{
-        BulkInsertRequest, FlushRequest, InsertRequest, InsertRequests, bulk_insert_request,
+        BulkInsertRequest, DeleteRequest, DeleteRequests, FlushRequest, InsertRequest,
+        InsertRequests, bulk_insert_request,
     };
-    use api::v1::{ArrowIpc, PartitionExprVersion};
+    use api::v1::value::ValueData;
+    use api::v1::{
+        ArrowIpc, ColumnDataType, ColumnSchema as ApiColumnSchema, PartitionExprVersion,
+        Row as ApiRow, Rows as ApiRows, Value as ApiValue,
+    };
     use bytes::Bytes;
 
     use super::*;
@@ -872,6 +903,73 @@ pub(crate) mod tests {
             panic!("fixture built an arrow ipc body");
         };
         &ipc.payload
+    }
+
+    fn build_rows(values: &[i32]) -> ApiRows {
+        ApiRows {
+            schema: vec![ApiColumnSchema {
+                column_name: "value".to_string(),
+                datatype: ColumnDataType::Int32 as i32,
+                ..Default::default()
+            }],
+            rows: values
+                .iter()
+                .map(|value| ApiRow {
+                    values: vec![ApiValue {
+                        value_data: Some(ValueData::I32Value(*value)),
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    fn insert_request_with_rows_at_version(
+        region_ids: &[RegionId],
+        row_counts: &[usize],
+        version: Option<u64>,
+    ) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::Inserts(InsertRequests {
+                requests: region_ids
+                    .iter()
+                    .zip(row_counts)
+                    .map(|(region_id, count)| InsertRequest {
+                        region_id: region_id.as_u64(),
+                        rows: Some(build_rows(&vec![0; *count])),
+                        partition_expr_version: version.map(|value| PartitionExprVersion { value }),
+                        skip_wal: false,
+                    })
+                    .collect(),
+            })),
+        }
+    }
+
+    fn insert_request_with_rows(region_ids: &[RegionId], row_counts: &[usize]) -> RegionRequest {
+        insert_request_with_rows_at_version(
+            region_ids,
+            row_counts,
+            Some(TEST_PARTITION_EXPR_VERSION),
+        )
+    }
+
+    fn delete_request_with_rows(region_id: RegionId, rows: usize) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::Deletes(DeleteRequests {
+                requests: vec![DeleteRequest {
+                    region_id: region_id.as_u64(),
+                    rows: Some(build_rows(&vec![0; rows])),
+                    partition_expr_version: Some(PartitionExprVersion {
+                        value: TEST_PARTITION_EXPR_VERSION,
+                    }),
+                }],
+            })),
+        }
+    }
+
+    fn tracked_attribution(rows: usize) -> WriteAttribution {
+        WriteAttribution::new(rows, Some(Arc::new(WriteProgress::default())))
     }
 
     fn shared_guard_vec(shared: &SharedCharge) -> Vec<SharedCharge> {
@@ -1176,6 +1274,155 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_record_new_accepts_matching_tracked_insert_row_count() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        init.attribution = tracked_attribution(3);
+
+        let record = Record::new(init).unwrap();
+
+        assert!(record.attribution().is_tracked());
+        assert_eq!(record.attribution().row_count(), 3);
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_insert_with_fewer_attribution_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        init.attribution = tracked_attribution(2);
+
+        // A tracked attribution that covers fewer rows than the request cannot
+        // acknowledge every written row.
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_insert_with_more_attribution_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        init.attribution = tracked_attribution(5);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_new_accepts_matching_tracked_delete_row_count() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = delete_request_with_rows(region_id, 3);
+        init.attribution = tracked_attribution(3);
+
+        let record = Record::new(init).unwrap();
+
+        assert!(record.attribution().is_tracked());
+        assert_eq!(record.attribution().row_count(), 3);
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_delete_row_count_mismatch() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = delete_request_with_rows(region_id, 3);
+        init.attribution = tracked_attribution(2);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_new_accepts_untracked_insert_with_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        // An untracked request carries no progress owner, so there is no
+        // acknowledgement to reconcile with its row count.
+        init.attribution = WriteAttribution::default();
+
+        let record = Record::new(init).unwrap();
+
+        assert!(!record.attribution().is_tracked());
+        assert_eq!(record.attribution().row_count(), 0);
+    }
+
+    #[test]
+    fn test_record_new_accepts_untracked_delete_with_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = delete_request_with_rows(region_id, 3);
+        init.attribution = WriteAttribution::default();
+
+        let record = Record::new(init).unwrap();
+
+        assert!(!record.attribution().is_tracked());
+    }
+
+    #[test]
+    fn test_record_new_accepts_tracked_bulk_insert() {
+        // Bulk insert rows live in the Arrow IPC payload, so a tracked bulk
+        // attribution counts payload rows while `write_row_count` returns zero.
+        // Applying the insert row-count rule would mis-reject it.
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let payload = Bytes::from_static(b"payload");
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = bulk_insert_request(region_id, &payload);
+        init.attribution = tracked_attribution(5);
+
+        let record = Record::new(init).unwrap();
+
+        assert!(record.attribution().is_tracked());
+        assert_eq!(record.attribution().row_count(), 5);
+    }
+
+    #[test]
+    fn test_record_new_row_count_mismatch_releases_shared_charges() {
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let shared = Arc::new(ledger.reserve(50).unwrap());
+        let mut init = record_init(
+            RecordCharge::Estimated {
+                exclusive_bytes: 10,
+                shared: shared_guard_vec(&shared),
+            },
+            Duration::from_secs(60),
+        );
+        init.request = insert_request_with_rows(&[RegionId::new(TEST_TABLE_ID, 1)], &[3]);
+        init.attribution = tracked_attribution(2);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 2,
+            }
+        );
+
+        // Rejection consumes the initializer, which drops its shared guard.
+        assert_eq!(ledger.retained_bytes(), 50);
+        drop(shared);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+    }
+
+    #[test]
     fn test_admission_window_restarts_the_deadline() {
         let budget = Duration::from_secs(5);
         let init = record_init(
@@ -1295,7 +1542,11 @@ pub(crate) mod tests {
             attribution,
             // A non-default routed version, as partitioned production routing
             // produces. The record preserves it with the request.
-            request: insert_request_at_version(&[region_id], Some(partition_expr_version)),
+            request: insert_request_with_rows_at_version(
+                &[region_id],
+                &[4],
+                Some(partition_expr_version),
+            ),
             plan_meta: plan_meta.clone(),
             replay_policy: replay_policy.clone(),
             retry_budget: Duration::from_secs(60),

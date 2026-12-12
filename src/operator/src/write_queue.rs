@@ -29,9 +29,9 @@
 //! depend on `write_dispatcher`; request facts shared by the queue and the
 //! dispatcher live in `write_request`. The completion and admission layers,
 //! added by a later change, will depend on `record` and `settlement`. The
-//! lower layers never depend on the layers above them. This foundation provides no queue store, replay runtime, worker,
-//! transport submission or frontend integration, and the queue is not
-//! operational yet.
+//! lower layers never depend on the layers above them. This foundation
+//! provides no queue store, replay runtime, worker, transport submission or
+//! frontend integration, and the queue is not operational yet.
 //!
 //! # Memory accounting
 //!
