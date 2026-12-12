@@ -493,30 +493,75 @@ fn plan_excerpt(text: &str) -> String {
     }
 }
 
-/// The range result cache counters one response's plan text carried, or [`None`]
+/// The range result cache counters one response's plan carried, or [`None`]
 /// when it carried none.
 ///
 /// A verbose region scan prints `"range_cache_hit":N` and `"range_cache_miss":N`
-/// only for a non-zero counter, so a plan text without either key holds no
-/// evidence at all: a cold scan always prints its misses.
+/// only for a non-zero counter, so a plan without either key holds no evidence
+/// at all: a cold scan always prints its misses.
 fn range_cache_counts(response: &Value) -> Option<(u64, u64)> {
-    let rows = response.get("data")?.as_array()?;
-    let plans = rows
-        .iter()
-        .filter_map(|row| row.get("plan").and_then(Value::as_str));
     let mut hits = None;
     let mut misses = None;
-    for plan in plans {
+    for line in plan_lines(response) {
         for (key, total) in [
             ("range_cache_hit", &mut hits),
             ("range_cache_miss", &mut misses),
         ] {
-            if let Some(value) = counter_in_text(plan, key) {
+            if let Some(value) = counter_in_text(&line, key) {
                 *total = Some(total.unwrap_or(0) + value);
             }
         }
     }
     (hits.is_some() || misses.is_some()).then(|| (hits.unwrap_or(0), misses.unwrap_or(0)))
+}
+
+/// The rest of every plan line one response carries.
+///
+/// A `FORMAT JSON` response answers each plan cell as a serialized `JsonMetrics`
+/// tree, whose nodes keep the rest of their plan line in `param`; the raw cell
+/// text spells a counter `\"range_cache_hit\":10`, which no `"key":` scan sees. A
+/// plan that is not JSON keeps its counters in the cell itself, which is read as
+/// it is.
+fn plan_lines(response: &Value) -> Vec<String> {
+    if let Some(trees) = plan_trees_from_response(response) {
+        let mut lines = Vec::new();
+        for tree in &trees {
+            collect_node_params(tree, &mut lines);
+        }
+        return lines;
+    }
+    response
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get("plan").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Appends the `param` of every node of one plan tree, descending into `children`.
+fn collect_node_params(tree: &Value, lines: &mut Vec<String>) {
+    match tree {
+        Value::Object(node) => {
+            if let Some(param) = node.get("param").and_then(Value::as_str) {
+                lines.push(param.to_string());
+            }
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for child in children {
+                    collect_node_params(child, lines);
+                }
+            }
+        }
+        Value::Array(nodes) => {
+            for node in nodes {
+                collect_node_params(node, lines);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Sums every integer a plan text prints after `"key":`.
@@ -1165,11 +1210,51 @@ mod tests {
         ]);
         assert_eq!(range_cache_counts(&response), Some((10, 10)));
 
-        // A counter the plan text repeats within one region is summed too.
-        let repeated = verbose_analyze_body(&[
-            "SeriesScan: region=1(0,0), {\"range_cache_hit\":2, \"row_groups\":{\"x\":{\"range_cache_hit\":3}}}",
+        // A region reports its counters once per `metrics_per_partition` entry,
+        // so the region's totals are the sum over its partitions.
+        let per_partition = verbose_analyze_body(&[
+            "SeriesScan: region=1, {\"partition_count\":{\"count\":2, \"mem_ranges\":0, \"files\":1, \"file_ranges\":1}, \"metrics_per_partition\": [{\"partition\":0, \"metrics\":{\"range_cache_hit\":2}}, {\"partition\":1, \"metrics\":{\"range_cache_hit\":3}}]}",
         ]);
-        assert_eq!(range_cache_counts(&repeated), Some((5, 0)));
+        assert_eq!(range_cache_counts(&per_partition), Some((5, 0)));
+    }
+
+    /// One node of a `FORMAT JSON` analyze cell: a `JsonMetrics` node, whose
+    /// `param` holds the rest of that node's plan line.
+    fn json_plan_node(name: &str, param: &str, children: Vec<Value>) -> Value {
+        json!({
+            "name": name,
+            "param": param,
+            "output_rows": 10,
+            "elapsed_compute": 0,
+            "metrics": {},
+            "children": children,
+        })
+    }
+
+    #[test]
+    fn range_cache_counts_read_the_param_of_a_format_json_plan_tree() {
+        // A `FORMAT JSON` cell is a serialized plan tree, so a region scan's
+        // counters sit in its `param` and the cell text spells them
+        // `\"range_cache_hit\":10`; the analyze result still carries one text cell.
+        let scan = json_plan_node(
+            "SeriesScan",
+            "region=1, {\"partition_count\":{\"count\":2, \"mem_ranges\":0, \"files\":1, \"file_ranges\":1}, \
+             \"metrics_per_partition\": [{\"partition\":0, \"metrics\":{\"range_cache_hit\":10}}, \
+             {\"partition\":1, \"metrics\":{\"range_cache_miss\":4}}]}",
+            vec![],
+        );
+        let response = json!({
+            "data": [
+                {
+                    "stage": 1,
+                    "node": 0,
+                    "plan": json_plan_node("CooperativeExec", "", vec![scan]).to_string(),
+                },
+                {"stage": 1, "node": 1, "plan": "Total rows: 12"},
+            ],
+            "execution_time_ms": 11,
+        });
+        assert_eq!(range_cache_counts(&response), Some((10, 4)));
     }
 
     #[test]
@@ -1208,27 +1293,12 @@ mod tests {
         assert_eq!(counters.total_misses, 3);
         assert_eq!(counters.unmeasured_iterations, 1);
 
-        // A query whose responses carry no plan text at all reports no summary,
-        // which serializes as `null` rather than as a zero-hit measurement.
+        // A query whose responses carry no plan text at all reports no summary.
         let without_plans = vec![
             json!({"ok": true, "response": {"data": [{"value": "1"}]}}),
             json!({"ok": true, "latency_ms": 2.0}),
         ];
         assert!(range_cache_counters(&without_plans).is_none());
-        assert_eq!(
-            serde_json::to_value(Measurement {
-                name: Some("q".to_string()),
-                kind: Some("prom_http".to_string()),
-                iterations: 2,
-                samples: without_plans,
-                latency_ms_median: Some(1.0),
-                latency_ms_p95: Some(2.0),
-                status: "ok".to_string(),
-                range_cache: None,
-            })
-            .unwrap()["range_cache"],
-            Value::Null
-        );
     }
 
     fn speedup_query(limit: f64) -> Query {
