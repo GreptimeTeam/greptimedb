@@ -565,13 +565,12 @@ impl CompactionContext {
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
         let edit = merge_output.into_region_edit();
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        let manifest_version = self
+        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        let version = self
             .manifest_ctx
-            .update_manifest_for_compaction(action_list)
+            .update_manifest_for_compaction(actions)
             .await?;
-
-        Ok((edit, manifest_version))
+        Ok((edit, version))
     }
 }
 

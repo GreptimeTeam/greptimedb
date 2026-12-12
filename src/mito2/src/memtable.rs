@@ -25,9 +25,12 @@ use bytes::Bytes;
 use common_time::Timestamp;
 use datatypes::arrow::datatypes::SchemaRef;
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::prelude::ConcreteDataType;
+use datatypes::value::Value;
 use mito_codec::key_values::KeyValue;
 pub use mito_codec::key_values::KeyValues;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
+use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
@@ -88,6 +91,184 @@ pub(crate) fn group_by_sequence<T>(
         }
     }
     groups
+}
+
+fn is_float_nan(value: &Value) -> bool {
+    match value {
+        Value::Float32(v) => v.is_nan(),
+        Value::Float64(v) => v.is_nan(),
+        _ => false,
+    }
+}
+
+fn is_float_zero(value: &Value) -> bool {
+    match value {
+        Value::Float32(v) => *v == 0.0,
+        Value::Float64(v) => *v == 0.0,
+        _ => false,
+    }
+}
+
+fn valid_bound_value(value: &Value, expected_type: &ConcreteDataType) -> bool {
+    !is_float_nan(value) && (value.is_null() || &value.data_type() == expected_type)
+}
+
+/// Compares two partition values without hitting `Value::Ord` panics on types
+/// such as `Decimal128` that only implement `PartialOrd`.
+///
+/// Multi-field intervals (`IntervalDayTime`, `IntervalMonthDayNano`) are
+/// intentionally excluded because their memcomparable bit-packed order, Rust
+/// tuple `Ord`, and Arrow duration comparison order do not agree.
+pub(crate) fn cmp_partition_values(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+
+    if is_float_nan(left) || is_float_nan(right) {
+        return None;
+    }
+
+    match (left, right) {
+        (Value::Null, Value::Null) => Some(Ordering::Equal),
+        (Value::Null, _) => Some(Ordering::Less),
+        (_, Value::Null) => Some(Ordering::Greater),
+        (Value::Boolean(l), Value::Boolean(r)) => Some(l.cmp(r)),
+        (Value::UInt8(l), Value::UInt8(r)) => Some(l.cmp(r)),
+        (Value::UInt16(l), Value::UInt16(r)) => Some(l.cmp(r)),
+        (Value::UInt32(l), Value::UInt32(r)) => Some(l.cmp(r)),
+        (Value::UInt64(l), Value::UInt64(r)) => Some(l.cmp(r)),
+        (Value::Int8(l), Value::Int8(r)) => Some(l.cmp(r)),
+        (Value::Int16(l), Value::Int16(r)) => Some(l.cmp(r)),
+        (Value::Int32(l), Value::Int32(r)) => Some(l.cmp(r)),
+        (Value::Int64(l), Value::Int64(r)) => Some(l.cmp(r)),
+        (Value::Float32(l), Value::Float32(r)) => Some(l.cmp(r)),
+        (Value::Float64(l), Value::Float64(r)) => Some(l.cmp(r)),
+        (Value::Decimal128(l), Value::Decimal128(r)) => l.partial_cmp(r),
+        (Value::String(l), Value::String(r)) => Some(l.cmp(r)),
+        (Value::Binary(l), Value::Binary(r)) => Some(l.cmp(r)),
+        (Value::Date(l), Value::Date(r)) => Some(l.cmp(r)),
+        (Value::Timestamp(l), Value::Timestamp(r)) if l.unit() == r.unit() => Some(l.cmp(r)),
+        (Value::Time(l), Value::Time(r)) if l.unit() == r.unit() => Some(l.cmp(r)),
+        (Value::Duration(l), Value::Duration(r)) if l.unit() == r.unit() => Some(l.cmp(r)),
+        (Value::IntervalYearMonth(l), Value::IntervalYearMonth(r)) => Some(l.cmp(r)),
+        _ => None,
+    }
+}
+
+/// Returns whether `expr` references `column_name`.
+pub(crate) fn partition_expr_references_column(expr: &PartitionExpr, column_name: &str) -> bool {
+    fn operand_refs(op: &Operand, column_name: &str) -> bool {
+        match op {
+            Operand::Column(col) => col == column_name,
+            Operand::IcebergHash(hash) => hash.column() == column_name,
+            Operand::Expr(sub) => partition_expr_references_column(sub, column_name),
+            Operand::Value(_) => false,
+        }
+    }
+    operand_refs(expr.lhs(), column_name) || operand_refs(expr.rhs(), column_name)
+}
+
+/// Returns whether every row within the inclusive column bounds satisfies `expr`.
+pub(crate) fn region_partition_holds(
+    expr: &PartitionExpr,
+    metadata: &RegionMetadata,
+    time_range: Option<(Timestamp, Timestamp)>,
+    first_dense_pk_bounds: Option<(&Value, &Value)>,
+) -> bool {
+    use std::cmp::Ordering;
+
+    match expr.op() {
+        RestrictedOp::And => {
+            let (Operand::Expr(lhs), Operand::Expr(rhs)) = (expr.lhs(), expr.rhs()) else {
+                return false;
+            };
+            region_partition_holds(lhs, metadata, time_range, first_dense_pk_bounds)
+                && region_partition_holds(rhs, metadata, time_range, first_dense_pk_bounds)
+        }
+        RestrictedOp::Or => {
+            let (Operand::Expr(lhs), Operand::Expr(rhs)) = (expr.lhs(), expr.rhs()) else {
+                return false;
+            };
+            region_partition_holds(lhs, metadata, time_range, first_dense_pk_bounds)
+                || region_partition_holds(rhs, metadata, time_range, first_dense_pk_bounds)
+        }
+        RestrictedOp::Eq
+        | RestrictedOp::NotEq
+        | RestrictedOp::Lt
+        | RestrictedOp::LtEq
+        | RestrictedOp::Gt
+        | RestrictedOp::GtEq => {
+            let (col_name, bound, op) = match (expr.lhs(), expr.rhs()) {
+                (Operand::Column(col), Operand::Value(val)) => {
+                    (col.as_str(), val, expr.op().clone())
+                }
+                (Operand::Value(val), Operand::Column(col)) => {
+                    let swapped = match expr.op() {
+                        RestrictedOp::Eq => RestrictedOp::Eq,
+                        RestrictedOp::NotEq => RestrictedOp::NotEq,
+                        RestrictedOp::Lt => RestrictedOp::Gt,
+                        RestrictedOp::LtEq => RestrictedOp::GtEq,
+                        RestrictedOp::Gt => RestrictedOp::Lt,
+                        RestrictedOp::GtEq => RestrictedOp::LtEq,
+                        RestrictedOp::And | RestrictedOp::Or => return false,
+                    };
+                    (col.as_str(), val, swapped)
+                }
+                _ => return false,
+            };
+            let Some(column) = metadata.column_by_name(col_name) else {
+                return false;
+            };
+            let col_type = &column.column_schema.data_type;
+            // Arrow evaluates float comparisons with IEEE 754 total_cmp (-0.0 < +0.0),
+            // whereas memcomparable encoding normalizes -0.0 to +0.0.
+            if !valid_bound_value(bound, col_type) || is_float_zero(bound) {
+                return false;
+            }
+
+            let time_bounds_values;
+            let (low, high) = if column.column_id == metadata.time_index_column().column_id {
+                let Some((min_ts, max_ts)) = time_range else {
+                    return false;
+                };
+                if min_ts > max_ts || min_ts.unit() != max_ts.unit() {
+                    return false;
+                }
+                time_bounds_values = (Value::Timestamp(min_ts), Value::Timestamp(max_ts));
+                (&time_bounds_values.0, &time_bounds_values.1)
+            } else if metadata.primary_key_encoding == PrimaryKeyEncoding::Dense
+                && metadata.primary_key.first() == Some(&column.column_id)
+            {
+                let Some((low, high)) = first_dense_pk_bounds else {
+                    return false;
+                };
+                (low, high)
+            } else {
+                return false;
+            };
+
+            if !valid_bound_value(low, col_type)
+                || !valid_bound_value(high, col_type)
+                || !cmp_partition_values(low, high).is_some_and(Ordering::is_le)
+            {
+                return false;
+            }
+            let (Some(cmp_low), Some(cmp_high)) = (
+                cmp_partition_values(low, bound),
+                cmp_partition_values(high, bound),
+            ) else {
+                return false;
+            };
+
+            match op {
+                RestrictedOp::Eq => cmp_low.is_eq() && cmp_high.is_eq(),
+                RestrictedOp::NotEq => cmp_high.is_lt() || cmp_low.is_gt(),
+                RestrictedOp::Lt => cmp_high.is_lt(),
+                RestrictedOp::LtEq => cmp_high.is_le(),
+                RestrictedOp::Gt => cmp_low.is_gt(),
+                RestrictedOp::GtEq => cmp_low.is_ge(),
+                RestrictedOp::And | RestrictedOp::Or => unreachable!(),
+            }
+        }
+    }
 }
 
 /// Id for memtables.
@@ -320,6 +501,15 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Turns a mutable memtable into an immutable memtable.
     fn freeze(&self) -> Result<()>;
 
+    /// Marks that a flush may have published this memtable's encoded SSTs.
+    ///
+    /// The mark is shared by references to this memtable and lasts for its lifetime.
+    fn mark_possibly_flushed(&self);
+
+    /// Returns whether a previous flush may have published this memtable.
+    /// New and forked memtables start unmarked.
+    fn is_possibly_flushed(&self) -> bool;
+
     /// Returns the [MemtableStats] info of Memtable.
     fn stats(&self) -> MemtableStats;
 
@@ -406,14 +596,19 @@ impl AllocTracker {
     /// The region MUST ensure that it calls this method inside the region writer's write lock.
     pub(crate) fn done_allocating(&self) {
         let _release = self.release.lock().unwrap();
-        if let Some(write_buffer_manager) = &self.write_buffer_manager
-            && self
-                .is_done_allocating
-                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+        if self
+            .is_done_allocating
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && let Some(write_buffer_manager) = &self.write_buffer_manager
         {
             write_buffer_manager.schedule_free_mem(self.bytes_allocated.load(Ordering::Relaxed));
         }
+    }
+
+    /// Returns whether this tracker has finished allocating mutable memtable memory.
+    pub(crate) fn is_done_allocating(&self) -> bool {
+        self.is_done_allocating.load(Ordering::Acquire)
     }
 
     /// Charges `bytes` to this tracker until the returned charge drops.
@@ -427,7 +622,7 @@ impl AllocTracker {
         if let Some(write_buffer_manager) = &self.write_buffer_manager {
             write_buffer_manager.reserve_mem(bytes);
             // Frozen memory no longer counts as mutable memory.
-            if self.is_done_allocating.load(Ordering::Relaxed) {
+            if self.is_done_allocating.load(Ordering::Acquire) {
                 write_buffer_manager.schedule_free_mem(bytes);
             }
         }
@@ -443,7 +638,7 @@ impl AllocTracker {
         WRITE_BUFFER_BYTES.sub(bytes as i64);
         if let Some(write_buffer_manager) = &self.write_buffer_manager {
             // Freezing already removed the frozen bytes from the mutable memory.
-            if !self.is_done_allocating.load(Ordering::Relaxed) {
+            if !self.is_done_allocating.load(Ordering::Acquire) {
                 write_buffer_manager.schedule_free_mem(bytes);
             }
             write_buffer_manager.release_mem(bytes);
@@ -463,7 +658,7 @@ impl AllocTracker {
 
 impl Drop for AllocTracker {
     fn drop(&mut self) {
-        if !self.is_done_allocating.load(Ordering::Relaxed) {
+        if !self.is_done_allocating.load(Ordering::Acquire) {
             self.done_allocating();
         }
 
@@ -866,6 +1061,12 @@ pub struct MemtableRange {
     /// Inclusive time range of every row the range can yield, set only when
     /// the range reads content captured when it was built.
     captured_time_range: Option<(Timestamp, Timestamp)>,
+    /// Whether `stats.num_rows()` equals an immutable, deduplicated row set
+    /// captured when this range was built (before query or partition predicates).
+    has_fixed_rows: bool,
+    /// Whether range bounds prove `region_partition_expr` retains every row in
+    /// the captured range.
+    matches_region_partition: bool,
 }
 
 impl MemtableRange {
@@ -875,6 +1076,8 @@ impl MemtableRange {
             context,
             stats,
             captured_time_range: None,
+            has_fixed_rows: false,
+            matches_region_partition: false,
         }
     }
 
@@ -887,6 +1090,20 @@ impl MemtableRange {
         self
     }
 
+    /// Marks whether `stats.num_rows()` describes a fixed captured row set.
+    #[must_use]
+    pub(crate) fn with_has_fixed_rows(mut self, has_fixed_rows: bool) -> Self {
+        self.has_fixed_rows = has_fixed_rows;
+        self
+    }
+
+    /// Marks whether range bounds prove `region_partition_expr` retains all rows.
+    #[must_use]
+    pub(crate) fn with_matches_region_partition(mut self, matches: bool) -> Self {
+        self.matches_region_partition = matches;
+        self
+    }
+
     /// Returns the statistics for this range.
     pub fn stats(&self) -> &MemtableStats {
         &self.stats
@@ -896,6 +1113,16 @@ impl MemtableRange {
     /// reads only content captured when it was built.
     pub(crate) fn captured_time_range(&self) -> Option<(Timestamp, Timestamp)> {
         self.captured_time_range
+    }
+
+    /// Returns whether this range reads a fixed row set captured at build time.
+    pub(crate) fn has_fixed_rows(&self) -> bool {
+        self.has_fixed_rows
+    }
+
+    /// Returns whether range bounds prove `region_partition_expr` retains all rows.
+    pub(crate) fn matches_region_partition(&self) -> bool {
+        self.matches_region_partition
     }
 
     /// Returns the id of the memtable to read.
@@ -993,8 +1220,51 @@ mod tests {
 
     use super::*;
     use crate::flush::{WriteBufferManager, WriteBufferManagerImpl};
-    use crate::memtable::bulk::BulkMemtableConfig;
+    use crate::memtable::bulk::{BulkMemtable, BulkMemtableConfig};
+    use crate::memtable::simple_bulk_memtable::SimpleBulkMemtable;
+    use crate::memtable::time_series::TimeSeriesMemtable;
+    use crate::test_util::memtable_util::{EmptyMemtable, metadata_for_test};
     use crate::test_util::sst_util::sst_region_metadata;
+
+    #[test]
+    fn test_possibly_flushed_state_is_shared_by_clones() {
+        let metadata = metadata_for_test();
+        let memtables: [MemtableRef; 4] = [
+            Arc::new(BulkMemtable::new(
+                0,
+                BulkMemtableConfig::default(),
+                metadata.clone(),
+                None,
+                None,
+                false,
+                MergeMode::LastRow,
+            )),
+            Arc::new(TimeSeriesMemtable::new(
+                metadata.clone(),
+                0,
+                None,
+                false,
+                MergeMode::LastRow,
+            )),
+            Arc::new(SimpleBulkMemtable::new(
+                0,
+                metadata.clone(),
+                None,
+                false,
+                MergeMode::LastRow,
+            )),
+            Arc::new(EmptyMemtable::new(0)),
+        ];
+        for memtable in memtables {
+            let snapshot = memtable.clone();
+            memtable.freeze().unwrap();
+
+            assert!(!snapshot.is_possibly_flushed());
+            memtable.mark_possibly_flushed();
+            assert!(snapshot.is_possibly_flushed());
+            assert!(!memtable.fork(1, &metadata).is_possibly_flushed());
+        }
+    }
 
     #[test]
     fn test_alloc_tracker_without_manager() {
@@ -1210,5 +1480,46 @@ mod tests {
         options.sst_format = Some(FormatType::Flat);
         ensure_json2_uses_flat_format(&metadata, &options)?;
         Ok(())
+    }
+
+    #[test]
+    fn test_cmp_partition_values_rejects_multi_field_intervals_and_nan() {
+        use common_time::interval::{IntervalDayTime, IntervalMonthDayNano, IntervalYearMonth};
+        use datatypes::value::OrderedFloat;
+
+        // Single-field IntervalYearMonth stays comparable.
+        assert_eq!(
+            cmp_partition_values(
+                &Value::IntervalYearMonth(IntervalYearMonth::new(1)),
+                &Value::IntervalYearMonth(IntervalYearMonth::new(2)),
+            ),
+            Some(std::cmp::Ordering::Less),
+        );
+
+        // Multi-field intervals must return None so bounds checks fall back to Absent.
+        assert_eq!(
+            cmp_partition_values(
+                &Value::IntervalDayTime(IntervalDayTime::new(0, 1)),
+                &Value::IntervalDayTime(IntervalDayTime::new(1, 0)),
+            ),
+            None,
+        );
+        assert_eq!(
+            cmp_partition_values(
+                &Value::IntervalMonthDayNano(IntervalMonthDayNano::new(0, 0, 1)),
+                &Value::IntervalMonthDayNano(IntervalMonthDayNano::new(1, 0, 0)),
+            ),
+            None,
+        );
+
+        // NaN must return None even when paired with Value::Null.
+        assert_eq!(
+            cmp_partition_values(&Value::Null, &Value::Float64(OrderedFloat(f64::NAN))),
+            None,
+        );
+        assert_eq!(
+            cmp_partition_values(&Value::Float32(OrderedFloat(f32::NAN)), &Value::Null),
+            None,
+        );
     }
 }

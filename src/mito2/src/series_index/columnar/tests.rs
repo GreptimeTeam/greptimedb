@@ -38,9 +38,7 @@ use super::{Catalog, ColumnarSeriesFormat};
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::file::{
-    FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta, WindowSequence,
-};
+use crate::sst::file::{FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta};
 use crate::test_util::new_noop_file_purger;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 
@@ -52,11 +50,6 @@ fn metadata() -> RegionMetadataRef {
 fn store() -> ObjectStore {
     ObjectStore::new(object_store::services::Memory::default()).unwrap()
 }
-const WINDOW: WindowSequence = WindowSequence {
-    start: 0,
-    end: 100,
-    max_sequence: 2,
-};
 
 fn entry() -> FileMeta {
     FileMeta {
@@ -81,7 +74,7 @@ impl ColumnarSeriesFormat {
         store: ObjectStore,
         file: &FileMeta,
     ) -> crate::error::Result<Box<dyn FormatWriter<Output = (u64, NarthexSeriesIndexMeta)>>> {
-        Ok(self.narthex_writer(metadata, store, file.file_id, &region_dir(), WINDOW)?)
+        Ok(self.narthex_writer(metadata, store, file.file_id, &region_dir())?)
     }
 
     async fn reader(

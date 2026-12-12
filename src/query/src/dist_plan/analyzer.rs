@@ -748,7 +748,7 @@ impl PlanRewriter {
                 .downcast_ref::<DfTableProviderAdapter>()
         {
             let table = provider.table();
-            if table.table_type() == TableType::Base {
+            if table.table_type() == TableType::Base && !table.requires_frontend_scan() {
                 let info = table.table_info();
                 let partition_key_indices = info.meta.partition_key_indices.clone();
                 let schema = info.meta.schema.clone();

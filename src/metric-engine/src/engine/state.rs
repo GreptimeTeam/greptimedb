@@ -27,7 +27,7 @@ use store_api::storage::RegionId;
 use crate::engine::options::PhysicalRegionOptions;
 use crate::engine::region_metadata::LogicalColumns;
 use crate::error::{PhysicalRegionNotFoundSnafu, Result};
-use crate::metrics::LOGICAL_REGION_COUNT;
+use crate::metrics::{LOGICAL_REGION_COUNT, PHYSICAL_REGION_COUNT};
 use crate::utils::to_data_region_id;
 
 pub struct PhysicalRegionState {
@@ -122,9 +122,11 @@ impl PhysicalRegionState {
 /// Internal states of metric engine
 #[derive(Default)]
 pub(crate) struct MetricEngineState {
-    /// Physical regions states.
+    /// States of the opened physical regions, counted by [`PHYSICAL_REGION_COUNT`] as they are
+    /// added and removed.
     physical_regions: HashMap<RegionId, PhysicalRegionState>,
-    /// Mapping from logical region id to physical region id.
+    /// Mapping from opened logical region id to physical region id, counted by
+    /// [`LOGICAL_REGION_COUNT`] as they are added and removed.
     logical_regions: HashMap<RegionId, RegionId>,
     /// Cache for the column metadata of logical regions.
     /// The column order is the same with the order in the metadata, which is
@@ -142,7 +144,7 @@ impl MetricEngineState {
         time_index_unit: TimeUnit,
     ) {
         let physical_region_id = to_data_region_id(physical_region_id);
-        self.physical_regions.insert(
+        let previous = self.physical_regions.insert(
             physical_region_id,
             PhysicalRegionState::new(
                 physical_columns,
@@ -151,6 +153,9 @@ impl MetricEngineState {
                 time_index_unit,
             ),
         );
+        if previous.is_none() {
+            PHYSICAL_REGION_COUNT.inc();
+        }
     }
 
     /// # Panic
@@ -183,11 +188,13 @@ impl MetricEngineState {
     ) {
         let physical_region_id = to_data_region_id(physical_region_id);
         let state = self.physical_regions.get_mut(&physical_region_id).unwrap();
+        let previous_len = self.logical_regions.len();
         for logical_region_id in logical_region_ids {
             state.logical_regions.insert(logical_region_id);
             self.logical_regions
                 .insert(logical_region_id, physical_region_id);
         }
+        LOGICAL_REGION_COUNT.add((self.logical_regions.len() - previous_len) as i64);
     }
 
     pub fn invalid_logical_regions_cache(
@@ -197,23 +204,6 @@ impl MetricEngineState {
         for logical_region_id in logical_region_ids {
             self.logical_columns.remove(&logical_region_id);
         }
-    }
-
-    /// # Panic
-    /// if the physical region does not exist
-    pub fn add_logical_region(
-        &mut self,
-        physical_region_id: RegionId,
-        logical_region_id: RegionId,
-    ) {
-        let physical_region_id = to_data_region_id(physical_region_id);
-        self.physical_regions
-            .get_mut(&physical_region_id)
-            .unwrap()
-            .logical_regions
-            .insert(logical_region_id);
-        self.logical_regions
-            .insert(logical_region_id, physical_region_id);
     }
 
     /// Replace the logical columns of the logical region with given columns.
@@ -271,13 +261,14 @@ impl MetricEngineState {
             })?
             .logical_regions;
 
-        LOGICAL_REGION_COUNT.sub(logical_regions.len() as i64);
-
+        let previous_len = self.logical_regions.len();
         for logical_region in logical_regions {
             self.logical_regions.remove(logical_region);
             self.logical_columns.remove(logical_region);
         }
+        LOGICAL_REGION_COUNT.sub((previous_len - self.logical_regions.len()) as i64);
         self.physical_regions.remove(&physical_region_id);
+        PHYSICAL_REGION_COUNT.dec();
         Ok(())
     }
 
@@ -288,6 +279,7 @@ impl MetricEngineState {
                 region_id: logical_region_id,
             },
         )?;
+        LOGICAL_REGION_COUNT.dec();
 
         self.physical_regions
             .get_mut(&physical_region_id)

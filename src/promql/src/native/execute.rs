@@ -52,8 +52,9 @@ use crate::instant_eval::{
 };
 use crate::map::{
     ArithmeticOp, Comparison, ComparisonOp, ParameterizedMath, ScalarOperand, ScalarSeriesOperand,
-    drop_metric_name, is_float_series, map_arithmetic_literal, map_arithmetic_series,
-    map_compare_literal, map_compare_series, map_math, map_math_with_parameters,
+    drop_metric_name, is_float_series, map_arithmetic_literal,
+    map_arithmetic_series_with_histograms, map_compare_literal, map_compare_series, map_math,
+    map_math_with_parameters,
 };
 use crate::map_time::{self, DateFunction};
 use crate::native::aggregate::{AggregateOutput, AggregateRuntime};
@@ -2120,13 +2121,14 @@ impl BroadcastRuntime {
                 };
                 match self.op {
                     BroadcastOp::Arithmetic(op) => {
-                        if !is_float_series(&chunk.series) {
-                            return Err(DataFusionError::NotImplemented(
-                                "dynamic scalar arithmetic does not support histogram or mixed samples"
-                                    .into(),
-                            ));
-                        }
-                        map_arithmetic_series(&self.sample_schema, &chunk.series, op, operand)?
+                        let (output, dropped_histogram) = map_arithmetic_series_with_histograms(
+                            &self.sample_schema,
+                            &chunk.series,
+                            op,
+                            operand,
+                        )?;
+                        self.record_dropped_histograms(dropped_histogram, op);
+                        output
                     }
                     BroadcastOp::Compare(comparison) => {
                         let (output, dropped_histogram) = map_compare_series(
@@ -2224,6 +2226,21 @@ fn histogram_bytes(view: &HistogramView<'_>) -> usize {
     HISTOGRAM_ROW_HEADER_BYTES
         .saturating_add(custom)
         .saturating_add(sides)
+}
+
+/// An upper bound of what a kernel that rebuilds every histogram of `series` allocates for them:
+/// each output row's entry and the histogram it is copied from, at twice each sample's payload, the
+/// caliber [`window_workspace_bytes`] uses for one row. Arithmetic scales a histogram's buckets and
+/// `compact` merges them, so a row it writes holds no more buckets than the one it read.
+fn histogram_output_bytes(series: &Series) -> usize {
+    field_segments(&series.fields)
+        .flat_map(|segment| segment.iter())
+        .filter_map(|sample| match sample {
+            SampleRef::Histogram(view) => Some(histogram_bytes(&view)),
+            _ => None,
+        })
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(2)
 }
 
 /// The bytes a histogram table row takes before its bucket lists: the schema, zero threshold, sum,
@@ -4675,6 +4692,14 @@ impl NodeState {
                 mapped_workspace_bytes(&chunk.series)?
             }
             _ => built_series_workspace_bytes(&chunk.series)?,
+        };
+        // Only arithmetic keeps a histogram sample: a mapped row is billed at its field's widest
+        // payload but not the copy materialized per row, and a built row is billed as a float.
+        let workspace = match broadcast.op {
+            BroadcastOp::Arithmetic(_) => {
+                workspace.saturating_add(histogram_output_bytes(&chunk.series))
+            }
+            BroadcastOp::Compare(_) => workspace,
         };
         self.buffer.grow(evaluated_bytes(&chunk))?;
         self.buffer.grow(workspace)?;

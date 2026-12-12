@@ -2282,7 +2282,7 @@ impl StatementExecutor {
         ensure!(
             !is_readonly_schema(&alter_expr.schema_name),
             SchemaReadOnlySnafu {
-                name: query_context.current_schema().clone()
+                name: alter_expr.schema_name
             }
         );
 
@@ -2505,15 +2505,15 @@ impl StatementExecutor {
         let catalog = query_context.current_catalog();
         ensure!(
             NAME_PATTERN_REG.is_match(catalog),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid catalog name: {}", catalog)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid catalog name: {}", catalog)
             }
         );
 
         ensure!(
             NAME_PATTERN_REG.is_match(database),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid database name: {}", database)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid database name: {}", database)
             }
         );
 
@@ -2771,8 +2771,8 @@ pub fn verify_alter(
     if let AlterKind::RenameTable { new_table_name } = alter_kind {
         ensure!(
             NAME_PATTERN_REG.is_match(new_table_name),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid table name: {}", new_table_name)
+            InvalidTableNameSnafu {
+                table_name: new_table_name,
             }
         );
         // Renaming INTO a computed graph table's name would let the overlay
@@ -2961,7 +2961,7 @@ fn validate_and_normalize_annotations(
             err_msg: e.to_string(),
         }
         .build(),
-        e @ (CheckError::NotSingleColumn
+        e @ (CheckError::InvalidColumnList
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
@@ -4377,6 +4377,26 @@ WITH ('repartition.column.hint' = ' host ')",
     }
 
     #[test]
+    fn test_verify_alter_rejects_invalid_rename_table_name() {
+        let expr = create_expr_from_sql("CREATE TABLE t (ts TIMESTAMP TIME INDEX);");
+        let table_info = Arc::new(create_table_info(&expr, vec![]).unwrap());
+        let rename = AlterTableExpr {
+            catalog_name: "greptime".to_string(),
+            schema_name: "public".to_string(),
+            table_name: "t".to_string(),
+            kind: Some(Kind::RenameTable(api::v1::RenameTable {
+                new_table_name: "Hi👋".to_string(),
+            })),
+        };
+
+        let err = verify_alter(1, table_info, rename).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::InvalidTableName { table_name, .. } if table_name == "Hi👋"
+        ));
+    }
+
+    #[test]
     fn test_json2_supports_non_append_mode() -> std::result::Result<(), Box<dyn std::error::Error>>
     {
         for options in [
@@ -4425,7 +4445,7 @@ WITH ('repartition.column.hint' = '')",
         let err = create_table_info(&expr, vec![]).unwrap_err();
         assert!(
             err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+                .contains("expects distinct, non-empty column names")
         );
     }
 
@@ -4440,13 +4460,13 @@ CREATE TABLE metrics (
   cpu DOUBLE,
   PRIMARY KEY(host)
 )
-WITH ('repartition.column.hint' = 'host,region_id')",
+WITH ('repartition.column.hint' = ' region_id, host ')",
         );
 
-        let err = create_table_info(&expr, vec![]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("repartition.column.hint expects exactly one column name")
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(
+            info.meta.options.extra_options[REPARTITION_COLUMN_HINT_KEY],
+            "region_id,host"
         );
     }
 

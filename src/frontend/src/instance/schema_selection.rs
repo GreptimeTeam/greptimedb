@@ -143,24 +143,37 @@ fn resolve_mysql_database_scopes(
     if let Some(scope) = resolve_statement_database_scope(stmt, query_ctx)? {
         scopes.insert(scope);
     }
-    if scopes.is_empty()
-        && !matches!(
-            stmt,
-            Statement::Query(_)
-                | Statement::Use(_)
-                | Statement::SetVariables(_)
-                | Statement::ShowVariables(_)
-                | Statement::ShowDatabases(_)
-                | Statement::ShowCharset(_)
-                | Statement::ShowCollation(_)
-                | Statement::ShowStatus(_)
-                | Statement::ShowProcesslist(_)
-                | Statement::Kill(_)
-        )
-    {
+    if scopes.is_empty() && !reads_catalog_scoped_metadata(stmt) {
         return Err(no_database_selected());
     }
     Ok(scopes)
+}
+
+/// Statements that read catalog-scoped metadata, so a session schema is not part
+/// of their scope. `SHOW TRIGGERS` only exists in the enterprise build.
+fn reads_catalog_scoped_metadata(stmt: &Statement) -> bool {
+    if matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::Use(_)
+            | Statement::SetVariables(_)
+            | Statement::ShowVariables(_)
+            | Statement::ShowDatabases(_)
+            | Statement::ShowCharset(_)
+            | Statement::ShowCollation(_)
+            | Statement::ShowStatus(_)
+            | Statement::ShowProcesslist(_)
+            | Statement::ShowFlows(_)
+            | Statement::ShowFlowStatus(_)
+            | Statement::Kill(_)
+    ) {
+        return true;
+    }
+    #[cfg(feature = "enterprise")]
+    if matches!(stmt, Statement::ShowTriggers(_)) {
+        return true;
+    }
+    false
 }
 
 fn resolve_statement_database_scope(

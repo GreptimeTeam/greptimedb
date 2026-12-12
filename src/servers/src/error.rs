@@ -944,6 +944,7 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
         StatusCode::RateLimited => HttpStatusCode::TOO_MANY_REQUESTS,
 
         StatusCode::RegionNotReady
+        | StatusCode::NotLeader
         | StatusCode::TableUnavailable
         | StatusCode::RegionBusy
         | StatusCode::StorageUnavailable
@@ -967,6 +968,14 @@ mod tests {
     use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 
     use super::*;
+
+    #[test]
+    fn test_not_leader_maps_to_service_unavailable() {
+        assert_eq!(
+            HttpStatusCode::SERVICE_UNAVAILABLE,
+            status_code_to_http_status(&StatusCode::NotLeader)
+        );
+    }
 
     #[test]
     fn collect_recordbatch_preserves_poll_stream_status_in_tonic_status() {

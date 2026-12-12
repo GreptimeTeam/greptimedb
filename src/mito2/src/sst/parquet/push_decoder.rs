@@ -16,7 +16,8 @@
 
 use std::io;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -24,10 +25,11 @@ use common_base::range_read::{Metadata, RangeReader};
 use tokio::sync::OnceCell;
 
 use bytes::Bytes;
-use common_recordbatch::QueryMemoryTracker;
+use common_recordbatch::{QueryMemoryReservation, QueryMemoryTracker};
 use datatypes::arrow::record_batch::RecordBatch;
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use object_store::ObjectStore;
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
@@ -40,7 +42,7 @@ use crate::cache::file_cache::{FileType, IndexKey};
 use crate::error::{
     Error, LoadParquetPageSnafu, OpenDalSnafu, ReadParquetSnafu, Result, UnexpectedSnafu,
 };
-use crate::metrics::{READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
+use crate::metrics::{READ_AHEAD_BYTES, READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
 use crate::sst::file::RegionFileId;
 use crate::sst::parquet::helper::fetch_byte_ranges;
 use crate::sst::parquet::row_group::{ParquetFetchMetrics, compute_total_range_size};
@@ -66,6 +68,8 @@ pub struct SstParquetRangeFetcher {
     fetch_metrics: Option<ParquetFetchMetrics>,
     /// Shared quota for decoding this fetcher's row group.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Bytes of the decoder's first fetch, read ahead of it.
+    prefetched: Option<PrefetchedRanges>,
 }
 
 impl SstParquetRangeFetcher {
@@ -86,7 +90,14 @@ impl SstParquetRangeFetcher {
             file_size_hint: 0,
             fetch_metrics,
             memory_tracker: None,
+            prefetched: None,
         }
+    }
+
+    /// Serves the decoder's first fetch from `prefetched` when it covers the same ranges.
+    pub(crate) fn with_prefetched(mut self, prefetched: Option<PrefetchedRanges>) -> Self {
+        self.prefetched = prefetched;
+        self
     }
 
     /// Sets the shared quota for this decoder's projected row group.
@@ -204,6 +215,169 @@ impl SstParquetRangeFetcher {
     }
 }
 
+/// Bytes of a row group's first fetch, read ahead of its decoder. The read runs once;
+/// clones share it, and it is cancelled when every clone is dropped.
+#[derive(Clone)]
+pub(crate) struct PrefetchedRanges {
+    ranges: Arc<[Range<u64>]>,
+    bytes: Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>,
+    /// Metrics of the read, added to the metrics of the reader that uses the bytes.
+    fetch_metrics: ParquetFetchMetrics,
+    /// Memory and window charge released when every clone is dropped, which is when a
+    /// reader takes the bytes or the read is discarded.
+    held: Arc<Held>,
+}
+
+struct Held {
+    /// Memory the bytes can keep alive, charged to the reservation and the window.
+    charge: u64,
+    _reservation: Option<QueryMemoryReservation>,
+    /// Bytes held by the read-ahead window the read belongs to.
+    window: OnceLock<Arc<AtomicU64>>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(window) = self.window.get() {
+            window.fetch_sub(self.charge, Ordering::Relaxed);
+        }
+    }
+}
+
+impl PrefetchedRanges {
+    /// Prepares a read of `ranges` through `fetcher`. Nothing is read until a clone is polled.
+    pub(crate) fn new(
+        mut fetcher: SstParquetRangeFetcher,
+        ranges: Vec<Range<u64>>,
+        charge: u64,
+        reservation: Option<QueryMemoryReservation>,
+    ) -> Self {
+        let fetch_metrics = ParquetFetchMetrics::default();
+        fetcher.fetch_metrics = Some(fetch_metrics.clone());
+        let ranges: Arc<[Range<u64>]> = ranges.into();
+        let to_fetch = ranges.clone();
+        let bytes = async move {
+            // The decoder fetches the ranges itself if this read fails, and reports the error.
+            match fetcher.fetch_bytes_with_cache(&to_fetch).await {
+                Ok(bytes) => {
+                    READ_AHEAD_BYTES
+                        .with_label_values(&["read"])
+                        .inc_by(Self::len_of(&to_fetch));
+                    Some(Arc::new(bytes))
+                }
+                Err(e) => {
+                    common_telemetry::debug!("Failed to read a row group ahead: {e:?}");
+                    None
+                }
+            }
+        }
+        .boxed()
+        .shared();
+        let held = Arc::new(Held {
+            charge,
+            _reservation: reservation,
+            window: OnceLock::new(),
+        });
+        Self {
+            ranges,
+            bytes,
+            fetch_metrics,
+            held,
+        }
+    }
+
+    /// Total length of `ranges`.
+    pub(crate) fn len_of(ranges: &[Range<u64>]) -> u64 {
+        ranges.iter().map(|range| range.end - range.start).sum()
+    }
+
+    /// Memory the fetched bytes of `ranges` can keep alive. A page cache with
+    /// `page_size` returns a range within one page as a slice of the page and copies
+    /// a range across pages into its own buffer. Without one, the bytes are slices of
+    /// the buffers a storage read fills.
+    pub(crate) fn charge_of(ranges: &[Range<u64>], page_size: Option<u64>) -> u64 {
+        let Some(page_size) = page_size else {
+            return compute_total_range_size(ranges).0;
+        };
+        let mut copied = 0;
+        let mut pages = Vec::new();
+        for range in ranges.iter().filter(|range| !range.is_empty()) {
+            let page = range.start / page_size;
+            if (range.end - 1) / page_size == page {
+                pages.push(page);
+            } else {
+                copied += range.end - range.start;
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        copied + pages.len() as u64 * page_size
+    }
+
+    /// Total length of the ranges.
+    pub(crate) fn len(&self) -> u64 {
+        Self::len_of(&self.ranges)
+    }
+
+    /// Charges the bytes to a read-ahead window until every clone is dropped.
+    pub(crate) fn charge_to(&self, window: &Arc<AtomicU64>) {
+        if self.held.window.set(window.clone()).is_ok() {
+            window.fetch_add(self.held.charge, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns true if the read has finished.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.bytes.peek().is_some()
+    }
+
+    /// Drives the read to completion.
+    pub(crate) async fn load(self) {
+        self.bytes.await;
+    }
+
+    /// Returns the bytes of `ranges`, waiting for the read, or `None` if the read
+    /// failed or covers other ranges. Adds the metrics of the read to `fetch_metrics`
+    /// when it returns the bytes.
+    async fn bytes_of(
+        self,
+        ranges: &[Range<u64>],
+        fetch_metrics: Option<&ParquetFetchMetrics>,
+    ) -> Option<Vec<Bytes>> {
+        if *self.ranges != *ranges {
+            return None;
+        }
+        let len = self.len();
+        let bytes = self.bytes.await?.as_ref().clone();
+        READ_AHEAD_BYTES.with_label_values(&["used"]).inc_by(len);
+        if let Some(fetch_metrics) = fetch_metrics {
+            fetch_metrics.merge_from(&self.fetch_metrics);
+        }
+        Some(bytes)
+    }
+}
+
+/// Returns the byte ranges a decoder of `row_group_idx` requests first: the
+/// projected column chunks, or only their selected pages under a row selection
+/// when the file has an offset index. `None` if the decoder needs no data.
+pub(crate) fn first_fetch_ranges(
+    arrow_metadata: ArrowReaderMetadata,
+    row_group_idx: usize,
+    row_selection: Option<RowSelection>,
+    projection: ProjectionMask,
+) -> Option<Vec<Range<u64>>> {
+    let mut builder = ParquetPushDecoderBuilder::new_with_metadata(arrow_metadata)
+        .with_row_groups(vec![row_group_idx])
+        .with_projection(projection);
+    if let Some(selection) = row_selection {
+        builder = builder.with_row_selection(selection);
+    }
+    match builder.build().ok()?.try_decode().ok()? {
+        DecodeResult::NeedsData(ranges) => Some(ranges),
+        DecodeResult::Data(_) | DecodeResult::Finished => None,
+    }
+}
+
 /// Aggregates one fetch's physical reads without turning request hit counters
 /// into per-I/O counters. Elapsed time spans concurrent reads rather than summing them.
 #[derive(Default)]
@@ -317,7 +491,7 @@ pub fn build_sst_parquet_record_batch_stream(
     row_group_idx: usize,
     row_selection: Option<RowSelection>,
     projection: ProjectionMask,
-    fetcher: SstParquetRangeFetcher,
+    mut fetcher: SstParquetRangeFetcher,
     file_path: String,
     batch_size: usize,
 ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
@@ -362,7 +536,18 @@ pub fn build_sst_parquet_record_batch_stream(
         loop {
             match decoder.try_decode().context(ReadParquetSnafu { path: &file_path })? {
                 DecodeResult::NeedsData(ranges) => {
-                    let data = fetcher.fetch_bytes_with_cache(&ranges).await?;
+                    let prefetched = match fetcher.prefetched.take() {
+                        Some(prefetched) => {
+                            prefetched
+                                .bytes_of(&ranges, fetcher.fetch_metrics.as_ref())
+                                .await
+                        }
+                        None => None,
+                    };
+                    let data = match prefetched {
+                        Some(data) => data,
+                        None => fetcher.fetch_bytes_with_cache(&ranges).await?,
+                    };
                     decoder.push_ranges(ranges, data)
                         .context(ReadParquetSnafu { path: &file_path })?;
                 }
@@ -377,6 +562,20 @@ pub fn build_sst_parquet_record_batch_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_charge_of_covers_the_pages_the_bytes_pin() {
+        // Ranges within page 0 share it; the range across pages 0 and 1 is a copy.
+        assert_eq!(
+            PrefetchedRanges::charge_of(&[0..1, 1..128, 10..20, 200..201, 5..5], Some(64)),
+            64 + 127 + 64
+        );
+        // Without a page cache, a merged storage read pins its pooled buffers.
+        assert_eq!(
+            PrefetchedRanges::charge_of(&[0..10, 100..200], None),
+            compute_total_range_size(&[0..10, 100..200]).0
+        );
+    }
 
     #[tokio::test]
     async fn test_decoder_memory_projection_lifetime_and_error() {

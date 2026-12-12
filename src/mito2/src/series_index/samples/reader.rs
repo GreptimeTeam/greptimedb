@@ -30,8 +30,8 @@ use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
 use datatypes::arrow::compute::{cast, take};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use futures::TryStreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
 use object_store::ObjectStore;
 use snafu::ResultExt;
@@ -591,7 +591,7 @@ impl SamplesReader {
                                     let started = Instant::now();
                                     let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
-                                    ipc_pages::record_group_io(&mut metrics, bytes.len(), started);
+                                    ipc_pages::record_group_io(&mut metrics, 1, bytes.len(), started);
                                     *metrics.counts.entry("payload_reads").or_default() += 1;
                                     window = Some(bytes);
                                     window_offset = start;
@@ -659,15 +659,27 @@ impl SamplesReader {
                     move || async move { directories[descriptor.part_id as usize].all(&descriptor) },
                 ).await?;
                 metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
-                for group in groups.iter() {
+                let selected = (0..groups.len()).filter(|&i| matches(groups[i].root.bounds, &request, ids));
+                let roots = futures::stream::iter(selected).map(|index| {
+                    let group = &groups[index];
+                    let root = load_metadata_page(cache.as_ref(), reader, object.clone(), &group.root, group.depth, group.areas(), &manifest);
+                    async move { Ok::<_, crate::error::Error>((index, root.await?)) }
+                }).buffered(2);
+                futures::pin_mut!(roots);
+                let mut next_index = 0;
+                loop {
+                    // Only the wait counts, not the time the consumer spends on the previous group.
+                    let wait_started = Instant::now();
+                    let Some((index, root)) = roots.try_next().await? else { break };
+                    let elapsed = wait_started.elapsed();
+                    // A pruned group breaks adjacency even though neither its root nor its keys were read.
+                    adjacent &= index == next_index;
+                    next_index = index + 1;
                     group_id = group_id.checked_add(1).ok_or_else(|| invalid("too many sample groups"))?;
-                    if !matches(group.root.bounds, &request, ids) { adjacent = false; continue; }
-                    let metadata_started = Instant::now();
-
+                    metrics.add_elapsed("columnar_metadata_wall", elapsed);
+                    let group = &groups[index];
                     let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
                     let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
-                    let root = load_metadata_page(cache.as_ref(), reader, object.clone(), &group.root, group.depth, group.areas(), &manifest).await?;
-                    metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
                     let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
                     let mut children = children.into_iter(); let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
@@ -832,6 +844,7 @@ impl SamplesReader {
                     }
                     if complete { require(row_count == group.rows && block_count == group.blocks, "sample group totals mismatch")?; }
                 }
+                adjacent &= next_index == groups.len();
             }
         }))
     }

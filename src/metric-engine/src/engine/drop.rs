@@ -24,7 +24,6 @@ use crate::engine::MetricEngineInner;
 use crate::error::{
     CloseMitoRegionSnafu, LogicalRegionNotFoundSnafu, PhysicalRegionBusySnafu, Result,
 };
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils;
 
 impl MetricEngineInner {
@@ -140,8 +139,6 @@ impl MetricEngineInner {
             )
             .await
             .with_context(|_| CloseMitoRegionSnafu { region_id })?;
-
-        PHYSICAL_REGION_COUNT.dec();
 
         // Update engine state
         self.state

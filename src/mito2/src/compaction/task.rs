@@ -38,6 +38,15 @@ use crate::schedule::CancellableTaskState;
 use crate::sst::file::UncommittedSsts;
 use crate::worker::WorkerListener;
 
+/// Where the compaction unit executed, including local fallback after a rejected remote job.
+#[derive(Clone, Copy, PartialEq, Eq, strum::AsRefStr)]
+#[strum(serialize_all = "kebab-case")]
+pub(crate) enum CompactionLocation {
+    Local,
+    Remote,
+    RemoteFallback,
+}
+
 /// One atomic compaction unit. The region scheduler owns request waiters and sibling units.
 pub(crate) struct CompactionTask {
     pub(crate) state: CancellableTaskState,
@@ -76,7 +85,8 @@ impl CompactionTask {
             .catch_unwind()
             .await
             .unwrap_or_else(|payload| Err(self.panic_to_error(payload.as_ref())));
-        self.complete(result, start, "local").await;
+        self.complete(result, start, CompactionLocation::Local)
+            .await;
     }
 
     /// Acquires the unit's memory budget and merges on the compaction runtime.
@@ -172,7 +182,7 @@ impl CompactionTask {
         &self,
         result: Result<RegionEdit>,
         start: std::time::Instant,
-        location: &'static str,
+        location: CompactionLocation,
     ) {
         if let Err(err) = &result {
             if !matches!(err, error::Error::CompactionCancelled { .. }) {
@@ -190,6 +200,7 @@ impl CompactionTask {
         let (applied, receiver) = oneshot::channel();
         let notify = CompactionUnitNotification::Finished {
             plan_id: self.execution.plan_id(),
+            remote: location == CompactionLocation::Remote,
             result: result.map_err(Arc::new),
             applied,
         };
@@ -200,7 +211,7 @@ impl CompactionTask {
         // This keeps the execution slot and inputs alive through worker apply.
         if receiver.await.is_ok() && succeeded {
             crate::metrics::COMPACTION_ELAPSED_TOTAL
-                .with_label_values(&[location])
+                .with_label_values(&[location.as_ref()])
                 .observe(start.elapsed().as_secs_f64());
         }
     }
@@ -271,6 +282,7 @@ mod tests {
                     plan_id,
                     result,
                     applied,
+                    ..
                 }),
             ..
         } = request.request

@@ -123,6 +123,62 @@ DROP TABLE hint_table;
 
 Affected Rows: 0
 
+CREATE TABLE multi_hint_table (
+  host STRING,
+  "zone" STRING,
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY(host, "zone")
+)
+WITH ('repartition.column.hint' = ' host, zone ');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE multi_hint_table;
+
++------------------+-------------------------------------------------+
+| Table            | Create Table                                    |
++------------------+-------------------------------------------------+
+| multi_hint_table | CREATE TABLE IF NOT EXISTS "multi_hint_table" ( |
+|                  |   "host" STRING NULL,                           |
+|                  |   "zone" STRING NULL,                           |
+|                  |   "ts" TIMESTAMP(3) NOT NULL,                   |
+|                  |   TIME INDEX ("ts"),                            |
+|                  |   PRIMARY KEY ("host", "zone")                  |
+|                  | )                                               |
+|                  |                                                 |
+|                  | ENGINE=mito                                     |
+|                  | WITH(                                           |
+|                  |   'repartition.column.hint' = 'host,zone'       |
+|                  | )                                               |
++------------------+-------------------------------------------------+
+
+ALTER TABLE multi_hint_table SET 'repartition.column.hint' = 'host,,zone';
+
+Error: 1004(InvalidArguments), Invalid alter table(multi_hint_table) request: repartition.column.hint expects distinct, non-empty column names
+
+SHOW CREATE TABLE multi_hint_table;
+
++------------------+-------------------------------------------------+
+| Table            | Create Table                                    |
++------------------+-------------------------------------------------+
+| multi_hint_table | CREATE TABLE IF NOT EXISTS "multi_hint_table" ( |
+|                  |   "host" STRING NULL,                           |
+|                  |   "zone" STRING NULL,                           |
+|                  |   "ts" TIMESTAMP(3) NOT NULL,                   |
+|                  |   TIME INDEX ("ts"),                            |
+|                  |   PRIMARY KEY ("host", "zone")                  |
+|                  | )                                               |
+|                  |                                                 |
+|                  | ENGINE=mito                                     |
+|                  | WITH(                                           |
+|                  |   'repartition.column.hint' = 'host,zone'       |
+|                  | )                                               |
++------------------+-------------------------------------------------+
+
+DROP TABLE multi_hint_table;
+
+Affected Rows: 0
+
 CREATE TABLE alter_hint_table (
   host STRING,
   ts TIMESTAMP TIME INDEX,
