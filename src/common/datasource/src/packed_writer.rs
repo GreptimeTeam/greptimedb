@@ -28,8 +28,8 @@ use crate::packed_snapshot::{ObjectKind, PACK_INDEX_FILE, PackIndex, PackObject,
 pub const WRITE_BYTES: usize = 8 * 1024 * 1024;
 
 /// One request owns this sink. Finishers retain their encoder admission while
-/// waiting on the mutex, bounding both completed buffers and pending appends.
-pub type PackedWriterRef = Arc<Mutex<PackedWriter>>;
+/// waiting on the pack mutex, bounding both completed buffers and pending appends.
+pub type PackedWriterRef = Arc<PackedWriter>;
 
 #[derive(Clone, Copy)]
 struct UploadLimits {
@@ -177,66 +177,77 @@ impl Upload {
     }
 }
 
+struct PackState {
+    pack: Option<Upload>,
+    next_pack: usize,
+}
+
 /// Pack/index metadata is accounted separately from retained Arrow payloads.
 pub struct PackedWriter {
     store: ObjectStore,
     limits: UploadLimits,
-    pack: Option<Upload>,
-    index: PackIndex,
-    next_pack: usize,
+    pack: Mutex<PackState>,
+    index: Mutex<PackIndex>,
 }
 
 impl PackedWriter {
     pub fn new(store: ObjectStore) -> Result<PackedWriterRef> {
         let limits = UploadLimits::for_store(&store)?;
-        Ok(Arc::new(Mutex::new(Self {
+        Ok(Self::with_limits(store, limits))
+    }
+
+    fn with_limits(store: ObjectStore, limits: UploadLimits) -> PackedWriterRef {
+        Arc::new(Self {
             store,
             limits,
-            pack: None,
-            index: PackIndex {
+            pack: Mutex::new(PackState {
+                pack: None,
+                next_pack: 0,
+            }),
+            index: Mutex::new(PackIndex {
                 version: 1,
                 objects: vec![],
                 tables: vec![],
-            },
-            next_pack: 0,
-        })))
+            }),
+        })
     }
 
-    async fn close_pack(&mut self) -> Result<()> {
-        if let Some(pack) = &mut self.pack {
+    async fn close_pack(&self, state: &mut PackState) -> Result<()> {
+        if let Some(pack) = &mut state.pack {
             pack.close().await?;
-            self.index.objects.push(PackObject {
+            self.index.lock().await.objects.push(PackObject {
                 path: pack.path.clone(),
                 kind: ObjectKind::Pack,
                 length: pack.length,
             });
-            self.pack = None;
+            state.pack = None;
         }
         Ok(())
     }
 
     async fn append(
-        &mut self,
+        &self,
         name: String,
         bytes: Bytes,
         rows: u64,
         token: Option<&CancellationToken>,
     ) -> Result<()> {
+        let mut state = self.pack.lock().await;
         check_cancelled(token)?;
-        if self
+        if state
             .pack
             .as_ref()
             .is_some_and(|p| bytes.len() as u64 > self.limits.object.saturating_sub(p.length))
         {
-            self.close_pack().await?;
+            self.close_pack(&mut state).await?;
         }
         check_cancelled(token)?;
-        if self.pack.is_none() {
-            let path = format!("pack-{:06}.bin", self.next_pack);
-            self.next_pack += 1;
-            self.pack = Some(Upload::open(&self.store, path, self.limits).await?);
+        if state.pack.is_none() {
+            let path = format!("pack-{:06}.bin", state.next_pack);
+            state.next_pack += 1;
+            state.pack = Some(Upload::open(&self.store, path, self.limits).await?);
         }
-        let pack = self.pack.as_mut().ok_or_else(|| {
+        let pack = state.pack.as_mut().ok_or_else(|| {
             error::InvalidPackedSnapshotSnafu {
                 reason: "missing pack writer",
             }
@@ -251,27 +262,32 @@ impl PackedWriter {
         };
         pack.write(bytes).await?;
         check_cancelled(token)?;
-        self.index.tables.push(table);
+        self.index.lock().await.tables.push(table);
         Ok(())
     }
 
     /// Publish the index only after every data object has closed successfully.
-    pub async fn finish(&mut self, token: &CancellationToken) -> Result<Vec<String>> {
+    pub async fn finish(&self, token: &CancellationToken) -> Result<Vec<String>> {
         check_cancelled(Some(token))?;
-        self.close_pack().await?;
+        {
+            let mut state = self.pack.lock().await;
+            check_cancelled(Some(token))?;
+            self.close_pack(&mut state).await?;
+        }
+        let mut index = self.index.lock().await;
         check_cancelled(Some(token))?;
-        self.index
+        index
             .tables
             .sort_unstable_by(|a, b| a.table_name.cmp(&b.table_name));
-        self.index.validate()?;
+        index.validate()?;
         let mut upload = Upload::open(&self.store, PACK_INDEX_FILE.into(), self.limits).await?;
         let result = async {
             upload
                 .write(Bytes::from_static(b"{\"version\":1,\"objects\":"))
                 .await?;
-            upload.write_json_array(&self.index.objects, token).await?;
+            upload.write_json_array(&index.objects, token).await?;
             upload.write(Bytes::from_static(b",\"tables\":")).await?;
-            upload.write_json_array(&self.index.tables, token).await?;
+            upload.write_json_array(&index.tables, token).await?;
             upload.write(Bytes::from_static(b"}")).await?;
             check_cancelled(Some(token))?;
             upload.close().await?;
@@ -284,8 +300,7 @@ impl PackedWriter {
             }
             return Err(error);
         }
-        Ok(self
-            .index
+        Ok(index
             .objects
             .iter()
             .map(|o| o.path.clone())
@@ -294,8 +309,9 @@ impl PackedWriter {
     }
 
     /// Call only after all admitted encoders have drained their I/O.
-    pub async fn abort(&mut self) -> Result<()> {
-        if let Some(pack) = self.pack.take() {
+    pub async fn abort(&self) -> Result<()> {
+        let pack = self.pack.lock().await.pack.take();
+        if let Some(pack) = pack {
             pack.abort().await?;
         }
         Ok(())
@@ -338,9 +354,9 @@ impl PackedTableWriter {
         if self.standalone.is_none()
             && (self.ordinary || self.buffer.len().saturating_add(bytes.len()) > WRITE_BYTES)
         {
-            let sink = self.shared.lock().await;
-            self.standalone =
-                Some(Upload::open(&sink.store, self.path.clone(), sink.limits).await?);
+            self.standalone = Some(
+                Upload::open(&self.shared.store, self.path.clone(), self.shared.limits).await?,
+            );
         }
         if let Some(upload) = &mut self.standalone {
             if !self.buffer.is_empty() {
@@ -363,14 +379,14 @@ impl PackedTableWriter {
         check_cancelled(token)?;
         if let Some(upload) = &mut self.standalone {
             upload.close().await?;
+            let mut index = self.shared.index.lock().await;
             check_cancelled(token)?;
-            let mut shared = self.shared.lock().await;
-            shared.index.objects.push(PackObject {
+            index.objects.push(PackObject {
                 path: self.path.clone(),
                 kind: ObjectKind::Parquet,
                 length: upload.length,
             });
-            shared.index.tables.push(PackTable {
+            index.tables.push(PackTable {
                 table_name: self.name.clone(),
                 object: self.path.clone(),
                 offset: 0,
@@ -379,8 +395,6 @@ impl PackedTableWriter {
             });
         } else {
             self.shared
-                .lock()
-                .await
                 .append(
                     self.name.clone(),
                     // OpenDAL may retain each slice until the pack part fills.
@@ -412,6 +426,10 @@ fn check_cancelled(token: Option<&CancellationToken>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     use arrow::array::{ArrayRef, Int64Array, StringArray};
     use arrow::record_batch::RecordBatch;
     use futures::TryStreamExt;
@@ -476,12 +494,7 @@ mod tests {
             writer.write(batch.clone(), None).await.unwrap();
             writer.finish(None).await.unwrap();
         }
-        let inventory = shared
-            .lock()
-            .await
-            .finish(&CancellationToken::new())
-            .await
-            .unwrap();
+        let inventory = shared.finish(&CancellationToken::new()).await.unwrap();
         let index: PackIndex =
             serde_json::from_slice(&store.read(PACK_INDEX_FILE).await.unwrap().to_bytes()).unwrap();
         index
@@ -569,12 +582,14 @@ mod tests {
                     .build()
                     .unwrap(),
             );
-        let shared = PackedWriter::new(store.clone()).unwrap();
         // Two data parts per object; no oversized fixture is needed.
-        shared.lock().await.limits = UploadLimits {
-            part: 512,
-            object: 1024,
-        };
+        let shared = PackedWriter::with_limits(
+            store.clone(),
+            UploadLimits {
+                part: 512,
+                object: 1024,
+            },
+        );
         for id in 0..3 {
             let mut table = PackedTableWriter::new(shared.clone(), format!("t{id}"), id, false);
             table.write(vec![id as u8; 600].into()).await.unwrap();
@@ -588,12 +603,7 @@ mod tests {
         ));
         table.abort().await.unwrap();
         assert!(!store.exists("table-4.parquet").await.unwrap());
-        shared
-            .lock()
-            .await
-            .finish(&CancellationToken::new())
-            .await
-            .unwrap();
+        shared.finish(&CancellationToken::new()).await.unwrap();
         let index: PackIndex =
             serde_json::from_slice(&store.read(PACK_INDEX_FILE).await.unwrap().to_bytes()).unwrap();
         assert_eq!(index.objects.len(), 3);
@@ -667,7 +677,7 @@ mod tests {
             }
             writer.abort().await.unwrap();
             assert!(!store.exists("table-42.parquet").await.unwrap());
-            assert!(shared.lock().await.index.tables.is_empty());
+            assert!(shared.index.lock().await.tables.is_empty());
             assert!(!store.exists(PACK_INDEX_FILE).await.unwrap());
         }
     }
@@ -703,8 +713,8 @@ mod tests {
             if failure == "cancel" {
                 token.cancel();
             }
-            assert!(shared.lock().await.finish(&token).await.is_err());
-            let _ = shared.lock().await.abort().await;
+            assert!(shared.finish(&token).await.is_err());
+            let _ = shared.abort().await;
             assert!(!store.exists(PACK_INDEX_FILE).await.unwrap());
             if failure == "collision" {
                 assert_eq!(
@@ -713,5 +723,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn upload_open_does_not_block_independent_table_writers() {
+        for (paused_path, first_ordinary) in [("table-1.parquet", true), ("pack-000000.bin", false)]
+        {
+            let directory = common_test_util::temp_dir::create_temp_dir("packed-open-concurrency");
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+            let release = Arc::new(Barrier::new(2));
+            let paused = Arc::new(AtomicBool::new(false));
+            let factory: MockWriterFactory = Arc::new({
+                let started_tx = started_tx.clone();
+                let release = release.clone();
+                let paused = paused.clone();
+                move |path, _, writer| {
+                    if path.trim_start_matches('/') == paused_path
+                        && !paused.swap(true, Ordering::SeqCst)
+                    {
+                        if let Some(tx) = started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        release.wait();
+                    }
+                    writer
+                }
+            });
+            let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
+                .unwrap()
+                .build_operator()
+                .layer(
+                    MockLayerBuilder::default()
+                        .writer_factory(factory)
+                        .build()
+                        .unwrap(),
+                );
+            let shared = PackedWriter::new(store.clone()).unwrap();
+
+            let first = tokio::spawn({
+                let shared = shared.clone();
+                async move {
+                    let mut writer =
+                        PackedTableWriter::new(shared, "first".into(), 1, first_ordinary);
+                    writer.write(Bytes::from_static(&[1; 12])).await.unwrap();
+                    writer.finish(1, None).await.unwrap();
+                }
+            });
+            started_rx.await.unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut second = PackedTableWriter::new(shared.clone(), "second".into(), 2, true);
+                second.write(Bytes::from_static(&[2; 12])).await.unwrap();
+                second.finish(2, None).await.unwrap();
+
+                if first_ordinary {
+                    let mut third =
+                        PackedTableWriter::new(shared.clone(), "third".into(), 3, false);
+                    third.write(Bytes::from_static(&[3; 12])).await.unwrap();
+                    third.finish(3, None).await.unwrap();
+                }
+            })
+            .await
+            .expect("independent table writers blocked on paused Upload::open");
+
+            assert!(!first.is_finished());
+            tokio::task::spawn_blocking(move || release.wait())
+                .await
+                .unwrap();
+            first.await.unwrap();
+
+            shared.finish(&CancellationToken::new()).await.unwrap();
+            let index: PackIndex =
+                serde_json::from_slice(&store.read(PACK_INDEX_FILE).await.unwrap().to_bytes())
+                    .unwrap();
+            if first_ordinary {
+                index
+                    .validate_membership(["first", "second", "third"])
+                    .unwrap();
+            } else {
+                index.validate_membership(["first", "second"]).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_roll_active_pack() {
+        let directory = common_test_util::temp_dir::create_temp_dir("packed-cancelled-waiter");
+        let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
+            .unwrap()
+            .build_operator();
+        let shared = PackedWriter::with_limits(
+            store.clone(),
+            UploadLimits {
+                part: 512,
+                object: 1024,
+            },
+        );
+
+        let mut t0 = PackedTableWriter::new(shared.clone(), "t0".into(), 0, false);
+        t0.write(vec![0; 600].into()).await.unwrap();
+        t0.finish(0, None).await.unwrap();
+
+        let hold = shared.pack.lock().await;
+        let mut cancelled = PackedTableWriter::new(shared.clone(), "cancelled".into(), 1, false);
+        cancelled.write(vec![1; 600].into()).await.unwrap();
+        let token = CancellationToken::new();
+        let waiter = cancelled.finish(1, Some(&token));
+        tokio::pin!(waiter);
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        token.cancel();
+        drop(hold);
+        assert!(matches!(
+            waiter.await,
+            Err(error::Error::ParquetWriteCancelled { .. })
+        ));
+
+        let mut t2 = PackedTableWriter::new(shared.clone(), "t2".into(), 2, false);
+        t2.write(vec![2; 400].into()).await.unwrap();
+        t2.finish(2, None).await.unwrap();
+
+        shared.finish(&CancellationToken::new()).await.unwrap();
+        let index: PackIndex =
+            serde_json::from_slice(&store.read(PACK_INDEX_FILE).await.unwrap().to_bytes()).unwrap();
+        assert_eq!(index.objects.len(), 1);
+        assert_eq!(index.objects[0].length, 1000);
+        index.validate_membership(["t0", "t2"]).unwrap();
     }
 }
