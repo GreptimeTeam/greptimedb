@@ -928,6 +928,7 @@ pub(crate) mod tests {
         row_counts: &[usize],
         version: Option<u64>,
     ) -> RegionRequest {
+        assert_eq!(region_ids.len(), row_counts.len());
         RegionRequest {
             header: None,
             body: Some(Body::Inserts(InsertRequests {
@@ -1345,6 +1346,22 @@ pub(crate) mod tests {
             RecordInitError::AttributionRowCountMismatch {
                 expected: 3,
                 actual: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_delete_with_more_attribution_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = delete_request_with_rows(region_id, 3);
+        init.attribution = tracked_attribution(5);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 5,
             }
         );
     }
