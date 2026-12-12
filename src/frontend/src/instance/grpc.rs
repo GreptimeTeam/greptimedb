@@ -87,6 +87,9 @@ impl GrpcQueryHandler for Instance {
                 .query_engine()
                 .with_flow_memory_scope_fallible(ctx)
                 .context(ExecLogicalPlanSnafu)?;
+            if !self.is_suspended() {
+                self.maybe_bind_default_schema(&ctx).await?;
+            }
             let interceptor_ref = self.plugins.get::<GrpcQueryInterceptorRef<Error>>();
             let interceptor = interceptor_ref.as_ref();
             interceptor.pre_execute(&request, ctx.clone())?;

@@ -215,8 +215,8 @@ impl QueryContext {
         self.metric_discovery_scope = scope;
     }
 
-    /// Marks whether an omitted database selector on this request may lazily resolve
-    /// [`DEFAULT_SCHEMA_NAME`] if the parsed SQL requires or observes a default schema.
+    /// Marks whether an omitted database selector on this request may resolve
+    /// [`DEFAULT_SCHEMA_NAME`] before interception.
     ///
     /// Kept opt-in per stateless request rather than inferred from `current_schema == ""`
     /// so stateful MySQL unselected-DB sessions and PostgreSQL empty `search_path`
@@ -228,7 +228,7 @@ impl QueryContext {
             .allow_default_schema_fallback = allow;
     }
 
-    /// Consumes and returns whether lazy [`DEFAULT_SCHEMA_NAME`] fallback is enabled.
+    /// Consumes and returns whether [`DEFAULT_SCHEMA_NAME`] fallback is enabled.
     pub fn take_allow_default_schema_fallback(&self) -> bool {
         std::mem::take(
             &mut self
@@ -248,9 +248,9 @@ pub struct QueryContextMutableFields {
     explain_format: Option<String>,
     /// Explain options to control the verbose analyze output.
     explain_options: Option<ExplainOptions>,
-    /// Process-local flag indicating an omitted database selector on this request
-    /// is authorized to lazily bind `DEFAULT_SCHEMA_NAME` if the parsed SQL statement
-    /// requires or observes a default schema. Never serialized over the wire.
+    /// Process-local authorization for frontend::Instance to resolve DEFAULT_SCHEMA_NAME
+    /// via cached schema_exists before GrpcQueryInterceptor::pre_execute and
+    /// SqlQueryInterceptor::pre_parsing. Never serialized over the wire.
     #[builder(default)]
     allow_default_schema_fallback: bool,
 }
