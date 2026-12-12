@@ -23,10 +23,13 @@
 //! - `record` holds the retry record, its retained request handle and the
 //!   planning metadata replay needs.
 //!
-//! The dependency direction is one-way: `record` depends on `ledger`; the
-//! completion and admission layers, added by a later change, will depend on
-//! `record` and `settlement`. The lower layers never depend on the layers above
-//! them. This foundation provides no queue store, replay runtime, worker,
+//! The dependency direction is one-way: `record` depends on `ledger` and on
+//! the shared `write_request` helpers that describe a prepared request (its
+//! single region, row count and row attribution). `write_queue` does not
+//! depend on `write_dispatcher`; request facts shared by the queue and the
+//! dispatcher live in `write_request`. The completion and admission layers,
+//! added by a later change, will depend on `record` and `settlement`. The
+//! lower layers never depend on the layers above them. This foundation provides no queue store, replay runtime, worker,
 //! transport submission or frontend integration, and the queue is not
 //! operational yet.
 //!

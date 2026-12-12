@@ -316,38 +316,19 @@ struct RecordRequest {
 ///
 /// # Transport contract
 ///
-/// The replay transport must hold a clone of the `Arc<RetainedRequest>` for
-/// the whole asynchronous operation. That clone keeps the allocation, the
-/// shared guards and the whole-record charge alive while the RPC is in flight.
-/// [`Self::request`] borrows the retained allocation, so encoding a borrowed
-/// request never copies the payload.
+/// The component that submits the retained request must hold a clone of the
+/// `Arc<RetainedRequest>` for the whole asynchronous operation, so the
+/// allocation, the shared guards and the whole-record charge stay alive while
+/// the RPC is in flight. [`Self::request`] borrows the retained allocation, so
+/// encoding a borrowed request never copies the payload.
 ///
-/// The downstream entry point is the `Datanode` trait object:
-/// `handle_request(&self, request: Arc<RegionRequest>)`. The generic
-/// `RegionRequester::handle<R: Borrow<RegionRequest>>` method that accepts a
-/// borrowed request is an inherent method of that concrete client; it is not
-/// reachable through a `DatanodeRef` trait object, so the trait-object path
-/// always takes an owned `Arc<RegionRequest>`.
-///
-/// Future replay integration must therefore bridge the two with an
-/// ownership-preserving adapter that:
-///
-/// - holds the `Arc<RetainedRequest>` across the whole RPC, so the charge
-///   cannot be released while the request is in flight;
-/// - obtains an `Arc<RegionRequest>` clone of the same allocation as the
-///   retained request (through queue-crate code, not by exposing the raw
-///   pointer) and passes that clone to `handle_request`;
-/// - keeps the clone confined to the adapter until the RPC completes. It must
-///   not escape to code that may outlive the handle, because the charge
-///   protects only allocations reachable through `Arc<RetainedRequest>`
-///   clones;
-/// - never deep-copies the `RegionRequest` to give the transport its own
-///   buffer. A deep copy allocates memory outside this charge, owned by
-///   whoever copied it; any such buffer, and any other allocation the
-///   transport adds, is the allocating component's responsibility to bound.
-///
-/// This adapter is not implemented by this layer; it is part of future replay
-/// integration.
+/// A transport that needs an owned handle must derive it from the same
+/// allocation and keep it confined to the operation that holds this handle.
+/// It must not deep-copy the `RegionRequest`: a copy allocates memory outside
+/// this charge, and any such copy, like every other allocation the transport
+/// adds, is the responsibility of the component that creates it. The concrete
+/// hand-off belongs to future replay integration; this layer does not create
+/// one.
 #[must_use = "dropping this handle releases the retained request and its charges"]
 #[cfg_attr(
     not(test),
@@ -506,18 +487,18 @@ pub(crate) struct RecordInit {
     /// Row ownership retained for replay acknowledgement.
     pub(crate) attribution: WriteAttribution,
     /// The original materialized region request. Ownership is transferred to
-    /// the record: the caller must not retain a clone, so the payload charge
-    /// can follow the one retained request allocation.
+    /// the record, so the payload charge can follow the one retained request
+    /// allocation and the caller must not retain a clone.
     ///
-    /// A caller that holds an `Arc<RegionRequest>` must move the same
-    /// allocation in with `Arc::try_unwrap`. When unwrapping fails because
-    /// another owner still holds the request, the candidate must fail closed
-    /// or be marked non-admissible; it must not fall back to
-    /// `RegionRequest::clone()`, which would create a second, uncharged
-    /// request allocation. The dispatcher's `RoutedWrite` retains its own
-    /// `Arc` after the first-round RPC and already uses `Arc::try_unwrap` on
-    /// several paths, so the first-failure hand-off should use the same
-    /// pattern.
+    /// The caller must obtain ownership of the original allocation rather
+    /// than deep-copying the request: `RegionRequest::clone()` allocates a
+    /// second, uncharged request. If the caller cannot obtain ownership, it
+    /// must fail closed or mark the candidate non-admissible instead of
+    /// falling back to a copy.
+    ///
+    /// How the capture and dispatch layers each hand the original allocation
+    /// to this field is their own concern; the record only requires that the
+    /// value handed in is the original request.
     pub(crate) request: RegionRequest,
     /// Planning-time identity used to validate same-region replay.
     pub(crate) plan_meta: PlanMeta,
@@ -1213,6 +1194,27 @@ pub(crate) mod tests {
         assert!(record.is_before_deadline_at(admission));
         assert!(record.is_before_deadline_at(admission + budget - Duration::from_nanos(1)));
         assert!(!record.is_before_deadline_at(admission + budget));
+    }
+
+    #[test]
+    fn test_zero_retry_budget_closes_window_at_admission() {
+        let budget = Duration::ZERO;
+        let init = record_init(
+            RecordCharge::Estimated {
+                exclusive_bytes: 10,
+                shared: Vec::new(),
+            },
+            budget,
+        );
+        let mut record = Record::new(init).unwrap();
+        let admission = Instant::now();
+
+        record.start_admission_window(admission);
+
+        // The window opens and closes at the admission instant, and the
+        // strict deadline check already fails there.
+        assert_eq!(record.retry_deadline(), admission);
+        assert!(!record.is_before_deadline_at(admission));
     }
 
     #[test]

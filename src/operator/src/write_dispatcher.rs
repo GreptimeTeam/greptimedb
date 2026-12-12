@@ -156,7 +156,7 @@ impl WriteDispatcher {
     }
 
     /// Dispatches shared batches with row ownership retained across retries.
-    pub async fn dispatch_attributed(
+    pub(crate) async fn dispatch_attributed(
         &self,
         requests: Vec<(RegionRequest, WriteAttribution)>,
         histogram: Option<Histogram>,
