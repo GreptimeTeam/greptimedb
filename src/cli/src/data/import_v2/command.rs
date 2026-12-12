@@ -789,6 +789,21 @@ mod tests {
                 .collect())
         }
 
+        async fn delete_chunk_dir(
+            &self,
+            _schema: &str,
+            _chunk_id: u32,
+        ) -> crate::data::export_v2::error::Result<()> {
+            unimplemented!("not needed in import_v2::command tests")
+        }
+
+        async fn list_chunk_dirs(
+            &self,
+            _schema: &str,
+        ) -> crate::data::export_v2::error::Result<Vec<u32>> {
+            unimplemented!("not needed in import_v2::command tests")
+        }
+
         async fn delete_snapshot(&self) -> crate::data::export_v2::error::Result<()> {
             unimplemented!("not needed in import_v2::command tests")
         }

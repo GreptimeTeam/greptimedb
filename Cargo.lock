@@ -2052,6 +2052,7 @@ dependencies = [
  "common-grpc",
  "common-macro",
  "common-meta",
+ "common-runtime",
  "common-telemetry",
  "common-test-util",
  "common-wal",

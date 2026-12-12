@@ -29,6 +29,7 @@ common-error.workspace = true
 common-grpc.workspace = true
 common-macro.workspace = true
 common-meta.workspace = true
+common-runtime.workspace = true
 common-telemetry = { workspace = true, features = [
     "deadlock_detection",
 ] }
@@ -53,6 +54,7 @@ sql.workspace = true
 standalone.workspace = true
 store-api.workspace = true
 table.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -62,5 +64,4 @@ common-meta = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 object-store = { workspace = true, features = ["testing"] }
 serde.workspace = true
-tempfile.workspace = true
 tokio-util.workspace = true
