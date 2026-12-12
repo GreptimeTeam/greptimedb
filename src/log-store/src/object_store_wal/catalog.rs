@@ -272,6 +272,11 @@ impl ObjectCatalog {
         self.max_entry_ids.get(&region_id).copied()
     }
 
+    /// Returns the largest entry id ever indexed per region.
+    pub(crate) fn max_entry_ids(&self) -> &HashMap<RegionId, EntryId> {
+        &self.max_entry_ids
+    }
+
     /// Returns the largest entry id ever indexed for any region, or zero
     /// without one.
     pub(crate) fn max_entry_id(&self) -> EntryId {
