@@ -755,7 +755,7 @@ async fn create_partitioned_sparse_write_table(
         &format!(
             "CREATE TABLE sparse_writes (
             __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
-            host STRING DEFAULT 'a', site STRING, ts TIMESTAMP TIME INDEX, val INT,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val INT,
             PRIMARY KEY (__table_id, __tsid, site, host)
          ) PARTITION ON COLUMNS(host) ({partitions})
          WITH ('primary_key_encoding'='sparse', 'append_mode'='false')"
@@ -803,10 +803,10 @@ async fn test_sparse_write_with_an_unavailable_partition() {
         .await
         .unwrap();
 
-    // The omitted partition column defaults to 'a', routing only to the healthy partition.
+    // The partition column is supplied explicitly, routing only to the healthy partition.
     for value in [1, 2] {
         let sql = format!(
-            "INSERT INTO sparse_writes (__table_id,__tsid,site,ts,val) VALUES (1,7,'east',1000,{value})"
+            "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','east',1000,{value})"
         );
         run_sql(&instance, &sql, QueryContext::arc()).await.unwrap();
     }
@@ -1033,13 +1033,13 @@ async fn test_sparse_alter_first_after_split_and_compaction() {
     for sql in [
         "CREATE TABLE sparse_alter_repartition (
             __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
-            host STRING, site STRING DEFAULT 'east', ts TIMESTAMP TIME INDEX, val DOUBLE,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val DOUBLE,
             PRIMARY KEY (__table_id, __tsid, host, site)
          ) PARTITION ON COLUMNS(host) (host < 'm', host >= 'm')
          WITH ('primary_key_encoding'='SpArSe', 'append_mode'='true')",
-        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val) VALUES
-            (1, 10, 'b', 1, 1.0),
-            (2, 20, 'z', 2, 2.0)",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val) VALUES
+            (1, 10, 'b', 'east', 1, 1.0),
+            (2, 20, 'z', 'east', 2, 2.0)",
         "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
         "ALTER TABLE sparse_alter_repartition ADD COLUMN env STRING PRIMARY KEY FIRST",
         "ALTER TABLE sparse_alter_repartition ADD COLUMN az STRING PRIMARY KEY AFTER host",
@@ -1054,10 +1054,10 @@ async fn test_sparse_alter_first_after_split_and_compaction() {
     }
     instance.cache_invalidator().invalidate_all().unwrap();
     for sql in [
-        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val, env) VALUES
-            (4, 40, 'b', 5, 5.0, 'prod'),
-            (5, 50, 'j', 6, 6.0, 'prod'),
-            (6, 60, 'z', 7, 7.0, 'prod')",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val, env) VALUES
+            (4, 40, 'b', 'east', 5, 5.0, 'prod'),
+            (5, 50, 'j', 'east', 6, 6.0, 'prod'),
+            (6, 60, 'z', 'east', 7, 7.0, 'prod')",
         "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
     ] {
         run_sql(instance, sql, ctx.clone()).await.unwrap();

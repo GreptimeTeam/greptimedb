@@ -27,7 +27,7 @@ use snafu::{ResultExt, ensure};
 use store_api::metadata::ColumnMetadata;
 use store_api::storage::{RegionId, TableId};
 use table::metadata::TableInfo;
-use table::requests::AlterKind;
+use table::requests::{AlterKind, AlterTableRequest};
 use table::table_name::TableName;
 
 use crate::cache_invalidator::{CacheInvalidatorRef, Context};
@@ -100,17 +100,53 @@ impl AlterTableExecutor {
         Ok(())
     }
 
+    /// Builds new table info without revalidating the sparse tag-default rule.
+    ///
+    /// Used when resuming a persisted `UpdateMetadata` state: the check ran in
+    /// `on_prepare` before the state was persisted, and re-running it could
+    /// reject a catalog update after the regions were already altered. New
+    /// procedures must use `validate_and_build_new_table_info` instead.
+    pub(crate) fn build_new_table_info(
+        table_info: &TableInfo,
+        alter_table_expr: AlterTableExpr,
+    ) -> Result<TableInfo> {
+        let request = alter_expr_to_request(
+            table_info.table_id(),
+            alter_table_expr,
+            Some(&table_info.meta),
+        )
+        .context(error::ConvertAlterTableRequestSnafu)?;
+
+        build_new_table_info_from_request(table_info, request)
+    }
+
     /// Validates the alter table expression and builds the new table info.
     ///
     /// This validation is performed early to ensure the alteration is valid before
     /// proceeding to the `on_alter_metadata` state, where regions have already been altered.
     /// Building the new table info here allows us to catch any issues with the
     /// alteration before committing metadata changes.
-    pub(crate) fn validate_alter_table_expr(
+    pub(crate) fn validate_and_build_new_table_info(
         table_info: &TableInfo,
         alter_table_expr: AlterTableExpr,
     ) -> Result<TableInfo> {
-        build_new_table_info(table_info, alter_table_expr)
+        let request = alter_expr_to_request(
+            table_info.table_id(),
+            alter_table_expr,
+            Some(&table_info.meta),
+        )
+        .context(error::ConvertAlterTableRequestSnafu)?;
+
+        // Re-check against the table info loaded by the procedure, not the
+        // frontend's cached schema. A concurrent DROP can remove an
+        // `ADD COLUMN IF NOT EXISTS` target between the frontend validation
+        // and the table lock; under the lock that column is new and may carry
+        // a non-NULL tag default.
+        table_info
+            .check_sparse_mito_alter_tag_defaults(&request.alter_kind)
+            .context(error::TableSnafu)?;
+
+        build_new_table_info_from_request(table_info, request)
     }
 
     /// Updates table metadata for alter table operation.
@@ -293,21 +329,20 @@ pub(crate) fn make_alter_region_request(
 
 /// Builds new table info after alteration.
 ///
-/// This function creates a new table info by applying the alter table expression
+/// This function creates a new table info by applying the alter table request
 /// to the existing table info. For add column operations, it increments the
 /// `next_column_id` by the number of columns being added, which may result in gaps
-/// in the column id sequence.
-fn build_new_table_info(
+/// in the column id sequence. The caller is responsible for validating the
+/// request; recovery paths deliberately skip that validation.
+fn build_new_table_info_from_request(
     table_info: &TableInfo,
-    alter_table_expr: AlterTableExpr,
+    request: AlterTableRequest,
 ) -> Result<TableInfo> {
     let table_info = table_info.clone();
     let schema_name = &table_info.schema_name;
     let catalog_name = &table_info.catalog_name;
     let table_name = &table_info.name;
     let table_id = table_info.ident.table_id;
-    let request = alter_expr_to_request(table_id, alter_table_expr, Some(&table_info.meta))
-        .context(error::ConvertAlterTableRequestSnafu)?;
 
     let new_meta = table_info
         .meta

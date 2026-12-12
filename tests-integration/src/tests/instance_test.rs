@@ -6346,21 +6346,21 @@ async fn test_exemplar_precreated_precision_and_label_defaults(
         ctx.set_extension(AUTO_CREATE_TABLE_KEY, "false");
     }
     let ctx = Arc::new(ctx);
-    for default in ["", "DEFAULT NULL", "DEFAULT 'east'"] {
-        execute_sql(
-            frontend,
-            &format!(
-                "CREATE TABLE {METRICS_EXEMPLARS_TABLE} (
-                    __table_id INT UNSIGNED NOT NULL,
-                    __tsid BIGINT UNSIGNED NOT NULL,
-                    greptime_timestamp TIMESTAMP(6) TIME INDEX,
-                    greptime_metric STRING, site STRING {default},
-                    greptime_value DOUBLE, greptime_exemplar_labels JSON2,
-                    PRIMARY KEY (__table_id, __tsid, greptime_metric, site)
-                ) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
-            ),
+    let create_table = |default: &str| {
+        format!(
+            "CREATE TABLE {METRICS_EXEMPLARS_TABLE} (
+                __table_id INT UNSIGNED NOT NULL,
+                __tsid BIGINT UNSIGNED NOT NULL,
+                greptime_timestamp TIMESTAMP(6) TIME INDEX,
+                greptime_metric STRING, site STRING {default},
+                greptime_value DOUBLE, greptime_exemplar_labels JSON2,
+                PRIMARY KEY (__table_id, __tsid, greptime_metric, site)
+            ) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
         )
-        .await;
+    };
+
+    for default in ["", "DEFAULT NULL"] {
+        execute_sql(frontend, &create_table(default)).await;
         let request = ExemplarBatch::try_new(vec![Exemplar {
             metric: "metric".into(),
             series_labels: BTreeMap::new().into(),
@@ -6372,33 +6372,25 @@ async fn test_exemplar_precreated_precision_and_label_defaults(
         let result = frontend
             .write_exemplars_prepared(request, ctx.clone())
             .await;
-        if default == "DEFAULT 'east'" {
-            let error = result.unwrap_err();
-            assert!(
-                error.output_msg().contains("non-NULL defaults"),
-                "{error:?}"
-            );
-        } else {
-            assert_eq!(
-                result
-                    .unwrap()
-                    .write_progress()
-                    .await
-                    .into_result()
-                    .unwrap(),
-                1
-            );
-            let series = frontend
-                .query_exemplars(
-                    Query::parse("metric{site=\"\"}".into(), "-0.001", "0", "public").unwrap(),
-                    QueryContext::arc(),
-                )
+        assert_eq!(
+            result
+                .unwrap()
+                .write_progress()
                 .await
-                .unwrap();
-            assert_eq!(series.len(), 1);
-            assert!(!series[0].series_labels.contains_key("site"));
-            assert_eq!(series[0].exemplars[0].timestamp, -0.001);
-        }
+                .into_result()
+                .unwrap(),
+            1
+        );
+        let series = frontend
+            .query_exemplars(
+                Query::parse("metric{site=\"\"}".into(), "-0.001", "0", "public").unwrap(),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(series.len(), 1);
+        assert!(!series[0].series_labels.contains_key("site"));
+        assert_eq!(series[0].exemplars[0].timestamp, -0.001);
         execute_sql(frontend, &format!("DROP TABLE {METRICS_EXEMPLARS_TABLE}")).await;
     }
 }

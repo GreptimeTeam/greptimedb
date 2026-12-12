@@ -26,8 +26,10 @@ use datatypes::error::time_index_not_widening_error;
 pub use datatypes::error::{Error as ConvertError, Result as ConvertResult};
 use datatypes::extension::json::json2_metadata_with_updated_settings;
 use datatypes::schema::{
-    ColumnSchema, FulltextOptions, Schema, SchemaBuilder, SchemaRef, SkippingIndexOptions,
+    ColumnDefaultConstraint, ColumnSchema, FulltextOptions, Schema, SchemaBuilder, SchemaRef,
+    SkippingIndexOptions,
 };
+use datatypes::value::Value;
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
@@ -1526,6 +1528,90 @@ impl TableInfo {
             .extra_options
             .get(PRIMARY_KEY_ENCODING)
             .is_some_and(|encoding| encoding.eq_ignore_ascii_case("sparse"))
+    }
+
+    /// Checks that an explicitly sparse Mito table does not define non-NULL
+    /// defaults on primary-key columns.
+    ///
+    /// Sparse keys encode the tag values into `__primary_key`. A writer using
+    /// stale table metadata can omit a tag whose default was added later, and
+    /// the default is not backfilled when reading the encoded key. Rejecting
+    /// non-NULL tag defaults keeps those keys valid without a wire-format
+    /// version check.
+    pub fn check_sparse_mito_tag_defaults(&self) -> Result<()> {
+        if !self.is_sparse_mito_table() {
+            return Ok(());
+        }
+        for &index in &self.meta.primary_key_indices {
+            let column = &self.meta.schema.column_schemas()[index];
+            self.check_sparse_mito_tag_default(&column.name, column.default_constraint())?;
+        }
+        Ok(())
+    }
+
+    /// Checks only the tag-default changes introduced by an ALTER request.
+    ///
+    /// Existing sparse tables may contain legacy tag defaults; unrelated
+    /// ALTERs must remain possible. Newly added key columns and explicit
+    /// `SET DEFAULT` operations are rejected unless they use NULL.
+    pub fn check_sparse_mito_alter_tag_defaults(&self, alter_kind: &AlterKind) -> Result<()> {
+        if !self.is_sparse_mito_table() {
+            return Ok(());
+        }
+        match alter_kind {
+            AlterKind::AddColumns { columns } => {
+                for column in columns {
+                    if column.is_key
+                        && self
+                            .meta
+                            .schema
+                            .column_schema_by_name(&column.column_schema.name)
+                            .is_none()
+                    {
+                        self.check_sparse_mito_tag_default(
+                            &column.column_schema.name,
+                            column.column_schema.default_constraint(),
+                        )?;
+                    }
+                }
+            }
+            AlterKind::SetDefaults { defaults } => {
+                let primary_keys: HashSet<&str> = self
+                    .meta
+                    .primary_key_indices
+                    .iter()
+                    .map(|&index| self.meta.schema.column_schemas()[index].name.as_str())
+                    .collect();
+                for default in defaults {
+                    if primary_keys.contains(default.column_name.as_str()) {
+                        self.check_sparse_mito_tag_default(
+                            &default.column_name,
+                            default.default_constraint.as_ref(),
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_sparse_mito_tag_default(
+        &self,
+        column: &str,
+        default: Option<&ColumnDefaultConstraint>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(
+                default,
+                None | Some(ColumnDefaultConstraint::Value(Value::Null))
+            ),
+            error::SparseMitoTagDefaultSnafu {
+                table: self.full_table_name(),
+                column,
+            }
+        );
+        Ok(())
     }
 
     /// Return true if the table's TTL is `instant`.

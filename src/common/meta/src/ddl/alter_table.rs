@@ -144,7 +144,7 @@ impl AlterTableProcedure {
 
         // Safety: filled in `fill_table_info`.
         let table_info_value = self.data.table_info_value.as_ref().unwrap();
-        let new_table_info = AlterTableExecutor::validate_alter_table_expr(
+        let new_table_info = AlterTableExecutor::validate_and_build_new_table_info(
             &table_info_value.table_info,
             self.data.task.alter_table.clone(),
         )?;
@@ -206,7 +206,7 @@ impl AlterTableProcedure {
                     table_id: physical_table_id
                 }
             );
-            // validate_alter_table_expr() has already parsed this single skip-WAL option.
+            // validate_and_build_new_table_info() has already parsed this single skip-WAL option.
             let Some(skip_wal) = skip_wal_value(alter_kind) else {
                 return UnexpectedSnafu {
                     err_msg: "missing or invalid skip_wal value after validation".to_string(),
@@ -455,7 +455,11 @@ impl AlterTableProcedure {
         // Gets the table info from the cache or builds it.
         let  new_info = match &self.new_table_info {
             Some(cached) => cached.clone(),
-            None => AlterTableExecutor::validate_alter_table_expr(
+            // Recovery can reach this branch after the old metasrv already
+            // altered the regions. The check ran in `on_prepare` for new
+            // procedures, so rebuild without re-running it; rejecting here
+            // would leave regions and catalog with different schemas.
+            None => AlterTableExecutor::build_new_table_info(
                 &table_info_value.table_info,
                 self.data.task.alter_table.clone(),
                )
