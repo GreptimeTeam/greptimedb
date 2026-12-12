@@ -2361,7 +2361,7 @@ groups:
               legendFormat: '[{{instance}}]-[{{pod}}]-p50'
         - title: Create and Seal-to-Durable P99
           type: timeseries
-          description: P99 of one object create at the object store, client retries included, and of seal to durable, which adds the wait for an upload slot and any repeated attempts. A wide gap is a reason to check the Upload Queue and Create Failures panels.
+          description: P99 of one object create at the object store, client retries included, and of seal to durable, which adds the wait for an upload slot and any repeated attempts. Create also counts failed attempts and the create at open, while seal to durable counts only batches that became durable, so a wide gap is a reason to check the Upload Queue and Create Failures panels, not a measure of the slot wait.
           unit: s
           queries:
             - expr: histogram_quantile(0.99, sum by(instance, pod, le) (rate(greptime_logstore_object_store_wal_create_seconds_bucket{instance=~"$datanode"}[$__rate_interval])))
