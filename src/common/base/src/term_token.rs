@@ -16,12 +16,15 @@
 //!
 //! Bloom pruning is only sound if the index splits text exactly where
 //! `matches_term` sees word boundaries, so both use [`classify_char`], and the
-//! query side derives its probes with [`extract_term_probes`] and [`extract_like_probes`].
+//! query side derives its probes with [`extract_term_probes`],
+//! [`extract_like_probes`] and [`extract_regex_probes`].
 
 use std::ops::Range;
 
 use icu_properties::props::Script;
 use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
+use regex_syntax::ParserBuilder;
+use regex_syntax::ast::{self, Flag, FlagsItemKind};
 use regex_syntax::hir::{Hir, HirKind, Look, LookSet};
 
 /// Classes of characters that decide where `matches_term` sees a word boundary.
@@ -216,6 +219,181 @@ fn leading_literal(hir: &Hir) -> Option<&[u8]> {
     }
 }
 
+/// Returns tokens that every text satisfying `text ~ pattern` contains, as
+/// produced by [`tokenize`].
+///
+/// A `~` match may begin and end anywhere in the text, so a literal's edge is a
+/// token boundary only where the pattern proves it: a run bracketed by the
+/// literal's own separators, or one next to `^`/`$`, which only hold at a text
+/// edge or beside a line break. Classes, `.`, `\b`, repetitions that can match
+/// nothing and every other node contribute no literals of their own.
+///
+/// Returns no probes when the pattern does not parse or sets the case-insensitive
+/// flag: `(?i)abc` matches `ABC`, whose only token is not `abc`, and `(?i)k`
+/// matches U+212A KELVIN SIGN. A probe taken from the pattern text would prune
+/// row groups that match.
+pub fn extract_regex_probes(pattern: &str) -> Vec<String> {
+    if sets_case_insensitive_flag(pattern) {
+        return Vec::new();
+    }
+    let Ok(hir) = ParserBuilder::new().utf8(true).build().parse(pattern) else {
+        return Vec::new();
+    };
+    let mut probes = Vec::new();
+    collect_regex_probes(&hir, false, false, &mut probes);
+    probes.sort_unstable();
+    probes.dedup();
+    probes
+}
+
+/// Returns whether `pattern` sets the case-insensitive flag anywhere, textually or
+/// in a group. A pattern that does not parse also returns `true`; it has no probes.
+fn sets_case_insensitive_flag(pattern: &str) -> bool {
+    struct FlagsFinder {
+        found: bool,
+    }
+
+    impl ast::Visitor for FlagsFinder {
+        type Output = bool;
+        type Err = std::convert::Infallible;
+
+        fn finish(self) -> Result<bool, Self::Err> {
+            Ok(self.found)
+        }
+
+        fn visit_pre(&mut self, ast: &ast::Ast) -> Result<(), Self::Err> {
+            let flags = match ast {
+                ast::Ast::Flags(set) => Some(&set.flags),
+                ast::Ast::Group(group) => group.flags(),
+                _ => None,
+            };
+            if let Some(flags) = flags {
+                self.found |= flags
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.kind, FlagsItemKind::Flag(Flag::CaseInsensitive)));
+            }
+            Ok(())
+        }
+    }
+
+    let Ok(ast) = ast::parse::Parser::new().parse(pattern) else {
+        return true;
+    };
+    ast::visit(&ast, FlagsFinder { found: false }).unwrap_or(true)
+}
+
+/// A side of a position in the text: the character after it starts a token when it
+/// is a separator, and the character before it ends a token when it is one.
+#[derive(Clone, Copy)]
+enum Side {
+    Start,
+    End,
+}
+
+/// Pushes the tokens of every match of `hir` that are whole tokens in the text.
+///
+/// `left_bounded` and `right_bounded` say that the position at the start and the
+/// end of `hir` provably touches a token separator, so a run reaching that side is
+/// a token of the text and not only of the match.
+fn collect_regex_probes(
+    hir: &Hir,
+    left_bounded: bool,
+    right_bounded: bool,
+    probes: &mut Vec<String>,
+) {
+    match hir.kind() {
+        HirKind::Literal(literal) => {
+            // Byte-mode patterns can spell a literal that is not UTF-8, which no
+            // token of the text can equal.
+            if let Ok(text) = std::str::from_utf8(&literal.0) {
+                push_literal_probes(text, left_bounded, right_bounded, probes);
+            }
+        }
+        HirKind::Concat(subs) => {
+            for (i, sub) in subs.iter().enumerate() {
+                let left = match i.checked_sub(1) {
+                    Some(prev) => touches_separator(&subs[prev], Side::End),
+                    None => left_bounded,
+                };
+                let right = match subs.get(i + 1) {
+                    Some(next) => touches_separator(next, Side::Start),
+                    None => right_bounded,
+                };
+                collect_regex_probes(sub, left, right, probes);
+            }
+        }
+        HirKind::Alternation(subs) => {
+            // A match satisfies one branch, so only what all branches require is
+            // guaranteed to be in it.
+            let mut common = Vec::new();
+            for (i, sub) in subs.iter().enumerate() {
+                let mut branch = Vec::new();
+                collect_regex_probes(sub, left_bounded, right_bounded, &mut branch);
+                branch.sort_unstable();
+                branch.dedup();
+                if i == 0 {
+                    common = branch;
+                } else {
+                    common.retain(|probe| branch.binary_search(probe).is_ok());
+                }
+                if common.is_empty() {
+                    return;
+                }
+            }
+            probes.append(&mut common);
+        }
+        HirKind::Repetition(rep) => {
+            // A match of a repetition with a minimum of zero may skip the body. A
+            // repetition also merges its body's edge run with the next copy, so the body
+            // has no bound of its own even next to separators: `x (?:alpha)+ y` matches
+            // `x alphaalpha y`, whose only token is not `alpha`.
+            if rep.min >= 1 {
+                collect_regex_probes(&rep.sub, false, false, probes);
+            }
+        }
+        HirKind::Capture(capture) => {
+            collect_regex_probes(&capture.sub, left_bounded, right_bounded, probes);
+        }
+        _ => {}
+    }
+}
+
+/// Returns whether the position at `side` of `hir` provably touches a token
+/// separator in every text it matches: for [`Side::Start`] the character after the
+/// position, for [`Side::End`] the character before it.
+fn touches_separator(hir: &Hir, side: Side) -> bool {
+    match hir.kind() {
+        HirKind::Literal(literal) => match std::str::from_utf8(&literal.0) {
+            Ok(text) => match side {
+                Side::Start => text.chars().next().is_some_and(is_separator),
+                Side::End => text.chars().next_back().is_some_and(is_separator),
+            },
+            Err(_) => false,
+        },
+        // `^` and `$` hold at a text edge or beside a line break, which are
+        // separators of the class the index splits at.
+        HirKind::Look(look) => match side {
+            Side::Start => matches!(look, Look::End | Look::EndLF | Look::EndCRLF),
+            Side::End => matches!(look, Look::Start | Look::StartLF | Look::StartCRLF),
+        },
+        HirKind::Capture(capture) => touches_separator(&capture.sub, side),
+        HirKind::Repetition(rep) => rep.min >= 1 && touches_separator(&rep.sub, side),
+        HirKind::Concat(subs) => match side {
+            Side::Start => subs.first().is_some_and(|sub| touches_separator(sub, side)),
+            Side::End => subs.last().is_some_and(|sub| touches_separator(sub, side)),
+        },
+        HirKind::Alternation(subs) => {
+            !subs.is_empty() && subs.iter().all(|sub| touches_separator(sub, side))
+        }
+        _ => false,
+    }
+}
+
+fn is_separator(c: char) -> bool {
+    classify_char(c) == CharClass::Other
+}
+
 /// Pushes the tokens of `literal` that stay whole tokens wherever `literal`
 /// occurs. A side is bounded when the character beyond it can't extend the
 /// adjacent run.
@@ -356,5 +534,91 @@ mod tests {
         for (pattern, expected) in cases {
             assert_eq!(extract_like_probes(pattern), expected, "pattern: {pattern}");
         }
+    }
+
+    #[test]
+    fn test_regex_probes() {
+        let cases: [(&str, &[&str]); 23] = [
+            // `~` matches anywhere in the text, so only the literal's own separators
+            // prove that a run is a whole token.
+            ("alpha", &[]),
+            ("refuse", &[]),
+            ("code=alpha status", &["alpha"]),
+            ("timeout while connecting", &["while"]),
+            // `^` and `$` hold at a text edge or beside a line break.
+            ("^error: disk", &["error"]),
+            ("error: disk$", &["disk"]),
+            ("(?m)^error: disk", &["error"]),
+            ("^error: disk$", &["disk", "error"]),
+            // An alternation requires only what every branch requires.
+            ("alpha|beta", &[]),
+            ("x alpha y|z alpha w", &["alpha"]),
+            // A repetition merges the body's edge run with the next copy, so the body
+            // is not a token even when its neighbours in the pattern are separators:
+            // `x (?:alpha)+ y` matches `x alphaalpha y`, which has no `alpha` token.
+            ("x (?:alpha)+ y", &[]),
+            ("x (?:alpha){2} y", &[]),
+            ("x (?:alpha){2,} y", &[]),
+            ("x (?:alpha){1,3} y", &[]),
+            // A separator inside the body still brackets the run it repeats.
+            ("x (?:=alpha=)+ y", &["alpha"]),
+            // A repetition that can match nothing may skip its body.
+            ("x (?:alpha)? y", &[]),
+            ("a*b", &[]),
+            // Classes, `.` and `\b` contribute nothing.
+            ("x [0-9]alpha y", &[]),
+            ("x .alpha y", &[]),
+            (r"\berror\b", &[]),
+            // Escapes and the Unicode classes the term and `LIKE` probes cover.
+            (r"x \(alpha\) y", &["alpha"]),
+            ("错误error日志", &["error", "日志", "错误"]),
+            // A case-insensitive flag matches text without the pattern's characters.
+            ("(?i)abc", &[]),
+        ];
+        for (pattern, expected) in cases {
+            assert_eq!(
+                extract_regex_probes(pattern),
+                expected,
+                "pattern: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_regex_probes_reject_case_insensitive_flags() {
+        for pattern in [
+            "(?i)abc",
+            "x (?i)alpha y",
+            "(?i:alpha)",
+            "x (?i:alpha) y",
+            "a(?i)b",
+            "(?i)1alpha2",
+        ] {
+            assert!(
+                extract_regex_probes(pattern).is_empty(),
+                "pattern: {pattern}"
+            );
+        }
+        // A pattern that does not parse has no probes either.
+        assert!(extract_regex_probes("(").is_empty());
+        assert!(extract_regex_probes(r"\p{NoSuchProperty}").is_empty());
+    }
+
+    /// Pins the one HIR shape the extractor reads: adjacent literal characters merge
+    /// into a single `Literal`, so a plain pattern reaches `push_literal_probes` as a
+    /// whole and its runs are computed on the full string. How `(?i)` lowers is not
+    /// pinned: `extract_regex_probes` rejects those patterns from the AST before it
+    /// parses the HIR, so a crate upgrade that changes their shape changes no probe.
+    #[test]
+    fn test_regex_probes_pin_hir_shape() {
+        let hir = ParserBuilder::new()
+            .utf8(true)
+            .build()
+            .parse("abc")
+            .unwrap();
+        let HirKind::Literal(literal) = hir.kind() else {
+            panic!("a plain pattern is a single Literal node");
+        };
+        assert_eq!(&literal.0[..], b"abc");
     }
 }

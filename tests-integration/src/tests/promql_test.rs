@@ -15537,7 +15537,6 @@ async fn native_promql_columnar_config_preserves_parquet_raw_scan() {
     const INTEGER: &str = "native_columnar_int";
     const FLOAT: &str = "native_columnar_float";
     let mito_config = mito2::config::MitoConfig {
-        experimental_enable_series_index: true,
         ..Default::default()
     };
     let (standalone, observer) = native_test_instance(
@@ -15597,18 +15596,9 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
     common_telemetry::init_default_ut_logging();
     const PHYSICAL: &str = "native_columnar_fused_phy";
     const TABLE: &str = "native_columnar_fused";
-    let mito_config = mito2::config::MitoConfig {
-        experimental_enable_series_index: true,
-        experimental_series_index_min_files: 1,
-        // Slow the periodic pass, so the manual build below is what publishes the index.
-        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-        ..Default::default()
-    };
-    let builder = GreptimeDbStandaloneBuilder::new("native_promql_columnar_fused")
-        .with_mito_config(mito_config);
+    let builder = GreptimeDbStandaloneBuilder::new("native_promql_columnar_fused");
     let (standalone, observer) = native_test_instance(builder).await;
     let instance = standalone.fe_instance().clone();
-    // One flushed SST is enough for a manual build, which skips the periodic four-file trigger.
     execute_all(
         &instance,
         &format!(
@@ -15618,8 +15608,7 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('a', 120000, 30), \
              ('b', 60000, 20), ('b', 120000, 60); \
-             ADMIN FLUSH_TABLE('{PHYSICAL}'); \
-             ADMIN BUILD_SERIES_INDEX('{PHYSICAL}');"
+             ADMIN FLUSH_TABLE('{PHYSICAL}');"
         ),
         QueryContext::arc(),
     )
@@ -15722,11 +15711,38 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
     assert_eq!(matched_rows, vec![(120_000, "b".to_string(), 80.0)]);
 }
 
-/// No published series index: the columnar `Float64` selector must answer from the raw memtable
-/// and from an unindexed SST instead of failing to plan.
+/// Collects series parts so the fallback cases can remove the index for a specific flush.
+async fn narthex_index_parts(
+    standalone: &crate::standalone::GreptimeDbStandalone,
+    table_name: &str,
+) -> (object_store::ObjectStore, std::collections::HashSet<String>) {
+    let table = standalone
+        .fe_instance()
+        .catalog_manager()
+        .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, table_name, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = store_api::storage::RegionId::new(table.table_info().table_id(), 0);
+    let region = standalone.mito_engine.find_region(id).unwrap();
+    let layer = region.access_layer();
+    let store = layer.object_store().clone();
+    let paths = store
+        .list_with(&layer.build_region_dir(id))
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.path().to_owned())
+        .filter(|path| path.ends_with(".series"))
+        .collect();
+    (store, paths)
+}
+
+/// The columnar Float64 selector can discover keys from memtables and SSTs with missing indexes.
 #[rstest]
 #[case::memtable("memtable", false)]
-#[case::unindexed_sst("unindexed_sst", true)]
+#[case::missing_index("missing_index", true)]
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_columnar_unindexed_float64_matches_legacy(
     #[case] stage: &str,
@@ -15736,9 +15752,7 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
     const PHYSICAL: &str = "native_columnar_unindexed_phy";
     const TABLE: &str = "native_columnar_unindexed";
     let mito_config = mito2::config::MitoConfig {
-        experimental_enable_series_index: true,
-        experimental_series_index_min_files: 1,
-        // No periodic build, so neither case ever gets an index.
+        // Keep background repair out of the fallback assertion.
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -15768,6 +15782,11 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
             QueryContext::arc(),
         )
         .await;
+        let (store, paths) = narthex_index_parts(&standalone, PHYSICAL).await;
+        assert!(!paths.is_empty());
+        for path in paths {
+            store.delete(&path).await.unwrap();
+        }
     }
     // Both samples of each series fall in the 2m window: 10 + 30 and 20 + 60.
     let expected = vec![
@@ -15804,8 +15823,7 @@ async fn native_promql_columnar_unindexed_float64_matches_legacy(
     );
 }
 
-/// An index over the first SST only: the newer rows still in the memtable, then flushed into a
-/// second unindexed SST, must answer the same sums.
+/// A query over the first indexed SST and a second source without its index returns both series.
 #[rstest]
 #[case::partial_memtable("partial_memtable", false)]
 #[case::partial_sst("partial_sst", true)]
@@ -15818,9 +15836,7 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
     const PHYSICAL: &str = "native_columnar_partial_phy";
     const TABLE: &str = "native_columnar_partial";
     let mito_config = mito2::config::MitoConfig {
-        experimental_enable_series_index: true,
-        experimental_series_index_min_files: 1,
-        // Slow the periodic pass, so only the manual build below publishes an index.
+        // Keep background repair out of the fallback assertion.
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -15841,20 +15857,26 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('b', 60000, 20); \
              ADMIN FLUSH_TABLE('{PHYSICAL}'); \
-             ADMIN BUILD_SERIES_INDEX('{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 120000, 30), ('b', 120000, 60);"
         ),
         QueryContext::arc(),
     )
     .await;
     if flush {
-        // The new SST stays unindexed: the build above is not repeated.
+        let (_, previous) = narthex_index_parts(&standalone, PHYSICAL).await;
+        assert!(!previous.is_empty());
         execute_all(
             &instance,
             &format!("ADMIN FLUSH_TABLE('{PHYSICAL}');"),
             QueryContext::arc(),
         )
         .await;
+        let (store, paths) = narthex_index_parts(&standalone, PHYSICAL).await;
+        let added = paths.difference(&previous).collect::<Vec<_>>();
+        assert!(!added.is_empty());
+        for path in added {
+            store.delete(path).await.unwrap();
+        }
     }
     // Both samples of each series fall in the 2m window: 10 + 30 and 20 + 60.
     let expected = vec![
@@ -16048,6 +16070,93 @@ async fn native_promql_dynamic_scalars_match_prometheus_and_legacy() {
         \n+---------------------+-----------------------------------+--------+\
         \n| 1970-01-01T00:00:00 | 1.0                               | 1      |\
         \n+---------------------+-----------------------------------+--------+"
+    );
+}
+
+/// A native histogram scaled by a per-point scalar runs natively: `time()` reaches each histogram
+/// sample with the forms a constant scalar has, and the existing plan answers the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_dynamic_scalar_scales_native_histograms() {
+    use api::greptime_proto::io::prometheus::write::v2::Histogram;
+    use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_dynamic_scalar_histogram",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    let request = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "dyn_hist"), ("job", "api"), ("host", "a")],
+        [600_000, 1_200_000]
+            .into_iter()
+            .map(|timestamp| Histogram {
+                timestamp,
+                count: Some(Count::CountInt(4)),
+                zero_count: Some(ZeroCount::ZeroCountInt(4)),
+                sum: 8.0,
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let response = router
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&request.encode_to_vec()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        204,
+        "{:?}",
+        to_bytes(response.into_body(), usize::MAX).await.unwrap()
+    );
+
+    let sql = "TQL EVAL (600, 1200, '600s') dyn_hist * time()";
+    let labels = vec!["host=a".to_string(), "job=api".to_string()];
+    observer.clear();
+    let native = native_tql_output(&instance, sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{sql} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = histogram_label_rows(native).await;
+    assert_eq!(
+        native_rows,
+        vec![
+            (600_000, labels.clone(), 2_400.0, 4_800.0),
+            (1_200_000, labels, 4_800.0, 9_600.0),
+        ],
+        "{sql}: every histogram is scaled by its own evaluation time in seconds"
+    );
+
+    observer.clear();
+    let legacy = histogram_label_rows(native_tql_output(&instance, sql, false).await).await;
+    assert!(
+        observer.fused().is_none(),
+        "{sql} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        native_rows, legacy,
+        "{sql} must answer the existing plan's rows"
     );
 }
 
@@ -20569,8 +20678,6 @@ async fn narthex_native_histograms_match_parquet() {
     // A plan observer plugin cannot survive the rebuild below, so `TQL ANALYZE` shows the route.
     let builder = GreptimeDbStandaloneBuilder::new("narthex_native_histograms")
         .with_mito_config(mito2::config::MitoConfig {
-            experimental_enable_series_index: true,
-            experimental_series_index_min_files: 1,
             experimental_series_index_maintenance_interval: Duration::from_secs(3600),
             ..Default::default()
         })

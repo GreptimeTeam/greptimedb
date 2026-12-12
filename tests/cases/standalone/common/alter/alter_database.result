@@ -471,3 +471,11 @@ DROP DATABASE alter_database;
 
 Affected Rows: 0
 
+USE public;
+
+Affected Rows: 0
+
+ALTER DATABASE information_schema SET 'ttl'='1h';
+
+Error: 1001(Unsupported), Schema `information_schema` is read-only
+

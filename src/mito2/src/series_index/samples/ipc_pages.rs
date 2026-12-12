@@ -325,9 +325,14 @@ fn number<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
 // Unfiltered scans can read the adjacent sample and key payloads with the directory.
 pub(super) const MAX_COALESCED_GROUP: u64 = 256 * 1024;
 
-pub(super) fn record_group_io(metrics: &mut ColumnarReadMetrics, bytes: usize, started: Instant) {
+pub(super) fn record_group_io(
+    metrics: &mut ColumnarReadMetrics,
+    reads: u64,
+    bytes: usize,
+    started: Instant,
+) {
     *metrics.bytes.entry("ipc_group_read").or_default() += bytes as u64;
-    *metrics.counts.entry("ipc_group_read").or_default() += 1;
+    *metrics.counts.entry("ipc_group_read").or_default() += reads;
     metrics.add_elapsed("ipc_group_range_wall", started.elapsed());
 }
 
@@ -336,6 +341,17 @@ struct ReadChunk {
     first: usize,
     decoded: usize,
     range: Range<u64>,
+}
+
+fn key_window_range(chunks: &[ReadChunk]) -> Range<u64> {
+    let mut window = chunks[0].range.clone();
+    for next in &chunks[1..] {
+        if next.range.start != window.end || next.range.end - window.start > MAX_COALESCED_GROUP {
+            break;
+        }
+        window.end = next.range.end;
+    }
+    window
 }
 
 #[derive(Default)]
@@ -401,7 +417,7 @@ impl Decoder {
         } else {
             let read_started = Instant::now();
             let window = reader.read(window_start..end).await.context(OpenDalSnafu)?;
-            record_group_io(metrics, window.len(), read_started);
+            record_group_io(metrics, 1, window.len(), read_started);
             if whole {
                 *metrics.counts.entry("payload_reads").or_default() += 1;
             }
@@ -499,7 +515,7 @@ impl Decoder {
                 bytes.len() as u64 == group.key_end - start,
                 "truncated IPC payload window",
             )?;
-            record_group_io(metrics, bytes.len(), started);
+            record_group_io(metrics, 1, bytes.len(), started);
             *metrics.bytes.entry("fetched").or_default() += bytes.len() as u64;
             *metrics.counts.entry("payload_reads").or_default() += 1;
             metrics.add_elapsed("columnar_payload_fetch_wall", started.elapsed());
@@ -512,57 +528,8 @@ impl Decoder {
         } else {
             grouped_payload.as_ref()
         };
-        let batch = if !needs_samples {
-            None
-        } else {
-            let len = group.payload_end - group.start;
-            require(
-                len <= MAX_SAMPLE_BYTES as u64,
-                "IPC sample page exceeds byte limit",
-            )?;
-            // Arrow can retain the input and copy its columns for a scattered projection.
-            let copies =
-                usize::from(payload_window.is_none()) + 1 + usize::from(page_schema.is_some());
-            reserve_scan(reservation, len as usize * copies)?;
-            let sample_started = Instant::now();
-            let payload = if let Some(bytes) = payload_window {
-                bytes.slice(..len as usize)
-            } else {
-                let payload = reader
-                    .read(group.start..group.payload_end)
-                    .await
-                    .context(OpenDalSnafu)?;
-                *metrics.bytes.entry("fetched").or_default() += payload.len() as u64;
-                *metrics.counts.entry("payload_reads").or_default() += 1;
-                record_group_io(metrics, payload.len(), sample_started);
-                payload
-            };
-            metrics.add_elapsed("columnar_payload_fetch_wall", sample_started.elapsed());
-            let decode_started = Instant::now();
-            let batch = decode_batch(payload, disk_schema)?;
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
-            require(
-                batch.num_rows() as u64 == group.rows,
-                "IPC batch row mismatch",
-            )?;
-            Some(batch)
-        };
-        let time = if request.start.is_some() || request.end.is_some() {
-            Some(
-                datatypes::timestamp::timestamp_array_to_primitive(
-                    batch
-                        .as_ref()
-                        .ok_or_else(|| invalid("missing IPC sample page"))?
-                        .column(0),
-                )
-                .ok_or_else(|| invalid("IPC batch lacks timestamp"))?
-                .0,
-            )
-        } else {
-            None
-        };
         // Arrow Binary offsets are signed. Large keys still work through the series path.
-        let page_batches = if page_schema.is_some() && batch.is_some() {
+        let page_batches = if page_schema.is_some() && needs_samples {
             let mut decoded_key_bytes = 0u64;
             for chunk in 0..chunk_count {
                 let at = 4 + run_count * 14 + chunk * 18;
@@ -644,6 +611,65 @@ impl Decoder {
         let mut raw = Vec::new();
         let mut key_window = Bytes::new();
         let mut key_range = 0..0;
+        let batch = if !needs_samples {
+            None
+        } else {
+            let len = group.payload_end - group.start;
+            require(
+                len <= MAX_SAMPLE_BYTES as u64,
+                "IPC sample page exceeds byte limit",
+            )?;
+            // Arrow can retain the input and copy its columns for a scattered projection.
+            let copies =
+                usize::from(payload_window.is_none()) + 1 + usize::from(page_schema.is_some());
+            reserve_scan(reservation, len as usize * copies)?;
+            let sample_started = Instant::now();
+            let payload = if let Some(bytes) = payload_window {
+                bytes.slice(..len as usize)
+            } else {
+                // The directory already selected these key bytes. Both reads are required
+                // and charged before either starts, even when a time bound clips all rows.
+                key_range = key_window_range(&chunks);
+                let (payload, keys) = futures::try_join!(
+                    reader.read(group.start..group.payload_end),
+                    reader.read(key_range.clone()),
+                )
+                .context(OpenDalSnafu)?;
+                require(
+                    keys.len() as u64 == key_range.end - key_range.start,
+                    "truncated IPC key window",
+                )?;
+                key_window = keys;
+                let bytes = payload.len() + key_window.len();
+                *metrics.bytes.entry("fetched").or_default() += bytes as u64;
+                *metrics.counts.entry("payload_reads").or_default() += 2;
+                record_group_io(metrics, 2, bytes, sample_started);
+                payload
+            };
+            metrics.add_elapsed("columnar_payload_fetch_wall", sample_started.elapsed());
+            let decode_started = Instant::now();
+            let batch = decode_batch(payload, disk_schema)?;
+            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            require(
+                batch.num_rows() as u64 == group.rows,
+                "IPC batch row mismatch",
+            )?;
+            Some(batch)
+        };
+        let time = if request.start.is_some() || request.end.is_some() {
+            Some(
+                datatypes::timestamp::timestamp_array_to_primitive(
+                    batch
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing IPC sample page"))?
+                        .column(0),
+                )
+                .ok_or_else(|| invalid("IPC batch lacks timestamp"))?
+                .0,
+            )
+        } else {
+            None
+        };
         for (index, chunk) in chunks.iter().enumerate() {
             let ReadChunk {
                 rows,
@@ -658,16 +684,7 @@ impl Decoder {
                 bytes.slice((range.start - start) as usize..(range.end - start) as usize)
             } else {
                 if range.start < key_range.start || range.end > key_range.end {
-                    let mut end = range.end;
-                    for next in &chunks[index + 1..] {
-                        if next.range.start != end
-                            || next.range.end - range.start > MAX_COALESCED_GROUP
-                        {
-                            break;
-                        }
-                        end = next.range.end;
-                    }
-                    key_range = range.start..end;
+                    key_range = key_window_range(&chunks[index..]);
                     key_window = reader.read(key_range.clone()).await.context(OpenDalSnafu)?;
                     require(
                         key_window.len() as u64 == key_range.end - key_range.start,
@@ -675,7 +692,7 @@ impl Decoder {
                     )?;
                     *metrics.bytes.entry("fetched").or_default() += key_window.len() as u64;
                     *metrics.counts.entry("payload_reads").or_default() += 1;
-                    record_group_io(metrics, key_window.len(), key_started);
+                    record_group_io(metrics, 1, key_window.len(), key_started);
                 }
                 key_window.slice(
                     (range.start - key_range.start) as usize

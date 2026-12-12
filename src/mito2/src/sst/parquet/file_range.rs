@@ -30,7 +30,7 @@ use datatypes::schema::Schema;
 use mito_codec::row_converter::PrimaryKeyCodec;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::file::metadata::ParquetMetaData;
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{ColumnId, TimeSeriesRowSelector};
@@ -48,6 +48,7 @@ use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
 };
+use crate::sst::parquet::push_decoder::PrefetchedRanges;
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
     SimpleFilterContext,
@@ -91,6 +92,8 @@ pub struct FileRange {
     row_group_idx: usize,
     /// Row selection for the row group. `None` means all rows.
     row_selection: Option<RowSelection>,
+    /// Bytes of the first read of the row group, read ahead of it.
+    prefetched: Option<PrefetchedRanges>,
 }
 
 impl FileRange {
@@ -104,7 +107,17 @@ impl FileRange {
             context,
             row_group_idx,
             row_selection,
+            prefetched: None,
         }
+    }
+
+    /// Hands bytes read ahead to the reader of this range.
+    pub(crate) fn set_prefetched(&mut self, prefetched: PrefetchedRanges) {
+        self.prefetched = Some(prefetched);
+    }
+
+    pub(crate) fn take_prefetched(&mut self) -> Option<PrefetchedRanges> {
+        self.prefetched.take()
     }
 
     /// Returns true if [FileRange] selects all rows in row group.
@@ -153,11 +166,37 @@ impl FileRange {
             .unwrap_or(true) // unexpected, not skip just in case
     }
 
+    /// Prepares a read of at most `max_len` bytes that reading this range fetches
+    /// first. `None` if the latest dynamic filters prune the range or
+    /// [RowGroupReaderBuilder::read_ahead_request] declines.
+    pub(crate) fn read_ahead_request(&self, max_len: u64) -> Option<PrefetchedRanges> {
+        if !self.in_dynamic_filter_range() {
+            return None;
+        }
+        self.context.reader_builder.read_ahead_request(
+            self.row_group_idx,
+            self.row_selection.clone(),
+            max_len,
+        )
+    }
+
     /// Creates a flat reader that returns RecordBatch.
     pub async fn flat_reader(
         &self,
         selector: Option<TimeSeriesRowSelector>,
         fetch_metrics: Option<&ParquetFetchMetrics>,
+    ) -> Result<Option<FlatPruneReader>> {
+        self.flat_reader_with_prefetched(selector, fetch_metrics, None)
+            .await
+    }
+
+    /// Creates a flat reader whose first fetch is served from `prefetched` when it
+    /// covers the same ranges.
+    pub(crate) async fn flat_reader_with_prefetched(
+        &self,
+        selector: Option<TimeSeriesRowSelector>,
+        fetch_metrics: Option<&ParquetFetchMetrics>,
+        prefetched: Option<PrefetchedRanges>,
     ) -> Result<Option<FlatPruneReader>> {
         if !self.in_dynamic_filter_range() {
             return Ok(None);
@@ -171,6 +210,7 @@ impl FileRange {
                 self.row_group_idx,
                 self.row_selection.clone(),
                 fetch_metrics,
+                prefetched,
             ))
             .await?;
 
@@ -323,11 +363,13 @@ impl FileRangeContext {
         row_group_idx: usize,
         row_selection: Option<RowSelection>,
         fetch_metrics: Option<&'a ParquetFetchMetrics>,
+        prefetched: Option<PrefetchedRanges>,
     ) -> RowGroupBuildContext<'a> {
         RowGroupBuildContext {
             row_group_idx,
             row_selection,
             fetch_metrics,
+            prefetched,
         }
     }
 
@@ -549,8 +591,7 @@ impl RangeBase {
                     mask = mask.bitand(&result);
                 }
             } else if filter_ctx.semantic_type() == SemanticType::Timestamp {
-                let time_index_pos = time_index_column_index(input.num_columns());
-                let column = &input.columns()[time_index_pos];
+                let column = self.batch_time_index(input)?;
                 let result = filter.evaluate_array(column).context(RecordBatchSnafu)?;
                 mask = mask.bitand(&result);
             }
@@ -558,6 +599,29 @@ impl RangeBase {
         }
 
         Ok(Some(mask))
+    }
+
+    /// Returns the time index column of `input`, which must end with the fixed columns.
+    fn batch_time_index<'a>(&self, input: &'a RecordBatch) -> Result<&'a ArrayRef> {
+        self.ensure_fixed_columns()?;
+        Ok(input.column(time_index_column_index(input.num_columns())))
+    }
+
+    /// Decodes the primary keys of `input`, which must end with the fixed columns.
+    fn decode_batch_primary_keys(&self, input: &RecordBatch) -> Result<DecodedPrimaryKeys> {
+        self.ensure_fixed_columns()?;
+        decode_primary_keys(self.codec.as_ref(), input)
+    }
+
+    /// Fails instead of reading a projected column as a fixed one.
+    fn ensure_fixed_columns(&self) -> Result<()> {
+        ensure!(
+            self.read_format.has_fixed_columns(),
+            UnexpectedSnafu {
+                reason: "batch without the time index and internal columns has no column outside the projection",
+            }
+        );
+        Ok(())
     }
 
     /// Materializes missing sparse tags together, preserving the single-column fast path.
@@ -592,7 +656,7 @@ impl RangeBase {
             Some(decoded) => decoded,
             None => state
                 .decoded_pks
-                .insert(decode_primary_keys(self.codec.as_ref(), input)?),
+                .insert(self.decode_batch_primary_keys(input)?),
         };
         if let [(column_id, column_type)] = columns.as_slice() {
             let array = decoded.get_tag_column(*column_id, None, column_type)?;
@@ -626,7 +690,7 @@ impl RangeBase {
         }
 
         if tag_decode_state.decoded_pks.is_none() {
-            tag_decode_state.decoded_pks = Some(decode_primary_keys(self.codec.as_ref(), input)?);
+            tag_decode_state.decoded_pks = Some(self.decode_batch_primary_keys(input)?);
         }
 
         let pk_index = if self.codec.encoding() == PrimaryKeyEncoding::Sparse {
@@ -719,8 +783,7 @@ impl RangeBase {
             }
 
             if metadata.time_index_column().column_id == column_id {
-                let time_index_pos = time_index_column_index(input.num_columns());
-                columns.push(input.column(time_index_pos).clone());
+                columns.push(self.batch_time_index(input)?.clone());
                 continue;
             }
 

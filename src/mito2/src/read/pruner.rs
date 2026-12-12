@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::error::{PruneFileSnafu, Result};
 use crate::metrics::PRUNER_ACTIVE_BUILDERS;
 use crate::read::range::{FileRangeBuilder, RowGroupIndex};
+use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead};
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::{FileScanMetrics, PartitionMetrics, new_filter_metrics};
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
@@ -47,6 +48,13 @@ pub struct PartitionPruner {
     pre_filter_modes: Vec<PreFilterMode>,
     /// Current position for tracking pre-fetch progress.
     current_position: AtomicUsize,
+    /// File row groups in scan order.
+    scan_order: Vec<RowGroupIndex>,
+    /// Position in `scan_order` of the last row group built.
+    scan_position: AtomicUsize,
+    /// Reads the next row groups in `scan_order` when one is built. `None` unless
+    /// enabled by [Self::with_read_ahead].
+    read_ahead: Option<Mutex<ReadAhead>>,
 }
 
 impl PartitionPruner {
@@ -58,6 +66,7 @@ impl PartitionPruner {
         let mut dedup_set = HashSet::with_capacity(pruner.inner.stream_ctx.input.num_files());
 
         let num_memtables = pruner.inner.stream_ctx.input.num_memtables();
+        let mut scan_order = Vec::new();
         let partition_ranges = if pruner.inner.stream_ctx.input.requires_narthex_preparation() {
             &[][..]
         } else {
@@ -72,6 +81,7 @@ impl PartitionPruner {
                     .stream_ctx
                     .is_file_range_index(*row_group_index)
                 {
+                    scan_order.push(*row_group_index);
                     let file_index = row_group_index.index - num_memtables;
                     if dedup_set.contains(&file_index) {
                         continue;
@@ -89,7 +99,28 @@ impl PartitionPruner {
             file_indices,
             pre_filter_modes,
             current_position: AtomicUsize::new(0),
+            scan_order,
+            scan_position: AtomicUsize::new(0),
+            read_ahead: None,
         }
+    }
+
+    /// Reads the first row groups of the next indices ahead whenever
+    /// [Self::build_file_ranges] builds an index, and hands each read to the first
+    /// range of its index. Indices that are built out of scan order get no read ahead.
+    /// A file's later row groups are read ahead by
+    /// [build_flat_file_range_scan_stream](crate::read::scan_util::build_flat_file_range_scan_stream).
+    ///
+    /// `adaptive` is false when indices are built ahead of reading them, as sequential
+    /// scans build all files of a range at once; reaching an index then says nothing
+    /// about storage waits, so the distance stays at one index.
+    pub(crate) fn with_read_ahead(mut self, adaptive: bool) -> Self {
+        self.read_ahead = Some(Mutex::new(if adaptive {
+            ReadAhead::default()
+        } else {
+            ReadAhead::fixed()
+        }));
+        self
     }
 
     /// Gets or creates the FileRangeBuilder for a file.
@@ -106,7 +137,7 @@ impl PartitionPruner {
         let pre_filter_mode = self.pre_filter_mode(file_index);
 
         // Delegate to underlying Pruner
-        let ranges = self
+        let mut ranges = self
             .pruner
             .build_file_ranges(index, pre_filter_mode, partition_metrics, reader_metrics)
             .await?;
@@ -118,8 +149,55 @@ impl PartitionPruner {
                 self.prefetch_upcoming_files(pos, partition_metrics);
             }
         }
+        self.read_ahead_after(index, &mut ranges);
 
         Ok(ranges)
+    }
+
+    /// Hands the read of `current` to its first range and reads the next row groups
+    /// whose files are already pruned.
+    fn read_ahead_after(&self, current: RowGroupIndex, ranges: &mut [FileRange]) {
+        let Some(read_ahead) = &self.read_ahead else {
+            return;
+        };
+        let start = self.scan_position.load(Ordering::Relaxed);
+        let Some(pos) = self.scan_order[start..]
+            .iter()
+            .position(|index| *index == current)
+            .map(|offset| start + offset)
+        else {
+            return;
+        };
+        self.scan_position.store(pos, Ordering::Relaxed);
+
+        let num_memtables = self.pruner.inner.stream_ctx.input.num_memtables();
+        let mut read_ahead = read_ahead.lock().unwrap();
+        if let Some(read) = read_ahead.take(pos as u64)
+            && let Some(first) = ranges.first_mut()
+        {
+            first.set_prefetched(read);
+        }
+        let mut next_ranges = SmallVec::new();
+        for (next_pos, next) in self
+            .scan_order
+            .iter()
+            .enumerate()
+            .skip(pos + 1)
+            .take(MAX_ROW_GROUPS)
+        {
+            // Waiting for pruning would stall the scan; the background prefetch of
+            // upcoming files usually has their builders ready.
+            let Some(builder) = self.pruner.ready_file_builder(next.index - num_memtables) else {
+                break;
+            };
+            next_ranges.clear();
+            builder.build_ranges(next.row_group_index, &mut next_ranges);
+            if let Some(first) = next_ranges.first()
+                && !read_ahead.try_read(next_pos as u64, first)
+            {
+                break;
+            }
+        }
     }
 
     /// Checks whether the file range at `index` can be skipped because the
@@ -474,6 +552,15 @@ impl Pruner {
         };
         reader_metrics.filter_metrics.pruner_prune_cost += prune_start.elapsed();
         result
+    }
+
+    /// Returns the cached FileRangeBuilder of a file without waiting for pruning.
+    fn ready_file_builder(&self, file_index: usize) -> Option<Arc<FileRangeBuilder>> {
+        self.inner.file_entries[file_index]
+            .lock()
+            .unwrap()
+            .builder
+            .clone()
     }
 
     /// Gets or creates the FileRangeBuilder for a file.

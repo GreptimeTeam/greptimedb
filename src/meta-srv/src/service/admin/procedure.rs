@@ -12,30 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::{Query, State};
-use axum::response::{IntoResponse, Response};
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
+use axum::extract::State;
 use common_meta::rpc::procedure;
 use common_procedure::ProcedureId;
 use common_telemetry::info;
 use serde::{Deserialize, Serialize};
-use servers::http::result::error_result::ErrorResponse;
 use snafu::{OptionExt, ResultExt};
-use tonic::codegen::http;
 
 use crate::error::{self, RuntimeSwitchManagerSnafu};
 use crate::metasrv::Metasrv;
-use crate::service::admin::HttpHandler;
-use crate::service::admin::util;
-use crate::service::admin::util::{ErrorHandler, to_json_response, to_not_found_response};
+use crate::service::admin::util::{self, AdminQuery, AdminReply, AdminResult};
 
 #[derive(Clone)]
 pub struct ProcedureManagerHandler {
-    pub manager: RuntimeSwitchManagerRef,
+    pub metasrv: Arc<Metasrv>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -51,43 +43,29 @@ enum ProcedureManagerStatus {
 }
 
 /// Get the procedure manager status.
-#[axum_macros::debug_handler]
-pub(crate) async fn status(State(handler): State<ProcedureManagerHandler>) -> Response {
-    handler
-        .get_procedure_manager_status()
-        .await
-        .map(Json)
-        .map_err(ErrorHandler::new)
-        .into_response()
+pub(crate) async fn status(State(handler): State<ProcedureManagerHandler>) -> AdminResult {
+    Ok(AdminReply::new(
+        handler.get_procedure_manager_status().await?,
+    ))
 }
 
 /// Pause the procedure manager.
-#[axum_macros::debug_handler]
-pub(crate) async fn pause(State(handler): State<ProcedureManagerHandler>) -> Response {
-    handler
-        .pause_procedure_manager()
-        .await
-        .map(Json)
-        .map_err(ErrorHandler::new)
-        .into_response()
+pub(crate) async fn pause(State(handler): State<ProcedureManagerHandler>) -> AdminResult {
+    Ok(AdminReply::new(handler.pause_procedure_manager().await?))
 }
 
 /// Resume the procedure manager.
-#[axum_macros::debug_handler]
-pub(crate) async fn resume(State(handler): State<ProcedureManagerHandler>) -> Response {
-    handler
-        .resume_procedure_manager()
-        .await
-        .map(Json)
-        .map_err(ErrorHandler::new)
-        .into_response()
+pub(crate) async fn resume(State(handler): State<ProcedureManagerHandler>) -> AdminResult {
+    Ok(AdminReply::new(handler.resume_procedure_manager().await?))
 }
 
 impl ProcedureManagerHandler {
     pub(crate) async fn pause_procedure_manager(
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
-        self.manager
+        util::ensure_leader(&self.metasrv)?;
+        self.metasrv
+            .runtime_switch_manager()
             .pasue_procedure()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -101,7 +79,9 @@ impl ProcedureManagerHandler {
     pub(crate) async fn resume_procedure_manager(
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
-        self.manager
+        util::ensure_leader(&self.metasrv)?;
+        self.metasrv
+            .runtime_switch_manager()
             .resume_procedure()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -116,7 +96,8 @@ impl ProcedureManagerHandler {
         &self,
     ) -> crate::Result<ProcedureManagerStatusResponse> {
         let is_paused = self
-            .manager
+            .metasrv
+            .runtime_switch_manager()
             .is_procedure_paused()
             .await
             .context(RuntimeSwitchManagerSnafu)?;
@@ -129,39 +110,6 @@ impl ProcedureManagerHandler {
         };
 
         Ok(response)
-    }
-}
-
-#[async_trait::async_trait]
-impl HttpHandler for ProcedureManagerHandler {
-    async fn handle(
-        &self,
-        path: &str,
-        method: http::Method,
-        _: &HashMap<String, String>,
-    ) -> crate::Result<http::Response<String>> {
-        match method {
-            http::Method::GET => {
-                if path.ends_with("status") {
-                    let response = self.get_procedure_manager_status().await?;
-                    to_json_response(response)
-                } else {
-                    to_not_found_response()
-                }
-            }
-            http::Method::POST => {
-                if path.ends_with("pause") {
-                    let response = self.pause_procedure_manager().await?;
-                    to_json_response(response)
-                } else if path.ends_with("resume") {
-                    let response = self.resume_procedure_manager().await?;
-                    to_json_response(response)
-                } else {
-                    to_not_found_response()
-                }
-            }
-            _ => to_not_found_response(),
-        }
     }
 }
 
@@ -178,36 +126,29 @@ pub(crate) struct ProcedureStatusResponse {
 }
 
 /// Queries a submitted procedure, independently of the procedure-manager switch.
-#[axum_macros::debug_handler]
 pub(crate) async fn procedure_status(
     State(metasrv): State<Arc<Metasrv>>,
-    Query(request): Query<ProcedureStatusRequest>,
-) -> Response {
-    async {
-        util::ensure_leader(&metasrv)?;
-        let pid = request.procedure_id.parse::<ProcedureId>().map_err(|_| {
-            error::InvalidArgumentsSnafu {
-                err_msg: format!("invalid procedure id: {}", request.procedure_id),
-            }
-            .build()
+    AdminQuery(request): AdminQuery<ProcedureStatusRequest>,
+) -> AdminResult {
+    util::ensure_leader(&metasrv)?;
+    let pid = request.procedure_id.parse::<ProcedureId>().map_err(|_| {
+        error::InvalidArgumentsSnafu {
+            err_msg: format!("invalid procedure id: {}", request.procedure_id),
+        }
+        .build()
+    })?;
+    let state = metasrv
+        .procedure_manager()
+        .procedure_state(pid)
+        .await
+        .context(error::QueryProcedureSnafu)?
+        .with_context(|| error::ProcedureNotFoundSnafu {
+            pid: request.procedure_id,
         })?;
-        let state = metasrv
-            .procedure_manager()
-            .procedure_state(pid)
-            .await
-            .context(error::QueryProcedureSnafu)?
-            .with_context(|| error::ProcedureNotFoundSnafu {
-                pid: request.procedure_id,
-            })?;
-        let (_, error) = procedure::procedure_state_to_pb_state(&state);
-        Ok::<_, error::Error>(ProcedureStatusResponse {
-            procedure_id: pid.to_string(),
-            status: state.as_str_name().to_string(),
-            error: (!error.is_empty()).then_some(error),
-        })
-    }
-    .await
-    .map(Json)
-    .map_err(ErrorResponse::from_error)
-    .into_response()
+    let (_, error) = procedure::procedure_state_to_pb_state(&state);
+    Ok(AdminReply::new(ProcedureStatusResponse {
+        procedure_id: pid.to_string(),
+        status: state.as_str_name().to_string(),
+        error: (!error.is_empty()).then_some(error),
+    }))
 }

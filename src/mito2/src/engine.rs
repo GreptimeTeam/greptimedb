@@ -105,6 +105,7 @@ mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
 mod puffin_index;
+mod sketch;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -133,7 +134,6 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::compaction_task::{self, CompactionTaskEntry};
-use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
 use store_api::metadata::{ColumnMetadata, RegionMetadataRef};
@@ -150,6 +150,7 @@ use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
     AffectedRows, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
+use store_api::sketch::SketchReader;
 use store_api::sst_entry::{self, ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
 use store_api::storage::{FileId, FileRefsManifest, RegionId, ScanRequest, SequenceNumber};
 use tokio::sync::{Notify, Semaphore, oneshot};
@@ -158,6 +159,7 @@ use crate::access_layer::RegionFilePathFactory;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::CompactionState;
 use crate::config::{MitoConfig, ScanMemoryMode};
+use crate::engine::index_snapshot::MitoIndexSnapshot;
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
     EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
@@ -185,6 +187,7 @@ use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
+use crate::sst::index::sketch_reader::SketchReadHandlerRef;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
@@ -252,6 +255,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         // Extract the region hook before `plugins` is moved into the WorkerGroup,
         // so the engine (and thus the GC worker) can fire `on_region_gc`.
         let region_hook = self.plugins.get::<RegionHookRef>();
+        let sketch_read_handler = self.plugins.get::<SketchReadHandlerRef>();
         let workers = WorkerGroup::start(
             self.data_home,
             config.clone(),
@@ -267,6 +271,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -284,6 +289,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
             scan_memory_tracker,
             region_hook,
+            sketch_read_handler,
             heartbeat_request: Arc::new(Notify::new()),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
@@ -306,6 +312,26 @@ pub struct MitoEngine {
 }
 
 impl MitoEngine {
+    fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.ssts.clone(),
+            manager,
+        ))
+    }
+
     /// Returns a new [MitoEngine] with specific `config`, `log_store` and `object_store`.
     #[allow(clippy::too_many_arguments)]
     pub async fn new<S: LogStore>(
@@ -604,6 +630,7 @@ impl MitoEngine {
     ) -> Result<ScanBatchStream> {
         let mut scan_region = self.scan_region(region_id, request)?;
         scan_region.set_filter_deleted(filter_deleted);
+        scan_region.keep_fixed_columns();
         scan_region.scanner().await?.scan_batch()
     }
 
@@ -726,14 +753,6 @@ impl MitoEngine {
     #[cfg(test)]
     pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
         self.inner.workers.stalling_count(region_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
-        self.inner
-            .workers
-            .worker(region_id)
-            .has_pending_series_index_wake(region_id)
     }
 
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {
@@ -1069,6 +1088,7 @@ struct EngineInner {
     /// The region hook (if any) registered via plugins; exposed for the GC worker
     /// to fire [`RegionHook::on_region_gc`].
     region_hook: Option<RegionHookRef>,
+    sketch_read_handler: Option<SketchReadHandlerRef>,
     /// Asks the heartbeat task of the node to send a heartbeat now, see
     /// [MitoEngine::heartbeat_request].
     heartbeat_request: Arc<Notify>,
@@ -1855,27 +1875,8 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 
 #[async_trait]
 impl RegionEngine for MitoEngine {
-    fn index_snapshot(
-        &self,
-        region_id: RegionId,
-    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
-        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
-        let version = region.version();
-        let manager = region
-            .access_layer
-            .build_puffin_manager()
-            .with_puffin_metadata_cache(
-                self.inner
-                    .workers
-                    .cache_manager()
-                    .puffin_metadata_cache()
-                    .cloned(),
-            );
-        Ok(Box::new(index_snapshot::MitoIndexSnapshot::new(
-            version.metadata.clone(),
-            version.ssts.clone(),
-            manager,
-        )))
+    fn sketch_reader(&self) -> Option<&dyn SketchReader> {
+        self.inner.sketch_read_handler.as_ref().map(|_| self as _)
     }
 
     fn name(&self) -> &str {
@@ -2244,6 +2245,7 @@ impl MitoEngine {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -2273,6 +2275,7 @@ impl MitoEngine {
                 wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
                 scan_memory_tracker,
                 region_hook: None,
+                sketch_read_handler: None,
                 heartbeat_request: Arc::new(Notify::new()),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,

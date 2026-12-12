@@ -1,0 +1,1 @@
+../../../cases/distributed/tql/general_table.sql

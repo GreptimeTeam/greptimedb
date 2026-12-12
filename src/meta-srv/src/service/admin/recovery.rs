@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use axum::Json;
+use std::sync::Arc;
+
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
-use common_meta::key::runtime_switch::RuntimeSwitchManagerRef;
 use serde::{Deserialize, Serialize};
 
-use crate::service::admin::util::ErrorHandler;
+use crate::metasrv::Metasrv;
+use crate::service::admin::util::{self, AdminReply, AdminResult};
 
 #[derive(Clone)]
 pub(crate) struct RecoveryHandler {
-    pub(crate) manager: RuntimeSwitchManagerRef,
+    pub(crate) metasrv: Arc<Metasrv>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,37 +31,33 @@ pub(crate) struct RecoveryResponse {
 }
 
 /// Get the recovery mode.
-#[axum_macros::debug_handler]
-pub(crate) async fn status(State(handler): State<RecoveryHandler>) -> Response {
-    handler
-        .manager
+pub(crate) async fn status(State(handler): State<RecoveryHandler>) -> AdminResult {
+    let enabled = handler
+        .metasrv
+        .runtime_switch_manager()
         .recovery_mode()
-        .await
-        .map(|enabled| Json(RecoveryResponse { enabled }))
-        .map_err(ErrorHandler::new)
-        .into_response()
+        .await?;
+    Ok(AdminReply::new(RecoveryResponse { enabled }))
 }
 
 /// Set the recovery mode.
-#[axum_macros::debug_handler]
-pub(crate) async fn set(State(handler): State<RecoveryHandler>) -> Response {
+pub(crate) async fn set(State(handler): State<RecoveryHandler>) -> AdminResult {
+    util::ensure_leader(&handler.metasrv)?;
     handler
-        .manager
+        .metasrv
+        .runtime_switch_manager()
         .set_recovery_mode()
-        .await
-        .map(|_| Json(RecoveryResponse { enabled: true }))
-        .map_err(ErrorHandler::new)
-        .into_response()
+        .await?;
+    Ok(AdminReply::new(RecoveryResponse { enabled: true }))
 }
 
 /// Unset the recovery mode.
-#[axum_macros::debug_handler]
-pub(crate) async fn unset(State(handler): State<RecoveryHandler>) -> Response {
+pub(crate) async fn unset(State(handler): State<RecoveryHandler>) -> AdminResult {
+    util::ensure_leader(&handler.metasrv)?;
     handler
-        .manager
+        .metasrv
+        .runtime_switch_manager()
         .unset_recovery_mode()
-        .await
-        .map(|_| Json(RecoveryResponse { enabled: false }))
-        .map_err(ErrorHandler::new)
-        .into_response()
+        .await?;
+    Ok(AdminReply::new(RecoveryResponse { enabled: false }))
 }

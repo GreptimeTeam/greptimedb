@@ -594,16 +594,16 @@ where
 | plan_type_| plan_|
 +-+-+
 | logical_plan_| Projection: count(Int64(1)) AS count(*)_|
-|_|_Aggregate: groupBy=[[]], aggr=[[__count_merge(__count_state(base_table.time)) AS count(Int64(1))]]_|
+|_|_Aggregate: groupBy=[[]], aggr=[[__count_merge(__count_state(Int64(1))) AS count(Int64(1))]]_|
 |_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| Aggregate: groupBy=[[]], aggr=[[__count_state(base_table.time)]]_|
+|_| Aggregate: groupBy=[[]], aggr=[[__count_state(Int64(1))]]_|
 |_|_Filter: base_table.time >= TimestampMillisecond(0, None)_|
 |_|_TableScan: base_table, partial_filters=[base_table.time >= TimestampMillisecond(0, None)]_|
 |_| ]]_|
 | physical_plan | ProjectionExec: expr=[count(Int64(1))@0 as count(*)]_|
-|_|_AggregateExec: mode=Final, gby=[], aggr=[__count_merge(__count_state(base_table.time)) as count(Int64(1))]_|
+|_|_AggregateExec: mode=Final, gby=[], aggr=[__count_merge(__count_state(Int64(1))) as count(Int64(1))]_|
 |_|_CoalescePartitionsExec_|
-|_|_AggregateExec: mode=Partial, gby=[], aggr=[__count_merge(__count_state(base_table.time)) as count(Int64(1))]_|
+|_|_AggregateExec: mode=Partial, gby=[], aggr=[__count_merge(__count_state(Int64(1))) as count(Int64(1))]_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 +-+-+
@@ -630,57 +630,57 @@ where
 | stage | node | plan_|
 +-+-+-+
 | 0_| 0_|_ProjectionExec: expr=[count(Int64(1))@0 as count(*)] REDACTED
-|_|_|_AggregateExec: mode=Final, gby=[], aggr=[__count_merge(__count_state(base_table.time)) as count(Int64(1))] REDACTED
+|_|_|_AggregateExec: mode=Final, gby=[], aggr=[__count_merge(__count_state(Int64(1))) as count(Int64(1))] REDACTED
 |_|_|_CoalescePartitionsExec REDACTED
-|_|_|_AggregateExec: mode=Partial, gby=[], aggr=[__count_merge(__count_state(base_table.time)) as count(Int64(1))] REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[], aggr=[__count_merge(__count_state(Int64(1))) as count(Int64(1))] REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 0_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 1_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 1_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 2_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 2_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 3_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 3_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 4_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 4_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 5_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 5_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 6_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 6_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 7_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 7_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 8_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 8_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 9_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 9_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 10_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 10_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 11_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 11_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 12_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 12_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 13_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 13_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 14_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 14_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
-| 1_| 15_|_ProjectionExec: expr=[{count[count]:0} as __count_state(base_table.time)] REDACTED
+| 1_| 15_|_ProjectionExec: expr=[{count[count]:0} as __count_state(Int64(1))] REDACTED
 |_|_|_PlaceholderRowExec REDACTED
 |_|_|_|
 |_|_| Total rows: 1_|

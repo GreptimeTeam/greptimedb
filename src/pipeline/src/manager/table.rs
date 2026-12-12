@@ -21,6 +21,7 @@ use api::v1::{
 };
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::TimestampNanosecondType;
+use common_catalog::consts::PIPELINE_TABLE_NAME;
 use common_query::OutputData;
 use common_recordbatch::util as record_util;
 use common_telemetry::{debug, info};
@@ -52,7 +53,6 @@ use crate::metrics::METRIC_PIPELINE_TABLE_FIND_COUNT;
 use crate::options::PipelineOptions;
 use crate::util::prepare_dataframe_conditions;
 
-pub(crate) const PIPELINE_TABLE_NAME: &str = "pipelines";
 pub(crate) const PIPELINE_TABLE_PIPELINE_NAME_COLUMN_NAME: &str = "name";
 const PIPELINE_TABLE_PIPELINE_SCHEMA_COLUMN_NAME: &str = "schema";
 const PIPELINE_TABLE_PIPELINE_CONTENT_TYPE_COLUMN_NAME: &str = "content_type";

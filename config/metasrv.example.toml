@@ -1,5 +1,5 @@
 ## User provider for admin authentication. Unset preserves anonymous admin access.
-## When set, all `/admin/*` requests on both HTTP and legacy RPC listeners require
+## When set, all `/admin/*` requests on the HTTP listener require
 ## valid credentials and permission for admin operations, including `/admin/health`.
 ## Static and watched-file providers allow default, rw, and wo users; ro users are denied.
 ## On the HTTP listener, /debug/* requires access to the selected database.
@@ -237,8 +237,6 @@ cert_path = ""
 ## Private key file path.
 ## @toml2docs:none-default
 key_path = ""
-## Certificate watching is not supported for HTTP, as with gRPC.
-watch = false
 
 ## Procedure storage options.
 [procedure]

@@ -33,7 +33,7 @@ use crate::config::MitoConfig;
 use crate::error::{
     Error, FlushCancelledSnafu, ReplayNodeWalSnafu, Result, TailEntryMissingSnafu, UnexpectedSnafu,
 };
-use crate::flush::MemtableSstWriter;
+use crate::flush::{FlushedSsts, MemtableSstWriter};
 use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind, WalRecoveryEdit,
     cap_wal_release,
@@ -225,12 +225,13 @@ impl<S: LogStore> TailReplayTask<S> {
                 self.remaining_tail(tail, *last_entry_id, lease_received)
             })
             .collect::<Vec<_>>();
-        if !files.is_empty() || remaining != tails {
+        if !files.samples.is_empty() || remaining != tails {
             let last_entry_id = last_entry_ids.into_iter().flatten().max().unwrap_or(0);
-            let flushed_sequence = max_sequence(&files);
+            let flushed_sequence = max_sequence(&files.samples);
             let edit = RegionEdit {
                 flushed_sequence,
-                files_to_add: files,
+                files_to_add: files.samples,
+                series_indexes_to_add: files.series_indexes,
                 files_to_remove: Vec::new(),
                 timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
                 compaction_time_window: None,
@@ -351,10 +352,10 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         tails: &[PendingTail],
         uncommitted: &UncommittedSsts,
-    ) -> Result<(Vec<FileMeta>, Vec<Option<EntryId>>)> {
+    ) -> Result<(FlushedSsts, Vec<Option<EntryId>>)> {
         let region_id = self.region.region_id;
         let provider = &self.region.provider;
-        let mut files = Vec::new();
+        let mut files = FlushedSsts::default();
         let mut last_entry_ids = Vec::with_capacity(tails.len());
         for tail in tails {
             let mut entries = self.unless_cancelled(self.read_tail_entries(tail)).await?;
@@ -452,11 +453,11 @@ impl<S: LogStore> TailReplayTask<S> {
         &self,
         chunk: &VersionControl,
         uncommitted: &UncommittedSsts,
-    ) -> Result<Vec<FileMeta>> {
+    ) -> Result<FlushedSsts> {
         chunk.freeze_mutable()?;
         let version = chunk.current().version;
         if version.memtables.immutables().is_empty() {
-            return Ok(Vec::new());
+            return Ok(FlushedSsts::default());
         }
         self.sst_writer
             .write_ssts(&version, &self.state, uncommitted)
@@ -573,7 +574,7 @@ impl<S: LogStore> TailReplayTask<S> {
 pub(crate) struct ReplayedSource {
     /// Tracks the SSTs until their edit commits.
     pub(crate) uncommitted: UncommittedSsts,
-    pub(crate) files: Vec<FileMeta>,
+    pub(crate) files: FlushedSsts,
     /// The last entry id read; None if the replay read none.
     pub(crate) last_entry_id: Option<EntryId>,
 }

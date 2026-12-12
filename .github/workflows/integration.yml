@@ -177,19 +177,27 @@ jobs:
     name: Sqlness Test (${{ matrix.mode.name }})
     needs: [github-script-tests, build]
     runs-on: ${{ matrix.os }}
+    # The `Native PromQL` leg starts standalone and distributed with
+    # `[query] experimental_native_promql = true`, against its own corpus
+    # `tests/narthex-native-results`, whose `.result` files are the native route's own output.
+    # The legacy legs still read `tests/cases`, which stays identical to the mainline.
+    # A matrix leg cannot be gated on its own (`.github/ci/README.md`), so this leg always runs.
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest ]
         mode:
           - name: "Basic"
-            opts: ""
+            opts: "-c ./tests/cases"
             kafka: false
           - name: "Remote WAL"
-            opts: "-w kafka -k 127.0.0.1:9092"
+            opts: "-w kafka -k 127.0.0.1:9092 -c ./tests/cases"
             kafka: true
           - name: "Flat format"
-            opts: "--enable-flat-format"
+            opts: "--enable-flat-format -c ./tests/cases"
+            kafka: false
+          - name: "Native PromQL"
+            opts: "--enable-native-promql -c tests/narthex-native-results"
             kafka: false
     timeout-minutes: 60
     steps:
@@ -209,8 +217,18 @@ jobs:
           path: .
       - name: Unzip binaries
         run: tar -xvf ./bins.tar.gz
-      - name: Run sqlness
-        run: RUST_BACKTRACE=1 ./bins/sqlness-runner bare ${{ matrix.mode.opts }} -c ./tests/cases --bins-dir ./bins --preserve-state
+      - if: matrix.mode.name != 'Native PromQL'
+        name: Run sqlness
+        run: RUST_BACKTRACE=1 ./bins/sqlness-runner bare ${{ matrix.mode.opts }} --bins-dir ./bins --preserve-state
+      # The native corpus is a partial one, found through symlinks. A case directory that exists
+      # but yields no case still exits 0, so a green run alone does not show that any case ran.
+      - if: matrix.mode.name == 'Native PromQL'
+        name: Run sqlness (native corpus, at least one case)
+        run: |
+          set -o pipefail
+          RUST_BACKTRACE=1 ./bins/sqlness-runner bare ${{ matrix.mode.opts }} --bins-dir ./bins --preserve-state \
+            2>&1 | tee "/tmp/sqlness-native.log"
+          grep -Fq -- "Case tests/narthex-native-results/" "/tmp/sqlness-native.log"
       - if: matrix.mode.name == 'Basic'
         name: Run distributed workload scheduler E2E
         env:

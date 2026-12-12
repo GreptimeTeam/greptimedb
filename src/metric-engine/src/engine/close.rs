@@ -22,7 +22,6 @@ use store_api::storage::RegionId;
 
 use crate::engine::MetricEngineInner;
 use crate::error::{CloseMitoRegionSnafu, Result};
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils;
 
 impl MetricEngineInner {
@@ -101,8 +100,6 @@ impl MetricEngineInner {
             )
             .await
             .context(CloseMitoRegionSnafu { region_id })?;
-
-        PHYSICAL_REGION_COUNT.dec();
 
         Ok(0)
     }
