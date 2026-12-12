@@ -505,6 +505,7 @@ jobs:
             fuzz_repartition_table
             fuzz_repartition_metric_table
             fuzz_repartition_table_chaos
+            fuzz_gc_repartition_chaos
             fuzz_remote_wal_logical_prune
             fuzz_migrate_mito_regions
             fuzz_migrate_metric_regions
@@ -1045,7 +1046,9 @@ jobs:
           - group:
               name: "Repartition"
               id: "repartition"
-              targets: "fuzz_repartition_table_chaos"
+              targets: |
+                fuzz_repartition_table_chaos
+                fuzz_gc_repartition_chaos
             mode:
               name: "Local WAL repartition chaos"
               id: "local-wal-repartition-chaos"
@@ -1140,7 +1143,9 @@ jobs:
           targets: ${{ matrix.group.targets }}
           group: ${{ matrix.group.id }}
           max-total-time: 120
-          fail-fast: 'true'
+          # Run every target in the leg even if an earlier one fails, so a flaky
+          # pre-existing target cannot hide the result of the new one.
+          fail-fast: 'false'
           collect-cluster-artifacts: 'true'
           prebuilt-binaries-dir: ${{ runner.temp }}/greptime-fuzz-binaries
       - name: Collect setup failure artifacts
