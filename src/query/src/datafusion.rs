@@ -1842,7 +1842,7 @@ mod tests {
     use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, JoinOn, PartitionMode};
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::test::TestMemoryExec;
-    use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+    use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr, displayable};
     use datafusion::prelude::{col, lit};
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_common::utils::memory::RecordBatchMemoryCounter;
@@ -1873,7 +1873,9 @@ mod tests {
     use table::test_util::table_info::test_table_info;
 
     use super::*;
-    use crate::dist_plan::{MaterializeBroadcastJoin, MaterializeExec, MaterializedInput};
+    use crate::dist_plan::{
+        DistPlannerOptions, MaterializeBroadcastJoin, MaterializeExec, MaterializedInput,
+    };
     use crate::options::{FLOW_ID, QueryMemoryPoolPolicy, QueryOptions};
     use crate::parser::{QueryLanguageParser, QueryStatement};
     use crate::part_sort::PartSortExec;
@@ -2220,7 +2222,7 @@ mod tests {
         assert!(super::query_stat_counters(&plan).is_none());
     }
 
-    async fn create_test_engine() -> QueryEngineRef {
+    async fn create_test_engine_with_fallback(allow_query_fallback: bool) -> QueryEngineRef {
         let catalog_manager = catalog::memory::new_memory_catalog_manager().unwrap();
         let req = RegisterTableRequest {
             catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -2238,9 +2240,304 @@ mod tests {
             None,
             None,
             false,
-            QueryOptions::default(),
+            QueryOptions {
+                allow_query_fallback,
+                ..QueryOptions::default()
+            },
         )
         .query_engine()
+    }
+
+    async fn create_test_engine() -> QueryEngineRef {
+        create_test_engine_with_fallback(false).await
+    }
+
+    #[tokio::test]
+    async fn test_query_fallback_request_overrides_engine_default() {
+        for server_default in [false, true] {
+            let engine = create_test_engine_with_fallback(server_default).await;
+            for session_default in [None, Some(false), Some(true)] {
+                for request in [None, Some("false"), Some("true")] {
+                    let mut ctx = QueryContextBuilder::default().build();
+                    if let Some(value) = session_default {
+                        ctx.configuration_parameter()
+                            .set_allow_query_fallback(value);
+                    }
+                    if let Some(value) = request {
+                        ctx.set_extension(QUERY_FALLBACK_HINT, value);
+                    }
+                    let engine_ctx = engine.engine_context(Arc::new(ctx)).unwrap();
+                    let fallback = engine_ctx
+                        .state()
+                        .config_options()
+                        .extensions
+                        .get::<DistPlannerOptions>()
+                        .is_some_and(|options| options.allow_query_fallback);
+                    assert_eq!(
+                        fallback,
+                        request
+                            .map(|v| v == "true")
+                            .or(session_default)
+                            .unwrap_or(server_default),
+                        "server={server_default}, session={session_default:?}, request={request:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn query_options_apply_to_engine_context_without_mutating_defaults() {
+        let engine = create_test_engine().await;
+        let defaults = engine
+            .engine_context(QueryContext::arc())
+            .unwrap()
+            .state()
+            .config_options()
+            .clone();
+
+        let mut ctx = QueryContextBuilder::default().build();
+        ctx.configuration_parameter()
+            .set_query_option(
+                "datafusion.optimizer.enable_dynamic_filter_pushdown",
+                "true",
+            )
+            .unwrap();
+        ctx.configuration_parameter()
+            .set_query_option("query.parallelism", "8")
+            .unwrap();
+        ctx.configuration_parameter().set_allow_query_fallback(true);
+        ctx.set_extension("query_parallelism", "3");
+        ctx.set_extension("datafusion.optimizer.filter_null_join_keys", "false");
+
+        let engine_ctx = engine.engine_context(Arc::new(ctx)).unwrap();
+        let config = engine_ctx.state().config_options();
+        assert!(config.optimizer.enable_dynamic_filter_pushdown);
+        assert!(!config.optimizer.filter_null_join_keys);
+        assert_eq!(engine_ctx.state().config().target_partitions(), 3);
+        assert!(
+            config
+                .extensions
+                .get::<DistPlannerOptions>()
+                .unwrap()
+                .allow_query_fallback
+        );
+
+        let fresh = engine
+            .engine_context(QueryContext::arc())
+            .unwrap()
+            .state()
+            .config_options()
+            .clone();
+        assert_eq!(
+            fresh.optimizer.enable_dynamic_filter_pushdown,
+            defaults.optimizer.enable_dynamic_filter_pushdown
+        );
+        assert_eq!(
+            fresh.optimizer.filter_null_join_keys,
+            defaults.optimizer.filter_null_join_keys
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_zero_parallelism_wire_hint_uses_engine_default() {
+        let engine = create_test_engine().await;
+        let default_partitions = engine
+            .engine_context(QueryContext::arc())
+            .unwrap()
+            .state()
+            .config()
+            .target_partitions();
+        assert!(default_partitions > 0);
+
+        let mut wire = api::v1::QueryContext::default();
+        wire.extensions
+            .insert("query_parallelism".to_string(), "0".to_string());
+        let restored = QueryContext::try_from(wire).unwrap();
+        let engine_ctx = engine.engine_context(Arc::new(restored)).unwrap();
+        assert_eq!(
+            engine_ctx.state().config().target_partitions(),
+            default_partitions,
+            "legacy zero query_parallelism must use the engine default"
+        );
+
+        let mut wire = api::v1::QueryContext::default();
+        wire.extensions
+            .insert("query.parallelism".to_string(), "0".to_string());
+        let restored = QueryContext::try_from(wire).unwrap();
+        assert!(matches!(
+            engine.engine_context(Arc::new(restored)),
+            Err(crate::error::Error::InvalidQueryContextExtension { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn query_option_snapshot_survives_query_context_wire_round_trip() {
+        let engine = create_test_engine().await;
+        let mut ctx = QueryContextBuilder::default().build();
+        ctx.configuration_parameter()
+            .set_query_option("datafusion.optimizer.filter_null_join_keys", "true")
+            .unwrap();
+        ctx.configuration_parameter()
+            .set_query_option(
+                "datafusion.optimizer.enable_dynamic_filter_pushdown",
+                "FALSE",
+            )
+            .unwrap();
+        ctx.configuration_parameter()
+            .set_query_option(
+                "datafusion.optimizer.enable_topk_dynamic_filter_pushdown",
+                "true",
+            )
+            .unwrap();
+        ctx.configuration_parameter()
+            .set_query_option("query.parallelism", "7")
+            .unwrap();
+        ctx.configuration_parameter()
+            .set_allow_query_fallback(false);
+        ctx.set_extension("query.enable_remote_dynamic_filter_pushdown", "false");
+        ctx.set_extension("flow.return_region_seq", "true");
+
+        let original_ctx = Arc::new(ctx);
+        let first = engine.engine_context(original_ctx.clone()).unwrap();
+        original_ctx
+            .configuration_parameter()
+            .set_query_option("query.parallelism", "9")
+            .unwrap();
+        let remote_ctx = QueryContext::try_from(api::v1::QueryContext::from(
+            first.query_ctx().as_ref().clone(),
+        ))
+        .unwrap();
+        let remote = engine.engine_context(Arc::new(remote_ctx)).unwrap();
+        let config = remote.state().config_options();
+        for context in [&first, &remote] {
+            let config = context.state().config_options();
+            assert!(config.optimizer.filter_null_join_keys);
+            assert!(!config.optimizer.enable_dynamic_filter_pushdown);
+            assert!(config.optimizer.enable_topk_dynamic_filter_pushdown);
+            assert_eq!(
+                context
+                    .query_ctx()
+                    .extension("datafusion.optimizer.filter_null_join_keys"),
+                Some("true")
+            );
+            assert_eq!(
+                context
+                    .query_ctx()
+                    .extension("datafusion.optimizer.enable_dynamic_filter_pushdown"),
+                Some("false")
+            );
+            assert_eq!(
+                context
+                    .query_ctx()
+                    .extension("datafusion.optimizer.enable_topk_dynamic_filter_pushdown"),
+                Some("true")
+            );
+        }
+        assert_eq!(remote.state().config().target_partitions(), 7);
+        assert!(
+            !config
+                .extensions
+                .get::<DistPlannerOptions>()
+                .unwrap()
+                .allow_query_fallback
+        );
+        assert_eq!(
+            remote
+                .query_ctx()
+                .extension("query.enable_remote_dynamic_filter_pushdown"),
+            Some("false")
+        );
+        assert_eq!(
+            remote.query_ctx().extension("flow.return_region_seq"),
+            Some("true")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_query_options_fail_engine_context_creation() {
+        let engine = create_test_engine().await;
+        let mut ctx = QueryContextBuilder::default().build();
+        ctx.set_extension("datafusion.optimizer.filter_null_join_keys", "not-a-bool");
+        let error = engine.engine_context(Arc::new(ctx)).unwrap_err();
+        use common_error::ext::ErrorExt;
+        assert_eq!(
+            error.status_code(),
+            common_error::status_code::StatusCode::InvalidArguments
+        );
+
+        let mut ctx = QueryContextBuilder::default().build();
+        ctx.set_extension("datafusion.execution.batch_size", "12");
+        let error = engine.engine_context(Arc::new(ctx)).unwrap_err();
+        assert_eq!(
+            error.status_code(),
+            common_error::status_code::StatusCode::InvalidArguments
+        );
+
+        let mut ctx = QueryContextBuilder::default().build();
+        ctx.set_extension("flow.scheduled_time_millis", "not-a-time");
+        let context = Arc::new(ctx);
+        let stmt = QueryLanguageParser::parse_sql("SELECT 1", &QueryContext::arc()).unwrap();
+        let error = engine.planner().plan(&stmt, context).await.unwrap_err();
+        assert_eq!(
+            error.status_code(),
+            common_error::status_code::StatusCode::InvalidArguments
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_null_join_keys_option_changes_join_plan_without_changing_results() {
+        let catalog_manager = catalog::memory::new_memory_catalog_manager().unwrap();
+        register_native_tables(&catalog_manager);
+        let engine = QueryEngineFactory::new(
+            catalog_manager,
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine();
+
+        // `amount` is nullable and the SQL `ON` clause equates nulls to nothing, so the option
+        // decides whether the join keys get the `IS NOT NULL` filters.
+        let sql = "SELECT l.ts FROM native_aggregate l LEFT JOIN native_aggregate r ON l.amount = r.amount ORDER BY l.ts";
+        let mut plans = Vec::new();
+        let mut results = Vec::new();
+        for option in ["true", "false"] {
+            let mut ctx = QueryContextBuilder::default().build();
+            ctx.set_extension("datafusion.optimizer.filter_null_join_keys", option);
+            let context = Arc::new(ctx);
+            let stmt = QueryLanguageParser::parse_sql(sql, &context).unwrap();
+            let logical_plan = engine.planner().plan(&stmt, context.clone()).await.unwrap();
+            let output = engine.execute(logical_plan, context).await.unwrap();
+            plans.push(
+                displayable(output.meta.plan.as_ref().unwrap().as_ref())
+                    .indent(true)
+                    .to_string(),
+            );
+            let OutputData::Stream(stream) = output.data else {
+                panic!("expected query result stream")
+            };
+            let batches = util::collect(stream).await.unwrap();
+            let rows = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
+            let printed = batches
+                .iter()
+                .map(|batch| batch.pretty_print())
+                .collect::<Vec<_>>();
+            results.push((rows, printed));
+        }
+
+        assert_ne!(
+            plans[0], plans[1],
+            "the option must change the join plan:\n{}\n---\n{}",
+            plans[0], plans[1]
+        );
+        assert!(plans[0].contains("IS NOT NULL"), "{}", plans[0]);
+        assert!(!plans[1].contains("IS NOT NULL"), "{}", plans[1]);
+        assert_eq!(results[0], results[1], "{}", plans[0]);
+        assert_eq!(results[0].0, 2);
     }
 
     #[tokio::test]
