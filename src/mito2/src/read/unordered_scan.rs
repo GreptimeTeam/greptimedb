@@ -35,6 +35,7 @@ use store_api::region_engine::{
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
 use crate::read::pruner::{PartitionPruner, Pruner};
+use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
 use crate::read::scan_region::StreamContext;
@@ -283,7 +284,11 @@ impl UnorderedScan {
         // then the ref count won't be decremented.
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&part_ranges);
-        let partition_pruner = Arc::new(PartitionPruner::new(pruner, &part_ranges));
+        let mut partition_pruner = PartitionPruner::new(pruner, &part_ranges);
+        if read_ahead_enabled(&stream_ctx.input) {
+            partition_pruner = partition_pruner.with_read_ahead(true);
+        }
+        let partition_pruner = Arc::new(partition_pruner);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();
@@ -384,11 +389,15 @@ impl RegionScanner for UnorderedScan {
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
-        self.properties.clear_exact_num_rows();
-        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
+        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        if matched.iter().copied().any(std::convert::identity) {
+            self.properties.mask_for_dyn_filters();
+        }
+        matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));

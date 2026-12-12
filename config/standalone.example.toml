@@ -966,10 +966,11 @@ max_concurrent_scan_files = 384
 allow_stale_entries = false
 
 ## Memory limit for table scans across all queries and regions.
-## Defaults to 25% of cgroup memory, or host memory when no cgroup limit is available.
+## Defaults to 30% of cgroup memory, or host memory when no cgroup limit is available.
+## 15% of the limit is set aside for reading row groups ahead of scans.
 ## Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "20%").
 ## Setting it to 0 or "unlimited" disables the limit and restores file-count checks.
-scan_memory_limit = "25%"
+scan_memory_limit = "30%"
 
 ## Memory accounting mode: "basic" (default) counts projected Parquet columns'
 ## uncompressed row-group sizes while decoding, including files from older versions.

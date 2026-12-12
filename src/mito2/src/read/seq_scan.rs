@@ -43,7 +43,8 @@ use crate::read::flat_merge::FlatMergeReader;
 use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
-use crate::read::range_cache::{CachedRangeReader, build_range_cache_key};
+use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
+use crate::read::read_ahead::read_ahead_enabled;
 use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
@@ -535,7 +536,13 @@ impl SeqScan {
         // then the ref count won't be decremented.
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&partition_ranges);
-        let partition_pruner = Arc::new(PartitionPruner::new(pruner, &partition_ranges));
+        let mut partition_pruner = PartitionPruner::new(pruner, &partition_ranges);
+        // Files built concurrently start their first reads together, so reading the
+        // next file ahead would hide no wait and mostly read bytes for files built first.
+        if file_scan_semaphore.is_none() && read_ahead_across_ranges(&stream_ctx) {
+            partition_pruner = partition_pruner.with_read_ahead(false);
+        }
+        let partition_pruner = Arc::new(partition_pruner);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();
@@ -757,13 +764,17 @@ impl RegionScanner for SeqScan {
             // rather than claiming pushdown that discovery cannot honor.
             return vec![false; filter_exprs.len()];
         }
-        // Prepared counts did not see the dynamic predicate.
-        self.properties.clear_exact_num_rows();
-        self.statistics_split = None;
-        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
+        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        if matched.iter().copied().any(std::convert::identity) {
+            // Prepared counts did not see the dynamic predicate.
+            self.properties.mask_for_dyn_filters();
+            self.statistics_split = None;
+        }
+        matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
@@ -801,6 +812,13 @@ impl fmt::Debug for SeqScan {
 /// Channel capacity of each compaction input read in its own task.
 pub(crate) fn compaction_input_channel_size() -> usize {
     compute_parallel_channel_size(DEFAULT_READ_BATCH_SIZE)
+}
+
+/// Returns whether a sequential scan reads row groups ahead across the partition
+/// ranges of a partition. Not when the range result cache may serve a range, whose
+/// row groups would be read for nothing.
+fn read_ahead_across_ranges(stream_ctx: &StreamContext) -> bool {
+    read_ahead_enabled(&stream_ctx.input) && !may_cache_range_results(stream_ctx)
 }
 
 /// Builds flat sources for the partition range and push them to the `sources` vector.

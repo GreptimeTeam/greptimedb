@@ -283,6 +283,76 @@ async fn test_metadata_count_logical_metric_skips_other_table_footers() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_empty_window_folds_without_flag_and_dict_pk_folds_with_flag() {
+    common_telemetry::init_default_ut_logging();
+    let standalone_off = GreptimeDbStandaloneBuilder::new("metadata_count_empty_window_off")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let fe_off = standalone_off.fe_instance();
+
+    execute_sql(
+        fe_off,
+        "CREATE TABLE empty_win (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+        ) ENGINE=mito WITH (append_mode = 'true')",
+    )
+    .await;
+    execute_sql(
+        fe_off,
+        "INSERT INTO empty_win VALUES ('a', 0, 1), ('a', 50, 2), ('a', 99, 3)",
+    )
+    .await;
+    execute_sql(fe_off, "ADMIN FLUSH_TABLE('empty_win')").await;
+
+    // ScanHintRule sets metadata_aggr_hint = true on SQL COUNT(*); even with
+    // experimental_metadata_aggr = false, the empty read set proves Exact(0)
+    // and folds COUNT(*) to PlaceholderRowExec without executing any scan.
+    let empty_sql = "SELECT count(*) FROM empty_win WHERE ts >= 100 AND ts < 101";
+    assert_count(fe_off, empty_sql, 0).await;
+    let empty_plan = explain_count(fe_off, empty_sql).await;
+    assert!(empty_plan.contains("PlaceholderRowExec"), "{empty_plan}");
+    assert!(!empty_plan.contains("UnorderedScan:"), "{empty_plan}");
+    assert!(!empty_plan.contains("SeqScan:"), "{empty_plan}");
+
+    // With experimental_metadata_aggr = true, SQL equality on a dictionary-encoded
+    // STRING PRIMARY KEY normalizes through AggrFilters and folds COUNT(*).
+    let standalone_on = GreptimeDbStandaloneBuilder::new("metadata_count_dict_pk_on")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let fe_on = standalone_on.fe_instance();
+
+    execute_sql(
+        fe_on,
+        "CREATE TABLE dict_pk_count (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+        ) ENGINE=mito WITH (append_mode = 'false')",
+    )
+    .await;
+    execute_sql(
+        fe_on,
+        "INSERT INTO dict_pk_count VALUES ('a', 1000, 1), ('a', 2000, 2)",
+    )
+    .await;
+    execute_sql(fe_on, "ADMIN FLUSH_TABLE('dict_pk_count')").await;
+
+    let dict_sql = "SELECT count(*) FROM dict_pk_count WHERE host = 'a'";
+    assert_count(fe_on, dict_sql, 2).await;
+    let dict_plan = explain_count(fe_on, dict_sql).await;
+    assert!(dict_plan.contains("PlaceholderRowExec"), "{dict_plan}");
+    assert!(!dict_plan.contains("SeqScan:"), "{dict_plan}");
+}
+
 async fn execute_sql(frontend: &Instance, sql: &str) -> Output {
     SqlQueryHandler::do_query(frontend, sql, QueryContext::arc())
         .await
