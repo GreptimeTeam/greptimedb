@@ -19,6 +19,7 @@
 //! whether two rows belong to the same series decides it on [`ExactSeriesKey`].
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
@@ -205,29 +206,26 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Decodes one sparse primary key into its exact identity and `tag_columns` labels.
+/// Decodes one sparse primary key into its exact identity and its projected labels.
 ///
 /// This is the only decoder artifact writers use, so the identity they aggregate and
 /// the labels they persist always come from the same key.
 pub(crate) fn decode_series_identity(
     primary_key: &[u8],
-    tag_columns: &[(ColumnId, std::sync::Arc<str>)],
+    ordinals: &HashMap<ColumnId, usize>,
     offsets: &mut SparseOffsetsCache,
     buf: &mut Vec<u8>,
 ) -> Result<(ExactSeriesKey, Vec<Option<String>>)> {
     let mut view = SparsePrimaryKeyView::new(primary_key, offsets).context(DecodeSnafu)?;
-    // Validate every label once and cache its offset; the tag lookups below reuse it,
-    // and a truncated key never reaches a persisted row.
-    view.visit_label_ids(|_| Ok(())).context(DecodeSnafu)?;
+    let mut tags = vec![None; ordinals.len()];
+    view.visit_labels(|id, label| {
+        if let Some(&ordinal) = ordinals.get(&id) {
+            tags[ordinal] = label.decode(buf)?.map(str::to_owned);
+        }
+        Ok(())
+    })
+    .context(DecodeSnafu)?;
     let key = ExactSeriesKey::from_view(&view, primary_key);
-    let mut tags = Vec::with_capacity(tag_columns.len());
-    for (column_id, _) in tag_columns {
-        tags.push(
-            view.label(*column_id, buf)
-                .context(DecodeSnafu)?
-                .map(str::to_owned),
-        );
-    }
     Ok((key, tags))
 }
 
@@ -329,7 +327,7 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let tag_columns = [(0, "tag_0".into()), (1, "tag_1".into())];
+        let tag_columns = HashMap::from([(0, 0), (1, 1)]);
         let (decoded, tags) =
             decode_series_identity(&encoded, &tag_columns, &mut offsets, &mut Vec::new()).unwrap();
         assert_eq!(exact, decoded);

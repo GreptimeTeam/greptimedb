@@ -14,6 +14,8 @@
 
 //! Streaming aggregation and owned OpenDAL outputs.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::datatypes::UInt32Type;
@@ -58,7 +60,7 @@ pub(crate) struct ColumnarWriter {
     tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
-    last_key: Vec<u8>,
+    ordinals: HashMap<u32, usize>,
     current: Option<Row>,
     rows: Vec<Row>,
     row_bytes: usize,
@@ -108,10 +110,14 @@ impl ColumnarWriter {
                 committed: false,
                 upload: None,
             },
+            ordinals: tags
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| (*id, i))
+                .collect(),
             tags,
             offsets: SparseOffsetsCache::new(),
             buffer: Vec::new(),
-            last_key: Vec::new(),
             current: None,
             rows: Vec::new(),
             row_bytes: 0,
@@ -158,35 +164,29 @@ impl ColumnarWriter {
     /// their tags and are ordered by exact key, so the format can represent the pair
     /// without inventing a second identity.
     pub(crate) async fn append_key(&mut self, key: &[u8], count: u64) -> Result<()> {
-        if self.current.is_some() && key == self.last_key.as_slice() {
-            if let Some(row) = self.current.as_mut() {
-                row.count = row
-                    .count
-                    .checked_add(count)
-                    .ok_or_else(|| invalid("series row count overflow"))?;
+        if let Some(row) = &mut self.current {
+            match key.cmp(row.key.bytes()) {
+                std::cmp::Ordering::Equal => {
+                    row.count = row
+                        .count
+                        .checked_add(count)
+                        .ok_or_else(|| invalid("series row count overflow"))?;
+                    return Ok(());
+                }
+                std::cmp::Ordering::Less => {
+                    return Err(invalid("series input is not sorted by primary key"));
+                }
+                std::cmp::Ordering::Greater => {}
             }
-            return Ok(());
         }
         let (exact, tags) =
-            decode_series_identity(key, &self.tags, &mut self.offsets, &mut self.buffer)?;
-        if self.current.is_some() {
-            // Input arrives in sparse-key order. A regression is a contract violation,
-            // and the previous key cannot be the current one: equal keys return above.
-            // A different key that shares `(table_id, tsid)` is a different series and
-            // becomes its own row.
-            require(
-                key > self.last_key.as_slice(),
-                "series input is not sorted by primary key",
-            )?;
-        }
+            decode_series_identity(key, &self.ordinals, &mut self.offsets, &mut self.buffer)?;
         self.push_current().await?;
         self.current = Some(Row {
             key: exact,
             count,
             tags,
         });
-        self.last_key.clear();
-        self.last_key.extend_from_slice(key);
         Ok(())
     }
 
