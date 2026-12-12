@@ -37,6 +37,12 @@ tags (e.g. `v1.3.0-alpha.1-3c0e2a8d5-20260928-1790639248`).
   v1.2 a `.0` tag sits on `release/vX.Y`, not on `main`.
 Double-check with the user.
 
+When rewriting a published release, consider only releases published before the target
+(`gh release list --json tagName,publishedAt`). This applies to every "previous", "latest",
+and "published" release in §2 and §3: the base tag, the shipped-PR subtraction set, and the
+compare link. Otherwise a later tag becomes the base (`v1.3.0-beta.2..v1.3.0-beta.1` is
+empty), or PRs that later patches backported are subtracted.
+
 ## 3. Pick the range and generate
 
 For every release type, use the release tag's commit as `<tip>` when the tag exists.
