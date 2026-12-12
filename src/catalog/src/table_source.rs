@@ -14,31 +14,17 @@
 
 use futures::TryStreamExt;
 use std::collections::HashMap;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use common_catalog::format_full_table_name;
-use common_query::count_distinct_wildcard::CountDistinctWildcard;
 use common_query::logical_plan::{SubstraitPlanDecoderRef, rename_logical_plan_columns};
-use common_telemetry::warn;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{ResolvedTableReference, ScalarValue, TableReference};
+use datafusion::common::{ResolvedTableReference, TableReference};
 use datafusion::datasource::view::ViewTable;
 use datafusion::datasource::{TableProvider, provider_as_source};
-use datafusion::logical_expr::{
-    AggregateUDF, Expr, LogicalPlan, TableSource, WindowFunctionDefinition,
-};
-use datafusion::optimizer::utils::NamePreserver;
+use datafusion::logical_expr::TableSource;
 use itertools::Itertools;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
-use sql::ast::{
-    DuplicateTreatment, Expr as SqlExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Value,
-    visit_expressions,
-};
-use sql::dialect::GreptimeDbDialect;
-use sql::parser::{ParseOptions, ParserContext};
-use sql::statements::statement::Statement;
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 pub mod dummy_catalog;
@@ -47,7 +33,7 @@ use table::TableRef;
 
 use crate::CatalogManagerRef;
 use crate::error::{
-    CastManagerSnafu, DatafusionSnafu, DecodePlanSnafu, GetViewCacheSnafu, ProjectViewColumnsSnafu,
+    CastManagerSnafu, DecodePlanSnafu, GetViewCacheSnafu, ProjectViewColumnsSnafu,
     QueryAccessDeniedSnafu, Result, TableNotExistSnafu, ViewInfoNotFoundSnafu,
     ViewPlanColumnsChangedSnafu,
 };
@@ -188,8 +174,6 @@ impl DfTableSourceProvider {
             .context(DecodePlanSnafu {
                 name: &table.table_info().name,
             })?;
-        let logical_plan = restore_count_distinct_wildcard(logical_plan, &view_info.definition)
-            .context(DatafusionSnafu)?;
 
         let columns: Vec<_> = view_info.columns.iter().map(|c| c.as_str()).collect();
 
@@ -239,100 +223,6 @@ impl DfTableSourceProvider {
     }
 }
 
-/// A view created before SQL planning resolved `count(DISTINCT *)` stores it as the
-/// `count(DISTINCT Int64(1))` DataFusion expands it to, which is also the plan of a
-/// `count(DISTINCT 1)`. When the definition has `count(DISTINCT *)` and no
-/// `count(DISTINCT 1)`, every such count in the plan is the wildcard; with both, the
-/// plan cannot tell them apart and is kept as is. A view created since then stores the
-/// resolved count, which this leaves alone.
-fn restore_count_distinct_wildcard(
-    plan: LogicalPlan,
-    definition: &str,
-) -> datafusion::error::Result<LogicalPlan> {
-    let (wildcards, ones) = count_distinct_constant_args(definition);
-    if wildcards == 0 || ones > 0 {
-        return Ok(plan);
-    }
-    plan.transform_up_with_subqueries(|plan| {
-        let name_preserver = NamePreserver::new(&plan);
-        plan.map_expressions(|expr| {
-            let name = name_preserver.save(&expr);
-            let expr = expr.transform_up(|expr| {
-                Ok(match expr {
-                    Expr::AggregateFunction(mut function)
-                        if is_count_distinct_one(
-                            &function.func,
-                            &function.params.args,
-                            function.params.distinct,
-                        ) =>
-                    {
-                        function.func = CountDistinctWildcard::udaf();
-                        Transformed::yes(Expr::AggregateFunction(function))
-                    }
-                    Expr::WindowFunction(mut function)
-                        if matches!(&function.fun,
-                            WindowFunctionDefinition::AggregateUDF(func)
-                                if is_count_distinct_one(func, &function.params.args, function.params.distinct)) =>
-                    {
-                        function.fun =
-                            WindowFunctionDefinition::AggregateUDF(CountDistinctWildcard::udaf());
-                        Transformed::yes(Expr::WindowFunction(function))
-                    }
-                    expr => Transformed::no(expr),
-                })
-            })?;
-            Ok(expr.update_data(|expr| name.restore(expr)))
-        })
-    })
-    .data()
-}
-
-fn is_count_distinct_one(func: &AggregateUDF, args: &[Expr], distinct: bool) -> bool {
-    distinct
-        && func.name() == "count"
-        && matches!(args, [Expr::Literal(ScalarValue::Int64(Some(1)), _)])
-}
-
-/// Counts the `count(DISTINCT *)` and `count(DISTINCT 1)` calls in a view definition.
-fn count_distinct_constant_args(definition: &str) -> (usize, usize) {
-    let statements = match ParserContext::create_with_dialect(
-        definition,
-        &GreptimeDbDialect {},
-        ParseOptions::default(),
-    ) {
-        Ok(statements) => statements,
-        Err(e) => {
-            warn!(e; "Failed to parse view definition: {definition}");
-            return (0, 0);
-        }
-    };
-    let Some(Statement::CreateView(view)) = statements.first() else {
-        return (0, 0);
-    };
-    let Statement::Query(query) = view.query.as_ref() else {
-        return (0, 0);
-    };
-    let (mut wildcards, mut ones) = (0, 0);
-    let _ = visit_expressions(&query.inner, |expr| {
-        if let SqlExpr::Function(function) = expr
-            && function.name.to_string().eq_ignore_ascii_case("count")
-            && let FunctionArguments::List(list) = &function.args
-            && list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
-            && let [FunctionArg::Unnamed(arg)] = list.args.as_slice()
-        {
-            match arg {
-                FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_) => wildcards += 1,
-                FunctionArgExpr::Expr(SqlExpr::Value(value)) if matches!(&value.value, Value::Number(n, _) if n == "1") => {
-                    ones += 1
-                }
-                _ => {}
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    (wildcards, ones)
-}
-
 #[cfg(test)]
 mod tests {
     use common_query::test_util::DummyDecoder;
@@ -341,36 +231,6 @@ mod tests {
     use super::*;
     use crate::kvbackend::KvBackendCatalogManagerBuilder;
     use crate::memory::MemoryCatalogManager;
-
-    #[test]
-    fn test_count_distinct_constant_args() {
-        for (sql, expected) in [
-            ("CREATE VIEW v AS SELECT count(DISTINCT *) FROM t", (1, 0)),
-            (
-                "CREATE VIEW v AS SELECT ts, COUNT(DISTINCT *) RANGE '5s' FROM t ALIGN '5s'",
-                (1, 0),
-            ),
-            (
-                "CREATE VIEW v AS SELECT count(DISTINCT 1), count(DISTINCT t.*) FROM t",
-                (1, 1),
-            ),
-            (
-                "CREATE VIEW v AS SELECT count(DISTINCT 2), count(*), count(1) FROM t",
-                (0, 0),
-            ),
-        ] {
-            // The catalog stores the definition as the statement's `Display`.
-            let definition = ParserContext::create_with_dialect(
-                sql,
-                &GreptimeDbDialect {},
-                ParseOptions::default(),
-            )
-            .unwrap()
-            .remove(0)
-            .to_string();
-            assert_eq!(count_distinct_constant_args(&definition), expected, "{sql}");
-        }
-    }
 
     #[test]
     fn test_validate_table_ref() {

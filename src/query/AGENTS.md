@@ -34,8 +34,7 @@ side effects live in `operator`.
   index values: `CountDistinctWildcardPlanner` plans it with
   `CountDistinctWildcard` (common-query), and `plan_sql` resolves that before
   returning, since substrait encoding (`CREATE VIEW`) keeps only the function
-  name. Views stored before then are restored from their definition in
-  `catalog/src/table_source.rs`. A user-written `COUNT(DISTINCT 1)` stays literal.
+  name. A user-written `COUNT(DISTINCT 1)` stays literal.
 - `RegionQueryHandler` changes require the frontend implementation to move with
   it.
 - DataFusion dependency changes follow the pinned-fork rule in the repo-wide
