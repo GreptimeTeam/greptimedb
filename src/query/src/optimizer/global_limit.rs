@@ -23,6 +23,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::union::InterleaveExec;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
@@ -106,7 +107,8 @@ impl EnsureGlobalLimitForFetch {
                         .unwrap_or(Distribution::UnspecifiedDistribution);
                     let partitioning_to_restore =
                         partitioning_to_restore_for(child, &required_distribution)
-                            .or_else(|| inherited_partitioning_to_restore(&plan, child, &parent));
+                            .or_else(|| inherited_partitioning_to_restore(&plan, child, &parent))
+                            .or_else(|| interleave_partitioning_to_restore(&plan, child));
                     let preserve_hash_partitioning = partitioning_to_restore.is_some();
                     let required_ordering = required_input_ordering
                         .get(idx)
@@ -140,9 +142,19 @@ impl EnsureGlobalLimitForFetch {
             return Ok(plan);
         };
 
-        if parent
-            .global_fetch
-            .is_some_and(|parent_fetch| parent_fetch <= fetch)
+        // A fetched sort is only already global when an ordered merge or
+        // `GlobalLimitExec` covers it. `CoalescePartitionsExec` fetch is
+        // unordered, so it must not suppress the TopK merge.
+        let parent_fetch_already_global = if plan.is::<SortExec>() {
+            parent
+                .projection_safe_global_fetch
+                .is_some_and(|parent_fetch| parent_fetch <= fetch)
+        } else {
+            parent
+                .global_fetch
+                .is_some_and(|parent_fetch| parent_fetch <= fetch)
+        };
+        if parent_fetch_already_global
             || !should_enforce_global_fetch(&plan)
             || effective_partition_count(&plan) <= 1
         {
@@ -186,12 +198,26 @@ fn should_enforce_global_fetch(plan: &Arc<dyn ExecutionPlan>) -> bool {
 }
 
 /// A `SortExec` without `preserve_partitioning` reports one output partition even
-/// when its input still has several, so judge it by its input.
+/// when its input still has several. `execute` only reads that one partition, so
+/// judge the sort by its input.
 fn effective_partition_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
     if let Some(sort) = plan.downcast_ref::<SortExec>() {
         return sort.input().output_partitioning().partition_count();
     }
     plan.output_partitioning().partition_count()
+}
+
+/// `SortExec::execute` calls `input.execute(partition)`. With
+/// `preserve_partitioning=false` the sort advertises one output partition, so a
+/// merge above it would only see `execute(0)`. Sort each input partition first.
+fn sort_that_merge_can_read(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    let Some(sort) = plan.downcast_ref::<SortExec>().map(SortExec::clone) else {
+        return plan;
+    };
+    if sort.preserve_partitioning() || sort.input().output_partitioning().partition_count() <= 1 {
+        return plan;
+    }
+    Arc::new(sort.with_preserve_partitioning(true))
 }
 
 fn can_forward_global_fetch_through_projection(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -215,6 +241,7 @@ fn add_global_fetch(
     required_ordering: Option<OrderingRequirements>,
     partitioning_to_restore: Option<Partitioning>,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
+    let plan = sort_that_merge_can_read(plan);
     let ordering = if let Some(sort) = plan.downcast_ref::<SortExec>() {
         Some(sort.expr().clone())
     } else {
@@ -239,7 +266,12 @@ fn restore_required_partitioning(
         return Ok(plan);
     };
 
-    if partitioning.partition_count() <= 1 || !matches!(&partitioning, Partitioning::Hash(_, _)) {
+    if partitioning.partition_count() <= 1
+        || !matches!(
+            &partitioning,
+            Partitioning::Hash(_, _) | Partitioning::Range(_)
+        )
+    {
         return Ok(plan);
     }
 
@@ -270,6 +302,21 @@ fn partitioning_to_restore_for(
                 .clone()
                 .create_partitioning(child.output_partitioning().partition_count()),
         )
+    }
+}
+
+fn interleave_partitioning_to_restore(
+    plan: &Arc<dyn ExecutionPlan>,
+    child: &Arc<dyn ExecutionPlan>,
+) -> Option<Partitioning> {
+    if !plan.is::<InterleaveExec>() || child.output_partitioning().partition_count() <= 1 {
+        return None;
+    }
+    match child.output_partitioning() {
+        Partitioning::Hash(_, _) | Partitioning::Range(_) => {
+            Some(child.output_partitioning().clone())
+        }
+        _ => None,
     }
 }
 
@@ -621,6 +668,12 @@ mod tests {
 
         let optimized =
             EnsureGlobalLimitForFetch::optimize_plan(sort, ParentContext::default()).unwrap();
+        {
+            let sort = optimized.children()[0].downcast_ref::<SortExec>().unwrap();
+            assert!(optimized.is::<SortPreservingMergeExec>());
+            assert!(sort.preserve_partitioning());
+            assert_eq!(sort.input().output_partitioning().partition_count(), 2);
+        }
         let batches =
             datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
                 .await
@@ -671,13 +724,17 @@ mod tests {
                 .unwrap(),
         );
         let sort = Arc::new(
-            SortExec::new(ordering_b, input)
+            SortExec::new(ordering_b.clone(), input)
                 .with_preserve_partitioning(true)
                 .with_fetch(Some(1)),
         ) as Arc<dyn ExecutionPlan>;
 
         let optimized =
             EnsureGlobalLimitForFetch::optimize_plan(sort, ParentContext::default()).unwrap();
+        {
+            let merge = optimized.downcast_ref::<SortPreservingMergeExec>().unwrap();
+            assert_eq!(merge.expr(), &ordering_b);
+        }
         let batches =
             datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
                 .await
@@ -740,6 +797,54 @@ mod tests {
         assert!(projection.is::<ProjectionExec>());
         assert!(child.is::<SortPreservingMergeExec>());
         assert_eq!(child.fetch(), Some(1));
+    }
+
+    #[test]
+    fn does_not_treat_coalesce_fetch_as_ordered_global_fetch() {
+        let (input, ordering) = ordered_input();
+        let sort = Arc::new(
+            SortExec::new(ordering, input)
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+        let coalesce = Arc::new(CoalescePartitionsExec::new(sort).with_fetch(Some(1)))
+            as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(coalesce, ParentContext::default()).unwrap();
+        let child = optimized.children()[0];
+
+        assert!(optimized.is::<CoalescePartitionsExec>());
+        assert!(child.is::<SortPreservingMergeExec>());
+        assert_eq!(child.fetch(), Some(1));
+    }
+
+    #[test]
+    fn restores_hash_partitioning_under_interleave() {
+        let sorted = Arc::new(
+            SortExec::new(
+                ordering(schema().as_ref(), false),
+                hash_repartition(unordered_input()),
+            )
+            .with_preserve_partitioning(true)
+            .with_fetch(Some(1)),
+        ) as Arc<dyn ExecutionPlan>;
+        let other = hash_repartition(unordered_input());
+        let interleave = Arc::new(InterleaveExec::try_new(vec![sorted, other]).unwrap())
+            as Arc<dyn ExecutionPlan>;
+
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(interleave, ParentContext::default()).unwrap();
+        let children = optimized.children();
+
+        assert!(optimized.is::<InterleaveExec>());
+        assert!(children[0].is::<RepartitionExec>());
+        assert!(children[0].children()[0].is::<SortPreservingMergeExec>());
+        assert_eq!(
+            children[0].output_partitioning(),
+            children[1].output_partitioning()
+        );
+        assert_eq!(children[0].output_partitioning().partition_count(), 3);
     }
 
     #[test]
