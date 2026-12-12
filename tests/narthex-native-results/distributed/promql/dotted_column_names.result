@@ -482,27 +482,19 @@ TQL EXPLAIN (5, 10, '5s') sum by ("service.name") (increase({"otel.m"}[10s]));
 |_| Aggregate: sum by [service.name] final_|
 |_|_Input: aggregate state_|
 |_| ]_|
-|_|_FusedSeries: (output: series_frame)_|
+|_|_MergeScan [is_placeholder=false, remote_input=[_|
+|_| FusedSeries: (output: series_frame)_|
 |_| native_tree=[_|
 |_| Aggregate: sum by [service.name] partial_|
 |_|_Window: increase [10000ms] offset 0 anchor - on grid 5000/5000x2_|
 |_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
-|_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| RawSeriesSource: metric=otel.m, tags=[service.name, Host, host], fields=[v.val]_|
 |_|_TableScan: otel.m, partial_filters=[ts.time > TimestampMillisecond(-5000, None) AND ts.time <= TimestampMillisecond(10000, None)] |
 |_| ]]_|
 | physical_plan | FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Aggregate: sum by [service.name] final_|
 |_|_Input: aggregate state_|
-|_| ]_|
-|_|_SeriesRepartitionExec: outputs=4, input_partitions=4_|
-|_|_FusedSeriesExec: (output: series_frame)_|
-|_| native_tree=[_|
-|_| Aggregate: sum by [service.name] partial_|
-|_|_Window: increase [10000ms] offset 0 anchor - on grid 5000/5000x2_|
-|_|_Input: raw samples source=0, contiguous_|
 |_| ]_|
 |_|_SeriesRepartitionExec: outputs=4, input_partitions=2_|
 |_|_MergeScanExec: REDACTED

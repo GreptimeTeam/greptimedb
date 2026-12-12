@@ -1476,6 +1476,22 @@ mod tests {
                 table: EmptyTable::from_table_info(&other_info),
             })
             .unwrap();
+        // A plain table partitioned on a field, so one series can span regions.
+        let mut split_info = logical_info.clone();
+        split_info.ident.table_id = 1026;
+        split_info.name = "split_metric".to_string();
+        split_info.meta.engine = common_catalog::consts::MITO_ENGINE.to_string();
+        split_info.meta.options = Default::default();
+        split_info.meta.partition_key_indices = vec![3];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: split_info.name.clone(),
+                table_id: split_info.ident.table_id,
+                table: EmptyTable::from_table_info(&split_info),
+            })
+            .unwrap();
 
         QueryEngineFactory::try_new_with_plugins(
             catalog_manager,
@@ -1717,7 +1733,8 @@ mod tests {
     }
 
     /// One deployment, one topology: an engine that plans regions reads every selector through one
-    /// source per region, and either deployment answers a statement it was offered for with the
+    /// source per region, except the one selector of a splittable aggregate whose series each live
+    /// in one region, and either deployment answers a statement it was offered for with the
     /// route's own fused node - the wrappers a statement root can carry included.
     #[tokio::test]
     async fn test_native_promql_plans_the_same_for_both_deployments() {
@@ -1726,6 +1743,20 @@ mod tests {
             (false, "rate(some_metric[5m])", None, None, false),
             (true, "some_metric + other_metric", None, None, true),
             (true, "rate(some_metric[5m])", None, None, true),
+            (
+                true,
+                "sum by (tag_0) (rate(some_metric[5m]))",
+                None,
+                None,
+                false,
+            ),
+            (
+                true,
+                "sum by (tag_0) (rate(split_metric[5m]))",
+                None,
+                None,
+                true,
+            ),
             // A statement that reads no table has no region to read, and a wrapper over it - the
             // `EXPLAIN`/`ANALYZE` shell, or the `AS` alias's renamed projection - is planned
             // natively as well.

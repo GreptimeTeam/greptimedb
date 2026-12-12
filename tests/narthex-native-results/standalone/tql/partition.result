@@ -30,17 +30,15 @@ tql analyze (0, 10, '1s') 100 - (avg by (k) (irate(t[1m])) * 100);
 |_|_|_Scalar: 100_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: avg by [k] partial, REDACTED
 |_|_|_Window: irate [60000ms] offset 0 anchor - on grid 0/1000x11, REDACTED
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
@@ -85,22 +83,25 @@ tql analyze (0, 10, '1s') 100 - (avg by (k) (irate(t[1m])) * 100);
 |_|_|_Scalar: 100_|
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
 |_|_|_Aggregate: avg by [k] partial, REDACTED
 |_|_|_Window: irate [60000ms] offset 0 anchor - on grid 0/1000x11, REDACTED
 |_|_|_Input: raw samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
-|_|_|_MergeScanExec: REDACTED
-|_|_|_|
-| 1_| 0_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
 | 1_| 1_|_SeriesRepartitionExec REDACTED
-|_|_|_RawSeriesSourceExec REDACTED
+|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
+|_|_|_native_tree=[_|
+|_|_|_Aggregate: avg by [k] partial, REDACTED
+|_|_|_Window: irate [60000ms] offset 0 anchor - on grid 0/1000x11, REDACTED
+|_|_|_Input: raw samples source=0, contiguous_|
+|_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED
 |_|_|_|
