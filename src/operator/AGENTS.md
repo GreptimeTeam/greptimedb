@@ -19,6 +19,13 @@ insert/delete routing.
 | Region requests | `src/operator/src/region_req_factory.rs` | Region-level DDL/DML request construction |
 | Procedures | `src/operator/src/procedure.rs` | Metasrv procedure administration |
 | Flow | `src/operator/src/flow.rs`, `src/operator/src/statement/ddl.rs` | Flow requests and internal mode selection |
+| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence |
+
+## Write queue foundation
+
+`write_queue` is a foundation layer only. Record, completion and admission
+layers may depend on it, but it must not depend on those ownership layers.
+See `write_queue.rs` for the accounting and settlement contracts.
 
 ## Change coupling
 
@@ -55,3 +62,9 @@ before dispatch. Their database-scoped `QueryContext` admission prevents a secon
 row debit while `do_request` still records WCU for the actual writes.
 Async table-batcher outputs carry storage completions in `OutputMeta`; keep
 them when combining submissions so callers can distinguish admission from success.
+
+### Write queue tests
+
+- Keep module-local tests alongside their implementations in `ledger.rs`,
+  `state.rs`, and `settlement.rs`.
+- Keep tests close to the ownership layer they exercise.
