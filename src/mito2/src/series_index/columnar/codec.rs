@@ -17,6 +17,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 
+use mito_codec::row_converter::sparse::SparseLabel;
+
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
 
@@ -324,14 +326,33 @@ pub(super) struct DictionaryBuilder {
     codes: Vec<u8>,
     rows: usize,
     present: usize,
+    last_label: Vec<u8>,
+    last_code: u32,
 }
 
 impl DictionaryBuilder {
+    /// Repeated values can reuse their code without unchunking, validating
+    /// UTF-8 or hashing again. Only cache values after a successful decode.
+    pub(super) fn append_label(
+        &mut self,
+        row: usize,
+        label: SparseLabel<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> mito_codec::error::Result<()> {
+        let encoded = label.encoded();
+        if encoded == self.last_label {
+            self.push_code(row, self.last_code);
+        } else if let Some(value) = label.decode(scratch)? {
+            self.append(row, value);
+            self.last_label.extend_from_slice(encoded);
+        }
+        Ok(())
+    }
+
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
     pub(super) fn append(&mut self, row: usize, value: &str) {
-        debug_assert!(row >= self.rows);
-        self.codes.resize(self.codes.len() + row - self.rows, 0);
+        self.last_label.clear();
         let code = if let Some(&code) = self.lookup.get(value) {
             code
         } else {
@@ -341,6 +362,13 @@ impl DictionaryBuilder {
             put_string(&mut self.entries, value);
             code
         };
+        self.last_code = code;
+        self.push_code(row, code);
+    }
+
+    fn push_code(&mut self, row: usize, code: u32) {
+        debug_assert!(row >= self.rows);
+        self.codes.resize(self.codes.len() + row - self.rows, 0);
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
         self.present += 1;
@@ -377,6 +405,7 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn clear(&mut self) {
+        self.last_label.clear();
         self.lookup.clear();
         self.entries.clear();
         self.codes.clear();
@@ -385,7 +414,8 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
-        self.entries.capacity()
+        self.last_label.capacity()
+            + self.entries.capacity()
             + self.codes.capacity()
             + self.lookup.capacity() * size_of::<(Box<str>, u32)>()
     }

@@ -152,7 +152,13 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
 /// An encoded label with checked framing, borrowed from a sparse key.
 pub struct SparseLabel<'a>(&'a [u8]);
 
-impl SparseLabel<'_> {
+impl<'a> SparseLabel<'a> {
+    /// The complete framed value, including the null marker. Equal bytes imply
+    /// equal decoded values, even when the preceding labels differ.
+    pub fn encoded(&self) -> &'a [u8] {
+        self.0
+    }
+
     /// Decodes the label into reusable scratch space, preserving null and empty strings.
     pub fn decode(self, buffer: &mut Vec<u8>) -> Result<Option<&str>> {
         let encoded = self.0;

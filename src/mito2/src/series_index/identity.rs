@@ -26,7 +26,7 @@ use std::hash::{Hash, Hasher};
 use bytes::Bytes;
 use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
-use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+use mito_codec::row_converter::sparse::{SparseLabel, SparsePrimaryKeyView};
 use snafu::ResultExt;
 use store_api::storage::ColumnId;
 
@@ -206,22 +206,48 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Visit projected labels without allocating a string per occurrence.
-pub(crate) fn visit_series_labels(
-    view: &mut SparsePrimaryKeyView<'_, '_>,
-    ordinals: &HashMap<ColumnId, usize>,
-    buf: &mut Vec<u8>,
-    mut visit: impl FnMut(usize, &str),
-) -> Result<()> {
-    view.visit_labels(|id, label| {
-        if let Some(&ordinal) = ordinals.get(&id)
-            && let Some(value) = label.decode(buf)?
-        {
-            visit(ordinal, value);
+/// Consecutive series often share a tag layout. Check the column ID at each
+/// position before reusing its ordinal. A changed layout falls back to the schema.
+pub(crate) struct LabelProjection {
+    ordinals: HashMap<ColumnId, usize>,
+    positions: Vec<(ColumnId, Option<usize>)>,
+}
+
+impl LabelProjection {
+    pub(crate) fn new(ids: impl Iterator<Item = ColumnId>) -> Self {
+        Self {
+            ordinals: ids.enumerate().map(|(i, id)| (id, i)).collect(),
+            positions: Vec::new(),
         }
-        Ok(())
-    })
-    .context(DecodeSnafu)
+    }
+
+    pub(crate) fn visit(
+        &mut self,
+        view: &mut SparsePrimaryKeyView<'_, '_>,
+        mut visit: impl FnMut(usize, SparseLabel<'_>) -> mito_codec::error::Result<()>,
+    ) -> Result<()> {
+        let mut position = 0;
+        view.visit_labels(|id, label| {
+            let ordinal = match self.positions.get_mut(position) {
+                Some((prev, ordinal)) if *prev == id => *ordinal,
+                slot => {
+                    let ordinal = self.ordinals.get(&id).copied();
+                    if let Some(slot) = slot {
+                        *slot = (id, ordinal);
+                    } else if position < self.ordinals.len() {
+                        self.positions.push((id, ordinal));
+                    }
+                    ordinal
+                }
+            };
+            position += 1;
+            if let Some(ordinal) = ordinal {
+                visit(ordinal, label)?;
+            }
+            Ok(())
+        })
+        .context(DecodeSnafu)
+    }
 }
 
 #[cfg(test)]
@@ -322,19 +348,46 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let tag_columns = HashMap::from([(0, 0), (1, 1)]);
+        let mut projection = LabelProjection::new([0, 1].into_iter());
         let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
         let mut tags = [None, None];
-        visit_series_labels(
-            &mut view,
-            &tag_columns,
-            &mut Vec::new(),
-            |ordinal, value| {
-                tags[ordinal] = Some(value.to_owned());
-            },
-        )
-        .unwrap();
+        projection
+            .visit(&mut view, |ordinal, value| {
+                tags[ordinal] = value.decode(&mut Vec::new())?.map(str::to_owned);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(Some(label), tags[0]);
+    }
+
+    #[test]
+    fn projection_checks_ids_when_label_positions_change() {
+        let codec = mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless();
+        let mut projection = LabelProjection::new([9, 5].into_iter());
+        let mut offsets = SparseOffsetsCache::new();
+        for (ids, expected) in [
+            (vec![5, 9], vec![1, 0]),
+            (vec![9], vec![0]),
+            (vec![77, 5, 9], vec![1, 0]),
+            (vec![5, 9], vec![1, 0]),
+        ] {
+            let mut encoded = key(&[], 1, 7);
+            codec
+                .encode_raw_tag_value(
+                    ids.into_iter().map(|id| (id, b"value".as_slice())),
+                    &mut encoded,
+                )
+                .unwrap();
+            let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
+            let mut actual = Vec::new();
+            projection
+                .visit(&mut view, |ordinal, _| {
+                    actual.push(ordinal);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
