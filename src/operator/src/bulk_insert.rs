@@ -84,8 +84,7 @@ impl Inserter {
     ///
     /// Callers must exclude instant-TTL tables and handle Flow notifications after
     /// successful writes. This execution helper does not perform either step.
-    #[allow(dead_code)] // No in-tree caller yet; the batched ingest path uses `flush_bulk_batch_tracked`.
-    pub(crate) async fn flush_bulk_batch(
+    pub async fn flush_bulk_batch(
         &self,
         table_info: TableInfoRef,
         batch: RecordBatch,
