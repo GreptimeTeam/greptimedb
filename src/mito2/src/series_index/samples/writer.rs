@@ -248,6 +248,7 @@ pub(crate) struct SamplesWriter {
     leaf_bytes: usize,
     descriptor_bytes: usize,
     position: u64,
+    part_sequences_zero: bool,
     groups: Vec<metadata::Group>,
     group_rows: u64,
     group_blocks: u64,
@@ -360,6 +361,7 @@ impl SamplesWriter {
             leaf_bytes: 12,
             descriptor_bytes: 0,
             position: 0,
+            part_sequences_zero: true,
             groups: Vec::new(),
             group_rows: 0,
             group_blocks: 0,
@@ -425,6 +427,10 @@ impl SamplesWriter {
             return Ok(());
         }
         let (samples, key) = ipc_pages::input_columns(batch, &self.manifest)?;
+        let sequences = samples
+            .column_by_name(consts::SEQUENCE_COLUMN_NAME)
+            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("invalid IPC sample sequence column"))?;
         let page_rows = ipc_pages::Encoder::page_rows(&samples);
         let mut offset = 0;
         while offset < samples.num_rows() {
@@ -475,6 +481,10 @@ impl SamplesWriter {
                 .write(&mut self.outputs, &page.directory)
                 .await?;
             encoder.recycle_key_area(page.key_area);
+            self.part_sequences_zero = self.part_sequences_zero
+                && sequences.values()[offset..offset + rows]
+                    .iter()
+                    .all(|&seq| seq == 0);
             offset += rows;
             self.groups.push(page.group);
             self.position = end;
@@ -715,6 +725,8 @@ impl SamplesWriter {
                 .await?;
             self.position = metadata::HEADER_SIZE;
         }
+        self.part_sequences_zero =
+            self.part_sequences_zero && self.scratch.sequences.iter().all(|&seq| seq == 0);
         for column in &mut block.columns {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
@@ -842,6 +854,7 @@ impl SamplesWriter {
             file_id: self.manifest.file_id,
             schema: &self.manifest.schema,
             part: Part::from_groups(part_id, &groups)?,
+            all_sequences_zero: std::mem::replace(&mut self.part_sequences_zero, true),
         };
         let descriptor = serde_json::to_vec(&descriptor).context(SerdeJsonSnafu)?;
         require(

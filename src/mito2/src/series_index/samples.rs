@@ -282,6 +282,9 @@ struct PartDescriptor<S> {
     #[serde(flatten)]
     schema: S,
     part: Part,
+    /// Every physical row in this part has sequence zero. Older tails make no such claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    all_sequences_zero: bool,
 }
 
 #[derive(Debug, Clone)]

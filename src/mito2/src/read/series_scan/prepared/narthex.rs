@@ -161,14 +161,7 @@ pub(crate) async fn open_sources(
             context.input.cache_strategy.columnar_metadata(),
         )
         .await?;
-        // Match Parquet: foreign SSTs use the destination admission sequence,
-        // while local SSTs retain their encoded row sequences. A local file's
-        // sequence metadata is only a bound, not a replacement for every row.
-        let sequence = if file.region_id() != context.input.region_metadata().region_id {
-            file.meta_ref().sequence.map(|sequence| sequence.get())
-        } else {
-            None
-        };
+        let sequence = reader.sequence_override(context.input.region_metadata().region_id);
         let reader: Arc<dyn SamplesFormatReader> =
             Arc::new(NarthexSamplesReader { reader, sequence });
         let range = file.time_range();
