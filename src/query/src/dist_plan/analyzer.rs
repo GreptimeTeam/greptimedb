@@ -25,13 +25,14 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::utils::expr_to_columns;
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery, ident};
+use datafusion_expr::{Distinct, Expr, LogicalPlan, LogicalPlanBuilder, Subquery, ident};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 use datafusion_optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion_optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion_optimizer::eliminate_filter::EliminateFilter;
 use datafusion_optimizer::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use datafusion_optimizer::filter_null_join_keys::FilterNullJoinKeys;
+use datafusion_optimizer::optimize_projections::is_projection_unnecessary;
 use datafusion_optimizer::optimizer::Optimizer;
 use datafusion_optimizer::propagate_empty_relation::PropagateEmptyRelation;
 use datafusion_optimizer::push_down_filter::PushDownFilter;
@@ -573,6 +574,16 @@ impl PlanRewriter {
 
         let commutativity = Categorizer::check_plan(plan, self.partition_cols.as_ref())?;
         if self.expand_on_next_part_cond_trans_commutative {
+            // Distinct::All has no explicit key expressions. A non-identity projection
+            // can collapse different input rows before the global DISTINCT sees them.
+            if let LogicalPlan::Projection(projection) = plan
+                && let Some(LogicalPlan::Distinct(Distinct::All(_))) = self.stage.last()
+                && !is_projection_unnecessary(&projection.input, &projection.expr)?
+            {
+                self.expand_on_next_part_cond_trans_commutative = false;
+                return Ok(true);
+            }
+
             match &commutativity {
                 Commutativity::PartialCommutative => {
                     // a small difference is that for partial commutative, we still need to
