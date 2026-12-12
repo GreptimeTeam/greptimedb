@@ -326,8 +326,7 @@ pub(super) struct DictionaryBuilder {
     codes: Vec<u8>,
     rows: usize,
     present: usize,
-    last_label: Vec<u8>,
-    last_code: u32,
+    cache: Vec<(Vec<u8>, u32)>,
 }
 
 impl DictionaryBuilder {
@@ -340,19 +339,44 @@ impl DictionaryBuilder {
         scratch: &mut Vec<u8>,
     ) -> mito_codec::error::Result<()> {
         let encoded = label.encoded();
-        if encoded == self.last_label {
-            self.push_code(row, self.last_code);
+        // A single slot suffices for constant columns. Grow once when we see
+        // distinct values. Always compare the full encoding before reusing a code.
+        const SLOTS: usize = 64;
+        let slot = if self.cache.len() == SLOTS
+            && let (Some(first), Some(last)) = (encoded.first_chunk(), encoded.last_chunk())
+        {
+            let hash = u64::from_le_bytes(*first)
+                .wrapping_add(u64::from_le_bytes(*last))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            (hash >> (64 - SLOTS.ilog2())) as usize
+        } else {
+            0
+        };
+        if let Some((bytes, code)) = self.cache.get(slot)
+            && encoded == bytes
+        {
+            self.push_code(row, *code);
         } else if let Some(value) = label.decode(scratch)? {
-            self.append(row, value);
-            self.last_label.extend_from_slice(encoded);
+            let code = self.append(row, value);
+            // Bound the additional memory per column even for very large labels.
+            if encoded.len() <= 256 {
+                if self.cache.is_empty() {
+                    self.cache.push(Default::default());
+                } else if self.cache.len() == 1 && self.lookup.len() > 1 {
+                    self.cache.resize_with(SLOTS, Default::default);
+                }
+                let entry = &mut self.cache[slot];
+                entry.0.clear();
+                entry.0.extend_from_slice(encoded);
+                entry.1 = code;
+            }
         }
         Ok(())
     }
 
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
-    pub(super) fn append(&mut self, row: usize, value: &str) {
-        self.last_label.clear();
+    pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
         let code = if let Some(&code) = self.lookup.get(value) {
             code
         } else {
@@ -362,8 +386,8 @@ impl DictionaryBuilder {
             put_string(&mut self.entries, value);
             code
         };
-        self.last_code = code;
         self.push_code(row, code);
+        code
     }
 
     fn push_code(&mut self, row: usize, code: u32) {
@@ -405,7 +429,9 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn clear(&mut self) {
-        self.last_label.clear();
+        for (bytes, _) in &mut self.cache {
+            bytes.clear();
+        }
         self.lookup.clear();
         self.entries.clear();
         self.codes.clear();
@@ -414,7 +440,8 @@ impl DictionaryBuilder {
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
-        self.last_label.capacity()
+        self.cache.capacity() * size_of::<(Vec<u8>, u32)>()
+            + self.cache.iter().map(|(v, _)| v.capacity()).sum::<usize>()
             + self.entries.capacity()
             + self.codes.capacity()
             + self.lookup.capacity() * size_of::<(Box<str>, u32)>()
