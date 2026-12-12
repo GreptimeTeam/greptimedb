@@ -119,8 +119,9 @@
 //!   requests to other regions.
 //! - `on_region_files_removed` runs on the background drop GC task, outside the worker loop.
 //! - When global GC is enabled and a normal table region is dropped with `partial_drop`, its
-//!   directory is left for global reclamation and `on_region_files_removed` is **not** fired
-//!   by the drop worker (observe it via the global GC path instead).
+//!   directory is removed by the drop worker only if no SST is left, otherwise left for global
+//!   reclamation, and `on_region_files_removed` is **not** fired by the drop worker (observe it
+//!   via the global GC path instead).
 //! - The offline cleanup path (`handle_offline_cleanup_request`, reached by a soft-drop
 //!   `PURGE`) force-removes the region directory but has no `RegionMetadataRef` for the
 //!   offline region, so it cannot fire `on_region_files_removed`. It fires `on_region_gc`
@@ -412,9 +413,9 @@ pub trait RegionHook: Send + Sync + Debug {
     /// This is the terminal event in a region's file lifecycle; no further
     /// callbacks fire for this region id afterwards. Fires only when the drop
     /// worker itself deletes the directory. When global GC is enabled and the
-    /// region is a normal table region dropped with `partial_drop`, the
-    /// directory is left for global reclamation and this hook is **not** fired
-    /// by the drop worker.
+    /// region is a normal table region dropped with `partial_drop`, the drop
+    /// worker removes the directory only if no SST is left, otherwise leaves it
+    /// for global reclamation, and does **not** fire this hook in either case.
     ///
     /// Runs on a background task, outside the region worker loop.
     async fn on_region_files_removed(
