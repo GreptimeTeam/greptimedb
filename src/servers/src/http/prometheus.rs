@@ -680,6 +680,14 @@ pub async fn range_query(
         @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
         StatusCode::InvalidArguments
     );
+    if let QueryStatement::Promql(eval_stmt, _) = prom_query.statement()
+        && eval_stmt.end < eval_stmt.start
+    {
+        return PrometheusJsonResponse::error(
+            StatusCode::InvalidArguments,
+            "end timestamp must not be before start time",
+        );
+    }
     let promql_expr = prom_query.expr();
     // Prometheus rejects a range-vector expression in a range query even when start == end,
     // which the planner cannot tell apart from an instant query.
@@ -3232,6 +3240,47 @@ mod tests {
             Some(
                 "invalid expression type \"range vector\" for range query, must be Scalar or instant Vector"
             )
+        );
+        assert!(handler.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn range_query_rejects_reversed_range() {
+        let handler = Arc::new(TestPrometheusHandler {
+            catalog_manager: MemoryCatalogManager::new(),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        });
+        let response = range_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(RangeQuery {
+                query: Some("vector(1)".to_string()),
+                start: Some("10".to_string()),
+                end: Some("0".to_string()),
+                step: Some("1".to_string()),
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            Form(RangeQuery::default()),
+        )
+        .await;
+
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        // The message is the one Prometheus' `queryRange` returns.
+        let error_msg = response.error.unwrap_or_default();
+        assert!(
+            error_msg.contains("end timestamp must not be before start time"),
+            "{error_msg}"
         );
         assert!(handler.queries.lock().unwrap().is_empty());
     }
