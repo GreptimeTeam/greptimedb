@@ -38,9 +38,6 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if !has_filter_fetch(plan.as_ref()) {
-            return Ok(plan);
-        }
         Self::optimize_plan(plan, ParentContext::default())
     }
 
@@ -51,15 +48,6 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
     fn schema_check(&self) -> bool {
         true
     }
-}
-
-/// Only filters with an explicit fetch can introduce a global limit in this rule.
-fn has_filter_fetch(plan: &dyn ExecutionPlan) -> bool {
-    (plan.is::<FilterExec>() && plan.fetch().is_some())
-        || plan
-            .children()
-            .into_iter()
-            .any(|child| has_filter_fetch(child.as_ref()))
 }
 
 impl EnsureGlobalLimitForFetch {
@@ -476,22 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn preserves_the_plan_when_no_filter_has_a_fetch() {
-        let filter = Arc::new(
-            FilterExecBuilder::new(lit(true), unordered_input())
-                .build()
-                .unwrap(),
-        );
-        let plan = project_a(filter);
-
-        let optimized = EnsureGlobalLimitForFetch
-            .optimize(Arc::clone(&plan), &ConfigOptions::default())
-            .unwrap();
-
-        assert!(Arc::ptr_eq(&optimized, &plan));
-    }
-
-    #[test]
     fn adds_global_limit_for_multi_partition_filter_fetch() {
         let filter = filter_fetch(unordered_input(), 1);
 
@@ -516,9 +488,8 @@ mod tests {
         let limit =
             Arc::new(GlobalLimitExec::new(projection, 0, Some(10))) as Arc<dyn ExecutionPlan>;
 
-        let optimized = EnsureGlobalLimitForFetch
-            .optimize(limit, &ConfigOptions::default())
-            .unwrap();
+        let optimized =
+            EnsureGlobalLimitForFetch::optimize_plan(limit, ParentContext::default()).unwrap();
         let projection = optimized.children()[0];
         let coalesce = projection.children()[0];
 

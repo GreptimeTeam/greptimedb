@@ -233,10 +233,10 @@ pub struct Segment {
 }
 
 /// Collects a segment's scans and cut subtrees, without descending into a cut.
-fn collect_segment(
-    node: &NativeNode,
+fn collect_segment<'a>(
+    node: &'a NativeNode,
     sources: &mut Vec<usize>,
-    cut: &mut Vec<NativeNode>,
+    cut: &mut Vec<&'a NativeNode>,
     canonical_segmentation: bool,
 ) {
     match &node.expr {
@@ -248,7 +248,7 @@ fn collect_segment(
         expr => {
             for child in expr.children() {
                 if cut_as_segment(child, canonical_segmentation) {
-                    cut.push(child.clone());
+                    cut.push(child);
                 } else {
                     collect_segment(child, sources, cut, canonical_segmentation);
                 }
@@ -295,9 +295,8 @@ fn rewrite_inner_segment(node: &NativeNode, sources: &[usize]) -> NativeNode {
 fn rewrite_segment(
     node: &NativeNode,
     sources: &[usize],
-    cut_base: usize,
+    cuts: &[&NativeNode],
     next_cut: &mut usize,
-    canonical_segmentation: bool,
 ) -> NativeNode {
     let expr = match &node.expr {
         NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
@@ -314,8 +313,11 @@ fn rewrite_segment(
                 .children()
                 .into_iter()
                 .map(|child| {
-                    if cut_as_segment(child, canonical_segmentation) {
-                        let index = cut_base + *next_cut;
+                    if cuts
+                        .get(*next_cut)
+                        .is_some_and(|&cut| std::ptr::eq(cut, child))
+                    {
+                        let index = sources.len() + *next_cut;
                         *next_cut += 1;
                         NativeNode {
                             expr: NativeExpr::Input(BoundInput {
@@ -327,7 +329,7 @@ fn rewrite_segment(
                             output: child.output.clone(),
                         }
                     } else {
-                        rewrite_segment(child, sources, cut_base, next_cut, canonical_segmentation)
+                        rewrite_segment(child, sources, cuts, next_cut)
                     }
                 })
                 .collect::<Vec<_>>();
@@ -345,19 +347,13 @@ pub fn cut_segments(node: &NativeNode, canonical_segmentation: bool) -> Segment 
     let mut sources = Vec::new();
     let mut cut = Vec::new();
     collect_segment(node, &mut sources, &mut cut, canonical_segmentation);
-    let cut_base = sources.len();
     let mut next_cut = 0;
-    let rewritten = rewrite_segment(
-        node,
-        &sources,
-        cut_base,
-        &mut next_cut,
-        canonical_segmentation,
-    );
+    let rewritten = rewrite_segment(node, &sources, &cut, &mut next_cut);
+    debug_assert_eq!(next_cut, cut.len());
     Segment {
         node: rewritten,
         sources,
-        cut,
+        cut: cut.into_iter().cloned().collect(),
     }
 }
 
@@ -586,14 +582,16 @@ pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
     relation.schema.as_arrow() == frame.as_ref()
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+type SourceBinding = (Option<Arc<str>>, String, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
 fn build_evaluated_segment(
     promql: Arc<str>,
     node: &NativeNode,
     children: &[LogicalPlan],
     source_tags: &[Vec<String>],
     source_ids: &[Option<usize>],
-    per_source: &[(Option<Arc<str>>, String, Vec<String>)],
+    per_source: &[SourceBinding],
     grid: &Arc<EvalGrid>,
     time_index: &str,
     root_kind: FieldKind,
@@ -691,11 +689,10 @@ fn build_evaluated_segment(
 
 /// Builds one segment's plan from a subtree without cutting again, and returns it with its output
 /// tags. `None` when any part cannot be built.
-#[allow(clippy::type_complexity)]
 fn build_inner_segment(
     node: &NativeNode,
     bare_scans: &[LogicalPlan],
-    per_source: &[(Option<Arc<str>>, String, Vec<String>)],
+    per_source: &[SourceBinding],
     grid: &Arc<EvalGrid>,
     output_tags_of: OutputTags,
 ) -> Option<(LogicalPlan, Vec<String>)> {
@@ -781,14 +778,14 @@ fn build_inner_segment(
 ///
 /// Nested segments publish frames for their parents; only the statement root publishes rows, named
 /// through [`FieldNames`] and [`RootSchema`].
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub fn segment_tree(
     promql: Arc<str>,
     tree: &NativeTree,
     children: &[LogicalPlan],
     source_tags: &[Vec<String>],
     bare_scans: &[LogicalPlan],
-    per_source: &[(Option<Arc<str>>, String, Vec<String>)],
+    per_source: &[SourceBinding],
     grid: &Arc<EvalGrid>,
     time_index: &str,
     tags: &[String],
@@ -822,6 +819,8 @@ pub fn segment_tree(
         {
             break;
         }
+        // Multi-source extrema must retain the complete fold's tie order. Owning each
+        // series in one partition does not keep all contributions to a group together.
         let segment = cut_segments(current_tree.root(), canonical_segmentation);
         if segment.cut.is_empty() {
             break;

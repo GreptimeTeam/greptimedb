@@ -17,7 +17,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
 use std::hash::Hash;
 use std::io;
 use std::num::NonZeroU64;
@@ -235,48 +235,70 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         let page_size = NonZeroU64::new(self.page_size).ok_or_else(invalid_request)?;
         let layout = PageLayout::new(page_size, file_size);
         let mut stats = PageFetchStats::default();
-        let mut ids = BTreeSet::new();
-        for range in ranges {
+        let mut pages = Vec::new();
+        let mut covered_end = 0;
+        let mut page_end = 0;
+        let mut requested_fragments = 0;
+        for range in ranges_by_start(ranges).iter() {
             stats.requested_bytes = stats
                 .requested_bytes
                 .checked_add(range.end - range.start)
                 .ok_or_else(invalid_request)?;
-            ids.extend(layout.page_ids(range.clone()).map_err(Arc::new)?);
-        }
-        stats.unique_requested_bytes = unique_requested_bytes(ranges);
-        let mut pages = BTreeMap::new();
-        let mut missing = Vec::new();
-        for id in ids {
-            let range = layout.page_range(id).ok_or_else(invalid_request)?;
-            stats.aligned_bytes += range.end - range.start;
-            if let Some(page) = self.cache.get(&(file.clone(), id)).await {
-                check_file_size(&page, file_size)?;
-                pages.insert(id, page.bytes.clone());
-            } else {
-                missing.push(id);
+            stats.unique_requested_bytes += range.end.saturating_sub(range.start.max(covered_end));
+            covered_end = covered_end.max(range.end);
+            let ids = layout.page_ids(range.clone()).map_err(Arc::new)?;
+            // Each intersection contains at least one byte of the checked request length.
+            requested_fragments += ids.end - ids.start;
+            if !ids.is_empty() {
+                pages.extend((ids.start.max(page_end)..ids.end).map(|id| (id, None)));
+                page_end = page_end.max(ids.end);
             }
         }
-        for range in ranges {
-            for id in layout.page_ids(range.clone()).map_err(Arc::new)? {
-                if pages.contains_key(&id) {
-                    let slice = layout
-                        .request_slice(id, range.clone())
-                        .map_err(Arc::new)?
-                        .ok_or_else(invalid_request)?;
-                    stats.cached_bytes += slice.len() as u64;
-                    stats.cached_fragments += 1;
+        let mut missing = Vec::new();
+        for (id, entry) in &mut pages {
+            let range = layout.page_range(*id).ok_or_else(invalid_request)?;
+            stats.aligned_bytes += range.end - range.start;
+            if let Some(page) = self.cache.get(&(file.clone(), *id)).await {
+                check_file_size(&page, file_size)?;
+                *entry = Some(page.bytes.clone());
+            } else {
+                missing.push(*id);
+            }
+        }
+        stats.cache_hit = pages.len() - missing.len();
+        stats.cache_miss = missing.len();
+        if missing.is_empty() {
+            // Every requested byte and page intersection was resident, including overlaps.
+            stats.cached_bytes = stats.requested_bytes;
+            stats.cached_fragments =
+                usize::try_from(requested_fragments).map_err(|_| invalid_request())?;
+        } else if stats.cache_hit != 0 {
+            for range in ranges {
+                let ids = layout.page_ids(range.clone()).map_err(Arc::new)?;
+                for (id, entry) in pages_in_range(&pages, ids)? {
+                    if entry.is_some() {
+                        let slice = layout
+                            .request_slice(*id, range.clone())
+                            .map_err(Arc::new)?
+                            .ok_or_else(invalid_request)?;
+                        stats.cached_bytes += slice.len() as u64;
+                        stats.cached_fragments += 1;
+                    }
                 }
             }
         }
-        stats.cache_hit = pages.len();
-        stats.cache_miss = missing.len();
         (self.observer.events)(PageEvent::Lookup {
             hits: stats.cache_hit,
             misses: stats.cache_miss,
         });
         if !missing.is_empty() {
             let (loaded, bytes) = load(layout, missing).await?;
-            pages.extend(loaded);
+            for (id, loaded) in loaded {
+                let index = pages
+                    .binary_search_by_key(&id, |&(id, _)| id)
+                    .map_err(|_| invalid_request())?;
+                pages[index].1 = Some(loaded);
+            }
             stats.loaded_bytes = bytes;
         }
         let mut output = Vec::with_capacity(ranges.len());
@@ -286,12 +308,12 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
                 continue;
             }
             let ids = layout.page_ids(range.clone()).map_err(Arc::new)?;
-            if ids.end - ids.start == 1 {
+            let intersecting = pages_in_range(&pages, ids)?;
+            if let [(id, Some(page))] = intersecting {
                 let slice = layout
-                    .request_slice(ids.start, range.clone())
+                    .request_slice(*id, range.clone())
                     .map_err(Arc::new)?
                     .ok_or_else(invalid_request)?;
-                let page = pages.get(&ids.start).ok_or_else(invalid_request)?;
                 if slice.end > page.len() {
                     return Err(invalid_request());
                 }
@@ -300,12 +322,12 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             }
             let len = usize::try_from(range.end - range.start).map_err(|_| invalid_request())?;
             let mut assembled = BytesMut::with_capacity(len);
-            for id in ids {
+            for (id, entry) in intersecting {
                 let slice = layout
-                    .request_slice(id, range.clone())
+                    .request_slice(*id, range.clone())
                     .map_err(Arc::new)?
                     .ok_or_else(invalid_request)?;
-                let page = pages.get(&id).ok_or_else(invalid_request)?;
+                let page = entry.as_ref().ok_or_else(invalid_request)?;
                 if slice.end > page.len() {
                     return Err(invalid_request());
                 }
@@ -430,13 +452,38 @@ fn check_file_size(page: &CachedPage, expected: u64) -> Result<(), Arc<io::Error
     Ok(())
 }
 
+/// Every page in an original request is present contiguously in the sorted table,
+/// even when holes separate disjoint requests.
+fn pages_in_range(
+    pages: &[(u64, Option<Bytes>)],
+    ids: Range<u64>,
+) -> Result<&[(u64, Option<Bytes>)], Arc<io::Error>> {
+    if ids.is_empty() {
+        return Ok(&[]);
+    }
+    let start = pages
+        .binary_search_by_key(&ids.start, |&(id, _)| id)
+        .map_err(|_| invalid_request())?;
+    let count = usize::try_from(ids.end - ids.start).map_err(|_| invalid_request())?;
+    let end = start.checked_add(count).ok_or_else(invalid_request)?;
+    pages.get(start..end).ok_or_else(invalid_request)
+}
+
+fn ranges_by_start(ranges: &[Range<u64>]) -> Cow<'_, [Range<u64>]> {
+    if ranges.is_sorted_by_key(|range| range.start) {
+        Cow::Borrowed(ranges)
+    } else {
+        let mut sorted = ranges.to_vec();
+        sorted.sort_unstable_by_key(|range| range.start);
+        Cow::Owned(sorted)
+    }
+}
+
 /// Counts the union of request ranges already validated by fetch.
 pub fn unique_requested_bytes(ranges: &[Range<u64>]) -> u64 {
-    let mut ranges = ranges.to_vec();
-    ranges.sort_unstable_by_key(|range| range.start);
     let mut end = 0;
     let mut bytes = 0;
-    for range in ranges {
+    for range in ranges_by_start(ranges).iter() {
         bytes += range.end.saturating_sub(range.start.max(end));
         end = end.max(range.end);
     }

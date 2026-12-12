@@ -18,12 +18,24 @@ use datafusion::execution::context::ExecutionProps;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{col, lit};
 use datafusion::physical_expr::create_physical_expr;
-use datafusion_common::DFSchema;
+use datafusion_common::{DFSchema, ScalarValue};
 use datatypes::arrow::datatypes::{DataType, Field, Schema};
 
 use datatypes::arrow::array::{BooleanArray, RecordBatch};
 
-use crate::filter::{batch_filter, boolean_array_to_scan_mask};
+use crate::filter::{SimpleFilterEvaluator, batch_filter, boolean_array_to_scan_mask};
+
+#[test]
+fn borrowed_filter_literal_preserves_dictionary_strings() {
+    for value in [Some("namespace"), None] {
+        let literal = ScalarValue::Dictionary(
+            Box::new(DataType::UInt32),
+            Box::new(ScalarValue::Utf8(value.map(str::to_string))),
+        );
+        let filter = SimpleFilterEvaluator::try_new(&col("tag").eq(lit(literal))).unwrap();
+        assert_eq!(filter.literal_str(), value);
+    }
+}
 
 #[test]
 fn batch_filter_test() {

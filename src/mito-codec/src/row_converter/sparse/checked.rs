@@ -15,6 +15,7 @@
 use bytes::Buf;
 use snafu::{OptionExt, ensure};
 use store_api::storage::ColumnId;
+use store_api::storage::consts::ReservedColumnId;
 
 use crate::error::{InvalidSparsePrimaryKeySnafu, Result};
 use crate::row_converter::encoded_string_len;
@@ -126,24 +127,27 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
         let Some(encoded) = self.encoded_value(column_id)? else {
             return Ok(None);
         };
-        if encoded[0] == 0 {
-            return Ok(None);
-        }
+        decode_label(encoded, buffer)
+    }
 
-        buffer.clear();
-        // encoded_value checked the markers and every chunk length. Reserve once
-        // before unchunking so the buffer does not grow for each 8-byte chunk.
-        buffer.reserve(encoded.len() - 2);
-        for chunk in encoded[2..].as_chunks::<9>().0 {
-            let len = usize::from(chunk[8]).min(8);
-            buffer.extend_from_slice(&chunk[..len]);
+    /// Visits every label in encoded order using one reusable string buffer.
+    /// Missing labels are absent from the visitor. Encoded null labels pass None.
+    pub fn visit_labels(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        mut visit: impl FnMut(ColumnId, Option<&str>),
+    ) -> Result<()> {
+        self.cache.clear();
+        while let Some((id, encoded)) = self.next_label()? {
+            ensure!(
+                !ReservedColumnId::is_reserved(id),
+                InvalidSparsePrimaryKeySnafu {
+                    reason: "reserved column id in sparse labels",
+                }
+            );
+            visit(id, decode_label(encoded, buffer)?);
         }
-        std::str::from_utf8(buffer).map(Some).map_err(|_| {
-            InvalidSparsePrimaryKeySnafu {
-                reason: "label is not valid UTF-8",
-            }
-            .build()
-        })
+        Ok(())
     }
 
     /// Returns the table id from the non-null prefix validated by [`Self::new`].
@@ -159,6 +163,27 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
 
 /// Finds the end of an Option<String> without allocating or reading its payload.
 /// Unlike memcomparable's skip_bytes, all advances are checked for truncated input.
+fn decode_label<'buf>(encoded: &[u8], buffer: &'buf mut Vec<u8>) -> Result<Option<&'buf str>> {
+    if encoded[0] == 0 {
+        return Ok(None);
+    }
+
+    buffer.clear();
+    // encoded_value checked the markers and every chunk length. Reserve once
+    // before unchunking so the buffer does not grow for each 8-byte chunk.
+    buffer.reserve(encoded.len() - 2);
+    for chunk in encoded[2..].as_chunks::<9>().0 {
+        let len = usize::from(chunk[8]).min(8);
+        buffer.extend_from_slice(&chunk[..len]);
+    }
+    std::str::from_utf8(buffer).map(Some).map_err(|_| {
+        InvalidSparsePrimaryKeySnafu {
+            reason: "label is not valid UTF-8",
+        }
+        .build()
+    })
+}
+
 fn encoded_label(bytes: &[u8]) -> Result<&[u8]> {
     let len = encoded_string_len(bytes).map_err(|error| {
         InvalidSparsePrimaryKeySnafu {
@@ -245,6 +270,50 @@ mod tests {
                 }
                 assert!(view.encoded_value(999).unwrap().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn visit_labels_matches_owned_decode_and_rejects_invalid_utf8() {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut offsets = SparseOffsetsCache::new();
+        let mut scratch = Vec::new();
+        for len in [0, 1, 7, 8, 9, 16, 31, 64, 257] {
+            let text = "中文𝄞".repeat(len);
+            let mut key = Vec::new();
+            codec.encode_internal(9, 27, &mut key).unwrap();
+            codec
+                .encode_raw_tag_value(
+                    [(19, text.as_bytes()), (4, b""), (2, b"present")].into_iter(),
+                    &mut key,
+                )
+                .unwrap();
+            key.extend_from_slice(&17_u32.to_be_bytes());
+            key.push(0);
+            let expected = codec.decode(&key).unwrap().into_sparse();
+            let mut visited = Vec::new();
+            SparsePrimaryKeyView::new(&key, &mut offsets)
+                .unwrap()
+                .visit_labels(&mut scratch, |id, value| {
+                    match expected.get_or_null(id).as_value_ref() {
+                        ValueRef::String(str) => assert_eq!(value, Some(str)),
+                        ValueRef::Null => assert!(value.is_none()),
+                        other => panic!("expected a string or null, got {other:?}"),
+                    }
+                    visited.push(id);
+                })
+                .unwrap();
+            assert_eq!(visited, [19, 4, 2, 17]);
+            codec
+                .encode_raw_tag_value([(6, [0xff].as_slice())].into_iter(), &mut key)
+                .unwrap();
+            assert!(codec.decode(&key).is_err());
+            assert!(
+                SparsePrimaryKeyView::new(&key, &mut offsets)
+                    .unwrap()
+                    .visit_labels(&mut scratch, |_, _| {})
+                    .is_err()
+            );
         }
     }
 

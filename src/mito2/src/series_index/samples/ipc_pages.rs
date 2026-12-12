@@ -31,14 +31,18 @@ use datatypes::arrow::ipc::{
     reader::read_record_batch,
     writer::{DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions},
 };
-use mito_codec::row_converter::sparse::{MAX_SPARSE_KEY_BYTES, read_prevalidated_series_ids};
+use mito_codec::row_converter::sparse::{
+    MAX_SPARSE_KEY_BYTES, SparsePrimaryKeyValidator, read_prevalidated_series_ids,
+};
 use snafu::ResultExt;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
-use crate::cache::columnar::ObjectReader;
-use crate::error::{OpenDalSnafu, Result};
+use crate::cache::columnar::{
+    self, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, SampleKeyLayout,
+};
+use crate::error::{DecodeSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
-use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
+use crate::series_index::format::{MergeSamples, SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
 use crate::series_index::samples::reader::reserve_scan;
@@ -322,6 +326,32 @@ fn number<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
         .map_err(failure)
 }
 
+fn key_entry_range(bytes: &[u8], cursor: usize) -> Result<Range<usize>> {
+    let len = u32::from_le_bytes(number(bytes, cursor)?) as usize;
+    let start = cursor + 4;
+    let end = start
+        .checked_add(len)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| invalid("truncated IPC key"))?;
+    Ok(start..end)
+}
+
+fn validate_key_frame(
+    validator: &mut SparsePrimaryKeyValidator,
+    bytes: &[u8],
+    ids: impl Iterator<Item = MetricSeriesId>,
+) -> Result<()> {
+    let mut cursor = 0;
+    for id in ids {
+        let range = key_entry_range(bytes, cursor)?;
+        cursor = range.end;
+        let key = &bytes[range];
+        validator.validate(key).context(DecodeSnafu)?;
+        require(series_id(key)? == id, "IPC key does not match its run ID")?;
+    }
+    require(cursor == bytes.len(), "unexpected bytes after IPC keys")
+}
+
 // Unfiltered scans can read the adjacent sample and key payloads with the directory.
 pub(super) const MAX_COALESCED_GROUP: u64 = 256 * 1024;
 
@@ -336,9 +366,102 @@ pub(super) fn record_group_io(
     metrics.add_elapsed("ipc_group_range_wall", started.elapsed());
 }
 
+/// Reads a directory or compressed key range from the existing per-generation cache.
+async fn read_ipc_metadata(
+    cache: &MetadataCache,
+    part: &MetadataPart,
+    reader: &ObjectReader,
+    range: Range<u64>,
+    key_bytes: u64,
+) -> Result<Bytes> {
+    let identity = MetadataIdentity::SamplesIpcMetadata {
+        part: part.clone(),
+        range: range.clone(),
+    };
+    let reader = reader.clone();
+    let bytes = columnar::load(Some(cache), identity, Bytes::len, move || {
+        let range = range.clone();
+        async move {
+            let started = Instant::now();
+            let expected = range.end - range.start;
+            let bytes = reader.read(range).await.context(OpenDalSnafu)?;
+            require(
+                bytes.len() as u64 == expected,
+                "truncated IPC metadata window",
+            )?;
+            let mut metrics = ColumnarReadMetrics::default();
+            record_group_io(&mut metrics, 1, bytes.len(), started);
+            if key_bytes != 0 {
+                *metrics.bytes.entry("fetched").or_default() += key_bytes;
+                *metrics.counts.entry("payload_reads").or_default() += 1;
+            }
+            Ok(bytes)
+        }
+    })
+    .await?;
+    Ok(bytes.as_ref().clone())
+}
+
+/// Reuses the selected ID position when adjacent IPC directory runs are close.
+struct RunIdCursor<'a> {
+    ids: &'a [MetricSeriesId],
+    remaining: Option<&'a [MetricSeriesId]>,
+    previous: Option<MetricSeriesId>,
+}
+
+impl<'a> RunIdCursor<'a> {
+    fn new(
+        ids: &'a [MetricSeriesId],
+        first: MetricSeriesId,
+        last: MetricSeriesId,
+        runs: usize,
+    ) -> Option<Self> {
+        if ids.len() <= 1 || runs < 16 || last < first {
+            return None;
+        }
+        let remaining = &ids[ids.partition_point(|id| *id < first)..];
+        // Wide gaps are cheaper to probe independently. Check only the first ID
+        // beyond the density limit, without another search for the end of the group.
+        if remaining
+            .get(runs.saturating_mul(3))
+            .is_some_and(|id| *id <= last)
+        {
+            return None;
+        }
+        Some(Self {
+            ids,
+            remaining: Some(remaining),
+            // The table filter may skip the first run before the cursor sees it.
+            previous: Some(first),
+        })
+    }
+
+    fn contains(&mut self, id: MetricSeriesId) -> bool {
+        let Some(mut remaining) = self.remaining else {
+            return self.ids.binary_search(&id).is_ok();
+        };
+        if self.previous.is_some_and(|previous| previous > id) {
+            // Preserve lookup behavior even if directory IDs arrive out of order.
+            self.remaining = None;
+            return self.ids.binary_search(&id).is_ok();
+        }
+        self.previous = Some(id);
+        if let [first, rest @ ..] = remaining
+            && *first < id
+        {
+            remaining = rest;
+            if rest.first().is_some_and(|first| *first < id) {
+                remaining = &rest[rest.partition_point(|item| *item < id)..];
+            }
+            self.remaining = Some(remaining);
+        }
+        remaining.first() == Some(&id)
+    }
+}
+
 struct ReadChunk {
     rows: Range<usize>,
-    first: usize,
+    runs: Range<usize>,
     decoded: usize,
     range: Range<u64>,
 }
@@ -358,14 +481,16 @@ fn key_window_range(chunks: &[ReadChunk]) -> Range<u64> {
 pub(super) struct Decoder {
     zstd: Option<zstd::bulk::Decompressor<'static>>,
     directory: codec::PayloadDecoder,
+    key_validator: SparsePrimaryKeyValidator,
 }
 
 impl Decoder {
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn read_group(
+    pub(super) async fn read_group<const KEYS_ONLY: bool>(
         &mut self,
         reader: &ObjectReader,
         group: &Group,
+        cache: Option<(&MetadataCache, &MetadataPart)>,
         prefetched: Option<Bytes>,
         request: &SamplesReadRequest,
         ids: Option<&[MetricSeriesId]>,
@@ -375,13 +500,18 @@ impl Decoder {
         page_schema: Option<&SchemaRef>,
         metrics: &mut ColumnarReadMetrics,
         reservation: Option<&MemoryReservation>,
-    ) -> Result<Vec<SamplesBatch>> {
+    ) -> Result<Vec<MergeSamples>> {
         let directory_started = Instant::now();
         let reference = &group.root.payload;
         let end = reference.end()?;
-        let needs_samples = projection.iter().any(|&column| column >= 2)
-            || request.start.is_some()
-            || request.end.is_some();
+        let cuts_group = request
+            .start
+            .is_some_and(|start| start > group.root.bounds.min)
+            || request.end.is_some_and(|end| end <= group.root.bounds.max);
+        // Bounded reads check decoded timestamps even when the directory advertises full
+        // containment. Unbounded key discovery needs only the directory and keys.
+        let clip_time = request.start.is_some() || request.end.is_some();
+        let needs_samples = clip_time || projection.iter().any(|&column| column >= 2);
         let start = if needs_samples {
             group.start
         } else {
@@ -398,9 +528,14 @@ impl Decoder {
                     ids.get(first + 3)
                         .is_some_and(|id| *id <= group.root.bounds.last)
                 }));
-        let whole = (full_scan || selected_group)
-            && request.start.is_none()
-            && request.end.is_none()
+        let whole_table_metadata = !needs_samples
+            && ids.is_none()
+            && request.table_id.is_some_and(|table| {
+                group.root.bounds.first.table_id == table
+                    && group.root.bounds.last.table_id == table
+            });
+        let whole = (full_scan || selected_group || whole_table_metadata)
+            && !cuts_group
             && end
                 .checked_sub(start)
                 .is_some_and(|size| size <= MAX_COALESCED_GROUP);
@@ -412,8 +547,19 @@ impl Decoder {
             0
         };
         reserve_scan(reservation, window_bytes + reference.decoded as usize)?;
+        // A coalesced window is metadata only when the query needs no sample payload.
+        let cached_metadata = cache.filter(|_| !whole || !needs_samples);
         let window = if let Some(bytes) = prefetched {
             bytes
+        } else if let Some((cache, part)) = cached_metadata {
+            read_ipc_metadata(
+                cache,
+                part,
+                reader,
+                window_start..end,
+                reference.offset - window_start,
+            )
+            .await?
         } else {
             let read_started = Instant::now();
             let window = reader.read(window_start..end).await.context(OpenDalSnafu)?;
@@ -427,7 +573,7 @@ impl Decoder {
             window.len() as u64 == end - window_start,
             "truncated IPC directory window",
         )?;
-        if whole {
+        if whole && cached_metadata.is_none() {
             *metrics.bytes.entry("fetched").or_default() += reference.offset - start;
         }
         let directory = window.slice((reference.offset - window_start) as usize..);
@@ -468,6 +614,9 @@ impl Decoder {
             (0, run_count)
         };
         let mut selected = Vec::new();
+        let mut id_cursor = ids.and_then(|ids| {
+            RunIdCursor::new(ids, id_at(&runs[0]), id_at(&runs[run_count - 1]), run_count)
+        });
         let mut previous = if first == 0 {
             0
         } else {
@@ -484,8 +633,11 @@ impl Decoder {
             )?;
             let start = previous;
             previous = current.end;
-            if ids.is_none_or(|ids| ids.binary_search(&current.id).is_ok())
-                && request.table_id.is_none_or(|id| id == current.id.table_id)
+            if request.table_id.is_none_or(|id| id == current.id.table_id)
+                && ids.is_none_or(|ids| match &mut id_cursor {
+                    Some(cursor) => cursor.contains(current.id),
+                    None => ids.binary_search(&current.id).is_ok(),
+                })
             {
                 selected.push((i, start, current));
             }
@@ -582,7 +734,7 @@ impl Decoder {
             require(limit <= group.key_end, "IPC key chunk outside key area")?;
             chunks.push(ReadChunk {
                 rows: position..next,
-                first,
+                runs: first..end,
                 decoded,
                 range: offset..limit,
             });
@@ -611,6 +763,27 @@ impl Decoder {
         let mut raw = Vec::new();
         let mut key_window = Bytes::new();
         let mut key_range = 0..0;
+        let key_cache_entry = |chunk: &ReadChunk| {
+            cache.and_then(|(cache, part)| {
+                cache.sample_key_frame(
+                    part,
+                    SampleKeyLayout::ArrowIpc,
+                    chunk.range.clone(),
+                    chunk.decoded,
+                )
+            })
+        };
+        // Avoid issuing a key read for the first selected chunk on a decoded-cache hit.
+        let mut first_key = if needs_samples && payload_window.is_none() {
+            let entry = key_cache_entry(&chunks[0]);
+            let retained = match &entry {
+                Some(entry) => entry.get().await,
+                None => None,
+            };
+            Some((entry, retained))
+        } else {
+            None
+        };
         let batch = if !needs_samples {
             None
         } else {
@@ -626,6 +799,18 @@ impl Decoder {
             let sample_started = Instant::now();
             let payload = if let Some(bytes) = payload_window {
                 bytes.slice(..len as usize)
+            } else if first_key
+                .as_ref()
+                .is_some_and(|(_, retained)| retained.is_some())
+            {
+                let payload = reader
+                    .read(group.start..group.payload_end)
+                    .await
+                    .context(OpenDalSnafu)?;
+                *metrics.bytes.entry("fetched").or_default() += payload.len() as u64;
+                *metrics.counts.entry("payload_reads").or_default() += 1;
+                record_group_io(metrics, 1, payload.len(), sample_started);
+                payload
             } else {
                 // The directory already selected these key bytes. Both reads are required
                 // and charged before either starts, even when a time bound clips all rows.
@@ -656,82 +841,132 @@ impl Decoder {
             )?;
             Some(batch)
         };
-        let time = if request.start.is_some() || request.end.is_some() {
-            Some(
-                datatypes::timestamp::timestamp_array_to_primitive(
-                    batch
-                        .as_ref()
-                        .ok_or_else(|| invalid("missing IPC sample page"))?
-                        .column(0),
-                )
-                .ok_or_else(|| invalid("IPC batch lacks timestamp"))?
-                .0,
+        let time = if clip_time {
+            let (time, _) = datatypes::timestamp::timestamp_array_to_primitive(
+                batch
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing IPC sample page"))?
+                    .column(0),
             )
+            .ok_or_else(|| invalid("IPC batch lacks timestamp"))?;
+            require(time.null_count() == 0, "null timestamp in IPC sample page")?;
+            Some(time)
         } else {
             None
         };
         for (index, chunk) in chunks.iter().enumerate() {
             let ReadChunk {
                 rows,
-                first,
+                runs: chunk_runs,
                 decoded,
                 range,
             } = chunk;
-            let first = *first;
+            let first = chunk_runs.start;
             let decoded = *decoded;
-            let key_started = Instant::now();
-            let stored = if let Some(bytes) = payload_window {
-                bytes.slice((range.start - start) as usize..(range.end - start) as usize)
-            } else {
-                if range.start < key_range.start || range.end > key_range.end {
-                    key_range = key_window_range(&chunks[index..]);
-                    key_window = reader.read(key_range.clone()).await.context(OpenDalSnafu)?;
-                    require(
-                        key_window.len() as u64 == key_range.end - key_range.start,
-                        "truncated IPC key window",
-                    )?;
-                    *metrics.bytes.entry("fetched").or_default() += key_window.len() as u64;
-                    *metrics.counts.entry("payload_reads").or_default() += 1;
-                    record_group_io(metrics, 1, key_window.len(), key_started);
+            let (cache_entry, mut retained) = match first_key.take() {
+                Some(first_key) => first_key,
+                None => {
+                    let entry = key_cache_entry(chunk);
+                    let retained = match &entry {
+                        Some(entry) => entry.get().await,
+                        None => None,
+                    };
+                    (entry, retained)
                 }
-                key_window.slice(
-                    (range.start - key_range.start) as usize
-                        ..(range.end - key_range.start) as usize,
-                )
             };
-            metrics.add_elapsed("columnar_payload_fetch_wall", key_started.elapsed());
-            let key_decode_started = Instant::now();
-            if self.zstd.is_none() {
-                self.zstd = Some(zstd::bulk::Decompressor::new().map_err(failure)?);
+            let cache_hit = retained.is_some();
+            if !cache_hit {
+                let key_started = Instant::now();
+                let stored = if let Some(bytes) = payload_window {
+                    bytes.slice((range.start - start) as usize..(range.end - start) as usize)
+                } else {
+                    if range.start < key_range.start || range.end > key_range.end {
+                        key_range = key_window_range(&chunks[index..]);
+                        key_window = if !needs_samples && let Some((cache, part)) = cache {
+                            read_ipc_metadata(
+                                cache,
+                                part,
+                                reader,
+                                key_range.clone(),
+                                key_range.end - key_range.start,
+                            )
+                            .await?
+                        } else {
+                            let bytes =
+                                reader.read(key_range.clone()).await.context(OpenDalSnafu)?;
+                            require(
+                                bytes.len() as u64 == key_range.end - key_range.start,
+                                "truncated IPC key window",
+                            )?;
+                            *metrics.bytes.entry("fetched").or_default() += bytes.len() as u64;
+                            *metrics.counts.entry("payload_reads").or_default() += 1;
+                            record_group_io(metrics, 1, bytes.len(), key_started);
+                            bytes
+                        };
+                    }
+                    key_window.slice(
+                        (range.start - key_range.start) as usize
+                            ..(range.end - key_range.start) as usize,
+                    )
+                };
+                metrics.add_elapsed("columnar_payload_fetch_wall", key_started.elapsed());
+                let key_decode_started = Instant::now();
+                if self.zstd.is_none() {
+                    self.zstd = Some(zstd::bulk::Decompressor::new().map_err(failure)?);
+                }
+                // Cache entries own a frame-sized buffer. A reused scan buffer can have a
+                // larger capacity than this frame's metadata charge.
+                let mut cache_buffer = Vec::new();
+                let output = if cache_entry.is_some() {
+                    &mut cache_buffer
+                } else {
+                    &mut raw
+                };
+                output.clear();
+                output.reserve_exact(decoded);
+                self.zstd
+                    .as_mut()
+                    .unwrap()
+                    .decompress_to_buffer(&stored, output)
+                    .map_err(failure)?;
+                require(
+                    output.len() == decoded,
+                    "IPC key chunk decoded length mismatch",
+                )?;
+                validate_key_frame(
+                    &mut self.key_validator,
+                    output,
+                    runs[chunk_runs.clone()].iter().map(id_at),
+                )?;
+                metrics.add_elapsed("columnar_key_page_decode", key_decode_started.elapsed());
+                if let Some(entry) = cache_entry {
+                    let bytes = Bytes::from(cache_buffer);
+                    entry.insert(bytes.clone()).await;
+                    retained = Some(bytes);
+                }
             }
-            raw.clear();
-            raw.reserve_exact(decoded);
-            self.zstd
-                .as_mut()
-                .unwrap()
-                .decompress_to_buffer(&stored, &mut raw)
-                .map_err(failure)?;
-            metrics.add_elapsed("columnar_key_page_decode", key_decode_started.elapsed());
-            require(
-                raw.len() == decoded,
-                "IPC key chunk decoded length mismatch",
-            )?;
             // A lone selection should not pin an entire decoded key chunk.
-            let shared =
-                (!page_batches && rows.len() > 1).then(|| Bytes::from(std::mem::take(&mut raw)));
-            let raw = shared.as_deref().unwrap_or(&raw);
+            let share_keys = !page_batches && rows.len() > 1;
+            if share_keys && retained.is_none() {
+                retained = Some(Bytes::from(std::mem::take(&mut raw)));
+            }
+            let raw = retained.as_deref().unwrap_or(&raw);
             let output_started = Instant::now();
             let mut cursor = 0;
             let mut slot = first;
             for (i, start, run) in &selected[rows.clone()] {
                 while slot < *i {
-                    cursor += 4 + u32::from_le_bytes(number(raw, cursor)?) as usize;
+                    cursor = key_entry_range(raw, cursor)?.end;
                     slot += 1;
                 }
-                let len = u32::from_le_bytes(number(raw, cursor)?) as usize;
-                let key = raw
-                    .get(cursor + 4..cursor + 4 + len)
-                    .ok_or_else(|| invalid("truncated IPC key"))?;
+                let range = key_entry_range(raw, cursor)?;
+                let key = &raw[range.clone()];
+                if cache_hit {
+                    require(
+                        series_id(key)? == run.id,
+                        "cached IPC key does not match its run ID",
+                    )?;
+                }
                 if request
                     .keys
                     .as_ref()
@@ -740,8 +975,9 @@ impl Decoder {
                     continue;
                 }
                 let rows = usize::from(run.end - *start);
-                let (low, high) = time.as_ref().map_or((0, rows), |time| {
+                let (low, high) = if let Some(time) = &time {
                     let values = &time.values()[usize::from(*start)..usize::from(run.end)];
+                    require(values.is_sorted(), "unordered IPC sample timestamps")?;
                     let low = request
                         .start
                         .map_or(0, |start| values.partition_point(|&v| v < start));
@@ -749,7 +985,9 @@ impl Decoder {
                         .end
                         .map_or(rows, |end| values.partition_point(|&v| v < end));
                     (low, high)
-                });
+                } else {
+                    (0, rows)
+                };
                 if low >= high {
                     continue;
                 }
@@ -772,13 +1010,15 @@ impl Decoder {
                     }
                     continue;
                 }
-                // The writer derives the directory ID from this exact key. The normal read
-                // path trusts that mapping and uses the full bytes for collision-safe lookup.
-                let key = match &shared {
-                    Some(chunk) => chunk.slice(cursor + 4..cursor + 4 + len),
-                    None => Bytes::copy_from_slice(key),
+                let key = match &retained {
+                    Some(chunk) if share_keys => chunk.slice(range),
+                    _ => Bytes::copy_from_slice(key),
                 };
                 let key = ExactSeriesKey::from_ipc_directory(run.id, key);
+                if KEYS_ONLY {
+                    output.push(MergeSamples::Key(key));
+                    continue;
+                }
                 let arrays = projection
                     .iter()
                     .map(|&index| match index {
@@ -797,10 +1037,10 @@ impl Decoder {
                     &RecordBatchOptions::new().with_row_count(Some(count)),
                 )
                 .map_err(failure)?;
-                output.push(SamplesBatch::Series {
+                output.push(MergeSamples::Batch(SamplesBatch::Series {
                     batch: output_batch,
                     key,
-                });
+                }));
             }
             metrics.add_elapsed("columnar_ipc_key_and_batch", output_started.elapsed());
         }
@@ -840,9 +1080,9 @@ impl Decoder {
                 .ok_or_else(|| invalid("missing IPC page schema"))?
                 .clone();
             *metrics.counts.entry("ipc_flat_batches").or_default() += 1;
-            output.push(SamplesBatch::Page(
+            output.push(MergeSamples::Batch(SamplesBatch::Page(
                 RecordBatch::try_new(schema, columns).map_err(failure)?,
-            ));
+            )));
             metrics.add_elapsed("columnar_ipc_key_and_batch", started.elapsed());
         }
         Ok(output)
@@ -887,4 +1127,63 @@ pub(super) fn flat_page_schema(projected: &Schema) -> SchemaRef {
         false,
     )));
     Arc::new(Schema::new(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_key_frame_validates_each_directory_id() {
+        use store_api::codec::PrimaryKeyEncoding;
+
+        use crate::test_util::sst_util::{
+            new_sparse_primary_key, sst_region_metadata_with_encoding,
+        };
+
+        let metadata = Arc::new(sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        ));
+        let mut bytes = Vec::new();
+        for tsid in [7, 8] {
+            let key = new_sparse_primary_key(&["host", "zone"], &metadata, 1, tsid);
+            bytes.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&key);
+        }
+        let mut validator = SparsePrimaryKeyValidator::default();
+        let first = MetricSeriesId {
+            table_id: 1,
+            tsid: 7,
+        };
+        let second = MetricSeriesId {
+            table_id: 1,
+            tsid: 8,
+        };
+        assert!(validate_key_frame(&mut validator, &bytes, [first, second].into_iter()).is_ok());
+        assert!(validate_key_frame(&mut validator, &bytes, [first, first].into_iter()).is_err());
+    }
+
+    #[test]
+    fn ipc_run_id_cursor_matches_independent_lookups() {
+        let id = |table_id, tsid| MetricSeriesId { table_id, tsid };
+        let ids: Vec<_> = (0..128).map(|n| id(3, 2 * n)).collect();
+        assert!(RunIdCursor::new(&ids, id(3, 0), id(3, 254), 16).is_none());
+        assert!(RunIdCursor::new(&ids, id(3, 0), id(3, 30), 8).is_none());
+
+        let mut skipped_first = RunIdCursor::new(&ids, id(3, 30), id(3, 72), 24).unwrap();
+        assert!(skipped_first.contains(id(3, 28)));
+
+        let mut cursor = RunIdCursor::new(&ids, id(3, 30), id(3, 72), 24).unwrap();
+        // Include failed probes, collisions, an out-of-order run, and a second table.
+        for probe in (30..=72).map(|n| id(3, n)).chain([
+            id(3, 72),
+            id(3, 50),
+            id(3, 51),
+            id(3, 60),
+            id(3, 254),
+            id(4, 1),
+        ]) {
+            assert_eq!(cursor.contains(probe), ids.binary_search(&probe).is_ok());
+        }
+    }
 }

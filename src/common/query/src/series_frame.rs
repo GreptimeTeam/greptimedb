@@ -719,9 +719,20 @@ impl SequenceValidator {
             self.previous_metric = None;
             self.previous_is_last = false;
         } else {
-            self.previous_key = Some(key.to_vec());
+            // Reuse the owned key without retaining a large allocation for small later keys.
+            match self.previous_key.as_mut() {
+                Some(previous) if previous.capacity() <= key.len().max(4096).saturating_mul(2) => {
+                    previous.clear();
+                    previous.extend_from_slice(key);
+                }
+                _ => self.previous_key = Some(key.to_vec()),
+            }
             self.previous_timestamp = Some(timestamp);
-            self.previous_metric = chunk.metric.clone();
+            self.previous_metric = if chunk.is_last {
+                None
+            } else {
+                chunk.metric.clone()
+            };
             self.previous_is_last = chunk.is_last;
         }
         Ok(())

@@ -14,10 +14,12 @@
 
 //! Immutable Narthex reader metadata shares the decoded SST reservation.
 
-use std::ops::Range;
 use std::sync::Arc;
 
+use bytes::{Buf, BufMut, Bytes};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datatypes::arrow::datatypes::SchemaRef;
+
 use snafu::IntoError;
 use store_api::storage::FileId;
 
@@ -29,9 +31,12 @@ use crate::cache::{
     SstDecodedMetaCache, SstDecodedMetaKey,
 };
 use crate::error::Result;
-use crate::metrics::{CACHE_HIT, CACHE_MISS};
+use crate::metrics::{CACHE_HIT, CACHE_MISS, COLUMNAR_READ_COUNT};
+use crate::series_index::MetricSeriesId;
 use crate::series_index::columnar as series;
+use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples;
+use crate::sst::file::RegionFileId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MetadataPart {
@@ -40,15 +45,27 @@ pub(crate) struct MetadataPart {
     pub(crate) part_id: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SampleKeyLayout {
+    Dense,
+    ArrowIpc,
+}
+
 // Published Narthex file generations are immutable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MetadataIdentity {
     SeriesCatalog(FileId),
-    SamplesTails(crate::sst::file::RegionFileId),
+    SamplesTails(RegionFileId),
+    SampleDiscovery(Arc<SampleDiscoveryIdentity>),
     SeriesTrailer(MetadataPart),
     SamplesDirectory(MetadataPart),
+    SamplesIpcMetadata {
+        part: MetadataPart,
+        range: std::ops::Range<u64>,
+    },
     SamplesKeyFrame {
         part: MetadataPart,
+        layout: SampleKeyLayout,
         range: std::ops::Range<u64>,
         decoded: usize,
     },
@@ -71,8 +88,10 @@ const SAMPLE_KEY_FRAME: &str = "columnar_sample_key_frame";
 pub(crate) enum NarthexMetadata {
     SeriesCatalog(Arc<(Arc<series::Catalog>, SchemaRef)>),
     SamplesTails(Arc<samples::reader::SamplesDescriptor>),
+    SampleDiscovery(SampleDiscoveryKeys),
     SeriesTrailer(Arc<series::Trailer>),
     SamplesDirectory(Arc<Vec<samples::Group>>),
+    SamplesIpcMetadata(Arc<bytes::Bytes>),
     SamplesKeyFrame(bytes::Bytes),
     SeriesPage(Arc<series::Page>),
     SamplesPage(Arc<samples::Page>),
@@ -102,6 +121,7 @@ metadata_value!((Arc<series::Catalog>, SchemaRef), SeriesCatalog);
 metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
+metadata_value!(bytes::Bytes, SamplesIpcMetadata);
 metadata_value!(series::Page, SeriesPage);
 metadata_value!(samples::Page, SamplesPage);
 
@@ -131,7 +151,349 @@ impl CacheStrategy {
     }
 }
 
+/// Bounds one cache entry, including its matcher key.
+const SAMPLE_DISCOVERY_MAX_BYTES: usize = 64 * 1024;
+/// Bounds capture and the decoded form of a packed entry before charging the scan pool.
+pub(crate) const SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
+const PACKED_KEY_HEADER_BYTES: usize = 16;
+const PACKED_KEY_CODEC_WORKSPACE: usize = 1024 * 1024;
+const SAMPLE_DISCOVERY: &str = "columnar_sample_discovery_keys";
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SampleDiscoveryIdentity {
+    file: RegionFileId,
+    generation: FileId,
+    table_id: Option<u32>,
+    predicates: Box<[(u32, Box<str>)]>,
+}
+
+/// A lookup of exact keys matching stored tag equalities in one immutable SST.
+pub(crate) struct SampleDiscoveryCache {
+    cache: Arc<SstDecodedMetaCache>,
+    key: SstDecodedMetaKey,
+    key_bytes: usize,
+}
+
+#[derive(Clone)]
+pub(crate) enum SampleDiscoveryKeys {
+    TooLarge,
+    Exact(Arc<[ExactSeriesKey]>),
+    Packed {
+        bytes: Bytes,
+        decoded: usize,
+        count: usize,
+    },
+}
+
+impl SampleDiscoveryKeys {
+    fn pack(
+        keys: &[ExactSeriesKey],
+        compressed_limit: usize,
+        reservation: &MemoryReservation,
+    ) -> std::result::Result<(Self, usize), &'static str> {
+        let decoded = keys.iter().fold(0usize, |bytes, key| {
+            bytes.saturating_add(PACKED_KEY_HEADER_BYTES.saturating_add(key.bytes().len()))
+        });
+        if decoded > SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES || compressed_limit == 0 {
+            return Err("prepare_discovery_cache_entry_too_large");
+        }
+        // Keep the capture, output and the level-one compressor's workspace covered while
+        // packing. The packed entry is then charged to the metadata cache.
+        reservation
+            .try_grow(5 * decoded + 2 * compressed_limit + PACKED_KEY_CODEC_WORKSPACE)
+            .map_err(|_| "prepare_discovery_cache_pack_reservation")?;
+        let mut raw = Vec::with_capacity(decoded);
+        for key in keys {
+            raw.put_u32_le(key.bytes().len() as u32);
+            raw.put_u32_le(key.id().table_id);
+            raw.put_u64_le(key.id().tsid);
+            raw.extend_from_slice(key.bytes());
+        }
+        let output =
+            zstd::bulk::compress(&raw, 1).map_err(|_| "prepare_discovery_cache_pack_failure")?;
+        let len = output.len();
+        if len > compressed_limit {
+            return Err("prepare_discovery_cache_pack_output");
+        }
+        let bytes = Bytes::from(output.into_boxed_slice());
+        Ok((
+            Self::Packed {
+                bytes,
+                decoded,
+                count: keys.len(),
+            },
+            len,
+        ))
+    }
+
+    fn unpack(bytes: &[u8], decoded: usize, count: usize) -> Option<Arc<[ExactSeriesKey]>> {
+        if decoded > SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES || count > decoded / PACKED_KEY_HEADER_BYTES
+        {
+            return None;
+        }
+        let mut raw = Bytes::from(zstd::bulk::decompress(bytes, decoded).ok()?);
+        if raw.len() != decoded {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            if raw.remaining() < PACKED_KEY_HEADER_BYTES {
+                return None;
+            }
+            let len = raw.get_u32_le() as usize;
+            let id = MetricSeriesId {
+                table_id: raw.get_u32_le(),
+                tsid: raw.get_u64_le(),
+            };
+            if len == 0 || len > raw.remaining() {
+                return None;
+            }
+            keys.push(ExactSeriesKey::from_ipc_directory(id, raw.split_to(len)));
+        }
+        raw.is_empty().then(|| keys.into())
+    }
+}
+
+pub(crate) enum SampleDiscoveryLookup {
+    Miss,
+    Keys(Arc<[ExactSeriesKey]>),
+    SkipCapture,
+}
+
+impl SampleDiscoveryCache {
+    pub(crate) async fn get(&self, reservation: &MemoryReservation) -> SampleDiscoveryLookup {
+        let Some(MetaValue::Narthex(entry)) = self.cache.get(&self.key).await else {
+            CACHE_MISS.with_label_values(&[SAMPLE_DISCOVERY]).inc();
+            return SampleDiscoveryLookup::Miss;
+        };
+        let NarthexMetadata::SampleDiscovery(keys) = entry.value else {
+            CACHE_MISS.with_label_values(&[SAMPLE_DISCOVERY]).inc();
+            return SampleDiscoveryLookup::Miss;
+        };
+        let weight = entry.weight as usize;
+        let (retained, scratch) = match &keys {
+            SampleDiscoveryKeys::TooLarge => {
+                CACHE_MISS.with_label_values(&[SAMPLE_DISCOVERY]).inc();
+                COLUMNAR_READ_COUNT
+                    .with_label_values(&["prepare_discovery_cache_oversized_hit"])
+                    .inc();
+                return SampleDiscoveryLookup::SkipCapture;
+            }
+            SampleDiscoveryKeys::Exact(_) => (0, 0),
+            SampleDiscoveryKeys::Packed { decoded, count, .. } => {
+                let slots = count.saturating_mul(size_of::<ExactSeriesKey>());
+                (
+                    decoded.saturating_add(slots),
+                    slots.saturating_add(PACKED_KEY_CODEC_WORKSPACE),
+                )
+            }
+        };
+        CACHE_HIT.with_label_values(&[SAMPLE_DISCOVERY]).inc();
+        let charge = weight.saturating_add(retained).saturating_add(scratch);
+        if reservation.try_grow(charge).is_err() {
+            COLUMNAR_READ_COUNT
+                .with_label_values(&["prepare_discovery_cache_hit_reservation"])
+                .inc();
+            return SampleDiscoveryLookup::SkipCapture;
+        }
+        match keys {
+            SampleDiscoveryKeys::TooLarge => unreachable!("already returned for a cache marker"),
+            SampleDiscoveryKeys::Exact(keys) => SampleDiscoveryLookup::Keys(keys),
+            SampleDiscoveryKeys::Packed {
+                bytes,
+                decoded,
+                count,
+            } => {
+                if let Some(keys) = SampleDiscoveryKeys::unpack(&bytes, decoded, count) {
+                    reservation.shrink(scratch);
+                    SampleDiscoveryLookup::Keys(keys)
+                } else {
+                    reservation.shrink(charge);
+                    COLUMNAR_READ_COUNT
+                        .with_label_values(&["prepare_discovery_cache_unpack_failure"])
+                        .inc();
+                    SampleDiscoveryLookup::Miss
+                }
+            }
+        }
+    }
+
+    /// An immutable equality match exceeded the capture or stored-entry bound.
+    pub(crate) async fn record_oversized(&self) {
+        if let Some(weight) = decoded_metadata_weight(&self.cache, self.key_bytes) {
+            self.cache
+                .insert(
+                    self.key.clone(),
+                    MetaValue::Narthex(DecodedValue {
+                        value: NarthexMetadata::SampleDiscovery(SampleDiscoveryKeys::TooLarge),
+                        weight,
+                    }),
+                )
+                .await;
+        }
+    }
+
+    pub(crate) async fn insert(
+        self,
+        keys: Vec<ExactSeriesKey>,
+        bytes: usize,
+        reservation: &MemoryReservation,
+    ) {
+        let scratch = reservation.new_empty();
+        let (keys, bytes, packed) =
+            if self.key_bytes.saturating_add(bytes) <= SAMPLE_DISCOVERY_MAX_BYTES {
+                (SampleDiscoveryKeys::Exact(keys.into()), bytes, false)
+            } else {
+                match SampleDiscoveryKeys::pack(
+                    &keys,
+                    SAMPLE_DISCOVERY_MAX_BYTES.saturating_sub(self.key_bytes),
+                    &scratch,
+                ) {
+                    Ok((keys, bytes)) => (keys, bytes, true),
+                    Err(outcome) => {
+                        COLUMNAR_READ_COUNT.with_label_values(&[outcome]).inc();
+                        if matches!(
+                            outcome,
+                            "prepare_discovery_cache_entry_too_large"
+                                | "prepare_discovery_cache_pack_output"
+                        ) {
+                            self.record_oversized().await;
+                        }
+                        return;
+                    }
+                }
+            };
+        let Some(weight) =
+            decoded_metadata_weight(&self.cache, self.key_bytes.saturating_add(bytes))
+        else {
+            COLUMNAR_READ_COUNT
+                .with_label_values(&["prepare_discovery_cache_capacity"])
+                .inc();
+            return;
+        };
+        self.cache
+            .insert(
+                self.key,
+                MetaValue::Narthex(DecodedValue {
+                    value: NarthexMetadata::SampleDiscovery(keys),
+                    weight,
+                }),
+            )
+            .await;
+        let outcome = if packed {
+            "prepare_discovery_cache_insert_packed"
+        } else {
+            "prepare_discovery_cache_insert"
+        };
+        COLUMNAR_READ_COUNT.with_label_values(&[outcome]).inc();
+    }
+}
+
+/// An admissible decoded key frame in the shared SST metadata cache.
+pub(crate) struct SampleKeyFrameCache<'a> {
+    cache: &'a SstDecodedMetaCache,
+    key: SstDecodedMetaKey,
+    weight: u32,
+    metric: &'static str,
+}
+
+impl SampleKeyFrameCache<'_> {
+    pub(crate) async fn get(&self) -> Option<bytes::Bytes> {
+        if let Some(MetaValue::Narthex(entry)) = self.cache.get(&self.key).await
+            && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
+        {
+            CACHE_HIT.with_label_values(&[self.metric]).inc();
+            return Some(bytes);
+        }
+        CACHE_MISS.with_label_values(&[self.metric]).inc();
+        None
+    }
+
+    pub(crate) async fn insert(self, bytes: bytes::Bytes) {
+        self.cache
+            .insert(
+                self.key,
+                MetaValue::Narthex(DecodedValue {
+                    value: NarthexMetadata::SamplesKeyFrame(bytes),
+                    weight: self.weight,
+                }),
+            )
+            .await;
+    }
+}
+
 impl MetadataCache {
+    pub(crate) fn sample_discovery<'a>(
+        &self,
+        file: RegionFileId,
+        generation: FileId,
+        table_id: Option<u32>,
+        predicates: impl Iterator<Item = Option<(u32, &'a str)>>,
+    ) -> Option<SampleDiscoveryCache> {
+        let cache = self.memory.as_ref()?.sst_decoded_meta_cache.as_ref()?;
+        let mut key_bytes = size_of::<SampleDiscoveryIdentity>() + 4 * size_of::<usize>();
+        let mut distinct = std::collections::BTreeSet::new();
+        for predicate in predicates {
+            let (id, value) = predicate?;
+            if !distinct.insert((id, value)) {
+                continue;
+            }
+            key_bytes = key_bytes
+                .saturating_add(size_of::<(u32, Box<str>)>())
+                .saturating_add(value.len());
+            if key_bytes > SAMPLE_DISCOVERY_MAX_BYTES {
+                return None;
+            }
+            decoded_metadata_weight(cache, key_bytes)?;
+        }
+        if distinct.is_empty() {
+            return None;
+        }
+        let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SampleDiscovery(Arc::new(
+            SampleDiscoveryIdentity {
+                file,
+                generation,
+                table_id,
+                predicates: distinct
+                    .into_iter()
+                    .map(|(id, value)| (id, value.into()))
+                    .collect(),
+            },
+        )));
+        Some(SampleDiscoveryCache {
+            cache: cache.clone(),
+            key,
+            key_bytes,
+        })
+    }
+
+    pub(crate) fn sample_key_frame(
+        &self,
+        part: &MetadataPart,
+        layout: SampleKeyLayout,
+        range: std::ops::Range<u64>,
+        decoded: usize,
+    ) -> Option<SampleKeyFrameCache<'_>> {
+        let cache = self.memory.as_ref()?.sst_decoded_meta_cache.as_ref()?;
+        let weight = decoded_metadata_weight(cache, decoded)?;
+        let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesKeyFrame {
+            part: part.clone(),
+            layout,
+            range,
+            decoded,
+        });
+        let metric = match layout {
+            SampleKeyLayout::Dense => SAMPLE_KEY_FRAME,
+            SampleKeyLayout::ArrowIpc => "columnar_ipc_sample_key_frame",
+        };
+        Some(SampleKeyFrameCache {
+            cache,
+            key,
+            weight,
+            metric,
+        })
+    }
+
     pub(crate) fn maintenance(disk: Option<&WriteCacheRef>) -> Option<Self> {
         Some(Self {
             memory: None,
@@ -336,47 +698,38 @@ impl PartArea {
         decoded: usize,
         loader: impl Future<Output = Result<bytes::Bytes>>,
     ) -> Result<bytes::Bytes> {
-        let Some(cache) = self
-            .cache
-            .as_ref()
-            .and_then(|cache| cache.memory.as_ref())
-            .and_then(|manager| manager.sst_decoded_meta_cache.as_ref())
-        else {
+        let Some(entry) = self.cache.as_ref().and_then(|cache| {
+            cache.sample_key_frame(&self.part, SampleKeyLayout::Dense, range, decoded)
+        }) else {
             return loader.await;
         };
-        let Some(weight) = decoded_metadata_weight(cache, decoded) else {
-            return loader.await;
-        };
-        let key = SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesKeyFrame {
-            part: self.part.clone(),
-            range,
-            decoded,
-        });
-        if let Some(MetaValue::Narthex(entry)) = cache.get(&key).await
-            && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
-        {
-            CACHE_HIT.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
+        if let Some(bytes) = entry.get().await {
             return Ok(bytes);
         }
-
-        CACHE_MISS.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
         let bytes = loader.await?;
-        cache
-            .insert(
-                key,
-                MetaValue::Narthex(DecodedValue {
-                    value: NarthexMetadata::SamplesKeyFrame(bytes.clone()),
-                    weight,
-                }),
-            )
-            .await;
+        entry.insert(bytes.clone()).await;
         Ok(bytes)
     }
 
     /// Peak temporary bytes for aligned pages and slices of ranges sorted by start.
-    pub(crate) fn sorted_page_fetch_bytes(&self, ranges: &[Range<u64>]) -> Option<usize> {
+    pub(crate) fn sorted_page_fetch_bytes(&self, ranges: &[std::ops::Range<u64>]) -> Option<usize> {
         let pages = self.cache.as_ref()?.memory.as_ref()?.page_cache.as_ref()?;
-        aligned_page_fetch_bytes(&self.bounds, pages.page_size(), ranges)
+        let size = pages.page_size();
+        let area_size = self.bounds.end - self.bounds.start;
+        debug_assert!(ranges.is_sorted_by_key(|range| range.start));
+        let mut covered_end = 0;
+        let mut aligned_bytes = 0;
+        let mut requested_bytes = 0;
+        for range in ranges.iter().filter(|range| !range.is_empty()) {
+            let start = range.start - self.bounds.start;
+            let end = range.end - self.bounds.start;
+            let aligned_start = start / size * size;
+            let aligned_end = (end.div_ceil(size) * size).min(area_size);
+            aligned_bytes += aligned_end.saturating_sub(aligned_start.max(covered_end));
+            covered_end = covered_end.max(aligned_end);
+            requested_bytes += end - start;
+        }
+        usize::try_from(2 * aligned_bytes + requested_bytes).ok()
     }
 
     /// A worker can outlive the requesting stream. Keep its read guard until I/O finishes.
@@ -454,28 +807,6 @@ impl common_base::range_read::RangeReader for NarthexPageReader {
             .await
             .map_err(narthex_page_io_error)
     }
-}
-
-fn aligned_page_fetch_bytes(
-    bounds: &Range<u64>,
-    size: u64,
-    ranges: &[Range<u64>],
-) -> Option<usize> {
-    let area_size = bounds.end - bounds.start;
-    debug_assert!(ranges.is_sorted_by_key(|range| range.start));
-    let mut covered_end = 0;
-    let mut aligned_bytes = 0;
-    let mut requested_bytes = 0;
-    for range in ranges.iter().filter(|range| !range.is_empty()) {
-        let start = range.start - bounds.start;
-        let end = range.end - bounds.start;
-        let aligned_start = start / size * size;
-        let aligned_end = (end.div_ceil(size) * size).min(area_size);
-        aligned_bytes += aligned_end.saturating_sub(aligned_start.max(covered_end));
-        covered_end = covered_end.max(aligned_end);
-        requested_bytes += end - start;
-    }
-    usize::try_from(2 * aligned_bytes + requested_bytes).ok()
 }
 
 fn narthex_page_io_error(error: object_store::Error) -> std::io::Error {
@@ -596,24 +927,6 @@ mod tests {
     use super::*;
     use crate::cache::CacheManager;
 
-    #[test]
-    fn page_fetch_charge_counts_shared_pages_once() {
-        let part = 100..125;
-        assert_eq!(
-            aligned_page_fetch_bytes(
-                &part,
-                8,
-                &[101..103, 106..113, 113..115, 118..118, 124..125]
-            ),
-            Some(46)
-        );
-        assert_eq!(
-            aligned_page_fetch_bytes(&part, 8, &[101..110, 103..114, 103..104]),
-            Some(53)
-        );
-        assert_eq!(aligned_page_fetch_bytes(&part, 8, &[]), Some(0));
-    }
-
     #[tokio::test]
     async fn decoded_series_can_use_the_only_page_load_worker() {
         let manager = CacheManager::builder()
@@ -692,6 +1005,167 @@ mod tests {
         assert!(matches!(block["tag"].as_ref(), Decoded::Null(7)));
     }
 
+    #[test]
+    fn discovery_key_admission_stops_before_reading_unused_literals() {
+        use store_api::storage::RegionId;
+
+        let file = RegionFileId::new(RegionId::new(42, 0), FileId::random());
+        let generation = FileId::random();
+        let disabled = MetadataCache {
+            memory: None,
+            disk: None,
+            download_on_miss: false,
+        };
+        let never_read = || std::iter::from_fn(|| panic!("unexpected discovery predicate"));
+        assert!(
+            disabled
+                .sample_discovery(file, generation, None, never_read())
+                .is_none()
+        );
+
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(128 * 1024)
+                .build(),
+        ));
+        let cache = strategy.columnar_metadata().unwrap();
+        let oversized = "a".repeat(SAMPLE_DISCOVERY_MAX_BYTES);
+        let predicates = std::iter::once(Some((1, oversized.as_str()))).chain(never_read());
+        assert!(
+            cache
+                .sample_discovery(file, generation, None, predicates)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_keys_are_scoped_to_file_generation_table_and_equalities() {
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+        use store_api::storage::RegionId;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("discovery test").register(&pool);
+
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder().sst_meta_cache_size(8192).build(),
+        ));
+        let cache = strategy.columnar_metadata().unwrap();
+        let file = RegionFileId::new(RegionId::new(42, 0), FileId::random());
+        let generation = FileId::random();
+        let lookup = |file, generation, table, predicates: Vec<(u32, &str)>| {
+            cache
+                .sample_discovery(file, generation, table, predicates.into_iter().map(Some))
+                .unwrap()
+        };
+        let equalities = || vec![(1, "a"), (2, "b")];
+        let initial = lookup(file, generation, Some(1), equalities());
+        assert!(matches!(
+            initial.get(&reservation).await,
+            SampleDiscoveryLookup::Miss
+        ));
+        // An exhausted discovery can cache an empty set of matches.
+        initial.insert(Vec::new(), 0, &reservation).await;
+        let canonical = lookup(
+            file,
+            generation,
+            Some(1),
+            vec![(2, "b"), (1, "a"), (1, "a")],
+        );
+        assert!(
+            matches!(canonical.get(&reservation).await, SampleDiscoveryLookup::Keys(keys) if keys.is_empty())
+        );
+        for miss in [
+            lookup(file, generation, None, equalities()),
+            lookup(file, FileId::random(), Some(1), equalities()),
+            lookup(
+                RegionFileId::new(file.region_id(), FileId::random()),
+                generation,
+                Some(1),
+                equalities(),
+            ),
+            lookup(file, generation, Some(1), vec![(1, "b"), (2, "a")]),
+        ] {
+            assert!(matches!(
+                miss.get(&reservation).await,
+                SampleDiscoveryLookup::Miss
+            ));
+        }
+
+        let oversized = || lookup(file, generation, Some(2), equalities());
+        let key = ExactSeriesKey::from_ipc_directory(
+            MetricSeriesId {
+                table_id: 2,
+                tsid: 4,
+            },
+            Bytes::from(vec![b'x'; SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES]),
+        );
+        oversized()
+            .insert(vec![key], SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES, &reservation)
+            .await;
+        assert!(matches!(
+            oversized().get(&reservation).await,
+            SampleDiscoveryLookup::SkipCapture
+        ));
+        assert!(
+            cache
+                .sample_discovery(file, generation, Some(1), std::iter::empty())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn packed_discovery_keys_preserve_order_and_charge_the_decoded_batch() {
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+        };
+        use store_api::storage::RegionId;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = MemoryConsumer::new("discovery test").register(&pool);
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let tiny_reservation = MemoryConsumer::new("tiny discovery test").register(&tiny);
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder().sst_meta_cache_size(8192).build(),
+        ));
+        let cache = strategy.columnar_metadata().unwrap();
+        let file = RegionFileId::new(RegionId::new(42, 0), FileId::random());
+        let generation = FileId::random();
+        let handle = || {
+            cache
+                .sample_discovery(file, generation, Some(1), std::iter::once(Some((1, "a"))))
+                .unwrap()
+        };
+        let keys = (0..256)
+            .map(|tsid| {
+                let mut key = vec![b'a'; 512];
+                key.extend_from_slice(&u64::to_be_bytes(tsid));
+                ExactSeriesKey::from_ipc_directory(
+                    MetricSeriesId { table_id: 1, tsid },
+                    Bytes::from(key),
+                )
+            })
+            .collect::<Vec<_>>();
+        let bytes = keys
+            .iter()
+            .map(|key| key.bytes().len() + size_of::<ExactSeriesKey>())
+            .sum();
+        handle().insert(keys.clone(), bytes, &reservation).await;
+        assert!(matches!(
+            handle().get(&tiny_reservation).await,
+            SampleDiscoveryLookup::SkipCapture
+        ));
+        let SampleDiscoveryLookup::Keys(decoded) = handle().get(&reservation).await else {
+            panic!("expected a packed key hit");
+        };
+        assert!(
+            decoded
+                .iter()
+                .map(|key| (key.id(), key.bytes()))
+                .eq(keys.iter().map(|key| (key.id(), key.bytes())))
+        );
+        assert!(reservation.size() >= keys.iter().map(|key| key.bytes().len()).sum::<usize>());
+    }
+
     #[tokio::test]
     async fn compressed_key_frames_are_reused_only_for_their_generation_and_range() {
         let strategy = CacheStrategy::EnableAll(Arc::new(
@@ -735,6 +1209,32 @@ mod tests {
                 .unwrap(),
             second,
         );
+        let cache = part.cache.as_ref().unwrap();
+        let ipc = || {
+            cache
+                .sample_key_frame(&part.part, SampleKeyLayout::ArrowIpc, 0..4, second.len())
+                .unwrap()
+        };
+        assert!(
+            ipc().get().await.is_none(),
+            "IPC keys must not read the dense frame"
+        );
+        ipc().insert(second.clone()).await;
+        assert_eq!(ipc().get().await.unwrap(), second);
+        assert!(
+            cache
+                .sample_key_frame(&part.part, SampleKeyLayout::ArrowIpc, 0..4, usize::MAX)
+                .is_none()
+        );
+        assert_eq!(
+            part.load_sample_key_frame(0..4, first.len(), async {
+                panic!("the dense key frame should survive the IPC admission")
+            })
+            .await
+            .unwrap(),
+            first,
+        );
+
         part.part.generation = FileId::random();
         assert_eq!(
             part.load_sample_key_frame(0..4, second.len(), async { Ok(second.clone()) })

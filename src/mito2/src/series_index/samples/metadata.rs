@@ -36,6 +36,9 @@ pub(super) const CHUNK_LIMIT: usize = 1024 * 1024;
 pub(super) const BLOCK_FIXED_BYTES: usize = 56;
 /// Smallest possible block descriptor: the fixed part plus its three mandatory columns.
 const MIN_BLOCK_BYTES: usize = BLOCK_FIXED_BYTES + 3 * 36;
+/// Maximum number of descriptors representable by one validated leaf.
+pub(super) const MAX_LEAF_BLOCKS: usize = (PAGE_LIMIT - 12) / MIN_BLOCK_BYTES;
+const _: () = assert!(MAX_LEAF_BLOCKS <= u16::MAX as usize);
 
 /// Descriptor bytes for a block with `columns` column descriptors.
 ///
