@@ -1101,16 +1101,20 @@ impl PromPlanner {
         };
         // `@ start()` and `@ end()` inside the subquery still resolve against the statement's
         // bounds.
+        // A subquery root whose grid names no evaluation point answers nothing: its body is planned
+        // on the statement's grid for its fields, and every selector in it reads no sample.
+        let mut reads_nothing = false;
         let child_grid = if let Some(subquery) = subquery_root {
             let Ok(outer) = statement_grid(&stmt) else {
                 return Ok(declined("subquery_outer_grid_unavailable"));
             };
-            let Some(child) =
-                subquery_child_grid(&stmt, &outer, subquery).context(DataFusionPlanningSnafu)?
-            else {
-                return Ok(declined("subquery_has_no_child_grid"));
-            };
-            Some(child.grid)
+            match subquery_child_grid(&stmt, &outer, subquery).context(DataFusionPlanningSnafu)? {
+                Some(child) => Some(child.grid),
+                None => {
+                    reads_nothing = true;
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1136,6 +1140,11 @@ impl PromPlanner {
         // Every lowering below publishes on this grid, the child grid for a subquery root.
         let grid = child_grid.unwrap_or(statement);
         if selectors.is_empty() {
+            // An expression that reads no selector answers on its grid alone, and a subquery that
+            // names no evaluation point has none to answer on.
+            if reads_nothing {
+                return Ok(declined("no_kernel_for_the_statement_shape"));
+            }
             let mut compile_stmt = stmt.clone();
             compile_stmt.expr = effective_expr.clone();
             if sample_window.is_some() {
@@ -1628,6 +1637,7 @@ impl PromPlanner {
             Arc::clone(&grid),
             // An aggregate's state depends on it: a `sum` over histograms is not a float sum.
             statement_kind,
+            reads_nothing,
         ) {
             Ok(v) => v,
             Err(DataFusionError::NotImplemented(_)) => {
@@ -1653,11 +1663,18 @@ impl PromPlanner {
         }
         // The unit each input hands its timestamps over in, which its evaluation is bound to.
         let mut input_time_units = Vec::with_capacity(prepared.len());
-        for (index, (compiled_input, (scan, _, _, time, _, _, _, _))) in
+        for (index, (compiled_input, (scan, schema, _, time, _, _, _, _))) in
             compiled.inputs.iter().zip(prepared.iter_mut()).enumerate()
         {
             if compiled_input.source_index != index {
                 return Ok(declined("compiled_sources_out_of_order"));
+            }
+            if compiled_input.requirement.reads_nothing {
+                // The selector sits in a subquery whose grid names no evaluation point, so no
+                // sample reaches it: it reads the typed empty input rather than a scan.
+                *scan = empty_discovered_frame(schema).context(DataFusionPlanningSnafu)?;
+                input_time_units.push(RawTimeUnit::Millisecond);
+                continue;
             }
             let (start, end, inclusive) = compiled_input
                 .requirement

@@ -77,6 +77,10 @@ pub struct SelectorRequirement {
     pub at_ms: Option<i64>,
     pub grid_start_ms: i64,
     pub grid_end_ms: i64,
+    /// Whether the selector sits in a subquery whose grid names no evaluation point, so no sample
+    /// reaches it: the planner plans the typed empty input in place of a scan, and the bounds above
+    /// describe the grid the enclosing expression is declared on rather than a read.
+    pub reads_nothing: bool,
     pub timing: SelectorTiming,
 }
 
@@ -252,6 +256,8 @@ pub(crate) fn compile_statement_with_grid(
         output_field,
         Some(grid),
         None,
+        // A selector is refused here, so no binding can read nothing.
+        false,
     )?;
     Ok(compiled.tree)
 }
@@ -275,12 +281,17 @@ pub fn compile_selectors(
 }
 
 /// Compiles `stmt` with an explicit evaluation grid. See [`compile_statement_with_grid`].
+///
+/// `reads_nothing` compiles `stmt` as the body of a subquery whose grid names no evaluation point,
+/// on `grid`: every selector then binds a scan of nothing, and the tree is the type of the answer
+/// rather than its samples.
 pub(crate) fn compile_selectors_with_grid(
     stmt: &EvalStmt,
     bindings: &dyn Fn(&SelectorRequirement) -> Result<Arc<SeriesSchema>>,
     ordering: SeriesOrdering,
     grid: Arc<EvalGrid>,
     source_kind: Option<FieldKind>,
+    reads_nothing: bool,
 ) -> Result<CompiledTree> {
     compile_selectors_with_grid_and_value_field(
         stmt,
@@ -289,6 +300,7 @@ pub(crate) fn compile_selectors_with_grid(
         Arc::from(VECTOR_FIELD),
         Some(grid),
         source_kind,
+        reads_nothing,
     )
 }
 
@@ -306,6 +318,7 @@ fn compile_selectors_with_value_field(
         value_field,
         None,
         source_kind,
+        false,
     )
 }
 
@@ -316,6 +329,7 @@ fn compile_selectors_with_grid_and_value_field(
     value_field: Arc<str>,
     grid: Option<Arc<EvalGrid>>,
     source_kind: Option<FieldKind>,
+    reads_nothing: bool,
 ) -> Result<CompiledTree> {
     if ordering == SeriesOrdering::Interleaved {
         return Err(not_implemented(
@@ -345,6 +359,7 @@ fn compile_selectors_with_grid_and_value_field(
             Some(grid) => grid,
             None => statement_grid(stmt)?,
         },
+        reads_nothing,
         value_field,
         source_kind,
     };
@@ -390,6 +405,9 @@ struct Context<'a> {
     ordering: SeriesOrdering,
     inputs: &'a RefCell<Vec<CompiledInput>>,
     grid: Arc<EvalGrid>,
+    /// Whether the expression is the body of a subquery whose grid names no evaluation point: it is
+    /// compiled for its fields only, and every selector under it binds a scan of nothing.
+    reads_nothing: bool,
     value_field: Arc<str>,
     /// The field kind of the statement's sources; `None` for a statement without sources.
     source_kind: Option<FieldKind>,
@@ -1777,6 +1795,7 @@ fn window_selection(
             at_ms: anchor_ms,
             grid_start_ms,
             grid_end_ms,
+            reads_nothing: context.reads_nothing,
             timing: SelectorTiming::Window { range_ms },
         },
     )?;
@@ -1829,15 +1848,13 @@ pub(crate) struct SubqueryGrid {
     pub(crate) grid: Arc<EvalGrid>,
 }
 
-/// Derives the [`SubqueryGrid`] of `subquery`, whose outer statement is evaluated on `outer`.
+/// The window `subquery` folds and the step its inner expression is evaluated at.
 ///
-/// The child grid has one point per `step` over the interval the subquery's window reads. `None`
-/// when that interval contains no step boundary. Errors on a zero step or an out-of-range duration.
-pub(crate) fn subquery_child_grid(
+/// Errors on a zero step or an out-of-range duration.
+fn subquery_window_and_step(
     stmt: &EvalStmt,
-    outer: &EvalGrid,
     subquery: &SubqueryExpr,
-) -> Result<Option<SubqueryGrid>> {
+) -> Result<(RangeWindow, i64)> {
     let anchor_ms = selector_anchor_ms(&subquery.at, stmt)?;
     let range_ms = range_millis(subquery.range.as_millis())?;
     let step_ms = match subquery.step {
@@ -1861,6 +1878,19 @@ pub(crate) fn subquery_child_grid(
         anchor_ms,
         modifier: None,
     };
+    Ok((window, step_ms))
+}
+
+/// Derives the [`SubqueryGrid`] of `subquery`, whose outer statement is evaluated on `outer`.
+///
+/// The child grid has one point per `step` over the interval the subquery's window reads. `None`
+/// when that interval contains no step boundary. Errors on a zero step or an out-of-range duration.
+pub(crate) fn subquery_child_grid(
+    stmt: &EvalStmt,
+    outer: &EvalGrid,
+    subquery: &SubqueryExpr,
+) -> Result<Option<SubqueryGrid>> {
+    let (window, step_ms) = subquery_window_and_step(stmt, subquery)?;
     let Some(spec) = subquery_grid(outer.spec(), window, step_ms)? else {
         return Ok(None);
     };
@@ -1872,6 +1902,9 @@ pub(crate) fn subquery_child_grid(
 
 /// Binds `function` over `subquery`, whose inner expression is compiled on the subquery's child
 /// grid. The window's `input_grid` is that child grid; its output grid is the enclosing one.
+///
+/// A subquery whose grid names no evaluation point feeds the window an empty input; see
+/// [`empty_subquery_window`].
 fn subquery_window(
     context: &Context,
     name: &str,
@@ -1891,10 +1924,7 @@ fn subquery_window(
         grid: child_grid,
     }) = subquery_child_grid(context.stmt, &context.grid, subquery)?
     else {
-        return Err(not_implemented(&format!(
-            "the subquery `{subquery}`, which names no evaluation point in its anchored interval or \
-             the statement's range"
-        )));
+        return empty_subquery_window(context, name, function, subquery);
     };
     let inner = compile_expr(
         &Context {
@@ -1903,6 +1933,7 @@ fn subquery_window(
             inputs: context.inputs,
             ordering: context.ordering,
             grid: Arc::clone(&child_grid),
+            reads_nothing: context.reads_nothing,
             value_field: Arc::clone(&context.value_field),
             source_kind: context.source_kind,
         },
@@ -1932,6 +1963,86 @@ fn subquery_window(
     })
 }
 
+/// Binds `function` over a `subquery` whose grid names no evaluation point.
+///
+/// No sample can fall in any of its windows, so the fold answers nothing: the body is compiled on
+/// the enclosing grid for its fields only, every selector under it binds a read of nothing, and the
+/// window over that empty input is the call's answer on the enclosing grid. An expression that
+/// publishes samples without reading any has no grid to publish them on, so it keeps its refusal
+/// rather than answering a sample the subquery cannot have.
+fn empty_subquery_window(
+    context: &Context,
+    name: &str,
+    function: RangeFunction,
+    subquery: &SubqueryExpr,
+) -> Result<NativeNode> {
+    let SubqueryExpr { expr, .. } = subquery;
+    let (window, _step_ms) = subquery_window_and_step(context.stmt, subquery)?;
+    let inner = compile_expr(
+        &Context {
+            stmt: context.stmt,
+            bindings: context.bindings,
+            inputs: context.inputs,
+            ordering: context.ordering,
+            grid: Arc::clone(&context.grid),
+            reads_nothing: true,
+            value_field: Arc::clone(&context.value_field),
+            source_kind: context.source_kind,
+        },
+        expr,
+    )?;
+    if publishes_without_reading(&inner) {
+        return Err(not_implemented(&format!(
+            "a call to `{name}` over the subquery `{subquery}`, which names no evaluation point in \
+             its anchored interval or the statement's range and whose expression `{expr}` publishes \
+             samples without reading any, where such a subquery is read for the samples its \
+             selectors would have selected"
+        )));
+    }
+
+    let inner_schema = inner
+        .output
+        .samples()
+        .ok_or_else(|| DataFusionError::Internal("subquery body did not produce samples".into()))?;
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: Arc::clone(&inner_schema.fields),
+        eval_grid: Some(Arc::clone(&context.grid)),
+    }));
+
+    Ok(NativeNode {
+        expr: NativeExpr::Window {
+            input: Box::new(inner),
+            op: BoundWindow {
+                function,
+                window,
+                input_grid: Some(Arc::clone(&context.grid)),
+                output_grid: Arc::clone(&context.grid),
+            },
+        },
+        output,
+    })
+}
+
+/// Whether `node` publishes a sample without reading one from an input.
+///
+/// Its selectors read nothing under a grid that names no evaluation point, so only the nodes that
+/// answer on the grid alone can publish there: `vector(<scalar>)` and `absent`, which answers a
+/// sample for an empty vector.
+fn publishes_without_reading(node: &NativeNode) -> bool {
+    match &node.expr {
+        NativeExpr::VectorOf { .. } => true,
+        NativeExpr::Vector {
+            op: BoundVectorOp::Absent { .. },
+            ..
+        } => true,
+        _ => node
+            .expr
+            .children()
+            .into_iter()
+            .any(publishes_without_reading),
+    }
+}
+
 /// Compiles a bare selector into an instant selection: the last sample within the lookback at each
 /// grid point.
 fn instant_selection(context: &Context, selector: &VectorSelector) -> Result<NativeNode> {
@@ -1957,6 +2068,7 @@ fn instant_selection_of(
             at_ms,
             grid_start_ms,
             grid_end_ms,
+            reads_nothing: context.reads_nothing,
             timing: SelectorTiming::Instant { lookback_ms },
         },
     )?;
