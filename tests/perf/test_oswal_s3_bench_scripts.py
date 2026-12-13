@@ -853,6 +853,9 @@ for arg in "$@"; do
     [[ "$arg" != */v1/sql* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_COUNT:-6000}]]}}]}"; exit 0; }
     [[ "$arg" != */metrics ]] || {
         [[ "$FAKE_METRICS_RC" == 0 ]] || exit "$FAKE_METRICS_RC"
+        # FAKE_UNWRITABLE leaves no room for the filtered copy; FAKE_UNRELATED answers with no kept family.
+        [[ -z "${FAKE_UNWRITABLE:-}" ]] || for cell in "$RESULTS"/cells/*/; do mkdir -p "$cell/metrics.prom"; done
+        [[ -z "${FAKE_UNRELATED:-}" ]] || { echo 'other_total 2'; exit 0; }
         # A server that never requested a flush has no flush counter series.
         [[ -z "${FAKE_FLUSHES:-}" ]] || echo "greptime_mito_flush_requests_total{reason=\"${FAKE_FLUSH_REASON:-Manual}\"} $FAKE_FLUSHES"
         printf '%s\n' 'greptime_logstore_object_store_wal_poisoned_total 1' 'other_total 2' \
@@ -1258,6 +1261,24 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertEqual((recorded["exit_code"], recorded["metrics_scraped"]), (4, False))
             self.assertFalse((cell / "metrics.prom").exists())
             self.assertNotIn("docker kill", log)
+
+    def test_a_scrape_whose_copy_cannot_be_opened_fails_the_restart_cell_before_the_kill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_UNWRITABLE": "1"})
+            self.assertNotEqual(cells.returncode, 0)
+            recorded = json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())
+            self.assertEqual((recorded["exit_code"], recorded["metrics_scraped"]), (4, False))
+            self.assertNotIn("docker kill", log)
+
+    def test_a_scrape_with_no_kept_family_succeeds_with_an_empty_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cells, _, _, _ = self.run_cells(root, load_rc=0, configs="D", env={"FAKE_UNRELATED": "1"})
+            self.assertEqual(cells.returncode, 0, cells.stdout + cells.stderr)
+            cell = root / "results" / "cells" / "1-8-D"
+            self.assertTrue(json.loads((cell / "cell.json").read_text())["metrics_scraped"])
+            self.assertEqual((cell / "metrics.prom").read_text(), "")
 
     def test_a_partitioned_restart_cell_loads_without_the_explicit_flush(self):
         with tempfile.TemporaryDirectory() as directory:
