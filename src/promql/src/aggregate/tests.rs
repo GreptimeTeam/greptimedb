@@ -3548,6 +3548,142 @@ fn a_fold_no_add_reached_keeps_the_layout_check() {
     }
 }
 
+/// A single sample answers the same `sum` bits in `Complete` and through a `Partial` state, a
+/// signaling NaN included: neither path adds a compensation to a fold no add reached, so a sum hands
+/// the sample's own bits back.
+#[test]
+fn a_single_histogram_answers_the_same_sum_bits_through_a_partial_state() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let signaling_nan = f64::from_bits(0x7ff0_0000_0000_0001);
+    let sample = || {
+        histogram_sample(
+            0,
+            &[(0, 1.0)],
+            &[],
+            1.0,
+            signaling_nan,
+            CounterResetHint::Unknown,
+        )
+    };
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let input = [histogram_series(&schema, "a", vec![(0, sample())])];
+        let answer = aggregate_answer(&schema, &input, op);
+        let complete = answered_histogram(&answer, 0, 0).sum.to_bits();
+        let GridSample::Histogram(histogram) = sample() else {
+            unreachable!("a histogram sample")
+        };
+        let merged = final_histogram_answer(op, &[*histogram])
+            .unwrap()
+            .expect("an answer")
+            .sum
+            .to_bits();
+        assert_eq!(
+            merged, complete,
+            "{op:?}: {merged:x} merged, {complete:x} complete"
+        );
+        if op == AggregateOp::Sum {
+            assert_eq!(
+                complete,
+                signaling_nan.to_bits(),
+                "a sum of one sample is that sample"
+            );
+        }
+    }
+}
+
+/// A fold holding one sample and no compensation merges another sample's `Partial` state into the
+/// answer `Complete` gives for both samples, and so do two single-sample states merged in `Final`:
+/// two `-0.0` sums add to `+0.0` on every path.
+#[test]
+fn single_sample_folds_merge_into_the_complete_answer() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let sample = |index: i32, sum: f64| {
+        histogram_sample(0, &[(index, 1.0)], &[], 1.0, sum, CounterResetHint::Unknown)
+    };
+    let histogram = |sample: GridSample| {
+        let GridSample::Histogram(histogram) = sample else {
+            unreachable!("a histogram sample")
+        };
+        *histogram
+    };
+    for (left_sum, right_sum) in [(-0.0, -0.0), (1.5, 2.5)] {
+        for op in [AggregateOp::Sum, AggregateOp::Avg] {
+            let input = [
+                histogram_series(&schema, "a", vec![(0, sample(0, left_sum))]),
+                histogram_series(&schema, "b", vec![(0, sample(1, right_sum))]),
+            ];
+            let answer = aggregate_answer(&schema, &input, op);
+            let complete = answered_histogram(&answer, 0, 0);
+            let (left, right) = (
+                histogram(sample(0, left_sum)),
+                histogram(sample(1, right_sum)),
+            );
+
+            let mut pushed = HistogramAccumulator::from_sample(&left);
+            let StatePayload::Histogram(payload) = HistogramAccumulator::from_sample(&right)
+                .payload(op)
+                .unwrap()
+            else {
+                unreachable!("a histogram payload")
+            };
+            pushed.merge_state(op, &payload).unwrap();
+            let pushed = finished_histogram(op, &pushed).unwrap().expect("an answer");
+            let merged = final_histogram_answer(op, &[left, right])
+                .unwrap()
+                .expect("an answer");
+            for (path, answer) in [("one sample, then a state", pushed), ("two states", merged)] {
+                assert_eq!(
+                    answer.sum.to_bits(),
+                    complete.sum.to_bits(),
+                    "{op:?} {left_sum} + {right_sum}, {path}"
+                );
+                assert_histogram_bits(&answered_row(&answer).view(0).unwrap(), &complete);
+            }
+        }
+    }
+}
+
+/// The second sample of a position is admitted before its add allocates, including the compensation
+/// a fold no add reached does not hold yet: the admission covers what the position retains after the
+/// add. Covered for a sum whose second sample brings disjoint buckets and for an average whose
+/// second sample overflows the sum and switches it to a mean.
+#[test]
+fn a_second_histogram_is_admitted_with_the_compensation_its_add_allocates() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let wide = |first_index: i32, sum: f64| {
+        let buckets: Vec<(i32, f64)> = (first_index..first_index + 256)
+            .map(|index| (index, 1.0))
+            .collect();
+        histogram_sample(0, &buckets, &[], 256.0, sum, CounterResetHint::Unknown)
+    };
+    let cases = [
+        (AggregateOp::Sum, wide(0, 1.0), wide(256, 1.0)),
+        (
+            AggregateOp::Avg,
+            wide(0, 1e308),
+            histogram_sample(0, &[], &[], 0.0, 1e308, CounterResetHint::Unknown),
+        ),
+    ];
+    for (op, first, second) in cases {
+        let first = histogram_series(&schema, "a", vec![(0, first)]);
+        let second = histogram_series(&schema, "b", vec![(0, second)]);
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        aggregator.update(&first).unwrap();
+        let mut peak = 0;
+        aggregator
+            .update_budgeted(&second, |bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let retained = aggregator.state_bytes();
+        assert!(
+            peak >= retained,
+            "{op:?}: admitted at most {peak} bytes, then retained {retained}"
+        );
+    }
+}
+
 /// A histogram that observed nothing still counts in the average's divisor: the divisor is the
 /// number of samples, not the number of observations.
 #[test]

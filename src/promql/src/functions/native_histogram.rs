@@ -4645,6 +4645,18 @@ mod tests {
                     sample_histogram(1.0, -1.0e16, vec![-1.0e16]),
                 ],
             ),
+            (
+                "a single negative-zero sum",
+                vec![sample_histogram(1.0, -0.0, vec![1.0])],
+            ),
+            (
+                "a single signaling NaN sum",
+                vec![sample_histogram(
+                    1.0,
+                    f64::from_bits(0x7ff0_0000_0000_0001),
+                    vec![1.0],
+                )],
+            ),
         ]
     }
 
