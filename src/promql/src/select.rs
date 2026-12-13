@@ -66,7 +66,7 @@ pub enum SortOrder {
 /// here ties go to the series whose label set sorts first. A single-point grid orders the result as
 /// Prometheus' instant vector is ordered: each group's kept series in one run, ranked by value,
 /// descending for `topk` and ascending for `bottomk`; the order of the groups themselves is
-/// unspecified. A grid of several points keeps the input order, as Prometheus' matrix does.
+/// unspecified. A grid of several points answers one series per input, in the input's order.
 pub fn topk(
     k: f64,
     top: bool,
@@ -96,17 +96,21 @@ pub fn topk_at(
         .collect();
     order.sort_by(|&a, &b| label_sets[a].cmp(&label_sets[b]));
     let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
-    for index in order {
+    for &index in &order {
         groups
             .entry(group_key_from(&label_sets[index], grouping))
             .or_default()
             .push(index);
     }
     label_sets.clear();
+    // `order` becomes the order the result is emitted in.
+    order.clear();
 
     let mut selected: Vec<Vec<(usize, usize)>> = vec![Vec::new(); series.len()];
     let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
     let mut values: Vec<f64> = Vec::new();
+    // The kept candidates of a point, in label order until they are ranked.
+    let mut kept: Vec<(usize, f64)> = Vec::new();
     for members in groups.values() {
         let mut cursors: Vec<RowCursor<'_>> = members
             .iter()
@@ -114,6 +118,7 @@ pub fn topk_at(
             .collect();
         for point in union_positions(members.iter().map(|&member| &series[member].time)) {
             candidates.clear();
+            kept.clear();
             for (slot, &member) in members.iter().enumerate() {
                 let Some(row) = series[member].time.row_of(point) else {
                     continue;
@@ -154,36 +159,28 @@ pub fn topk_at(
                     }
                 }
                 selected[member].push((point, row));
+                if points == 1 {
+                    kept.push((member, value));
+                }
+            }
+            if points == 1 {
+                // `candidates` is in label order, so a stable sort leaves tied values in that order.
+                kept.sort_by(|(_, a), (_, b)| rank(*a, *b, top));
+                order.extend(kept.iter().map(|&(member, _)| member));
             }
         }
     }
-
-    // A single point answers an instant vector, which lists each group's members together and
-    // ranked; a group's own position is left open. Several points answer a matrix, one series per
-    // input, which keeps the input order.
-    let emission: Vec<usize> = if points == 1 {
-        let mut emission = Vec::new();
-        let mut kept: Vec<(usize, f64)> = Vec::new();
-        for members in groups.values() {
-            kept.clear();
-            for &member in members {
-                if !selected[member].is_empty() {
-                    kept.push((member, value_at(&series[member], 0)?.unwrap_or(f64::NAN)));
-                }
-            }
-            // `members` is in label order, so a stable sort leaves tied values in that order.
-            kept.sort_by(|(_, a), (_, b)| rank(*a, *b, top));
-            emission.extend(kept.iter().map(|&(member, _)| member));
-        }
-        emission
-    } else {
-        (0..series.len()).collect()
-    };
+    // Only a single point ranks the result, listing each group's members together; a group's own
+    // position is left open. A grid of several points answers one series per input, in the order
+    // the input arrived in.
+    if points != 1 {
+        order.extend(0..series.len());
+    }
 
     let output = Arc::new(schema.clone());
     let mut builder = GridSeriesBuilder::try_new(output)?;
     let mut result = Vec::new();
-    for index in emission {
+    for index in order {
         let points = std::mem::take(&mut selected[index]);
         if points.is_empty() {
             continue;
