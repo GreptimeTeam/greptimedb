@@ -138,18 +138,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Applies in-flight writes at the front of the queue whose append already completed.
     pub(crate) async fn apply_ready_writes(&mut self) {
-        while let Some(front) = self.inflight_writes.front_mut() {
-            let result = match front.ticket.as_mut() {
-                None => None,
-                Some(ticket) => match ticket.now_or_never() {
-                    Some(result) => Some(result),
-                    None => return,
-                },
-            };
-            let write = self.inflight_writes.pop_front().unwrap();
-            self.apply_write(write.region_ctxs, write.started, result)
-                .await;
-        }
+        let mut ready = Vec::new();
+        self.take_ready_writes(&mut ready);
+        self.apply_writes(ready).await;
     }
 
     /// Waits for every in-flight write and applies them in submission order.
@@ -162,41 +153,77 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     Some(ticket.await)
                 }
             };
-            self.apply_write(write.region_ctxs, write.started, result)
-                .await;
+            let mut ready = vec![(write, result)];
+            self.take_ready_writes(&mut ready);
+            self.apply_writes(ready).await;
         }
     }
 
-    /// Applies the front in-flight write, whose append completed with `result`.
+    /// Applies the front in-flight write, whose append completed with `result`, together
+    /// with the writes behind it whose appends also completed.
     pub(crate) async fn apply_front_write(
         &mut self,
         result: Option<Result<AppendBatchResponse>>,
     ) {
         let write = self.inflight_writes.pop_front().unwrap();
-        self.apply_write(write.region_ctxs, write.started, result)
-            .await;
-        self.apply_ready_writes().await;
+        let mut ready = vec![(write, result)];
+        self.take_ready_writes(&mut ready);
+        self.apply_writes(ready).await;
     }
 
-    /// Writes the memtables of a write whose append completed, then answers its waiters.
-    async fn apply_write(
+    /// Moves the in-flight writes at the front whose append already completed into `ready`.
+    fn take_ready_writes(
         &mut self,
-        mut region_ctxs: HashMap<RegionId, RegionWriteCtx>,
-        started: Instant,
-        result: Option<Result<AppendBatchResponse>>,
+        ready: &mut Vec<(InFlightWrite, Option<Result<AppendBatchResponse>>)>,
     ) {
+        while let Some(front) = self.inflight_writes.front_mut() {
+            let result = match front.ticket.as_mut() {
+                None => None,
+                Some(ticket) => match ticket.now_or_never() {
+                    Some(result) => Some(result),
+                    None => return,
+                },
+            };
+            ready.push((self.inflight_writes.pop_front().unwrap(), result));
+        }
+    }
+
+    /// Writes the memtables of writes whose appends completed in one round, then answers
+    /// their waiters. The contexts of a region are merged in submission order.
+    async fn apply_writes(
+        &mut self,
+        writes: Vec<(InFlightWrite, Option<Result<AppendBatchResponse>>)>,
+    ) {
+        if writes.is_empty() {
+            return;
+        }
         let _c100 = crate::metrics::c100_timer(self.id, "apply");
-        if let Some(result) = result {
-            WRITE_STAGE_ELAPSED
-                .with_label_values(&["write_wal"])
-                .observe(started.elapsed().as_secs_f64());
-            if !complete_wal(result, &mut region_ctxs) {
-                return;
+        let mut region_ctxs: HashMap<RegionId, RegionWriteCtx> = HashMap::new();
+        for (mut write, result) in writes {
+            if let Some(result) = result {
+                WRITE_STAGE_ELAPSED
+                    .with_label_values(&["write_wal"])
+                    .observe(write.started.elapsed().as_secs_f64());
+                if !complete_wal(result, &mut write.region_ctxs) {
+                    continue;
+                }
+            }
+            self.listener.on_write_wal_end().await;
+            self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
+            for (region_id, region_ctx) in write.region_ctxs {
+                // A failed context writes nothing; dropping it answers its waiters.
+                if region_ctx.is_failed() {
+                    continue;
+                }
+                match region_ctxs.entry(region_id) {
+                    hash_map::Entry::Vacant(e) => {
+                        e.insert(region_ctx);
+                    }
+                    hash_map::Entry::Occupied(mut e) => e.get_mut().absorb(region_ctx),
+                }
             }
         }
-        self.listener.on_write_wal_end().await;
-        self.fail_writes_after_lease_expiry(&mut region_ctxs);
-        // A memtable freeze may have happened while the append was in flight.
+        // A memtable freeze may have happened while the appends were in flight.
         for region_ctx in region_ctxs.values_mut() {
             region_ctx.refresh_version();
         }

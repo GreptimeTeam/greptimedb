@@ -236,6 +236,30 @@ impl RegionWriteCtx {
         Ok(())
     }
 
+    /// Takes the writes of `other`, a later context of the same region whose WAL entry is
+    /// durable, so that both are written to the memtables and published together.
+    pub(crate) fn absorb(&mut self, mut other: RegionWriteCtx) {
+        debug_assert_eq!(self.region_id, other.region_id);
+        self.has_skip_wal_writes |= other.has_skip_wal_writes;
+        self.next_sequence = self.next_sequence.max(other.next_sequence);
+        self.max_sequence = match (self.max_sequence, other.max_sequence) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.next_entry_id = self.next_entry_id.max(other.next_entry_id);
+        self.wal_entry.mutations.append(&mut other.wal_entry.mutations);
+        self.wal_entry
+            .bulk_entries
+            .append(&mut other.wal_entry.bulk_entries);
+        self.wal_notifiers.append(&mut other.wal_notifiers);
+        self.memtable_mutations
+            .append(&mut other.memtable_mutations);
+        self.bulk_notifiers.append(&mut other.bulk_notifiers);
+        self.bulk_parts.append(&mut other.bulk_parts);
+        self.put_num += other.put_num;
+        self.delete_num += other.delete_num;
+    }
+
     /// Takes the region's current version, whose mutable memtable receives the writes.
     /// A context without a WAL entry keeps the entry id that earlier writes published.
     pub(crate) fn refresh_version(&mut self) {
