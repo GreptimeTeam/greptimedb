@@ -40,12 +40,16 @@ for i in "${!cfgs[@]}"; do
     name="$i-$(basename "$cfg" .cfg)"
     expect="" actual=error states=""
     if [[ -r "$cfg" ]] && cp "$cfg" "$run/$name.cfg"; then
-        expect="$(sed -n 's/^\\\* expect: *//p' "$cfg")"
+        expect="$(sed -n 's/^\\\* expect: *//p' "$run/$name.cfg")"
         (cd "$run" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 -deadlock \
             -metadir "$run/states/$name" -config "$name.cfg" WritePipeline.tla >"$name.out" 2>&1)
         status=$?
         out="$run/$name.out"
-        props="$(sed -n 's/^PROPERTY *//p' "$cfg")"
+        # Names listed after PROPERTY or PROPERTIES, up to the next cfg keyword.
+        props="$(sed 's/\\\*.*//' "$run/$name.cfg" | tr -s ' \t' '\n\n' | awk '
+            /^(PROPERTY|PROPERTIES)$/ { on = 1; next }
+            /^(SPECIFICATION|INIT|NEXT|INVARIANTS?|CONSTANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|CHECK_DEADLOCK|POSTCONDITION|ALIAS)$/ { on = 0 }
+            on && NF')"
         if [[ $status -eq 0 ]] && grep -q "^Model checking completed. No error has been found." "$out"; then
             actual=pass
         elif [[ $status -eq 12 ]]; then

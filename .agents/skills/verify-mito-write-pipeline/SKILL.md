@@ -22,7 +22,8 @@ bash .agents/skills/verify-mito-write-pipeline/run.sh path/X.cfg # one config
 Needs Java 11 or later and `curl`. The script downloads `tla2tools.jar` v1.7.4 into
 `${XDG_CACHE_HOME:-~/.cache}/greptimedb/tla/`, checks its sha256, runs TLC on each `*.cfg`, and
 compares the result with the cfg's `\* expect:` line (`pass`, or the property that must fail).
-It ends with one `PASS` or `FAIL` line and takes under 30 seconds. A TLC error, or a config whose
+It ends with one `PASS` or `FAIL` line. With the jar cached, the 12 configs took about 20 seconds
+in total on an Apple silicon laptop with Java 21; a cold cache adds the download. A TLC error, or a config whose
 expectation is missing or does not match, makes the run fail. TLC runs with one worker, so an
 invariant counterexample is a shortest one; a liveness counterexample need not be. Each run keeps
 TLC's output for every config, trace included, in its own directory under
@@ -35,29 +36,34 @@ TLC's output for every config, trace included, in its own directory under
 | `NoApplyAfterWorkerLeave` | No write is applied after the worker downgraded or closed the region. | The new leader misses a write the old leader applied after its downgrade. |
 | `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | Migration replays the WAL up to the reported id and loses acknowledged writes. |
 | `ApplyOrderIsWalOrder` | Memtable apply order equals WAL order. | Rows of one key overwrite in the wrong order, and `last_entry_id` moves back. |
-| `AckedIsDurableAndApplied` | An acknowledged write is in the WAL and in a memtable. | A crash loses an acknowledged write, or a client cannot read its own write. |
+| `AckedIsDurableAndApplied` | An acknowledged write was durably appended and applied to a memtable before it was acknowledged. Whether it is still readable or recoverable is left to the next two rows. | A crash loses an acknowledged write, or a client cannot read its own write. |
 | `AckedVisible` | An acknowledged write is in an SST or in a memtable not yet dropped. | Acknowledged rows vanish from reads after a flush until restart. |
-| `AckedRecoverable` | An acknowledged write is in an SST or above the obsoleted WAL entry id. | A crash after a flush loses acknowledged writes. |
+| `AckedRecoverable` | An acknowledged write is in an SST, or durable in the WAL above the obsoleted entry id. | A crash after a flush loses acknowledged writes. |
+| `StateChangesDrained` | No worker-run state change (`Downgrade`, `Close`, `FlushDone`) runs while a write is in flight. | The shared drain rule is broken; the other properties show the harm where it lands. |
 | `EveryWriteAnswered` (liveness) | Every submitted write is eventually answered, with success or failure. | A write hangs forever, and a drain never ends. |
 | `NoApplyAfterAnyLeave` (contrast) | As `NoApplyAfterWorkerLeave`, but also after a role change made outside the worker. | Not a promise. It fails today too, which pins down that outside role changes keep today's guarantee and no more. |
 
 ## What the model assumes
 
-- **Durable acknowledgement.** The model covers the object store WAL's default `ack_mode =
-  "durable"` (`AckMode::Durable`), and the Raft Engine and Kafka WALs, where an append returns
-  after its entries are persisted: `StoreOk` makes an entry durable and completes its append in one
-  step. In `ack_mode = "enqueued"` an append returns once its entries are admitted, so a write is
-  acknowledged before it is persisted. That is the mode's documented semantics, not a defect, and
-  the model does not cover it.
-- **WAL ordering, a prerequisite for `Pipeline`.** Appends submitted one after another complete in
-  submit order, and a failure fails every pending append. The object store WAL provides this, as
-  it indexes objects in order and a failed create fails every batch not yet indexed. A change
-  that lets appends overlap must keep this contract for every WAL it pipelines. The serial loop never has
-  two appends in flight, so `Trunk` does not depend on it.
-- **Entry ids.** A `Submit`'s id is the request's position in the WAL: unique and increasing in
-  submit order. Today `RegionWriteCtx::new` proposes `last_entry_id + 1` at prepare time, which
-  is unique only because the previous write was applied first. A pipelined change must reserve
-  unique, ordered entry ids before it submits, or `Pipeline` does not describe it.
+- **Append completion means durable.** `StoreOk` makes an entry durable and completes its append
+  in one step. That holds for the object store WAL with `ack_mode = "durable"` (the default), for
+  Kafka, and for Raft Engine only with `sync_write = true`; its default is `false`. The object
+  store WAL's `ack_mode = "enqueued"` and Raft Engine without `sync_write` acknowledge before
+  persistence by their own semantics and are out of scope. Under this contract the two
+  durability barriers in the code, before a flush commits and before a Follower replies, never
+  wait, so the model has no step for them.
+- **WAL ordering, a prerequisite for `Pipeline`.** Appends complete in submit order, and a failure
+  fails a prefix of the pending appends: `StoreFail` may leave later appends pending, as when the
+  object store WAL's `roll_back` fails every admitted batch not yet indexed while a caller still
+  waiting for admission survives and may succeed. A change that lets appends overlap must keep
+  this contract for every WAL it pipelines. The serial loop never has two appends in flight, so
+  `Trunk` does not depend on it.
+- **Entry ids.** A `Submit`'s id is the ticket's rank in submit order, which is also the order of
+  the entry ids the WAL returns. It is not necessarily the id Mito proposed: `RegionWriteCtx::new`
+  proposes `last_entry_id + 1` at prepare time, and `write_wal` replaces it with the id the WAL
+  returns. The object store WAL assigns ids at admission and Kafka returns its offsets, so for
+  them the proposal does not matter. Raft Engine writes the proposed id, so a change that
+  pipelines it must reserve unique, ordered ids before submitting.
 
 ## Actions and code
 
@@ -67,28 +73,29 @@ worker-run state change, including a background notification such as a flush res
 until no write is in flight. At the sync commit it holds without code of its own, because the
 worker awaits each append in its round (`WorkerFree` with `Serial`). In a worker that queues
 appends it is the wait for the queue at the top of `handle_requests` and before other
-worker-run state changes. `DrainBeforeStateChange = FALSE` removes it from all of them at once,
-so `NoDrain` shows a downgrade or close running with writes in flight, not a change that only
-skips the drain before a flush result. Within this model's properties the drain before
-`FlushDone` is not required: removing it alone still passes. It is kept because every worker-run
-state change drains.
+worker-run state changes. `StateChangesDrained` checks the rule itself. `DrainBeforeStateChange
+= FALSE` removes every drain at once, so `NoDrain` shows a downgrade or close running with writes
+in flight. `DrainBeforeFlushResult = FALSE` removes only the drain before a flush result:
+`NoFlushDrain` then fails `StateChangesDrained`, while `Freeze` still runs with writes pending as
+allowed. No data property needs the flush-result drain (with it removed, every other property
+still holds); it is kept because every worker-run state change drains.
 
 | Action | Kind | Code | Atomicity |
 | --- | --- | --- | --- |
 | `Submit` | worker | `handle_write_requests` (`worker/handle_write.rs`): `process_write_requests` checks the role, `write_wal` submits the append | With `Serial`, the worker awaits the append in the same round, so no other worker action runs until `ApplyReady`. A role change outside the worker between the check and the append is the same as one right after `Submit`. |
-| `StoreOk`, `StoreFail` | env | the `LogStore::append_batch` future resolves | Appends complete in submit order. A failure fails every pending append. |
+| `StoreOk`, `StoreFail` | env | the `LogStore::append_batch` future resolves | Appends complete in submit order. A failure fails the oldest pending appends, one or more. |
 | `ApplyReady` | worker | rest of `handle_write_requests`: `fail_writes_after_lease_expiry`, `RegionWriteCtx::write_memtables` (memtables, then `publish_sequence_and_entry_id`), then the waiters are answered | Applies one or more completed writes from the queue front in one step, which covers one write per step and all ready writes per step. |
 | `Downgrade` | worker | `set_role_state_gracefully` (`worker.rs`) calls `ManifestContext::begin_downgrade` | Guarded by the drain. |
-| `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` reads `version_control.current().last_entry_id` | Runs any time after `Downgrade`. |
+| `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` reads `version_control.current().last_entry_id` | Runs any time after `Downgrade`. A Follower reply then waits on `wal.durability_barrier`, which never waits under the durable contract. |
 | `Close` | worker | `handle_close_request` (`worker/handle_close.rs`) | Guarded by the drain. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`), called outside the worker | Not guarded by the drain. |
-| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. Only an open region whose mutable memtable holds rows (`schedule_flush` returns early on empty memtables). One flush per region at a time. Reached from `maybe_flush_worker`, `maybe_flush_write_regions`, `schedule_flush`, and the pending flush that `handle_flush_finished` starts. The model splits that last case from `FlushDone`, which only adds interleavings. |
-| `FlushRead` | env | `RegionFlushTask::do_flush` → `flush_memtables` reads the frozen memtable | |
-| `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit` drops the memtable, `wal.obsolete` up to `flushed_entry_id` | Guarded by the drain, since a flush result is a background notification. After `Close` it changes nothing: the region is gone and `handle_flush_finished` returns early. |
+| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. Only a flushable region (`RegionRoleState::is_flushable`: writable or downgrading leader) whose mutable memtable holds rows (`schedule_flush` returns early on empty memtables). One flush per region at a time. Every trigger goes through `FlushScheduler::schedule_flush`, for example `maybe_flush_worker`, `maybe_flush_write_regions`, `flush_for_wal_pressure`, `flush_periodically`, a Flush DDL, and the pending flush that `handle_flush_finished` starts. The model splits that last case from `FlushDone`, which only adds interleavings. |
+| `FlushRead` | env | `RegionFlushTask::do_flush` → `flush_memtables` reads the frozen memtable, then waits on `durability_barrier.wait(last_entry_id)` before its manifest edit | The barrier never waits under the durable contract. |
+| `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit` drops the memtable, `wal.obsolete` up to `cap_wal_release(pending_tails, …, flushed_entry_id)` | Guarded by the drain, since a flush result is a background notification. With no pending local tails the cap is `flushed_entry_id`. After `Close` it changes nothing: the region is gone and `handle_flush_finished` returns early. A flush that finishes after `ExternalDemote` still applies. |
 
 Not modelled: more than one region per append, staging, alter, truncate, catchup and edits
-(they use the same drain as `Downgrade`), leases, flush failure, skip-WAL writes, sequences, and
-`ack_mode = "enqueued"`.
+(they use the same drain as `Downgrade`), leases, flush failure, skip-WAL writes, sequences,
+pending local tails, and WALs that acknowledge before persistence.
 Bounds: entry ids 1..5, at most 4 in-flight writes, at most 2 freezes. A pass covers these bounds
 and this model, not the whole engine.
 
@@ -103,6 +110,7 @@ All configs use the bounds above. The constants are defined in `WritePipeline.tl
 | `Pipeline` | `Serial = FALSE`, `RefreshAtApply = TRUE` | worker that queues submitted appends, drains before each state change it runs, and applies the completed queue front into the memtable current at apply time | pass |
 | `PipelineExternal` | as `Pipeline` | as above, with a role change outside the worker | `NoApplyAfterAnyLeave` fails |
 | `NoDrain`, `NoDrainReport` | `DrainBeforeStateChange = FALSE` | the drain before state changes removed | `NoApplyAfterWorkerLeave`, `ReportCoversAcked` |
+| `NoFlushDrain` | `DrainBeforeFlushResult = FALSE` | only the drain before a flush result removed | `StateChangesDrained` |
 | `NoRefresh` | `RefreshAtApply = FALSE` | pipelined apply writes into the memtable captured at prepare time | `AckedVisible` |
 | `NotPrefix` | `PrefixApply = FALSE` | any completed append applied, not only the queue front | `ApplyOrderIsWalOrder` |
 | `NoWaitDurable` | `WaitDurable = FALSE` | apply before the append completes | `AckedIsDurableAndApplied` |
