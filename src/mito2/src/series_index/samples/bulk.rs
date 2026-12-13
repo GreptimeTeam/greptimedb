@@ -123,8 +123,12 @@ impl NarthexBulkPart {
     }
 
     pub(super) fn key(&self, block: &Block) -> Bytes {
+        self.0.keys.slice_ref(self.key_bytes(block))
+    }
+
+    pub(super) fn key_bytes(&self, block: &Block) -> &[u8] {
         let start = block.key.offset as usize;
-        self.0.keys.slice(start..start + block.key.length as usize)
+        &self.0.keys[start..start + block.key.length as usize]
     }
 
     /// Streams encoded keys and row counts without decoding the samples payload.

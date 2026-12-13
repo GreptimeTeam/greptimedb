@@ -1506,21 +1506,12 @@ impl EncodedBulkPart {
         let parquet_part = match &self.payload {
             EncodedBulkPayload::Parquet(part) => part,
             EncodedBulkPayload::Narthex(part) => {
-                let iter = part.read(self.schema.clone()).flat_map(
-                    move |batch| -> BoxedRecordBatchIterator {
-                        match batch {
-                            Ok(batch) => {
-                                Box::new(super::part_reader::BulkPartBatchIter::from_single(
-                                    batch,
-                                    context.clone(),
-                                    sequence,
-                                    1,
-                                    mem_scan_metrics.clone(),
-                                ))
-                            }
-                            Err(error) => Box::new(std::iter::once(Err(error))),
-                        }
-                    },
+                let iter = super::part_reader::BulkPartBatchIter::with_source(
+                    super::part_reader::BatchSource::Narthex(part.blocks(self.schema.clone())),
+                    context,
+                    sequence,
+                    self.metadata.num_series as usize,
+                    mem_scan_metrics,
                 );
                 return Ok(Some(Box::new(iter)));
             }

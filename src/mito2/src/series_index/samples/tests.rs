@@ -102,6 +102,71 @@ fn test_narthex_requires_one_value_field() {
 }
 
 #[test]
+fn bulk_part_skips_blocks_rejected_by_primary_key() {
+    use crate::memtable::MemScanMetrics;
+    use crate::memtable::bulk::context::BulkIterContext;
+    use crate::memtable::bulk::part::{BulkPartEncodeMetrics, BulkPartEncoder};
+
+    let metadata = metadata();
+    let mut keys = Vec::new();
+    let mut times = Vec::new();
+    for (tsid, tags, rows) in [
+        (1, ["a", "x"], 40),
+        (2, ["b", "x"], 100),
+        (3, ["a", "y"], 60),
+    ] {
+        let key = new_sparse_primary_key(&tags, &metadata, 1, tsid);
+        keys.extend(std::iter::repeat_n(key, rows));
+        times.extend(0..rows as i64);
+    }
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let part = BulkPartEncoder::new(metadata.clone(), 1024)
+        .unwrap()
+        .with_narthex_format(true)
+        .encode_record_batch_iter(
+            Box::new(std::iter::once(Ok(batch.clone()))),
+            batch.schema(),
+            0,
+            99,
+            1..=1,
+            &mut BulkPartEncodeMetrics::default(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let read = |tag_0: Option<&str>| {
+        let predicate = tag_0.map(|v| {
+            table::predicate::Predicate::new(vec![
+                datafusion_expr::col("tag_0").eq(datafusion_expr::lit(v)),
+            ])
+        });
+        let context = Arc::new(
+            BulkIterContext::new(
+                metadata.clone(),
+                None,
+                predicate,
+                false,
+                crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            )
+            .unwrap(),
+        );
+        let metrics = MemScanMetrics::default();
+        let rows: usize = part
+            .read(context, None, Some(metrics.clone()))
+            .unwrap()
+            .unwrap()
+            .map(|batch| batch.unwrap().num_rows())
+            .sum();
+        (rows, metrics.data().prefilter_rows_filtered)
+    };
+
+    assert_eq!((200, 0), read(None));
+    assert_eq!((100, 100), read(Some("a")));
+    assert_eq!((100, 100), read(Some("b")));
+    assert_eq!((0, 200), read(Some("c")));
+}
+
+#[test]
 fn memory_block_keeps_one_large_primary_key() {
     use datatypes::arrow::array::{DictionaryArray, UInt32Array};
     use datatypes::arrow::compute::take_record_batch;

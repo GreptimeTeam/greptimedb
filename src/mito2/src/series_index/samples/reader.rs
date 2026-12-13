@@ -21,9 +21,9 @@ use std::time::Instant;
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
-    UInt64Array, new_null_array,
+    Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt32Array, UInt64Array, new_null_array,
 };
 use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
 use datatypes::arrow::compute::{cast, take};
@@ -116,82 +116,141 @@ fn decode_nonnull_float_column(
     }
 }
 
+/// Decodes the blocks of a [NarthexBulkPart], one batch per block.
+pub(crate) struct NarthexBlocks {
+    part: NarthexBulkPart,
+    schema: SchemaRef,
+    next: usize,
+}
+
+impl NarthexBlocks {
+    /// Advances to the next block whose primary key and row count `keep` accepts, without
+    /// decoding the blocks it passes over. Returns false when no block is left.
+    pub(crate) fn seek(
+        &mut self,
+        keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
+    ) -> Result<bool> {
+        while let Some((_, block)) = self.part.0.blocks.get(self.next) {
+            match keep(self.part.key_bytes(block), block.rows as usize) {
+                Ok(true) => return Ok(true),
+                Ok(false) => self.next += 1,
+                Err(e) => {
+                    self.next += 1;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Decodes the block [Self::seek] stopped at and moves past it.
+    pub(crate) fn decode(&mut self) -> Result<RecordBatch> {
+        let (i, block) = &self.part.0.blocks[self.next];
+        self.next += 1;
+        decode_block(
+            &self.part,
+            &self.schema,
+            *i,
+            block,
+            self.part.key_bytes(block),
+        )
+    }
+}
+
 impl NarthexBulkPart {
-    pub(crate) fn read(
-        &self,
-        schema: SchemaRef,
-    ) -> impl Iterator<Item = Result<RecordBatch>> + Send + use<> {
-        let part = self.clone();
-        (0..part.0.blocks.len()).map(move |index| {
-            let (i, block) = &part.0.blocks[index];
-            let key = part.key(block);
-            let rows = block.rows as usize;
-            let columns = schema
-                .fields()
-                .iter()
-                .map(|field| -> Result<ArrayRef> {
-                    let ty = field.data_type();
-                    let name = field.name().as_str();
-                    if name == consts::PRIMARY_KEY_COLUMN_NAME {
-                        let keys = DictionaryArray::<UInt32Type>::new(
-                            UInt32Array::from(vec![0; rows]),
-                            Arc::new(BinaryArray::from_iter_values([&key])),
-                        );
-                        return cast(&keys, ty).context(ComputeArrowSnafu);
-                    }
-                    let (role, id) = match name {
-                        consts::SEQUENCE_COLUMN_NAME => (2, 0),
-                        consts::OP_TYPE_COLUMN_NAME => (3, 0),
-                        _ if matches!(ty, DataType::Timestamp(_, _)) => (1, 0),
-                        _ => (
-                            4,
-                            part.0
-                                .fields
-                                .iter()
-                                .find(|f| f.name == name)
-                                .ok_or_else(|| invalid("unknown bulk samples field"))?
-                                .column_id,
-                        ),
-                    };
-                    let Some(col) = block
-                        .columns
-                        .iter()
-                        .find(|c| c.role == role && (role != 4 || c.id == id))
-                    else {
-                        return Ok(new_null_array(ty, rows));
-                    };
-                    let payload = col.payload;
-                    let bytes = payload.unpack(
-                        &part.0.parts[*i].bytes[payload.offset as usize..payload.end()? as usize],
-                    )?;
-                    match role {
-                        1 => {
-                            let times = codec::decode_numbers(&bytes, payload.encoding, rows)?
-                                .into_iter()
-                                .map(|v| v as i64)
-                                .collect::<Vec<_>>();
-                            cast(&Int64Array::from(times), ty).context(ComputeArrowSnafu)
-                        }
-                        2 => Ok(Arc::new(UInt64Array::from(codec::decode_numbers(
-                            &bytes,
-                            payload.encoding,
-                            rows,
-                        )?))),
-                        3 => Ok(Arc::new(codec::decode_operations(
-                            &bytes,
-                            payload.encoding,
-                            rows,
-                        )?)),
-                        _ if *ty == DataType::Float64 => {
-                            decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
-                        }
-                        _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+    pub(crate) fn blocks(&self, schema: SchemaRef) -> NarthexBlocks {
+        NarthexBlocks {
+            part: self.clone(),
+            schema,
+            next: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
+        let mut blocks = self.blocks(schema);
+        std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
+            Ok(true) => Some(blocks.decode()),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
         })
     }
+}
+
+fn decode_block(
+    part: &NarthexBulkPart,
+    schema: &SchemaRef,
+    i: usize,
+    block: &Block,
+    key: &[u8],
+) -> Result<RecordBatch> {
+    let rows = block.rows as usize;
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| -> Result<ArrayRef> {
+            let ty = field.data_type();
+            let name = field.name().as_str();
+            if name == consts::PRIMARY_KEY_COLUMN_NAME {
+                let keys = DictionaryArray::<UInt32Type>::new(
+                    UInt32Array::from(vec![0; rows]),
+                    Arc::new(BinaryArray::from_iter_values([key])),
+                );
+                if Array::data_type(&keys) == ty {
+                    return Ok(Arc::new(keys));
+                }
+                return cast(&keys, ty).context(ComputeArrowSnafu);
+            }
+            let (role, id) = match name {
+                consts::SEQUENCE_COLUMN_NAME => (2, 0),
+                consts::OP_TYPE_COLUMN_NAME => (3, 0),
+                _ if matches!(ty, DataType::Timestamp(_, _)) => (1, 0),
+                _ => (
+                    4,
+                    part.0
+                        .fields
+                        .iter()
+                        .find(|f| f.name == name)
+                        .ok_or_else(|| invalid("unknown bulk samples field"))?
+                        .column_id,
+                ),
+            };
+            let Some(col) = block
+                .columns
+                .iter()
+                .find(|c| c.role == role && (role != 4 || c.id == id))
+            else {
+                return Ok(new_null_array(ty, rows));
+            };
+            let payload = col.payload;
+            let bytes = payload
+                .unpack(&part.0.parts[i].bytes[payload.offset as usize..payload.end()? as usize])?;
+            match role {
+                1 => {
+                    let times = codec::decode_numbers(&bytes, payload.encoding, rows)?
+                        .into_iter()
+                        .map(|v| v as i64)
+                        .collect::<Vec<_>>();
+                    cast(&Int64Array::from(times), ty).context(ComputeArrowSnafu)
+                }
+                2 => Ok(Arc::new(UInt64Array::from(codec::decode_numbers(
+                    &bytes,
+                    payload.encoding,
+                    rows,
+                )?))),
+                3 => Ok(Arc::new(codec::decode_operations(
+                    &bytes,
+                    payload.encoding,
+                    rows,
+                )?)),
+                _ if *ty == DataType::Float64 => {
+                    decode_float_column(&bytes, payload.encoding, rows, col.nulls, 0..rows)
+                }
+                _ => Ok(Arc::new(histogram::decode(&bytes, ty, rows, col.nulls)?)),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
 }
 
 type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
