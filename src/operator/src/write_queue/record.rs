@@ -12,6 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Retry records and retained request ownership.
+//!
+//! A record holds one original `RegionRequest` allocation together with the
+//! shared charges covering memory reachable from it. They form one ownership
+//! unit: [`Record::retain_request`] moves the unit whole into a
+//! [`RetainedRequest`], and no operation can release the request while a guard
+//! covering it is alive, or release such a guard while the request is
+//! reachable.
+//!
+//! Charges come in two parts. A [`SharedCharge`] bills memory shared with other
+//! records and is released when its last clone drops. The record's exclusive
+//! estimate covers allocations it owns alone. Admission bills that estimate
+//! into a `ChargeGuard` together with a flat per-handle allowance; the guard
+//! moves with the request ownership, so the estimate stays billed until the
+//! last retained handle drops, even after the record itself is gone. The
+//! accounting model for both parts lives in [`write_queue`](crate::write_queue).
+//! The type documentation below states only each type's own responsibility.
+
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -186,10 +204,8 @@ pub(crate) struct PlanMeta {
 ///
 /// The reservation must cover the shared backing allocation, every other
 /// allocation reachable through the shared owner, and the `Arc<ChargeGuard>`
-/// wrapper itself. A `bytes::Bytes::from_owner` payload, for example, keeps
-/// the owner value in a separate box next to the bytes buffer. Cloning the
-/// `Arc` only increments a count; the charge is billed once and released when
-/// the last reference drops.
+/// wrapper itself. Cloning the `Arc` only increments a count; the charge is
+/// released when the last reference drops.
 ///
 /// Every owner that can reach the shared allocation must hold a clone for as
 /// long as it can reach it. An owner outside the queue is invisible to
@@ -236,11 +252,12 @@ pub(crate) enum RecordCharge {
         /// This is one caller-supplied number, not an exact measurement of the
         /// record's objects, and the ledger cannot split it safely. Admission
         /// bills it together with the flat request-handle allowance, and the
-        /// resulting guard moves with the request ownership: the record
-        /// metadata portion therefore stays charged until the last retained
-        /// request handle drops, even after the record itself is gone. That
-        /// conservatively over-charges the metadata rather than risk releasing
-        /// a request-owned charge while the request is still reachable.
+        /// resulting guard follows the request ownership (see the
+        /// [module docs](self)), so the metadata portion stays charged until
+        /// the last retained request handle drops even after the record itself
+        /// is gone. That conservatively over-charges the metadata rather than
+        /// risk releasing a request-owned charge while the request is still
+        /// reachable.
         exclusive_bytes: u64,
         /// Guards for allocations shared with other queue records. Each guard
         /// must come from the admitting ledger; shared memory is billed once
@@ -278,9 +295,9 @@ impl RecordCharge {
 /// The record-side ownership of the original request allocation.
 ///
 /// The allocation and the shared guards covering memory it can reach are one
-/// ownership unit. [`Record::new`] builds both together, and
-/// [`Record::retain_request`] moves both, unsplit, into the returned handle.
-/// No operation can release one while the record still owns the other.
+/// ownership unit (see the [module docs](self)). [`Record::new`] builds both
+/// together, and [`Record::retain_request`] moves both, unsplit, into a
+/// [`RetainedRequest`].
 struct RecordRequest {
     /// Declared before the shared guards so dropping this unit destroys the
     /// request allocation before releasing its charges.
@@ -294,10 +311,9 @@ struct RecordRequest {
 /// After admission this handle is the only way to reach the request: the raw
 /// `Arc<RegionRequest>` is never exposed, so every owner of the request
 /// allocation also owns the charge that covers it. Cloning an
-/// `Arc<RetainedRequest>` shares one accounted allocation. Dropping the last
-/// clone releases, in this order, the request reference, the shared guards
-/// moved with it, and the charge guard that bills the record's exclusive
-/// estimate.
+/// `Arc<RetainedRequest>` shares one accounted allocation; dropping the last
+/// clone releases the request reference, the shared guards moved with it, and
+/// the charge guard that bills the record's exclusive estimate, in that order.
 ///
 /// The handle is not a settlement owner. The admitted-record owner added by
 /// the admission layer is; it must stay alive across the whole replay
@@ -306,17 +322,10 @@ struct RecordRequest {
 /// [`write_queue`](crate::write_queue) module documentation. This layer starts
 /// no replay from a retained request, and callers must not start one either.
 ///
-/// The charge this handle holds is the record's whole exclusive estimate, not
-/// only the retained request allocation: admission creates the guard for the
-/// exclusive bytes plus its flat per-handle allowance, and the guard covers
-/// the request allocation together with the record metadata (peer address,
-/// plan metadata, policy engine string, attribution spans and the `shared`
-/// vector) after the [`Record`] itself has been dropped. The estimate cannot
-/// be split safely, so it stays billed as a whole until the last handle is
-/// gone. An independently allocated copy of the request is not covered by
-/// that charge; the component that copies must estimate the new allocations
-/// itself and, while the copy still references shared backing memory, retain
-/// the matching [`SharedCharge`] as well.
+/// An independently allocated copy of the request is not covered by the charge
+/// this handle holds: the component that copies must estimate the new
+/// allocations itself and, while the copy still references shared backing
+/// memory, retain the matching [`SharedCharge`] as well.
 ///
 /// # Transport contract
 ///
@@ -344,14 +353,12 @@ pub(crate) struct RetainedRequest {
     request: Arc<RegionRequest>,
     /// Every shared guard the record's request ownership carried, moved here
     /// when the request was transferred. Admission cannot distinguish
-    /// request-reachable allocations from record metadata, so all guards
-    /// stay charged while this handle exists, even after the record is
-    /// settled.
+    /// request-reachable allocations from record metadata, so all guards stay
+    /// charged while this handle exists, even after the record is settled.
     _shared: Vec<SharedCharge>,
     /// The admission-created guard that bills the record's whole exclusive
-    /// estimate plus the flat request-handle allowance. It covers the request
-    /// allocation and the record metadata together and is released only when
-    /// the last handle drops, after the record itself may be gone.
+    /// estimate plus the flat request-handle allowance. It is released only
+    /// when the last handle drops, after the record itself may be gone.
     _request_charge: ChargeGuard,
 }
 
@@ -439,10 +446,8 @@ pub(crate) struct Record {
     /// it together with the window.
     deadline: Instant,
     /// The record's whole exclusive-charge estimate; taken by
-    /// [`Record::take_exclusive_estimate`] at settlement. Admission bills this
-    /// estimate together with the flat request-handle allowance, and the
-    /// resulting guard lives on the request ownership. The estimate itself
-    /// never carries shared guards; [`Record::new`] moved those there.
+    /// [`Record::take_exclusive_estimate`] at settlement. It never carries
+    /// shared guards; [`Record::new`] moved those to the request ownership.
     charge: Option<RecordCharge>,
     /// Assigned at admission; `None` before.
     entry_id: Option<EntryId>,
@@ -490,6 +495,13 @@ pub(crate) struct RecordInit {
     /// The retry hint observed during the first round.
     pub(crate) retry_hint: RetryHint,
     /// Row ownership retained for replay acknowledgement.
+    ///
+    /// For a bulk insert, the attribution must cover exactly the rows of the
+    /// request's Arrow IPC payload: the capture layer builds both from the same
+    /// row mask. [`Record::new`] does not decode the payload, so it cannot
+    /// reject a mismatched bulk attribution at construction; the mismatch
+    /// surfaces when the acknowledgement calls
+    /// [`WriteAttribution::record`](crate::write_request::WriteAttribution::record).
     pub(crate) attribution: WriteAttribution,
     /// The original materialized region request. Ownership is transferred to
     /// the record, so the payload charge can follow the one retained request
@@ -590,6 +602,12 @@ impl Record {
     /// [`RecordInitError::DeadlineOverflow`] when `now + retry_budget` is
     /// not representable. No path creates a record; the consumed inputs,
     /// including any shared guards, are dropped.
+    ///
+    /// A tracked bulk insert is not row-count checked here: its rows live in
+    /// the Arrow IPC payload, which this constructor does not decode. The
+    /// caller must pass an attribution that covers the payload's `num_rows`;
+    /// the capture layer builds both from the same row mask, and a mismatch
+    /// is rejected when the acknowledgement cannot match the payload rows.
     pub(crate) fn new(init: RecordInit) -> Result<Self, RecordInitError> {
         let RecordInit {
             region_id,
@@ -623,7 +641,7 @@ impl Record {
         // is rejected first: it could not acknowledge any request.
         if attribution.is_tracked() {
             let actual = attribution
-                .row_count()
+                .try_row_count()
                 .map_err(|_| RecordInitError::AttributionRowCountOverflow)?;
             if matches!(&request.body, Some(Body::Inserts(_) | Body::Deletes(_))) {
                 let expected = write_row_count(&request);
@@ -760,16 +778,13 @@ impl Record {
     /// Transfers the record's request allocation, its shared guards and the
     /// supplied charge into a retained-request handle.
     ///
-    /// After a successful transfer the record holds no part of the request:
-    /// the handle owns the allocation and every guard covering memory it can
-    /// reach, and it cannot be released separately from them. The supplied
-    /// guard is admission's billing of the record's whole exclusive estimate
-    /// plus the flat request-handle allowance; the handle keeps it, so the
-    /// record metadata stays billed even after the record is dropped. The
-    /// record keeps its copy of the estimate for
-    /// [`Self::take_exclusive_estimate`]; that copy is not a guard and releases
-    /// nothing.
+    /// The supplied guard is admission's billing of the record's whole
+    /// exclusive estimate plus the flat request-handle allowance; the handle
+    /// keeps it until the last handle drops. The record keeps its copy of the
+    /// estimate for [`Self::take_exclusive_estimate`]; that copy is not a
+    /// guard and releases nothing.
     ///
+    /// After a successful transfer the record holds no part of the request.
     /// A record transfers its request at most once. A second call returns
     /// [`RetainRequestError::RequestAlreadyRetained`] and leaves the record
     /// unchanged; it never builds a handle without the shared guards. The
@@ -814,13 +829,12 @@ impl Record {
 
     /// Removes the record's exclusive-charge estimate from the record.
     ///
-    /// The returned estimate never carries shared guards; [`Record::new`]
+    /// The returned estimate never carries shared guards: [`Record::new`]
     /// moved those to the request ownership, and they move only with
-    /// [`Self::retain_request`]. Taking the estimate before or after that
-    /// transfer cannot separate a shared allocation from the guard that covers
-    /// it, and it does not change the billing: the guard supplied to
-    /// [`Self::retain_request`] stays with the handle until the last handle
-    /// drops.
+    /// [`Self::retain_request`]. Taking the estimate at any point cannot
+    /// separate a shared allocation from the guard that covers it, and it does
+    /// not change the billing of the guard supplied to
+    /// [`Self::retain_request`].
     pub(crate) fn take_exclusive_estimate(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }
@@ -1294,7 +1308,7 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count().unwrap(), 3);
+        assert_eq!(record.attribution().row_count(), 3);
     }
 
     #[test]
@@ -1341,7 +1355,7 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count().unwrap(), 3);
+        assert_eq!(record.attribution().row_count(), 3);
     }
 
     #[test]
@@ -1388,7 +1402,7 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(!record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count().unwrap(), 0);
+        assert_eq!(record.attribution().row_count(), 0);
     }
 
     #[test]
@@ -1417,7 +1431,7 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count().unwrap(), 5);
+        assert_eq!(record.attribution().row_count(), 5);
     }
 
     #[test]
@@ -1629,7 +1643,7 @@ pub(crate) mod tests {
         assert_eq!(record.replay_policy(), &replay_policy);
         // `WriteAttribution` is not `PartialEq`; its retained row count and the
         // presence of a progress owner distinguish it from the default.
-        assert_eq!(record.attribution().row_count().unwrap(), 4);
+        assert_eq!(record.attribution().row_count(), 4);
         assert!(record.attribution().is_tracked());
         // The record must retain the original progress owner, not a
         // replacement: a successful acknowledgement reaches the object the
