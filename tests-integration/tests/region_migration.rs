@@ -64,7 +64,7 @@ use sea_query::{Alias, Expr, Iden, Order, PostgresQueryBuilder, Query};
 use servers::error::Result as ServerResult;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, ScanRequest};
 use table::metadata::TableId;
 use tests_integration::cluster::migration;
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
@@ -988,7 +988,10 @@ pub async fn test_region_migration_with_live_writes(
                 attempts.push((start, current_time_millis()));
                 match result {
                     Ok(output) => {
-                        assert!(matches!(output.data, OutputData::AffectedRows(1)));
+                        assert!(
+                            matches!(output.data, OutputData::AffectedRows(1)),
+                            "writer {writer}: inserting id {id} did not affect one row"
+                        );
                         if let Some(ready_tx) = ready_tx.take() {
                             ready_tx.send(()).unwrap();
                         }
@@ -1014,14 +1017,18 @@ pub async fn test_region_migration_with_live_writes(
     }
     let mut ready = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some((writer, result)) = readiness.next().await {
-            if result.is_err() {
-                panic!(
-                    "writer {writer} exited before an acknowledged insert: {:?}",
-                    writers.join_next().await
-                );
+        while ready.len() < WRITERS {
+            tokio::select! {
+                Some((writer, result)) = readiness.next() => {
+                    // A closed receiver means the writer exited; the next branch reports it.
+                    if result.is_ok() {
+                        ready.push(writer);
+                    }
+                }
+                Some(exited) = writers.join_next() => {
+                    panic!("a writer exited before every writer was ready: {exited:?}")
+                }
             }
-            ready.push(writer);
         }
     })
     .await
@@ -1103,14 +1110,8 @@ pub async fn test_region_migration_with_live_writes(
         find_region_distribution(&table_metadata_manager, table_id).await,
         RegionDistribution::from([(to_peer_id, from_regions)])
     );
-    // The route table points at the target, so the frontend serves the insert and read
-    // below from it.
-    assert_eq!(
-        cluster.datanode_instances[&to_peer_id]
-            .region_server()
-            .is_region_leader(region_id),
-        Some(true)
-    );
+    let target = cluster.datanode_instances[&to_peer_id].region_server();
+    assert_eq!(target.is_region_leader(region_id), Some(true));
 
     // -1 is outside every writer's sequence, so no earlier attempt can have written it.
     let output = run_sql(
@@ -1122,17 +1123,14 @@ pub async fn test_region_migration_with_live_writes(
     .unwrap();
     assert!(matches!(output.data, OutputData::AffectedRows(1)));
 
-    let OutputData::Stream(stream) = run_sql(
-        &instance,
-        "SELECT row_id FROM live_writes",
-        QueryContext::arc(),
-    )
-    .await
-    .unwrap()
-    .data
-    else {
-        unreachable!();
-    };
+    // Scans the target's engine directly, so the check does not depend on the frontend's
+    // route cache. The frontend insert above must have landed there too.
+    let stream = target
+        .mito_engine()
+        .unwrap()
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
     let mut present = HashSet::new();
     for batch in RecordBatches::try_collect(stream).await.unwrap().take() {
         let ids = batch
