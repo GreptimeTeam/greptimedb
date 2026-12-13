@@ -3481,7 +3481,7 @@ fn final_histogram_answer(
     finished_histogram(op, &accumulator)
 }
 
-/// A fold no add reached still runs the layout check that adding its compensation used to run: a
+/// A fold no add reached runs the layout check of a compensated add on the value it answers: a
 /// single sample of an exponential schema without bucket bounds is refused by `Complete` and by
 /// `Final` alike. Once an add reduced such a sample to a defined schema, both answer.
 #[test]

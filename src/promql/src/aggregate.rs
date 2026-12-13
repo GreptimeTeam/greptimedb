@@ -615,8 +615,8 @@ pub(crate) fn finished_histogram(
     if accumulator.evidence.poisoned {
         return Ok(None);
     }
-    // A fold no add reached skips the compensation add, so it runs that add's layout check on the
-    // value it answers, as `Final` does when it adds the exported identity compensation.
+    // A fold no add reached has no compensation to add, so it runs that add's layout check on the
+    // value it answers.
     if accumulator.compensation.is_none() {
         accumulator.value.check_layout()?;
     }
@@ -1139,8 +1139,9 @@ pub(crate) struct HistogramAccumulator {
     /// The running sum; once an average switched to mean mode, the sum at the switch.
     value: FloatHistogram,
     /// The compensation of the live value, with its bucket layout. `None` until an add produced
-    /// one, as Prometheus leaves `histogramKahanC` nil, so a fold of one sample answers that sample
-    /// bit for bit; also `None` while [`FloatHistogram::kahan_add`] owns it and once poisoned.
+    /// one, as Prometheus leaves `histogramKahanC` nil, so a fold of one sample answers that
+    /// sample's counts and the sign of a zero `sum`; also `None` while
+    /// [`FloatHistogram::kahan_add`] owns it and once poisoned.
     compensation: Option<FloatHistogram>,
     /// The running mean an average switched to once its sum overflowed; `None` while it still sums.
     mean: Option<FloatHistogram>,
@@ -1409,11 +1410,14 @@ impl Group {
                 .saturating_add(accumulator_bytes(accumulator))
                 .saturating_add(backing));
         }
-        // An add can grow the buckets by at most the sample's payload.
+        // An add can grow the buckets by at most the sample's payload. A compensation the add
+        // allocates is charged as already held, in the retained state and in the copy alike.
         let before = accumulator_bytes(accumulator);
+        let pending = accumulator.pending_compensation_bytes();
         budget(
             retained
                 .saturating_add(before)
+                .saturating_add(pending.saturating_mul(2))
                 .saturating_add(sample.heap_bytes()),
         )?;
         if accumulator.uses_custom_buckets() != sample.uses_custom_buckets() {
@@ -1441,6 +1445,15 @@ impl HistogramAccumulator {
             count: 1.0,
             evidence: HistogramEvidence::default(),
         }
+    }
+
+    /// Heap bytes of the compensation the next add allocates, with the live value's layout, for a
+    /// fold that holds none yet; zero once it holds one or is poisoned.
+    pub(crate) fn pending_compensation_bytes(&self) -> usize {
+        if self.compensation.is_some() || self.evidence.poisoned {
+            return 0;
+        }
+        self.mean.as_ref().unwrap_or(&self.value).heap_bytes()
     }
 
     /// Whether the live value (the mean once an average switched) uses custom buckets.
@@ -1530,7 +1543,7 @@ impl HistogramAccumulator {
             AggregateOp::Avg => &self.value,
             op => unreachable!("{op:?} does not fold a histogram payload"),
         };
-        // A fold no add reached exports the additive identity, so `Final` adds nothing either.
+        // A fold no add reached exports the identity, which `from_payload` reads back as none.
         let compensation = self
             .compensation
             .clone()
@@ -1560,7 +1573,9 @@ impl HistogramAccumulator {
         Ok(Self {
             // The pre-switch sum is not exported, so a switched average holds the mean in both.
             value: value.clone(),
-            compensation: Some(compensation),
+            // A fold no add reached exported the identity; it holds no compensation here either,
+            // so `Final` adds nothing to its value, as `Complete` adds nothing.
+            compensation: (!compensation.is_identity_compensation()).then_some(compensation),
             mean: switched.then_some(value),
             count: payload.count,
             evidence: HistogramEvidence {

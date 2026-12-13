@@ -702,9 +702,10 @@ impl FloatHistogram {
         Ok((c, outcome))
     }
 
-    /// The layout of `self` with every count at `-0.0`, the IEEE additive identity: added to any
-    /// histogram of this layout it changes no bit, a `-0.0` included. It stands for a compensation
-    /// no add has produced yet -- Go's `nil` `histogramKahanC` -- where one must be carried.
+    /// The layout of `self` with every count at `-0.0`. A state carries it where a fold no add
+    /// reached has no compensation -- Go's `nil` `histogramKahanC` -- and
+    /// [`Self::is_identity_compensation`] reads it back as none. Adding `-0.0` changes no value, so
+    /// reading any all-`-0.0` compensation as none changes no answer.
     pub(crate) fn identity_compensation(&self) -> Self {
         let mut compensation = self.new_compensation();
         compensation.zero_count = -0.0;
@@ -714,6 +715,20 @@ impl FloatHistogram {
             side.iter_mut().for_each(|(_, count)| *count = -0.0);
         }
         compensation
+    }
+
+    /// Whether every count of `self` is `-0.0`, as [`Self::identity_compensation`] builds it.
+    pub(crate) fn is_identity_compensation(&self) -> bool {
+        let negative_zero = |count: f64| count.to_bits() == (-0.0f64).to_bits();
+        [self.zero_count, self.count, self.sum]
+            .into_iter()
+            .chain(
+                self.positive
+                    .iter()
+                    .chain(&self.negative)
+                    .map(|&(_, count)| count),
+            )
+            .all(negative_zero)
     }
 
     /// The layout check a compensated add runs on its addend: the first bucket of each

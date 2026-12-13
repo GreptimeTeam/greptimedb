@@ -663,11 +663,14 @@ impl FloatMerger {
         }
         let accumulator = histograms.get_mut(&key).expect("checked as occupied above");
         let before = accumulator_bytes(accumulator);
+        // A compensation the merge allocates is charged as already held, as the fold charges it.
+        let pending = accumulator.pending_compensation_bytes();
         let incoming = payload.value.as_arrow().get_array_memory_size()
             + payload.compensation.as_arrow().get_array_memory_size();
         budget(
             self.retained
                 .saturating_add(before)
+                .saturating_add(pending.saturating_mul(2))
                 .saturating_add(incoming),
         )?;
         accumulator.merge_state(self.op, payload)?;

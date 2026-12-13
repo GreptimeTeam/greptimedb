@@ -2588,7 +2588,7 @@ impl DfAccumulator for NativeHistogramAggregateAccumulator {
             };
             // The incoming side carries what its frame could: its answer, its count and its
             // evidence. It has no compensation component -- the residual it exported is already
-            // inside its answer -- so it brings the layout-carrying identity, which changes no bit.
+            // inside its answer -- so it brings the identity, which `from_payload` reads as none.
             let payload = HistogramState {
                 value: histogram_batch(&sample)?,
                 compensation: histogram_batch(&sample.identity_compensation())?,
@@ -5018,8 +5018,8 @@ mod tests {
 
         accumulator.push_histogram(histogram, 1).unwrap();
 
-        // The fold keeps the sample's buckets and a compensation carrying the same layout, so at
-        // least the sample's own heap is counted beyond the accumulator struct that holds it.
+        // The fold keeps the sample's buckets, so at least the sample's own heap is counted beyond
+        // the accumulator struct that holds it.
         assert!(sample.heap_bytes() > 0);
         assert!(accumulator.size() >= empty_size + sample.heap_bytes());
     }

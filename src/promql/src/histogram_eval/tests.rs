@@ -717,7 +717,7 @@ fn assert_aggregates(
                     case.spec
                 ),
             };
-            // `fingerprint` normalises NaN but preserves zero signs on the actual side.
+            // `fingerprint` normalises NaN but preserves zero signs.
             assert_eq!(
                 fingerprint(&got),
                 fingerprint(want),
