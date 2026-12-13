@@ -47,7 +47,7 @@ use common_wal::config::kafka::common::{KafkaConnectionConfig, KafkaTopicConfig}
 use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datatypes::arrow::array::AsArray;
-use datatypes::arrow::datatypes::{Int64Type, TimestampMillisecondType, UInt64Type};
+use datatypes::arrow::datatypes::{Int64Type, UInt64Type};
 use frontend::instance::Instance;
 use futures::future::BoxFuture;
 use meta_srv::error;
@@ -965,31 +965,31 @@ pub async fn test_region_migration_with_live_writes(
     let stop = Arc::new(AtomicBool::new(false));
     // The id each writer is inserting, to name a writer that never finishes.
     let pending = Arc::new((0..WRITERS).map(|_| AtomicI64::new(-1)).collect::<Vec<_>>());
-    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
-    let writers = (0..WRITERS)
+    let mut ready_rxs = Vec::new();
+    let mut writers = (0..WRITERS)
         .map(|writer| {
-            let (instance, stop, pending, ready_tx) = (
-                instance.clone(),
-                stop.clone(),
-                pending.clone(),
-                ready_tx.clone(),
-            );
+            let (instance, stop, pending) = (instance.clone(), stop.clone(), pending.clone());
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            ready_rxs.push(ready_rx);
+            let mut ready_tx = Some(ready_tx);
             tokio::spawn(async move {
-                // Acknowledged ids with the wall-clock span of their insert, in milliseconds.
                 let mut acked = Vec::new();
-                let mut failed = 0;
+                // The wall-clock span of every completed insert, in milliseconds.
+                let mut attempts = Vec::new();
                 let mut id = writer as i64;
                 while !stop.load(Ordering::Relaxed) {
                     pending[writer].store(id, Ordering::Relaxed);
                     let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
                     let start = current_time_millis();
-                    match instance.do_query(&sql, QueryContext::arc()).await.remove(0) {
+                    let result = instance.do_query(&sql, QueryContext::arc()).await.remove(0);
+                    attempts.push((start, current_time_millis()));
+                    match result {
                         Ok(output) => {
                             assert!(matches!(output.data, OutputData::AffectedRows(1)));
-                            if acked.is_empty() {
-                                ready_tx.send(writer).unwrap();
+                            if let Some(ready_tx) = ready_tx.take() {
+                                ready_tx.send(()).unwrap();
                             }
-                            acked.push((id, start, current_time_millis()));
+                            acked.push(id);
                         }
                         Err(err) => {
                             assert!(
@@ -1002,57 +1002,57 @@ pub async fn test_region_migration_with_live_writes(
                                 ) || err.is_retryable(),
                                 "writer {writer}: unexpected error inserting id {id}: {err:?}"
                             );
-                            failed += 1;
                         }
                     }
                     id += WRITERS as i64;
                 }
-                (acked, failed)
+                (acked, attempts)
             })
         })
         .collect::<Vec<_>>();
-    let mut ready = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while ready.len() < WRITERS {
-            ready.push(ready_rx.recv().await.unwrap());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    for (writer, ready_rx) in ready_rxs.into_iter().enumerate() {
+        match tokio::time::timeout_at(deadline, ready_rx).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => panic!(
+                "writer {writer} exited before an acknowledged insert: {:?}",
+                (&mut writers[writer]).await
+            ),
+            Err(_) => panic!("writer {writer} had no insert acknowledged within 30s"),
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("only writers {ready:?} had an insert acknowledged within 30s"));
+    }
 
     let procedure_id =
         trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id).await;
     migration::wait_for_migration(&instance, &procedure_id, Duration::from_secs(30)).await;
-    let OutputData::Stream(stream) = run_sql(
-        &instance,
-        &format!(
-            "SELECT start_time, end_time FROM information_schema.procedure_info WHERE procedure_id = '{procedure_id}'"
-        ),
-        QueryContext::arc(),
-    )
-    .await
-    .unwrap()
-    .data
-    else {
-        unreachable!();
-    };
-    let batches = RecordBatches::try_collect(stream).await.unwrap().take();
-    let batch = batches.iter().find(|batch| batch.num_rows() > 0).unwrap();
-    let time = |name| {
-        batch
-            .column_by_name(name)
-            .unwrap()
-            .as_primitive::<TimestampMillisecondType>()
-            .value(0)
-    };
-    let (procedure_start, procedure_end) = (time("start_time"), time("end_time"));
-
     stop.store(true, Ordering::Relaxed);
+    // The runner publishes Done before it stamps the end time.
+    let (procedure_start, procedure_end) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let procedures = cluster
+                .metasrv
+                .procedure_manager()
+                .list_procedures()
+                .await
+                .unwrap();
+            let procedure = procedures
+                .iter()
+                .find(|procedure| procedure.id.to_string() == procedure_id)
+                .unwrap();
+            if procedure.end_time_ms != 0 {
+                return (procedure.start_time_ms, procedure.end_time_ms);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("procedure {procedure_id} has no end time after 10s"));
+
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut acked = Vec::new();
-    let mut failed = 0;
+    let mut attempts = Vec::new();
     for (writer, handle) in writers.into_iter().enumerate() {
-        let (writer_acked, writer_failed) = tokio::time::timeout_at(deadline, handle)
+        let (writer_acked, writer_attempts) = tokio::time::timeout_at(deadline, handle)
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -1062,26 +1062,23 @@ pub async fn test_region_migration_with_live_writes(
             })
             .unwrap();
         acked.extend(writer_acked);
-        failed += writer_failed;
+        attempts.extend(writer_attempts);
     }
-    // procedure_info and the writers read the same millisecond clock, so an insert counts
-    // as overlapping when its span shares a millisecond with the procedure's execution.
-    let overlapping = acked
+    // The procedure and the writers read the same millisecond clock. Strict comparisons keep
+    // an insert that shares only a boundary millisecond with the procedure from counting.
+    let overlapping = attempts
         .iter()
-        .filter(|(_, start, end)| *start <= procedure_end && *end >= procedure_start)
-        .count();
-    let inside = acked
-        .iter()
-        .filter(|(_, start, end)| *start >= procedure_start && *end <= procedure_end)
+        .filter(|(start, end)| *start < procedure_end && *end > procedure_start)
         .count();
     info!(
-        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; acked inserts overlapping it: {overlapping}, inside it: {inside}; writers got {} acked and {failed} failed inserts",
+        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; inserts overlapping it: {overlapping}; writers got {} acked and {} failed inserts",
         procedure_end - procedure_start,
-        acked.len()
+        acked.len(),
+        attempts.len() - acked.len()
     );
     assert!(
         overlapping > 0,
-        "no acknowledged insert overlapped the migration procedure"
+        "no insert overlapped the migration procedure"
     );
 
     assert_eq!(
@@ -1128,8 +1125,7 @@ pub async fn test_region_migration_with_live_writes(
         present.extend(ids.iter().map(|id| id.expect("row_id is null")));
     }
     let missing = acked
-        .iter()
-        .map(|(id, _, _)| *id)
+        .into_iter()
         .chain([-1])
         .filter(|id| !present.contains(id))
         .collect::<Vec<_>>();
