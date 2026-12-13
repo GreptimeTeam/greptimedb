@@ -24,6 +24,51 @@ pub const TOPIC_LABEL: &str = "topic";
 /// Kafka partition label.
 pub const PARTITION_LABEL: &str = "partition";
 
+/// C100 diagnosis: adds the elapsed time to a counter when dropped.
+pub struct C100Timer(std::time::Instant, Counter);
+
+impl C100Timer {
+    pub fn actor(phase: &str) -> Self {
+        Self(
+            std::time::Instant::now(),
+            METRIC_OBJECT_STORE_WAL_C100_ACTOR_SECONDS.with_label_values(&[phase]),
+        )
+    }
+}
+
+impl Drop for C100Timer {
+    fn drop(&mut self) {
+        self.1.inc_by(self.0.elapsed().as_secs_f64());
+    }
+}
+
+lazy_static! {
+    pub static ref METRIC_OBJECT_STORE_WAL_C100_APPEND_SEND_SECONDS: Histogram = register_histogram!(
+        "greptime_logstore_object_store_wal_c100_append_send_seconds",
+        "C100 diagnosis: time an append waits to enter the actor channel",
+        exponential_buckets(0.0001, 2.0, 18).unwrap(),
+    )
+    .unwrap();
+    pub static ref METRIC_OBJECT_STORE_WAL_C100_DURABLE_ACK_SECONDS: Histogram = register_histogram!(
+        "greptime_logstore_object_store_wal_c100_durable_ack_seconds",
+        "C100 diagnosis: append request to the durable answer, taken when the answer arrives",
+        exponential_buckets(0.002, 2.0, 14).unwrap(),
+    )
+    .unwrap();
+    pub static ref METRIC_OBJECT_STORE_WAL_C100_TICKET_POLL_DELAY_SECONDS: Histogram = register_histogram!(
+        "greptime_logstore_object_store_wal_c100_ticket_poll_delay_seconds",
+        "C100 diagnosis: durable answer to the caller polling the ticket",
+        exponential_buckets(0.0001, 2.0, 18).unwrap(),
+    )
+    .unwrap();
+    pub static ref METRIC_OBJECT_STORE_WAL_C100_ACTOR_SECONDS: CounterVec = register_counter_vec!(
+        "greptime_logstore_object_store_wal_c100_actor_seconds_total",
+        "C100 diagnosis: object store WAL actor busy seconds by select branch",
+        &["phase"],
+    )
+    .unwrap();
+}
+
 lazy_static! {
     /// Counters of bytes of each operation on a logstore.
     pub static ref METRIC_LOGSTORE_OP_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(

@@ -55,6 +55,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         let write_region_ids = write_region_ids(write_requests, bulk_requests);
 
+        let c100_flush_check = crate::metrics::c100_timer(self.id, "flush_check");
         // Check region pressure before writes to match the global write buffer behavior.
         self.maybe_flush_worker();
         let pressure = self.maybe_flush_write_regions(write_region_ids);
@@ -101,8 +102,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
 
+        drop(c100_flush_check);
         // Prepare write context.
         let mut region_ctxs = {
+            let _c100 = crate::metrics::c100_timer(self.id, "prepare");
             let _timer = WRITE_STAGE_ELAPSED
                 .with_label_values(&["prepare_ctx"])
                 .start_timer();
@@ -111,6 +114,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Write to WAL.
         {
+            let _c100 = crate::metrics::c100_timer(self.id, "wal");
             let _timer = WRITE_STAGE_ELAPSED
                 .with_label_values(&["write_wal"])
                 .start_timer();
@@ -120,6 +124,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
         self.listener.on_write_wal_end().await;
+        let _c100 = crate::metrics::c100_timer(self.id, "apply");
         self.fail_writes_after_lease_expiry(&mut region_ctxs);
 
         let (mut put_rows, mut delete_rows) = (0, 0);
