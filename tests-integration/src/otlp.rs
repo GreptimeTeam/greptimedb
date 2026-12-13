@@ -2343,7 +2343,7 @@ WITH(
             )
             .await
             .unwrap();
-            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=6 FROM {METRICS_EXEMPLARS_TABLE} e JOIN defaults_physical m ON e.__table_id=m.__table_id AND e.__tsid=m.__tsid AND e.greptime_timestamp=m.greptime_timestamp"), ctx.clone()).await.unwrap();
+            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=6 FROM {METRICS_EXEMPLARS_TABLE} e JOIN defaults_physical m ON e.__table_id=m.__table_id AND e.greptime_timestamp=m.greptime_timestamp AND (e.le = m.le OR (e.le IS NULL AND m.le IS NULL))"), ctx.clone()).await.unwrap();
             assert_trace_v2_query(
                 instance,
                 &format!("SELECT COUNT(*)=6 FROM {METRICS_EXEMPLARS_TABLE} WHERE empty_tag='' AND host IS NOT NULL"),
@@ -2422,7 +2422,7 @@ WITH(
             )
             .await
             .unwrap();
-            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=2 FROM {METRICS_EXEMPLARS_TABLE} e JOIN greptime_physical_table m ON e.__table_id=m.__table_id AND e.__tsid=m.__tsid AND e.le=m.le AND e.job=m.job AND e.zone=m.zone WHERE e.greptime_metric='latency_bucket'"), ctx).await.unwrap();
+            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=2 FROM {METRICS_EXEMPLARS_TABLE} e JOIN greptime_physical_table m ON e.__table_id=m.__table_id AND e.le=m.le AND e.job=m.job AND e.zone=m.zone WHERE e.greptime_metric='latency_bucket'"), ctx).await.unwrap();
         }
     }
 

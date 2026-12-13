@@ -107,8 +107,7 @@ use tokio_util::sync::CancellationToken;
 use crate::batcher::{ConversionMemoryLimiter, PendingRowsBatcher, PendingRowsPermit};
 use crate::error::{
     CatalogSnafu, ColumnOptionsSnafu, CreatePartitionRulesSnafu, InvalidInsertRequestSnafu,
-    JoinTaskSnafu, RequestInsertsSnafu, Result, TableMetadataManagerSnafu, TableNotFoundSnafu,
-    WriteRejectedSnafu,
+    JoinTaskSnafu, RequestInsertsSnafu, Result, TableNotFoundSnafu, WriteRejectedSnafu,
 };
 use crate::expr_helper;
 use crate::region_req_factory::RegionRequestFactory;
@@ -655,52 +654,18 @@ impl Inserter {
             }
         }
 
-        // A source's `__tsid` comes from the storage of the metric physical table it routes its
-        // writes to, which the route names by id: the `on_physical_table` name a logical table
-        // carries is stale once the physical table is renamed.
-        let referenced = exemplars.sources().iter().cloned().collect::<Vec<_>>();
-        let mut physical_hashes: HashMap<TableId, TsidHash> = HashMap::new();
-        let mut resolved = HashMap::with_capacity(referenced.len());
-        for name in referenced {
-            let info = &tables[&name];
-            let physical_table_id = statement_executor
-                .table_metadata_manager()
-                .table_route_manager()
-                .get_physical_table_id(info.table_id())
-                .await
-                .context(TableMetadataManagerSnafu)?;
-            let tsid_hash = match physical_hashes.get(&physical_table_id) {
-                Some(tsid_hash) => *tsid_hash,
-                None => {
-                    let sst_format = statement_executor
-                        .table_metadata_manager()
-                        .table_info_manager()
-                        .get(physical_table_id)
-                        .await
-                        .context(TableMetadataManagerSnafu)?
-                        .and_then(|physical| {
-                            physical
-                                .table_info
-                                .meta
-                                .options
-                                .extra_options
-                                .get(SST_FORMAT_KEY)
-                                .cloned()
-                        });
-                    let tsid_hash = TsidHash::from_sst_format(sst_format.as_deref());
-                    physical_hashes.insert(physical_table_id, tsid_hash);
-                    tsid_hash
-                }
-            };
-            resolved.insert(
-                name,
-                ExemplarSource {
-                    table_id: info.table_id(),
-                    tsid_hash,
-                },
-            );
-        }
-        Ok(resolved)
+        Ok(exemplars
+            .sources()
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    ExemplarSource {
+                        table_id: tables[name].table_id(),
+                    },
+                )
+            })
+            .collect())
     }
 
     /// Meters the exemplar rows before they are persisted or discarded.
@@ -5501,13 +5466,8 @@ mod tests {
                 },
             ])
             .unwrap();
-            let resolved = HashMap::from_iter([(
-                "cpu".to_string(),
-                ExemplarSource {
-                    table_id: 100,
-                    tsid_hash: TsidHash::Fxhash,
-                },
-            )]);
+            let resolved =
+                HashMap::from_iter([("cpu".to_string(), ExemplarSource { table_id: 100 })]);
             let ex_ctx = Arc::new(QueryContext::with_channel(
                 CATALOG,
                 "target_db",
@@ -8058,13 +8018,7 @@ mod tests {
         let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         ctx.set_batching_enabled(true);
         let ctx = Arc::new(ctx);
-        let resolved = HashMap::from_iter([(
-            "cpu".to_string(),
-            ExemplarSource {
-                table_id: 100,
-                tsid_hash: TsidHash::Fxhash,
-            },
-        )]);
+        let resolved = HashMap::from_iter([("cpu".to_string(), ExemplarSource { table_id: 100 })]);
         let batch = |tag: &str| {
             ExemplarBatch::try_new(vec![Exemplar {
                 metric: "cpu".into(),
@@ -8205,7 +8159,8 @@ mod tests {
     }
 
     /// The route names its physical table by id, so renaming the physical table does not stop
-    /// the source from resolving: a stale `on_physical_table` name is never looked up.
+    /// the source from resolving: neither the stale `on_physical_table` name nor the physical
+    /// table itself is read.
     #[tokio::test]
     async fn test_exemplar_source_resolves_a_renamed_physical_table() {
         let physical = metric_physical_table_ref(
@@ -8221,16 +8176,6 @@ mod tests {
         let (inserter, executor, _ddl, _catalog, kv_backend) =
             make_ddl_test_harness(&[&physical, &logical], false).await;
         register_logical_table_route(&kv_backend, &logical, 70).await;
-        // The source reads the physical table's `sst_format` from the metadata manager.
-        common_meta::key::TableMetadataManager::new(kv_backend.clone())
-            .create_table_metadata(
-                physical.table_info().as_ref().clone(),
-                TableRouteValue::physical(vec![]),
-                std::collections::HashMap::new(),
-            )
-            .await
-            .unwrap();
-
         let resolved = inserter
             .resolve_exemplar_sources(
                 &exemplar_batch_of_metric("cpu"),
@@ -8240,13 +8185,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            resolved["cpu"],
-            ExemplarSource {
-                table_id: 71,
-                tsid_hash: TsidHash::Xxh3,
-            }
-        );
+        assert_eq!(resolved["cpu"], ExemplarSource { table_id: 71 });
     }
 
     #[derive(Default)]

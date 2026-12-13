@@ -59,13 +59,15 @@ pub struct Exemplar {
 }
 
 impl Exemplar {
-    /// Computes the metric-engine series identifier from sorted `series_labels`.
+    /// The hash every exemplar row derives its source series id with.
     ///
-    /// The identity of a series belongs to the storage of the table that owns it, so the
-    /// caller passes the hash of that table's data region - not the one of the exemplar
-    /// table the row is stored in.
-    pub fn tsid(&self, tsid_hash: TsidHash) -> u64 {
-        tsid_hash.tsid_from_sorted_tags(
+    /// It is fixed rather than taken from the source's data region so that building a row
+    /// never reads the source table, and one label set always maps to one id.
+    pub const TSID_HASH: TsidHash = TsidHash::Xxh3;
+
+    /// Computes the metric-engine series identifier from sorted `series_labels`.
+    pub fn tsid(&self) -> u64 {
+        Self::TSID_HASH.tsid_from_sorted_tags(
             self.series_labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
@@ -78,8 +80,6 @@ impl Exemplar {
 pub struct ExemplarSource {
     /// Table id of the logical table, stored in the exemplar row.
     pub table_id: TableId,
-    /// Hash its physical data region derives `__tsid` with.
-    pub tsid_hash: TsidHash,
 }
 
 /// Validated batch of exemplars kept in sparse normalized form through schema reconciliation.
@@ -319,7 +319,7 @@ impl ExemplarBatch {
                         ),
                     })?;
                 let table_id = source.table_id;
-                let tsid = exemplar.tsid(source.tsid_hash);
+                let tsid = exemplar.tsid();
                 let timestamp = Timestamp::new_nanosecond(exemplar.timestamp)
                     .convert_to(target_unit)
                     .with_context(|| InvalidInsertRequestSnafu {

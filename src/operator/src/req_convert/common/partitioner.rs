@@ -2432,8 +2432,6 @@ mod tests {
         use datatypes::json::JsonSettings;
         use datatypes::types::json_type::JsonNativeType;
 
-        use mito_codec::tsid::TsidHash;
-
         use crate::insert::{Exemplar, ExemplarBatch, ExemplarSource};
         use crate::req_convert::insert::{
             exemplars_to_sparse_record_batch, sparse_rows_to_record_batch,
@@ -2761,13 +2759,7 @@ mod tests {
         .unwrap();
         let ex_batch = exemplars_to_sparse_record_batch(
             &exemplars,
-            &ahash::HashMap::from_iter([(
-                "cpu".into(),
-                ExemplarSource {
-                    table_id: 10,
-                    tsid_hash: TsidHash::Fxhash,
-                },
-            )]),
+            &ahash::HashMap::from_iter([("cpu".into(), ExemplarSource { table_id: 10 })]),
             &ex_table,
         )
         .unwrap();

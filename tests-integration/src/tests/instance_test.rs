@@ -4609,7 +4609,7 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
             );
         }
         let output = execute_sql(frontend, &format!(
-            "SELECT count(*) FROM {METRICS_EXEMPLARS_TABLE} e JOIN physical_a m ON e.__table_id = m.__table_id AND e.__tsid = m.__tsid WHERE e.greptime_metric = 'routed_{version}_a'"
+            "SELECT count(*) FROM {METRICS_EXEMPLARS_TABLE} e JOIN physical_a m ON e.__table_id = m.__table_id AND e.job = m.job WHERE e.greptime_metric = 'routed_{version}_a'"
         )).await;
         check_output_stream(
             output.data,
@@ -4946,8 +4946,8 @@ async fn test_exemplar_source_identity_policy() {
         replacement, after,
         "reconciliation must not alter a replacement table"
     );
-    // The captured table is gone, so it has no route left to resolve its series identity from:
-    // the write is refused instead of falling back to the current table of the same name.
+    // The captured table is gone and has no route left, so the write keeps its captured id
+    // instead of falling back to the current table of the same name.
     frontend
         .write_exemplars_with_sources(
             request("metric_source"),
@@ -4955,7 +4955,7 @@ async fn test_exemplar_source_identity_policy() {
             std::slice::from_ref(&source),
         )
         .await
-        .unwrap_err();
+        .unwrap();
     frontend
         .write_exemplars_prepared(request("metric_source"), QueryContext::arc())
         .await
@@ -4989,7 +4989,7 @@ async fn test_exemplar_source_identity_policy() {
         panic!("expected stream")
     };
     let batches = util::collect_batches(stream).await.unwrap();
-    let ids = batches
+    let mut ids = batches
         .iter()
         .flat_map(|batch| {
             batch
@@ -4999,7 +4999,10 @@ async fn test_exemplar_source_identity_policy() {
                 .to_vec()
         })
         .collect::<Vec<_>>();
-    assert_eq!(ids, vec![replacement.table_id()]);
+    let mut expected = vec![source.table_id(), replacement.table_id()];
+    expected.sort_unstable();
+    ids.sort_unstable();
+    assert_eq!(ids, expected);
 }
 
 /// The `(__table_id, __tsid)` the series of `physical` is stored under in its data region.
@@ -5081,18 +5084,21 @@ async fn create_metric_tables(frontend: &Arc<Instance>, physical: &str, sst_form
     .await;
 }
 
-/// An exemplar keeps the series identity of the table that owns the series: an old id for a
-/// flat source and the Narthex id for a Narthex one, in one batch.
+/// Every exemplar stores the fixed XXH3 id of its source labels, whatever format the source's
+/// regions use, and a flat source's own rows keep the id they were written with.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_exemplar_series_identity_per_source_format() {
+async fn test_exemplar_series_identity_uses_the_fixed_hash() {
     use std::collections::BTreeMap;
 
+    use operator::insert::TsidHash;
+    use servers::exemplar::query::Query;
     use servers::exemplar::{Exemplar, ExemplarBatch};
+    use servers::prometheus_handler::PrometheusHandler;
     use servers::query_handler::PromStoreProtocolHandler;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
 
-    let instance = GreptimeDbStandaloneBuilder::new("exemplar_tsid_per_source_format")
+    let instance = GreptimeDbStandaloneBuilder::new("exemplar_tsid_fixed_hash")
         .build()
         .await;
     let frontend = instance.fe_instance();
@@ -5126,7 +5132,7 @@ async fn test_exemplar_series_identity_per_source_format() {
         matches!(output.data, OutputData::AffectedRows(2)),
         "expected two stored exemplars"
     );
-    // The samples of the same series: the exemplar has to keep their identity.
+    // The samples of the same series, written the way an ordinary metric write hashes them.
     for physical in ["phy_flat", "phy_narthex"] {
         execute_sql(
             frontend,
@@ -5137,16 +5143,62 @@ async fn test_exemplar_series_identity_per_source_format() {
     }
     execute_sql(frontend, "ADMIN flush_table('greptime_metrics_exemplars')").await;
 
-    for (metric, physical) in [
-        ("phy_flat_logical", "phy_flat"),
-        ("phy_narthex_logical", "phy_narthex"),
+    let expected = TsidHash::Xxh3.tsid_from_sorted_tags([("host", "host1")].into_iter());
+    for (metric, physical, keeps_identity) in [
+        ("phy_flat_logical", "phy_flat", false),
+        ("phy_narthex_logical", "phy_narthex", true),
     ] {
+        let (table_id, tsid) = exemplar_series_identity(frontend, metric).await;
         assert_eq!(
-            stored_series_identity(frontend, physical).await,
-            exemplar_series_identity(frontend, metric).await,
-            "{metric} must store the identity of its source series"
+            tsid, expected,
+            "{metric} must store the fixed XXH3 series id"
+        );
+        let (stored_table_id, stored_tsid) = stored_series_identity(frontend, physical).await;
+        assert_eq!(
+            table_id, stored_table_id,
+            "{metric} must keep its source table id"
+        );
+        assert_eq!(
+            stored_tsid == tsid,
+            keeps_identity,
+            "{metric}: stored {stored_tsid}, exemplar {tsid}"
         );
     }
+    assert_eq!(
+        stored_series_identity(frontend, "phy_flat").await.1,
+        TsidHash::Fxhash.tsid_from_sorted_tags([("host", "host1")].into_iter()),
+        "a flat metric table keeps the id its samples were written with"
+    );
+
+    let query = Query::parse(
+        "phy_flat_logical + phy_narthex_logical".into(),
+        "0",
+        "0.000001",
+        "public",
+    )
+    .unwrap();
+    let mut read_back = frontend
+        .query_exemplars(query, QueryContext::arc())
+        .await
+        .unwrap();
+    read_back.sort_by(|a, b| a.series_labels["__name__"].cmp(&b.series_labels["__name__"]));
+    let read_back = read_back
+        .iter()
+        .map(|series| {
+            (
+                series.series_labels["__name__"].clone(),
+                series.series_labels[store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME]
+                    .clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        read_back,
+        [
+            ("phy_flat_logical".to_string(), expected.to_string()),
+            ("phy_narthex_logical".to_string(), expected.to_string()),
+        ]
+    );
 }
 
 #[rstest]
@@ -5563,13 +5615,18 @@ async fn test_exemplar_source_tag_reconciliation() {
         exemplar("first", "later", "present"),
     ];
     let requests = ExemplarBatch::try_new(exemplars.clone()).unwrap();
-    // Both sources write through a flat physical table, so they keep the hash every region
-    // written before Narthex stores.
+    // Both sources write through a flat physical table, which must not change the id an
+    // exemplar is stored under.
     let tsids = exemplars
         .iter()
         .map(|exemplar| {
-            exemplar
-                .tsid(operator::insert::TsidHash::Fxhash)
+            operator::insert::TsidHash::Xxh3
+                .tsid_from_sorted_tags(
+                    exemplar
+                        .series_labels
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                )
                 .to_string()
         })
         .collect::<Vec<_>>();

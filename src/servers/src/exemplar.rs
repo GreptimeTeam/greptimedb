@@ -198,20 +198,16 @@ mod tests {
         other.labels.insert("trace_id".into(), "b".into());
         let batch = ExemplarBatch::try_new(vec![exemplar, other]).unwrap();
         assert_eq!(batch.sources().len(), 2);
-        let expected_fx = TsidHash::Fxhash.tsid_from_sorted_tags([("job", "api")].into_iter());
-        let expected_narthex = TsidHash::Xxh3.tsid_from_sorted_tags([("job", "api")].into_iter());
-        assert_ne!(expected_fx, expected_narthex);
+        let expected = TsidHash::Xxh3.tsid_from_sorted_tags([("job", "api")].into_iter());
+        assert_ne!(
+            expected,
+            TsidHash::Fxhash.tsid_from_sorted_tags([("job", "api")].into_iter())
+        );
         let tsids: Vec<u64> = batch
             .exemplars()
             .iter()
-            .map(|exemplar| exemplar.tsid(TsidHash::Fxhash))
+            .map(|exemplar| exemplar.tsid())
             .collect();
-        assert_eq!(tsids, vec![expected_fx, expected_fx]);
-        let tsids: Vec<u64> = batch
-            .exemplars()
-            .iter()
-            .map(|exemplar| exemplar.tsid(TsidHash::Xxh3))
-            .collect();
-        assert_eq!(tsids, vec![expected_narthex, expected_narthex]);
+        assert_eq!(tsids, vec![expected, expected]);
     }
 }

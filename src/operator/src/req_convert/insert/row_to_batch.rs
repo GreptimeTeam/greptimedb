@@ -516,7 +516,7 @@ pub fn exemplars_to_sparse_record_batch(
                     ),
                 })?;
             let table_id = source.table_id;
-            let tsid = exemplar.tsid(source.tsid_hash);
+            let tsid = exemplar.tsid();
             ordered_tags.clear();
             ordered_tags.push((metric_rank, metric_col_id, exemplar.metric.as_bytes()));
             for (name, value) in exemplar.series_labels.iter() {
@@ -1734,10 +1734,7 @@ mod tests {
         use crate::insert::Exemplar;
 
         fn exemplar_source(table_id: store_api::storage::TableId) -> ExemplarSource {
-            ExemplarSource {
-                table_id,
-                tsid_hash: mito_codec::tsid::TsidHash::Fxhash,
-            }
+            ExemplarSource { table_id }
         }
 
         let mut labels_col = ColumnSchema::new(
@@ -1904,10 +1901,7 @@ mod tests {
         use crate::insert::Exemplar;
 
         fn exemplar_source(table_id: store_api::storage::TableId) -> ExemplarSource {
-            ExemplarSource {
-                table_id,
-                tsid_hash: mito_codec::tsid::TsidHash::Fxhash,
-            }
+            ExemplarSource { table_id }
         }
 
         let make_exemplar_table = |settings: JsonSettings| {
