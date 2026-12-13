@@ -423,7 +423,10 @@ ADMIN FLUSH_FLOW('filter_numbers_show');
 |  FLOW_FLUSHED  |
 +-----------------------------------------+
 
-SELECT number FROM out_num_cnt_show;
+-- The flow does not output `ts`, so each evaluation fills it with now() and appends its
+-- rows again. Besides the flush, the scheduled tick at the next whole UTC hour may
+-- evaluate it too, so only the distinct numbers are stable.
+SELECT DISTINCT number FROM out_num_cnt_show ORDER BY number;
 
 +--------+
 | number |
@@ -474,15 +477,13 @@ ADMIN FLUSH_FLOW('filter_numbers_show');
 +-----------------------------------------+
 
 -- sink table shows new 11 since old flow remains
-SELECT number FROM out_num_cnt_show;
+SELECT DISTINCT number FROM out_num_cnt_show ORDER BY number;
 
 +--------+
 | number |
 +--------+
 | 11     |
 | 15     |
-| 15     |
-| 16     |
 | 16     |
 | 18     |
 +--------+
