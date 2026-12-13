@@ -914,8 +914,9 @@ mod tests {
         use api::v1::meta::heartbeat_server::{Heartbeat, HeartbeatServer};
         use api::v1::meta::{
             AskLeaderRequest, AskLeaderResponse, Error as MetaError, HeartbeatResponse,
-            PROTOCOL_VERSION, RegionLease, ResponseHeader,
+            MailboxMessage, PROTOCOL_VERSION, RegionLease, ResponseHeader,
         };
+        use common_meta::instruction::Instruction;
         use futures::FutureExt;
         use futures::stream::{BoxStream, unfold};
         use mito2::test_util::TestEnv;
@@ -927,7 +928,7 @@ mod tests {
         struct ReconnectingHeartbeatServer {
             addr: String,
             connections: Arc<AtomicUsize>,
-            non_lease_sent: mpsc::UnboundedSender<()>,
+            non_lease_handled: mpsc::UnboundedSender<()>,
             release_lease: Arc<Notify>,
         }
 
@@ -967,7 +968,7 @@ mod tests {
             ) -> std::result::Result<Response<Self::HeartbeatStream>, Status> {
                 let mut requests = request.into_inner();
                 let connection = self.connections.fetch_add(1, Ordering::Relaxed);
-                let non_lease_sent = self.non_lease_sent.clone();
+                let non_lease_handled = self.non_lease_handled.clone();
                 let release_lease = self.release_lease.clone();
                 Ok(Response::new(Box::pin(async_stream::try_stream! {
                     requests.message().await?;
@@ -981,7 +982,27 @@ mod tests {
                     yield response(ResponseHeader::success());
                     requests.message().await?;
                     yield response(ResponseHeader::success());
-                    let _ = non_lease_sent.send(());
+                    // The datanode handles the responses of a stream in order, so its reply to
+                    // this instruction means the response before it has been handled.
+                    let marker = MailboxMessage::json_message(
+                        "marker",
+                        "metasrv",
+                        "datanode",
+                        0,
+                        &Instruction::CloseRegions(vec![]),
+                        None,
+                    )
+                    .unwrap();
+                    yield HeartbeatResponse {
+                        mailbox_message: Some(marker),
+                        ..response(ResponseHeader::success())
+                    };
+                    while let Some(request) = requests.message().await? {
+                        if request.mailbox_message.is_some() {
+                            break;
+                        }
+                    }
+                    let _ = non_lease_handled.send(());
                     release_lease.notified().await;
                     yield HeartbeatResponse {
                         region_lease: Some(RegionLease {
@@ -1000,12 +1021,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let connections = Arc::new(AtomicUsize::new(0));
-        let (non_lease_sent, mut non_lease_rx) = mpsc::unbounded_channel();
+        let (non_lease_handled, mut non_lease_rx) = mpsc::unbounded_channel();
         let release_lease = Arc::new(Notify::new());
         let server = ReconnectingHeartbeatServer {
             addr: addr.clone(),
             connections: connections.clone(),
-            non_lease_sent,
+            non_lease_handled,
             release_lease: release_lease.clone(),
         };
         let incoming = unfold(listener, |listener| async move {
@@ -1048,8 +1069,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Give the datanode time to handle the response without a lease.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(notifier.notified().now_or_never().is_none());
 
         release_lease.notify_one();
