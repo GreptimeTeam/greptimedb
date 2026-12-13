@@ -39,7 +39,7 @@ for i in "${!cfgs[@]}"; do
     cfg="${cfgs[$i]}"
     name="$i-$(basename "$cfg" .cfg)"
     expect="" actual=error states=""
-    if [[ -r "$cfg" ]] && cp "$cfg" "$run/$name.cfg"; then
+    if [[ -r "$cfg" ]] && tr -d '\r' <"$cfg" >"$run/$name.cfg"; then
         expect="$(sed -n 's/^\\\* expect: *//p' "$run/$name.cfg")"
         (cd "$run" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 -deadlock \
             -metadir "$run/states/$name" -config "$name.cfg" WritePipeline.tla >"$name.out" 2>&1)
