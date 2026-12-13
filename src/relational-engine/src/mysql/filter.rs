@@ -33,10 +33,7 @@ use crate::mysql::connection::quote_ident;
 ///
 /// A filter that cannot be translated or rendered is skipped; the local filter
 /// still re-applies it. Returns `None` when nothing could be pushed down.
-pub(crate) fn build_where(
-    filters: &[Expr],
-    schema: &Schema,
-) -> (Option<String>, Vec<MySqlValue>) {
+pub(crate) fn build_where(filters: &[Expr], schema: &Schema) -> (Option<String>, Vec<MySqlValue>) {
     let mut clauses = Vec::new();
     let mut params = Vec::new();
 
@@ -161,8 +158,8 @@ fn op_str(op: CmpOp) -> &'static str {
 /// phase 1 (`Date`/`Timestamp`/`Time`/`Json`/collections).
 fn scalar_to_param(literal: &Value, data_type: &ConcreteDataType) -> Option<MySqlValue> {
     use ConcreteDataType::{
-        Binary, Boolean, Decimal128, Float32, Float64, Int16, Int32, Int64, Int8, String, UInt16,
-        UInt32, UInt64, UInt8,
+        Binary, Boolean, Decimal128, Float32, Float64, Int8, Int16, Int32, Int64, String, UInt8,
+        UInt16, UInt32, UInt64,
     };
 
     match data_type {
@@ -258,10 +255,7 @@ mod tests {
             Some(MySqlValue::UInt(42))
         );
         assert_eq!(
-            scalar_to_param(
-                &Value::from("paid"),
-                &ConcreteDataType::string_datatype()
-            ),
+            scalar_to_param(&Value::from("paid"), &ConcreteDataType::string_datatype()),
             Some(MySqlValue::Bytes(b"paid".to_vec()))
         );
         // Type mismatch: an Int64 literal on a String column must not be encoded.
