@@ -28,6 +28,8 @@ vars == <<writeVars, flushVars, roleVars>>
 Ids == 1..MaxId
 Range(s) == {s[i] : i \in DOMAIN s}
 Max(a, b) == IF a > b THEN a ELSE b
+\* Roles of a region the worker removed.
+Gone == {"Closed", "Dropped"}
 
 Init ==
   /\ fifo = <<>> /\ nextId = 1 /\ applied = <<>>
@@ -139,30 +141,31 @@ Downgrade ==
 \* last_entry_id for the reply.
 ReportLastEntryId ==
   /\ reportDue # "none"
-  /\ role' = IF reportDue = "Follower" /\ role # "Closed" THEN "Follower" ELSE role
+  /\ role' = IF reportDue = "Follower" /\ role \notin Gone THEN "Follower" ELSE role
   /\ reported' = lastEntryId /\ reportDue' = "none"
   /\ UNCHANGED <<writeVars, flushVars, workerFenced, applyAfterWorkerLeave, applyAfterAnyLeave,
                  undrainedChange>>
 
-\* A close or drop that succeeds removes the region and ends the epoch.
-Remove(handler) ==
+\* A close or drop that succeeds removes the region and ends the epoch. A closed region's data
+\* stays recoverable; a dropped region's data is deleted on purpose.
+Remove(handler, gone) ==
   /\ WorkerFree /\ Drained(handler)
-  /\ role' = "Closed" /\ workerFenced' = TRUE /\ MarkChange
+  /\ role' = gone /\ workerFenced' = TRUE /\ MarkChange
   /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave>>
 
 \* Worker: close the region, in any role.
-Close == role # "Closed" /\ Remove("Close")
+Close == role \notin Gone /\ Remove("Close", "Closed")
 
 \* Worker: drop the region. Only a writable leader can be marked dropping, and a drop that
 \* arrives while a flush is active is queued behind it instead.
-Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop")
+Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop", "Dropped")
 
 \* Worker: another state change that shares the drain.
 OtherChange ==
   \E h \in OtherHandlers :
     /\ WorkerFree /\ Drained(h)
-    /\ role # "Closed"
+    /\ role \notin Gone
     /\ MarkChange
     /\ UNCHANGED <<writeVars, flushVars, role, workerFenced, reportDue, reported,
                    applyAfterWorkerLeave, applyAfterAnyLeave>>
@@ -203,10 +206,10 @@ FlushRead ==
                  obsoleteUpTo, roleVars>>
 
 \* Worker: the published flush result makes the SST visible, drops the memtable, obsoletes the
-\* WAL. It is delivered after a later demotion, but a closed region is gone.
+\* WAL. It is delivered after a later demotion, but a removed region is gone.
 FlushDone ==
   /\ WorkerFree /\ Drained("FlushResult")
-  /\ role # "Closed"
+  /\ role \notin Gone
   /\ flushMem # -1 /\ flushRead
   /\ sst' = sst \cup flushContent
   /\ obsoleteUpTo' = Max(obsoleteUpTo, IF ObsoleteUpToSnapshot THEN flushSnap ELSE lastEntryId)
@@ -230,9 +233,12 @@ StateChangesDrained == ~undrainedChange
 ReportCoversAcked == reported >= 0 => \A i \in acked : i <= reported
 ApplyOrderIsWalOrder == \A i, j \in 1..Len(applied) : i < j => applied[i] < applied[j]
 AckedIsDurableAndApplied == \A i \in acked : i \in durable /\ i \in Range(applied)
+\* Rows of a region dropped on purpose need not be kept.
 \* Live memtables: the mutable one and the frozen one under flush; older ones are gone.
 AckedVisible ==
+  role = "Dropped" \/
   \A i \in acked : i \in sst \/ applyMem[i] = mem \/ (flushMem # -1 /\ applyMem[i] = flushMem)
-AckedRecoverable == \A i \in acked : i \in sst \/ (i \in durable /\ i > obsoleteUpTo)
+AckedRecoverable ==
+  role = "Dropped" \/ \A i \in acked : i \in sst \/ (i \in durable /\ i > obsoleteUpTo)
 EveryWriteAnswered == \A i \in Ids : [](i < nextId => <>(i \in acked \cup failed))
 =============================================================================

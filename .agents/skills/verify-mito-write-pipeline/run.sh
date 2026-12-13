@@ -40,7 +40,9 @@ for i in "${!cfgs[@]}"; do
     name="$i-$(basename "$cfg" .cfg)"
     expect="" outcome=error prop="" states=""
     if [[ -r "$cfg" ]] && tr -d '\r' <"$cfg" >"$run/$name.cfg"; then
-        expect="$(sed -n 's/^\\\* expect: *//p' "$run/$name.cfg")"
+        # One `\* expect: <token>` line; a missing or repeated one leaves expect empty.
+        expect="$(sed -n 's/^\\\* expect:[[:blank:]]*\([^[:blank:]]\{1,\}\)[[:blank:]]*$/\1/p' "$run/$name.cfg")"
+        [[ $expect == *$'\n'* ]] && expect=""
         (cd "$run" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 -deadlock \
             -metadir "$run/states/$name" -config "$name.cfg" WritePipeline.tla >"$name.out" 2>&1)
         status=$?
