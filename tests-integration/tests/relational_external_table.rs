@@ -129,3 +129,144 @@ async fn test_relational_external_table_bin_collation() {
         .await
         .unwrap();
 }
+
+/// End-to-end filter pushdown: pushable filters are translated into a remote
+/// `WHERE`, non-pushable ones fall back to the local filter, and the local
+/// filter always re-applies — so every query below must return the exact rows
+/// regardless of whether the filter was pushed down (the superset invariant).
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::print_stderr)]
+async fn test_relational_external_table_filter_pushdown() {
+    let source_dsn = match std::env::var("GT_MYSQL_ENDPOINTS") {
+        Ok(dsn) if !dsn.is_empty() => dsn,
+        _ => {
+            eprintln!(
+                "skip test_relational_external_table_filter_pushdown: \
+                 GT_MYSQL_ENDPOINTS is not set"
+            );
+            return;
+        }
+    };
+
+    let remote_table = format!("pushdown_{}", Uuid::new_v4().simple());
+
+    let opts = mysql_async::Opts::from_url(&source_dsn).unwrap();
+    let mut source = mysql_async::Conn::new(opts).await.unwrap();
+    source
+        .query_drop(format!(
+            "CREATE TABLE `{remote_table}` (id INT NOT NULL, name VARCHAR(50), val INT)"
+        ))
+        .await
+        .unwrap();
+    source
+        .query_drop(format!(
+            "INSERT INTO `{remote_table}` VALUES \
+                (1, 'alice', 10), \
+                (2, 'bob', 20), \
+                (3, 'carol', 30)"
+        ))
+        .await
+        .unwrap();
+
+    let (mut guard, server) = setup_mysql_server(
+        StorageType::File,
+        "test_relational_external_table_filter_pushdown",
+    )
+    .await;
+    let addr = server.bind_addr().unwrap();
+    let mut conn = MySqlConnection::connect(&format!("mysql://{addr}/public"))
+        .await
+        .unwrap();
+
+    let ddl = format!(
+        "CREATE EXTERNAL TABLE ext_pushdown ENGINE=relational \
+         WITH (connection='{}', remote_table='{}')",
+        source_dsn, remote_table
+    );
+    sqlx::raw_sql(AssertSqlSafe(ddl))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    async fn ids(conn: &mut MySqlConnection, sql: &'static str) -> Vec<i32> {
+        sqlx::query(sql)
+            .fetch_all(conn)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let id: i32 = row.get(0);
+                id
+            })
+            .collect()
+    }
+
+    // Pushable: `id = 2`, `id >= 2`, `id IN (1, 3)`, and `name = 'bob'` all
+    // become a remote WHERE and must still return exact rows.
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE id = 2 ORDER BY id"
+        )
+        .await,
+        vec![2]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE id >= 2 ORDER BY id"
+        )
+        .await,
+        vec![2, 3]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE id IN (1, 3) ORDER BY id"
+        )
+        .await,
+        vec![1, 3]
+    );
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE name = 'bob' ORDER BY id"
+        )
+        .await,
+        vec![2]
+    );
+
+    // Non-pushable (`name <> ...` is rejected for string columns, `= NULL` for
+    // three-valued logic): they stay local and must still be exact.
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE name <> 'bob' ORDER BY id"
+        )
+        .await,
+        vec![1, 3]
+    );
+    assert!(
+        ids(&mut conn, "SELECT id FROM ext_pushdown WHERE id = NULL")
+            .await
+            .is_empty()
+    );
+
+    // Mixed: `id >= 2` is pushed, `name <> 'carol'` stays local.
+    assert_eq!(
+        ids(
+            &mut conn,
+            "SELECT id FROM ext_pushdown WHERE id >= 2 AND name <> 'carol' ORDER BY id"
+        )
+        .await,
+        vec![2]
+    );
+
+    let _ = server.shutdown().await;
+    guard.remove_all().await;
+
+    source
+        .query_drop(format!("DROP TABLE `{remote_table}`"))
+        .await
+        .unwrap();
+}
