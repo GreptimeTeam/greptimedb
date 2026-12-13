@@ -64,6 +64,7 @@ use sea_query::{Alias, Expr, Iden, Order, PostgresQueryBuilder, Query};
 use servers::error::Result as ServerResult;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
+use store_api::region_engine::{RegionEngine, RegionRole};
 use store_api::storage::{RegionId, ScanRequest};
 use table::metadata::TableId;
 use tests_integration::cluster::migration;
@@ -972,7 +973,6 @@ pub async fn test_region_migration_with_live_writes(
         let (instance, stop, ready_tx) = (instance.clone(), stop.clone(), ready_tx.clone());
         writers.spawn(async move {
             let mut acked = Vec::new();
-            // The wall-clock span of every completed insert, in milliseconds.
             let mut attempts = Vec::new();
             let mut id = writer as i64;
             while !stop.load(Ordering::Relaxed) {
@@ -1091,8 +1091,11 @@ pub async fn test_region_migration_with_live_writes(
         find_region_distribution(&table_metadata_manager, table_id).await,
         RegionDistribution::from([(to_peer_id, from_regions)])
     );
-    let target = cluster.datanode_instances[&to_peer_id].region_server();
-    assert_eq!(target.is_region_leader(region_id), Some(true));
+    let target = cluster.datanode_instances[&to_peer_id]
+        .region_server()
+        .mito_engine()
+        .unwrap();
+    assert_eq!(target.role(region_id), Some(RegionRole::Leader));
 
     // -1 is outside every writer's sequence, so no earlier attempt can have written it.
     let output = run_sql(
@@ -1108,8 +1111,6 @@ pub async fn test_region_migration_with_live_writes(
     // Scans the target's engine directly, so the check does not depend on the frontend's
     // route cache. The frontend insert above must have landed there too.
     let mut stream = target
-        .mito_engine()
-        .unwrap()
         .scan_to_stream(region_id, ScanRequest::default())
         .await
         .unwrap();
