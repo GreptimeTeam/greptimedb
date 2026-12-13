@@ -913,6 +913,28 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("No local NVMe instance store", done.stderr)
 
+    def test_only_a_run_on_ec2_formats_the_instance_store(self):
+        disk = "/dev/nvme1n1"
+        formatted = [f"umount {disk}", f"mkfs.ext4 -q -F {disk}", f"mount -o noatime {disk} {{wal}}"]
+        for smoke, expected in (("true", []), ("false", formatted)):
+            with tempfile.TemporaryDirectory() as directory:
+                wal = f"{directory}/wal"
+                bins = {"lsblk": f"""echo "$*" >> "$RESULTS/lsblk.log"
+printf '%s\\n' '/dev/nvme0n1 Amazon Elastic Block Store' '{disk} Amazon EC2 NVMe Instance Storage'""",
+                        "findmnt": "echo '/dev/root ext4'",
+                        "sudo": 'shift; echo "$*" >> "$RESULTS/sudo.log"'}
+                for name, body in bins.items():
+                    (Path(directory) / name).write_text(f"#!/usr/bin/env bash\n{body}\n")
+                    (Path(directory) / name).chmod(0o755)
+                env = os.environ | {"PATH": f"{directory}:{os.environ['PATH']}", "SMOKE": smoke, "RESULTS": directory}
+                done = subprocess.run(["bash", str(SCRIPTS / "oswal-s3-bench-run.sh"), "wal-disk", wal],
+                                      env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                ran = (Path(directory) / "sudo.log").read_text().splitlines()
+                self.assertEqual([c for c in ran if not c.startswith(("mkdir ", "chown "))],
+                                 [c.format(wal=wal) for c in expected])
+                self.assertEqual((Path(directory) / "lsblk.log").exists(), smoke == "false")
+
     def test_a_failed_scrape_fails_a_successful_load(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
