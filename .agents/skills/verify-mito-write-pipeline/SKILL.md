@@ -23,7 +23,7 @@ bash .agents/skills/verify-mito-write-pipeline/run.sh path/X.cfg # one config
 Needs Java 11 or later and `curl`. The script downloads `tla2tools.jar` v1.7.4 into
 `${XDG_CACHE_HOME:-~/.cache}/greptimedb/tla/`, checks its sha256, runs TLC on each `*.cfg`, and
 compares the result with the cfg's `\* expect:` line (`pass`, or the property that must fail).
-It ends with one `PASS` or `FAIL` line. With the jar cached, the 14 configs took about 20 seconds
+It ends with one `PASS` or `FAIL` line. With the jar cached, the 14 configs took about 25 seconds
 in total on an Apple silicon laptop with Java 21; a cold cache adds the download. A TLC error, or a config whose
 expectation is missing or does not match, makes the run fail. TLC runs with one worker, so an
 invariant counterexample is a shortest one; a liveness counterexample need not be. Each run keeps
