@@ -207,6 +207,7 @@ pub(crate) type SharedCharge = Arc<ChargeGuard>;
 /// describes the accounting model and the over- and under-reporting boundaries
 /// of this estimate.
 #[derive(Debug)]
+#[must_use = "dropping this estimate releases its shared charges and discards the exclusive-byte valuation"]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
@@ -405,6 +406,7 @@ impl RetainedRequest {
 /// covering memory it can reach form one ownership unit ([`RecordRequest`]).
 /// [`Record::retain_request`] moves that unit, whole, into a
 /// [`RetainedRequest`]; after that the record holds no part of the request.
+#[must_use = "dropping this record releases the request ownership and charge estimate it carries"]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "write-queue consumer lands in a later PR")
@@ -535,6 +537,9 @@ pub(crate) enum RecordInitError {
     NotSingleRegionRequest,
     /// The request targets a different region than [`RecordInit::region_id`].
     RegionMismatch,
+    /// A tracked attribution's row counts do not fit in `usize`, so the record
+    /// cannot acknowledge or repartition it.
+    AttributionRowCountOverflow,
     /// A tracked insert or delete request carries a different number of rows
     /// than [`RecordInit::attribution`] covers.
     ///
@@ -578,9 +583,11 @@ impl Record {
     /// [`RecordInitError::UnsupportedRequest`],
     /// [`RecordInitError::NotSingleRegionRequest`] or
     /// [`RecordInitError::RegionMismatch`] when the request does not belong to
-    /// the record, [`RecordInitError::AttributionRowCountMismatch`] when a
-    /// tracked insert or delete attribution does not cover the request's rows,
-    /// and [`RecordInitError::DeadlineOverflow`] when `now + retry_budget` is
+    /// the record, [`RecordInitError::AttributionRowCountOverflow`] when a
+    /// tracked attribution's row counts do not fit in `usize`,
+    /// [`RecordInitError::AttributionRowCountMismatch`] when a tracked insert
+    /// or delete attribution does not cover the request's rows, and
+    /// [`RecordInitError::DeadlineOverflow`] when `now + retry_budget` is
     /// not representable. No path creates a record; the consumed inputs,
     /// including any shared guards, are dropped.
     pub(crate) fn new(init: RecordInit) -> Result<Self, RecordInitError> {
@@ -612,14 +619,17 @@ impl Record {
         // row count, so the attribution must cover exactly the request's rows.
         // Bulk inserts count rows in their Arrow payload, which
         // `write_row_count` does not read, and untracked requests have no
-        // owner to acknowledge.
-        if attribution.is_tracked()
-            && matches!(&request.body, Some(Body::Inserts(_) | Body::Deletes(_)))
-        {
-            let expected = write_row_count(&request);
-            let actual = attribution.row_count();
-            if actual != expected {
-                return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
+        // owner to acknowledge. A tracked attribution whose own spans overflow
+        // is rejected first: it could not acknowledge any request.
+        if attribution.is_tracked() {
+            let actual = attribution
+                .row_count()
+                .map_err(|_| RecordInitError::AttributionRowCountOverflow)?;
+            if matches!(&request.body, Some(Body::Inserts(_) | Body::Deletes(_))) {
+                let expected = write_row_count(&request);
+                if actual != expected {
+                    return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
+                }
             }
         }
         let deadline = Instant::now()
@@ -1284,7 +1294,7 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count(), 3);
+        assert_eq!(record.attribution().row_count().unwrap(), 3);
     }
 
     #[test]
@@ -1331,7 +1341,7 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count(), 3);
+        assert_eq!(record.attribution().row_count().unwrap(), 3);
     }
 
     #[test]
@@ -1378,7 +1388,7 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(!record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count(), 0);
+        assert_eq!(record.attribution().row_count().unwrap(), 0);
     }
 
     #[test]
@@ -1407,7 +1417,43 @@ pub(crate) mod tests {
         let record = Record::new(init).unwrap();
 
         assert!(record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count(), 5);
+        assert_eq!(record.attribution().row_count().unwrap(), 5);
+    }
+
+    #[test]
+    fn test_record_new_rejects_overflowing_tracked_attribution() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        let mut attribution = tracked_attribution(usize::MAX);
+        attribution.extend(tracked_attribution(1));
+        init.attribution = attribution;
+
+        // The attribution's spans overflow `usize`, so no request could be
+        // acknowledged from it and it must not enter a record.
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountOverflow
+        );
+    }
+
+    #[test]
+    fn test_record_new_rejects_overflowing_tracked_bulk_attribution() {
+        // Bulk inserts skip the row-count comparison, but their attribution is
+        // acknowledged the same way, so an overflowing span vector is still
+        // unusable.
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let payload = Bytes::from_static(b"payload");
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = bulk_insert_request(region_id, &payload);
+        let mut attribution = tracked_attribution(usize::MAX);
+        attribution.extend(tracked_attribution(1));
+        init.attribution = attribution;
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountOverflow
+        );
     }
 
     #[test]
@@ -1583,7 +1629,7 @@ pub(crate) mod tests {
         assert_eq!(record.replay_policy(), &replay_policy);
         // `WriteAttribution` is not `PartialEq`; its retained row count and the
         // presence of a progress owner distinguish it from the default.
-        assert_eq!(record.attribution().row_count(), 4);
+        assert_eq!(record.attribution().row_count().unwrap(), 4);
         assert!(record.attribution().is_tracked());
         // The record must retain the original progress owner, not a
         // replacement: a successful acknowledgement reaches the object the
