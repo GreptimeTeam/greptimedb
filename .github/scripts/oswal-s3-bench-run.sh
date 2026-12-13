@@ -72,10 +72,14 @@ pull_images() {
 
 wal_disk() {
     : "${RESULTS:?}"
-    local root=$1 device
-    device=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
-    # Only a smoke run may keep the Raft Engine WAL on the root volume.
-    [[ -n "$device" || "${SMOKE:-}" == true ]] || { echo 'No local NVMe instance store; choose an instance type with one' >&2; return 1; }
+    local root=$1 device=
+    lsblk -po NAME,MODEL,MOUNTPOINT >&2 || true
+    # A smoke runner's instance store is its own temp disk, already in use, so a smoke run keeps the
+    # Raft Engine WAL on the filesystem that holds $root. Any other run formats the instance store.
+    if [[ "${SMOKE:-}" != true ]]; then
+        device=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
+        [[ -n "$device" ]] || { echo 'No local NVMe instance store; choose an instance type with one' >&2; return 1; }
+    fi
     sudo -n mkdir -p "$root"
     if [[ -n "$device" ]]; then
         sudo -n umount "$device" 2>/dev/null || true

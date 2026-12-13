@@ -913,6 +913,22 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("No local NVMe instance store", done.stderr)
 
+    def test_only_a_run_on_ec2_formats_the_instance_store(self):
+        for smoke, formatted in (("true", []), ("false", ["umount", "mkfs.ext4", "mount"])):
+            with tempfile.TemporaryDirectory() as directory:
+                bins = {"lsblk": "echo '/dev/nvme1n1 Microsoft NVMe Direct Disk v2 Instance Storage'",
+                        "findmnt": "echo '/dev/root ext4'",
+                        "sudo": 'echo "$2" >> "$RESULTS/sudo.log"; case $2 in mkdir|chown) "${@:2}" ;; esac'}
+                for name, body in bins.items():
+                    (Path(directory) / name).write_text(f"#!/usr/bin/env bash\n{body}\n")
+                    (Path(directory) / name).chmod(0o755)
+                env = os.environ | {"PATH": f"{directory}:{os.environ['PATH']}", "SMOKE": smoke, "RESULTS": directory}
+                done = subprocess.run(["bash", str(SCRIPTS / "oswal-s3-bench-run.sh"), "wal-disk", f"{directory}/wal"],
+                                      env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                ran = (Path(directory) / "sudo.log").read_text().split()
+                self.assertEqual([command for command in ran if command not in ("mkdir", "chown")], formatted)
+
     def test_a_failed_scrape_fails_a_successful_load(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
