@@ -660,6 +660,13 @@ lazy_static! {
         "greptime_mito_write_stall_total",
         "Total number of stalled write requests"
     ).unwrap();
+    /// C100 diagnosis: region worker loop seconds by phase.
+    pub static ref C100_WORKER_SECONDS: CounterVec = register_counter_vec!(
+        "greptime_mito_c100_worker_seconds_total",
+        "C100 diagnosis: region worker loop seconds by phase",
+        &[WORKER_LABEL, "phase"],
+    )
+    .unwrap();
     /// Time waiting for requests to be handled by the region worker.
     pub static ref REQUEST_WAIT_TIME: HistogramVec = register_histogram_vec!(
             "greptime_mito_request_wait_time",
@@ -1107,4 +1114,27 @@ mod tests {
             );
         }
     }
+}
+
+/// C100 diagnosis: adds the elapsed time to a worker phase counter when dropped.
+pub(crate) struct C100Timer(Instant, Counter);
+
+impl Drop for C100Timer {
+    fn drop(&mut self) {
+        self.1.inc_by(self.0.elapsed().as_secs_f64());
+    }
+}
+
+/// C100 diagnosis: starts timing `phase` of `worker`.
+pub(crate) fn c100_timer(worker: u32, phase: &str) -> C100Timer {
+    C100Timer(Instant::now(), c100_counter(worker, phase))
+}
+
+/// C100 diagnosis: adds the time since `since` to `phase` of `worker`.
+pub(crate) fn c100_since(worker: u32, phase: &str, since: Instant) {
+    c100_counter(worker, phase).inc_by(since.elapsed().as_secs_f64());
+}
+
+fn c100_counter(worker: u32, phase: &str) -> Counter {
+    C100_WORKER_SECONDS.with_label_values(&[&worker.to_string(), phase])
 }

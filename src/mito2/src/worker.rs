@@ -1421,8 +1421,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let sleep = tokio::time::sleep(max_wait_time);
             tokio::pin!(sleep);
 
+            let c100_select_start = std::time::Instant::now();
+            let mut _c100_busy = None;
             tokio::select! {
                 request_opt = self.receiver.recv() => {
+                    crate::metrics::c100_since(self.id, "idle", c100_select_start);
+                    _c100_busy = Some(crate::metrics::c100_timer(self.id, "requests"));
                     match request_opt {
                         Some(request_with_time) => {
                             // Observe the wait time
@@ -1446,6 +1450,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                 }
                 recv_res = self.flush_receiver.changed() => {
+                    crate::metrics::c100_since(self.id, "idle", c100_select_start);
+                    let _c100 = crate::metrics::c100_timer(self.id, "flush_notify");
                     if recv_res.is_err() {
                         // The channel is disconnected.
                         break;
@@ -1461,6 +1467,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                 }
                 result = self.wal_flush_receiver.changed() => {
+                    crate::metrics::c100_since(self.id, "idle", c100_select_start);
+                    let _c100 = crate::metrics::c100_timer(self.id, "wal_pressure");
                     if result.is_err() {
                         break;
                     }
@@ -1486,10 +1494,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     continue;
                 }
                 result = handle_write::wait_front_write(&mut self.inflight_writes) => {
+                    crate::metrics::c100_since(self.id, "idle", c100_select_start);
+                    let _c100 = crate::metrics::c100_timer(self.id, "complete");
                     self.apply_front_write(result).await;
                     continue;
                 }
                 _ = &mut sleep => {
+                    crate::metrics::c100_since(self.id, "idle", c100_select_start);
                     // Timeout. Checks periodical tasks.
                     self.drain_writes_for_periodical_tasks().await;
                     self.handle_periodical_tasks();
@@ -1539,6 +1550,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     + bulk_insert_req_num,
             );
 
+            let c100_handle = crate::metrics::c100_timer(self.id, "handle_requests");
             self.handle_requests(
                 &mut write_req_buffer,
                 &mut ddl_req_buffer,
@@ -1546,6 +1558,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 &mut bulk_req_buffer,
             )
             .await;
+            drop(c100_handle);
             if !self.deferred_lease_work.is_empty() {
                 self.drain_writes().await;
             }

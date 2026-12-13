@@ -1054,8 +1054,25 @@ impl LogStore for ObjectStoreLogStore {
             .await
             .ok()
             .context(ObjectStoreWalStoppedSnafu)?;
+        crate::metrics::METRIC_OBJECT_STORE_WAL_C100_APPEND_SEND_SECONDS
+            .observe(requested_at.elapsed().as_secs_f64());
+        // C100 diagnosis: take the durable answer when it arrives, not when the caller polls.
+        let (forward_tx, forward_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let response = response_rx.await;
+            let answered_at = Instant::now();
+            if matches!(response, Ok(Ok(_))) {
+                crate::metrics::METRIC_OBJECT_STORE_WAL_C100_DURABLE_ACK_SECONDS
+                    .observe(answered_at.duration_since(requested_at).as_secs_f64());
+            }
+            let _ = forward_tx.send((response, answered_at));
+        });
         Ok(Box::pin(async move {
-            let response = response_rx.await.ok().context(ObjectStoreWalStoppedSnafu)?;
+            let (response, answered_at) =
+                forward_rx.await.ok().context(ObjectStoreWalStoppedSnafu)?;
+            crate::metrics::METRIC_OBJECT_STORE_WAL_C100_TICKET_POLL_DELAY_SECONDS
+                .observe(answered_at.elapsed().as_secs_f64());
+            let response = response.ok().context(ObjectStoreWalStoppedSnafu)?;
             if response.is_ok() {
                 METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
                     .observe(requested_at.elapsed().as_secs_f64());
@@ -1082,10 +1099,14 @@ impl LogStore for ObjectStoreLogStore {
             .await
             .ok()
             .context(ObjectStoreWalStoppedSnafu)?;
+        crate::metrics::METRIC_OBJECT_STORE_WAL_C100_APPEND_SEND_SECONDS
+            .observe(requested_at.elapsed().as_secs_f64());
         let response = response_rx.await.ok().context(ObjectStoreWalStoppedSnafu)?;
         // Only an acknowledgement is timed; an append that failed never got one.
         if self.ack_mode == AckMode::Durable && response.is_ok() {
             METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
+                .observe(requested_at.elapsed().as_secs_f64());
+            crate::metrics::METRIC_OBJECT_STORE_WAL_C100_DURABLE_ACK_SECONDS
                 .observe(requested_at.elapsed().as_secs_f64());
         }
         response
@@ -1852,6 +1873,7 @@ impl Actor {
                             info!("Object store WAL I/O permission available; {} sealed batches retained", self.sealed.len());
                         }
                         if !self.is_stopped() {
+                            let _c100 = crate::metrics::C100Timer::actor("tick_seal");
                             self.flush_open_batch();
                         }
                         if std::mem::take(&mut self.io_blocked) {
@@ -1861,6 +1883,7 @@ impl Actor {
                     }
                 }
                 Some((object_seq, result)) = self.creates.next(), if !self.creates.is_empty() => {
+                    let _c100 = crate::metrics::C100Timer::actor("create_done");
                     self.on_create_completed(object_seq, result);
                 }
                 Some((object_seq, result)) = self.deletes.next(), if !self.deletes.is_empty() => {
@@ -1870,6 +1893,7 @@ impl Actor {
                     self.probe();
                 }
                 Some((entries, response)) = self.append_rx.recv(), if self.stalled.is_none() => {
+                    let _c100 = crate::metrics::C100Timer::actor("append");
                     self.handle_append(entries, response);
                 }
                 command = self.command_rx.recv() => match command {

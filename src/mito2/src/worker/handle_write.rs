@@ -57,6 +57,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         let write_region_ids = write_region_ids(write_requests, bulk_requests);
 
+        let c100_flush_check = crate::metrics::c100_timer(self.id, "flush_check");
         // Check region pressure before writes to match the global write buffer behavior.
         self.maybe_flush_worker();
         let pressure = self.maybe_flush_write_regions(write_region_ids);
@@ -103,8 +104,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
 
+        drop(c100_flush_check);
         // Prepare write context.
         let mut region_ctxs = {
+            let _c100 = crate::metrics::c100_timer(self.id, "prepare");
             let _timer = WRITE_STAGE_ELAPSED
                 .with_label_values(&["prepare_ctx"])
                 .start_timer();
@@ -114,7 +117,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Submit to the WAL. The memtables are written once the append completes, in
         // submission order.
         let started = Instant::now();
-        let Some(ticket) = submit_wal(&self.wal, &mut region_ctxs).await else {
+        let c100_submit = crate::metrics::c100_timer(self.id, "submit");
+        let submitted = submit_wal(&self.wal, &mut region_ctxs).await;
+        drop(c100_submit);
+        let Some(ticket) = submitted else {
             // Failed to submit to the WAL, all waiters are notified with the error.
             return;
         };
@@ -151,7 +157,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         while let Some(mut write) = self.inflight_writes.pop_front() {
             let result = match write.ticket.take() {
                 None => None,
-                Some(ticket) => Some(ticket.await),
+                Some(ticket) => {
+                    let _c100 = crate::metrics::c100_timer(self.id, "drain_wait");
+                    Some(ticket.await)
+                }
             };
             self.apply_write(write.region_ctxs, write.started, result)
                 .await;
@@ -176,6 +185,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         started: Instant,
         result: Option<Result<AppendBatchResponse>>,
     ) {
+        let _c100 = crate::metrics::c100_timer(self.id, "apply");
         if let Some(result) = result {
             WRITE_STAGE_ELAPSED
                 .with_label_values(&["write_wal"])
