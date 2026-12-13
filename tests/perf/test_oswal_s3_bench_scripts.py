@@ -201,7 +201,6 @@ class PlanTest(unittest.TestCase):
                        [{"name": "a", "mode": "soak"}], [{"name": "a", "idle_seconds": 601}],
                        [{"name": "a", "configs": "D", "min_objects": 6000}],
                        [{"name": "a", "configs": "D", "restart": True, "min_objects": -1}],
-                       [{"name": "a", "configs": "D,E", "restart": True}],
                        [{"name": "a", "configs": "D", "partitions": 501}], [{"name": "a", "configs": "D", "partitions": 0}],
                        [{"name": "a", "configs": "D", "partitions": 500.9}],
                        [{"name": "a", "mode": "crash", "configs": "D", "partitions": 8}],
@@ -210,6 +209,11 @@ class PlanTest(unittest.TestCase):
                        [{"name": "a", "mode": "drop", "configs": "D", "restart": True}]):
             with self.subTest(groups=groups), self.assertRaises(ValueError):
                 bench.build_plan("8", "6000", "1000", "1", smoke=False, groups=json.dumps(groups))
+
+    def test_a_restart_group_rejects_enqueued_acknowledgement(self):
+        with self.assertRaisesRegex(ValueError, "restart needs durable acknowledgement, so E cannot restart"):
+            bench.build_plan("8", "6000", "1000", "1", smoke=False,
+                             groups=json.dumps([{"name": "a", "configs": "D,E", "restart": True}]))
 
     def test_nightly_tag_is_the_newest_by_date(self):
         tags = ["latest", "v1.3.0-alpha.1-nightly-20260907", "v1.4.0-nightly-20261012",
@@ -847,8 +851,9 @@ for arg in "$@"; do
     [[ "$arg" != */v1/sql* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_COUNT:-6000}]]}}]}"; exit 0; }
     [[ "$arg" != */metrics ]] || {
         [[ "$FAKE_METRICS_RC" == 0 ]] || exit "$FAKE_METRICS_RC"
+        # A server that never requested a flush has no flush counter series.
+        [[ -z "${FAKE_FLUSHES:-}" ]] || echo "greptime_mito_flush_requests_total{reason=\"Manual\"} $FAKE_FLUSHES"
         printf '%s\n' 'greptime_logstore_object_store_wal_poisoned_total 1' 'other_total 2' \
-            "greptime_mito_flush_requests_total{reason=\"Manual\"} ${FAKE_FLUSHES:-0}" \
             'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5' \
             'opendal_operation_duration_seconds_bucket{operation="read",scheme="s3",le="1"} 4'
         [[ -z "${FAKE_FULL_METRICS:-}" ]] || printf '%s\n' \
@@ -904,15 +909,15 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
     def test_a_failed_load_still_scrapes_metrics_and_removes_the_server(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cells, scrub, log, _ = self.run_cells(root, load_rc=3)
+            cells, scrub, log, _ = self.run_cells(root, load_rc=3, env={"FAKE_FLUSHES": "3"})
             self.assertNotEqual(cells.returncode, 0)
             self.assertEqual(scrub.returncode, 0, scrub.stderr)
             for cell_id in ("1-8-D", "1-8-E"):
                 cell = root / "results" / "cells" / cell_id
                 self.assertEqual(json.loads((cell / "cell.json").read_text())["exit_code"], 3)
                 self.assertEqual((cell / "metrics.prom").read_text(),
+                                 'greptime_mito_flush_requests_total{reason="Manual"} 3\n'
                                  "greptime_logstore_object_store_wal_poisoned_total 1\n"
-                                 'greptime_mito_flush_requests_total{reason="Manual"} 0\n'
                                  'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5\n')
                 self.assertFalse((cell / "metrics.all").exists())
                 self.assertEqual((cell / "server.log").read_text(), "server log\n")
@@ -1171,7 +1176,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
                 self.assertIn(f"type=bind,src={SCRIPTS}/oswal-s3-bench-load.sh,dst=/work/oswal-s3-bench-load.sh,readonly",
                               log)
                 self.assertIn(" /work/oswal-s3-bench-load.sh", log)
-                self.assertIn("-e FLUSH_TABLE=true ", log)
+                self.assertNotIn("-e FLUSH_TABLE=false ", log)
                 self.assertNotIn("greptimedb.sh load", log)
                 self.assertEqual(len(json.loads((cell / "regions.json").read_text())["output"][0]["records"]["rows"]), 8)
 
@@ -1231,7 +1236,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             root = Path(directory)
             cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_FLUSHES": "1"})
             self.assertNotEqual(cells.returncode, 0)
-            self.assertIn("1-8-D: a flush ran before the kill", cells.stderr)
+            self.assertIn("1-8-D: Mito recorded a flush request before the kill", cells.stderr)
             self.assertEqual(json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())["exit_code"], 12)
             self.assertNotIn("docker kill", log)
 

@@ -169,9 +169,10 @@ restart() {
     local table count started deadline
     table=$(jq -er .table "$dir/greptimedb-1/load-result.json")
     scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }
-    # A flush before the kill leaves the restart less, or nothing, to replay.
+    # A flush before the kill leaves the restart less, or nothing, to replay. A server that never
+    # requested one has no flush counter series.
     awk '/^greptime_mito_flush_requests_total/ {n += $NF} END {exit n > 0}' "$dir/metrics.prom" \
-        || { echo "$id: a flush ran before the kill" >&2; exit 12; }
+        || { echo "$id: Mito recorded a flush request before the kill" >&2; exit 12; }
     # The objects recovery has to read are those still indexed at the kill.
     indexed_before_kill=$(awk '/^greptime_logstore_object_store_wal_indexed_objects / {print $2}' "$dir/metrics.prom")
     stop_server kill
