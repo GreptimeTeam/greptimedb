@@ -17,11 +17,12 @@ CONSTANTS MaxId,                  \* WAL entry ids 1..MaxId, one write request e
 
 VARIABLES fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem,
           mem, flushMem, flushSnap, flushRead, flushContent, sst, obsoleteUpTo,
-          role, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave, undrainedChange
+          role, workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave,
+          undrainedChange
 
 writeVars == <<fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem>>
 flushVars == <<mem, flushMem, flushSnap, flushRead, flushContent, sst, obsoleteUpTo>>
-roleVars == <<role, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave,
+roleVars == <<role, workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave,
               undrainedChange>>
 vars == <<writeVars, flushVars, roleVars>>
 
@@ -36,17 +37,15 @@ Init ==
   /\ applyMem = [i \in Ids |-> -1]
   /\ mem = 0 /\ flushMem = -1 /\ flushSnap = 0 /\ flushRead = FALSE /\ flushContent = {}
   /\ sst = {} /\ obsoleteUpTo = 0
-  /\ role = "Writable" /\ reportDue = FALSE /\ reported = -1
+  /\ role = "Writable" /\ workerFenced = FALSE /\ reportDue = "none" /\ reported = -1
   /\ applyAfterWorkerLeave = FALSE /\ applyAfterAnyLeave = FALSE /\ undrainedChange = FALSE
-
-\* The worker took the region out of the writable role.
-LeftByWorker == role \in {"Downgrading", "Closed"}
 
 \* The worker can start another step. The serial loop cannot while an append is in flight.
 WorkerFree == Serial => fifo = <<>>
 Drained(handler) == (DrainBeforeStateChange /\ handler # SkipDrainOf) => fifo = <<>>
 \* Worker-run state changes with no data effect in the model; SKILL.md maps each one.
-OtherHandlers == {"Alter", "Truncate", "Catchup", "Edit"}
+OtherHandlers == {"Alter", "Truncate", "Drop", "Catchup", "EnterStaging", "EnterStagingResult",
+                  "ApplyStagingManifest", "EditRequest", "EditResult", "RegionReloaded"}
 \* Records a worker-run state change taken while a write is in flight.
 MarkChange == undrainedChange' = (undrainedChange \/ fifo # <<>>)
 
@@ -100,9 +99,10 @@ ApplyBatch(batch, rest) ==
   /\ acked' = acked \cup Range(newIds)
   /\ failed' = failed \cup {r.id : r \in {x \in Range(batch) : x.st = "fail"}}
   /\ lastEntryId' = IF newIds = <<>> THEN lastEntryId ELSE newIds[Len(newIds)]
-  /\ applyAfterWorkerLeave' = (applyAfterWorkerLeave \/ (LeftByWorker /\ newIds # <<>>))
+  /\ applyAfterWorkerLeave' = (applyAfterWorkerLeave \/ (workerFenced /\ newIds # <<>>))
   /\ applyAfterAnyLeave' = (applyAfterAnyLeave \/ (role # "Writable" /\ newIds # <<>>))
-  /\ UNCHANGED <<nextId, durable, flushVars, role, reportDue, reported, undrainedChange>>
+  /\ UNCHANGED <<nextId, durable, flushVars, role, workerFenced, reportDue, reported,
+                 undrainedChange>>
 
 \* Worker: apply one or more completed writes from the queue front.
 ApplyReady ==
@@ -123,24 +123,31 @@ AckEarly ==
   /\ UNCHANGED <<fifo, nextId, applied, failed, durable, lastEntryId, applyMem, flushVars,
                  roleVars>>
 
-\* Worker: a graceful downgrade fences writes; a spawned task reports last_entry_id later.
+\* Worker: a graceful change to DowngradingLeader or Follower fences writes (a writable leader
+\* becomes downgrading); a spawned task sets the target role and reports last_entry_id later.
 Downgrade ==
-  /\ WorkerFree /\ Drained("Downgrade")
-  /\ role = "Writable"
-  /\ role' = "Downgrading" /\ reportDue' = TRUE /\ MarkChange
-  /\ UNCHANGED <<writeVars, flushVars, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
+  \E target \in {"Downgrading", "Follower"} :
+    /\ WorkerFree /\ Drained("Downgrade")
+    /\ reportDue = "none" /\ reported = -1
+    /\ role \in IF target = "Follower" THEN {"Writable", "Downgrading", "Follower"}
+                                       ELSE {"Writable", "Downgrading"}
+    /\ role' = IF role = "Writable" THEN "Downgrading" ELSE role
+    /\ workerFenced' = TRUE /\ reportDue' = target /\ MarkChange
+    /\ UNCHANGED <<writeVars, flushVars, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
 
-\* Environment: the spawned task reads last_entry_id for the downgrade reply.
+\* Environment: the spawned task sets or confirms Follower for a Follower request, then reads
+\* last_entry_id for the reply.
 ReportLastEntryId ==
-  /\ reportDue
-  /\ reported' = lastEntryId /\ reportDue' = FALSE
-  /\ UNCHANGED <<writeVars, flushVars, role, applyAfterWorkerLeave, applyAfterAnyLeave,
+  /\ reportDue # "none"
+  /\ role' = IF reportDue = "Follower" /\ role # "Closed" THEN "Follower" ELSE role
+  /\ reported' = lastEntryId /\ reportDue' = "none"
+  /\ UNCHANGED <<writeVars, flushVars, workerFenced, applyAfterWorkerLeave, applyAfterAnyLeave,
                  undrainedChange>>
 
 Close ==
   /\ WorkerFree /\ Drained("Close")
   /\ role # "Closed"
-  /\ role' = "Closed" /\ MarkChange
+  /\ role' = "Closed" /\ workerFenced' = TRUE /\ MarkChange
   /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave>>
 
@@ -150,14 +157,15 @@ OtherChange ==
     /\ WorkerFree /\ Drained(h)
     /\ role # "Closed"
     /\ MarkChange
-    /\ UNCHANGED <<writeVars, flushVars, role, reportDue, reported, applyAfterWorkerLeave,
-                   applyAfterAnyLeave>>
+    /\ UNCHANGED <<writeVars, flushVars, role, workerFenced, reportDue, reported,
+                   applyAfterWorkerLeave, applyAfterAnyLeave>>
 
-\* Environment: a role change made outside the worker, not bound to drain.
+\* Environment: a role change made outside the worker, not bound to drain. It can leave the
+\* region a (still flushable) downgrading leader or a Follower, and fences nothing for the worker.
 ExternalDemote ==
   /\ role = "Writable"
-  /\ role' = "Follower"
-  /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, applyAfterWorkerLeave,
+  /\ role' \in {"Downgrading", "Follower"}
+  /\ UNCHANGED <<writeVars, flushVars, workerFenced, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave, undrainedChange>>
 
 \* Worker: start a flush of a flushable region whose mutable memtable holds rows. Freeze it
@@ -188,8 +196,8 @@ FlushDone ==
   /\ sst' = sst \cup flushContent
   /\ obsoleteUpTo' = Max(obsoleteUpTo, IF ObsoleteUpToSnapshot THEN flushSnap ELSE lastEntryId)
   /\ flushMem' = -1 /\ MarkChange
-  /\ UNCHANGED <<writeVars, mem, flushSnap, flushRead, flushContent, role, reportDue, reported,
-                 applyAfterWorkerLeave, applyAfterAnyLeave>>
+  /\ UNCHANGED <<writeVars, mem, flushSnap, flushRead, flushContent, role, workerFenced,
+                 reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
 
 Worker == Submit \/ ApplyReady \/ ApplyAny \/ AckEarly \/ Downgrade \/ Close \/ OtherChange
           \/ Freeze \/ FlushDone
