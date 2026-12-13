@@ -16,12 +16,12 @@ CONSTANTS MaxId,                  \* WAL entry ids 1..MaxId, one write request e
           ObsoleteUpToSnapshot    \* a finished flush obsoletes the WAL up to its freeze snapshot
 
 VARIABLES fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem,
-          mem, flushMem, flushSnap, flushRead, flushContent, sst, obsoleteUpTo,
+          mem, flushMem, flushSnap, flushWritten, flushRead, flushContent, sst, obsoleteUpTo,
           role, workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave,
           undrainedChange
 
 writeVars == <<fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem>>
-flushVars == <<mem, flushMem, flushSnap, flushRead, flushContent, sst, obsoleteUpTo>>
+flushVars == <<mem, flushMem, flushSnap, flushWritten, flushRead, flushContent, sst, obsoleteUpTo>>
 roleVars == <<role, workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave,
               undrainedChange>>
 vars == <<writeVars, flushVars, roleVars>>
@@ -35,7 +35,8 @@ Init ==
   /\ acked = {} /\ failed = {} /\ durable = {}
   /\ lastEntryId = 0
   /\ applyMem = [i \in Ids |-> -1]
-  /\ mem = 0 /\ flushMem = -1 /\ flushSnap = 0 /\ flushRead = FALSE /\ flushContent = {}
+  /\ mem = 0 /\ flushMem = -1 /\ flushSnap = 0 /\ flushContent = {}
+  /\ flushWritten = FALSE /\ flushRead = FALSE
   /\ sst = {} /\ obsoleteUpTo = 0
   /\ role = "Writable" /\ workerFenced = FALSE /\ reportDue = "none" /\ reported = -1
   /\ applyAfterWorkerLeave = FALSE /\ applyAfterAnyLeave = FALSE /\ undrainedChange = FALSE
@@ -176,16 +177,24 @@ Freeze ==
   /\ flushMem = -1
   /\ \E i \in Ids : applyMem[i] = mem
   /\ mem < MaxMem
-  /\ flushMem' = mem /\ flushSnap' = lastEntryId /\ flushRead' = FALSE /\ mem' = mem + 1
+  /\ flushMem' = mem /\ flushSnap' = lastEntryId /\ mem' = mem + 1
+  /\ flushWritten' = FALSE /\ flushRead' = FALSE
   /\ UNCHANGED <<writeVars, flushContent, sst, obsoleteUpTo, roleVars>>
 
-\* Environment: the flush job writes the frozen memtable to an SST and publishes the manifest
-\* edit, which only a leader can do. A flush that cannot publish never finishes here.
+\* Environment: the flush job writes the frozen memtable's rows to an SST.
+FlushWrite ==
+  /\ flushMem # -1 /\ ~flushWritten
+  /\ flushContent' = {i \in Ids : applyMem[i] = flushMem} /\ flushWritten' = TRUE
+  /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, flushRead, sst, obsoleteUpTo, roleVars>>
+
+\* Environment: the flush job publishes the manifest edit for that SST, which only a leader can
+\* do. A flush that cannot publish never finishes here.
 FlushRead ==
-  /\ flushMem # -1 /\ ~flushRead
+  /\ flushWritten /\ ~flushRead
   /\ role \in {"Writable", "Downgrading"}
-  /\ flushContent' = {i \in Ids : applyMem[i] = flushMem} /\ flushRead' = TRUE
-  /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, sst, obsoleteUpTo, roleVars>>
+  /\ flushRead' = TRUE
+  /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, flushWritten, flushContent, sst,
+                 obsoleteUpTo, roleVars>>
 
 \* Worker: the published flush result makes the SST visible, drops the memtable, obsoletes the
 \* WAL. It is delivered after a later demotion, but a closed region is gone.
@@ -196,12 +205,12 @@ FlushDone ==
   /\ sst' = sst \cup flushContent
   /\ obsoleteUpTo' = Max(obsoleteUpTo, IF ObsoleteUpToSnapshot THEN flushSnap ELSE lastEntryId)
   /\ flushMem' = -1 /\ MarkChange
-  /\ UNCHANGED <<writeVars, mem, flushSnap, flushRead, flushContent, role, workerFenced,
-                 reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
+  /\ UNCHANGED <<writeVars, mem, flushSnap, flushWritten, flushRead, flushContent, role,
+                 workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
 
 Worker == Submit \/ ApplyReady \/ ApplyAny \/ AckEarly \/ Downgrade \/ Close \/ OtherChange
           \/ Freeze \/ FlushDone
-Env == StoreOk \/ StoreFail \/ ReportLastEntryId \/ ExternalDemote \/ FlushRead
+Env == StoreOk \/ StoreFail \/ ReportLastEntryId \/ ExternalDemote \/ FlushWrite \/ FlushRead
 Next == Worker \/ Env
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(StoreOk) /\ WF_vars(ApplyReady \/ ApplyAny)

@@ -46,7 +46,19 @@ for i in "${!cfgs[@]}"; do
         status=$?
         out="$run/$name.out"
         # Names listed after PROPERTY or PROPERTIES, up to the next cfg keyword.
-        props="$(sed 's/\\\*.*//' "$run/$name.cfg" | tr -s ' \t' '\n\n' | awk '
+        # Drop (* ... *) block comments, nested or spanning lines, and \* line comments, as TLC does.
+        props="$(awk '
+            {
+                out = ""
+                for (i = 1; i <= length($0); i++) {
+                    two = substr($0, i, 2)
+                    if (two == "(*") { depth++; i++ }
+                    else if (depth > 0 && two == "*)") { depth--; i++ }
+                    else if (depth == 0 && two == "\\*") break
+                    else if (depth == 0) out = out substr($0, i, 1)
+                }
+                print out
+            }' "$run/$name.cfg" | tr -s ' \t' '\n\n' | awk '
             /^(PROPERTY|PROPERTIES)$/ { on = 1; next }
             /^(SPECIFICATION|INIT|NEXT|INVARIANTS?|CONSTANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|CHECK_DEADLOCK|POSTCONDITION|ALIAS)$/ { on = 0 }
             on && NF')"

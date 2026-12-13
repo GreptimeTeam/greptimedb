@@ -23,7 +23,7 @@ bash .agents/skills/verify-mito-write-pipeline/run.sh path/X.cfg # one config
 Needs Java 11 or later and `curl`. The script downloads `tla2tools.jar` v1.7.4 into
 `${XDG_CACHE_HOME:-~/.cache}/greptimedb/tla/`, checks its sha256, runs TLC on each `*.cfg`, and
 compares the result with the cfg's `\* expect:` line (`pass`, or the property that must fail).
-It ends with one `PASS` or `FAIL` line. With the jar cached, the 14 configs took about 25 seconds
+It ends with one `PASS` or `FAIL` line. With the jar cached, the 14 configs took about 30 seconds
 in total on an Apple silicon laptop with Java 21; a cold cache adds the download. A TLC error, or a config whose
 expectation is missing or does not match, makes the run fail. TLC runs with one worker, so an
 invariant counterexample is a shortest one; a liveness counterexample need not be. Each run keeps
@@ -105,21 +105,43 @@ state change drains.
 | --- | --- | --- | --- |
 | `Submit` | worker | `handle_write_requests` (`worker/handle_write.rs`): `process_write_requests` checks the role, `write_wal` submits the append | With `Serial`, the worker awaits the append in the same round, so no other worker action runs until `ApplyReady`. A role change outside the worker between the check and the append is the same as one right after `Submit`. |
 | `StoreOk`, `StoreFail` | env | the `LogStore::append_batch` future resolves | Appends complete in submit order. A failure fails the oldest pending appends, one or more. |
+| `ApplyReady` retiring a failed ticket | worker | the error branch of `write_wal` (`worker/handle_write.rs`) calls `set_error` on each region context, and `handle_write_requests` returns when `write_wal` returns `false`; dropping the contexts drops their `WriteNotify` values, which answers the waiters with the error | In the code the failed append and the answer to its caller happen in one worker round. The model splits them into `StoreFail` and the later worker step that retires the ticket; with `Serial` no other worker action runs between them. |
 | `ApplyReady`, `ApplyAny` | worker | rest of `handle_write_requests`: `fail_writes_after_lease_expiry`, `RegionWriteCtx::write_memtables` (memtables, then `publish_sequence_and_entry_id`), then the waiters are answered when the context's `WriteNotify` values are dropped | `ApplyReady` applies one or more completed writes from the queue front in one step, which covers one write per step and all ready writes per step. `ApplyAny` is the broken variant (`PrefixApply = FALSE`): it picks any completed ticket, not only the front one, and installs it the same way. |
 | `AckEarly` | worker | broken variant only: a `WriteNotify` answers before `write_memtables` installs its rows | |
-| `Downgrade` | worker | `set_role_state_gracefully` (`worker.rs`) with DowngradingLeader or Follower (`is_downgrade`) calls `ManifestContext::begin_downgrade`, which makes a writable leader downgrading and keeps any other role | Guarded by the drain. Records that the worker fenced writes (`workerFenced`), also for a Follower request on a region already demoted outside the worker. |
-| `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` runs `MitoRegion::set_role_state_gracefully`, which for a Follower request sets or confirms Follower, then reads `version_control.current().last_entry_id` | Runs any time after `Downgrade`. After a Follower report no new flush can publish. A Follower reply then waits on `wal.durability_barrier`, which never waits under the durable contract. |
-| `Close` | worker | `handle_close_request` (`worker/handle_close.rs`) | Guarded by the drain. |
+| `Downgrade` | worker | `set_role_state_gracefully` (`worker.rs`) with DowngradingLeader or Follower (`is_downgrade`) calls `ManifestContext::begin_downgrade`, which makes a writable or staging leader downgrading and keeps any other role. The model has no staging role, so of its roles only Writable moves | Guarded by the drain. Records that the worker fenced writes (`workerFenced`), also for a Follower request on a region already demoted outside the worker. |
+| `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` runs `MitoRegion::set_role_state_gracefully`, which for a Follower request sets or confirms Follower, then reads `version_control.current().last_entry_id` | The successful branch whose caller still waits. Runs any time after `Downgrade`. After a Follower report no new flush can publish. A Follower reply then waits on `wal.durability_barrier`, which never waits under the durable contract. |
+| `Close` | worker | `handle_close_request` (`worker/handle_close.rs`) removing the region | Guarded by the drain. Stands for a close that removes the region. |
 | `OtherChange` | worker | one handler identity, no data effect. `DdlRequest`s dispatched by `execute_ddl_request` (`worker.rs`): `Alter` → `execute_alter_request` (`worker/handle_alter.rs`), `Truncate` → `handle_truncate_request`, `Drop` → `handle_drop_request`, `Catchup` → `handle_catchup_request`, `EnterStaging` → `handle_enter_staging_request`, `ApplyStagingManifest` → `handle_apply_staging_manifest_request`. General requests and background results in `handle_requests` / `handle_background_notify`: `EditRequest` → `handle_incoming_region_edit`, `EditResult` → `handle_region_edit_result` (`worker/handle_manifest.rs`), `EnterStagingResult` → `handle_enter_staging_result`, `RegionReloaded` → `handle_region_reloaded` (`worker/handle_reload.rs`) | Guarded by the drain. Staging and edits have separate request and result identities because each path changes region state and could skip the drain on its own. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`), called outside the worker, set Follower or DowngradingLeader (`set_role`) | Not guarded by the drain and not a worker fence. A DowngradingLeader set this way can still flush. |
 | `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. Only a writable or downgrading leader: `RegionRoleState::is_flushable` also admits a staging leader, but `handle_flush_request` then refuses a staging region with rows, and the model has no staging. The mutable memtable must hold rows (`schedule_flush` returns early on empty memtables). One flush per region at a time. Every trigger goes through `FlushScheduler::schedule_flush`, for example `maybe_flush_worker`, `maybe_flush_write_regions`, `flush_for_wal_pressure`, `flush_periodically`, a Flush DDL, and the pending flush that `handle_flush_finished` starts through `FlushScheduler::on_flush_success` → `schedule_flush_task`. That last path does not repeat the role check, so a flush queued while writable can freeze after a demotion; the model leaves it out. Such a flush cannot publish as a Follower (see `FlushRead`), so it cannot drop rows or obsolete the WAL. |
-| `FlushRead` | env | `RegionFlushTask::do_flush` → `flush_memtables` reads the frozen memtable, waits on `durability_barrier.wait(last_entry_id)`, then publishes the edit with `update_manifest`, whose state check under the manifest lock accepts only a writable or downgrading leader | The step is the edit's leadership check, its linearization point: a flush that passes it succeeds. The manifest write itself can finish after a later demotion outside the worker, since `set_role` does not take the manifest lock; the model treats that as a demotion after this step. A flush that fails the check never finishes in the model; flush failure is not modelled. The barrier never waits under the durable contract. |
+| `FlushWrite` | env | `RegionFlushTask::do_flush` → `flush_memtables` (`flush.rs`): `write_ssts` writes the rows the frozen memtable holds to SST files | The SST holds the rows applied to the frozen memtable before this step; a row applied to it later (`NoRefresh`) is in the memtable but not in the SST. No role check: the job writes SSTs in any role. |
+| `FlushRead` | env | the rest of `flush_memtables`: `durability_barrier.wait(last_entry_id)`, then `update_manifest` publishes the edit for the written SSTs; its state check under the manifest lock accepts only a writable or downgrading leader | The step is the edit's leadership check, its linearization point: a flush that passes it succeeds and publishes the SST from `FlushWrite`. The manifest write itself can finish after a later demotion outside the worker, since `set_role` does not take the manifest lock; the model treats that as a demotion after this step. A flush that fails the check never finishes in the model; flush failure is not modelled. The barrier never waits under the durable contract. |
 | `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit` drops the memtable, `wal.obsolete` up to `cap_wal_release(pending_tails, …, flushed_entry_id)` | Guarded by the drain, since a flush result is a background notification. With no pending local tails the cap is `flushed_entry_id`. After `Close` it changes nothing: the region is gone and `handle_flush_finished` returns early. A result published before an `ExternalDemote` is still delivered. |
 
 Not modelled: more than one region per append, the data effects of `OtherChange`'s handlers,
 leases, flush failure, a queued follow-up flush after a demotion, skip-WAL writes, sequences,
 per-request install failures, re-promotion, pending local tails, and WALs that acknowledge before
-persistence.
+persistence. Also not modelled:
+
+- Handlers without their own `SkipDrainOf` identity: `handle_region_sync`
+  (`worker/handle_manifest.rs`) and the background results `Truncate` and `DiscardUnflushed`
+  (`handle_truncate_result`, `handle_discard_unflushed_result` in `worker/handle_truncate.rs`)
+  and `RegionChange` (`handle_manifest_region_change_result`) in `handle_background_notify`. The `Alter` and
+  `Truncate` identities stand for the requests only.
+- A second report in one epoch. Migration requests DowngradingLeader, flushes, then requests
+  Follower and forwards that second `last_entry_id` (`downgrade_region.rs` in the datanode's
+  heartbeat handlers). The model checks one graceful report per epoch; that the second covers at
+  least what the first did is not checked.
+- A change outside the worker from DowngradingLeader to Follower, and a DowngradingLeader request
+  on a region that is already a Follower, which `MitoRegion::set_role_state_gracefully` answers
+  with success and the role unchanged.
+- Graceful role changes that do not succeed for a waiting caller: a downgrade whose caller gave
+  up, dropped in `set_role_state_gracefully` (`worker.rs`) or under the manifest lock; one refused
+  while a reload is pending (`is_reload_pending`); and error replies.
+- Closes that do not remove the region at once: a close refused because a region with rows cannot
+  flush, one deferred behind a flush, and a `flush_on_close` close finished by
+  `handle_flush_finished` (`worker/handle_flush.rs`).
+
 Bounds: entry ids 1..5, at most 4 in-flight writes, at most 2 freezes. A pass covers these bounds
 and this model, not the whole engine.
 
@@ -149,11 +171,23 @@ serial loop: `Trunk.cfg`, `Serial = TRUE`. Covered code: `RegionWorkerLoop::run`
 `handle_requests`, `set_role_state_gracefully` (`worker.rs`); `handle_write_requests`,
 `process_write_requests`, `write_wal`, `fail_writes_after_lease_expiry`
 (`worker/handle_write.rs`); `RegionWriteCtx::new`, `write_memtables` (`region_write_ctx.rs`);
-`freeze_mutable` (`region/version.rs`); `schedule_flush_task`, `into_flush_job` (`flush.rs`);
-`handle_flush_finished` (`worker/handle_flush.rs`); `handle_close_request`;
-`MitoEngine::set_region_role`.
+`freeze_mutable`, `set_sequence_and_entry_id` (`region/version.rs`); `schedule_flush_task`,
+`into_flush_job`, `flush_memtables` (`flush.rs`); `handle_flush_finished`
+(`worker/handle_flush.rs`); `handle_close_request` (`worker/handle_close.rs`);
+`MitoEngine::set_region_role` (`engine.rs`); `MitoRegion::set_role_state_gracefully`,
+`set_role`, `update_manifest`, `ManifestContext::begin_downgrade` (`region.rs`);
+`cap_wal_release` (`manifest/action.rs`); `DurabilityBarrier::wait` (`wal.rs`); and the
+`append_batch` contracts of the object store WAL, Kafka and Raft Engine that the assumptions cite
+(`src/log-store/src/`). Check them with:
 
-If `git diff 4fc21410cfd -- <those files>` touches these functions, recheck the action table.
+```sh
+git diff 4fc21410cfd -- src/mito2/src/worker.rs src/mito2/src/worker/ \
+    src/mito2/src/region_write_ctx.rs src/mito2/src/region.rs src/mito2/src/region/version.rs \
+    src/mito2/src/flush.rs src/mito2/src/engine.rs src/mito2/src/manifest/action.rs \
+    src/mito2/src/wal.rs src/log-store/src/
+```
+
+If the diff touches a function the action table or the assumptions cite, recheck that row.
 Move the sync commit forward only after you confirm that every row still describes the code at
 the new commit. When the worker stops awaiting appends inline, map `Submit`, `ApplyReady` and the
 drain to the new functions, and make `Pipeline.cfg` the config that stands for the code.
