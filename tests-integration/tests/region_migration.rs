@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
@@ -50,7 +50,7 @@ use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::{Int64Type, UInt64Type};
 use frontend::instance::Instance;
 use futures::future::BoxFuture;
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::StreamExt;
 use meta_srv::error;
 use meta_srv::error::Result as MetaResult;
 use meta_srv::event::region_migration::REGION_MIGRATION_EVENT_TYPE;
@@ -965,23 +965,17 @@ pub async fn test_region_migration_with_live_writes(
     let to_peer_id = from_peer_id % 3 + 1;
 
     let stop = Arc::new(AtomicBool::new(false));
-    // The id each writer is inserting, to name a writer that never finishes.
-    let pending = Arc::new((0..WRITERS).map(|_| AtomicI64::new(-1)).collect::<Vec<_>>());
-    let mut readiness = FuturesUnordered::new();
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
     // Dropping the set on a failure aborts the writers before the cluster is torn down.
     let mut writers = JoinSet::new();
     for writer in 0..WRITERS {
-        let (instance, stop, pending) = (instance.clone(), stop.clone(), pending.clone());
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        readiness.push(async move { (writer, ready_rx.await) });
-        let mut ready_tx = Some(ready_tx);
+        let (instance, stop, ready_tx) = (instance.clone(), stop.clone(), ready_tx.clone());
         writers.spawn(async move {
             let mut acked = Vec::new();
             // The wall-clock span of every completed insert, in milliseconds.
             let mut attempts = Vec::new();
             let mut id = writer as i64;
             while !stop.load(Ordering::Relaxed) {
-                pending[writer].store(id, Ordering::Relaxed);
                 let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
                 let start = current_time_millis();
                 let result = instance.do_query(&sql, QueryContext::arc()).await.remove(0);
@@ -992,8 +986,8 @@ pub async fn test_region_migration_with_live_writes(
                             matches!(output.data, OutputData::AffectedRows(1)),
                             "writer {writer}: inserting id {id} did not affect one row"
                         );
-                        if let Some(ready_tx) = ready_tx.take() {
-                            ready_tx.send(()).unwrap();
+                        if acked.is_empty() {
+                            ready_tx.send(writer).unwrap();
                         }
                         acked.push(id);
                     }
@@ -1012,19 +1006,14 @@ pub async fn test_region_migration_with_live_writes(
                 }
                 id += WRITERS as i64;
             }
-            (writer, acked, attempts)
+            (acked, attempts)
         });
     }
     let mut ready = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), async {
         while ready.len() < WRITERS {
             tokio::select! {
-                Some((writer, result)) = readiness.next() => {
-                    // A closed receiver means the writer exited; the next branch reports it.
-                    if result.is_ok() {
-                        ready.push(writer);
-                    }
-                }
+                Some(writer) = ready_rx.recv() => ready.push(writer),
                 Some(exited) = writers.join_next() => {
                     panic!("a writer exited before every writer was ready: {exited:?}")
                 }
@@ -1041,65 +1030,57 @@ pub async fn test_region_migration_with_live_writes(
     )
     .await
     .expect("submitting the migration timed out");
-    migration::wait_for_migration(
-        &instance,
-        &procedure_id,
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-    )
-    .await;
-    stop.store(true, Ordering::Relaxed);
-    // The runner publishes Done before it stamps the end time.
-    let (procedure_start, procedure_end) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (procedure_start, procedure_end) = tokio::time::timeout_at(deadline, async {
         loop {
-            let procedures = cluster
+            let procedure = cluster
                 .metasrv
                 .procedure_manager()
                 .list_procedures()
                 .await
-                .unwrap();
-            let procedure = procedures
-                .iter()
+                .unwrap()
+                .into_iter()
                 .find(|procedure| procedure.id.to_string() == procedure_id)
                 .unwrap();
-            if procedure.end_time_ms != 0 {
+            let state = &procedure.state;
+            assert!(
+                !state.is_failed() && !state.is_poisoned(),
+                "migration {procedure_id} failed: {:?}",
+                state.error()
+            );
+            // The runner reports Done before it stamps the end time.
+            if state.is_done() && procedure.end_time_ms != 0 {
                 return (procedure.start_time_ms, procedure.end_time_ms);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("procedure {procedure_id} has no end time after 10s"));
+    .unwrap_or_else(|_| panic!("migration {procedure_id} did not finish within 30s"));
+    stop.store(true, Ordering::Relaxed);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut running = (0..WRITERS).collect::<HashSet<_>>();
-    let mut acked = Vec::new();
-    let (mut attempts, mut overlapping) = (0, 0);
-    while let Some(joined) = tokio::time::timeout_at(deadline, writers.join_next())
-        .await
-        .unwrap_or_else(|_| {
-            let stuck = running
+    // Every acknowledged id, plus -1 for the insert after the migration.
+    let mut expected = HashSet::from([-1]);
+    let (mut acked, mut attempts, mut overlapping) = (0, 0, 0);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(joined) = writers.join_next().await {
+            let (writer_acked, writer_attempts) = joined.unwrap();
+            acked += writer_acked.len();
+            expected.extend(writer_acked);
+            attempts += writer_attempts.len();
+            // The procedure and the writers read the same millisecond clock. Strict
+            // comparisons keep an insert that shares only a boundary millisecond from counting.
+            overlapping += writer_attempts
                 .iter()
-                .map(|writer| (writer, pending[*writer].load(Ordering::Relaxed)))
-                .collect::<Vec<_>>();
-            panic!("writers still inserting (writer, id) after the migration: {stuck:?}")
-        })
-    {
-        let (writer, writer_acked, writer_attempts) = joined.unwrap();
-        running.remove(&writer);
-        acked.extend(writer_acked);
-        attempts += writer_attempts.len();
-        // The procedure and the writers read the same millisecond clock. Strict comparisons
-        // keep an insert that shares only a boundary millisecond with it from counting.
-        overlapping += writer_attempts
-            .iter()
-            .filter(|(start, end)| *start < procedure_end && *end > procedure_start)
-            .count();
-    }
+                .filter(|(start, end)| *start < procedure_end && *end > procedure_start)
+                .count();
+        }
+    })
+    .await
+    .expect("writers did not stop within 30s after the migration");
     info!(
-        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; inserts overlapping it: {overlapping}; writers got {} acked and {} failed inserts",
+        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; inserts overlapping it: {overlapping}; writers got {acked} acked and {} failed inserts",
         procedure_end - procedure_start,
-        acked.len(),
-        attempts - acked.len()
+        attempts - acked
     );
     assert!(
         overlapping > 0,
@@ -1125,26 +1106,26 @@ pub async fn test_region_migration_with_live_writes(
 
     // Scans the target's engine directly, so the check does not depend on the frontend's
     // route cache. The frontend insert above must have landed there too.
-    let stream = target
+    let mut stream = target
         .mito_engine()
         .unwrap()
         .scan_to_stream(region_id, ScanRequest::default())
         .await
         .unwrap();
-    let mut present = HashSet::new();
-    for batch in RecordBatches::try_collect(stream).await.unwrap().take() {
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
         let ids = batch
             .column_by_name("row_id")
             .unwrap()
             .as_primitive::<Int64Type>();
-        present.extend(ids.iter().map(|id| id.expect("row_id is null")));
+        for id in ids.iter() {
+            expected.remove(&id.expect("row_id is null"));
+        }
     }
-    let missing = acked
-        .into_iter()
-        .chain([-1])
-        .filter(|id| !present.contains(id))
-        .collect::<Vec<_>>();
-    assert!(missing.is_empty(), "acknowledged ids missing: {missing:?}");
+    assert!(
+        expected.is_empty(),
+        "acknowledged ids missing on the target: {expected:?}"
+    );
 }
 
 struct ConstNodeSelector {
