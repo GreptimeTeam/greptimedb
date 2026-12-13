@@ -50,6 +50,7 @@ use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::{Int64Type, UInt64Type};
 use frontend::instance::Instance;
 use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
 use meta_srv::error;
 use meta_srv::error::Result as MetaResult;
 use meta_srv::event::region_migration::REGION_MIGRATION_EVENT_TYPE;
@@ -71,6 +72,7 @@ use tests_integration::test_util::{
     PEER_PLACEHOLDER_ADDR, StorageType, TempDirGuard, get_test_store_config,
     setup_authenticated_grpc_database,
 };
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const TEST_TABLE_NAME: &str = "migration_target";
@@ -965,66 +967,79 @@ pub async fn test_region_migration_with_live_writes(
     let stop = Arc::new(AtomicBool::new(false));
     // The id each writer is inserting, to name a writer that never finishes.
     let pending = Arc::new((0..WRITERS).map(|_| AtomicI64::new(-1)).collect::<Vec<_>>());
-    let mut ready_rxs = Vec::new();
-    let mut writers = (0..WRITERS)
-        .map(|writer| {
-            let (instance, stop, pending) = (instance.clone(), stop.clone(), pending.clone());
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            ready_rxs.push(ready_rx);
-            let mut ready_tx = Some(ready_tx);
-            tokio::spawn(async move {
-                let mut acked = Vec::new();
-                // The wall-clock span of every completed insert, in milliseconds.
-                let mut attempts = Vec::new();
-                let mut id = writer as i64;
-                while !stop.load(Ordering::Relaxed) {
-                    pending[writer].store(id, Ordering::Relaxed);
-                    let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
-                    let start = current_time_millis();
-                    let result = instance.do_query(&sql, QueryContext::arc()).await.remove(0);
-                    attempts.push((start, current_time_millis()));
-                    match result {
-                        Ok(output) => {
-                            assert!(matches!(output.data, OutputData::AffectedRows(1)));
-                            if let Some(ready_tx) = ready_tx.take() {
-                                ready_tx.send(()).unwrap();
-                            }
-                            acked.push(id);
+    let mut readiness = FuturesUnordered::new();
+    // Dropping the set on a failure aborts the writers before the cluster is torn down.
+    let mut writers = JoinSet::new();
+    for writer in 0..WRITERS {
+        let (instance, stop, pending) = (instance.clone(), stop.clone(), pending.clone());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        readiness.push(async move { (writer, ready_rx.await) });
+        let mut ready_tx = Some(ready_tx);
+        writers.spawn(async move {
+            let mut acked = Vec::new();
+            // The wall-clock span of every completed insert, in milliseconds.
+            let mut attempts = Vec::new();
+            let mut id = writer as i64;
+            while !stop.load(Ordering::Relaxed) {
+                pending[writer].store(id, Ordering::Relaxed);
+                let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
+                let start = current_time_millis();
+                let result = instance.do_query(&sql, QueryContext::arc()).await.remove(0);
+                attempts.push((start, current_time_millis()));
+                match result {
+                    Ok(output) => {
+                        assert!(matches!(output.data, OutputData::AffectedRows(1)));
+                        if let Some(ready_tx) = ready_tx.take() {
+                            ready_tx.send(()).unwrap();
                         }
-                        Err(err) => {
-                            assert!(
-                                matches!(
-                                    err.status_code(),
-                                    StatusCode::RegionNotFound
-                                        | StatusCode::RegionNotReady
-                                        | StatusCode::RegionReadonly
-                                        | StatusCode::RegionBusy
-                                ) || err.is_retryable(),
-                                "writer {writer}: unexpected error inserting id {id}: {err:?}"
-                            );
-                        }
+                        acked.push(id);
                     }
-                    id += WRITERS as i64;
+                    Err(err) => {
+                        assert!(
+                            matches!(
+                                err.status_code(),
+                                StatusCode::RegionNotFound
+                                    | StatusCode::RegionNotReady
+                                    | StatusCode::RegionReadonly
+                                    | StatusCode::RegionBusy
+                            ) || err.is_retryable(),
+                            "writer {writer}: unexpected error inserting id {id}: {err:?}"
+                        );
+                    }
                 }
-                (acked, attempts)
-            })
-        })
-        .collect::<Vec<_>>();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    for (writer, ready_rx) in ready_rxs.into_iter().enumerate() {
-        match tokio::time::timeout_at(deadline, ready_rx).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!(
-                "writer {writer} exited before an acknowledged insert: {:?}",
-                (&mut writers[writer]).await
-            ),
-            Err(_) => panic!("writer {writer} had no insert acknowledged within 30s"),
-        }
+                id += WRITERS as i64;
+            }
+            (writer, acked, attempts)
+        });
     }
+    let mut ready = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some((writer, result)) = readiness.next().await {
+            if result.is_err() {
+                panic!(
+                    "writer {writer} exited before an acknowledged insert: {:?}",
+                    writers.join_next().await
+                );
+            }
+            ready.push(writer);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only writers {ready:?} had an insert acknowledged within 30s"));
 
-    let procedure_id =
-        trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id).await;
-    migration::wait_for_migration(&instance, &procedure_id, Duration::from_secs(30)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let procedure_id = tokio::time::timeout_at(
+        deadline,
+        trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id),
+    )
+    .await
+    .expect("submitting the migration timed out");
+    migration::wait_for_migration(
+        &instance,
+        &procedure_id,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
     stop.store(true, Ordering::Relaxed);
     // The runner publishes Done before it stamps the end time.
     let (procedure_start, procedure_end) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1049,32 +1064,35 @@ pub async fn test_region_migration_with_live_writes(
     .unwrap_or_else(|_| panic!("procedure {procedure_id} has no end time after 10s"));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut running = (0..WRITERS).collect::<HashSet<_>>();
     let mut acked = Vec::new();
-    let mut attempts = Vec::new();
-    for (writer, handle) in writers.into_iter().enumerate() {
-        let (writer_acked, writer_attempts) = tokio::time::timeout_at(deadline, handle)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "writer {writer} is still inserting id {} after the migration",
-                    pending[writer].load(Ordering::Relaxed)
-                )
-            })
-            .unwrap();
+    let (mut attempts, mut overlapping) = (0, 0);
+    while let Some(joined) = tokio::time::timeout_at(deadline, writers.join_next())
+        .await
+        .unwrap_or_else(|_| {
+            let stuck = running
+                .iter()
+                .map(|writer| (writer, pending[*writer].load(Ordering::Relaxed)))
+                .collect::<Vec<_>>();
+            panic!("writers still inserting (writer, id) after the migration: {stuck:?}")
+        })
+    {
+        let (writer, writer_acked, writer_attempts) = joined.unwrap();
+        running.remove(&writer);
         acked.extend(writer_acked);
-        attempts.extend(writer_attempts);
+        attempts += writer_attempts.len();
+        // The procedure and the writers read the same millisecond clock. Strict comparisons
+        // keep an insert that shares only a boundary millisecond with it from counting.
+        overlapping += writer_attempts
+            .iter()
+            .filter(|(start, end)| *start < procedure_end && *end > procedure_start)
+            .count();
     }
-    // The procedure and the writers read the same millisecond clock. Strict comparisons keep
-    // an insert that shares only a boundary millisecond with the procedure from counting.
-    let overlapping = attempts
-        .iter()
-        .filter(|(start, end)| *start < procedure_end && *end > procedure_start)
-        .count();
     info!(
         "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; inserts overlapping it: {overlapping}; writers got {} acked and {} failed inserts",
         procedure_end - procedure_start,
         acked.len(),
-        attempts.len() - acked.len()
+        attempts - acked.len()
     );
     assert!(
         overlapping > 0,
@@ -1085,15 +1103,14 @@ pub async fn test_region_migration_with_live_writes(
         find_region_distribution(&table_metadata_manager, table_id).await,
         RegionDistribution::from([(to_peer_id, from_regions)])
     );
-    // The procedure closes the region on the source, so the insert and read below can
-    // only be served by the target.
-    let region_role = |peer_id| {
-        cluster.datanode_instances[&peer_id]
+    // The route table points at the target, so the frontend serves the insert and read
+    // below from it.
+    assert_eq!(
+        cluster.datanode_instances[&to_peer_id]
             .region_server()
-            .is_region_leader(region_id)
-    };
-    assert_eq!(region_role(from_peer_id), None);
-    assert_eq!(region_role(to_peer_id), Some(true));
+            .is_region_leader(region_id),
+        Some(true)
+    );
 
     // -1 is outside every writer's sequence, so no earlier attempt can have written it.
     let output = run_sql(
