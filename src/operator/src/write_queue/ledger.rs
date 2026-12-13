@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fmt;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -83,7 +84,6 @@ pub(crate) struct MemoryBudget {
 /// debug builds. A guard cannot be created outside the budget's reservation
 /// paths, so a release that exceeds the retained amount can only follow an
 /// already broken invariant.
-#[derive(Debug)]
 #[must_use = "dropping this guard immediately releases its charge"]
 #[cfg_attr(
     not(test),
@@ -92,6 +92,17 @@ pub(crate) struct MemoryBudget {
 pub(crate) struct ChargeGuard {
     budget: Arc<Mutex<BudgetState>>,
     charge: Charge,
+}
+
+impl fmt::Debug for ChargeGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Formatting the shared budget would lock its mutex while the caller's
+        // `fmt::Write` sink runs arbitrary code, which may drop another guard
+        // for the same budget and deadlock. Report only this guard's charge.
+        f.debug_struct("ChargeGuard")
+            .field("charge", &self.charge)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The guards returned by one [`MemoryBudget::reserve_components`] call.
@@ -184,8 +195,10 @@ impl MemoryBudget {
     ///
     /// A rejected reservation leaves both counters unchanged: every fallible
     /// check runs before either counter is mutated, under one lock. Overflow
-    /// in the size arithmetic returns [`RejectReason::RecordTooLarge`] before
-    /// the budget state is inspected.
+    /// while summing the requested components returns
+    /// [`RejectReason::RecordTooLarge`] before the budget state is inspected.
+    /// Overflow when adding the requested total to retained bytes returns
+    /// [`RejectReason::FullBytes`].
     pub(crate) fn reserve_components(
         &self,
         request_bytes: u64,
@@ -437,6 +450,24 @@ mod tests {
     }
 
     #[test]
+    fn test_reserve_components_retained_total_overflow_is_full_bytes() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let held = budget.reserve(u64::MAX).unwrap();
+
+        assert_eq!(
+            budget.reserve_components(1, 0, 0).err(),
+            Some(RejectReason::FullBytes)
+        );
+
+        assert_eq!(budget.retained_bytes(), u64::MAX);
+        assert_eq!(budget.retained_records(), 0);
+
+        drop(held);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
     fn test_reserve_components_rejects_full_records_without_mutation() {
         // The six component bytes fit an empty budget, so the rejection comes
         // from the empty record-slot capacity alone: a reservation that is
@@ -492,6 +523,51 @@ mod tests {
         drop(retained);
         assert_eq!(budget.retained_bytes(), 0);
         assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
+    fn test_charge_guard_debug_does_not_lock_budget() {
+        let budget = MemoryBudget::new(10, 1);
+        let guard = budget.reserve(5).unwrap();
+
+        // The formatter's write callback runs caller code. It must observe an
+        // unlocked budget for the whole formatting pass, otherwise dropping
+        // another guard from that callback would deadlock on the same mutex.
+        struct LockProbe<'a> {
+            budget: &'a MemoryBudget,
+            write_calls: usize,
+            lock_was_available: bool,
+            output: String,
+        }
+
+        impl std::fmt::Write for LockProbe<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.write_calls += 1;
+                self.lock_was_available &= self.budget.state.try_lock().is_some();
+                self.output.push_str(s);
+                Ok(())
+            }
+        }
+
+        let mut probe = LockProbe {
+            budget: &budget,
+            write_calls: 0,
+            lock_was_available: true,
+            output: String::new(),
+        };
+        std::fmt::write(&mut probe, format_args!("{guard:?}")).unwrap();
+
+        // The callback must have run, so the lock observation is not vacuous.
+        assert!(probe.write_calls > 0);
+        assert!(probe.lock_was_available);
+
+        assert!(probe.output.contains("Bytes(5)"));
+        assert!(!probe.output.contains("retained_bytes"));
+        assert!(!probe.output.contains("retained_records"));
+        assert!(!probe.output.contains("BudgetState"));
+
+        drop(guard);
+        assert_eq!(budget.retained_bytes(), 0);
     }
 
     #[test]

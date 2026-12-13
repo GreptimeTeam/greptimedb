@@ -29,11 +29,15 @@
 //!
 //! # Memory accounting
 //!
-//! The budget is a conservative estimate of retained memory, not a measurement
-//! of process RSS. Callers compute the byte amounts and pass them to
-//! [`MemoryBudget`](ledger::MemoryBudget); the budget adds no hidden overhead
-//! and does not inspect what an amount covers. This keeps ownership knowledge
-//! in the layer that owns the allocation.
+//! The budget tracks caller-supplied estimates of retained memory;
+//! it does not measure process RSS. Callers compute the byte amounts and pass
+//! them to [`MemoryBudget`](ledger::MemoryBudget); the budget adds no hidden
+//! overhead and does not inspect what an amount covers. This keeps ownership
+//! knowledge in the layer that owns the allocation.
+//!
+//! The configured limit applies only to caller-supplied estimates. An omitted
+//! or underestimated retained allocation is not detected by the ledger and
+//! can cause actual retained memory to exceed the configured limit.
 //!
 //! The following costs are outside the budget's estimate:
 //!
@@ -79,9 +83,10 @@
 //! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
 //!   remains unresolved.
 //!
-//! A record has exactly one settlement, and every waiter observes it. When
-//! several facts hold at once, the earliest variant in this order is the
-//! settlement.
+//! The later record/completion layer is responsible for publishing exactly
+//! one settlement per record and making that settlement observable to every
+//! waiter. When several facts hold at once, the earliest variant in this
+//! order is the settlement.
 //!
 //! [`SettlementEvidence`](settlement::SettlementEvidence) stores the
 //! terminal-result evidence used by this precedence in four typed fields;
