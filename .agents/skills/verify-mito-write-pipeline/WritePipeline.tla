@@ -46,8 +46,7 @@ Init ==
 WorkerFree == Serial => fifo = <<>>
 Drained(handler) == handler # SkipDrainOf => fifo = <<>>
 \* Worker-run state changes with no data effect in the model; SKILL.md maps each one.
-OtherHandlers == {"Alter", "Truncate", "Catchup", "EnterStaging", "EnterStagingResult",
-                  "ApplyStagingManifest", "EditRequest", "EditResult", "RegionReloaded"}
+OtherHandlers == {"Alter", "Truncate", "EditRequest"}
 \* Records a worker-run state change taken while a write is in flight.
 MarkChange == undrainedChange' = (undrainedChange \/ fifo # <<>>)
 
@@ -233,11 +232,12 @@ StateChangesDrained == ~undrainedChange
 ReportCoversAcked == reported >= 0 => \A i \in acked : i <= reported
 ApplyOrderIsWalOrder == \A i, j \in 1..Len(applied) : i < j => applied[i] < applied[j]
 AckedIsDurableAndApplied == \A i \in acked : i \in durable /\ i \in Range(applied)
-\* Rows of a region dropped on purpose need not be kept.
-\* Live memtables: the mutable one and the frozen one under flush; older ones are gone.
+\* Readable while the region is served. Live memtables: the mutable one and the frozen one
+\* under flush; older ones are gone.
 AckedVisible ==
-  role = "Dropped" \/
+  role \notin Gone =>
   \A i \in acked : i \in sst \/ applyMem[i] = mem \/ (flushMem # -1 /\ applyMem[i] = flushMem)
+\* Recoverable unless the region was dropped on purpose; a closed region can be reopened.
 AckedRecoverable ==
   role = "Dropped" \/ \A i \in acked : i \in sst \/ (i \in durable /\ i > obsoleteUpTo)
 EveryWriteAnswered == \A i \in Ids : [](i < nextId => <>(i \in acked \cup failed))

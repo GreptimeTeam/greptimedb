@@ -36,10 +36,10 @@ directory under `runs/` in that cache and prints the directory.
 | `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | Migration replays the WAL up to the reported id and loses acknowledged writes. |
 | `ApplyOrderIsWalOrder` | Memtable apply order equals WAL order. | Rows of one key overwrite in the wrong order, and `last_entry_id` moves back. |
 | `AckedIsDurableAndApplied` | An acknowledged write was durably appended and applied to a memtable before it was acknowledged. Whether it is still readable or recoverable is left to the next two rows. | A crash loses an acknowledged write, or a client cannot read its own write. |
-| `AckedVisible` | An acknowledged write is in an SST, the mutable memtable, or the frozen memtable under flush, unless the region was dropped. A closed region keeps its rows. | Acknowledged rows vanish from reads after a flush until restart. |
-| `AckedRecoverable` | An acknowledged write is in an SST, or durable in the WAL above `obsoleteUpTo`, unless the region was dropped. | A crash after a flush loses acknowledged writes. |
+| `AckedVisible` | While the region is served, an acknowledged write is in an SST, the mutable memtable, or the frozen memtable under flush. A closed or dropped region is not served: `handle_close_request` unregisters it and a scan looks the region up first (`engine.rs`). | Acknowledged rows vanish from reads after a flush until restart. |
+| `AckedRecoverable` | An acknowledged write is in an SST, or durable in the WAL above `obsoleteUpTo`, unless the region was dropped. This one survives a close. | A crash after a flush loses acknowledged writes. |
 | `StateChangesDrained` | No worker-run state change (`Downgrade`, `Close`, `Drop`, `FlushDone`, `OtherChange`) runs while a write is in flight. | The shared drain rule is broken; the other properties show the harm where it lands. |
-| `EveryWriteAnswered` (liveness) | Every submitted write is eventually answered, with success or failure. | A write hangs forever, and a drain never ends. |
+| `EveryWriteAnswered` (liveness) | Every write submitted to the WAL (`Submit`) is eventually answered, with success or failure. Admission before the WAL is not covered. | A write hangs forever, and a drain never ends. |
 | `NoApplyAfterAnyLeave` (contrast) | As `NoApplyAfterWorkerLeave`, but also after a role change made outside the worker. | Not a promise. It fails today too, which pins down that outside role changes keep today's guarantee and no more. |
 
 ## What the model assumes
@@ -81,21 +81,27 @@ directory under `runs/` in that cache and prints the directory.
   `Mutation` with its own op type and sequence in `RegionWriteCtx::push_mutation`
   (`region_write_ctx.rs`). A per-request install failure inside a batch (`write_mutations`
   recording an error after the append) is not modelled.
-- **What `obsoleteUpTo` means.** The position up to which the region's WAL may be discarded from
-  then on. `FlushDone` raises it; `wal.obsolete` passes it to the log store. Raft Engine compacts
-  through it (`compact_to(entry_id + 1)`) and the object store WAL releases through it, both at
-  once. `KafkaLogStore::obsolete` ignores the id: Kafka pruning is coordinated by metasrv. The
-  region reports its version's `flushed_entry_id`, which `FlushDone` sets, and its
-  `topic_latest_entry_id` in its heartbeat statistic (`heartbeat_statistic` in `region.rs`).
+- **What `obsoleteUpTo` means.** The point after which the WAL is no longer guaranteed to retain
+  the region's entries at or below it. `FlushDone` raises it and passes it to `wal.obsolete`. Raft
+  Engine compacts through it (`compact_to(entry_id + 1)`). The object store WAL hides those
+  entries on the running store and keeps the watermark in memory; a reopen restores them until a
+  later indexed object stamps the reclaim boundary, after which collection deletes the objects
+  below it (`object_store_wal/store.rs`, tests `test_store_obsolete_hides_entries_from_read_only`
+  and `test_store_stamps_the_reclaim_boundary_and_collects_below_it`). `ObsoleteAtFinish`'s
+  counterexample is data loss on these two providers, which act on the argument.
+  `KafkaLogStore::obsolete` ignores it, so that counterexample is not a Kafka loss. Kafka pruning
+  is a separate path: the region's heartbeat statistic reports its version's `flushed_entry_id`,
+  which the installed edit sets to the freeze snapshot (`flush_memtables`), and its
+  `topic_latest_entry_id` (`heartbeat_statistic` in `region.rs`).
   `LeaderRegionManifestInfo::prunable_entry_id` (`src/common/meta/src/region_registry.rs`) takes
   their max, `find_pruneable_entry_id_for_topic` the min over the topic's regions
   (`src/meta-srv/src/procedure/wal_prune/utils.rs`), and `WalPruneProcedure` deletes the records
-  before it (`src/meta-srv/src/procedure/wal_prune.rs`). So `ObsoleteAtFinish`'s counterexample
-  is immediate data loss on Raft Engine and the object store WAL, and on Kafka once that pruning
-  reaches the position. `update_topic_latest_entry_id` (`worker/handle_flush.rs`) raises
-  `topic_latest_entry_id` to the topic's latest entry id when the region's memtables are empty,
-  for example from `flush_periodically`; the model does not have it. At the sync commit no append
-  is in flight when it runs; a pipelined candidate must keep it from covering an in-flight append.
+  below that id, keeping the id itself (`src/meta-srv/src/procedure/wal_prune.rs`). A watermark
+  reported above an acknowledged entry that is in no SST is a separate Kafka defect class, which
+  the model does not have. `update_topic_latest_entry_id` (`worker/handle_flush.rs`) raises
+  `topic_latest_entry_id` to the topic's latest entry id only while the region's memtables are
+  empty, for example from `flush_periodically`. At the sync commit no append is in flight when it
+  runs; a pipelined candidate must keep it from covering an in-flight append.
 - **Recovery.** Recovery is the WAL entries above `obsoleteUpTo`. The model assumes the published
   edit's `flushed_entry_id` equals the freeze snapshot and is the replay start, so a flush that
   publishes a wrong replay start is not detected. That needs no pending tails and no higher
@@ -133,10 +139,10 @@ drains.
 | `ApplyReady`, `ApplyAny` | worker | rest of `handle_write_requests`: `fail_writes_after_lease_expiry`, `RegionWriteCtx::write_memtables` (memtables, then `publish_sequence_and_entry_id`, which calls `set_sequence_and_entry_id` in `region/version.rs`), then the waiters are answered when the context's `WriteNotify` values are dropped | `ApplyReady` applies one or more completed writes from the queue front in one step. `ApplyAny` is the broken variant (`PrefixApply = FALSE`): it picks any completed ticket and installs it the same way. |
 | `AckEarly` | worker | broken variant only: a `WriteNotify` answers before `write_memtables` installs its rows | |
 | `Downgrade` | worker | `set_role_state_gracefully` (`worker.rs`) with DowngradingLeader or Follower (`SettableRegionRoleState::is_downgrade`) calls `ManifestContext::begin_downgrade`, which makes a writable or staging leader downgrading and keeps any other role; of the model's roles only Writable moves | Guarded by the drain. Records that the worker fenced writes (`workerFenced`), also for a Follower request on a region already demoted outside the worker. |
-| `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` runs `MitoRegion::set_role_state_gracefully`, which for a Follower request sets or confirms Follower, then reads `version_control.current().last_entry_id` | The successful branch whose caller still waits. Runs any time after `Downgrade`. After a Follower report no new flush can publish. |
+| `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` runs `MitoRegion::set_role_state_gracefully`, which for a Follower request sets or confirms Follower, then reads `version_control.current().last_entry_id` | The successful branch whose caller still waits. Runs any time after `Downgrade`. After a Follower report no new flush can publish. The model sets Follower and reads `lastEntryId` in one step. The code sets or confirms Follower under the manifest lock, may wait for a checkpoint without it, releases it at the end of `MitoRegion::set_role_state_gracefully` (`region.rs`), and only then reads `last_entry_id` in the spawned task (`worker.rs`). |
 | `Close` | worker | `handle_close_request` (`worker/handle_close.rs`) removing the region | Guarded by the drain. |
 | `Drop` | worker | `handle_drop_request` (`worker/handle_drop.rs`): with no flush active, `drop_region` marks a writable leader Dropping (`set_dropping`), then the region is stopped and removed from the worker's map | Guarded by the drain. Like `Close` it ends the epoch and fences writes; the region's terminal role is `Dropped`, so the row properties stop applying. While a flush is active (`flushMem # -1`), `FlushScheduler::try_cancel_and_add_ddl` queues the drop behind it and returns before `set_dropping`, so `Drop` is not enabled. |
-| `OtherChange` | worker | one handler identity, no data effect. `DdlRequest`s dispatched by `execute_ddl_request` (`worker.rs`): `Alter` → `execute_alter_request` (`worker/handle_alter.rs`), `Truncate` → `handle_truncate_request`, `Catchup` → `handle_catchup_request`, `EnterStaging` → `handle_enter_staging_request`, `ApplyStagingManifest` → `handle_apply_staging_manifest_request`. General requests and background results in `handle_requests` / `handle_background_notify`: `EditRequest` → `handle_incoming_region_edit`, `EditResult` → `handle_region_edit_result` (`worker/handle_manifest.rs`), `EnterStagingResult` → `handle_enter_staging_result`, `RegionReloaded` → `handle_region_reloaded` (`worker/handle_reload.rs`) | Guarded by the drain. Staging and edits have separate request and result identities because each path changes region state and could skip the drain on its own. |
+| `OtherChange` | worker | one handler identity, no data effect, each one a request a writable leader takes with no earlier step: `Alter` → `execute_alter_request` (`worker/handle_alter.rs`) and `Truncate` → `handle_truncate_request` (`worker/handle_truncate.rs`), dispatched by `execute_ddl_request` (`worker.rs`), and `EditRequest` → `handle_incoming_region_edit` (`worker/handle_manifest.rs`) | Guarded by the drain. Each stands for the whole change until the region is writable again; a write that arrives meanwhile stalls or fails before the WAL (`process_write_requests`), and the model takes it after the change. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`), called outside the worker, set Follower or DowngradingLeader (`set_role`) | Not guarded by the drain and not a worker fence. A DowngradingLeader set this way can still flush. |
 | `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. Only a writable or downgrading leader: `RegionRoleState::is_flushable` also admits a staging leader, but `handle_flush_request` then refuses a staging region with rows. The mutable memtable must hold rows (`schedule_flush` returns early on empty memtables). One flush per region at a time. Every trigger goes through `FlushScheduler::schedule_flush`, for example `maybe_flush_worker`, `maybe_flush_write_regions`, `flush_for_wal_pressure`, `flush_periodically`, a Flush DDL, and the pending flush that `handle_flush_finished` starts through `FlushScheduler::on_flush_success` → `schedule_flush_task`. That last path does not repeat the role check, so a flush queued while writable can freeze after a demotion; the model leaves it out. Such a flush cannot publish as a Follower (see `FlushRead`), so it cannot drop rows or obsolete the WAL. |
 | `FlushWrite` | env | `RegionFlushTask::do_flush` → `flush_memtables` (`flush.rs`): `write_ssts` writes the rows the frozen memtable holds to SST files | The SST holds the rows applied to the frozen memtable before this step; a row applied to it later (`NoRefresh`) is in the memtable but not in the SST. No role check: the job writes SSTs in any role. |
@@ -169,6 +175,22 @@ of `OtherChange`'s handlers, leases, skip-WAL writes, sequences, and:
 - A change outside the worker from DowngradingLeader to Follower, and a DowngradingLeader request
   on a region that is already a Follower, which `MitoRegion::set_role_state_gracefully` answers
   with success and the role unchanged.
+- Handlers that need an earlier step the model lacks, so `SkipDrainOf` has no identity for them:
+  `Catchup` (`handle_catchup_request`, `worker/handle_catchup.rs`) returns without a change on a
+  writable leader not awaiting a lease, and acts only on a follower or a lease-awaiting region.
+  `EnterStaging` (`handle_enter_staging_request`) moves the region to EnteringStaging, where writes
+  stall until `EnterStagingResult` (`handle_enter_staging_result`, both in
+  `worker/handle_enter_staging.rs`); `ApplyStagingManifest`
+  (`handle_apply_staging_manifest_request`, `worker/handle_apply_staging.rs`) needs a staging
+  region. `EditResult` (`handle_region_edit_result`, `worker/handle_manifest.rs`) needs an
+  `EditRequest`'s background job, which the `EditRequest` identity stands for whole.
+  `RegionReloaded` (`handle_region_reloaded`, `worker/handle_reload.rs`) needs a follower with a
+  pending reload; it relies on the worker writing inline, so a pipelined candidate must recheck it.
+- The graceful Leader and StagingLeader branches of `SetRegionRoleStateGracefully`
+  (`MitoRegion::set_role_state_gracefully`, `region.rs`), which leave or enter staging.
+- Write admission before the WAL: role and state checks that answer a request before `Submit`,
+  and requests parked in `stalled_requests` (`process_write_requests`,
+  `worker/handle_write.rs`).
 - Graceful role changes that do not succeed for a waiting caller: a downgrade whose caller gave
   up, dropped in `set_role_state_gracefully` (`worker.rs`) or under the manifest lock; one refused
   while a reload is pending (`is_reload_pending`); and error replies.

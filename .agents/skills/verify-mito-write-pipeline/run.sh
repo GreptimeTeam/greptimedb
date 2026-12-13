@@ -40,22 +40,29 @@ for i in "${!cfgs[@]}"; do
     name="$i-$(basename "$cfg" .cfg)"
     expect="" outcome=error prop="" states=""
     if [[ -r "$cfg" ]] && tr -d '\r' <"$cfg" >"$run/$name.cfg"; then
-        # One `\* expect: <token>` line; a missing or repeated one leaves expect empty.
-        expect="$(sed -n 's/^\\\* expect:[[:blank:]]*\([^[:blank:]]\{1,\}\)[[:blank:]]*$/\1/p' "$run/$name.cfg")"
-        [[ $expect == *$'\n'* ]] && expect=""
+        # Exactly one `\* expect:` line holding one token; anything else leaves expect empty.
+        if [[ "$(grep -c '^\\\* expect:' "$run/$name.cfg")" -eq 1 ]]; then
+            expect="$(sed -n 's/^\\\* expect:[[:blank:]]*\([^[:blank:]]\{1,\}\)[[:blank:]]*$/\1/p' "$run/$name.cfg")"
+        fi
         (cd "$run" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 -deadlock \
             -metadir "$run/states/$name" -config "$name.cfg" WritePipeline.tla >"$name.out" 2>&1)
         status=$?
         out="$run/$name.out"
         # Names listed after PROPERTY or PROPERTIES, up to the next cfg keyword.
         # Replace (* ... *) block comments, nested or spanning lines, with a space and drop \* line
-        # comments, as TLC does.
+        # comments, as TLC does, outside "..." strings.
         props="$(awk '
             {
                 out = ""
                 for (i = 1; i <= length($0); i++) {
                     two = substr($0, i, 2)
-                    if (two == "(*") { if (depth == 0) out = out " "; depth++; i++ }
+                    if (instr) {
+                        out = out substr($0, i, 1)
+                        if (two ~ /^\\./) { out = out substr($0, i + 1, 1); i++ }
+                        else if (substr($0, i, 1) == "\"") instr = 0
+                    }
+                    else if (depth == 0 && substr($0, i, 1) == "\"") { instr = 1; out = out "\"" }
+                    else if (two == "(*") { if (depth == 0) out = out " "; depth++; i++ }
                     else if (depth > 0 && two == "*)") { depth--; i++ }
                     else if (depth == 0 && two == "\\*") break
                     else if (depth == 0) out = out substr($0, i, 1)
