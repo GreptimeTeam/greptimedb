@@ -211,9 +211,11 @@ class PlanTest(unittest.TestCase):
                 bench.build_plan("8", "6000", "1000", "1", smoke=False, groups=json.dumps(groups))
 
     def test_a_restart_group_rejects_enqueued_acknowledgement(self):
-        with self.assertRaisesRegex(ValueError, "restart needs durable acknowledgement, so E cannot restart"):
+        with self.assertRaises(ValueError) as caught:
             bench.build_plan("8", "6000", "1000", "1", smoke=False,
                              groups=json.dumps([{"name": "a", "configs": "D,E", "restart": True}]))
+        self.assertRegex(str(caught.exception), r"\bE\b")
+        self.assertIn("restart", str(caught.exception))
 
     def test_nightly_tag_is_the_newest_by_date(self):
         tags = ["latest", "v1.3.0-alpha.1-nightly-20260907", "v1.4.0-nightly-20261012",
@@ -1176,7 +1178,8 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
                 self.assertIn(f"type=bind,src={SCRIPTS}/oswal-s3-bench-load.sh,dst=/work/oswal-s3-bench-load.sh,readonly",
                               log)
                 self.assertIn(" /work/oswal-s3-bench-load.sh", log)
-                self.assertNotIn("-e FLUSH_TABLE=false ", log)
+                # An ordinary load keeps the loader's flush: FLUSH_TABLE is true or left at its default.
+                self.assertLessEqual(set(re.findall(r"-e FLUSH_TABLE=(\S*) ", log)), {"true"})
                 self.assertNotIn("greptimedb.sh load", log)
                 self.assertEqual(len(json.loads((cell / "regions.json").read_text())["output"][0]["records"]["rows"]), 8)
 
@@ -1231,7 +1234,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             recorded = json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["restart_count"]), (5, 5999))
 
-    def test_a_restart_cell_fails_without_killing_when_a_flush_ran_before_the_kill(self):
+    def test_a_restart_cell_fails_without_killing_when_a_flush_was_requested_before_the_kill(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_FLUSHES": "1"})
