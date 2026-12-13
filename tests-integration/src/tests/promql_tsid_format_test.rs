@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! PromQL over series whose `__tsid` comes from different storage formats.
+//! Narthex series ids as the query and the write paths name them.
 //!
 //! A Narthex physical table hashes its series ids with XXH3-128 while every other format keeps
-//! FxHash, so the same label set carries two unrelated ids in the two formats. A vector-vector
-//! binary operation that matches on `__tsid` therefore has to fall back to the labels when its
-//! operands disagree.
+//! FxHash, so two label sets whose ids collide under one hash stay two series under the other.
+//! PromQL over a Narthex table runs on the native route, so the queries here ask for it explicitly.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +32,7 @@ use datatypes::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use datatypes::arrow::record_batch::RecordBatch;
 use frontend::instance::Instance;
 use futures::SinkExt;
+use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContext;
 use tokio_postgres::NoTls;
@@ -63,38 +63,23 @@ async fn create_physical_table(instance: &Arc<Instance>, physical: &str, sst_for
 
 /// Creates one logical metric table with the `host` label and one float value over `physical`.
 async fn create_logical_table(instance: &Arc<Instance>, physical: &str, logical: &str) {
-    create_logical_table_with_labels(instance, physical, logical, "", "").await;
-}
-
-/// Creates one logical metric table with the `host` label, the extra `label_sql` labels, and one
-/// float value over `physical`. `extra_key` names the extra labels, which join `host` in the
-/// primary key.
-async fn create_logical_table_with_labels(
-    instance: &Arc<Instance>,
-    physical: &str,
-    logical: &str,
-    label_sql: &str,
-    extra_key: &str,
-) {
-    let key = if extra_key.is_empty() {
-        "host".to_string()
-    } else {
-        format!("host, {extra_key}")
-    };
     run_sql(
         instance,
         &format!(
-            "CREATE TABLE {logical} (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING{label_sql}, \
-             PRIMARY KEY({key})) ENGINE=metric WITH ('on_physical_table' = '{physical}')"
+            "CREATE TABLE {logical} (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING, \
+             PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = '{physical}')"
         ),
     )
     .await;
 }
 
-/// The `(host, value)` samples a `TQL EVAL` of `expr` answers, sorted by `host`.
-async fn eval_series(instance: &Arc<Instance>, expr: &str) -> Vec<(String, f64)> {
+/// The `(host, value)` samples a `TQL EVAL` of `expr` on the route `native` selects, sorted by
+/// `host`.
+async fn eval_series(instance: &Arc<Instance>, expr: &str, native: bool) -> Vec<(String, f64)> {
     let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
-    let mut outputs = instance.do_query(&sql, QueryContext::arc()).await;
+    let mut context = QueryContext::with_db_name(None);
+    context.set_extension(NATIVE_PROMQL_EXTENSION_KEY, native.to_string());
+    let mut outputs = instance.do_query(&sql, Arc::new(context)).await;
     assert_eq!(1, outputs.len(), "{expr}");
     let output = outputs.remove(0).unwrap();
     let batches = match output.data {
@@ -129,145 +114,9 @@ async fn eval_series(instance: &Arc<Instance>, expr: &str) -> Vec<(String, f64)>
     rows
 }
 
-/// A Narthex table and a flat table store unrelated ids for `host="host1"`, so the division has
-/// to match the two series on their labels. Matching on `__tsid` finds no partner and answers
-/// nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn binary_join_between_formats_matches_on_labels() {
-    common_telemetry::init_default_ut_logging();
-    let standalone = GreptimeDbStandaloneBuilder::new("promql_tsid_format_binary_join")
-        .build()
-        .await;
-    let instance = standalone.fe_instance();
-    create_physical_table(instance, "phy_narthex", Some("narthex")).await;
-    create_logical_table(instance, "phy_narthex", "narthex_m").await;
-    create_physical_table(instance, "phy_flat", None).await;
-    create_logical_table(instance, "phy_flat", "flat_m").await;
-    run_sql(
-        instance,
-        "INSERT INTO narthex_m (host, ts, val) VALUES ('host1', 0, 8)",
-    )
-    .await;
-    run_sql(
-        instance,
-        "INSERT INTO flat_m (host, ts, val) VALUES ('host1', 0, 2)",
-    )
-    .await;
-
-    assert_eq!(
-        vec![("host1".to_string(), 4.0)],
-        eval_series(
-            instance,
-            "narthex_m{host=\"host1\"} / flat_m{host=\"host1\"}"
-        )
-        .await
-    );
-}
-
-/// Two tables of one format still agree on their ids, so their join keeps its answer and, as
-/// `planner/test.rs` pins, its `__tsid` key.
-#[tokio::test(flavor = "multi_thread")]
-async fn binary_join_within_one_format_keeps_answering() {
-    common_telemetry::init_default_ut_logging();
-    let standalone = GreptimeDbStandaloneBuilder::new("promql_tsid_format_same_format")
-        .build()
-        .await;
-    let instance = standalone.fe_instance();
-    create_physical_table(instance, "phy_narthex", Some("narthex")).await;
-    create_physical_table(instance, "phy_flat", None).await;
-    for (physical, logical) in [
-        ("phy_narthex", "narthex_a"),
-        ("phy_narthex", "narthex_b"),
-        ("phy_flat", "flat_a"),
-        ("phy_flat", "flat_b"),
-    ] {
-        create_logical_table(instance, physical, logical).await;
-    }
-    for (table, value) in [
-        ("narthex_a", 8),
-        ("narthex_b", 2),
-        ("flat_a", 8),
-        ("flat_b", 2),
-    ] {
-        run_sql(
-            instance,
-            &format!("INSERT INTO {table} (host, ts, val) VALUES ('host1', 0, {value})"),
-        )
-        .await;
-    }
-
-    for expr in [
-        "narthex_a{host=\"host1\"} / narthex_b{host=\"host1\"}",
-        "flat_a{host=\"host1\"} / flat_b{host=\"host1\"}",
-    ] {
-        assert_eq!(
-            vec![("host1".to_string(), 4.0)],
-            eval_series(instance, expr).await,
-            "{expr}"
-        );
-    }
-}
-
-/// `or` unions the two formats' ids into one column, so the join above it may not match on them
-/// either: the Narthex id of `host1` is not the flat id the third table stores. `zone` exists on
-/// the flat side only, and the join has to match on it as well.
-#[tokio::test(flavor = "multi_thread")]
-async fn binary_join_over_a_mixed_format_or_matches_on_labels() {
-    common_telemetry::init_default_ut_logging();
-    let standalone = GreptimeDbStandaloneBuilder::new("promql_tsid_format_or_join")
-        .build()
-        .await;
-    let instance = standalone.fe_instance();
-    create_physical_table(instance, "phy_narthex", Some("narthex")).await;
-    create_physical_table(instance, "phy_flat", None).await;
-    create_logical_table(instance, "phy_narthex", "narthex_m").await;
-    for logical in ["flat_m", "flat_other"] {
-        create_logical_table_with_labels(
-            instance,
-            "phy_flat",
-            logical,
-            ", \"zone\" STRING",
-            "zone",
-        )
-        .await;
-    }
-    run_sql(
-        instance,
-        "INSERT INTO narthex_m (host, ts, val) VALUES ('host1', 0, 8)",
-    )
-    .await;
-    run_sql(
-        instance,
-        "INSERT INTO flat_m (host, zone, ts, val) VALUES ('host2', 'z1', 0, 6)",
-    )
-    .await;
-    run_sql(
-        instance,
-        "INSERT INTO flat_other (host, ts, val) VALUES ('host1', 0, 2)",
-    )
-    .await;
-    run_sql(
-        instance,
-        "INSERT INTO flat_other (host, zone, ts, val) VALUES ('host2', 'z1', 0, 3)",
-    )
-    .await;
-
-    // `host1` carries no `zone` on either side, `host2` carries `z1` on both: the join matches both
-    // series although only the flat operand has the label at all.
-    assert_eq!(
-        vec![("host1".to_string(), 4.0), ("host2".to_string(), 2.0)],
-        eval_series(
-            instance,
-            "(narthex_m{host=~\"host1|host2\"} or flat_m{host=~\"host1|host2\"}) \
-             / flat_other{host=~\"host1|host2\"}"
-        )
-        .await,
-    );
-}
-
 /// Two label sets whose FxHash ids collide stay two series in a Narthex table, because its ids
 /// come from XXH3: the query layer keys series by `__tsid`, and the old hash made it read them as
-/// one.
+/// one. A Narthex table answers PromQL on the native route only, so the query asks for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -295,13 +144,23 @@ async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
             ("host_000480".to_string(), 1.0),
             ("host_002100".to_string(), 2.0)
         ],
-        eval_series(instance, "narthex_coll{host=~\"host_000480|host_002100\"}").await,
+        eval_series(
+            instance,
+            "narthex_coll{host=~\"host_000480|host_002100\"}",
+            true
+        )
+        .await,
     );
     // The ids are the ones a release before Narthex wrote, so the flat table still reads the two
     // labels as one series.
     assert_eq!(
         vec![("host_000480".to_string(), 1.0)],
-        eval_series(instance, "flat_coll{host=~\"host_000480|host_002100\"}").await,
+        eval_series(
+            instance,
+            "flat_coll{host=~\"host_000480|host_002100\"}",
+            false
+        )
+        .await,
     );
 }
 

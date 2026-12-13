@@ -12032,7 +12032,6 @@ dependencies = [
  "log-query",
  "meter-core",
  "meter-macros",
- "mito-codec",
  "moka",
  "nalgebra",
  "object-store",
