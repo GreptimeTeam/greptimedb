@@ -154,8 +154,9 @@ Remove(handler) ==
 \* Worker: close the region, in any role.
 Close == role # "Closed" /\ Remove("Close")
 
-\* Worker: drop the region. Only a writable leader can be marked dropping.
-Drop == role = "Writable" /\ Remove("Drop")
+\* Worker: drop the region. Only a writable leader can be marked dropping, and a drop that
+\* arrives while a flush is active is queued behind it instead.
+Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop")
 
 \* Worker: another state change that shares the drain.
 OtherChange ==

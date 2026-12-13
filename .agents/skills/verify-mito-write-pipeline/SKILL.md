@@ -120,7 +120,7 @@ state change drains.
 | `Downgrade` | worker | `set_role_state_gracefully` (`worker.rs`) with DowngradingLeader or Follower (`is_downgrade`) calls `ManifestContext::begin_downgrade`, which makes a writable or staging leader downgrading and keeps any other role. The model has no staging role, so of its roles only Writable moves | Guarded by the drain. Records that the worker fenced writes (`workerFenced`), also for a Follower request on a region already demoted outside the worker. |
 | `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` runs `MitoRegion::set_role_state_gracefully`, which for a Follower request sets or confirms Follower, then reads `version_control.current().last_entry_id` | The successful branch whose caller still waits. Runs any time after `Downgrade`. After a Follower report no new flush can publish. A Follower reply then waits on `wal.durability_barrier`, which never waits under the durable contract. |
 | `Close` | worker | `handle_close_request` (`worker/handle_close.rs`) removing the region | Guarded by the drain. Stands for a close that removes the region. |
-| `Drop` | worker | `handle_drop_request` (`worker/handle_drop.rs`): `set_dropping` marks a writable leader Dropping, then the region is stopped and removed from the worker's map | Guarded by the drain. Stands for a drop that succeeds; like `Close` it ends the epoch and fences writes. |
+| `Drop` | worker | `handle_drop_request` (`worker/handle_drop.rs`): with no flush active, `drop_region` marks a writable leader Dropping (`set_dropping`), then the region is stopped and removed from the worker's map | Guarded by the drain. Stands for a drop that succeeds; like `Close` it ends the epoch and fences writes. While a flush is active (`flushMem # -1`), `FlushScheduler::try_cancel_and_add_ddl` queues the drop behind it and returns before `set_dropping`, so `Drop` is not enabled. |
 | `OtherChange` | worker | one handler identity, no data effect. `DdlRequest`s dispatched by `execute_ddl_request` (`worker.rs`): `Alter` → `execute_alter_request` (`worker/handle_alter.rs`), `Truncate` → `handle_truncate_request`, `Catchup` → `handle_catchup_request`, `EnterStaging` → `handle_enter_staging_request`, `ApplyStagingManifest` → `handle_apply_staging_manifest_request`. General requests and background results in `handle_requests` / `handle_background_notify`: `EditRequest` → `handle_incoming_region_edit`, `EditResult` → `handle_region_edit_result` (`worker/handle_manifest.rs`), `EnterStagingResult` → `handle_enter_staging_result`, `RegionReloaded` → `handle_region_reloaded` (`worker/handle_reload.rs`) | Guarded by the drain. Staging and edits have separate request and result identities because each path changes region state and could skip the drain on its own. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`), called outside the worker, set Follower or DowngradingLeader (`set_role`) | Not guarded by the drain and not a worker fence. A DowngradingLeader set this way can still flush. |
 | `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. Only a writable or downgrading leader: `RegionRoleState::is_flushable` also admits a staging leader, but `handle_flush_request` then refuses a staging region with rows, and the model has no staging. The mutable memtable must hold rows (`schedule_flush` returns early on empty memtables). One flush per region at a time. Every trigger goes through `FlushScheduler::schedule_flush`, for example `maybe_flush_worker`, `maybe_flush_write_regions`, `flush_for_wal_pressure`, `flush_periodically`, a Flush DDL, and the pending flush that `handle_flush_finished` starts through `FlushScheduler::on_flush_success` → `schedule_flush_task`. That last path does not repeat the role check, so a flush queued while writable can freeze after a demotion; the model leaves it out. Such a flush cannot publish as a Follower (see `FlushRead`), so it cannot drop rows or obsolete the WAL. |
@@ -134,11 +134,13 @@ per-request install failures, re-promotion, pending local tails, and WALs that a
 persistence. Also not modelled:
 
 - Handlers without their own `SkipDrainOf` identity: the `SyncRegion` request
-  (`handle_region_sync`, `worker/handle_manifest.rs`) and, in `handle_background_notify`, the
-  truncate result `BackgroundNotify::Truncate` and `DiscardUnflushed` (`handle_truncate_result`,
-  `handle_discard_unflushed_result` in `worker/handle_truncate.rs`) and the alter result
-  `RegionChange` (`handle_manifest_region_change_result`). The `Alter` and `Truncate` identities
-  stand for the requests only.
+  (`handle_region_sync`, `worker/handle_manifest.rs`) and these worker-run results in
+  `handle_background_notify`: the truncate result `BackgroundNotify::Truncate` and
+  `DiscardUnflushed` (`handle_truncate_result`, `handle_discard_unflushed_result` in
+  `worker/handle_truncate.rs`), the alter result `RegionChange`
+  (`handle_manifest_region_change_result`), and `CompactionFinished` and `CopyRegionFromFinished`
+  (`worker/handle_compaction.rs`, `worker/handle_copy_region.rs`; both call
+  `apply_published_edit`). The `Alter` and `Truncate` identities stand for the requests only.
 - A second report in one epoch. Migration requests DowngradingLeader, then flushes, then
   requests Follower and forwards that second `last_entry_id`
   (`src/datanode/src/heartbeat/handler/downgrade_region.rs`). The model checks one graceful report per epoch; that the second covers at
@@ -152,15 +154,22 @@ persistence. Also not modelled:
 - Closes that do not remove the region at once: a close refused because a region with rows cannot
   flush, one deferred behind a flush, and a `flush_on_close` close finished by
   `handle_flush_finished` (`worker/handle_flush.rs`).
-- Drops that do not succeed: `set_dropping` expects a writable or staging leader, so a drop of a
-  region in any other role returns an error, and a failure after the region is marked Dropping
-  restores its state (`worker/handle_drop.rs`).
+- Drops that do not finish as one step (`worker/handle_drop.rs`). A drop of a region that is not
+  a writable or staging leader returns an error. A drop queued behind an active flush by
+  `try_cancel_and_add_ddl` runs later. If writing the dropping marker fails, `drop_region` rolls
+  the state back to the one the drop started from. A WAL cleanup error after `region.stop()` and
+  `remove_region` fails the request, but the region stays removed.
+- A missed completion wake. The serial worker awaits the WAL inline (`handle_write_requests`
+  awaits `write_wal`), so at the sync commit there is no wake path. A pipelined worker that misses
+  a completion notification is not modelled; see **Fairness** under the assumptions.
 - Out-of-order append completion, and a failure of a later append while an earlier one is still
   pending.
 - The manifest's replay start. Recovery is modelled as the WAL entries above `obsoleteUpTo`. The
   model assumes the published edit's `flushed_entry_id`, which `RegionManifest::wal_replay_start`
   (`manifest/action.rs`) returns for `region/opener.rs`, equals the freeze snapshot, so a flush
-  that publishes a wrong replay start is not detected. Between `FlushRead` and `FlushDone`,
+  that publishes a wrong replay start is not detected. This simple case also assumes no pending
+  tails and no higher handoff floor, both of which `wal_replay_start` takes the max with, and no
+  higher replay checkpoint, which `region/opener.rs` takes the max with. Between `FlushRead` and `FlushDone`,
   `AckedRecoverable` is checked against the WAL position, not the manifest's.
 
 Bounds: entry ids 1..5, at most 4 in-flight writes, at most 2 freezes. A pass covers these bounds
@@ -196,12 +205,13 @@ serial loop: `Trunk.cfg`, `Serial = TRUE`. Covered code: `RegionWorkerLoop::run`
 `process_write_requests`, `write_wal`, `fail_writes_after_lease_expiry`
 (`worker/handle_write.rs`); `RegionWriteCtx::new`, `write_memtables` (`region_write_ctx.rs`);
 `freeze_mutable`, `set_sequence_and_entry_id` (`region/version.rs`); `schedule_flush_task`,
-`into_flush_job`, `flush_memtables` (`flush.rs`); `handle_flush_finished`
+`into_flush_job`, `flush_memtables`, `try_cancel_and_add_ddl` (`flush.rs`); `handle_flush_finished`
 (`worker/handle_flush.rs`); `handle_close_request` (`worker/handle_close.rs`);
 `handle_drop_request` (`worker/handle_drop.rs`);
 `MitoEngine::set_region_role` (`engine.rs`); `MitoRegion::set_role_state_gracefully`,
 `set_role`, `update_manifest`, `ManifestContext::begin_downgrade` (`region.rs`);
-`cap_wal_release` (`manifest/action.rs`); `DurabilityBarrier::wait` (`wal.rs`); and the
+`cap_wal_release`, `RegionManifest::wal_replay_start` (`manifest/action.rs`);
+`RegionOpener::maybe_open` (`region/opener.rs`); `DurabilityBarrier::wait` (`wal.rs`); and the
 `append_batch` contracts of the object store WAL, Kafka and Raft Engine that the assumptions cite
 (`src/log-store/src/`). The WAL defaults that decide whether a deployment is in scope, the
 object store WAL's `ack_mode` and Raft Engine's `sync_write` (`src/common/wal/src/config/`), are
@@ -211,6 +221,7 @@ inputs to the same check. Check them with:
 git diff 4fc21410cfd -- src/mito2/src/worker.rs src/mito2/src/worker/ \
     src/mito2/src/region_write_ctx.rs src/mito2/src/region.rs src/mito2/src/region/version.rs \
     src/mito2/src/flush.rs src/mito2/src/engine.rs src/mito2/src/manifest/action.rs \
+    src/mito2/src/region/opener.rs \
     src/mito2/src/wal.rs src/log-store/src/ src/common/wal/src/config/ \
     src/datanode/src/heartbeat/handler/downgrade_region.rs
 ```
