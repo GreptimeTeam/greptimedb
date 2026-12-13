@@ -8614,8 +8614,20 @@ mod tests {
         );
     }
 
+    /// Serializes the tests that read `EXEMPLAR_DROPPED_ROW_COUNT`, which is process-wide
+    /// (one process per test only under nextest).
+    static EXEMPLAR_DROP_METRIC_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    fn exemplar_dropped_count(reason: &str) -> u64 {
+        crate::metrics::EXEMPLAR_DROPPED_ROW_COUNT
+            .with_label_values(&[reason])
+            .get()
+    }
+
     #[tokio::test]
     async fn test_exemplar_write_drops_unresolved_sources() {
+        let _guard = EXEMPLAR_DROP_METRIC_TEST_LOCK.lock().await;
         let metric_table = |table_id: TableId, name: &str, tags: &[&str], option| {
             make_custom_table_ref_with_options(
                 table_id,
@@ -8719,6 +8731,243 @@ mod tests {
         assert_eq!(datanode_rx.try_recv().unwrap(), 2);
         assert!(datanode_rx.try_recv().is_err());
         assert!(ddl.requests.lock().unwrap().is_empty());
+    }
+
+    /// Source tables for the drop-count tests: logical `cpu{job}` and `disk{job, host}`.
+    fn exemplar_drop_count_sources() -> [TableRef; 3] {
+        let metric_table = |table_id: TableId, name: &str, tags: &[&str], option| {
+            make_custom_table_ref_with_options(
+                table_id,
+                DEFAULT_SCHEMA_NAME,
+                name,
+                METRIC_ENGINE_NAME,
+                "ts",
+                TimeUnit::Millisecond,
+                &[("val", ConcreteDataType::float64_datatype())],
+                tags,
+                &[option],
+            )
+        };
+        let physical = metric_table(
+            80,
+            "phy",
+            &["job", "host"],
+            (PHYSICAL_TABLE_METADATA_KEY, "true"),
+        );
+        let cpu = metric_table(81, "cpu", &["job"], (LOGICAL_TABLE_METADATA_KEY, "phy"));
+        let disk = metric_table(
+            82,
+            "disk",
+            &["job", "host"],
+            (LOGICAL_TABLE_METADATA_KEY, "phy"),
+        );
+        [physical, cpu, disk]
+    }
+
+    /// `cpu` resolves, `missing` has no source table, and `disk` carries `host`.
+    fn exemplar_drop_count_batch() -> ExemplarBatch {
+        let exemplar = |metric: &str, series_labels: &[(&str, &str)]| Exemplar {
+            metric: metric.into(),
+            series_labels: Arc::new(
+                series_labels
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            ),
+            timestamp: 1_000,
+            value: 1.5,
+            labels: BTreeMap::from([("trace_id".into(), "abc".into())]),
+        };
+        ExemplarBatch::try_new(vec![
+            exemplar("cpu", &[("job", "api")]),
+            exemplar("missing", &[("job", "api")]),
+            exemplar("disk", &[("job", "api"), ("host", "h1")]),
+        ])
+        .unwrap()
+    }
+
+    /// A request that fails because the destination is missing and automatic DDL is
+    /// disabled must not count the unresolved source it dropped, or every client retry
+    /// counts it again.
+    #[tokio::test]
+    async fn test_exemplar_unresolved_source_count_skips_failed_destination() {
+        let _guard = EXEMPLAR_DROP_METRIC_TEST_LOCK.lock().await;
+        let [physical, cpu, disk] = exemplar_drop_count_sources();
+        let (inserter, executor, _ddl, _catalog, _kv_backend) =
+            make_ddl_test_harness(&[&physical, &cpu, &disk], false).await;
+        let unresolved_before = exemplar_dropped_count("unresolved_source");
+        let err = inserter
+            .handle_exemplar_inserts(exemplar_drop_count_batch(), default_ctx(), &executor, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("auto-create table is disabled"),
+            "{err}"
+        );
+        assert_eq!(
+            exemplar_dropped_count("unresolved_source"),
+            unresolved_before
+        );
+    }
+
+    /// The exemplar destination with only the `job` tag, so `disk{host}` is dropped.
+    fn exemplar_drop_count_destination() -> TableInfoRef {
+        test_exemplar_table_info(
+            83,
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            &["job"],
+            false,
+        )
+    }
+
+    /// Writes the drop-count batch and returns its written rows, or the write's error whether
+    /// the call fails or, with confirmed writes, its write progress reports the failure.
+    async fn write_exemplar_drop_count_batch(
+        inserter: &Inserter,
+        executor: &StatementExecutor,
+        ctx: QueryContextRef,
+    ) -> std::result::Result<usize, String> {
+        match inserter
+            .handle_exemplar_inserts(exemplar_drop_count_batch(), ctx, executor, &[])
+            .await
+        {
+            Ok(output) => output
+                .write_progress()
+                .await
+                .into_result()
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// The destination lacks `host`, so `disk` is dropped for a missing destination tag. A
+    /// failed write counts neither drop, whether it returns `Err` or, with the confirmed
+    /// writes remote write and OTLP use, reports the failure through its write progress. The
+    /// retry against a healthy datanode counts each drop once.
+    #[tokio::test]
+    async fn test_exemplar_missing_destination_tag_count_skips_failed_write() {
+        let _guard = EXEMPLAR_DROP_METRIC_TEST_LOCK.lock().await;
+        let [physical, cpu, disk] = exemplar_drop_count_sources();
+        let destination = exemplar_drop_count_destination();
+        let destination_table = table::dist_table::DistTable::table(destination.clone());
+        for ctx in [
+            Arc::new(default_ctx().with_confirmed_writes()),
+            default_ctx(),
+        ] {
+            let unresolved_before = exemplar_dropped_count("unresolved_source");
+            let missing_tag_before = exemplar_dropped_count("missing_destination_tag");
+            for is_datanode_failing in [true, false] {
+                let (datanode_tx, _datanode_rx) = mpsc::unbounded_channel();
+                let (flownode_tx, _flownode_rx) = mpsc::unbounded_channel();
+                let node_manager = Arc::new(RecordingNodeManager {
+                    datanode_dispatch: datanode_tx,
+                    flownode_dispatch: flownode_tx,
+                    gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                    fail_flownode: false,
+                    fail_datanode: is_datanode_failing,
+                    reject_region: None,
+                    reject_entries: Arc::new(std::sync::Mutex::new(Default::default())),
+                    zero_ack: false,
+                });
+                let (inserter, executor, _ddl, _catalog, kv_backend) =
+                    make_ddl_test_harness_with_node_manager(
+                        &[&physical, &cpu, &disk, &destination_table],
+                        false,
+                        node_manager,
+                    )
+                    .await;
+                register_unpartitioned_table_route(&kv_backend, &destination).await;
+                let written =
+                    write_exemplar_drop_count_batch(&inserter, &executor, ctx.clone()).await;
+                let confirmed = ctx.confirmed_writes();
+                if is_datanode_failing {
+                    assert!(written.is_err(), "confirmed: {confirmed}");
+                    assert_eq!(
+                        (
+                            exemplar_dropped_count("unresolved_source"),
+                            exemplar_dropped_count("missing_destination_tag"),
+                        ),
+                        (unresolved_before, missing_tag_before),
+                        "drops counted for a failed write, confirmed: {confirmed}"
+                    );
+                } else {
+                    assert_eq!(written, Ok(1), "confirmed: {confirmed}");
+                }
+            }
+            assert_eq!(
+                (
+                    exemplar_dropped_count("unresolved_source"),
+                    exemplar_dropped_count("missing_destination_tag"),
+                ),
+                (unresolved_before + 1, missing_tag_before + 1),
+                "confirmed: {}",
+                ctx.confirmed_writes()
+            );
+        }
+    }
+
+    struct FailingBatcher;
+
+    #[async_trait::async_trait]
+    impl PendingRowsBatcher for FailingBatcher {
+        async fn acquire(&self, _: usize, _: u64) -> Result<PendingRowsPermit> {
+            Ok(Arc::new(()))
+        }
+
+        async fn submit(
+            &self,
+            _table_info: TableInfoRef,
+            _batch: arrow::record_batch::RecordBatch,
+            _ctx: QueryContextRef,
+            _permit: PendingRowsPermit,
+        ) -> Result<Output> {
+            InvalidInsertRequestSnafu {
+                reason: "test batcher failure",
+            }
+            .fail()
+        }
+    }
+
+    /// With confirmed writes, `collect_batcher_outputs` reports a batcher failure through the
+    /// output's write progress, so the drops must wait for that progress as well.
+    #[tokio::test]
+    async fn test_exemplar_drop_count_skips_failed_confirmed_batch() {
+        let _guard = EXEMPLAR_DROP_METRIC_TEST_LOCK.lock().await;
+        let [physical, cpu, disk] = exemplar_drop_count_sources();
+        let destination = exemplar_drop_count_destination();
+        let destination_table = table::dist_table::DistTable::table(destination.clone());
+        let (harness_inserter, executor, _ddl, catalog, kv_backend) =
+            make_ddl_test_harness(&[&physical, &cpu, &disk, &destination_table], false).await;
+        register_unpartitioned_table_route(&kv_backend, &destination).await;
+        let inserter = Inserter::new(
+            catalog,
+            harness_inserter.partition_manager().clone(),
+            Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
+            Arc::new(new_table_flownode_set_cache(
+                String::new(),
+                Cache::new(100),
+                kv_backend,
+            )),
+            false,
+        )
+        .with_pending_rows_batcher(Some(Arc::new(FailingBatcher)));
+        let mut ctx = default_ctx().with_confirmed_writes();
+        ctx.set_batching_enabled(true);
+        let unresolved_before = exemplar_dropped_count("unresolved_source");
+        let missing_tag_before = exemplar_dropped_count("missing_destination_tag");
+
+        let written = write_exemplar_drop_count_batch(&inserter, &executor, Arc::new(ctx)).await;
+
+        let error = written.unwrap_err();
+        assert!(error.contains("test batcher failure"), "{error}");
+        assert_eq!(
+            (
+                exemplar_dropped_count("unresolved_source"),
+                exemplar_dropped_count("missing_destination_tag"),
+            ),
+            (unresolved_before, missing_tag_before)
+        );
     }
 
     #[tokio::test]
