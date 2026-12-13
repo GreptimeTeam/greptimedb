@@ -854,7 +854,7 @@ for arg in "$@"; do
     [[ "$arg" != */metrics ]] || {
         [[ "$FAKE_METRICS_RC" == 0 ]] || exit "$FAKE_METRICS_RC"
         # A server that never requested a flush has no flush counter series.
-        [[ -z "${FAKE_FLUSHES:-}" ]] || echo "greptime_mito_flush_requests_total{reason=\"Manual\"} $FAKE_FLUSHES"
+        [[ -z "${FAKE_FLUSHES:-}" ]] || echo "greptime_mito_flush_requests_total{reason=\"${FAKE_FLUSH_REASON:-Manual}\"} $FAKE_FLUSHES"
         printf '%s\n' 'greptime_logstore_object_store_wal_poisoned_total 1' 'other_total 2' \
             'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5' \
             'opendal_operation_duration_seconds_bucket{operation="read",scheme="s3",le="1"} 4'
@@ -879,10 +879,10 @@ done
 class CellLifecycleTest(unittest.TestCase):  # the run script against fake docker and curl
 
     def run_cells(self, root, load_rc, metrics_rc=0, restart=False, count=6000, groups="", images="", checked=None,
-                  env=None, configs="D,E"):
+                  env=None, configs="D,E", bins=None):
         bin_dir = root / "bin"
         bin_dir.mkdir()
-        for name, body in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL)):
+        for name, body in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), *(bins or {}).items()):
             (bin_dir / name).write_text(body)
             (bin_dir / name).chmod(0o755)
         plan = bench.build_plan("8", "6000", "1000", "1", smoke=False, configs=configs, restart=restart,
@@ -1178,8 +1178,8 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
                 self.assertIn(f"type=bind,src={SCRIPTS}/oswal-s3-bench-load.sh,dst=/work/oswal-s3-bench-load.sh,readonly",
                               log)
                 self.assertIn(" /work/oswal-s3-bench-load.sh", log)
-                # An ordinary load keeps the loader's flush: FLUSH_TABLE is true or left at its default.
-                self.assertLessEqual(set(re.findall(r"-e FLUSH_TABLE=(\S*) ", log)), {"true"})
+                # An ordinary load keeps the loader's flush: FLUSH_TABLE is true, empty or absent.
+                self.assertLessEqual(set(re.findall(r"-e FLUSH_TABLE=(\S*) ", log)), {"", "true"})
                 self.assertNotIn("greptimedb.sh load", log)
                 self.assertEqual(len(json.loads((cell / "regions.json").read_text())["output"][0]["records"]["rows"]), 8)
 
@@ -1237,10 +1237,23 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
     def test_a_restart_cell_fails_without_killing_when_a_flush_was_requested_before_the_kill(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_FLUSHES": "1"})
+            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_FLUSHES": "1", "FAKE_FLUSH_REASON": "Periodically"})
             self.assertNotEqual(cells.returncode, 0)
             self.assertIn("1-8-D: Mito recorded a flush request before the kill", cells.stderr)
             self.assertEqual(json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())["exit_code"], 12)
+            self.assertNotIn("docker kill", log)
+
+    def test_a_scrape_whose_copy_fails_fails_the_restart_cell_before_the_kill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # grep cannot write the filtered copy of a scrape.
+            grep = '#!/usr/bin/env bash\n[[ "$*" != *metrics.all* ]] || exit 2\nexec /usr/bin/grep "$@"\n'
+            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", bins={"grep": grep})
+            self.assertNotEqual(cells.returncode, 0)
+            cell = root / "results" / "cells" / "1-8-D"
+            recorded = json.loads((cell / "cell.json").read_text())
+            self.assertEqual((recorded["exit_code"], recorded["metrics_scraped"]), (4, False))
+            self.assertFalse((cell / "metrics.prom").exists())
             self.assertNotIn("docker kill", log)
 
     def test_a_partitioned_restart_cell_loads_without_the_explicit_flush(self):

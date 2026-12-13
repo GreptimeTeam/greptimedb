@@ -106,10 +106,13 @@ generate() {
 # Scrape once per server, after the load succeeded or failed, while it still runs:
 # the loaded server into metrics.prom, a restarted one into metrics-restart.prom.
 scrape_metrics() {
+    local status=0
     curl --noproxy '*' -fsS --max-time 30 http://127.0.0.1:4000/metrics > "$dir/metrics.all" || { rm -f "$dir/metrics.all"; return 1; }
     grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
-        "$dir/metrics.all" > "$dir/metrics$phase.prom" || true
+        "$dir/metrics.all" > "$dir/metrics$phase.prom" || status=$?
     rm -f "$dir/metrics.all"
+    # grep exits 1 when nothing matched, and above 1 when it failed, for example to write the copy.
+    ((status <= 1)) || { rm -f "$dir/metrics$phase.prom"; return 1; }
     case "$phase" in "") metrics_scraped=true ;; -restart) restart_scraped=true ;; esac
 }
 
