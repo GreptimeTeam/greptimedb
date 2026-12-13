@@ -50,16 +50,15 @@ for i in "${!cfgs[@]}"; do
         out="$run/$name.out"
         # Names listed after PROPERTY or PROPERTIES, up to the next cfg keyword.
         # Replace (* ... *) block comments, nested or spanning lines, with a space and drop \* line
-        # comments, as TLC does, outside "..." strings.
+        # comments, as TLC does, outside "..." strings, and reduce each string to an opaque "".
         props="$(awk '
             {
                 out = ""
                 for (i = 1; i <= length($0); i++) {
                     two = substr($0, i, 2)
                     if (instr) {
-                        out = out substr($0, i, 1)
-                        if (two ~ /^\\./) { out = out substr($0, i + 1, 1); i++ }
-                        else if (substr($0, i, 1) == "\"") instr = 0
+                        if (two ~ /^\\./) i++
+                        else if (substr($0, i, 1) == "\"") { instr = 0; out = out "\"" }
                     }
                     else if (depth == 0 && substr($0, i, 1) == "\"") { instr = 1; out = out "\"" }
                     else if (two == "(*") { if (depth == 0) out = out " "; depth++; i++ }

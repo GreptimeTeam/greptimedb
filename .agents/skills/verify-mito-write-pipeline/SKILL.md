@@ -33,7 +33,7 @@ directory under `runs/` in that cache and prints the directory.
 | Property | Holds when | Harm if broken |
 | --- | --- | --- |
 | `NoApplyAfterWorkerLeave` | No write is applied after the worker fenced writes: a graceful change to DowngradingLeader or Follower, a close, or a drop. A downgrade made outside the worker does not count. | The new leader misses a write the old leader applied after its downgrade. |
-| `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | Migration replays the WAL up to the reported id and loses acknowledged writes. |
+| `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | The destination can finish catchup without establishing that it covers a later acknowledged write: `remote_wal_catchup` (`region/catchup.rs`) replays without an upper bound and only checks it reached the reported id. On the handover path the report is the replay's upper bound (`hand_over` in `worker/handle_catchup.rs`), so the write is lost. |
 | `ApplyOrderIsWalOrder` | Memtable apply order equals WAL order. | Rows of one key overwrite in the wrong order, and `last_entry_id` moves back. |
 | `AckedIsDurableAndApplied` | An acknowledged write was durably appended and applied to a memtable before it was acknowledged. Whether it is still readable or recoverable is left to the next two rows. | A crash loses an acknowledged write, or a client cannot read its own write. |
 | `AckedVisible` | While the region is served, an acknowledged write is in an SST, the mutable memtable, or the frozen memtable under flush. A closed or dropped region is not served: `handle_close_request` unregisters it and a scan looks the region up first (`engine.rs`). | Acknowledged rows vanish from reads after a flush until restart. |
@@ -142,7 +142,7 @@ drains.
 | `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` runs `MitoRegion::set_role_state_gracefully`, which for a Follower request sets or confirms Follower, then reads `version_control.current().last_entry_id` | The successful branch whose caller still waits. Runs any time after `Downgrade`. After a Follower report no new flush can publish. The model sets Follower and reads `lastEntryId` in one step. The code sets or confirms Follower under the manifest lock, may wait for a checkpoint without it, releases it at the end of `MitoRegion::set_role_state_gracefully` (`region.rs`), and only then reads `last_entry_id` in the spawned task (`worker.rs`). |
 | `Close` | worker | `handle_close_request` (`worker/handle_close.rs`) removing the region | Guarded by the drain. |
 | `Drop` | worker | `handle_drop_request` (`worker/handle_drop.rs`): with no flush active, `drop_region` marks a writable leader Dropping (`set_dropping`), then the region is stopped and removed from the worker's map | Guarded by the drain. Like `Close` it ends the epoch and fences writes; the region's terminal role is `Dropped`, so the row properties stop applying. While a flush is active (`flushMem # -1`), `FlushScheduler::try_cancel_and_add_ddl` queues the drop behind it and returns before `set_dropping`, so `Drop` is not enabled. |
-| `OtherChange` | worker | one handler identity, no data effect, each one a request a writable leader takes with no earlier step: `Alter` → `execute_alter_request` (`worker/handle_alter.rs`) and `Truncate` → `handle_truncate_request` (`worker/handle_truncate.rs`), dispatched by `execute_ddl_request` (`worker.rs`), and `EditRequest` → `handle_incoming_region_edit` (`worker/handle_manifest.rs`) | Guarded by the drain. Each stands for the whole change until the region is writable again; a write that arrives meanwhile stalls or fails before the WAL (`process_write_requests`), and the model takes it after the change. |
+| `OtherChange` | worker | one handler identity, no data effect, each one a request a writable leader with no active flush takes with no earlier step: `Alter` → `execute_alter_request` (`worker/handle_alter.rs`) and `Truncate` → `handle_truncate_request` (`worker/handle_truncate.rs`), dispatched by `execute_ddl_request` (`worker.rs`), and `EditRequest` → `handle_incoming_region_edit` (`worker/handle_manifest.rs`) | Guarded by the drain. In another role the code rejects these (`writable_non_staging_region`, `handle_incoming_region_edit`), and during a flush it queues them behind it (`try_cancel_and_add_ddl`, the alter's pending flush, `scheduler_blocks_region_edits`); an alter's follower path for skip-WAL options and its fast path for other options are not modelled. Each stands for the whole change until the region is writable again; a write that arrives meanwhile stalls or fails before the WAL (`process_write_requests`), and the model takes it after the change. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`), called outside the worker, set Follower or DowngradingLeader (`set_role`) | Not guarded by the drain and not a worker fence. A DowngradingLeader set this way can still flush. |
 | `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. Only a writable or downgrading leader: `RegionRoleState::is_flushable` also admits a staging leader, but `handle_flush_request` then refuses a staging region with rows. The mutable memtable must hold rows (`schedule_flush` returns early on empty memtables). One flush per region at a time. Every trigger goes through `FlushScheduler::schedule_flush`, for example `maybe_flush_worker`, `maybe_flush_write_regions`, `flush_for_wal_pressure`, `flush_periodically`, a Flush DDL, and the pending flush that `handle_flush_finished` starts through `FlushScheduler::on_flush_success` → `schedule_flush_task`. That last path does not repeat the role check, so a flush queued while writable can freeze after a demotion; the model leaves it out. Such a flush cannot publish as a Follower (see `FlushRead`), so it cannot drop rows or obsolete the WAL. |
 | `FlushWrite` | env | `RegionFlushTask::do_flush` → `flush_memtables` (`flush.rs`): `write_ssts` writes the rows the frozen memtable holds to SST files | The SST holds the rows applied to the frozen memtable before this step; a row applied to it later (`NoRefresh`) is in the memtable but not in the SST. No role check: the job writes SSTs in any role. |
@@ -176,8 +176,8 @@ of `OtherChange`'s handlers, leases, skip-WAL writes, sequences, and:
   on a region that is already a Follower, which `MitoRegion::set_role_state_gracefully` answers
   with success and the role unchanged.
 - Handlers that need an earlier step the model lacks, so `SkipDrainOf` has no identity for them:
-  `Catchup` (`handle_catchup_request`, `worker/handle_catchup.rs`) returns without a change on a
-  writable leader not awaiting a lease, and acts only on a follower or a lease-awaiting region.
+  `Catchup` (`handle_catchup_request`, `worker/handle_catchup.rs`) returns early on a writable
+  leader that does not await a lease.
   `EnterStaging` (`handle_enter_staging_request`) moves the region to EnteringStaging, where writes
   stall until `EnterStagingResult` (`handle_enter_staging_result`, both in
   `worker/handle_enter_staging.rs`); `ApplyStagingManifest`
@@ -209,25 +209,13 @@ and this model, not the whole engine.
 
 ## Configs
 
-All configs use the bounds above. The constants are defined in `WritePipeline.tla`. The broken
-variants are built on `Pipeline` constants, so they check the pipelined candidate. While the code
-is at the sync commit (the serial loop), rebuild a variant on `Trunk` constants to check today's
-code.
-
-| Config | Constants | Code it stands for | Expect |
-| --- | --- | --- | --- |
-| `Trunk` | `Serial = TRUE`, `RefreshAtApply = FALSE` | today's loop, at the sync commit | pass |
-| `TrunkExternal` | as `Trunk` | today's loop with a role change outside the worker | `NoApplyAfterAnyLeave` fails |
-| `Pipeline` | `Serial = FALSE`, `RefreshAtApply = TRUE` | worker that queues submitted appends, drains before each state change it runs, and applies the completed queue front into the memtable current at apply time | pass |
-| `PipelineExternal` | as `Pipeline` | as above, with a role change outside the worker | `NoApplyAfterAnyLeave` fails |
-| `NoDrain`, `NoDrainReport` | `SkipDrainOf = "Downgrade"` | the drain before a downgrade removed | `NoApplyAfterWorkerLeave`, `ReportCoversAcked` |
-| `NoFlushDrain`, `NoAlterDrain` | `SkipDrainOf = "FlushResult"`, `"Alter"` | only the drain before a flush result, or before an alter, removed | `StateChangesDrained` |
-| `NoRefresh` | `RefreshAtApply = FALSE` | pipelined apply writes into the memtable captured at prepare time | `AckedVisible` |
-| `NotPrefix` | `PrefixApply = FALSE` | any completed append applied, not only the queue front | `ApplyOrderIsWalOrder` |
-| `NoWaitDurable` | `WaitDurable = FALSE` | apply before the append completes | `AckedIsDurableAndApplied` |
-| `AckBeforeApply` | `AckAfterApply = FALSE` | answer a durable write before installing it | `AckedIsDurableAndApplied` |
-| `ObsoleteAtFinish` | `ObsoleteUpToSnapshot = FALSE` | flush obsoletes the WAL up to `last_entry_id` at finish, not the freeze snapshot | `AckedRecoverable` |
-| `NoWake` | `SPECIFICATION SpecNoWake` | worker never runs the apply step for a completed ticket | `EveryWriteAnswered` |
+All configs use the bounds above. Each cfg's first line holds its expectation and its constants
+line says what it flips; `WritePipeline.tla` documents each constant. `Trunk` stands for today's
+serial loop and `Pipeline` for the pipelined candidate: a worker that queues submitted appends,
+drains before each state change it runs, and applies the completed queue front into the memtable
+current at apply time. The `External` configs add a role change outside the worker. Every other
+config is a broken variant built on `Pipeline` constants; while the code is at the sync commit,
+rebuild a variant on `Trunk` constants to check today's code.
 
 ## Sync commit
 
@@ -246,14 +234,14 @@ git -C src diff 4fc21410cfd -- mito2/src/{worker.rs,worker/,region_write_ctx.rs,
 ```
 
 If the diff touches a cited function or default, recheck that row or assumption. Move the sync
-commit forward only after every row still describes the code at the new commit. When the worker stops awaiting appends inline, map `Submit`, `ApplyReady` and the
-drain to the new functions, and make `Pipeline.cfg` the config that stands for the code.
+commit forward only after every row still describes the code at the new commit. When the worker
+stops awaiting appends inline, map `Submit`, `ApplyReady` and the drain to the new functions, and
+make `Pipeline.cfg` the config that stands for the code.
 
 ## Checking a change
 
-1. Find each code change in the action table. If it matches a broken variant in the configs
-   table, that config's trace is a candidate, not a verdict: confirm that its failing action and
-   interleaving are ones the change allows (see below). To check other properties, copy the
+1. Find each code change in the action table. If it matches a broken variant, read that
+   config's counterexample as described below. To check other properties, copy the
    config into a new folder, list one property per copy (TLC stops at the first violation), set
    each copy's `\* expect:` line to `pass` or to the property you expect to fail, and pass the
    copies to `run.sh`.
@@ -271,8 +259,8 @@ story. A tool that turns TLC traces into state charts can help, but the trace is
    `TrunkExternal` and `PipelineExternal`, is expected to fail and is not a defect. Every other
    property is a guarantee. When a production change matches a broken variant, for example a
    flush that obsoletes up to `last_entry_id` at finish (`ObsoleteAtFinish`), the variant's
-   expected violation is evidence of a real defect: check that its counterexample is reachable for
-   the affected WAL provider and worker mode.
+   expected violation is evidence of a real defect, not yet a verdict: check that its failing
+   action and interleaving are reachable for the affected WAL provider and worker mode.
 2. For a guaranteed property, tell the counterexample as numbered steps in code names, one per
    action, from the table. Check that the observations that violate the property, and every step
    between them, can happen in the code in that order. Consecutive model steps may map to one

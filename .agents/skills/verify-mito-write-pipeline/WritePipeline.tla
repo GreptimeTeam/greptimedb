@@ -160,11 +160,12 @@ Close == role \notin Gone /\ Remove("Close", "Closed")
 \* arrives while a flush is active is queued behind it instead.
 Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop", "Dropped")
 
-\* Worker: another state change that shares the drain.
+\* Worker: another state change that shares the drain. A writable leader takes it with no flush
+\* active; otherwise the code rejects or queues it.
 OtherChange ==
   \E h \in OtherHandlers :
     /\ WorkerFree /\ Drained(h)
-    /\ role \notin Gone
+    /\ role = "Writable" /\ flushMem = -1
     /\ MarkChange
     /\ UNCHANGED <<writeVars, flushVars, role, workerFenced, reportDue, reported,
                    applyAfterWorkerLeave, applyAfterAnyLeave>>
