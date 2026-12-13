@@ -15,12 +15,13 @@ CONSTANTS MaxId,                  \* WAL entry ids 1..MaxId, one write request e
           ObsoleteUpToSnapshot    \* a finished flush obsoletes the WAL up to its freeze snapshot
 
 VARIABLES fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem,
-          mem, flushMem, flushSnap, flushWritten, flushRead, flushContent, sst, obsoleteUpTo,
+          mem, flushMem, flushSnap, flushWritten, flushPublished, flushContent, sst, obsoleteUpTo,
           role, workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave,
           undrainedChange
 
 writeVars == <<fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem>>
-flushVars == <<mem, flushMem, flushSnap, flushWritten, flushRead, flushContent, sst, obsoleteUpTo>>
+flushVars == <<mem, flushMem, flushSnap, flushWritten, flushPublished, flushContent, sst,
+               obsoleteUpTo>>
 roleVars == <<role, workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave,
               undrainedChange>>
 vars == <<writeVars, flushVars, roleVars>>
@@ -37,7 +38,7 @@ Init ==
   /\ lastEntryId = 0
   /\ applyMem = [i \in Ids |-> -1]
   /\ mem = 0 /\ flushMem = -1 /\ flushSnap = 0 /\ flushContent = {}
-  /\ flushWritten = FALSE /\ flushRead = FALSE
+  /\ flushWritten = FALSE /\ flushPublished = FALSE
   /\ sst = {} /\ obsoleteUpTo = 0
   /\ role = "Writable" /\ workerFenced = FALSE /\ reportDue = "none" /\ reported = -1
   /\ applyAfterWorkerLeave = FALSE /\ applyAfterAnyLeave = FALSE /\ undrainedChange = FALSE
@@ -50,7 +51,8 @@ OtherHandlers == {"Alter", "Truncate", "EditRequest"}
 \* Records a worker-run state change taken while a write is in flight.
 MarkChange == undrainedChange' = (undrainedChange \/ fifo # <<>>)
 
-\* Worker: prepare checks the role, then the WAL append is submitted and yields a ticket.
+\* Worker: prepare checks the role (process_write_requests rejects any other state), then the
+\* WAL append is submitted and yields a ticket.
 Submit ==
   /\ WorkerFree
   /\ role = "Writable"
@@ -156,16 +158,23 @@ Remove(handler, gone) ==
 \* Worker: close the region, in any role.
 Close == role \notin Gone /\ Remove("Close", "Closed")
 
-\* Worker: drop the region. Only a writable leader can be marked dropping, and a drop that
-\* arrives while a flush is active is queued behind it instead.
+\* Worker: drop the region. Only a writable leader can be marked dropping (writable_region,
+\* set_dropping); during a flush, try_cancel_and_add_ddl queues the drop behind it instead.
 Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop", "Dropped")
 
-\* Worker: another state change that shares the drain. A writable leader takes it with no flush
-\* active; otherwise the code rejects or queues it.
+\* When a writable leader takes each handler; otherwise the code rejects or queues it. An edit
+\* runs during a flush unless DDLs or compaction block edits (scheduler_blocks_region_edits); a
+\* truncate waits for the flush (try_cancel_and_add_ddl); an alter with rows in any memtable,
+\* the frozen one included, flushes and queues itself (execute_alter_request).
+OtherReady(h) ==
+  /\ role = "Writable"
+  /\ h \in {"Alter", "Truncate"} => flushMem = -1
+  /\ h = "Alter" => ~\E i \in Ids : applyMem[i] = mem
+
+\* Worker: another state change that shares the drain.
 OtherChange ==
   \E h \in OtherHandlers :
-    /\ WorkerFree /\ Drained(h)
-    /\ role = "Writable" /\ flushMem = -1
+    /\ WorkerFree /\ Drained(h) /\ OtherReady(h)
     /\ MarkChange
     /\ UNCHANGED <<writeVars, flushVars, role, workerFenced, reportDue, reported,
                    applyAfterWorkerLeave, applyAfterAnyLeave>>
@@ -178,8 +187,10 @@ ExternalDemote ==
   /\ UNCHANGED <<writeVars, flushVars, workerFenced, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave, undrainedChange>>
 
-\* Worker: start a flush of a flushable region whose mutable memtable holds rows. Freeze it
-\* and snapshot last_entry_id. No drain.
+\* Worker: start a flush of a writable or downgrading leader whose mutable memtable holds rows.
+\* Background triggers need a writable region, a Flush DDL a flushable one, and a staging region
+\* with rows is refused. schedule_flush returns on empty memtables and merges into an active
+\* flush. Freeze it and snapshot last_entry_id. No drain.
 Freeze ==
   /\ WorkerFree
   /\ role \in {"Writable", "Downgrading"}
@@ -187,21 +198,21 @@ Freeze ==
   /\ \E i \in Ids : applyMem[i] = mem
   /\ mem < MaxMem
   /\ flushMem' = mem /\ flushSnap' = lastEntryId /\ mem' = mem + 1
-  /\ flushWritten' = FALSE /\ flushRead' = FALSE
+  /\ flushWritten' = FALSE /\ flushPublished' = FALSE
   /\ UNCHANGED <<writeVars, flushContent, sst, obsoleteUpTo, roleVars>>
 
 \* Environment: the flush job writes the frozen memtable's rows to an SST.
 FlushWrite ==
   /\ flushMem # -1 /\ ~flushWritten
   /\ flushContent' = {i \in Ids : applyMem[i] = flushMem} /\ flushWritten' = TRUE
-  /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, flushRead, sst, obsoleteUpTo, roleVars>>
+  /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, flushPublished, sst, obsoleteUpTo, roleVars>>
 
 \* Environment: the flush job publishes the manifest edit for that SST, which only a leader can
 \* do. A flush that cannot publish never finishes here.
-FlushRead ==
-  /\ flushWritten /\ ~flushRead
+FlushPublish ==
+  /\ flushWritten /\ ~flushPublished
   /\ role \in {"Writable", "Downgrading"}
-  /\ flushRead' = TRUE
+  /\ flushPublished' = TRUE
   /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, flushWritten, flushContent, sst,
                  obsoleteUpTo, roleVars>>
 
@@ -210,16 +221,16 @@ FlushRead ==
 FlushDone ==
   /\ WorkerFree /\ Drained("FlushResult")
   /\ role \notin Gone
-  /\ flushMem # -1 /\ flushRead
+  /\ flushMem # -1 /\ flushPublished
   /\ sst' = sst \cup flushContent
   /\ obsoleteUpTo' = Max(obsoleteUpTo, IF ObsoleteUpToSnapshot THEN flushSnap ELSE lastEntryId)
   /\ flushMem' = -1 /\ MarkChange
-  /\ UNCHANGED <<writeVars, mem, flushSnap, flushWritten, flushRead, flushContent, role,
+  /\ UNCHANGED <<writeVars, mem, flushSnap, flushWritten, flushPublished, flushContent, role,
                  workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
 
 Worker == Submit \/ ApplyReady \/ ApplyAny \/ AckEarly \/ Downgrade \/ Close \/ Drop \/ OtherChange
           \/ Freeze \/ FlushDone
-Env == StoreOk \/ StoreFail \/ ReportLastEntryId \/ ExternalDemote \/ FlushWrite \/ FlushRead
+Env == StoreOk \/ StoreFail \/ ReportLastEntryId \/ ExternalDemote \/ FlushWrite \/ FlushPublish
 Next == Worker \/ Env
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(StoreOk) /\ WF_vars(ApplyReady \/ ApplyAny)
@@ -233,7 +244,8 @@ StateChangesDrained == ~undrainedChange
 ReportCoversAcked == reported >= 0 => \A i \in acked : i <= reported
 ApplyOrderIsWalOrder == \A i, j \in 1..Len(applied) : i < j => applied[i] < applied[j]
 AckedIsDurableAndApplied == \A i \in acked : i \in durable /\ i \in Range(applied)
-\* Readable while the region is served. Live memtables: the mutable one and the frozen one
+\* Readable while the region is served: close and drop unregister it, and a scan looks the
+\* region up first (engine.rs). Live memtables: the mutable one and the frozen one
 \* under flush; older ones are gone.
 AckedVisible ==
   role \notin Gone =>
