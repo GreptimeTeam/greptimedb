@@ -150,6 +150,23 @@ pub trait PrometheusHandler {
         self.do_query(query.query(), query_ctx).await
     }
 
+    /// Runs the plugin hooks a query still has to pass when it is answered from
+    /// its parsed expression instead of a plan.
+    ///
+    /// A planned query reaches
+    /// [`crate::interceptor::PromQueryInterceptor::pre_execute`] inside the
+    /// executor. An answer that never builds a plan has none to offer, so the
+    /// caller asks for the same hook here: same query, same expression, `plan`
+    /// unset. An implementation that installs PromQL hooks must forward them
+    /// here; the default installs none.
+    async fn pre_execute_unplanned(
+        &self,
+        _query: &ParsedPromQuery,
+        _query_ctx: QueryContextRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Checks access to every table referenced by a batch of PromQL queries.
     ///
     /// An empty batch still checks the operation privilege.

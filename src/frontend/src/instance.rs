@@ -2123,6 +2123,20 @@ impl PrometheusHandler for Instance {
         Ok(interceptor.post_execute(output, query_ctx)?)
     }
 
+    async fn pre_execute_unplanned(
+        &self,
+        query: &ParsedPromQuery,
+        query_ctx: QueryContextRef,
+    ) -> server_error::Result<()> {
+        let interceptor = self
+            .plugins
+            .get::<PromQueryInterceptorRef<server_error::Error>>();
+        let QueryStatement::Promql(eval_stmt, _) = query.statement() else {
+            unreachable!("query is parsed from promql")
+        };
+        interceptor.pre_execute(query.query(), &eval_stmt.expr, None, query_ctx)
+    }
+
     async fn check_query_permission(
         &self,
         queries: &[PromQuery],
@@ -9767,6 +9781,174 @@ mod tests {
                 "expected do_describe_inner to return None for `{sql}`"
             );
         }
+
+        Ok(())
+    }
+
+    /// Records every PromQL hook call it receives and can refuse the request.
+    struct RecordingPromQueryHook {
+        calls: std::sync::Mutex<Vec<PromQueryHookCall>>,
+        deny: bool,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PromQueryHookCall {
+        query: String,
+        plan_is_absent: bool,
+        schema: String,
+    }
+
+    impl servers::interceptor::PromQueryInterceptor for RecordingPromQueryHook {
+        type Error = servers::error::Error;
+
+        fn pre_execute(
+            &self,
+            query: &PromQuery,
+            _expr: &promql_parser::parser::Expr,
+            plan: Option<&datafusion_expr::LogicalPlan>,
+            query_ctx: QueryContextRef,
+        ) -> std::result::Result<(), Self::Error> {
+            self.calls.lock().unwrap().push(PromQueryHookCall {
+                query: query.query.clone(),
+                plan_is_absent: plan.is_none(),
+                schema: query_ctx.current_schema(),
+            });
+            if self.deny {
+                return Err(servers::error::Error::Auth {
+                    location: Location::default(),
+                    source: auth::error::PermissionDeniedSnafu.build(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// The Prometheus instant-query route served by `instance` itself.
+    fn prom_instant_query_app(instance: &Instance) -> axum::Router {
+        let handler: servers::prometheus_handler::PrometheusHandlerRef = Arc::new(instance.clone());
+        let ctx = QueryContext::with(
+            common_catalog::consts::DEFAULT_CATALOG_NAME,
+            common_catalog::consts::DEFAULT_SCHEMA_NAME,
+        );
+        axum::Router::new()
+            .route(
+                "/v1/prometheus/api/v1/query",
+                axum::routing::get(servers::http::prometheus::instant_query),
+            )
+            .with_state(handler)
+            .layer(axum::Extension(ctx))
+    }
+
+    async fn get_prom_query(
+        app: &axum::Router,
+        uri: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn prom_string_instant_instance(
+        hook: &Arc<RecordingPromQueryHook>,
+    ) -> TestResult<Instance> {
+        let plugins = Plugins::new();
+        plugins.insert::<servers::interceptor::PromQueryInterceptorRef<servers::error::Error>>(
+            hook.clone(),
+        );
+        test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_prometheus_string_instant_query_runs_pre_execute_once() -> TestResult<()> {
+        let hook = Arc::new(RecordingPromQueryHook {
+            calls: Default::default(),
+            deny: false,
+        });
+        let instance = prom_string_instant_instance(&hook).await?;
+        let app = prom_instant_query_app(&instance);
+
+        for (index, (encoded, promql, value)) in [
+            ("%22Foo%22", r#""Foo""#, "Foo"),
+            ("(%22Foo%22)", r#"("Foo")"#, "Foo"),
+            ("%22%20Foo%20%22", r#"" Foo ""#, " Foo "),
+            ("%22%22", r#""""#, ""),
+            ("(%22%22)", r#"("")"#, ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (status, body) = get_prom_query(
+                &app,
+                &format!("/v1/prometheus/api/v1/query?query={encoded}&time=3000"),
+            )
+            .await;
+            assert_eq!(axum::http::StatusCode::OK, status, "{promql}");
+            assert_eq!(
+                serde_json::json!({
+                    "status": "success",
+                    "data": {"resultType": "string", "result": [3000.0, value]},
+                }),
+                body,
+                "{promql}"
+            );
+
+            let calls = hook.calls.lock().unwrap();
+            assert_eq!(index + 1, calls.len(), "{promql}");
+            assert_eq!(
+                PromQueryHookCall {
+                    query: promql.to_string(),
+                    plan_is_absent: true,
+                    schema: common_catalog::consts::DEFAULT_SCHEMA_NAME.to_string(),
+                },
+                *calls.last().unwrap(),
+                "{promql}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prometheus_string_instant_query_rejects_when_pre_execute_denies() -> TestResult<()>
+    {
+        let hook = Arc::new(RecordingPromQueryHook {
+            calls: Default::default(),
+            deny: true,
+        });
+        let instance = prom_string_instant_instance(&hook).await?;
+        let app = prom_instant_query_app(&instance);
+
+        let (status, body) = get_prom_query(
+            &app,
+            "/v1/prometheus/api/v1/query?query=%22Foo%22&time=3000",
+        )
+        .await;
+
+        assert_eq!(axum::http::StatusCode::FORBIDDEN, status);
+        assert_eq!("error", body["status"]);
+        assert_eq!("PermissionDenied", body["errorType"]);
+        assert!(body.get("data").is_none(), "no answer may leak: {body}");
+
+        let calls = hook.calls.lock().unwrap();
+        assert_eq!(1, calls.len());
+        assert_eq!(r#""Foo""#, calls[0].query);
+        assert!(calls[0].plan_is_absent);
 
         Ok(())
     }

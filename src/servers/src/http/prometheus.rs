@@ -608,11 +608,16 @@ async fn do_instant_query(
 ) -> PrometheusJsonResponse {
     let (metric_name, result_type) = retrieve_metric_name_and_result_type(prom_query.expr());
     if let Some((timestamp, value)) = string_literal_sample(&prom_query) {
-        // A planned query is checked by the executor, so the literal answer, which reads the
-        // parsed expression instead, runs the same checks itself.
+        // A planned query is checked and hooked by the executor, so the literal answer, which
+        // reads the parsed expression instead, asks for the same checks itself.
         try_call_return_response!(
             handler
                 .check_query_permission_parsed(std::slice::from_ref(&prom_query), &query_ctx)
+                .await
+        );
+        try_call_return_response!(
+            handler
+                .pre_execute_unplanned(&prom_query, query_ctx.clone())
                 .await
         );
         return PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
