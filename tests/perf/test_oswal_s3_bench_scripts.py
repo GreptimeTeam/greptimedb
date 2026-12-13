@@ -885,6 +885,7 @@ for arg in "$@"; do
             'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5' \
             'opendal_operation_duration_seconds_count{operation="read",scheme="s3"} 4' \
             'opendal_operation_duration_seconds_bucket{operation="read",scheme="s3",le="1"} 4'
+        [[ -z "${FAKE_MITO:-}" ]] || echo "$FAKE_MITO"
         [[ -z "${FAKE_FULL_METRICS:-}" ]] || printf '%s\n' \
             "greptime_logstore_object_store_wal_indexed_objects $FAKE_FULL_METRICS" \
             'greptime_logstore_object_store_wal_recovery_seconds_count 1' \
@@ -962,6 +963,18 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
                 self.assertEqual((cell / "server.log").read_text(), "server log\n")
             self.assertEqual(log.count("docker stop -t 120 fakecid"), 2)
             self.assertEqual(log.count("docker rm -fv fakecid"), 2)
+
+    def test_the_scrape_keeps_mito_write_families_only(self):
+        kept = ["greptime_mito_request_wait_time_count{worker=\"0\"} 7",
+                "greptime_mito_write_stage_elapsed_count{stage=\"write_wal\"} 7",
+                "greptime_mito_handle_request_elapsed_sum{type=\"Write\"} 0.5"]
+        dropped = ["greptime_mito_write_rows_total 9", "greptime_mito_write_buffer_bytes 64"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cells, _, _, _ = self.run_cells(root, load_rc=0, configs="D", env={"FAKE_MITO": "\n".join(kept + dropped)})
+            self.assertEqual(cells.returncode, 0, cells.stderr)
+            lines = (root / "results" / "cells" / "1-8-D" / "metrics.prom").read_text().splitlines()
+            self.assertEqual([line for line in lines if line.startswith("greptime_mito_")], kept)
 
     def test_an_ec2_run_without_an_instance_store_fails(self):
         with tempfile.TemporaryDirectory() as directory:
