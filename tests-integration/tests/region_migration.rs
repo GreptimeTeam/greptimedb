@@ -14,8 +14,8 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
 
 use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_catalog::consts::DEFAULT_PRIVATE_SCHEMA_NAME;
@@ -42,11 +42,12 @@ use common_recordbatch::RecordBatches;
 use common_telemetry::info;
 use common_test_util::recordbatch::check_output_stream;
 use common_test_util::temp_dir::create_temp_dir;
+use common_time::util::current_time_millis;
 use common_wal::config::kafka::common::{KafkaConnectionConfig, KafkaTopicConfig};
 use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datatypes::arrow::array::AsArray;
-use datatypes::arrow::datatypes::{Int64Type, UInt64Type};
+use datatypes::arrow::datatypes::{Int64Type, TimestampMillisecondType, UInt64Type};
 use frontend::instance::Instance;
 use futures::future::BoxFuture;
 use meta_srv::error;
@@ -924,7 +925,7 @@ pub async fn test_region_migration_with_live_writes(
     store_type: StorageType,
     endpoints: Vec<String>,
 ) {
-    const WRITERS: i64 = 4;
+    const WRITERS: usize = 4;
     let (cluster, _guard) = build_kafka_cluster(
         "test_region_migration_with_live_writes",
         &store_type,
@@ -935,7 +936,6 @@ pub async fn test_region_migration_with_live_writes(
     let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
     let instance = cluster.fe_instance().clone();
 
-    // Prepares a single-region table.
     run_sql(
         &instance,
         "CREATE TABLE live_writes (row_id BIGINT PRIMARY KEY, ts TIMESTAMP TIME INDEX)",
@@ -962,31 +962,36 @@ pub async fn test_region_migration_with_live_writes(
     let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
     let to_peer_id = from_peer_id % 3 + 1;
 
-    // Starts writers, each inserting its own increasing ids.
     let stop = Arc::new(AtomicBool::new(false));
-    let acked = Arc::new(AtomicU64::new(0));
-    let failed = Arc::new(AtomicU64::new(0));
+    // The id each writer is inserting, to name a writer that never finishes.
+    let pending = Arc::new((0..WRITERS).map(|_| AtomicI64::new(-1)).collect::<Vec<_>>());
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
     let writers = (0..WRITERS)
         .map(|writer| {
-            let (instance, stop, acked, failed) = (
+            let (instance, stop, pending, ready_tx) = (
                 instance.clone(),
                 stop.clone(),
-                acked.clone(),
-                failed.clone(),
+                pending.clone(),
+                ready_tx.clone(),
             );
             tokio::spawn(async move {
-                let mut acked_ids = Vec::new();
-                let mut id = writer;
+                // Acknowledged ids with the wall-clock span of their insert, in milliseconds.
+                let mut acked = Vec::new();
+                let mut failed = 0;
+                let mut id = writer as i64;
                 while !stop.load(Ordering::Relaxed) {
+                    pending[writer].store(id, Ordering::Relaxed);
                     let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
+                    let start = current_time_millis();
                     match instance.do_query(&sql, QueryContext::arc()).await.remove(0) {
                         Ok(output) => {
                             assert!(matches!(output.data, OutputData::AffectedRows(1)));
-                            acked_ids.push(id);
-                            acked.fetch_add(1, Ordering::Relaxed);
+                            if acked.is_empty() {
+                                ready_tx.send(writer).unwrap();
+                            }
+                            acked.push((id, start, current_time_millis()));
                         }
                         Err(err) => {
-                            // Only the region moving away may fail a write.
                             assert!(
                                 matches!(
                                     err.status_code(),
@@ -995,75 +1000,114 @@ pub async fn test_region_migration_with_live_writes(
                                         | StatusCode::RegionReadonly
                                         | StatusCode::RegionBusy
                                 ) || err.is_retryable(),
-                                "unexpected write error: {err:?}"
+                                "writer {writer}: unexpected error inserting id {id}: {err:?}"
                             );
-                            failed.fetch_add(1, Ordering::Relaxed);
+                            failed += 1;
                         }
                     }
-                    id += WRITERS;
+                    id += WRITERS as i64;
                 }
-                acked_ids
+                (acked, failed)
             })
         })
         .collect::<Vec<_>>();
-    wait_condition(
-        Duration::from_secs(10),
-        Box::pin({
-            let acked = acked.clone();
-            async move {
-                while acked.load(Ordering::Relaxed) < 100 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }),
-    )
-    .await;
+    let mut ready = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while ready.len() < WRITERS {
+            ready.push(ready_rx.recv().await.unwrap());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only writers {ready:?} had an insert acknowledged within 30s"));
 
-    // Migrates the region while the writers keep writing.
-    let (acked_before, failed_before) = (
-        acked.load(Ordering::Relaxed),
-        failed.load(Ordering::Relaxed),
-    );
-    let start = Instant::now();
     let procedure_id =
         trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id).await;
     migration::wait_for_migration(&instance, &procedure_id, Duration::from_secs(30)).await;
-    let acked_during = acked.load(Ordering::Relaxed) - acked_before;
-    let failed_during = failed.load(Ordering::Relaxed) - failed_before;
-    info!(
-        "Migrated {region_id} from {from_peer_id} to {to_peer_id} in {:?}, writes during migration: {acked_during} acked, {failed_during} failed",
-        start.elapsed()
-    );
-    assert!(acked_during + failed_during > 0);
+    let OutputData::Stream(stream) = run_sql(
+        &instance,
+        &format!(
+            "SELECT start_time, end_time FROM information_schema.procedure_info WHERE procedure_id = '{procedure_id}'"
+        ),
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap()
+    .data
+    else {
+        unreachable!();
+    };
+    let batches = RecordBatches::try_collect(stream).await.unwrap().take();
+    let batch = batches.iter().find(|batch| batch.num_rows() > 0).unwrap();
+    let time = |name| {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<TimestampMillisecondType>()
+            .value(0)
+    };
+    let (procedure_start, procedure_end) = (time("start_time"), time("end_time"));
 
     stop.store(true, Ordering::Relaxed);
-    let mut acked_ids = Vec::new();
-    for writer in writers {
-        acked_ids.extend(writer.await.unwrap());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut acked = Vec::new();
+    let mut failed = 0;
+    for (writer, handle) in writers.into_iter().enumerate() {
+        let (writer_acked, writer_failed) = tokio::time::timeout_at(deadline, handle)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "writer {writer} is still inserting id {} after the migration",
+                    pending[writer].load(Ordering::Relaxed)
+                )
+            })
+            .unwrap();
+        acked.extend(writer_acked);
+        failed += writer_failed;
     }
+    // procedure_info and the writers read the same millisecond clock, so an insert counts
+    // as overlapping when its span shares a millisecond with the procedure's execution.
+    let overlapping = acked
+        .iter()
+        .filter(|(_, start, end)| *start <= procedure_end && *end >= procedure_start)
+        .count();
+    let inside = acked
+        .iter()
+        .filter(|(_, start, end)| *start >= procedure_start && *end <= procedure_end)
+        .count();
     info!(
-        "Writers got {} acked and {} failed writes in total",
-        acked_ids.len(),
-        failed.load(Ordering::Relaxed)
+        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; acked inserts overlapping it: {overlapping}, inside it: {inside}; writers got {} acked and {failed} failed inserts",
+        procedure_end - procedure_start,
+        acked.len()
     );
+    assert!(
+        overlapping > 0,
+        "no acknowledged insert overlapped the migration procedure"
+    );
+
     assert_eq!(
         find_region_distribution(&table_metadata_manager, table_id).await,
         RegionDistribution::from([(to_peer_id, from_regions)])
     );
+    // The procedure closes the region on the source, so the insert and read below can
+    // only be served by the target.
+    let region_role = |peer_id| {
+        cluster.datanode_instances[&peer_id]
+            .region_server()
+            .is_region_leader(region_id)
+    };
+    assert_eq!(region_role(from_peer_id), None);
+    assert_eq!(region_role(to_peer_id), Some(true));
 
-    // A write after the migration succeeds.
-    let id = acked_ids.iter().max().unwrap() + 1;
+    // -1 is outside every writer's sequence, so no earlier attempt can have written it.
     let output = run_sql(
         &instance,
-        &format!("INSERT INTO live_writes VALUES ({id}, {id})"),
+        "INSERT INTO live_writes VALUES (-1, 0)",
         QueryContext::arc(),
     )
     .await
     .unwrap();
     assert!(matches!(output.data, OutputData::AffectedRows(1)));
-    acked_ids.push(id);
 
-    // The new leader has every acknowledged row.
     let OutputData::Stream(stream) = run_sql(
         &instance,
         "SELECT row_id FROM live_writes",
@@ -1075,21 +1119,18 @@ pub async fn test_region_migration_with_live_writes(
     else {
         unreachable!();
     };
-    let present = RecordBatches::try_collect(stream)
-        .await
-        .unwrap()
-        .take()
+    let mut present = HashSet::new();
+    for batch in RecordBatches::try_collect(stream).await.unwrap().take() {
+        let ids = batch
+            .column_by_name("row_id")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        present.extend(ids.iter().map(|id| id.expect("row_id is null")));
+    }
+    let missing = acked
         .iter()
-        .flat_map(|batch| {
-            let ids = batch
-                .column_by_name("row_id")
-                .unwrap()
-                .as_primitive::<Int64Type>();
-            ids.values().to_vec()
-        })
-        .collect::<HashSet<_>>();
-    let missing = acked_ids
-        .iter()
+        .map(|(id, _, _)| *id)
+        .chain([-1])
         .filter(|id| !present.contains(id))
         .collect::<Vec<_>>();
     assert!(missing.is_empty(), "acknowledged ids missing: {missing:?}");
