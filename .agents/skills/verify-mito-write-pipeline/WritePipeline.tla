@@ -7,7 +7,6 @@ CONSTANTS MaxId,                  \* WAL entry ids 1..MaxId, one write request e
           MaxInflight,            \* submitted writes the worker may hold at once
           MaxMem,                 \* memtable freezes allowed
           Serial,                 \* the worker awaits each WAL append in its own round
-          DrainBeforeStateChange, \* worker-run state changes first apply every in-flight write
           SkipDrainOf,            \* one handler that does not drain ("none" for all drain)
           AckAfterApply,          \* waiters are answered only after the memtable install
           RefreshAtApply,         \* a write goes into the mutable memtable current at apply time
@@ -43,9 +42,9 @@ Init ==
 
 \* The worker can start another step. The serial loop cannot while an append is in flight.
 WorkerFree == Serial => fifo = <<>>
-Drained(handler) == (DrainBeforeStateChange /\ handler # SkipDrainOf) => fifo = <<>>
+Drained(handler) == handler # SkipDrainOf => fifo = <<>>
 \* Worker-run state changes with no data effect in the model; SKILL.md maps each one.
-OtherHandlers == {"Alter", "Truncate", "Drop", "Catchup", "EnterStaging", "EnterStagingResult",
+OtherHandlers == {"Alter", "Truncate", "Catchup", "EnterStaging", "EnterStagingResult",
                   "ApplyStagingManifest", "EditRequest", "EditResult", "RegionReloaded"}
 \* Records a worker-run state change taken while a write is in flight.
 MarkChange == undrainedChange' = (undrainedChange \/ fifo # <<>>)
@@ -145,12 +144,18 @@ ReportLastEntryId ==
   /\ UNCHANGED <<writeVars, flushVars, workerFenced, applyAfterWorkerLeave, applyAfterAnyLeave,
                  undrainedChange>>
 
-Close ==
-  /\ WorkerFree /\ Drained("Close")
-  /\ role # "Closed"
+\* A close or drop that succeeds removes the region and ends the epoch.
+Remove(handler) ==
+  /\ WorkerFree /\ Drained(handler)
   /\ role' = "Closed" /\ workerFenced' = TRUE /\ MarkChange
   /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave>>
+
+\* Worker: close the region, in any role.
+Close == role # "Closed" /\ Remove("Close")
+
+\* Worker: drop the region. Only a writable leader can be marked dropping.
+Drop == role = "Writable" /\ Remove("Drop")
 
 \* Worker: another state change that shares the drain.
 OtherChange ==
@@ -208,7 +213,7 @@ FlushDone ==
   /\ UNCHANGED <<writeVars, mem, flushSnap, flushWritten, flushRead, flushContent, role,
                  workerFenced, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
 
-Worker == Submit \/ ApplyReady \/ ApplyAny \/ AckEarly \/ Downgrade \/ Close \/ OtherChange
+Worker == Submit \/ ApplyReady \/ ApplyAny \/ AckEarly \/ Downgrade \/ Close \/ Drop \/ OtherChange
           \/ Freeze \/ FlushDone
 Env == StoreOk \/ StoreFail \/ ReportLastEntryId \/ ExternalDemote \/ FlushWrite \/ FlushRead
 Next == Worker \/ Env

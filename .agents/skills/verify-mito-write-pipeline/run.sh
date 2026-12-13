@@ -66,7 +66,7 @@ for i in "${!cfgs[@]}"; do
         if [[ $status -eq 0 ]] && grep -q "^Model checking completed. No error has been found." "$out"; then
             actual=pass
         elif [[ $status -eq 12 ]]; then
-            actual="$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\..*/\1/p' "$out" | head -1)"
+            actual="$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\( by the initial state\)\{0,1\}[.:].*/\1/p' "$out" | head -1)"
         elif [[ $status -eq 13 ]] && grep -q "^Error: Temporal properties were violated." "$out" \
             && [[ "$props" =~ ^[A-Za-z0-9_]+$ ]]; then
             actual="$props"
