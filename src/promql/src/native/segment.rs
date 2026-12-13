@@ -132,12 +132,12 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
     matches!(&node.expr, NativeExpr::Window { op, .. } if op.input_grid.is_some())
 }
 
-/// Whether the dist analyzer places a segment over `node` below the `MergeScan`.
+/// Whether the tree-shape rule of the `FusedSeries` arm of `Categorizer::check_extension_plan`
+/// (`src/query/src/dist_plan/commutativity.rs`) admits `node`, which is the rule that arm calls.
 ///
-/// Mirrors the tree-shape check of the `FusedSeries` arm of `Categorizer::check_extension_plan`
-/// (`src/query/src/dist_plan/commutativity.rs`). A segment bound to the scan it reads is only
-/// readable where that scan is read, so only such a segment may be cut that way; one the analyzer
-/// keeps above the merge is cut over the frames its inputs publish instead.
+/// A segment bound to the scan it reads is only readable where that scan is read, so only an
+/// admitted node may be cut that way; one the analyzer keeps above the merge is cut over the frames
+/// its inputs publish instead.
 pub fn region_local_segment(node: &NativeNode) -> bool {
     !reads_across_series(node) || pointwise_operand(node) || independent_scan_pair(node)
 }
