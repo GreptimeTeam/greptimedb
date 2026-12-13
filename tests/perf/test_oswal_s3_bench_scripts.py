@@ -103,14 +103,17 @@ class PlanTest(unittest.TestCase):
 
     def test_invalid_extra_env_and_configs_are_rejected(self):
         for kwargs in ({"extra_env": "GREPTIMEDB_STANDALONE__STORAGE__BUCKET=other"}, {"extra_env": "NO_VALUE"},
-                       {"extra_env": "GREPTIMEDB_STANDALONE__WAL__FLUSH_INTERVAL=100ms", "restart": True},
                        {"extra_env": "GREPTIMEDB_STANDALONE__WAL__SYNC_WRITE=false"},
-                       {"extra_env": "GREPTIMEDB_STANDALONE__wal__FLUSH_INTERVAL=100ms", "restart": True},
                        {"extra_env": "greptimedb_standalone__Storage__bucket=other"},
                        {"extra_env": "A=1\nA=2"}, {"extra_env": '{"A": true}'}, {"extra_env": "1A=x"},
                        {"configs": "R,X"}, {"configs": "D,D"}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 bench.build_plan("8", "6000", "1000", "1", smoke=False, **kwargs)
+        # A restart plan without E still refuses to let extra_env override its WAL seal interval.
+        for name in ("GREPTIMEDB_STANDALONE__WAL__FLUSH_INTERVAL", "GREPTIMEDB_STANDALONE__wal__FLUSH_INTERVAL"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"extra_env may not set '{name}'"):
+                bench.build_plan("8", "6000", "1000", "1", smoke=False, configs="D", restart=True,
+                                 extra_env=f"{name}=100ms")
 
     def test_the_image_is_the_full_reference_or_a_greptimedb_tag(self):
         image = "docker.io/greptime/greptimedb-dev:dev-20261013-1791848986-a5a1a9f4"
@@ -164,7 +167,7 @@ class PlanTest(unittest.TestCase):
 
     def test_a_partitioned_group_and_a_drop_group(self):
         groups = [{"name": "multi", "configs": "R,D", "concurrency": "8,32", "partitions": 8},
-                  {"name": "wide", "configs": "D", "partitions": 500},
+                  {"name": "wide", "configs": "D", "partitions": "500"},
                   {"name": "drop", "mode": "drop", "configs": "D", "rounds": 1, "write_seconds": 45}]
         plan = bench.build_plan("8", "2000000", "1000", "1", smoke=False, groups=json.dumps(groups))
         cells = {c["id"]: c for c in plan["cells"]}
@@ -856,8 +859,10 @@ for arg in "$@"; do
         # FAKE_UNWRITABLE leaves no room for the filtered copy; FAKE_UNRELATED answers with no kept family.
         [[ -z "${FAKE_UNWRITABLE:-}" ]] || for cell in "$RESULTS"/cells/*/; do mkdir -p "$cell/metrics.prom"; done
         [[ -z "${FAKE_UNRELATED:-}" ]] || { echo 'other_total 2'; exit 0; }
-        # A server that never requested a flush has no flush counter series.
+        # A server that never requested a flush has no flush counter series; with FAKE_FLUSH_REASON a
+        # zero for another reason follows the requested one.
         [[ -z "${FAKE_FLUSHES:-}" ]] || echo "greptime_mito_flush_requests_total{reason=\"${FAKE_FLUSH_REASON:-Manual}\"} $FAKE_FLUSHES"
+        [[ -z "${FAKE_FLUSH_REASON:-}" ]] || echo 'greptime_mito_flush_requests_total{reason="Manual"} 0'
         printf '%s\n' 'greptime_logstore_object_store_wal_poisoned_total 1' 'other_total 2' \
             'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5' \
             'opendal_operation_duration_seconds_bucket{operation="read",scheme="s3",le="1"} 4'
@@ -994,8 +999,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertIn("--name o11ybench-oswal-1-1-1-8-D-restart", log)
             self.assertIn("sql=SELECT count(*) FROM agent_observations", log)
             # The cell creates the loader's table and loads it without the loader's explicit flush.
-            sql = urllib.parse.unquote_plus(log)
-            self.assertLess(sql.index(bench.AGENT_TABLE.format(partitions="")), sql.index(" /work/oswal-s3-bench-load.sh"))
+            self.assertLess(log.index(bench.AGENT_TABLE.format(partitions="")), log.index(" /work/oswal-s3-bench-load.sh"))
             self.assertNotIn("greptimedb.sh load", log)
             self.assertEqual(log.count("-e FLUSH_TABLE=false "), 1)
             cell = root / "results" / "cells" / "1-8-D"
@@ -1243,7 +1247,6 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_FLUSHES": "1", "FAKE_FLUSH_REASON": "Periodically"})
             self.assertNotEqual(cells.returncode, 0)
             self.assertIn("1-8-D: Mito recorded a flush request before the kill", cells.stderr)
-            # The scrape behind the rejection is the server's only one, and the server is stopped.
             self.assertEqual(log.count("http://127.0.0.1:4000/metrics"), 1)
             self.assertIn("docker stop -t 120 fakecid", log)
             self.assertEqual(json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())["exit_code"], 12)
