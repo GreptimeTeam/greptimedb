@@ -75,6 +75,11 @@ TLC's output for every config, trace included, in its own directory under
   `ExternalDemote` and the worker's fence are one-way and `Close` is terminal. The role and report properties hold for that
   one epoch; a later re-promotion by `set_region_role(Leader)` starts a new one the model does not
   follow.
+- **One ticket, one unit of data.** Each ticket stands for one distinguishable unit of data whose
+  rows move together: one entry id, one memtable, one SST. `AckedVisible` and `AckedRecoverable`
+  check that such a unit is retained across a flush. They do not check per-row loss, deletes or
+  overwrites; a request's rows become a `Mutation` of their own op type and sequence in
+  `RegionWriteCtx::push_mutation` (`region_write_ctx.rs`), and the model has neither.
 - **Successful installs.** An entry is one write whose memtable install succeeds once its append
   succeeded. A per-request install failure inside a batch (`write_mutations` recording an error
   after the append) is not modelled.
@@ -147,7 +152,10 @@ and this model, not the whole engine.
 
 ## Configs
 
-All configs use the bounds above. The constants are defined in `WritePipeline.tla`.
+All configs use the bounds above. The constants are defined in `WritePipeline.tla`. The broken
+variants are built on `Pipeline` constants, so they check the pipelined candidate. While the code
+is at the sync commit (the serial loop), rebuild a variant on `Trunk` constants to check today's
+code.
 
 | Config | Constants | Code it stands for | Expect |
 | --- | --- | --- | --- |
@@ -178,16 +186,19 @@ serial loop: `Trunk.cfg`, `Serial = TRUE`. Covered code: `RegionWorkerLoop::run`
 `set_role`, `update_manifest`, `ManifestContext::begin_downgrade` (`region.rs`);
 `cap_wal_release` (`manifest/action.rs`); `DurabilityBarrier::wait` (`wal.rs`); and the
 `append_batch` contracts of the object store WAL, Kafka and Raft Engine that the assumptions cite
-(`src/log-store/src/`). Check them with:
+(`src/log-store/src/`). The WAL defaults that decide whether a deployment is in scope, the
+object store WAL's `ack_mode` and Raft Engine's `sync_write` (`src/common/wal/src/config/`), are
+inputs to the same check. Check them with:
 
 ```sh
 git diff 4fc21410cfd -- src/mito2/src/worker.rs src/mito2/src/worker/ \
     src/mito2/src/region_write_ctx.rs src/mito2/src/region.rs src/mito2/src/region/version.rs \
     src/mito2/src/flush.rs src/mito2/src/engine.rs src/mito2/src/manifest/action.rs \
-    src/mito2/src/wal.rs src/log-store/src/
+    src/mito2/src/wal.rs src/log-store/src/ src/common/wal/src/config/
 ```
 
-If the diff touches a function the action table or the assumptions cite, recheck that row.
+If the diff touches a function the action table or the assumptions cite, or one of those
+defaults, recheck that row or assumption.
 Move the sync commit forward only after you confirm that every row still describes the code at
 the new commit. When the worker stops awaiting appends inline, map `Submit`, `ApplyReady` and the
 drain to the new functions, and make `Pipeline.cfg` the config that stands for the code.
@@ -211,11 +222,18 @@ the step, and `fifo`, `role`, `lastEntryId`, `reported`, `acked` and `applyMem` 
 the story. If you have a tool that turns TLC traces into state charts, it can help, but the
 trace is enough. Then:
 
-1. Tell the counterexample as numbered steps in code names, one per action, from the table.
-2. Check each step's atomicity against the code. If the code cannot interleave two steps the way
-   the trace does, or does in one step what the model splits, the model is wrong. Fix the model
-   and its table row, not the property.
+1. Decide whether the failed property is a guarantee for this config or a contrast. A contrast
+   is expected to fail and is not a defect, for example `NoApplyAfterAnyLeave` in `TrunkExternal`
+   or `PipelineExternal`; so is the property a broken variant's `\* expect:` line names.
+2. For a guaranteed property, tell the counterexample as numbered steps in code names, one per
+   action, from the table. Check that the observations that violate the property, and every step
+   between them, can happen in the code in that order. Consecutive model steps may map to one
+   code operation, as `StoreFail` and the step that retires the failed ticket do. If the code
+   cannot interleave the steps the way the trace does, the model is wrong: fix the model and its
+   table row, not the property.
 3. If every step matches the code, the defect is real. Replay it as a test, one call per action,
    with `WorkerListener` hooks (`worker.rs`) such as `on_write_wal_end` holding a step. If the
-   test does not fail, treat the model as wrong until you can show otherwise.
+   test does not fail, treat the model as wrong until you can show otherwise. In a review-only
+   setting where you cannot add a test, say that the verdict rests on the model plus a
+   step-by-step code check.
 4. Never weaken a property or remove a config to make the run pass.
