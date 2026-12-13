@@ -120,6 +120,10 @@ SELECT 1;
 
 SELECT flow_name, table_catalog, flow_definition, source_table_names FROM INFORMATION_SCHEMA.FLOWS WHERE flow_name='filter_numbers_show';
 
+-- A scheduled tick of the '> -2' or '> -3' flow may add (3, 1); it is the only source row
+-- no flushed flow wrote, so this filter still checks every pre-restart row.
+SELECT * FROM out_num_cnt_show WHERE number > 3 ORDER BY number, ts;
+
 INSERT INTO numbers_input_show VALUES(-4,0), (-3,1), (-2,2), (-1,3);
 
 -- Mirror inserts reach the flownode asynchronously; wait before flushing.
