@@ -135,8 +135,9 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
 /// Whether the dist analyzer places a segment over `node` below the `MergeScan`.
 ///
 /// Mirrors the tree-shape check of the `FusedSeries` arm of `Categorizer::check_extension_plan`
-/// (`src/query/src/dist_plan/commutativity.rs`). A segment left above the merge has no scan the
-/// physical planner can read, so `cut_as_segment` must not cut it.
+/// (`src/query/src/dist_plan/commutativity.rs`). A segment bound to the scan it reads is only
+/// readable where that scan is read, so only such a segment may be cut that way; one the analyzer
+/// keeps above the merge is cut over the frames its inputs publish instead.
 pub fn region_local_segment(node: &NativeNode) -> bool {
     !reads_across_series(node) || pointwise_operand(node) || independent_scan_pair(node)
 }
@@ -870,7 +871,11 @@ pub fn segment_tree(
                     }
                     None => None,
                 }
-            } else if first_iteration && !canonical && !remote_raw_boundary {
+            } else if first_iteration
+                && !canonical
+                && !remote_raw_boundary
+                && region_local_segment(cut)
+            {
                 build_inner_segment(cut, bare_scans, per_source, grid, output_tags_of)
             } else {
                 None
