@@ -63,7 +63,10 @@ pub enum SortOrder {
 ///
 /// At every point each group keeps the `k` largest (or smallest) values, NaN ranking last for
 /// both; histogram samples are ignored, as in Prometheus. Prometheus breaks ties by storage order;
-/// here ties go to the series whose label set sorts first.
+/// here ties go to the series whose label set sorts first. A single-point grid orders the result as
+/// Prometheus' instant vector is ordered: each group's kept series in one run, ranked by value,
+/// descending for `topk` and ascending for `bottomk`; the order of the groups themselves is
+/// unspecified. A grid of several points keeps the input order, as Prometheus' matrix does.
 pub fn topk(
     k: f64,
     top: bool,
@@ -75,7 +78,7 @@ pub fn topk(
     topk_at(|_| Ok(k), top, grouping, schema, series)
 }
 
-/// `topk`/`bottomk` with `k` evaluated independently at each grid point.
+/// `topk`/`bottomk` with `k` evaluated independently at each grid point, ordered as [`topk`] does.
 pub fn topk_at(
     k_at: impl Fn(usize) -> Result<Option<usize>>,
     top: bool,
@@ -84,7 +87,7 @@ pub fn topk_at(
     series: &[Series],
 ) -> Result<Vec<Series>> {
     single_field(schema, "topk/bottomk")?;
-    grid_points(schema, series)?;
+    let points = grid_points(schema, series)?;
     let mut order: Vec<usize> = (0..series.len()).collect();
     // Built once per series and shared by the sort and the grouping.
     let mut label_sets: Vec<Vec<(Arc<str>, Arc<str>)>> = series
@@ -155,10 +158,33 @@ pub fn topk_at(
         }
     }
 
+    // A single point answers an instant vector, which lists each group's members together and
+    // ranked; a group's own position is left open. Several points answer a matrix, one series per
+    // input, which keeps the input order.
+    let emission: Vec<usize> = if points == 1 {
+        let mut emission = Vec::new();
+        let mut kept: Vec<(usize, f64)> = Vec::new();
+        for members in groups.values() {
+            kept.clear();
+            for &member in members {
+                if !selected[member].is_empty() {
+                    kept.push((member, value_at(&series[member], 0)?.unwrap_or(f64::NAN)));
+                }
+            }
+            // `members` is in label order, so a stable sort leaves tied values in that order.
+            kept.sort_by(|(_, a), (_, b)| rank(*a, *b, top));
+            emission.extend(kept.iter().map(|&(member, _)| member));
+        }
+        emission
+    } else {
+        (0..series.len()).collect()
+    };
+
     let output = Arc::new(schema.clone());
     let mut builder = GridSeriesBuilder::try_new(output)?;
     let mut result = Vec::new();
-    for (index, points) in selected.into_iter().enumerate() {
+    for index in emission {
+        let points = std::mem::take(&mut selected[index]);
         if points.is_empty() {
             continue;
         }

@@ -25,7 +25,7 @@ use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
 
 use super::{
     GroupKey, Grouping, LabelMatcher, MatchOp, SortOrder, absent, absent_labels, calls, group_key,
-    limit_ratio, limitk, natural_less, sample_offset, scalar, sort_instant, topk,
+    limit_ratio, limitk, natural_less, sample_offset, scalar, sort_instant, topk, topk_at,
 };
 use crate::golden::{fold_pieces, parse_metric as metric};
 use crate::grid_series::reference::{
@@ -608,6 +608,201 @@ fn topk_breaks_ties_by_label_order() {
     let mut kept = rendered(&kept);
     kept.sort();
     assert_eq!(kept, ["__name__=s10", "__name__=s11", "__name__=s12"]);
+}
+
+/// Asserts that a single-point result holds each group's members in one run, in the order
+/// `expected` gives them; which group comes first is up to the implementation.
+fn assert_grouped_rank_order(result: &[Series], grouping: &Grouping, expected: &[&[&str]]) {
+    let mut runs: Vec<(GroupKey, Vec<String>)> = Vec::new();
+    for item in result {
+        let key = group_key(&item.metric, grouping);
+        match runs.last_mut() {
+            Some((last, members)) if *last == key => members.push(render(&item.metric)),
+            _ => runs.push((key, vec![render(&item.metric)])),
+        }
+    }
+    for (index, (key, _)) in runs.iter().enumerate() {
+        assert!(
+            runs[index + 1..].iter().all(|(later, _)| later != key),
+            "group {key:?} is split across the result: {:?}",
+            rendered(result)
+        );
+    }
+    assert_eq!(runs.len(), expected.len(), "{:?}", rendered(result));
+    for (key, members) in runs {
+        let expected = expected
+            .iter()
+            .find(|labels| group_key(&metric(labels[0]), grouping) == key)
+            .unwrap_or_else(|| panic!("unexpected group {key:?}"));
+        let expected: Vec<String> = expected.iter().map(|label| label.to_string()).collect();
+        assert_eq!(members, expected, "group {key:?}");
+    }
+}
+
+/// A single-point result is Prometheus' instant vector: each group's kept members in one run,
+/// ranked by value. The input order is scrambled, so an unranked result cannot pass.
+#[test]
+fn topk_ranks_a_single_point_within_each_group() {
+    let (schema, series) = instant(&[
+        ("__name__=m,host=h3,job=b", Some(4.0)),
+        ("__name__=m,host=h1,job=a", Some(1.0)),
+        ("__name__=m,host=h6,job=b", Some(2.0)),
+        ("__name__=m,host=h5,job=a", Some(7.0)),
+        ("__name__=m,host=h2,job=a", Some(7.0)),
+        ("__name__=m,host=h4,job=b", Some(f64::NAN)),
+    ]);
+    let by_job = Grouping::By(names("job"));
+
+    // `k` covers both groups: NaN ranks last and the tied 7s keep label order.
+    let kept = topk(3.0, true, &by_job, &schema, &series).unwrap();
+    assert_grouped_rank_order(
+        &kept,
+        &by_job,
+        &[
+            &[
+                "__name__=m,host=h2,job=a",
+                "__name__=m,host=h5,job=a",
+                "__name__=m,host=h1,job=a",
+            ],
+            &[
+                "__name__=m,host=h3,job=b",
+                "__name__=m,host=h6,job=b",
+                "__name__=m,host=h4,job=b",
+            ],
+        ],
+    );
+
+    // A partial selection drops the NaN and keeps both tied 7s in label order.
+    let kept = topk(2.0, true, &by_job, &schema, &series).unwrap();
+    assert_grouped_rank_order(
+        &kept,
+        &by_job,
+        &[
+            &["__name__=m,host=h2,job=a", "__name__=m,host=h5,job=a"],
+            &["__name__=m,host=h3,job=b", "__name__=m,host=h6,job=b"],
+        ],
+    );
+}
+
+#[test]
+fn bottomk_ranks_a_single_point_within_each_group() {
+    let (schema, series) = instant(&[
+        ("__name__=m,host=h4,job=b", Some(f64::NAN)),
+        ("__name__=m,host=h5,job=a", Some(7.0)),
+        ("__name__=m,host=h3,job=b", Some(4.0)),
+        ("__name__=m,host=h2,job=a", Some(7.0)),
+        ("__name__=m,host=h6,job=b", Some(2.0)),
+        ("__name__=m,host=h1,job=a", Some(1.0)),
+    ]);
+    let by_job = Grouping::By(names("job"));
+
+    let kept = topk(3.0, false, &by_job, &schema, &series).unwrap();
+    assert_grouped_rank_order(
+        &kept,
+        &by_job,
+        &[
+            &[
+                "__name__=m,host=h1,job=a",
+                "__name__=m,host=h2,job=a",
+                "__name__=m,host=h5,job=a",
+            ],
+            &[
+                "__name__=m,host=h6,job=b",
+                "__name__=m,host=h3,job=b",
+                "__name__=m,host=h4,job=b",
+            ],
+        ],
+    );
+
+    let kept = topk(2.0, false, &by_job, &schema, &series).unwrap();
+    assert_grouped_rank_order(
+        &kept,
+        &by_job,
+        &[
+            &["__name__=m,host=h1,job=a", "__name__=m,host=h2,job=a"],
+            &["__name__=m,host=h6,job=b", "__name__=m,host=h3,job=b"],
+        ],
+    );
+}
+
+/// A `k` read at the grid point ranks a single-point result like a constant `k` does.
+#[test]
+fn topk_at_ranks_a_single_point_within_each_group() {
+    let (schema, series) = instant(&[
+        ("__name__=m,host=h2,job=a", Some(7.0)),
+        ("__name__=m,host=h6,job=b", Some(2.0)),
+        ("__name__=m,host=h3,job=b", Some(4.0)),
+        ("__name__=m,host=h1,job=a", Some(1.0)),
+        ("__name__=m,host=h4,job=b", Some(f64::NAN)),
+        ("__name__=m,host=h5,job=a", Some(7.0)),
+    ]);
+    let by_job = Grouping::By(names("job"));
+
+    let kept = topk_at(|_| Ok(Some(2)), true, &by_job, &schema, &series).unwrap();
+    assert_grouped_rank_order(
+        &kept,
+        &by_job,
+        &[
+            &["__name__=m,host=h2,job=a", "__name__=m,host=h5,job=a"],
+            &["__name__=m,host=h3,job=b", "__name__=m,host=h6,job=b"],
+        ],
+    );
+
+    let kept = topk_at(|_| Ok(Some(2)), false, &by_job, &schema, &series).unwrap();
+    assert_grouped_rank_order(
+        &kept,
+        &by_job,
+        &[
+            &["__name__=m,host=h1,job=a", "__name__=m,host=h2,job=a"],
+            &["__name__=m,host=h6,job=b", "__name__=m,host=h3,job=b"],
+        ],
+    );
+
+    // `k` above a group's size keeps the whole group, ranked.
+    let kept = topk_at(|_| Ok(Some(9)), true, &by_job, &schema, &series).unwrap();
+    assert_grouped_rank_order(
+        &kept,
+        &by_job,
+        &[
+            &[
+                "__name__=m,host=h2,job=a",
+                "__name__=m,host=h5,job=a",
+                "__name__=m,host=h1,job=a",
+            ],
+            &[
+                "__name__=m,host=h3,job=b",
+                "__name__=m,host=h6,job=b",
+                "__name__=m,host=h4,job=b",
+            ],
+        ],
+    );
+
+    let kept = topk_at(|_| Ok(Some(0)), true, &by_job, &schema, &series).unwrap();
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// A grid of more than one point answers one series per input, as a matrix does, and keeps the
+/// input order.
+#[test]
+fn topk_keeps_the_input_order_of_a_multi_point_result() {
+    let schema = schema(3, 1);
+    let series: Vec<Series> = [
+        ("__name__=s0", 1.0),
+        ("__name__=s1", 3.0),
+        ("__name__=s2", 2.0),
+    ]
+    .into_iter()
+    .map(|(labels, value)| build(&schema, metric(labels), &vec![vec![Some(value)]; 3]).unwrap())
+    .collect();
+
+    for top in [true, false] {
+        let kept = topk(3.0, top, &Grouping::By(Vec::new()), &schema, &series).unwrap();
+        assert_eq!(
+            rendered(&kept),
+            ["__name__=s0", "__name__=s1", "__name__=s2"],
+            "top: {top}"
+        );
+    }
 }
 
 fn grouping(kind: &str, labels: &str) -> Grouping {
