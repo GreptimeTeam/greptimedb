@@ -37,6 +37,10 @@ use crate::optimizer::type_conversion::cast_string_to_timestamp;
 /// afterwards is value-preserving — arrow only shifts values in the opposite
 /// direction.
 ///
+/// String literals are folded with GreptimeDB's own timestamp parser in every
+/// session, UTC included, so a prepared `INSERT` parses them exactly like a
+/// direct `INSERT ... VALUES`, which never goes through arrow's parser.
+///
 /// The source query is left untouched. Reinterpreting a value where it is
 /// *produced* would change what the source query means: pushing the conversion
 /// below a `UNION`'s `DISTINCT`, for instance, moves the dedup key from the raw
@@ -76,10 +80,7 @@ pub(crate) fn rewrite_insert_assignments(
     query_ctx: &QueryContextRef,
     config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
-    let Some(timezone) = session_timezone(query_ctx) else {
-        return Ok(plan);
-    };
-
+    let timezone = session_timezone(query_ctx);
     let plan = TypeCoercion::new().analyze(plan, config)?;
     rewrite_assignment(plan, &timezone)
 }
@@ -88,22 +89,17 @@ pub(crate) fn rewrite_insert_assignments(
 struct SessionTimezone {
     /// Parses literals, matching the plain `INSERT ... VALUES` path.
     parsed: Timezone,
-    /// Names the intermediate arrow cast target.
-    name: Arc<str>,
+    /// Names the intermediate arrow cast target. `None` in a UTC session, whose
+    /// plain assignment cast already reads naive strings as UTC.
+    cast_name: Option<Arc<str>>,
 }
 
-fn session_timezone(query_ctx: &QueryContextRef) -> Option<SessionTimezone> {
+fn session_timezone(query_ctx: &QueryContextRef) -> SessionTimezone {
     let parsed = query_ctx.timezone();
-
-    // A UTC session already gets UTC semantics from the plain assignment cast.
-    if parsed.is_utc() {
-        return None;
-    }
-
-    Some(SessionTimezone {
-        name: Arc::from(parsed.to_string()),
+    SessionTimezone {
+        cast_name: (!parsed.is_utc()).then(|| Arc::from(parsed.to_string())),
         parsed,
-    })
+    }
 }
 
 fn rewrite_assignment(plan: LogicalPlan, timezone: &SessionTimezone) -> Result<LogicalPlan> {
@@ -191,11 +187,14 @@ fn retarget_assignment_cast(
         return Ok(true);
     }
 
+    let Some(cast_name) = &timezone.cast_name else {
+        return Ok(false);
+    };
     let source = source.as_ref().clone();
     *expr = Expr::Cast(Cast::new(
         Box::new(Expr::Cast(Cast::new(
             Box::new(source),
-            DataType::Timestamp(unit, Some(timezone.name.clone())),
+            DataType::Timestamp(unit, Some(cast_name.clone())),
         ))),
         DataType::Timestamp(unit, None),
     ));
@@ -255,7 +254,6 @@ fn convert_literal(value: &ScalarValue, unit: TimeUnit, timezone: &Timezone) -> 
     };
     cast_string_to_timestamp(value, &DataType::Timestamp(unit, None), Some(timezone))
         .ok()
-        .filter(|value| !value.is_null())
         .map(|value| Expr::Literal(value, None))
 }
 
@@ -283,8 +281,110 @@ mod tests {
     fn shanghai() -> SessionTimezone {
         let parsed = Timezone::from_tz_string("Asia/Shanghai").unwrap();
         SessionTimezone {
-            name: Arc::from(parsed.to_string()),
+            cast_name: Some(Arc::from(parsed.to_string())),
             parsed,
+        }
+    }
+
+    fn utc() -> SessionTimezone {
+        SessionTimezone {
+            parsed: Timezone::from_tz_string("UTC").unwrap(),
+            cast_name: None,
+        }
+    }
+
+    fn timestamp_assignment(source: Expr) -> Expr {
+        Expr::Cast(Cast::new(
+            Box::new(source),
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+        ))
+    }
+
+    /// A UTC session folds string literals with GreptimeDB's parser too, which
+    /// accepts timestamps arrow's cast rejects (#3500).
+    #[test]
+    fn test_utc_session_folds_string_literal() {
+        let schema = Arc::new(DFSchema::empty());
+        let mut expr = timestamp_assignment(Expr::Literal(
+            ScalarValue::Utf8(Some("-202168-11-16 18:40:39.918853+0000".to_string())),
+            None,
+        ));
+
+        let changed = retarget_assignment_cast(&mut expr, &schema, None, &utc()).unwrap();
+
+        assert!(changed);
+        assert_eq!(
+            expr,
+            Expr::Literal(
+                ScalarValue::TimestampMillisecond(Some(-6441945398360082), None),
+                None
+            )
+        );
+    }
+
+    /// A UTC session keeps the plain assignment cast for anything it cannot fold.
+    #[test]
+    fn test_utc_session_keeps_cast_for_unfoldable_source() {
+        let schema = Arc::new(DFSchema::empty());
+        let mut expr = timestamp_assignment(Expr::Literal(
+            ScalarValue::Utf8(Some("not a timestamp".to_string())),
+            None,
+        ));
+        let original = expr.clone();
+
+        let changed = retarget_assignment_cast(&mut expr, &schema, None, &utc()).unwrap();
+
+        assert!(!changed);
+        assert_eq!(expr, original);
+    }
+
+    /// In a UTC session the fold stores what the plain assignment cast stored for
+    /// strings arrow also accepts; a string the fold cannot parse (date-only, for
+    /// one) keeps that cast.
+    #[test]
+    fn test_utc_fold_matches_arrow_cast() {
+        use datatypes::arrow::array::{Array, StringArray};
+        use datatypes::arrow::compute;
+
+        let schema = Arc::new(DFSchema::empty());
+        for string in [
+            "2024-01-01",
+            "2024-01-01T00:00:00",
+            "2024-01-01 00:00:00Z",
+            "2024-01-01 00:00:00+08:00",
+            "2024-01-01 00:00:00.123456789",
+            "1970-01-01 00:00:00",
+        ] {
+            for unit in [
+                TimeUnit::Second,
+                TimeUnit::Millisecond,
+                TimeUnit::Microsecond,
+                TimeUnit::Nanosecond,
+            ] {
+                let casted = compute::cast(
+                    &StringArray::from(vec![string]),
+                    &DataType::Timestamp(unit, None),
+                )
+                .unwrap();
+                assert!(!casted.is_null(0), "arrow rejects {string}");
+                let cast_value = ScalarValue::try_from_array(&casted, 0).unwrap();
+
+                let source = Expr::Literal(ScalarValue::Utf8(Some(string.to_string())), None);
+                let mut expr =
+                    Expr::Cast(Cast::new(Box::new(source), DataType::Timestamp(unit, None)));
+                let original = expr.clone();
+                let changed = retarget_assignment_cast(&mut expr, &schema, None, &utc()).unwrap();
+
+                if changed {
+                    assert_eq!(
+                        expr,
+                        Expr::Literal(cast_value, None),
+                        "{string} as {unit:?}"
+                    );
+                } else {
+                    assert_eq!(expr, original, "{string} as {unit:?}");
+                }
+            }
         }
     }
 
