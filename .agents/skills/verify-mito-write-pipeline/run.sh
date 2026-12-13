@@ -38,7 +38,7 @@ start=$SECONDS
 for i in "${!cfgs[@]}"; do
     cfg="${cfgs[$i]}"
     name="$i-$(basename "$cfg" .cfg)"
-    expect="" actual=error states=""
+    expect="" outcome=error prop="" states=""
     if [[ -r "$cfg" ]] && tr -d '\r' <"$cfg" >"$run/$name.cfg"; then
         expect="$(sed -n 's/^\\\* expect: *//p' "$run/$name.cfg")"
         (cd "$run" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 -deadlock \
@@ -63,18 +63,25 @@ for i in "${!cfgs[@]}"; do
             /^(PROPERTY|PROPERTIES)$/ { on = 1; next }
             /^(SPECIFICATION|INIT|NEXT|INVARIANTS?|CONSTANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|CHECK_DEADLOCK|POSTCONDITION|ALIAS)$/ { on = 0 }
             on && NF')"
+        # outcome is pass, violated (with the property in prop) or error.
         if [[ $status -eq 0 ]] && grep -q "^Model checking completed. No error has been found." "$out"; then
-            actual=pass
+            outcome=pass
         elif [[ $status -eq 12 ]]; then
-            actual="$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\( by the initial state\)\{0,1\}[.:].*/\1/p' "$out" | head -1)"
+            prop="$(sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated\( by the initial state\)\{0,1\}[.:].*/\1/p' "$out" | head -1)"
         elif [[ $status -eq 13 ]] && grep -q "^Error: Temporal properties were violated." "$out" \
             && [[ "$props" =~ ^[A-Za-z0-9_]+$ ]]; then
-            actual="$props"
+            prop="$props"
         fi
-        [[ -n "$actual" ]] || actual=error
+        [[ $outcome == pass || -z "$prop" ]] || outcome=violated
         states="$(grep -o '[0-9,]* distinct states found' "$out" | tail -1)"
     fi
-    if [[ "$actual" != error && "$actual" == "$expect" ]]; then verdict=ok; else verdict=MISMATCH; failures=$((failures + 1)); fi
+    case $outcome in pass) actual="no violation" ;; violated) actual="$prop" ;; *) actual="TLC error" ;; esac
+    if [[ $expect == pass && $outcome == pass ]] \
+        || [[ $expect != pass && $outcome == violated && "$prop" == "$expect" ]]; then
+        verdict=ok
+    else
+        verdict=MISMATCH; failures=$((failures + 1))
+    fi
     printf '%-20s expect %-26s actual %-26s %-8s (%s)\n' \
         "$(basename "$cfg" .cfg)" "${expect:-?}" "$actual" "$verdict" "$states"
 done
