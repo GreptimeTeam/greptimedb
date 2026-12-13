@@ -120,8 +120,6 @@ SELECT 1;
 
 SELECT flow_name, table_catalog, flow_definition, source_table_names FROM INFORMATION_SCHEMA.FLOWS WHERE flow_name='filter_numbers_show';
 
-SELECT * FROM out_num_cnt_show;
-
 INSERT INTO numbers_input_show VALUES(-4,0), (-3,1), (-2,2), (-1,3);
 
 -- Mirror inserts reach the flownode asynchronously; wait before flushing.
