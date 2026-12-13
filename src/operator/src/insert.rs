@@ -434,7 +434,10 @@ impl Inserter {
     /// nanosecond auto-create defaults.
     ///
     /// Exemplars whose source cannot be resolved, or whose inherited tags the destination
-    /// lacks, are dropped and counted instead of failing the batch.
+    /// lacks, are dropped instead of failing the batch. Drops are counted only once the
+    /// write succeeds, so a client retrying a failed request does not count them again. When
+    /// the output carries write completions, as confirmed writes do, the drops are counted
+    /// once those completions are awaited and report no error.
     pub async fn handle_exemplar_inserts(
         &self,
         mut exemplars: ExemplarBatch,
@@ -449,15 +452,13 @@ impl Inserter {
         let resolved_table_ids = self
             .resolve_exemplar_sources(&exemplars, &ctx, sources, statement_executor)
             .await?;
-        let dropped =
-            exemplars.retain(|exemplar| resolved_table_ids.contains_key(exemplar.metric.as_ref()));
-        if dropped > 0 {
-            crate::metrics::EXEMPLAR_DROPPED_ROW_COUNT
-                .with_label_values(&["unresolved_source"])
-                .inc_by(dropped as u64);
-            if exemplars.is_empty() {
-                return meter_empty_exemplar_write(&ctx).await;
-            }
+        let mut drops = ExemplarDrops {
+            unresolved_source: exemplars
+                .retain(|exemplar| resolved_table_ids.contains_key(exemplar.metric.as_ref())),
+            missing_destination_tag: 0,
+        };
+        if exemplars.is_empty() {
+            return Ok(drops.record_on_success(meter_empty_exemplar_write(&ctx).await?));
         }
 
         let mut schema_requests = RowInsertRequests {
@@ -501,28 +502,27 @@ impl Inserter {
                 "Dropping exemplars with tags {missing_tags:?} missing from {}",
                 destination.name
             );
-            let dropped = exemplars.retain(|exemplar| {
+            drops.missing_destination_tag = exemplars.retain(|exemplar| {
                 exemplar
                     .series_labels
                     .keys()
                     .all(|tag| !missing_tags.contains(tag))
             });
-            crate::metrics::EXEMPLAR_DROPPED_ROW_COUNT
-                .with_label_values(&["missing_destination_tag"])
-                .inc_by(dropped as u64);
             if exemplars.is_empty() {
-                return meter_empty_exemplar_write(&ctx).await;
+                return Ok(drops.record_on_success(meter_empty_exemplar_write(&ctx).await?));
             }
         }
 
-        self.execute_exemplar_write(
-            exemplars,
-            resolved_table_ids,
-            destination,
-            !instant_table_ids.is_empty(),
-            ctx,
-        )
-        .await
+        let output = self
+            .execute_exemplar_write(
+                exemplars,
+                resolved_table_ids,
+                destination,
+                !instant_table_ids.is_empty(),
+                ctx,
+            )
+            .await?;
+        Ok(drops.record_on_success(output))
     }
 
     /// Resolves the table ID of every exemplar source that can be written.
@@ -1635,6 +1635,52 @@ pub async fn admit_row_insert_batches(
             .map(|((ctx, _), count)| (ctx, count)),
     )
     .await
+}
+
+/// Exemplars dropped from one write, by reason, waiting for the write to succeed.
+struct ExemplarDrops {
+    unresolved_source: usize,
+    missing_destination_tag: usize,
+}
+
+impl ExemplarDrops {
+    /// Records the drops once `output`'s write is known to have succeeded: right away when
+    /// it carries no write completions, otherwise when its merged completions report no
+    /// error. A confirmed write that fails returns `Ok` with the failure in its completions.
+    fn record_on_success(self, mut output: Output) -> Output {
+        if output.meta.write_completions.is_empty() {
+            self.record();
+            return output;
+        }
+        let completions = std::mem::take(&mut output.meta.write_completions);
+        output
+            .meta
+            .write_completions
+            .push(common_query::WriteCompletion::with_progress(async move {
+                let mut progress = common_query::WriteProgress::default();
+                for completion in completions {
+                    progress.merge(completion.progress().await);
+                }
+                if progress.error.is_none() {
+                    self.record();
+                }
+                progress
+            }));
+        output
+    }
+
+    fn record(&self) {
+        for (reason, dropped) in [
+            ("unresolved_source", self.unresolved_source),
+            ("missing_destination_tag", self.missing_destination_tag),
+        ] {
+            if dropped > 0 {
+                crate::metrics::EXEMPLAR_DROPPED_ROW_COUNT
+                    .with_label_values(&[reason])
+                    .inc_by(dropped as u64);
+            }
+        }
+    }
 }
 
 /// Meters an exemplar write that stores no rows.
