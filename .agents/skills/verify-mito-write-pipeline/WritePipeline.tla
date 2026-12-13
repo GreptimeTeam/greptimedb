@@ -1,0 +1,180 @@
+---------------------------- MODULE WritePipeline ----------------------------
+\* One Mito region, its region worker, and a WAL whose appends may complete after
+\* the worker submitted them. SKILL.md maps every action to the code.
+EXTENDS Integers, Sequences
+
+CONSTANTS MaxId,                  \* WAL entry ids 1..MaxId, one write request each
+          MaxInflight,            \* submitted writes the worker may hold at once
+          MaxMem,                 \* memtable freezes allowed
+          Serial,                 \* the worker awaits each WAL append in its own round
+          DrainBeforeStateChange, \* worker-run state changes first apply every in-flight write
+          RefreshAtApply,         \* a write goes into the mutable memtable current at apply time
+          WaitDurable,            \* a write is applied only after its WAL append completed
+          PrefixApply,            \* writes are applied from the queue front, in submit order
+          ObsoleteUpToSnapshot    \* a finished flush obsoletes the WAL up to its freeze snapshot
+
+VARIABLES fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem,
+          mem, flushMem, flushSnap, flushRead, flushContent, dropped, sst, obsoleteUpTo,
+          role, reportDue, reported, leftByWorker, applyAfterWorkerLeave, applyAfterAnyLeave
+
+writeVars == <<fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem>>
+flushVars == <<mem, flushMem, flushSnap, flushRead, flushContent, dropped, sst, obsoleteUpTo>>
+roleVars == <<role, reportDue, reported, leftByWorker, applyAfterWorkerLeave, applyAfterAnyLeave>>
+vars == <<writeVars, flushVars, roleVars>>
+
+Ids == 1..MaxId
+Range(s) == {s[i] : i \in DOMAIN s}
+Max(a, b) == IF a > b THEN a ELSE b
+
+Init ==
+  /\ fifo = <<>> /\ nextId = 1 /\ applied = <<>>
+  /\ acked = {} /\ failed = {} /\ durable = {}
+  /\ lastEntryId = 0
+  /\ applyMem = [i \in Ids |-> -1]
+  /\ mem = 0 /\ flushMem = -1 /\ flushSnap = 0 /\ flushRead = FALSE /\ flushContent = {}
+  /\ dropped = {} /\ sst = {} /\ obsoleteUpTo = 0
+  /\ role = "Writable" /\ reportDue = FALSE /\ reported = -1
+  /\ leftByWorker = FALSE /\ applyAfterWorkerLeave = FALSE /\ applyAfterAnyLeave = FALSE
+
+\* The worker can start another step. The serial loop cannot while an append is in flight.
+WorkerFree == Serial => fifo = <<>>
+\* A worker-run state change may start.
+Drained == DrainBeforeStateChange => fifo = <<>>
+
+\* Worker: prepare checks the role, then the WAL append is submitted and yields a ticket.
+Submit ==
+  /\ WorkerFree
+  /\ role = "Writable"
+  /\ nextId <= MaxId
+  /\ Len(fifo) < MaxInflight
+  /\ fifo' = Append(fifo, [id |-> nextId, st |-> "pending", mem |-> mem])
+  /\ nextId' = nextId + 1
+  /\ UNCHANGED <<applied, acked, failed, durable, lastEntryId, applyMem, flushVars, roleVars>>
+
+Pending == {i \in 1..Len(fifo) : fifo[i].st = "pending"}
+
+\* Environment: the WAL completes the oldest pending append.
+StoreOk ==
+  /\ Pending # {}
+  /\ LET i == CHOOSE j \in Pending : \A k \in Pending : j <= k IN
+       /\ fifo' = [fifo EXCEPT ![i].st = "ok"]
+       /\ durable' = durable \cup {fifo[i].id}
+  /\ UNCHANGED <<nextId, applied, acked, failed, lastEntryId, applyMem, flushVars, roleVars>>
+
+\* Environment: the WAL fails every pending append.
+StoreFail ==
+  /\ Pending # {}
+  /\ fifo' = [j \in 1..Len(fifo) |->
+                IF fifo[j].st = "pending" THEN [fifo[j] EXCEPT !.st = "fail"] ELSE fifo[j]]
+  /\ UNCHANGED <<nextId, applied, acked, failed, durable, lastEntryId, applyMem, flushVars,
+                 roleVars>>
+
+Applicable(r) == ~WaitDurable \/ r.st # "pending"
+
+\* Length of the longest queue prefix that can be applied.
+ReadyLen ==
+  CHOOSE k \in 0..Len(fifo) :
+    /\ \A j \in 1..k : Applicable(fifo[j])
+    /\ (k = Len(fifo) \/ ~Applicable(fifo[k + 1]))
+
+\* Write the memtables of `batch`, publish the last entry id, answer the waiters.
+ApplyBatch(batch, rest) ==
+  LET ok == SelectSeq(batch, LAMBDA r : r.st # "fail")
+      newIds == [i \in 1..Len(ok) |-> ok[i].id]
+      target(r) == IF RefreshAtApply THEN mem ELSE r.mem
+  IN
+  /\ fifo' = rest
+  /\ applied' = applied \o newIds
+  /\ applyMem' = [i \in Ids |->
+                    IF i \in Range(newIds) THEN target(CHOOSE r \in Range(ok) : r.id = i)
+                    ELSE applyMem[i]]
+  /\ acked' = acked \cup Range(newIds)
+  /\ failed' = failed \cup {r.id : r \in {x \in Range(batch) : x.st = "fail"}}
+  /\ lastEntryId' = IF newIds = <<>> THEN lastEntryId ELSE newIds[Len(newIds)]
+  /\ applyAfterWorkerLeave' = (applyAfterWorkerLeave \/ (leftByWorker /\ newIds # <<>>))
+  /\ applyAfterAnyLeave' = (applyAfterAnyLeave \/ (role # "Writable" /\ newIds # <<>>))
+  /\ UNCHANGED <<nextId, durable, flushVars, role, reportDue, reported, leftByWorker>>
+
+\* Worker: apply one or more completed writes from the queue front.
+ApplyReady ==
+  /\ PrefixApply
+  /\ \E k \in 1..ReadyLen : ApplyBatch(SubSeq(fifo, 1, k), SubSeq(fifo, k + 1, Len(fifo)))
+
+\* Broken variant: apply any completed write, ignoring the queue order.
+ApplyAny ==
+  /\ ~PrefixApply
+  /\ \E i \in 1..Len(fifo) :
+       /\ Applicable(fifo[i])
+       /\ ApplyBatch(<<fifo[i]>>, SubSeq(fifo, 1, i - 1) \o SubSeq(fifo, i + 1, Len(fifo)))
+
+\* Worker: a graceful downgrade fences writes; a spawned task reports last_entry_id later.
+Downgrade ==
+  /\ WorkerFree /\ Drained
+  /\ role = "Writable"
+  /\ role' = "Downgrading" /\ reportDue' = TRUE /\ leftByWorker' = TRUE
+  /\ UNCHANGED <<writeVars, flushVars, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
+
+\* Environment: the spawned task reads last_entry_id for the downgrade reply.
+ReportLastEntryId ==
+  /\ reportDue
+  /\ reported' = lastEntryId /\ reportDue' = FALSE
+  /\ UNCHANGED <<writeVars, flushVars, role, leftByWorker, applyAfterWorkerLeave,
+                 applyAfterAnyLeave>>
+
+\* Worker: close the region.
+Close ==
+  /\ WorkerFree /\ Drained
+  /\ role # "Closed"
+  /\ role' = "Closed" /\ leftByWorker' = TRUE
+  /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, applyAfterWorkerLeave,
+                 applyAfterAnyLeave>>
+
+\* Environment: a role change made outside the worker, not bound to drain.
+ExternalDemote ==
+  /\ role = "Writable"
+  /\ role' = "Follower"
+  /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, leftByWorker,
+                 applyAfterWorkerLeave, applyAfterAnyLeave>>
+
+\* Worker: start a flush. Freeze the mutable memtable and snapshot last_entry_id. No drain.
+Freeze ==
+  /\ WorkerFree
+  /\ flushMem = -1
+  /\ mem < MaxMem
+  /\ flushMem' = mem /\ flushSnap' = lastEntryId /\ flushRead' = FALSE /\ mem' = mem + 1
+  /\ UNCHANGED <<writeVars, flushContent, dropped, sst, obsoleteUpTo, roleVars>>
+
+\* Environment: the flush job reads the frozen memtable into an SST.
+FlushRead ==
+  /\ flushMem # -1 /\ ~flushRead
+  /\ flushContent' = {i \in Ids : applyMem[i] = flushMem} /\ flushRead' = TRUE
+  /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, dropped, sst, obsoleteUpTo, roleVars>>
+
+\* Worker: the flush result makes the SST visible, drops the memtable, obsoletes the WAL.
+FlushDone ==
+  /\ WorkerFree /\ Drained
+  /\ flushMem # -1 /\ flushRead
+  /\ sst' = sst \cup flushContent
+  /\ dropped' = dropped \cup {flushMem}
+  /\ obsoleteUpTo' = Max(obsoleteUpTo, IF ObsoleteUpToSnapshot THEN flushSnap ELSE lastEntryId)
+  /\ flushMem' = -1
+  /\ UNCHANGED <<writeVars, mem, flushSnap, flushRead, flushContent, roleVars>>
+
+Worker == Submit \/ ApplyReady \/ ApplyAny \/ Downgrade \/ Close \/ Freeze \/ FlushDone
+Env == StoreOk \/ StoreFail \/ ReportLastEntryId \/ ExternalDemote \/ FlushRead
+Next == Worker \/ Env
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(StoreOk) /\ WF_vars(ApplyReady)
+\* Broken variant: the worker does not wake up when a ticket completes.
+SpecNoWake == Init /\ [][Next]_vars /\ WF_vars(StoreOk)
+
+-----------------------------------------------------------------------------
+NoApplyAfterWorkerLeave == ~applyAfterWorkerLeave
+NoApplyAfterAnyLeave == ~applyAfterAnyLeave
+ReportCoversAcked == reported >= 0 => \A i \in acked : i <= reported
+ApplyOrderIsWalOrder == \A i, j \in 1..Len(applied) : i < j => applied[i] < applied[j]
+AckedIsDurableAndApplied == \A i \in acked : i \in durable /\ i \in Range(applied)
+AckedVisible == \A i \in acked : i \in sst \/ applyMem[i] \notin dropped
+AckedRecoverable == \A i \in acked : i \in sst \/ i > obsoleteUpTo
+EveryWriteAnswered == \A i \in Ids : [](i < nextId => <>(i \in acked \cup failed))
+=============================================================================
