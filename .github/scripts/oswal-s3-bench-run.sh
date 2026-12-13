@@ -106,13 +106,11 @@ generate() {
 # Scrape once per server, after the load succeeded or failed, while it still runs:
 # the loaded server into metrics.prom, a restarted one into metrics-restart.prom.
 scrape_metrics() {
-    local status=0
     curl --noproxy '*' -fsS --max-time 30 http://127.0.0.1:4000/metrics > "$dir/metrics.all" || { rm -f "$dir/metrics.all"; return 1; }
-    grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
-        "$dir/metrics.all" > "$dir/metrics$phase.prom" || status=$?
+    # grep exits 1 when nothing matched; a failed grep or an output it cannot open fails the scrape.
+    { grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
+        "$dir/metrics.all" || (($? == 1)); } > "$dir/metrics$phase.prom" || { rm -f "$dir/metrics.all" "$dir/metrics$phase.prom"; return 1; }
     rm -f "$dir/metrics.all"
-    # grep exits 1 when nothing matched, and above 1 when it failed, for example to write the copy.
-    ((status <= 1)) || { rm -f "$dir/metrics$phase.prom"; return 1; }
     case "$phase" in "") metrics_scraped=true ;; -restart) restart_scraped=true ;; esac
 }
 
@@ -175,7 +173,7 @@ restart() {
     # A flush before the kill leaves the restart less, or nothing, to replay. A server that never
     # requested one has no flush counter series.
     awk '/^greptime_mito_flush_requests_total/ {n += $NF} END {exit n > 0}' "$dir/metrics.prom" \
-        || { echo "$id: Mito recorded a flush request before the kill" >&2; exit 12; }
+        || { echo "$id: Mito recorded a flush request before the kill" >&2; stop_server; exit 12; }
     # The objects recovery has to read are those still indexed at the kill.
     indexed_before_kill=$(awk '/^greptime_logstore_object_store_wal_indexed_objects / {print $2}' "$dir/metrics.prom")
     stop_server kill

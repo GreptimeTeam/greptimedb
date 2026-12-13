@@ -991,8 +991,8 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertIn("--name o11ybench-oswal-1-1-1-8-D-restart", log)
             self.assertIn("sql=SELECT count(*) FROM agent_observations", log)
             # The cell creates the loader's table and loads it without the loader's explicit flush.
-            self.assertIn(bench.AGENT_TABLE.format(partitions=""), urllib.parse.unquote_plus(log))
-            self.assertIn(" /work/oswal-s3-bench-load.sh", log)
+            sql = urllib.parse.unquote_plus(log)
+            self.assertLess(sql.index(bench.AGENT_TABLE.format(partitions="")), sql.index(" /work/oswal-s3-bench-load.sh"))
             self.assertNotIn("greptimedb.sh load", log)
             self.assertEqual(log.count("-e FLUSH_TABLE=false "), 1)
             cell = root / "results" / "cells" / "1-8-D"
@@ -1240,6 +1240,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_FLUSHES": "1", "FAKE_FLUSH_REASON": "Periodically"})
             self.assertNotEqual(cells.returncode, 0)
             self.assertIn("1-8-D: Mito recorded a flush request before the kill", cells.stderr)
+            # The scrape behind the rejection is the server's only one, and the server is stopped.
+            self.assertEqual(log.count("http://127.0.0.1:4000/metrics"), 1)
+            self.assertIn("docker stop -t 120 fakecid", log)
             self.assertEqual(json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())["exit_code"], 12)
             self.assertNotIn("docker kill", log)
 
@@ -1260,8 +1263,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             groups = json.dumps([{"name": "multi", "configs": "D", "partitions": 8, "restart": True}])
+            # A flush counter present at zero lets the cell go on to the kill.
             cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups,
-                                              env={"FAKE_REGION_ROWS": ",".join(["750"] * 8)})
+                                              env={"FAKE_REGION_ROWS": ",".join(["750"] * 8), "FAKE_FLUSHES": "0"})
             self.assertEqual(cells.returncode, 0, cells.stdout + cells.stderr)
             self.assertIn("PARTITION ON COLUMNS (`event_time`)", urllib.parse.unquote_plus(log))
             self.assertIn(" /work/oswal-s3-bench-load.sh", log)
