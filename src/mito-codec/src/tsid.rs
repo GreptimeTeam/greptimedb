@@ -20,8 +20,9 @@
 //! because it is already on disk; [`TsidHash::Xxh3`] is [`NarthexTsidGenerator`],
 //! for Narthex regions only, which are free to change the id of a series.
 
+use twox_hash::xxhash3_128::{DEFAULT_SECRET_LENGTH, RawHasher, SecretBuffer};
+
 use crate::row_converter::TsidGenerator;
-use twox_hash::XxHash3_128;
 
 /// Default seed of the TSID hash.
 pub const DEFAULT_TSID_HASH_SEED: u64 = 0;
@@ -31,62 +32,79 @@ pub const DEFAULT_TSID_HASH_SEED: u64 = 0;
 /// It cannot appear in a UTF-8 encoded value, so the preimage is unambiguous.
 const TAG_TERMINATOR: u8 = 0xff;
 
+/// XXH3-128 over the default secret, with the secret and the stripe buffer held inline.
+///
+/// [`twox_hash::XxHash3_128`] keeps its secret in a `Box`, so its streaming methods need the
+/// crate's `alloc` feature and allocate whenever a stream starts; [`RawHasher`] is the same
+/// algorithm with those bytes in the struct, so restarting a stream stays allocation free.
+type Xxh3Stream = RawHasher<[u8; DEFAULT_SECRET_LENGTH]>;
+
+/// Creates an empty [`Xxh3Stream`].
+fn xxh3_stream() -> Xxh3Stream {
+    let secret = SecretBuffer::with_seed(DEFAULT_TSID_HASH_SEED, [0; DEFAULT_SECRET_LENGTH])
+        .expect("the buffer is exactly DEFAULT_SECRET_LENGTH bytes");
+    RawHasher::new(secret)
+}
+
 /// Deterministic 64-bit TSID generator for Narthex regions.
 ///
 /// The TSID is the low 64 bits of the XXH3-128 digest of the canonical preimage
 /// `[label_name_hash: 8 LE bytes][value bytes, 0xff]*`, where `label_name_hash`
 /// is [`NarthexTsidGenerator::label_name_hash`] over the same tag names. Rows and the
 /// batch path build the same preimage, so one label set always yields one TSID.
-#[derive(Debug, Clone, Default)]
+///
+/// The preimage is streamed into the hasher, so no label is copied into an intermediate
+/// buffer.
+#[derive(Clone)]
 pub struct NarthexTsidGenerator {
-    preimage: Vec<u8>,
+    hasher: Xxh3Stream,
+}
+
+impl Default for NarthexTsidGenerator {
+    fn default() -> Self {
+        Self {
+            hasher: xxh3_stream(),
+        }
+    }
 }
 
 impl NarthexTsidGenerator {
-    /// Creates a generator with an empty preimage.
-    pub fn new() -> Self {
-        Self::default()
+    /// Computes the metric TSID from non-null tags sorted by name, retaining empty values.
+    pub fn from_sorted_tags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> u64 {
+        let mut names = Self::default();
+        for (name, _) in tags.clone() {
+            names.write_str(name);
+        }
+        let mut values = Self::new(names.finish());
+        for (_, value) in tags {
+            values.write_str(value);
+        }
+        values.finish()
     }
 
-    /// Empties the preimage and keeps the allocated buffer.
-    pub fn clear(&mut self) {
-        self.preimage.clear();
-    }
-
-    /// Restarts the preimage with a precomputed label-name hash.
-    pub fn start_with_label_name_hash(&mut self, label_name_hash: u64) {
-        self.clear();
-        self.preimage
-            .extend_from_slice(&label_name_hash.to_le_bytes());
+    /// Creates a generator seeded with a precomputed label-name hash.
+    pub fn new(label_name_hash: u64) -> Self {
+        let mut generator = Self::default();
+        generator.hasher.write(&label_name_hash.to_le_bytes());
+        generator
     }
 
     /// Writes a label name or value into the TSID hash stream.
     pub fn write_str(&mut self, value: &str) {
-        self.preimage.extend_from_slice(value.as_bytes());
-        self.preimage.push(TAG_TERMINATOR);
+        self.hasher.write(value.as_bytes());
+        self.hasher.write(&[TAG_TERMINATOR]);
     }
 
-    /// Returns the finished TSID.
-    pub fn finish(&self) -> u64 {
-        XxHash3_128::oneshot_with_seed(DEFAULT_TSID_HASH_SEED, &self.preimage) as u64
+    /// Returns the finished 64-bit TSID hash.
+    pub fn finish(&mut self) -> u64 {
+        self.hasher.finish_128() as u64
     }
 
     /// Computes the hash of the tag names, which must be sorted by name.
     pub fn label_name_hash<'a>(names: impl Iterator<Item = &'a str>) -> u64 {
-        let mut generator = Self::new();
+        let mut generator = Self::default();
         for name in names {
             generator.write_str(name);
-        }
-        generator.finish()
-    }
-
-    /// Computes the metric TSID from non-null tags sorted by name, retaining empty values.
-    pub fn from_sorted_tags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> u64 {
-        let label_name_hash = Self::label_name_hash(tags.clone().map(|(name, _)| name));
-        let mut generator = Self::new();
-        generator.start_with_label_name_hash(label_name_hash);
-        for (_, value) in tags {
-            generator.write_str(value);
         }
         generator.finish()
     }
@@ -158,61 +176,62 @@ impl TsidHash {
 /// Writing label names and finishing yields their digest; restarting from that digest and
 /// writing the values yields the TSID. Rows with and without null labels therefore build
 /// the same preimage for the same label set.
-pub struct TsidBuilder(TsidBuilderInner);
-
-enum TsidBuilderInner {
+pub enum TsidBuilder {
+    /// FxHash, the algorithm of every storage format except Narthex.
     Fxhash(TsidGenerator),
-    Xxh3(NarthexTsidGenerator),
+    /// XXH3-128 low 64 bits, the algorithm of Narthex.
+    ///
+    /// Boxed because the XXH3 stripe and secret buffers make this variant hundreds of
+    /// bytes while the FxHash state is 8 bytes, and one builder serves a whole request.
+    Xxh3(Box<NarthexTsidGenerator>),
 }
 
 impl TsidBuilder {
     /// Starts an empty builder: what is written first is hashed as label names.
     pub fn new(hash: TsidHash) -> Self {
         match hash {
-            TsidHash::Fxhash => Self(TsidBuilderInner::Fxhash(TsidGenerator::default())),
-            TsidHash::Xxh3 => Self(TsidBuilderInner::Xxh3(NarthexTsidGenerator::new())),
+            TsidHash::Fxhash => Self::Fxhash(TsidGenerator::default()),
+            TsidHash::Xxh3 => Self::Xxh3(Box::default()),
         }
     }
 
     /// Resets the builder so it can hash the next label set.
     pub fn clear(&mut self) {
-        match &mut self.0 {
-            TsidBuilderInner::Fxhash(generator) => *generator = TsidGenerator::default(),
-            TsidBuilderInner::Xxh3(generator) => generator.clear(),
+        match self {
+            Self::Fxhash(generator) => *generator = TsidGenerator::default(),
+            Self::Xxh3(generator) => **generator = NarthexTsidGenerator::default(),
         }
     }
 
     /// Restarts the preimage from a precomputed label-name digest.
     pub fn start_with_label_name_hash(&mut self, label_name_hash: u64) {
-        match &mut self.0 {
-            TsidBuilderInner::Fxhash(generator) => *generator = TsidGenerator::new(label_name_hash),
-            TsidBuilderInner::Xxh3(generator) => {
-                generator.start_with_label_name_hash(label_name_hash)
-            }
+        match self {
+            Self::Fxhash(generator) => *generator = TsidGenerator::new(label_name_hash),
+            Self::Xxh3(generator) => **generator = NarthexTsidGenerator::new(label_name_hash),
         }
     }
 
     /// Writes a label name or value into the TSID hash stream.
     pub fn write_str(&mut self, value: &str) {
-        match &mut self.0 {
-            TsidBuilderInner::Fxhash(generator) => generator.write_str(value),
-            TsidBuilderInner::Xxh3(generator) => generator.write_str(value),
+        match self {
+            Self::Fxhash(generator) => generator.write_str(value),
+            Self::Xxh3(generator) => generator.write_str(value),
         }
     }
 
     /// Returns the hash this builder computes.
     pub fn hash(&self) -> TsidHash {
-        match &self.0 {
-            TsidBuilderInner::Fxhash(_) => TsidHash::Fxhash,
-            TsidBuilderInner::Xxh3(_) => TsidHash::Xxh3,
+        match self {
+            Self::Fxhash(_) => TsidHash::Fxhash,
+            Self::Xxh3(_) => TsidHash::Xxh3,
         }
     }
 
     /// Returns the digest of what has been written since the last restart.
     pub fn finish(&mut self) -> u64 {
-        match &mut self.0 {
-            TsidBuilderInner::Fxhash(generator) => generator.finish(),
-            TsidBuilderInner::Xxh3(generator) => generator.finish(),
+        match self {
+            Self::Fxhash(generator) => generator.finish(),
+            Self::Xxh3(generator) => generator.finish(),
         }
     }
 }
@@ -239,6 +258,26 @@ mod tests {
         );
         assert_eq!(tsid_of(&[("a", "1"), ("b", "2")]), 9337078748571897470);
         assert_eq!(tsid_of(&[("host", "host1")]), 15516872822302840535);
+    }
+
+    /// The streamed digest equals the one-shot digest of the same preimage, across the
+    /// lengths where XXH3 switches between its small and its striped paths.
+    #[test]
+    fn test_tsid_stream_matches_oneshot() {
+        for len in [0, 1, 200, 240, 241, 255, 256, 257, 512, 700] {
+            let value = "v".repeat(len);
+            let mut preimage = NarthexTsidGenerator::label_name_hash(["host"].into_iter())
+                .to_le_bytes()
+                .to_vec();
+            preimage.extend_from_slice(value.as_bytes());
+            preimage.push(TAG_TERMINATOR);
+
+            assert_eq!(
+                tsid_of(&[("host", value.as_str())]),
+                twox_hash::XxHash3_128::oneshot_with_seed(DEFAULT_TSID_HASH_SEED, &preimage) as u64,
+                "value of {len} bytes"
+            );
+        }
     }
 
     #[test]

@@ -58,9 +58,8 @@ fn tsid_benches(c: &mut Criterion, group_name: &str, labels: &[(&'static str, &'
     });
 
     group.bench_function("narthex_xxh3", |b| {
-        let mut tsid_gen = NarthexTsidGenerator::new();
         b.iter(|| {
-            tsid_gen.start_with_label_name_hash(black_box(xxh3_name_hash));
+            let mut tsid_gen = NarthexTsidGenerator::new(black_box(xxh3_name_hash));
             for (_, value) in labels {
                 tsid_gen.write_str(black_box(value));
             }
@@ -142,16 +141,14 @@ fn bench_tsid_generator_slow_path(c: &mut Criterion) {
     });
 
     group.bench_function("narthex_xxh3_slow_path", |b| {
-        let mut names = NarthexTsidGenerator::new();
-        let mut tsid_gen = NarthexTsidGenerator::new();
         b.iter(|| {
-            names.clear();
+            let mut names = NarthexTsidGenerator::default();
             for (name, value) in &labels_with_nulls {
                 if !value.is_empty() {
                     names.write_str(black_box(name));
                 }
             }
-            tsid_gen.start_with_label_name_hash(names.finish());
+            let mut tsid_gen = NarthexTsidGenerator::new(names.finish());
             for (_, value) in &labels_with_nulls {
                 if !value.is_empty() {
                     tsid_gen.write_str(black_box(value));
