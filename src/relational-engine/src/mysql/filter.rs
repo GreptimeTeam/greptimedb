@@ -50,6 +50,13 @@ pub(crate) fn build_where(
         let mut clause = String::new();
         let mut local_params = Vec::new();
         if render(&pred, &mut clause, &mut local_params) {
+            // A top-level `OR` joined with `AND` must keep its parentheses:
+            // `A AND B OR C` would otherwise parse as `(A AND B) OR C` and
+            // return a much larger superset than intended. DataFusion splits
+            // `A AND (B OR C)` into two filters before this point.
+            if matches!(pred, SqlPred::Or(_)) {
+                clause = format!("({clause})");
+            }
             clauses.push(clause);
             params.extend(local_params);
         }
@@ -331,6 +338,34 @@ mod tests {
         let mut params = Vec::new();
         assert!(render(&pred, &mut sql, &mut params));
         assert_eq!(sql, "(`a` = ? OR `b` = ?) AND `c` = ?");
+        assert_eq!(params.len(), 3);
+    }
+
+    #[test]
+    fn test_build_where_parenthesizes_or() {
+        use datafusion_expr::{col, lit};
+        use datatypes::schema::{ColumnSchema, Schema};
+
+        let schema = Schema::new(vec![
+            ColumnSchema::new("user_id", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new("status", ConcreteDataType::string_datatype(), false),
+        ]);
+
+        // DataFusion splits `user_id = 5 AND (status = 'paid' OR status =
+        // 'shipped')` into two filters before the scan; the top-level OR
+        // conjunct must keep its parentheses when joined with AND, or the
+        // remote WHERE parses as `(user_id = ? AND status = ?) OR status = ?`.
+        let filters = vec![
+            col("user_id").eq(lit(5i64)),
+            col("status")
+                .eq(lit("paid"))
+                .or(col("status").eq(lit("shipped"))),
+        ];
+        let (where_clause, params) = build_where(&filters, &schema);
+        assert_eq!(
+            where_clause.as_deref(),
+            Some("`user_id` = ? AND (`status` = ? OR `status` = ?)")
+        );
         assert_eq!(params.len(), 3);
     }
 }
