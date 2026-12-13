@@ -1058,13 +1058,12 @@ pub async fn test_region_migration_with_live_writes(
     .unwrap_or_else(|_| panic!("migration {procedure_id} did not finish within 30s"));
     stop.store(true, Ordering::Relaxed);
 
-    // Every acknowledged id, plus -1 for the insert after the migration.
-    let mut expected = HashSet::from([-1]);
-    let (mut acked, mut attempts, mut overlapping) = (0, 0, 0);
+    // Every acknowledged id. Writers own disjoint id sequences, so its size is the count.
+    let mut expected = HashSet::new();
+    let (mut attempts, mut overlapping) = (0, 0);
     tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(joined) = writers.join_next().await {
             let (writer_acked, writer_attempts) = joined.unwrap();
-            acked += writer_acked.len();
             expected.extend(writer_acked);
             attempts += writer_attempts.len();
             // The procedure and the writers read the same millisecond clock. Strict
@@ -1077,6 +1076,7 @@ pub async fn test_region_migration_with_live_writes(
     })
     .await
     .expect("writers did not stop within 30s after the migration");
+    let acked = expected.len();
     info!(
         "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; inserts overlapping it: {overlapping}; writers got {acked} acked and {} failed inserts",
         procedure_end - procedure_start,
@@ -1103,6 +1103,7 @@ pub async fn test_region_migration_with_live_writes(
     .await
     .unwrap();
     assert!(matches!(output.data, OutputData::AffectedRows(1)));
+    expected.insert(-1);
 
     // Scans the target's engine directly, so the check does not depend on the frontend's
     // route cache. The frontend insert above must have landed there too.
