@@ -15,11 +15,11 @@ CONSTANTS MaxId,                  \* WAL entry ids 1..MaxId, one write request e
 
 VARIABLES fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem,
           mem, flushMem, flushSnap, flushRead, flushContent, dropped, sst, obsoleteUpTo,
-          role, reportDue, reported, leftByWorker, applyAfterWorkerLeave, applyAfterAnyLeave
+          role, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave
 
 writeVars == <<fifo, nextId, applied, acked, failed, durable, lastEntryId, applyMem>>
 flushVars == <<mem, flushMem, flushSnap, flushRead, flushContent, dropped, sst, obsoleteUpTo>>
-roleVars == <<role, reportDue, reported, leftByWorker, applyAfterWorkerLeave, applyAfterAnyLeave>>
+roleVars == <<role, reportDue, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
 vars == <<writeVars, flushVars, roleVars>>
 
 Ids == 1..MaxId
@@ -34,7 +34,10 @@ Init ==
   /\ mem = 0 /\ flushMem = -1 /\ flushSnap = 0 /\ flushRead = FALSE /\ flushContent = {}
   /\ dropped = {} /\ sst = {} /\ obsoleteUpTo = 0
   /\ role = "Writable" /\ reportDue = FALSE /\ reported = -1
-  /\ leftByWorker = FALSE /\ applyAfterWorkerLeave = FALSE /\ applyAfterAnyLeave = FALSE
+  /\ applyAfterWorkerLeave = FALSE /\ applyAfterAnyLeave = FALSE
+
+\* The worker took the region out of the writable role.
+LeftByWorker == role \in {"Downgrading", "Closed"}
 
 \* The worker can start another step. The serial loop cannot while an append is in flight.
 WorkerFree == Serial => fifo = <<>>
@@ -91,9 +94,9 @@ ApplyBatch(batch, rest) ==
   /\ acked' = acked \cup Range(newIds)
   /\ failed' = failed \cup {r.id : r \in {x \in Range(batch) : x.st = "fail"}}
   /\ lastEntryId' = IF newIds = <<>> THEN lastEntryId ELSE newIds[Len(newIds)]
-  /\ applyAfterWorkerLeave' = (applyAfterWorkerLeave \/ (leftByWorker /\ newIds # <<>>))
+  /\ applyAfterWorkerLeave' = (applyAfterWorkerLeave \/ (LeftByWorker /\ newIds # <<>>))
   /\ applyAfterAnyLeave' = (applyAfterAnyLeave \/ (role # "Writable" /\ newIds # <<>>))
-  /\ UNCHANGED <<nextId, durable, flushVars, role, reportDue, reported, leftByWorker>>
+  /\ UNCHANGED <<nextId, durable, flushVars, role, reportDue, reported>>
 
 \* Worker: apply one or more completed writes from the queue front.
 ApplyReady ==
@@ -111,21 +114,20 @@ ApplyAny ==
 Downgrade ==
   /\ WorkerFree /\ Drained
   /\ role = "Writable"
-  /\ role' = "Downgrading" /\ reportDue' = TRUE /\ leftByWorker' = TRUE
+  /\ role' = "Downgrading" /\ reportDue' = TRUE
   /\ UNCHANGED <<writeVars, flushVars, reported, applyAfterWorkerLeave, applyAfterAnyLeave>>
 
 \* Environment: the spawned task reads last_entry_id for the downgrade reply.
 ReportLastEntryId ==
   /\ reportDue
   /\ reported' = lastEntryId /\ reportDue' = FALSE
-  /\ UNCHANGED <<writeVars, flushVars, role, leftByWorker, applyAfterWorkerLeave,
-                 applyAfterAnyLeave>>
+  /\ UNCHANGED <<writeVars, flushVars, role, applyAfterWorkerLeave, applyAfterAnyLeave>>
 
 \* Worker: close the region.
 Close ==
   /\ WorkerFree /\ Drained
   /\ role # "Closed"
-  /\ role' = "Closed" /\ leftByWorker' = TRUE
+  /\ role' = "Closed"
   /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave>>
 
@@ -133,13 +135,16 @@ Close ==
 ExternalDemote ==
   /\ role = "Writable"
   /\ role' = "Follower"
-  /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, leftByWorker,
-                 applyAfterWorkerLeave, applyAfterAnyLeave>>
+  /\ UNCHANGED <<writeVars, flushVars, reportDue, reported, applyAfterWorkerLeave,
+                 applyAfterAnyLeave>>
 
-\* Worker: start a flush. Freeze the mutable memtable and snapshot last_entry_id. No drain.
+\* Worker: start a flush of an open region whose mutable memtable holds rows. Freeze it and
+\* snapshot last_entry_id. No drain.
 Freeze ==
   /\ WorkerFree
+  /\ role # "Closed"
   /\ flushMem = -1
+  /\ \E i \in Ids : applyMem[i] = mem
   /\ mem < MaxMem
   /\ flushMem' = mem /\ flushSnap' = lastEntryId /\ flushRead' = FALSE /\ mem' = mem + 1
   /\ UNCHANGED <<writeVars, flushContent, dropped, sst, obsoleteUpTo, roleVars>>
@@ -151,8 +156,10 @@ FlushRead ==
   /\ UNCHANGED <<writeVars, mem, flushMem, flushSnap, dropped, sst, obsoleteUpTo, roleVars>>
 
 \* Worker: the flush result makes the SST visible, drops the memtable, obsoletes the WAL.
+\* A closed region is gone, so its flush result changes nothing.
 FlushDone ==
   /\ WorkerFree /\ Drained
+  /\ role # "Closed"
   /\ flushMem # -1 /\ flushRead
   /\ sst' = sst \cup flushContent
   /\ dropped' = dropped \cup {flushMem}
@@ -164,7 +171,7 @@ Worker == Submit \/ ApplyReady \/ ApplyAny \/ Downgrade \/ Close \/ Freeze \/ Fl
 Env == StoreOk \/ StoreFail \/ ReportLastEntryId \/ ExternalDemote \/ FlushRead
 Next == Worker \/ Env
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(StoreOk) /\ WF_vars(ApplyReady)
+Spec == Init /\ [][Next]_vars /\ WF_vars(StoreOk) /\ WF_vars(ApplyReady \/ ApplyAny)
 \* Broken variant: the worker does not wake up when a ticket completes.
 SpecNoWake == Init /\ [][Next]_vars /\ WF_vars(StoreOk)
 
@@ -174,7 +181,7 @@ NoApplyAfterAnyLeave == ~applyAfterAnyLeave
 ReportCoversAcked == reported >= 0 => \A i \in acked : i <= reported
 ApplyOrderIsWalOrder == \A i, j \in 1..Len(applied) : i < j => applied[i] < applied[j]
 AckedIsDurableAndApplied == \A i \in acked : i \in durable /\ i \in Range(applied)
-AckedVisible == \A i \in acked : i \in sst \/ applyMem[i] \notin dropped
+AckedVisible == \A i \in acked : i \in sst \/ (applyMem[i] \in 0..mem /\ applyMem[i] \notin dropped)
 AckedRecoverable == \A i \in acked : i \in sst \/ i > obsoleteUpTo
 EveryWriteAnswered == \A i \in Ids : [](i < nextId => <>(i \in acked \cup failed))
 =============================================================================

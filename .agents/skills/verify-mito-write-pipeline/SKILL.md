@@ -22,9 +22,11 @@ bash .agents/skills/verify-mito-write-pipeline/run.sh path/X.cfg # one config
 Needs Java 11 or later and `curl`. The script downloads `tla2tools.jar` v1.7.4 into
 `${XDG_CACHE_HOME:-~/.cache}/greptimedb/tla/`, checks its sha256, runs TLC on each `*.cfg`, and
 compares the result with the cfg's `\* expect:` line (`pass`, or the property that must fail).
-It ends with one `PASS` or `FAIL` line and takes about 35 seconds. TLC runs with one worker, so
-a counterexample is a shortest one. Each config's full TLC output, trace included, is kept in
-`${XDG_CACHE_HOME:-~/.cache}/greptimedb/tla/out/<config>.out`.
+It ends with one `PASS` or `FAIL` line and takes under 30 seconds. A TLC error, or a config whose
+expectation is missing or does not match, makes the run fail. TLC runs with one worker, so an
+invariant counterexample is a shortest one; a liveness counterexample need not be. Each run keeps
+TLC's output for every config, trace included, in its own directory under
+`${XDG_CACHE_HOME:-~/.cache}/greptimedb/tla/runs/` and prints that directory.
 
 ## Properties
 
@@ -39,6 +41,24 @@ a counterexample is a shortest one. Each config's full TLC output, trace include
 | `EveryWriteAnswered` (liveness) | Every submitted write is eventually answered, with success or failure. | A write hangs forever, and a drain never ends. |
 | `NoApplyAfterAnyLeave` (contrast) | As `NoApplyAfterWorkerLeave`, but also after a role change made outside the worker. | Not a promise. It fails today too, which pins down that outside role changes keep today's guarantee and no more. |
 
+## What the model assumes
+
+- **Durable acknowledgement.** The model covers the object store WAL's default `ack_mode =
+  "durable"` (`AckMode::Durable`), and the Raft Engine and Kafka WALs, where an append returns
+  after its entries are persisted: `StoreOk` makes an entry durable and completes its append in one
+  step. In `ack_mode = "enqueued"` an append returns once its entries are admitted, so a write is
+  acknowledged before it is persisted. That is the mode's documented semantics, not a defect, and
+  the model does not cover it.
+- **WAL ordering, a prerequisite for `Pipeline`.** Appends submitted one after another complete in
+  submit order, and a failure fails every pending append. The object store WAL provides this, as
+  it indexes objects in order and a failed create fails every batch not yet indexed. A change
+  that lets appends overlap must keep this contract for every WAL it pipelines. The serial loop never has
+  two appends in flight, so `Trunk` does not depend on it.
+- **Entry ids.** A `Submit`'s id is the request's position in the WAL: unique and increasing in
+  submit order. Today `RegionWriteCtx::new` proposes `last_entry_id + 1` at prepare time, which
+  is unique only because the previous write was applied first. A pipelined change must reserve
+  unique, ordered entry ids before it submits, or `Pipeline` does not describe it.
+
 ## Actions and code
 
 Worker actions run one at a time, as steps of `RegionWorkerLoop::run` (`worker.rs`).
@@ -47,7 +67,11 @@ worker-run state change, including a background notification such as a flush res
 until no write is in flight. At the sync commit it holds without code of its own, because the
 worker awaits each append in its round (`WorkerFree` with `Serial`). In a worker that queues
 appends it is the wait for the queue at the top of `handle_requests` and before other
-worker-run state changes. `DrainBeforeStateChange = FALSE` removes it from all of them at once.
+worker-run state changes. `DrainBeforeStateChange = FALSE` removes it from all of them at once,
+so `NoDrain` shows a downgrade or close running with writes in flight, not a change that only
+skips the drain before a flush result. Within this model's properties the drain before
+`FlushDone` is not required: removing it alone still passes. It is kept because every worker-run
+state change drains.
 
 | Action | Kind | Code | Atomicity |
 | --- | --- | --- | --- |
@@ -58,12 +82,13 @@ worker-run state changes. `DrainBeforeStateChange = FALSE` removes it from all o
 | `ReportLastEntryId` | env | the task spawned by `set_role_state_gracefully` reads `version_control.current().last_entry_id` | Runs any time after `Downgrade`. |
 | `Close` | worker | `handle_close_request` (`worker/handle_close.rs`) | Guarded by the drain. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`), called outside the worker | Not guarded by the drain. |
-| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. One flush per region at a time. Reached from `maybe_flush_worker`, `maybe_flush_write_regions`, `schedule_flush`, and the pending flush that `handle_flush_finished` starts. The model splits that last case from `FlushDone`, which only adds interleavings. |
+| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `VersionControl::freeze_mutable`, then `RegionFlushTask::into_flush_job` snapshots `last_entry_id` | No drain. Only an open region whose mutable memtable holds rows (`schedule_flush` returns early on empty memtables). One flush per region at a time. Reached from `maybe_flush_worker`, `maybe_flush_write_regions`, `schedule_flush`, and the pending flush that `handle_flush_finished` starts. The model splits that last case from `FlushDone`, which only adds interleavings. |
 | `FlushRead` | env | `RegionFlushTask::do_flush` → `flush_memtables` reads the frozen memtable | |
-| `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit` drops the memtable, `wal.obsolete` up to `flushed_entry_id` | Guarded by the drain, since a flush result is a background notification. |
+| `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit` drops the memtable, `wal.obsolete` up to `flushed_entry_id` | Guarded by the drain, since a flush result is a background notification. After `Close` it changes nothing: the region is gone and `handle_flush_finished` returns early. |
 
 Not modelled: more than one region per append, staging, alter, truncate, catchup and edits
-(they use the same drain as `Downgrade`), leases, flush failure, skip-WAL writes, and sequences.
+(they use the same drain as `Downgrade`), leases, flush failure, skip-WAL writes, sequences, and
+`ack_mode = "enqueued"`.
 Bounds: entry ids 1..5, at most 4 in-flight writes, at most 2 freezes. A pass covers these bounds
 and this model, not the whole engine.
 
@@ -103,9 +128,11 @@ drain to the new functions, and make `Pipeline.cfg` the config that stands for t
 ## Checking a change
 
 1. Find each code change in the action table. If it matches a broken variant in the configs
-   table, that config's expected failure is the answer: the change breaks that property. To see
-   what else it breaks, copy the config into a new folder, list one other property per copy
-   (TLC stops at the first violation), and pass the copies to `run.sh`.
+   table, that config's trace is a candidate, not a verdict: confirm that its failing action and
+   interleaving are ones the change allows (see below). To check other properties, copy the
+   config into a new folder, list one property per copy (TLC stops at the first violation), set
+   each copy's `\* expect:` line to `pass` or to the property you expect to fail, and pass the
+   copies to `run.sh`.
 2. Run `run.sh`. Every existing config must still match its expectation.
 3. A new behaviour the model cannot express needs a new action or constant first. Add it with a
    config where it is on and one broken variant that must fail.
