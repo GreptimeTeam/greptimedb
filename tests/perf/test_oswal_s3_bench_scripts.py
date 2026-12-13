@@ -97,7 +97,7 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual([c["id"] for c in plan["cells"]], ["1-8-R", "1-8-D"])
                 cells = {c["id"]: c for c in plan["cells"]}
                 self.assertEqual(cells["1-8-D"]["env"], {"RUST_BACKTRACE": "1", "RUST_LOG": "info"})
-                self.assertEqual(cells["1-8-D"]["wal"]["FLUSH_INTERVAL"], "10ms")
+                self.assertEqual(cells["1-8-D"]["wal"]["FLUSH_INTERVAL"], "100ms")
                 self.assertNotIn("FLUSH_INTERVAL", cells["1-8-R"]["wal"])
                 self.assertTrue(all(c["restart"] for c in plan["cells"]))
 
@@ -124,17 +124,18 @@ class PlanTest(unittest.TestCase):
                 bench.resolve_image(bad, "nightly")
 
     def test_groups_inherit_the_inputs_and_keep_their_own_settings(self):
-        groups = [{"name": "recovery", "configs": "D,E", "rows": 4000000, "rounds": 1, "restart": True},
+        groups = [{"name": "recovery", "configs": "R,D", "rows": 4000000, "rounds": 1, "restart": True},
                   {"name": "crashe", "mode": "crash", "configs": "E", "rounds": 1, "cycles": 3, "kill_after": [5, 9]},
                   {"name": "pin", "mode": "crash", "configs": "D", "rounds": 1, "cycles": 1,
                    "kill_after": [540, 540], "pin": True},
                   {"name": "idle", "configs": "D", "rounds": 1, "idle_seconds": 180}]
         plan = bench.build_plan("8", "2000000", "1000", "2", smoke=False, groups=json.dumps(groups))
         self.assertEqual([c["id"] for c in plan["cells"]], [
-            "recovery-1-8-D", "recovery-1-8-E", "crashe-1-8-E", "pin-1-8-D", "idle-1-8-D"])
+            "recovery-1-8-R", "recovery-1-8-D", "crashe-1-8-E", "pin-1-8-D", "idle-1-8-D"])
         self.assertEqual([c["rows"] for c in plan["corpora"]], [4_000_000, 2_000_000])
         cells = {c["id"]: c for c in plan["cells"]}
-        self.assertEqual(cells["recovery-1-8-D"]["wal"]["FLUSH_INTERVAL"], "10ms")
+        self.assertEqual(cells["recovery-1-8-D"]["wal"]["FLUSH_INTERVAL"], "100ms")
+        self.assertNotIn("FLUSH_INTERVAL", cells["recovery-1-8-R"]["wal"])
         self.assertEqual((cells["crashe-1-8-E"]["cycles"], cells["crashe-1-8-E"]["kill_after"]), (3, [5, 9]))
         self.assertTrue(cells["pin-1-8-D"]["pin"])
         self.assertNotIn("FLUSH_INTERVAL", cells["pin-1-8-D"]["wal"])
@@ -163,11 +164,13 @@ class PlanTest(unittest.TestCase):
 
     def test_a_partitioned_group_and_a_drop_group(self):
         groups = [{"name": "multi", "configs": "R,D", "concurrency": "8,32", "partitions": 8},
+                  {"name": "wide", "configs": "D", "partitions": 500},
                   {"name": "drop", "mode": "drop", "configs": "D", "rounds": 1, "write_seconds": 45}]
         plan = bench.build_plan("8", "2000000", "1000", "1", smoke=False, groups=json.dumps(groups))
         cells = {c["id"]: c for c in plan["cells"]}
-        self.assertEqual(list(cells), ["multi-1-8-R", "multi-1-8-D", "multi-1-32-R", "multi-1-32-D", "drop-1-8-D"])
-        self.assertEqual({c["partitions"] for c in plan["cells"] if c["mode"] == "load"}, {8})
+        self.assertEqual(list(cells), ["multi-1-8-R", "multi-1-8-D", "multi-1-32-R", "multi-1-32-D",
+                                       "wide-1-8-D", "drop-1-8-D"])
+        self.assertEqual({c["partitions"] for c in plan["cells"] if c["mode"] == "load"}, {8, 500})
         self.assertEqual((cells["drop-1-8-D"]["write_seconds"], cells["drop-1-8-D"]["mode"]), (45, "drop"))
         self.assertNotIn("rows", cells["drop-1-8-D"])
         self.assertEqual([c["rows"] for c in plan["corpora"]], [2_000_000])
@@ -187,6 +190,8 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("{partitions}", ddl)
         with self.assertRaises(ValueError):
             bench.partitioned_table({"start": "2026-07-10T00:00:00Z", "end": "2026-07-10T00:00:00.004Z"}, 8)
+        # One partition is the loader's own table, without the corpus window.
+        self.assertEqual(bench.partitioned_table({}, 1), bench.AGENT_TABLE.format(partitions=""))
 
     def test_invalid_groups_are_rejected(self):
         for groups in ([], [{"configs": "D"}], [{"name": "Bad"}], [{"name": "a"}, {"name": "a"}],
@@ -196,7 +201,9 @@ class PlanTest(unittest.TestCase):
                        [{"name": "a", "mode": "soak"}], [{"name": "a", "idle_seconds": 601}],
                        [{"name": "a", "configs": "D", "min_objects": 6000}],
                        [{"name": "a", "configs": "D", "restart": True, "min_objects": -1}],
-                       [{"name": "a", "configs": "D", "partitions": 65}], [{"name": "a", "configs": "D", "partitions": 0}],
+                       [{"name": "a", "configs": "D,E", "restart": True}],
+                       [{"name": "a", "configs": "D", "partitions": 501}], [{"name": "a", "configs": "D", "partitions": 0}],
+                       [{"name": "a", "configs": "D", "partitions": 500.9}],
                        [{"name": "a", "mode": "crash", "configs": "D", "partitions": 8}],
                        [{"name": "a", "mode": "drop", "configs": "R"}],
                        [{"name": "a", "mode": "drop", "configs": "D", "write_seconds": 0}],
@@ -840,7 +847,10 @@ for arg in "$@"; do
     [[ "$arg" != */v1/sql* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_COUNT:-6000}]]}}]}"; exit 0; }
     [[ "$arg" != */metrics ]] || {
         [[ "$FAKE_METRICS_RC" == 0 ]] || exit "$FAKE_METRICS_RC"
-        printf '%s\n' 'greptime_logstore_object_store_wal_poisoned_total 1' 'other_total 2'
+        printf '%s\n' 'greptime_logstore_object_store_wal_poisoned_total 1' 'other_total 2' \
+            "greptime_mito_flush_requests_total{reason=\"Manual\"} ${FAKE_FLUSHES:-0}" \
+            'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5' \
+            'opendal_operation_duration_seconds_bucket{operation="read",scheme="s3",le="1"} 4'
         [[ -z "${FAKE_FULL_METRICS:-}" ]] || printf '%s\n' \
             "greptime_logstore_object_store_wal_indexed_objects $FAKE_FULL_METRICS" \
             'greptime_logstore_object_store_wal_recovery_seconds_count 1' \
@@ -861,19 +871,23 @@ done
 
 class CellLifecycleTest(unittest.TestCase):  # the run script against fake docker and curl
 
-    def run_cells(self, root, load_rc, metrics_rc=0, restart=False, count=6000, groups="", images="", checked=None):
+    def run_cells(self, root, load_rc, metrics_rc=0, restart=False, count=6000, groups="", images="", checked=None,
+                  env=None, configs="D,E"):
         bin_dir = root / "bin"
         bin_dir.mkdir()
         for name, body in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL)):
             (bin_dir / name).write_text(body)
             (bin_dir / name).chmod(0o755)
-        plan = bench.build_plan("8", "6000", "1000", "1", smoke=False, configs="D,E", restart=restart,
+        plan = bench.build_plan("8", "6000", "1000", "1", smoke=False, configs=configs, restart=restart,
                                 extra_env="RUST_LOG=info", groups=groups, images=images)
         if checked is None:
             checked = [{"label": label, "image": f"greptimedb{label}@sha256:" + "a" * 64} for label in plan["images"]]
         (root / "results").mkdir()
         (root / "results" / "plan.json").write_text(json.dumps(plan))
-        env = os.environ | {
+        summary = root / "corpus" / "corpus-6000" / "summary.json"
+        summary.parent.mkdir(parents=True)
+        summary.write_text(json.dumps({"start": "2026-07-10T00:00:00Z", "end": "2026-07-10T01:00:00Z"}))
+        env = os.environ | (env or {}) | {
             "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_LOG": str(root / "fake.log"),
             "FAKE_LOAD_RC": str(load_rc), "FAKE_METRICS_RC": str(metrics_rc), "FAKE_ROWS": "6000", "FAKE_COUNT": str(count),
             "PLAN": str(root / "results" / "plan.json"),
@@ -897,7 +911,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
                 cell = root / "results" / "cells" / cell_id
                 self.assertEqual(json.loads((cell / "cell.json").read_text())["exit_code"], 3)
                 self.assertEqual((cell / "metrics.prom").read_text(),
-                                 "greptime_logstore_object_store_wal_poisoned_total 1\n")
+                                 "greptime_logstore_object_store_wal_poisoned_total 1\n"
+                                 'greptime_mito_flush_requests_total{reason="Manual"} 0\n'
+                                 'opendal_operation_duration_seconds_sum{operation="read",scheme="s3"} 0.5\n')
                 self.assertFalse((cell / "metrics.all").exists())
                 self.assertEqual((cell / "server.log").read_text(), "server log\n")
             self.assertEqual(log.count("docker stop -t 120 fakecid"), 2)
@@ -944,6 +960,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertIn("RUST_LOG=info", config)
             self.assertIn("-e RUST_LOG=info ", log)
             self.assertNotIn("docker kill", log)
+            # A load cell runs the runtime's own load, which flushes the table.
+            self.assertIn(" scripts/agent-observability/greptimedb.sh load", log)
+            self.assertNotIn("CREATE TABLE", urllib.parse.unquote_plus(log))
             recorded = json.loads((cell / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["version"], recorded["metrics_scraped"]),
                              (0, "1.4.0-test", True))
@@ -958,19 +977,24 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
     def test_a_restart_cell_kills_restarts_and_counts_the_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True)
+            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D")
             self.assertEqual(cells.returncode, 0, cells.stdout + cells.stderr)
-            self.assertEqual(log.count("docker kill --signal KILL fakecid"), 2)
-            self.assertEqual(log.count("docker stop -t 120 fakecid"), 2)
+            self.assertEqual(log.count("docker kill --signal KILL fakecid"), 1)
+            self.assertEqual(log.count("docker stop -t 120 fakecid"), 1)
             self.assertIn("--name o11ybench-oswal-1-1-1-8-D-restart", log)
             self.assertIn("sql=SELECT count(*) FROM agent_observations", log)
+            # The cell creates the loader's table and loads it without the loader's explicit flush.
+            self.assertIn(bench.AGENT_TABLE.format(partitions=""), urllib.parse.unquote_plus(log))
+            self.assertIn(" /work/oswal-s3-bench-load.sh", log)
+            self.assertNotIn("greptimedb.sh load", log)
+            self.assertEqual(log.count("-e FLUSH_TABLE=false "), 1)
             cell = root / "results" / "cells" / "1-8-D"
             recorded = json.loads((cell / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["restart_count"], recorded["restart_scraped"]), (0, 6000, True))
             self.assertIsInstance(recorded["restart_seconds"], float)
             config = (cell / "config.env").read_text().splitlines()
             self.assertIn("GREPTIMEDB_STANDALONE__STORAGE__DATA_HOME=/oswal_home", config)
-            self.assertIn("GREPTIMEDB_STANDALONE__WAL__FLUSH_INTERVAL=10ms", config)
+            self.assertIn("GREPTIMEDB_STANDALONE__WAL__FLUSH_INTERVAL=100ms", config)
             self.assertIn(f"type=bind,src={root}/wal/1-8-D-home,dst=/oswal_home", log)
             for name in ("metrics.prom", "metrics-restart.prom", "server.log", "server-restart.log"):
                 self.assertTrue((cell / name).exists(), name)
@@ -1137,17 +1161,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         for region_rows, exit_code in (("750,750,750,750,750,750,750,750", 0), ("1000,1000,1000,0,1000,1000,1000,0", 8)):
             with self.subTest(region_rows=region_rows), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / "corpus" / "corpus-6000").mkdir(parents=True)
-                (root / "corpus" / "corpus-6000" / "summary.json").write_text(json.dumps(
-                    {"start": "2026-07-10T00:00:00Z", "end": "2026-07-10T01:00:00Z"}))
                 groups = json.dumps([{"name": "multi", "configs": "D", "partitions": 8}])
-                old = os.environ.copy()
-                os.environ["FAKE_REGION_ROWS"] = region_rows
-                try:
-                    cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups)
-                finally:
-                    os.environ.clear()
-                    os.environ.update(old)
+                cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups,
+                                                  env={"FAKE_REGION_ROWS": region_rows})
                 cell = root / "results" / "cells" / "multi-1-8-D"
                 self.assertEqual(json.loads((cell / "cell.json").read_text())["exit_code"], exit_code,
                                  cells.stdout + cells.stderr)
@@ -1155,6 +1171,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
                 self.assertIn(f"type=bind,src={SCRIPTS}/oswal-s3-bench-load.sh,dst=/work/oswal-s3-bench-load.sh,readonly",
                               log)
                 self.assertIn(" /work/oswal-s3-bench-load.sh", log)
+                self.assertIn("-e FLUSH_TABLE=true ", log)
                 self.assertNotIn("greptimedb.sh load", log)
                 self.assertEqual(len(json.loads((cell / "regions.json").read_text())["output"][0]["records"]["rows"]), 8)
 
@@ -1204,10 +1221,65 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
     def test_a_restart_that_loses_rows_fails_the_cell(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cells, _, _, _ = self.run_cells(root, load_rc=0, restart=True, count=5999)
+            cells, _, _, _ = self.run_cells(root, load_rc=0, restart=True, count=5999, configs="D")
             self.assertNotEqual(cells.returncode, 0)
             recorded = json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["restart_count"]), (5, 5999))
+
+    def test_a_restart_cell_fails_without_killing_when_a_flush_ran_before_the_kill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_FLUSHES": "1"})
+            self.assertNotEqual(cells.returncode, 0)
+            self.assertIn("1-8-D: a flush ran before the kill", cells.stderr)
+            self.assertEqual(json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())["exit_code"], 12)
+            self.assertNotIn("docker kill", log)
+
+    def test_a_partitioned_restart_cell_loads_without_the_explicit_flush(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            groups = json.dumps([{"name": "multi", "configs": "D", "partitions": 8, "restart": True}])
+            cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups,
+                                              env={"FAKE_REGION_ROWS": ",".join(["750"] * 8)})
+            self.assertEqual(cells.returncode, 0, cells.stdout + cells.stderr)
+            self.assertIn("PARTITION ON COLUMNS (`event_time`)", urllib.parse.unquote_plus(log))
+            self.assertIn(" /work/oswal-s3-bench-load.sh", log)
+            self.assertIn("-e FLUSH_TABLE=false ", log)
+            self.assertNotIn("-e FLUSH_TABLE=true ", log)
+            self.assertEqual(log.count("docker kill --signal KILL fakecid"), 1)
+
+    def test_the_load_script_drops_only_the_explicit_flush_when_asked(self):
+        for flush_table, flushed in (("true", True), ("false", False), (None, True)):
+            with self.subTest(flush_table=flush_table), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "bin").mkdir()
+                loader = root / "bin" / "o11ybench-greptimedb-loader"
+                loader.write_text('#!/usr/bin/env bash\nprintf \'%s\\n\' "$@" > "$FAKE_ARGS"\necho \'{"rows": 1}\'\n')
+                loader.chmod(0o755)
+                (root / "corpus").mkdir()
+                for name in ("summary.json", "evidence.json"):
+                    (root / "corpus" / name).write_text("{}")
+                (root / "results").mkdir()
+                env = os.environ | {
+                    "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "FAKE_ARGS": str(root / "args"),
+                    "OSWAL_LOAD_RESULTS": str(root / "results"), "OSWAL_LOAD_CORPUS": str(root / "corpus"),
+                    "RESULT_NAME": "greptimedb-1", "PREPARE_WORKERS": "2", "GRPC_ENDPOINT": "127.0.0.1:4001",
+                    "ENDPOINT": "http://127.0.0.1:4000/v1/sql", "TARGET_IMAGE": "image", "TARGET_VERSION": "1.4.0",
+                    "TARGET_DIGEST": "sha256:" + "a" * 64,
+                }
+                env.pop("FLUSH_TABLE", None)
+                if flush_table is not None:
+                    env["FLUSH_TABLE"] = flush_table
+                done = subprocess.run(["bash", str(SCRIPTS / "oswal-s3-bench-load.sh")], env=env, cwd=root,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                args = (root / "args").read_text().splitlines()
+                self.assertEqual("--flush-table" in args, flushed)
+                self.assertIn("--skip-create-table", args)
+                self.assertIn(str(root / "corpus" / "agent_observations.jsonl"), args)
+                self.assertEqual(json.loads((root / "results" / "greptimedb-1" / "load-result.json").read_text()),
+                                 {"rows": 1})
+                self.assertTrue((root / "results" / "corpus" / "evidence.json").exists())
 
 
     def test_every_cell_starts_its_own_image_and_records_the_host_load(self):

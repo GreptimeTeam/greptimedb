@@ -107,7 +107,7 @@ generate() {
 # the loaded server into metrics.prom, a restarted one into metrics-restart.prom.
 scrape_metrics() {
     curl --noproxy '*' -fsS --max-time 30 http://127.0.0.1:4000/metrics > "$dir/metrics.all" || { rm -f "$dir/metrics.all"; return 1; }
-    grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|opendal_operation_(duration_seconds_count|errors_total))' \
+    grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
         "$dir/metrics.all" > "$dir/metrics$phase.prom" || true
     rm -f "$dir/metrics.all"
     case "$phase" in "") metrics_scraped=true ;; -restart) restart_scraped=true ;; esac
@@ -169,6 +169,9 @@ restart() {
     local table count started deadline
     table=$(jq -er .table "$dir/greptimedb-1/load-result.json")
     scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }
+    # A flush before the kill leaves the restart less, or nothing, to replay.
+    awk '/^greptime_mito_flush_requests_total/ {n += $NF} END {exit n > 0}' "$dir/metrics.prom" \
+        || { echo "$id: a flush ran before the kill" >&2; exit 12; }
     # The objects recovery has to read are those still indexed at the kill.
     indexed_before_kill=$(awk '/^greptime_logstore_object_store_wal_indexed_objects / {print $2}' "$dir/metrics.prom")
     stop_server kill
@@ -411,9 +414,10 @@ cell() {
     if jq -e '.mode == "drop"' <<< "$spec" >/dev/null; then drop_restart; return; fi
     corpus="$CORPUS_DIR/corpus-$(jq -r .rows <<< "$spec")" partitions=$(jq -r '.partitions // 1' <<< "$spec")
     # Only the load phase, run exactly as run-agent-observability.sh runs it, or with the
-    # loader writing into a table split into regions that the cell created first.
+    # loader writing into a table the cell created first: one split into regions, or the
+    # table of a restart cell, which the loader does not flush explicitly after the load.
     load=(scripts/agent-observability/greptimedb.sh load) script=()
-    if ((partitions > 1)); then
+    if ((partitions > 1)) || jq -e .restart <<< "$spec" >/dev/null; then
         sql "$(python3 "$here/oswal-s3-bench.py" table --summary "$corpus/summary.json" --partitions "$partitions")" >/dev/null
         load=(/work/oswal-s3-bench-load.sh)
         script=(--mount "type=bind,src=$here/oswal-s3-bench-load.sh,dst=/work/oswal-s3-bench-load.sh,readonly")
@@ -427,6 +431,7 @@ cell() {
         -e "ENDPOINT=http://127.0.0.1:4000/v1/sql?db=public&format=greptimedb_v1" \
         -e "TARGET_IMAGE=$GREPTIMEDB_IMAGE" -e "TARGET_VERSION=$version" -e "TARGET_DIGEST=${GREPTIMEDB_IMAGE##*@}" \
         -e "TARGET_ID=$name" -e TARGET_HOST=127.0.0.1 -e PREPARE_WORKERS= -e "MAX_IN_FLIGHT=$concurrency" \
+        -e "FLUSH_TABLE=$(jq -r '.restart | not' <<< "$spec")" \
         -e "GREPTIMEDB_BATCH_SIZE=$(jq -r .batch_rows "$PLAN")" --entrypoint /bin/bash \
         "$RUNTIME_IMAGE" "${load[@]}" > "$dir/load.log" 2>&1
     load_seconds=$(elapsed "$started")
