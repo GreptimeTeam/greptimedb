@@ -79,6 +79,14 @@ cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_
 During a rolling upgrade, an older metasrv that does not recognize code 1011
 can forward the error as Internal (1003) and mask the column diagnostic.
 
+### Procedure lookup status metadata
+
+During a rolling upgrade, a new metasrv returns gRPC `NotFound` with Greptime
+code `1013` when it has no state for a valid procedure ID. An older frontend
+running `procedure_state` does not recognize `1013` and reports
+`Internal error: 1003` instead of the procedure-not-found message. This does
+not affect HTTP clients querying the upgraded metasrv directly.
+
 ## Region option fixtures
 
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
