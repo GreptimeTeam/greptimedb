@@ -18,7 +18,6 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{
@@ -60,6 +59,7 @@ use promql_parser::parser::{
 use query::parser::{
     DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
 };
+use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -1491,11 +1491,7 @@ pub(crate) fn retrieve_metric_name_and_result_type(
     )
 }
 
-/// The sample a bare string literal evaluates to, as `(timestamp, value)`.
-///
-/// Such an expression is its own value at the evaluation instant, so the parsed
-/// literal and the instant the query evaluates at are the whole answer, and no
-/// plan is needed.
+/// The `(timestamp, value)` a bare string literal evaluates to.
 fn string_literal_sample(prom_query: &ParsedPromQuery) -> Option<(f64, &str)> {
     let QueryStatement::Promql(eval_stmt, _) = prom_query.statement() else {
         return None;
@@ -1503,26 +1499,15 @@ fn string_literal_sample(prom_query: &ParsedPromQuery) -> Option<(f64, &str)> {
     let PromqlExpr::StringLiteral(literal) = unparenthesized(&eval_stmt.expr) else {
         return None;
     };
-    Some((prometheus_timestamp(eval_stmt.start), literal.val.as_str()))
+    let millis = signed_millis_since_epoch(eval_stmt.start).ok()?;
+    Some((millis as f64 / 1000.0, literal.val.as_str()))
 }
 
-/// Returns the expression inside the parentheses around `expr`, which do not
-/// change its value.
 fn unparenthesized(mut expr: &PromqlExpr) -> &PromqlExpr {
     while let PromqlExpr::Paren(paren) = expr {
         expr = paren.expr.as_ref();
     }
     expr
-}
-
-/// The Prometheus wire timestamp of `time`, in seconds with millisecond
-/// precision.
-fn prometheus_timestamp(time: SystemTime) -> f64 {
-    let millis = |duration: std::time::Duration| duration.as_millis() as f64 / 1000.0;
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(since_epoch) => millis(since_epoch),
-        Err(before_epoch) => -millis(before_epoch.duration()),
-    }
 }
 
 fn current_schema_metric_targets(
@@ -3367,6 +3352,23 @@ mod tests {
                 "data": {"resultType": "string", "result": [3000.5, "Foo"]},
             })
         );
+
+        for (time, expected) in [
+            ("1969-12-31T23:59:59.9995Z", -0.001),
+            ("1970-01-01T00:00:00.0009Z", 0.0),
+        ] {
+            let handler = string_query_handler(false);
+            let response = run_instant_string_query(&handler, r#""Foo""#, time).await;
+            assert_eq!(
+                serde_json::to_value(&response).unwrap(),
+                serde_json::json!({
+                    "status": "success",
+                    "data": {"resultType": "string", "result": [expected, "Foo"]},
+                }),
+                "{time}"
+            );
+            assert!(handler.queries.lock().unwrap().is_empty(), "{time}");
+        }
     }
 
     #[tokio::test]

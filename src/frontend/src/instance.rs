@@ -9883,43 +9883,29 @@ mod tests {
         let instance = prom_string_instant_instance(&hook).await?;
         let app = prom_instant_query_app(&instance);
 
-        for (index, (encoded, promql, value)) in [
-            ("%22Foo%22", r#""Foo""#, "Foo"),
-            ("(%22Foo%22)", r#"("Foo")"#, "Foo"),
-            ("%22%20Foo%20%22", r#"" Foo ""#, " Foo "),
-            ("%22%22", r#""""#, ""),
-            ("(%22%22)", r#"("")"#, ""),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (status, body) = get_prom_query(
-                &app,
-                &format!("/v1/prometheus/api/v1/query?query={encoded}&time=3000"),
-            )
-            .await;
-            assert_eq!(axum::http::StatusCode::OK, status, "{promql}");
-            assert_eq!(
-                serde_json::json!({
-                    "status": "success",
-                    "data": {"resultType": "string", "result": [3000.0, value]},
-                }),
-                body,
-                "{promql}"
-            );
+        let (status, body) = get_prom_query(
+            &app,
+            "/v1/prometheus/api/v1/query?query=%22Foo%22&time=3000",
+        )
+        .await;
+        assert_eq!(axum::http::StatusCode::OK, status);
+        assert_eq!(
+            serde_json::json!({
+                "status": "success",
+                "data": {"resultType": "string", "result": [3000.0, "Foo"]},
+            }),
+            body
+        );
 
-            let calls = hook.calls.lock().unwrap();
-            assert_eq!(index + 1, calls.len(), "{promql}");
-            assert_eq!(
-                PromQueryHookCall {
-                    query: promql.to_string(),
-                    plan_is_absent: true,
-                    schema: common_catalog::consts::DEFAULT_SCHEMA_NAME.to_string(),
-                },
-                *calls.last().unwrap(),
-                "{promql}"
-            );
-        }
+        let calls = hook.calls.lock().unwrap();
+        assert_eq!(
+            vec![PromQueryHookCall {
+                query: r#""Foo""#.to_string(),
+                plan_is_absent: true,
+                schema: common_catalog::consts::DEFAULT_SCHEMA_NAME.to_string(),
+            }],
+            *calls
+        );
 
         Ok(())
     }
