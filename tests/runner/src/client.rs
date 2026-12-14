@@ -15,6 +15,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use chrono::NaiveDate;
 use client::error::ServerSnafu;
 use client::{
     Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData, RecordBatches,
@@ -147,6 +148,10 @@ impl MultiProtocolClient {
                     PgType::BOOL => row
                         .try_get::<usize, Option<bool>>(idx)
                         .map_err(|e| format!("Failed to decode bool column {idx}: {e:?}"))?
+                        .map(|v| v.to_string()),
+                    PgType::DATE => row
+                        .try_get::<usize, Option<NaiveDate>>(idx)
+                        .map_err(|e| format!("Failed to decode date column {idx}: {e:?}"))?
                         .map(|v| v.to_string()),
                     PgType::INT2 => row
                         .try_get::<usize, Option<i16>>(idx)
