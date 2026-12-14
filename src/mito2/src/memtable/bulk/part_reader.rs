@@ -338,7 +338,11 @@ impl BulkPartBatchIter {
                             }
                             Ok(matched)
                         });
-                        self.metrics.prefilter_cost += start.elapsed();
+                        // `process_batch` never runs for the skipped blocks, so their cost
+                        // belongs to the scan as well as to the prefilter.
+                        let elapsed = start.elapsed();
+                        self.metrics.prefilter_cost += elapsed;
+                        self.metrics.scan_cost += elapsed;
                         self.metrics.prefilter_rows_filtered += filtered;
                         found
                     }

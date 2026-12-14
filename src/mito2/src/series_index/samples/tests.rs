@@ -105,9 +105,10 @@ fn test_narthex_requires_one_value_field() {
 fn bulk_part_skips_blocks_rejected_by_primary_key() {
     use crate::memtable::MemScanMetrics;
     use crate::memtable::bulk::context::BulkIterContext;
-    use crate::memtable::bulk::part::{BulkPartEncodeMetrics, BulkPartEncoder};
+    use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter};
 
     let metadata = metadata();
+    let undecodable = new_sparse_primary_key(&["b", "x"], &metadata, 1, 2);
     let mut keys = Vec::new();
     let mut times = Vec::new();
     for (tsid, tags, rows) in [
@@ -120,19 +121,23 @@ fn bulk_part_skips_blocks_rejected_by_primary_key() {
         times.extend(0..rows as i64);
     }
     let batch = keyed_batch(&metadata, &keys, &times, true);
-    let part = BulkPartEncoder::new(metadata.clone(), 1024)
-        .unwrap()
-        .with_narthex_format(true)
-        .encode_record_batch_iter(
-            Box::new(std::iter::once(Ok(batch.clone()))),
-            batch.schema(),
-            0,
-            99,
-            1..=1,
-            &mut BulkPartEncodeMetrics::default(),
-        )
-        .unwrap()
-        .unwrap();
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let mut part = writer.finish_memory().unwrap();
+    // An unknown value encoding makes the block fail to decode, so reading succeeds only
+    // if the filter skips it before decoding.
+    let artifact = Arc::get_mut(&mut part.0).unwrap();
+    let corrupted = artifact
+        .blocks
+        .iter_mut()
+        .filter(|(_, block)| {
+            let start = block.key.offset as usize;
+            artifact.keys[start..start + block.key.length as usize] == undecodable[..]
+        })
+        .flat_map(|(_, block)| block.columns.iter_mut().filter(|c| c.role == 4))
+        .map(|column| column.payload.encoding = u16::MAX)
+        .count();
+    assert_eq!(1, corrupted);
 
     let read = |tag_0: Option<&str>| {
         let predicate = tag_0.map(|v| {
@@ -151,19 +156,22 @@ fn bulk_part_skips_blocks_rejected_by_primary_key() {
             .unwrap(),
         );
         let metrics = MemScanMetrics::default();
-        let rows: usize = part
-            .read(context, None, Some(metrics.clone()))
-            .unwrap()
-            .unwrap()
-            .map(|batch| batch.unwrap().num_rows())
-            .sum();
-        (rows, metrics.data().prefilter_rows_filtered)
+        let rows = BulkPartBatchIter::with_source(
+            BatchSource::Narthex(part.blocks(batch.schema())),
+            context,
+            None,
+            3,
+            Some(metrics.clone()),
+        )
+        .map(|batch| batch.map(|batch| batch.num_rows()))
+        .sum::<crate::error::Result<usize>>();
+        (rows.ok(), metrics.data().prefilter_rows_filtered)
     };
 
-    assert_eq!((200, 0), read(None));
-    assert_eq!((100, 100), read(Some("a")));
-    assert_eq!((100, 100), read(Some("b")));
-    assert_eq!((0, 200), read(Some("c")));
+    assert_eq!((Some(100), 100), read(Some("a")));
+    assert_eq!((Some(0), 200), read(Some("c")));
+    assert_eq!(None, read(Some("b")).0);
+    assert_eq!(None, read(None).0);
 }
 
 #[test]
