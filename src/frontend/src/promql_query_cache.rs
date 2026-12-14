@@ -895,13 +895,15 @@ impl PromqlRollupCache {
         u64::from(weight) <= self.config.max_bytes()
     }
 
-    /// Publishes `fill` as the newest rows of `identity`'s grid.
+    /// Publishes `fill` into the entry of `identity`'s grid.
     ///
     /// The fill is merged into whatever is resident, under moka's per-key lock, so two writes
     /// of one shape never interleave their merges:
     ///
-    /// - nothing resident, or a resident span the fill does not reach, or one the fill covers:
-    ///   the fill becomes the entry, with a deadline of its own;
+    /// - nothing resident, a resident span that ends before a gap the fill starts after, or
+    ///   one the fill covers: the fill becomes the entry, with a deadline of its own;
+    /// - a resident span that starts after a gap the fill ends before: nothing, because the
+    ///   entry keeps the newer data;
     /// - a resident span the fill touches: the fill is appended or prepended, and the entry
     ///   inherits the resident deadline, so a growing span is never served longer than the
     ///   fill that started it;
@@ -953,9 +955,14 @@ impl PromqlRollupCache {
         };
         let resident = current.span();
         let span = fill.span;
-        let disjoint = span.end_ms() < resident.start_ms() || span.start_ms() > resident.end_ms();
+        // One entry holds one span, so across a gap it keeps the side with newer data, not the
+        // later write.
+        if span.end_ms() < resident.start_ms() {
+            return Op::Nop;
+        }
+        let later = span.start_ms() > resident.end_ms();
         let covering = span.start_ms() <= resident.start_ms() && span.end_ms() >= resident.end_ms();
-        if disjoint || covering {
+        if later || covering {
             return self.weighed(identity, Arc::new(fill), None, now + self.config.ttl());
         }
         if span.start_ms() >= resident.start_ms() && span.end_ms() <= resident.end_ms() {
@@ -1520,12 +1527,12 @@ mod tests {
     }
 
     #[test]
-    fn a_fill_that_does_not_reach_the_resident_span_replaces_it() {
+    fn a_fill_after_a_gap_replaces_the_resident_span() {
         let cache = cache();
         publish(&cache, marked(span(HEAD_MS, SPAN_STEPS), 1));
 
-        // A gap: the two spans are not contiguous, so one entry cannot hold both and the
-        // newer fill is the one resident.
+        // A gap: the two spans are not contiguous, so one entry cannot hold both, and the
+        // fill holds the newer data.
         publish(&cache, marked(span(HEAD_MS + 2 * SPAN_MS, SPAN_STEPS), 2));
 
         let slices = fills(&cache, span(HEAD_MS + 2 * SPAN_MS, SPAN_STEPS));
@@ -1538,6 +1545,27 @@ mod tests {
                 .slices()
                 .is_empty(),
             "the span before the gap is gone"
+        );
+    }
+
+    #[test]
+    fn a_fill_before_a_gap_leaves_the_resident_span_and_its_deadline() {
+        let cache = cache();
+        let resident = span(HEAD_MS + 2 * SPAN_MS, SPAN_STEPS);
+        publish(&cache, marked(resident, 1));
+        let mid = Instant::now();
+
+        // The fill holds older data than the resident span, so the entry keeps the resident
+        // one, under the deadline it already had.
+        publish(&cache, marked(span(HEAD_MS, SPAN_STEPS), 2));
+
+        let slices = fills(&cache, resident);
+        assert_eq!(1, slices.len());
+        assert_eq!(resident, slices[0].0.span);
+        assert_eq!(vec![1; SPAN_STEPS as usize], marks(&slices[0].0.rows));
+        assert!(
+            served_at(&cache, resident, mid + TTL).slices().is_empty(),
+            "the dropped fill does not renew the resident deadline"
         );
     }
 

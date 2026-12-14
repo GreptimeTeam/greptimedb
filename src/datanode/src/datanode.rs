@@ -140,7 +140,8 @@ impl Datanode {
         Ok(())
     }
 
-    /// If `leases_notifier` exists, it waits until leases have been obtained in all regions.
+    /// If `leases_notifier` exists, waits until a heartbeat response carrying region leases
+    /// has been handled.
     pub async fn wait_coordinated(&mut self) {
         if let Some(notifier) = self.leases_notifier.take() {
             notifier.notified().await;
