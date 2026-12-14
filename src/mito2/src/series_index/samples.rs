@@ -39,9 +39,7 @@ use serde::{Deserialize, Serialize};
 use store_api::storage::FileId;
 
 use crate::error::Result;
-use crate::series_index::artifact::ArtifactFormat;
 use crate::series_index::columnar::{invalid, require, unsupported};
-use crate::series_index::identity::IdentityEncoding;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::NarthexSamplePartMeta;
 
@@ -188,7 +186,6 @@ struct ValueColumn {
     name: String,
     #[serde(rename = "type")]
     data_type: String,
-    nullable: bool,
 }
 const FLOAT64_TYPE: &str = "float64";
 const NATIVE_HISTOGRAM_TYPE: &str = "native_histogram";
@@ -212,7 +209,6 @@ impl ValueColumn {
             column_id: column.column_id,
             name: column.column_schema.name.clone(),
             data_type: data_type.to_string(),
-            nullable: true,
         })
     }
 
@@ -240,8 +236,6 @@ impl ValueColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Part {
     part_id: u32,
-    num_rows: u64,
-    num_blocks: u64,
     first: MetricSeriesId,
     last: MetricSeriesId,
     min_timestamp: i64,
@@ -254,21 +248,11 @@ impl Part {
             .ok_or_else(|| invalid("empty sample part"))?
             .root
             .bounds;
-        let mut rows = 0u64;
-        let mut blocks = 0u64;
         for group in groups {
             bounds.extend(group.root.bounds);
-            rows = rows
-                .checked_add(group.rows)
-                .ok_or_else(|| invalid("sample part row count overflow"))?;
-            blocks = blocks
-                .checked_add(group.blocks)
-                .ok_or_else(|| invalid("sample part block count overflow"))?;
         }
         Ok(Self {
             part_id,
-            num_rows: rows,
-            num_blocks: blocks,
             first: bounds.first,
             last: bounds.last,
             min_timestamp: bounds.min,
@@ -283,18 +267,30 @@ enum SamplesLayout {
     ArrowIpc,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Manifest {
-    format: ArtifactFormat,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SamplesSchema {
     layout: SamplesLayout,
-    /// Mandatory discriminator; see [`IdentityEncoding`]. Never defaulted on read.
-    identity_encoding: IdentityEncoding,
-    source_file_id: FileId,
-    generation: FileId,
     timestamp: TimestampColumn,
     fields: Vec<ValueColumn>,
+}
+
+/// The writer borrows the samples schema to serialize it without cloning.
+/// The reader deserializes the same descriptor with an owned schema.
+#[derive(Debug, Serialize, Deserialize)]
+struct PartDescriptor<S> {
+    file_id: FileId,
+    #[serde(flatten)]
+    schema: S,
+    part: Part,
+}
+
+#[derive(Debug, Clone)]
+struct Manifest {
+    file_id: FileId,
+    schema: SamplesSchema,
     files: Vec<Part>,
 }
+
 #[derive(Debug)]
 pub(crate) struct MemorySamplePart {
     pub(crate) bytes: Bytes,
@@ -323,10 +319,11 @@ struct MemoryArtifact {
 impl Manifest {
     fn retained_size(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.timestamp.name.capacity()
+            + self.schema.timestamp.name.capacity()
             + self.files.capacity() * std::mem::size_of::<Part>()
-            + self.fields.capacity() * std::mem::size_of::<ValueColumn>()
+            + self.schema.fields.capacity() * std::mem::size_of::<ValueColumn>()
             + self
+                .schema
                 .fields
                 .iter()
                 .map(|field| field.name.capacity() + field.data_type.capacity())
@@ -335,7 +332,7 @@ impl Manifest {
 
     fn validate_schema(&self) -> Result<()> {
         require(
-            (1..=MAX_FIELDS).contains(&self.fields.len()),
+            (1..=MAX_FIELDS).contains(&self.schema.fields.len()),
             "invalid samples field count",
         )?;
         let mut names = HashSet::from([
@@ -346,15 +343,12 @@ impl Manifest {
             PRIMARY_KEY,
         ]);
         require(
-            names.insert(&self.timestamp.name),
+            names.insert(&self.schema.timestamp.name),
             "duplicate samples timestamp name",
         )?;
-        let mut ids = HashSet::from([self.timestamp.column_id]);
-        for field in &self.fields {
-            require(
-                field.encoding().is_ok() && field.nullable,
-                "unsupported samples field type/nullability",
-            )?;
+        let mut ids = HashSet::from([self.schema.timestamp.column_id]);
+        for field in &self.schema.fields {
+            require(field.encoding().is_ok(), "unsupported samples field type")?;
             require(
                 names.insert(&field.name) && ids.insert(field.column_id),
                 "duplicate samples field name/id",
@@ -368,16 +362,16 @@ impl Manifest {
             Field::new(TSID_COLUMN, DataType::UInt64, false),
             crate::sst::with_field_id(
                 Field::new(
-                    &self.timestamp.name,
-                    DataType::Timestamp(self.timestamp.unit.arrow(), None),
+                    &self.schema.timestamp.name,
+                    DataType::Timestamp(self.schema.timestamp.unit.arrow(), None),
                     false,
                 ),
-                self.timestamp.column_id,
+                self.schema.timestamp.column_id,
             ),
             Field::new(SEQUENCE, DataType::UInt64, false),
             Field::new(OPERATION, DataType::UInt8, false),
         ];
-        fields.extend(self.fields.iter().map(|f| {
+        fields.extend(self.schema.fields.iter().map(|f| {
             crate::sst::with_field_id(Field::new(&f.name, f.arrow_type(), true), f.column_id)
         }));
         // Appended after the data fields so stored row indices stay stable. The column is the
@@ -389,7 +383,7 @@ impl Manifest {
 
     /// Index of the exact series key column in [`Self::schema`].
     fn primary_key_index(&self) -> usize {
-        5 + self.fields.len()
+        5 + self.schema.fields.len()
     }
 }
 

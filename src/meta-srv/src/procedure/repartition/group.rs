@@ -34,7 +34,9 @@ use common_meta::key::datanode_table::{DatanodeTableValue, RegionInfo};
 use common_meta::key::table_route::TableRouteValue;
 use common_meta::key::{DeserializedValueWithBytes, TableMetadataManagerRef};
 use common_meta::lock_key::{CatalogLock, RegionLock, SchemaLock};
+use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
+use common_meta::region_registry::LeaderRegionRegistryRef;
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::error::{FromJsonSnafu, ToJsonSnafu};
 use common_procedure::{
@@ -173,6 +175,8 @@ impl RepartitionGroupProcedure {
                 persistent_ctx: persistent_context,
                 cache_invalidator: context.cache_invalidator.clone(),
                 table_metadata_manager: context.table_metadata_manager.clone(),
+                node_manager: context.node_manager.clone(),
+                leader_region_registry: context.leader_region_registry.clone(),
                 mailbox: context.mailbox.clone(),
                 server_addr: context.server_addr.clone(),
                 start_time: Instant::now(),
@@ -283,6 +287,10 @@ pub struct Context {
 
     pub table_metadata_manager: TableMetadataManagerRef,
 
+    pub node_manager: NodeManagerRef,
+
+    pub leader_region_registry: LeaderRegionRegistryRef,
+
     pub mailbox: MailboxRef,
 
     pub server_addr: String,
@@ -308,6 +316,8 @@ impl Context {
             persistent_ctx,
             cache_invalidator: ddl_ctx.cache_invalidator.clone(),
             table_metadata_manager: ddl_ctx.table_metadata_manager.clone(),
+            node_manager: ddl_ctx.node_manager.clone(),
+            leader_region_registry: ddl_ctx.leader_region_registry.clone(),
             mailbox,
             server_addr,
             start_time: Instant::now(),

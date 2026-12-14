@@ -25,6 +25,7 @@ mod jaeger;
 mod log_handler;
 mod logical_batcher;
 mod logs;
+mod metadata_visibility;
 mod opentsdb;
 mod otlp;
 pub mod prom_store;
@@ -158,6 +159,7 @@ pub struct Instance {
     trace_aux_cache: otlp::TraceAuxCache,
     trace_aux_limiter: Option<RequestLimiter>,
     otlp_resource_info: bool,
+    otlp_store_exemplars: bool,
     suspend: Arc<AtomicBool>,
     /// The frontend-local rollup cache of PromQL range queries, when one is
     /// installed.
@@ -3603,7 +3605,7 @@ mod tests {
 
     /// The rows of a result, in order, as one printed table.
     ///
-    /// The spans of a chunked request read into several batches while a request that
+    /// The spans of a cached request read into several batches while a request that
     /// executed its whole plan reads into one, so comparing batch by batch would
     /// compare layouts rather than rows; one table prints the rows either way.
     fn printed(rows: &RecordBatches) -> String {
@@ -3618,16 +3620,12 @@ mod tests {
         rows.iter().map(|batch| batch.num_rows()).sum()
     }
 
-    /// A range cache configured with a five-minute chunk target, with no tail, so a
-    /// request over whole chunks is cacheable in a test that runs at wall-clock time.
-    ///
-    /// The target is below the twenty-step floor of a one-minute query, so the chunk
-    /// these tests plan with is twenty minutes wide, not five.
+    /// A range cache with no tail, so every point of a historical statement is cacheable
+    /// in a test that runs at wall-clock time, and an hour-long ttl that outlives the test.
     fn test_promql_rollup_cache() -> Arc<crate::promql_query_cache::PromqlRollupCache> {
         let config = crate::promql_query_cache::PromqlRollupCacheConfig::new(
             1 << 20,
             Duration::ZERO,
-            Duration::from_secs(300),
             Duration::from_secs(3_600),
         )
         .unwrap();
@@ -3805,11 +3803,11 @@ mod tests {
 
         let cold = cached_rows(&cached, &query).await?;
         assert_eq!(
-            3,
+            1,
             cache.entry_count(),
-            "sixty one-minute points are three twenty-step chunks"
+            "the one span the request reads is what it stores"
         );
-        assert_eq!(0, cache.hit_count(), "the first request filled every chunk");
+        assert_eq!(0, cache.hit_count(), "the first request served nothing");
         let warm = cached_rows(&cached, &query).await?;
         let uncached = promql_rows(&plain, &query, test_query_ctx(3)).await?;
 
@@ -3823,7 +3821,7 @@ mod tests {
         );
         assert_eq!(printed(&uncached), printed(&cold));
         assert_eq!(printed(&uncached), printed(&warm));
-        assert_eq!(3, cache.hit_count(), "the warm request served every chunk");
+        assert_eq!(1, cache.hit_count(), "the warm request was served the span");
         Ok(())
     }
 

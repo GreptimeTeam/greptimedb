@@ -1500,6 +1500,133 @@ groups:
                 type: prometheus
                 uid: ${metrics}
               legendFormat: '[{{instance}}]-[{{pod}}]-output'
+        - title: Datanode Published Remote L0 Input Rows
+          type: timeseries
+          description: L0 input rows removed per second by remote compaction edits applied on each datanode, including expired L0 files.
+          unit: rowsps
+          queries:
+            - expr: sum by (instance, pod) (rate(greptime_mito_remote_compaction_l0_input_rows_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]'
+        - title: Datanode Published Remote L0 Input Files
+          type: timeseries
+          description: L0 input files removed per second by remote compaction edits applied on each datanode, including expired L0 files.
+          unit: ops
+          queries:
+            - expr: sum by (instance, pod) (rate(greptime_mito_remote_compaction_l0_input_files_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]'
+        - title: Datanode Published Remote L0 Input Bytes
+          type: timeseries
+          description: L0 input bytes removed per second by remote compaction edits applied on each datanode, including expired L0 files.
+          unit: Bps
+          queries:
+            - expr: sum by (instance, pod) (rate(greptime_mito_remote_compaction_l0_input_bytes_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]'
+    - title: Remote Compactor
+      panels:
+        - title: Datanode Submission Rate
+          type: timeseries
+          description: Remote job submissions completed per second by each Datanode, grouped by final result. Errors include Scheduler discovery failures.
+          unit: ops
+          queries:
+            - expr: sum by (instance, pod, result) (rate(greptime_datanode_remote_compaction_create_job_seconds_count[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '{{result}} [{{instance}}]-[{{pod}}]'
+        - title: Datanode Submission P95
+          type: timeseries
+          description: Time from Scheduler discovery until the Datanode receives a job ID or a final error, including any rediscovery and retry.
+          unit: s
+          queries:
+            - expr: histogram_quantile(0.95, sum by (instance, pod, le, result) (rate(greptime_datanode_remote_compaction_create_job_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '{{result}} [{{instance}}]-[{{pod}}]'
+        - title: Scheduler Dispatch Results
+          type: timeseries
+          description: Dispatch attempts per second by Scheduler pod and outcome. A successful dispatch means the Compactor accepted the job.
+          unit: ops
+          queries:
+            - expr: sum by (instance, pod, result) (rate(greptime_remote_job_scheduler_dispatch_total[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '{{result}} [{{instance}}]-[{{pod}}]'
+        - title: Scheduler Stage P95
+          type: timeseries
+          description: Time each Scheduler pod spends selecting a live Compactor (find_compactor) and sending it the job (execute_job).
+          unit: s
+          queries:
+            - expr: histogram_quantile(0.95, sum by (instance, pod, stage, le) (rate(greptime_remote_job_scheduler_stage_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '{{stage}} [{{instance}}]-[{{pod}}]'
+        - title: Compactor Running Jobs and Slots
+          type: timeseries
+          description: Measured by the Compactor process. Jobs currently executing and the configured background job limit per Compactor.
+          unit: short
+          queries:
+            - expr: greptime_compactor_running_jobs
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: running [{{instance}}]-[{{pod}}]
+            - expr: greptime_compactor_max_background_jobs
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: slots [{{instance}}]-[{{pod}}]
+        - title: Compactor Queued Jobs
+          type: timeseries
+          description: Measured by the Compactor process. Jobs waiting for a local execution slot on each Compactor.
+          unit: short
+          queries:
+            - expr: greptime_compactor_queued_jobs
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]'
+        - title: Compactor Job Start Rate
+          type: timeseries
+          description: Measured by the Compactor process. Jobs starting execution per second on each Compactor.
+          unit: ops
+          queries:
+            - expr: sum by (instance, pod) (rate(greptime_compactor_queue_wait_seconds_count[$__rate_interval]))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]'
+        - title: Compactor Queue Wait P95
+          type: timeseries
+          description: Measured by the Compactor, from submission to its local queue until execution starts. Opening the region happens before enqueue and is timed separately. Idle intervals have no samples.
+          unit: s
+          queries:
+            - expr: histogram_quantile(0.95, sum by (instance, pod, le) (rate(greptime_compactor_queue_wait_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '[{{instance}}]-[{{pod}}]'
+        - title: Compactor Job Stage P95
+          type: timeseries
+          description: Time each Compactor spends opening the region, merging SSTs, and reporting the result to the Datanode through Metasrv. The region opens before the job enters the local execution queue.
+          unit: s
+          queries:
+            - expr: histogram_quantile(0.95, sum by (instance, pod, le, stage) (rate(greptime_compactor_job_stage_seconds_bucket[$__rate_interval])))
+              datasource:
+                type: prometheus
+                uid: ${metrics}
+              legendFormat: '{{stage}} [{{instance}}]-[{{pod}}]'
     - title: Index
       panels:
         - title: Index Apply Elapsed Time

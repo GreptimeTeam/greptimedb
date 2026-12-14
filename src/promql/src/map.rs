@@ -24,8 +24,8 @@ mod tests;
 
 pub(crate) use broadcast::validate_scalar;
 pub use broadcast::{
-    ParameterizedMath, ScalarSeriesOperand, map_arithmetic_series, map_compare_series,
-    map_math_with_parameters,
+    ParameterizedMath, ScalarSeriesOperand, map_arithmetic_series,
+    map_arithmetic_series_with_histograms, map_compare_series, map_math_with_parameters,
 };
 pub use comparison::{Comparison, ComparisonOp, map_compare_literal};
 
@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result};
 use datatypes::arrow::array::{Float64Array, Float64Builder, UInt32Builder};
-use datatypes::series::histogram::HistogramBatchBuilder;
+use datatypes::series::histogram::{HistogramBatchBuilder, HistogramView};
 use datatypes::series::samples::{
     DenseSamplesRef, HistogramSamples, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
@@ -246,21 +246,11 @@ fn map_arithmetic_segment(
             }
             SampleRef::Histogram(view) => {
                 floats.append_null();
-                let histogram_result = match (op, scalar) {
-                    (ArithmeticOp::Multiply, ScalarOperand::Left(factor))
-                    | (ArithmeticOp::Multiply, ScalarOperand::Right(factor)) => {
-                        let mut histogram = FloatHistogram::try_from_view(&view)?;
-                        histogram.mul(factor);
-                        Some(histogram)
-                    }
-                    (ArithmeticOp::Divide, ScalarOperand::Right(divisor)) => {
-                        let mut histogram = FloatHistogram::try_from_view(&view)?;
-                        histogram.div(divisor);
-                        Some(histogram)
-                    }
-                    // Scalar / histogram and all other histogram operators drop this position.
-                    _ => None,
+                let (scalar_left, value) = match scalar {
+                    ScalarOperand::Left(value) => (true, value),
+                    ScalarOperand::Right(value) => (false, value),
                 };
+                let histogram_result = histogram_arith(&view, op, scalar_left, value)?;
                 if let Some(mut histogram) = histogram_result {
                     histogram.compact();
                     let index = histogram.push_to(&mut histograms)?;
@@ -279,6 +269,30 @@ fn map_arithmetic_segment(
     let samples =
         Samples::try_from_mixed(floats.finish(), histogram_samples).map_err(series_error)?;
     Ok((samples, dropped_histogram))
+}
+
+/// The histogram forms of arithmetic against a scalar, which every operand form of a scalar
+/// shares: `h * s` and `s * h` scale the histogram, `h / s` divides it, and Prometheus defines no
+/// other pairing, so `None` is a position that has no result.
+pub(crate) fn histogram_arith(
+    view: &HistogramView<'_>,
+    op: ArithmeticOp,
+    scalar_left: bool,
+    scalar: f64,
+) -> Result<Option<FloatHistogram>> {
+    Ok(match (op, scalar_left) {
+        (ArithmeticOp::Multiply, _) => {
+            let mut histogram = FloatHistogram::try_from_view(view)?;
+            histogram.mul(scalar);
+            Some(histogram)
+        }
+        (ArithmeticOp::Divide, false) => {
+            let mut histogram = FloatHistogram::try_from_view(view)?;
+            histogram.div(scalar);
+            Some(histogram)
+        }
+        _ => None,
+    })
 }
 
 /// An unlabelled constant over exactly `range`; the schema must have one field.

@@ -200,6 +200,15 @@ fn create_column(column_schema: &ColumnSchema, quote_style: char) -> Result<Colu
         extensions.skipping_index_options = Some(map.into());
     }
 
+    #[cfg(feature = "enterprise")]
+    {
+        extensions.hll_precision = column_schema
+            .hll_options()?
+            .map(|options| options.precision);
+        extensions.kll_capacity = column_schema.kll_options()?.map(|options| options.capacity);
+        extensions.mg_capacity = column_schema.mg_options()?.map(|options| options.capacity);
+    }
+
     if column_schema.is_inverted_indexed() {
         extensions.inverted_index_options = Some(HashMap::new().into());
     }
@@ -352,6 +361,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn show_create_column_preserves_sketches() {
+        use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+
+        let column = ColumnSchema::new("tag", ConcreteDataType::uint32_datatype(), false)
+            .with_metadata(HashMap::from([
+                (HLL_KEY.to_owned(), r#"{"precision":12}"#.to_owned()),
+                (KLL_KEY.to_owned(), r#"{"capacity":128}"#.to_owned()),
+                (MG_KEY.to_owned(), r#"{"capacity":32}"#.to_owned()),
+            ]));
+        let sql = create_column(&column, '"').unwrap().to_string();
+        assert!(sql.ends_with(
+            " HLL INDEX WITH(precision=12) MG INDEX WITH(capacity=32) KLL INDEX WITH(capacity=128)"
+        ));
+    }
 
     #[test]
     fn test_show_create_table_sql() {

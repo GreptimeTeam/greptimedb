@@ -68,7 +68,7 @@ use crate::engine::listener::EventListener;
 use crate::engine::object_store_wal_test::{
     CANDIDATE_LEASE_ID, count_rows, count_ssts, create_leased_region_at, create_leased_region_on,
     create_region, create_region_at, is_replaced, next_manifest_version, open_request, put_range,
-    stored_entry_ids, wait_until, wal_config, wal_options,
+    scan_rows, sorted_lines, stored_entry_ids, wait_until, wal_config, wal_options,
 };
 use crate::engine::pending_tail_test::{add_field, commit_edit, set_pending_tails};
 use crate::engine::region_hook::RegionHookRef;
@@ -3290,12 +3290,6 @@ impl TestRegion {
     /// Asserts that a scan reads this node's rows `[0, 6)` and the remote rows `[6, 9)`, each
     /// with its own value.
     async fn assert_reads_handed_over_rows(&self) {
-        let stream = self
-            .engine
-            .scan_to_stream(self.region_id, ScanRequest::default())
-            .await
-            .unwrap();
-        let batches = RecordBatches::try_collect(stream).await.unwrap();
         let expected = "\
 +-------+---------+---------------------+
 | tag_0 | field_0 | ts                  |
@@ -3310,13 +3304,7 @@ impl TestRegion {
 | 7     | 7.0     | 1970-01-01T00:00:07 |
 | 8     | 8.0     | 1970-01-01T00:00:08 |
 +-------+---------+---------------------+";
-        // A scan does not order its output, so the lines are compared as a multiset.
-        let sorted_lines = |table: &str| {
-            let mut lines = table.lines().map(str::to_string).collect::<Vec<_>>();
-            lines.sort_unstable();
-            lines
-        };
-        let scanned = batches.pretty_print().unwrap();
+        let scanned = scan_rows(&self.engine, self.region_id).await;
         assert_eq!(sorted_lines(expected), sorted_lines(&scanned));
     }
 }
@@ -6164,6 +6152,42 @@ async fn test_metadata_handover_closed_before_commit_deletes_replayed_ssts() {
     assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
     assert_eq!(ssts, region.stored_ssts().await);
     region.log_store.release_creates();
+}
+
+/// A handover of a region at a metadata path whose caller gives up after the replay commits
+/// nothing and deletes the replayed SSTs. A retry of the handover succeeds.
+#[tokio::test]
+async fn test_abandoned_metadata_handover_deletes_replayed_ssts() {
+    let region = TestRegion::metadata("handover-metadata-abandoned", None).await;
+    region.flush_and_demote().await;
+    let mut ssts = region.stored_sst_names().await;
+    ssts.sort_unstable();
+    let last = region.write_handed_over_remote_rows().await;
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    let version = next_manifest_version(&mito_region).await;
+    region.log_store.hold_creates();
+    let handover = region.spawn_catchup_from(last, Some(REMOTE_NODE_ID));
+    region.wait_for_parked_hand_off().await;
+    assert!(region.stored_ssts().await > ssts.len());
+    handover.abort();
+    assert!(handover.await.unwrap_err().is_cancelled());
+    region.log_store.release_creates();
+
+    wait_until(|| !region.engine.is_region_catching_up(region.region_id)).await;
+    assert!(mito_region.is_follower());
+    assert_eq!(version, next_manifest_version(&mito_region).await);
+    let mut kept = region.stored_sst_names().await;
+    kept.sort_unstable();
+    assert_eq!(ssts, kept);
+
+    region
+        .catchup_from(last, Some(REMOTE_NODE_ID))
+        .await
+        .unwrap();
+    let mito_region = region.engine.get_region(region.region_id).unwrap();
+    assert!(mito_region.is_writable());
+    assert_eq!(version + 1, next_manifest_version(&mito_region).await);
+    assert_eq!(9, count_rows(&region.engine, region.region_id).await);
 }
 
 /// A handover of a region at a metadata path waits for a permit of the catchup replays while all

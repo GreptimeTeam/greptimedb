@@ -14,13 +14,14 @@
 
 //! Planning and creator adapter for the fulltext index.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use common_error::ext::BoxedError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::schema::FulltextBackend;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 
 use crate::config::FulltextIndexConfig;
 use crate::read::Batch;
@@ -28,7 +29,7 @@ use crate::sst::file::FileMeta;
 use crate::sst::index::fulltext_index;
 use crate::sst::index::fulltext_index::creator::{FulltextIndexer, FulltextTarget};
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, column_target_id, normalize_entries, target_column_id,
+    builtin_is_current, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
@@ -62,9 +63,7 @@ impl FulltextPlan {
         let mut targets = Vec::new();
         let mut entries = Vec::new();
         for column in &context.metadata.column_metadatas {
-            for (target, options) in
-                FulltextIndexer::targets(column, &context.build_type).map_err(BoxedError::new)?
-            {
+            for (target, options) in FulltextIndexer::targets(column).map_err(BoxedError::new)? {
                 entries.push(PlanEntry {
                     column_id: target_column_id(&target),
                     kind: IndexKind::Fulltext,
@@ -104,10 +103,23 @@ impl PlannedIndex for FulltextPlan {
         &self.entries
     }
 
+    fn json_path_indexes(&self) -> Box<dyn Iterator<Item = (IndexKind, &JsonPathTarget)> + '_> {
+        super::json_path_indexes(
+            IndexKind::Fulltext,
+            self.targets.iter().map(|(_, _, target, _)| target),
+        )
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets = self
+            .targets
+            .iter()
+            .filter(|(_, _, target, _)| !context.should_skip(IndexKind::Fulltext, target))
+            .cloned()
+            .collect();
         FulltextIndexer::new_with_targets(
             &context.metadata.region_id,
             &context.output.file_id(),
@@ -115,7 +127,7 @@ impl PlannedIndex for FulltextPlan {
             context.metadata,
             self.config.compress,
             self.config.mem_threshold_on_create(),
-            self.targets.clone(),
+            targets,
         )
         .await
         .map(|creator| creator.map(|c| Box::new(c) as Box<dyn IndexCreator>))
@@ -143,29 +155,16 @@ impl IndexCreator for FulltextIndexer {
         &mut self,
         writer: &mut SstPuffinWriter,
     ) -> Result<Vec<CompletedEntry>, BoxedError> {
-        let mut columns: Vec<_> = Self::indexed_targets(self)
-            .filter_map(column_target_id)
-            .map(Some)
-            .collect();
-        let bloom_columns: Vec<_> = self
-            .bloom_indexed_targets()
-            .filter_map(column_target_id)
-            .collect();
         let (_, bytes) = Self::finish(self, writer).await.map_err(BoxedError::new)?;
         if bytes == 0 {
             return Ok(Vec::new());
         }
-        if columns.is_empty() {
-            columns.push(None);
-        }
-        columns.sort_unstable();
-        columns.dedup();
-        Ok(columns
-            .into_iter()
-            .map(|column_id| CompletedEntry {
-                column_id,
+        let bloom_targets: HashSet<_> = self.bloom_indexed_targets().collect();
+        Ok(Self::indexed_targets(self)
+            .map(|target| CompletedEntry {
+                target: target.clone(),
                 kind: IndexKind::Fulltext,
-                format_version: if column_id.is_some_and(|id| bloom_columns.contains(&id)) {
+                format_version: if bloom_targets.contains(target) {
                     u32::from(fulltext_index::FULLTEXT_BLOOM_VERSION)
                 } else {
                     0

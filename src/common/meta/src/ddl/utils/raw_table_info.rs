@@ -72,48 +72,118 @@ pub(crate) fn build_new_physical_table_info(
 
 /// Updates the column IDs in the table info based on the provided column metadata.
 ///
-/// This function validates that the column metadata matches the existing table schema
-/// before updating the column ids. If the column metadata doesn't match the table schema,
-/// the table info remains unchanged.
+/// Every column in `table_info.meta.schema` must be present in `column_metadatas`.
+/// Extra columns that exist only in region metadata (such as engine-internal columns
+/// not visible in the table schema) are ignored. If any schema column is missing from
+/// `column_metadatas`, a warning is logged and `table_info` remains unchanged.
 pub(crate) fn update_table_info_column_ids(
     table_info: &mut TableInfo,
     column_metadatas: &[ColumnMetadata],
 ) {
-    let mut table_column_names = table_info
-        .meta
-        .schema
-        .column_schemas()
-        .iter()
-        .map(|c| c.name.as_str())
-        .collect::<Vec<_>>();
-    table_column_names.sort_unstable();
-
-    let mut column_names = column_metadatas
-        .iter()
-        .map(|c| c.column_schema.name.as_str())
-        .collect::<Vec<_>>();
-    column_names.sort_unstable();
-
-    if table_column_names != column_names {
-        warn!(
-            "Column metadata doesn't match the table schema for table {}, table_id: {}, column in table: {:?}, column in metadata: {:?}",
-            table_info.name, table_info.ident.table_id, table_column_names, column_names,
-        );
-        return;
-    }
-
     let name_to_id = column_metadatas
         .iter()
-        .map(|c| (c.column_schema.name.clone(), c.column_id))
+        .map(|c| (c.column_schema.name.as_str(), c.column_id))
         .collect::<HashMap<_, _>>();
 
     let schema = table_info.meta.schema.column_schemas();
     let mut column_ids = Vec::with_capacity(schema.len());
     for column_schema in schema {
-        if let Some(id) = name_to_id.get(&column_schema.name) {
-            column_ids.push(*id);
-        }
+        let Some(id) = name_to_id.get(column_schema.name.as_str()) else {
+            let mut table_column_names = schema.iter().map(|c| c.name.as_str()).collect::<Vec<_>>();
+            table_column_names.sort_unstable();
+            let mut column_names = column_metadatas
+                .iter()
+                .map(|c| c.column_schema.name.as_str())
+                .collect::<Vec<_>>();
+            column_names.sort_unstable();
+            warn!(
+                "Column metadata is missing schema columns for table {}, table_id: {}, column in table: {:?}, column in metadata: {:?}",
+                table_info.name, table_info.ident.table_id, table_column_names, column_names,
+            );
+            return;
+        };
+        column_ids.push(*id);
     }
 
     table_info.meta.column_ids = column_ids;
+}
+
+#[cfg(test)]
+mod tests {
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
+    use store_api::storage::consts::ReservedColumnId;
+
+    use super::*;
+    use crate::ddl::test_util::test_create_physical_table_task;
+
+    #[test]
+    fn test_update_table_info_column_ids_ignores_extra_region_columns() {
+        let mut table_info = test_create_physical_table_task("phy").table_info;
+        assert!(table_info.meta.column_ids.is_empty());
+
+        let column_metadatas = vec![
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 10,
+            },
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "value",
+                    ConcreteDataType::float64_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 20,
+            },
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                    ConcreteDataType::uint32_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Tag,
+                column_id: ReservedColumnId::table_id(),
+            },
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    DATA_SCHEMA_TSID_COLUMN_NAME,
+                    ConcreteDataType::uint64_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Tag,
+                column_id: ReservedColumnId::tsid(),
+            },
+        ];
+
+        update_table_info_column_ids(&mut table_info, &column_metadatas);
+        assert_eq!(table_info.meta.column_ids, vec![10, 20]);
+    }
+
+    #[test]
+    fn test_update_table_info_column_ids_keeps_unchanged_when_schema_column_missing() {
+        let mut table_info = test_create_physical_table_task("phy").table_info;
+        table_info.meta.column_ids = vec![0, 1];
+
+        let column_metadatas = vec![ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 10,
+        }];
+
+        update_table_info_column_ids(&mut table_info, &column_metadatas);
+        assert_eq!(table_info.meta.column_ids, vec![0, 1]);
+    }
 }
