@@ -1457,21 +1457,24 @@ mod test {
     }
 
     #[test]
-    fn test_enable_join_scan_bounds_is_stripped_from_wire_extensions() {
+    fn test_frontend_join_options_stay_off_the_wire() {
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        ctx.configuration_parameter()
-            .set_query_option("query.enable_join_scan_bounds", "false")
-            .unwrap();
+        let names = [
+            "query.enable_join_scan_bounds",
+            "datafusion.optimizer.join_reordering",
+        ];
+        for name in names {
+            ctx.configuration_parameter()
+                .set_query_option(name, "false")
+                .unwrap();
+        }
         let snapshot = ctx.query_option_snapshot().unwrap();
-        assert_eq!(
-            snapshot.extension("query.enable_join_scan_bounds"),
-            Some("false")
-        );
+        for name in names {
+            assert_eq!(snapshot.extension(name), Some("false"));
+        }
         let wire: api::v1::QueryContext = snapshot.into();
-        assert!(
-            !wire
-                .extensions
-                .contains_key("query.enable_join_scan_bounds")
-        );
+        for name in names {
+            assert!(!wire.extensions.contains_key(name));
+        }
     }
 }

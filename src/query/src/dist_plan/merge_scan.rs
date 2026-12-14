@@ -795,19 +795,27 @@ impl MergeScanExec {
             return Precision::Inexact(0);
         }
 
-        let structural_bound = remote_plan_row_bound(&self.plan)
-            .and_then(|rows_per_region| rows_per_region.checked_mul(self.regions.len()));
+        let Some(rows_per_region) = remote_plan_row_bound(&self.plan) else {
+            return Precision::Absent;
+        };
+        rows_per_region
+            .checked_mul(self.regions.len())
+            .map_or(Precision::Absent, Precision::Inexact)
+    }
 
-        if remote_plan_preserves_scan_upper_bound(&self.plan)
-            && let Some(bounds) = self.resolved_scan_bounds
-            && let Ok(sum_max_rows) = usize::try_from(bounds.max_rows)
-        {
-            return Precision::Inexact(
-                structural_bound.map_or(sum_max_rows, |cap| sum_max_rows.min(cap)),
-            );
+    /// Bounds the size of this join input for ordering only. A newer read view
+    /// can see more rows, so this must never affect DataFusion's CollectLeft
+    /// decision or the selectivity applied by a parent filter.
+    pub(crate) fn join_row_bound(&self) -> Option<usize> {
+        let rows = usize::try_from(self.resolved_scan_bounds?.max_rows).ok()?;
+        if self.broadcast.is_some() || !remote_plan_preserves_scan_upper_bound(&self.plan) {
+            return None;
         }
-
-        structural_bound.map_or(Precision::Absent, Precision::Inexact)
+        Some(
+            self.estimated_num_rows()
+                .get_value()
+                .map_or(rows, |cap| rows.min(*cap)),
+        )
     }
 
     /// Number of partitions populated by the region striping in [`Self::to_stream`].
@@ -5457,46 +5465,42 @@ mod tests {
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&physical_labels);
     }
 
-    #[test]
-    fn test_merge_scan_scan_bounds_contract_c3_and_residual_filter_join_selection() {
+    fn join_test_scan() -> LogicalPlan {
         use datafusion::datasource::DefaultTableSource;
         use datafusion::datasource::empty::EmptyTable;
-        use datafusion::functions_aggregate::expr_fn::count;
-        use datafusion::physical_optimizer::PhysicalOptimizerRule;
-        use datafusion::physical_optimizer::join_selection::JoinSelection;
-        use datafusion::physical_plan::filter::FilterExec;
-        use datafusion::physical_plan::joins::{HashJoinExec, JoinOn, PartitionMode};
-        use datafusion_common::JoinType;
-        use datafusion_physical_expr::expressions::{Column, LikeExpr, Literal};
-        use store_api::region_engine::RegionScanBounds;
 
-        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("host", ArrowDataType::Utf8, false),
             Field::new("val", ArrowDataType::Int64, false),
         ]));
-        let base_source = Arc::new(DefaultTableSource::new(Arc::new(EmptyTable::new(
-            arrow_schema.clone(),
-        ))));
-        let base_scan = LogicalPlanBuilder::scan("t", base_source, None)
+        let source = Arc::new(DefaultTableSource::new(Arc::new(EmptyTable::new(schema))));
+        LogicalPlanBuilder::scan("t", source, None)
             .unwrap()
             .build()
-            .unwrap();
+            .unwrap()
+    }
 
+    #[test]
+    fn test_merge_scan_join_bounds_are_separate_from_statistics() {
+        use datafusion::functions_aggregate::expr_fn::count;
+        use store_api::region_engine::RegionScanBounds;
+
+        let base_scan = join_test_scan();
         let regions = vec![
             RegionId::new(1024, 1),
             RegionId::new(1024, 2),
             RegionId::new(1024, 3),
         ];
 
-        // 1. Row-preserving scan publishes `Precision::Inexact(min(sum_max_rows, structural))`
-        // with `total_byte_size == Precision::Absent`.
+        // Only the ordering rule can see scan bounds.
         let exec_bounded = merge_scan_exec_with_plan(regions.clone(), base_scan.clone(), 4)
             .with_resolved_scan_bounds(Some(RegionScanBounds {
                 max_rows: 120,
                 scan_cost_bytes: 9_600,
             }));
         let stats = merge_scan_statistics(&exec_bounded);
-        assert_eq!(stats.num_rows, Precision::Inexact(120));
+        assert_eq!(exec_bounded.join_row_bound(), Some(120));
+        assert_eq!(stats.num_rows, Precision::Absent);
         assert_eq!(stats.total_byte_size, Precision::Absent);
 
         // 2. With `LIMIT 20` across 3 regions (structural bound = 60), `min(120, 60) == 60`,
@@ -5516,11 +5520,14 @@ mod tests {
             merge_scan_statistics(&exec_limited_with_bounds).num_rows,
             Precision::Inexact(60)
         );
+        assert_eq!(exec_limited_with_bounds.join_row_bound(), Some(60));
         let exec_limited_missing = merge_scan_exec_with_plan(regions.clone(), limited_scan, 4);
         assert_eq!(
             merge_scan_statistics(&exec_limited_missing).num_rows,
             Precision::Inexact(60)
         );
+
+        assert_eq!(exec_limited_missing.join_row_bound(), None);
 
         // 3. Empty-input scalar `COUNT(*)` fails `remote_plan_preserves_scan_upper_bound` and
         // preserves `Inexact(regions.len())` (3), never `Inexact(0)`.
@@ -5539,10 +5546,23 @@ mod tests {
             Precision::Inexact(3)
         );
 
-        // 4. Local residual `FilterExec` 20% default selectivity scaling across DataFusion's
-        // `131,072` `CollectLeft` threshold:
-        // `MergeScanExec` reports `Inexact(500_000)` (> 131,072), parent `FilterExec` scales to
-        // `Inexact(100_000)` (< 131,072), causing `JoinSelection` to select `CollectLeft`!
+        assert_eq!(exec_scalar_count.join_row_bound(), None);
+    }
+
+    #[test]
+    fn test_join_selection_skips_local_residual_filter() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::join_selection::JoinSelection;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::joins::{HashJoinExec, JoinOn, PartitionMode};
+        use datafusion_common::JoinType;
+        use datafusion_physical_expr::expressions::{Column, LikeExpr, Literal};
+        use store_api::region_engine::RegionScanBounds;
+
+        use crate::optimizer::reorder_partitioned_join::ReorderPartitionedJoin;
+
+        let base_scan = join_test_scan();
+        let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
         let left_merge = Arc::new(
             merge_scan_exec_with_plan(regions.clone(), base_scan.clone(), 4)
                 .with_resolved_scan_bounds(Some(RegionScanBounds {
@@ -5552,11 +5572,12 @@ mod tests {
         );
         assert_eq!(
             merge_scan_statistics(&left_merge).num_rows,
-            Precision::Inexact(500_000)
+            Precision::Absent
         );
 
-        // Use a non-interval residual predicate (`host LIKE 'a%'`) so `FilterExec` applies
-        // DataFusion's default 20% selectivity (`500_000 * 0.2 = 100_000 < 131_072`).
+        // Leaking the bound would let FilterExec scale it to 100,000 and
+        // select CollectLeft. Looking through this filter would also swap
+        // the raw 500,000-row side with the 200,000-row side.
         let pred: Arc<dyn datafusion_physical_expr::PhysicalExpr> = Arc::new(LikeExpr::new(
             false,
             false,
@@ -5570,12 +5591,12 @@ mod tests {
         let filter_stats = StatisticsContext::new()
             .compute(filtered_left.as_ref(), &StatisticsArgs::new())
             .unwrap();
-        assert_eq!(filter_stats.num_rows, Precision::Inexact(100_000));
+        assert_eq!(filter_stats.num_rows, Precision::Absent);
 
         let right_merge: Arc<dyn ExecutionPlan> = Arc::new(
             merge_scan_exec_with_plan(regions, base_scan, 4).with_resolved_scan_bounds(Some(
                 RegionScanBounds {
-                    max_rows: 2_000_000,
+                    max_rows: 200_000,
                     scan_cost_bytes: 16_000_000,
                 },
             )),
@@ -5601,9 +5622,9 @@ mod tests {
         let mut cfg = datafusion::config::ConfigOptions::default();
         cfg.execution.target_partitions = 4;
         let optimized = JoinSelection::new().optimize(initial_join, &cfg).unwrap();
-        let join = (optimized.as_ref() as &dyn std::any::Any)
-            .downcast_ref::<HashJoinExec>()
-            .unwrap();
-        assert_eq!(join.mode, PartitionMode::CollectLeft);
+        let optimized = ReorderPartitionedJoin.optimize(optimized, &cfg).unwrap();
+        let join = optimized.downcast_ref::<HashJoinExec>().unwrap();
+        assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+        assert!(join.left().is::<FilterExec>());
     }
 }

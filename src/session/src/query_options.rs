@@ -22,6 +22,7 @@ const DATAFUSION_OPTIMIZER_OPTIONS: &[&str] = &[
     "datafusion.optimizer.enable_topk_dynamic_filter_pushdown",
     "datafusion.optimizer.enable_aggregate_dynamic_filter_pushdown",
     "datafusion.optimizer.filter_null_join_keys",
+    "datafusion.optimizer.join_reordering",
 ];
 
 /// Returns a canonical query option alias or a supported DataFusion optimizer option name.
@@ -59,7 +60,7 @@ pub fn canonical_query_option_name(key: &str) -> Option<String> {
 pub fn is_frontend_only_query_option(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
-        "query.enable_join_scan_bounds"
+        "query.enable_join_scan_bounds" | "datafusion.optimizer.join_reordering"
     )
 }
 

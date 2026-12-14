@@ -80,6 +80,7 @@ use crate::optimizer::merge_scan_projection::MergeScanProjection;
 use crate::optimizer::parallelize_scan::ParallelizeScan;
 use crate::optimizer::promql_tsid_narrow_join::PromqlTsidNarrowJoin;
 use crate::optimizer::remove_duplicate::RemoveDuplicate;
+use crate::optimizer::reorder_partitioned_join::ReorderPartitionedJoin;
 use crate::optimizer::scan_hint::ScanHintRule;
 use crate::optimizer::series_frame_output::SeriesFrameOutput;
 use crate::optimizer::slice_agg_cache::SliceAggCache;
@@ -294,9 +295,18 @@ impl QueryEngineState {
         physical_optimizer
             .rules
             .insert(6, Arc::new(PromqlTsidNarrowJoin));
-        // Re-enforce sorting after custom rules update scan partitioning and distribution.
-        // Keep it immediately before DataFusion's default EnsureRequirements.
-        physical_optimizer.rules.insert(7, Arc::new(EnforceSorting));
+        // Decide the join mode first. Reorder before enforcing distribution
+        // and before post-optimization pushdown wires filters to the probe.
+        let mut position = 7;
+        if with_dist_planner {
+            physical_optimizer
+                .rules
+                .insert(position, Arc::new(ReorderPartitionedJoin));
+            position += 1;
+        }
+        physical_optimizer
+            .rules
+            .insert(position, Arc::new(EnforceSorting));
         // Add rule for windowed sort
         physical_optimizer
             .rules
@@ -482,23 +492,14 @@ impl QueryEngineState {
                     enabled: enabled == "true",
                 });
         }
-        let enable_join_scan_bounds = options
-            .get(crate::options::QUERY_ENABLE_JOIN_SCAN_BOUNDS)
-            .map_or(true, |enabled| enabled == "true");
-        if let Some(ext) = state
-            .config_mut()
-            .options_mut()
-            .extensions
-            .get_mut::<crate::dist_plan::JoinScanBoundsOptions>()
-        {
-            ext.enabled = enable_join_scan_bounds;
-        } else {
-            state.config_mut().options_mut().extensions.insert(
-                crate::dist_plan::JoinScanBoundsOptions {
-                    enabled: enable_join_scan_bounds,
-                    ..Default::default()
-                },
-            );
+        if let Some(enabled) = options.get(crate::options::QUERY_ENABLE_JOIN_SCAN_BOUNDS) {
+            let extensions = &mut state.config_mut().options_mut().extensions;
+            let mut bounds = extensions
+                .get::<crate::dist_plan::JoinScanBoundsOptions>()
+                .cloned()
+                .unwrap_or_default();
+            bounds.enabled = enabled == "true";
+            extensions.insert(bounds);
         }
         Ok(query_ctx)
     }

@@ -917,7 +917,7 @@ pub fn show_query_option(
             .config_options()
             .extensions
             .get::<crate::dist_plan::JoinScanBoundsOptions>()
-            .map_or(true, |options| options.enabled)
+            .is_none_or(|options| options.enabled)
             .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context

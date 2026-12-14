@@ -24,8 +24,19 @@ use mito2::config::MitoConfig;
 use query::dist_plan::MergeScanExec;
 use query::parser::QueryLanguageParser;
 use servers::query_handler::sql::SqlQueryHandler;
-use session::context::{QueryContext, QueryContextBuilder, QueryContextRef};
+use session::context::{QueryContext, QueryContextRef};
 use tests_integration::cluster::GreptimeDbClusterBuilder;
+
+fn join_context(options: &[(&str, &str)]) -> QueryContextRef {
+    let ctx = QueryContext::arc();
+    let params = ctx.configuration_parameter();
+    params.set_experimental_dist_join(false);
+    params.set_query_option("query.parallelism", "4").unwrap();
+    for &(name, value) in options {
+        params.set_query_option(name, value).unwrap();
+    }
+    ctx
+}
 
 async fn exec_sql_with_ctx(instance: &Arc<Instance>, sql: &str, ctx: QueryContextRef) -> Output {
     let mut results = instance.do_query(sql, ctx).await;
@@ -66,16 +77,17 @@ async fn build_physical_plan(
         .await
         .unwrap();
     let engine_ctx = instance.query_engine().engine_context(ctx).unwrap();
-    let optimized = engine_ctx.state().optimize(&df_logical).unwrap();
+    // SessionState runs the analyzer and logical optimizer itself. A second
+    // pass would add redundant local null-key filters above both MergeScans.
     engine_ctx
         .state()
-        .create_physical_plan(&optimized)
+        .create_physical_plan(&df_logical)
         .await
         .unwrap()
 }
 
 fn find_hash_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
-    if let Some(join) = (plan.as_ref() as &dyn std::any::Any).downcast_ref::<HashJoinExec>() {
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
         return Some(join);
     }
     for child in plan.children() {
@@ -87,7 +99,7 @@ fn find_hash_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
 }
 
 fn collect_merge_scans<'a>(plan: &'a Arc<dyn ExecutionPlan>, out: &mut Vec<&'a MergeScanExec>) {
-    if let Some(ms) = (plan.as_ref() as &dyn std::any::Any).downcast_ref::<MergeScanExec>() {
+    if let Some(ms) = plan.downcast_ref::<MergeScanExec>() {
         out.push(ms);
     }
     for child in plan.children() {
@@ -110,10 +122,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     let fe = cluster.fe_instance();
 
     // 1. Heterogeneous 2-table join across 2 Datanodes:
-    // `fact_wide` has 2 regions across 2 datanodes and 2 disjoint time-window SSTs (400 rows total).
-    // `dim_narrow` has 2 regions across 2 datanodes and 2 disjoint time-window SSTs (400 rows total),
-    // but the query restricts `dim_narrow` to a narrow window hitting only 4 rows while scanning all
-    // 400 rows of `fact_wide`.
+    // The time windows select all 400 fact rows and just 4 dimension rows.
     exec_sql(
         fe,
         "CREATE TABLE fact_wide (
@@ -162,7 +171,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     .await;
     exec_sql(fe, "ADMIN FLUSH_TABLE('fact_wide')").await;
 
-    // `dim_narrow`: SST 1 at ts in [1_000, 1_100) has 400 rows; SST 2 at ts in [50_000, 50_010) has 4 rows.
+    // `dim_narrow`: SST 1 at ts in [1_000, 1_100) has 200 rows; SST 2 at ts in [50_000, 50_010) has 4 rows.
     exec_sql(
         fe,
         &format!(
@@ -190,19 +199,26 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         ORDER BY f.host";
 
     // Default (`query.enable_join_scan_bounds = true`): `dim_narrow` (max_rows = 4) flips to
-    // `HashJoinExec::left()` (build side) with `PartitionMode::CollectLeft`, while `fact_wide`
+    // `HashJoinExec::left()` (build side) without changing the mode, while `fact_wide`
     // (max_rows = 400) becomes `HashJoinExec::right()` (probe side).
-    let on_ctx = Arc::new(QueryContextBuilder::default().build());
+    let on_ctx = join_context(&[]);
     let on_plan = build_physical_plan(fe, hetero_sql, on_ctx.clone()).await;
     let on_join = find_hash_join(&on_plan).expect("expected HashJoinExec");
-    assert_eq!(on_join.mode, PartitionMode::CollectLeft);
+    assert_eq!(on_join.partition_mode(), &PartitionMode::Partitioned);
     let mut left_scans = Vec::new();
     let mut right_scans = Vec::new();
     collect_merge_scans(on_join.left(), &mut left_scans);
     collect_merge_scans(on_join.right(), &mut right_scans);
     assert_eq!(left_scans.len(), 1);
     assert_eq!(right_scans.len(), 1);
-    assert_eq!(left_scans[0].table().table_name, "dim_narrow");
+    assert_eq!(
+        left_scans[0].table().table_name,
+        "dim_narrow",
+        "build = {:?}, probe = {:?}\n{}",
+        left_scans[0].resolved_scan_bounds(),
+        right_scans[0].resolved_scan_bounds(),
+        datafusion::physical_plan::displayable(on_plan.as_ref()).indent(false)
+    );
     assert_eq!(
         left_scans[0].resolved_scan_bounds().map(|b| b.max_rows),
         Some(4)
@@ -213,31 +229,91 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         Some(400)
     );
 
-    // Session opt-out (`SET query.enable_join_scan_bounds = false`): zero scan_bounds resolved,
-    // preserving the original SQL join orientation (`fact_wide` on left, `dim_narrow` on right).
-    let off_ctx = Arc::new(QueryContextBuilder::default().build());
-    off_ctx
-        .configuration_parameter()
-        .set_query_option("query.enable_join_scan_bounds", "false")
-        .unwrap();
-    let off_plan = build_physical_plan(fe, hetero_sql, off_ctx.clone()).await;
-    let off_join = find_hash_join(&off_plan).expect("expected HashJoinExec");
-    let mut off_left_scans = Vec::new();
-    let mut off_right_scans = Vec::new();
-    collect_merge_scans(off_join.left(), &mut off_left_scans);
-    collect_merge_scans(off_join.right(), &mut off_right_scans);
-    assert_eq!(off_left_scans[0].table().table_name, "fact_wide");
-    assert_eq!(off_left_scans[0].resolved_scan_bounds(), None);
-    assert_eq!(off_right_scans[0].table().table_name, "dim_narrow");
-    assert_eq!(off_right_scans[0].resolved_scan_bounds(), None);
-
-    // Both settings execute end-to-end across 2 Datanodes over Flight gRPC (verifying Frontend-only
-    // option stripping on `off_ctx`) and produce identical query results.
+    // Estimates are private to join ordering. Publishing these tiny values
+    // through DataFusion would have selected CollectLeft.
+    for scan in [left_scans[0], right_scans[0]] {
+        let stats = StatisticsContext::new()
+            .compute(scan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows, datafusion::common::stats::Precision::Absent);
+        assert_eq!(
+            stats.total_byte_size,
+            datafusion::common::stats::Precision::Absent
+        );
+    }
     let on_rows = query_pretty_rows(fe, hetero_sql, on_ctx).await;
-    let off_rows = query_pretty_rows(fe, hetero_sql, off_ctx).await;
-    assert_eq!(on_rows, off_rows);
     assert!(on_rows.contains("a00"), "{on_rows}");
     assert!(on_rows.contains("z01"), "{on_rows}");
+
+    for (option, value, mode) in [
+        (
+            "query.enable_join_scan_bounds",
+            "false",
+            PartitionMode::Partitioned,
+        ),
+        (
+            "datafusion.optimizer.join_reordering",
+            "false",
+            PartitionMode::Partitioned,
+        ),
+        ("query.parallelism", "1", PartitionMode::CollectLeft),
+    ] {
+        let ctx = join_context(&[(option, value)]);
+        let plan = build_physical_plan(fe, hetero_sql, ctx.clone()).await;
+        let join = find_hash_join(&plan).expect("expected HashJoinExec");
+        assert_eq!(join.partition_mode(), &mode, "{option}");
+        let mut scans = Vec::new();
+        collect_merge_scans(join.left(), &mut scans);
+        collect_merge_scans(join.right(), &mut scans);
+        assert_eq!(scans.len(), 2);
+        assert_eq!(scans[0].table().table_name, "fact_wide", "{option}");
+        assert_eq!(scans[1].table().table_name, "dim_narrow", "{option}");
+        assert!(
+            scans
+                .iter()
+                .all(|scan| scan.resolved_scan_bounds().is_none())
+        );
+        assert_eq!(
+            on_rows,
+            query_pretty_rows(fe, hetero_sql, ctx).await,
+            "{option}"
+        );
+    }
+
+    // Observe the execution, not just the optimizer output. Remote dynamic
+    // filters must follow the probe side, even when the inputs change places.
+    let explain = format!("EXPLAIN ANALYZE VERBOSE {hetero_sql}");
+    for (bounds, build_rows, probe, build) in [
+        ("true", 4, "\"val\"", "\"weight\""),
+        ("false", 400, "\"weight\"", "\"val\""),
+    ] {
+        for rdf in ["true", "false"] {
+            let ctx = join_context(&[
+                ("query.enable_join_scan_bounds", bounds),
+                ("query.enable_remote_dynamic_filter_pushdown", rdf),
+            ]);
+            let plan = query_pretty_rows(fe, &explain, ctx.clone()).await;
+            let expected = format!("build_input_rows: {build_rows},");
+            assert!(
+                plan.lines()
+                    .any(|line| line.contains("HashJoinExec: mode=Partitioned")
+                        && line.contains(&expected)),
+                "{plan}"
+            );
+            let filters = plan
+                .lines()
+                .filter(|line| line.contains("dyn_filters"))
+                .collect::<Vec<_>>();
+            assert_eq!(!filters.is_empty(), rdf == "true", "{plan}");
+            assert!(
+                filters
+                    .iter()
+                    .all(|line| line.contains(probe) && !line.contains(build)),
+                "{plan}"
+            );
+            assert_eq!(on_rows, query_pretty_rows(fe, hetero_sql, ctx).await);
+        }
+    }
 
     // 2. Self-Join (`fact_wide e1 JOIN fact_wide e2`) with asymmetric time windows:
     // Insert a tiny 2-row SST in [90_000, 90_010) into `fact_wide` so `e1` scans [1_000, 20_000)
@@ -257,10 +333,10 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         GROUP BY e1.host
         ORDER BY e1.host";
 
-    let self_ctx = Arc::new(QueryContextBuilder::default().build());
+    let self_ctx = join_context(&[]);
     let self_plan = build_physical_plan(fe, self_join_sql, self_ctx.clone()).await;
     let self_join = find_hash_join(&self_plan).expect("expected HashJoinExec for self-join");
-    assert_eq!(self_join.mode, PartitionMode::CollectLeft);
+    assert_eq!(self_join.partition_mode(), &PartitionMode::Partitioned);
     let mut self_left = Vec::new();
     let mut self_right = Vec::new();
     collect_merge_scans(self_join.left(), &mut self_left);
@@ -278,11 +354,7 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         Some(400)
     );
 
-    let self_off_ctx = Arc::new(QueryContextBuilder::default().build());
-    self_off_ctx
-        .configuration_parameter()
-        .set_query_option("query.enable_join_scan_bounds", "false")
-        .unwrap();
+    let self_off_ctx = join_context(&[("query.enable_join_scan_bounds", "false")]);
     assert_eq!(
         query_pretty_rows(fe, self_join_sql, self_ctx).await,
         query_pretty_rows(fe, self_join_sql, self_off_ctx).await,
@@ -355,7 +427,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         WHERE t.ts >= 5000 AND t.ts < 6000
         GROUP BY t.sym
         ORDER BY t.sym";
-    let ctx = Arc::new(QueryContextBuilder::default().build());
+    let ctx = join_context(&[]);
     let plan = build_physical_plan(fe, asof_like_sql, ctx.clone()).await;
     let mut scans = Vec::new();
     collect_merge_scans(&plan, &mut scans);
@@ -384,7 +456,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
         ) sub
         JOIN trades t ON sub.sym = t.sym
         WHERE sub.aliased_ts >= 9000";
-    let limit_ctx = Arc::new(QueryContextBuilder::default().build());
+    let limit_ctx = join_context(&[]);
     let limit_plan = build_physical_plan(fe, limit_alias_sql, limit_ctx.clone()).await;
     let mut limit_scans = Vec::new();
     collect_merge_scans(&limit_plan, &mut limit_scans);
@@ -408,7 +480,7 @@ async fn test_distributed_join_selection_asof_limit_alias_and_read_fence_safety(
 
     // 3. Read-fence guard on real 2-Datanode cluster: attaching `snapshot_seqs` skips scan_bounds
     // completely (`resolved_scan_bounds == None`) while preserving structural `LIMIT` bounds!
-    let fenced_ctx = Arc::new(QueryContextBuilder::default().build());
+    let fenced_ctx = join_context(&[]);
     fenced_ctx.set_snapshot(quotes_limit_scan.regions()[0].as_u64(), u64::MAX);
     let fenced_plan = build_physical_plan(fe, limit_alias_sql, fenced_ctx).await;
     let mut fenced_scans = Vec::new();
