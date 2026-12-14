@@ -779,16 +779,14 @@ mod tests {
         let mut options = defaults.clone();
         let region_id = RegionId::new(1, 1);
         let key = mito_engine_options::TWCS_REMOTE_COMPACTION;
-        for (value, expected) in [
-            ("true", true),
-            ("false", false),
-            ("true", true),
-            ("", false),
-        ] {
+        for (value, expected) in [("true", true), ("false", false), ("true", true)] {
             set_twcs_options(&mut options, &defaults, key, value, region_id).unwrap();
             assert_eq!(expected, options.remote_compaction);
         }
         assert!(set_twcs_options(&mut options, &defaults, key, "invalid", region_id).is_err());
+        assert!(options.remote_compaction);
+
+        set_twcs_options(&mut options, &defaults, key, "", region_id).unwrap();
         assert!(!options.remote_compaction);
     }
 
