@@ -35,7 +35,8 @@ use datafusion_common::{Column, JoinType, Result as DfResult, ScalarValue};
 use datafusion_expr::expr::{Cast, Exists, InSubquery, SetComparison};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, TableScan, UserDefinedLogicalNode,
+    BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, SkipType, TableScan,
+    UserDefinedLogicalNode,
 };
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::DataType;
@@ -286,7 +287,11 @@ pub fn remote_plan_preserves_scan_upper_bound(mut plan: &LogicalPlan) -> bool {
             }
             LogicalPlan::Filter(filter) => plan = &filter.input,
             LogicalPlan::Sort(sort) => plan = &sort.input,
-            LogicalPlan::Limit(limit) => plan = &limit.input,
+            LogicalPlan::Limit(limit)
+                if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0))) =>
+            {
+                plan = &limit.input;
+            }
             LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
             LogicalPlan::Distinct(distinct) => match distinct {
                 datafusion_expr::logical_plan::Distinct::All(input) => plan = input,
@@ -436,7 +441,11 @@ fn find_side_merge_scan(
             LogicalPlan::Filter(filter) => plan = &filter.input,
             LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
             LogicalPlan::Sort(sort) => plan = &sort.input,
-            LogicalPlan::Limit(limit) => plan = &limit.input,
+            LogicalPlan::Limit(limit)
+                if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0))) =>
+            {
+                plan = &limit.input;
+            }
             LogicalPlan::Repartition(rep) => plan = &rep.input,
             LogicalPlan::Extension(ext) => {
                 if let Some(merge_sort) =
@@ -1092,13 +1101,18 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
     let mut exceeded = false;
     for (resp, alloc) in responses.iter().zip(batch_allocs) {
         let used = match resp {
+            // The Flight client also converts transport failures into an
+            // all-unknown reply. No work was reported in either case.
+            None => alloc,
+            Some(r)
+                if r.consumed_work_units == 0 && r.regions.iter().all(|e| e.bounds.is_none()) =>
+            {
+                alloc
+            }
             Some(r) => {
                 exceeded |= r.consumed_work_units > alloc;
                 r.consumed_work_units
             }
-            // If a peer timed out or failed without reporting consumed units, conservatively
-            // consider its allocated slice spent rather than over-refunding.
-            None => alloc,
         };
         total_consumed = total_consumed.saturating_add(used);
     }
@@ -1485,6 +1499,13 @@ mod tests {
             extracted_limit.filters
         );
 
+        let offset = LogicalPlanBuilder::from(alias_plan.clone())
+            .limit(1, Some(10))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(extract_scan_bounds_subplan(&offset, &info, deadline).is_none());
+
         // 3. Filter(host = 'ab') -> Projection(concat(host, 'b') AS host) -> TableScan:
         //    computed redefining projection drops outer filter safely without binding to base `host`.
         let computed_alias_plan = LogicalPlanBuilder::scan("events", src.clone(), None)
@@ -1730,5 +1751,30 @@ mod tests {
             .await,
             None
         );
+        assert_eq!(scope2.remaining_work_units(), 0);
+    }
+
+    #[test]
+    fn test_scan_bounds_reject_incomplete_or_ambiguous_region_sets() {
+        let a = RegionId::new(200, 0);
+        let b = RegionId::new(200, 1);
+        let c = RegionId::new(200, 2);
+        let bound = Some(RegionScanBounds {
+            max_rows: 10,
+            scan_cost_bytes: 100,
+        });
+        let overflow = Some(RegionScanBounds {
+            max_rows: u64::MAX,
+            scan_cost_bytes: 1,
+        });
+        for entries in [
+            vec![(a, bound)],
+            vec![(a, bound), (b, None)],
+            vec![(a, bound), (a, bound)],
+            vec![(a, bound), (c, bound)],
+            vec![(a, bound), (b, overflow)],
+        ] {
+            assert_eq!(merge_all_or_nothing_region_bounds(&[a, b], entries), None);
+        }
     }
 }
