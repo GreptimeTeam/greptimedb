@@ -347,8 +347,6 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     }
 }
 
-/// Resolves column names to their first position in one pass: `Schema::index_of`
-/// rescans the fields for every name, which is quadratic over a wide schema.
 pub(crate) fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
     let mut positions = HashMap::with_capacity(schema.fields().len());
     for (index, field) in schema.fields().iter().enumerate() {
