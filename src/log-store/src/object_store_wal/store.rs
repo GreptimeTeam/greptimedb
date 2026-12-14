@@ -8162,8 +8162,8 @@ mod tests {
         wait_until(|| METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get() == stalled + 1).await;
         assert!(!held.is_finished());
 
-        // Creating the oldest object admits the held append. Its own object
-        // stays parked, so the submission does not wait for it.
+        // Creating the oldest object makes room to admit the held append,
+        // whose own create still waits for a slot behind the parked ones.
         releases.remove(&1).unwrap().send(true).unwrap();
         let response = timeout(WAIT, held)
             .await
