@@ -51,8 +51,8 @@ OtherHandlers == {"Alter", "Truncate", "EditRequest"}
 \* Records a worker-run state change taken while a write is in flight.
 MarkChange == undrainedChange' = (undrainedChange \/ fifo # <<>>)
 
-\* Worker: prepare checks the role (process_write_requests rejects any other state), then the
-\* WAL append is submitted and yields a ticket.
+\* Worker: prepare checks the role, and of the states represented here process_write_requests
+\* admits only a writable leader; then the WAL append is submitted and yields a ticket.
 Submit ==
   /\ WorkerFree
   /\ role = "Writable"
@@ -158,8 +158,9 @@ Remove(handler, gone) ==
 \* Worker: close the region, in any role.
 Close == role \notin Gone /\ Remove("Close", "Closed")
 
-\* Worker: drop the region. Only a writable leader can be marked dropping (writable_region,
-\* set_dropping); during a flush, try_cancel_and_add_ddl queues the drop behind it instead.
+\* Worker: drop the region. Of the states represented here only a writable leader can be marked
+\* dropping (writable_region, set_dropping); during a flush, try_cancel_and_add_ddl queues the
+\* drop behind it instead.
 Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop", "Dropped")
 
 \* The alter waits for empty memtables; AlterGuard.cfg sets this to FALSE as a broken variant.
@@ -263,8 +264,12 @@ AckedVisible ==
 \* Recoverable unless the region was dropped on purpose; a closed region can be reopened.
 AckedRecoverable ==
   role = "Dropped" \/ \A i \in acked : i \in sst \/ (i \in durable /\ i > obsoleteUpTo)
-\* Checks the alter guard: an alter waits while any memtable holds rows.
-AlterWaitsForEmptyMemtables ==
-  (flushMem # -1 \/ \E i \in Ids : applyMem[i] = mem) => ~ENABLED OtherChangeBy("Alter")
+\* Checks the handler guards: during a flush no drop, truncate or alter is enabled, and an alter
+\* also waits while the mutable memtable holds rows.
+HandlersWaitForFlush ==
+  /\ flushMem # -1 => ~ENABLED (Drop \/ OtherChangeBy("Truncate") \/ OtherChangeBy("Alter"))
+  /\ (\E i \in Ids : applyMem[i] = mem) => ~ENABLED OtherChangeBy("Alter")
+\* The serial loop holds at most one append in flight.
+SerialOneInFlight == Serial => Len(fifo) <= 1
 EveryWriteAnswered == \A i \in Ids : [](i < nextId => <>(i \in acked \cup failed))
 =============================================================================

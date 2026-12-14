@@ -40,7 +40,8 @@ keeps TLC's output, traces included, under `runs/` in that cache and prints the 
 | `AckedRecoverable` | An acknowledged write is in an SST, or durable in the WAL above `obsoleteUpTo`, unless the region was dropped; it survives a close. | A crash after a flush loses acknowledged writes. |
 | `StateChangesDrained` | No worker-run state change (`Downgrade`, `Close`, `Drop`, `FlushDone`, `OtherChange`) runs while a write is in flight. | The drain contract is broken. It is checked on its own: some handlers, such as the flush result, break no data property without their drain. |
 | `EveryWriteAnswered` (liveness) | Every write submitted to the WAL (`Submit`) is eventually answered, with success or failure. | A write hangs forever, and a drain never ends. |
-| `AlterWaitsForEmptyMemtables` | No alter is enabled while a flush is active or the mutable memtable holds rows. | The model takes an alter the code would flush and queue first (`execute_alter_request`). |
+| `HandlersWaitForFlush` | No drop, truncate or alter is enabled while a flush is active, and no alter while the mutable memtable holds rows. | The model takes a handler the code would queue behind the flush (`try_cancel_and_add_ddl`) or flush and queue first (`execute_alter_request`). |
+| `SerialOneInFlight` | With `Serial`, at most one append is in flight. | `Trunk` no longer stands for the serial loop, which awaits each append inside its round. |
 | `NoApplyAfterAnyLeave` (contrast) | As `NoApplyAfterWorkerLeave`, but also after a role change made outside the worker. | Not a promise. It fails today too, which pins down that outside role changes keep today's guarantee and no more. |
 
 ## What the model assumes
@@ -151,7 +152,8 @@ configs keep their baseline's constants and check only `NoApplyAfterAnyLeave` ov
 transitions. Every other config is a broken variant built on `Pipeline` constants; while the code
 is at the sync commit, rebuild a variant on `Trunk` constants to check today's code. `AlterGuard`
 overrides the definition `AlterNeedsEmptyMemtables` with `FALSE` and must fail
-`AlterWaitsForEmptyMemtables`, which `Trunk` and `Pipeline` check.
+`HandlersWaitForFlush`, which `Trunk` and `Pipeline` check; `Trunk` also checks
+`SerialOneInFlight`.
 
 ## Sync commit
 
