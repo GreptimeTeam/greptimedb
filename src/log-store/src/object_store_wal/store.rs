@@ -8163,69 +8163,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_enqueued_submit_returns_a_completed_ticket() {
-        let _serialized = SERIALIZED.lock().await;
-        let (store, _io, mut parked) =
-            open_parking_creates(memory_store(), &enqueued(eager())).await;
-        let region_id = region(1);
-        let stalled = METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get();
-        // The sealed batches are full, so the next append is held back and its
-        // submission waits for the admission.
-        let appends = timeout(
-            WAIT,
-            spawn_appends(&store, region_id, MAX_SEALED_BATCHES - 1),
-        )
-        .await
-        .unwrap();
-        for append in appends {
-            timeout(WAIT, append).await.unwrap().unwrap().unwrap();
-        }
-        let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
-        let held = {
-            let store = store.clone();
-            tokio::spawn(async move {
-                let entries = vec![entry(&store, region_id, "held")];
-                let ticket = store.submit_batch(entries).await.expect("submit");
-                ticket.now_or_never()
-            })
-        };
-        wait_until(|| METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get() == stalled + 1).await;
-        assert!(!held.is_finished());
-
-        // Creating the oldest object makes room to admit the held append,
-        // whose own create still waits for a slot behind the parked ones.
-        releases.remove(&1).unwrap().send(true).unwrap();
-        let response = timeout(WAIT, held)
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("the ticket is complete")
-            .unwrap();
-        assert_eq!(
-            HashMap::from([(region_id, id(MAX_SEALED_BATCHES as u64, 1))]),
-            response.last_entry_ids
-        );
-        let releaser = tokio::spawn(async move {
-            for (_, release) in releases {
-                let _ = release.send(true);
-            }
-            while let Some((_, release)) = parked.recv().await {
-                let _ = release.send(true);
-            }
-        });
-
-        store.begin_stop();
-        let error = store
-            .submit_batch(vec![entry(&store, region_id, "late")])
-            .await
-            .err()
-            .unwrap();
-        assert_stopped(&error);
-        store.stop().await.unwrap();
-        releaser.abort();
-    }
-
-    #[tokio::test]
     async fn test_store_hook_fails_the_next_create_after_it_writes() {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &eager()).await;
@@ -9732,9 +9669,17 @@ mod tests {
         };
         let (store, _, mut parked, stalled, release) = stall_second_append(config).await;
         let region_id = region(1);
-        // Two more appends queue behind the stalled one.
+        // Two more appends queue behind the stalled one. The fourth is
+        // submitted, and its ticket is complete once the submission returns.
         let third = spawn_append_batch(&store, vec![entry(&store, region_id, "a3")]);
-        let fourth = spawn_append_batch(&store, vec![entry(&store, region_id, "a4")]);
+        let fourth = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let entries = vec![entry(&store, region_id, "a4")];
+                let ticket = store.submit_batch(entries).await?;
+                ticket.now_or_never().expect("the ticket is complete")
+            })
+        };
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -9824,6 +9769,9 @@ mod tests {
         assert_stopped(&ticket.expect("the ticket is complete").unwrap_err());
         release.send(true).unwrap();
         timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
+        // A stopped store refuses a submission before issuing a ticket.
+        let entries = vec![entry(&store, region(1), "a4")];
+        assert_stopped(&store.submit_batch(entries).await.err().unwrap());
         assert_eq!(vec![0, 1], object_seqs(io.as_ref()).await);
         assert!(parked.try_recv().is_err());
     }
