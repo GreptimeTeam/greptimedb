@@ -195,8 +195,23 @@ impl WriteBufferManager for WriteBufferManagerImpl {
     }
 
     fn reserve_mem(&self, mem: usize) {
-        self.memory_used.fetch_add(mem, Ordering::Relaxed);
+        let previous_used = self.memory_used.fetch_add(mem, Ordering::Relaxed);
         self.memory_active.fetch_add(mem, Ordering::Relaxed);
+
+        // Wake every worker once the usage crosses the global limit from below. Writes on the
+        // worker that crossed it trigger a flush there, but a worker that holds a large memtable
+        // and then receives no more writes would never notice the pressure and keep its memory
+        // until the auto flush interval expires. The notification makes each worker flush its own
+        // regions, which is the only way to free the memory that stalls the writes.
+        // Reservations above the limit do not notify again: the crossing already did, and a
+        // worker records the current pressure when it handles the notification.
+        let limit = self.global_write_buffer_size;
+        if previous_used < limit
+            && mem >= limit - previous_used
+            && let Some(notifier) = &self.notifier
+        {
+            let _ = notifier.send(());
+        }
     }
 
     fn schedule_free_mem(&self, mem: usize) {
@@ -2132,6 +2147,7 @@ mod tests {
                 request: converter.convert().unwrap(),
                 region_metadata: Some(metadata),
                 partition_expr_version: None,
+                waited_on_pressure: false,
             },
             receiver,
         )
@@ -2149,6 +2165,7 @@ mod tests {
             SenderWriteRequest {
                 sender: OptionOutputTx::from(sender),
                 request,
+                waited_on_pressure: false,
             },
             receiver,
         )
@@ -2164,12 +2181,43 @@ mod tests {
 
         manager.reserve_mem(50);
         assert!(manager.should_stall());
+        // Consumes the notification the crossing sent, so the assertion below observes only what
+        // the release sends.
+        receiver.mark_unchanged();
+
+        // Releasing memory at or above the limit wakes the workers to retry the writes it
+        // stalled.
         manager.release_mem(10);
         assert!(receiver.has_changed().unwrap());
         receiver.mark_unchanged();
 
         // Freeing a dropped memtable always wakes the workers.
         manager.free_mem(10);
+        assert!(receiver.has_changed().unwrap());
+    }
+
+    #[test]
+    fn test_reserve_mem_wakes_workers_when_usage_crosses_the_limit() {
+        let (sender, mut receiver) = watch::channel(());
+        let manager = WriteBufferManagerImpl::new(100).with_notifier(sender);
+        manager.reserve_mem(60);
+        assert!(!receiver.has_changed().unwrap());
+
+        // Crossing the global limit wakes every worker once, so the workers that hold flushable
+        // memtables but receive no more writes still flush them.
+        manager.reserve_mem(40);
+        assert!(receiver.has_changed().unwrap());
+        receiver.mark_unchanged();
+
+        // Reservations above the limit do not notify again.
+        manager.reserve_mem(10);
+        assert!(!receiver.has_changed().unwrap());
+
+        // Dropping below the limit re-arms the notification.
+        manager.release_mem(60);
+        assert!(receiver.has_changed().unwrap());
+        receiver.mark_unchanged();
+        manager.reserve_mem(60);
         assert!(receiver.has_changed().unwrap());
     }
 

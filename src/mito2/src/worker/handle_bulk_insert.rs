@@ -105,6 +105,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region_id: request.region_id,
             region_metadata: aligned_region_metadata,
             partition_expr_version: request.partition_expr_version,
+            waited_on_pressure: false,
         });
     }
 }

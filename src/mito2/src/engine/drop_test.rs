@@ -663,6 +663,8 @@ async fn test_drop_fails_stalled_writes() {
     assert_eq!(engine.stalling_count(dropped_region_id), 1);
     assert!(!peer_write.is_finished());
 
+    // The queued write only resumes once the pressure is gone.
+    write_buffer_manager.set_should_stall(false);
     flush_region(&engine, peer_region_id, None).await;
     tokio::time::timeout(Duration::from_secs(5), peer_write)
         .await

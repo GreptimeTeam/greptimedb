@@ -36,13 +36,16 @@ use tokio::sync::{Barrier, mpsc, oneshot};
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
-use crate::engine::listener::EventListener;
+use crate::engine::listener::{EventListener, StallListener};
+use crate::error::Error;
 use crate::manifest::action::RegionEdit;
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::test_util::{
+    CreateRequestBuilder, MockWriteBufferManager, TestEnv, build_rows, put_rows, rows_schema,
+};
 use crate::time_provider::mock::MockTimeProvider;
 
 #[tokio::test]
@@ -655,6 +658,80 @@ async fn test_bulk_insert_during_region_editing_is_queued() {
     assert_eq!(Some(3), second_file_sequence);
 }
 
+#[rstest::rstest]
+#[case::pressure_persists(true)]
+#[case::pressure_clears(false)]
+#[tokio::test]
+async fn test_region_edit_rechecks_write_buffer_pressure(#[case] pressure_persists: bool) {
+    let mut env = TestEnv::new().await;
+    let write_buffer_manager = Arc::new(MockWriteBufferManager::default());
+    let stall_listener = Arc::new(StallListener::default());
+    let engine = env
+        .create_engine_with(
+            MitoConfig::default(),
+            Some(write_buffer_manager.clone()),
+            Some(stall_listener.clone()),
+            None,
+        )
+        .await;
+
+    let region_id = RegionId::new(1, 1);
+    let create_request = CreateRequestBuilder::new().build();
+    let column_schemas = rows_schema(&create_request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create_request))
+        .await
+        .unwrap();
+
+    // The write waits on the engine write buffer, not on the edit below.
+    write_buffer_manager.set_should_stall(true);
+    let write_engine = engine.clone();
+    let rows = Rows {
+        schema: column_schemas,
+        rows: build_rows(0, 1),
+    };
+    let request = RegionRequest::Put(RegionPutRequest {
+        skip_wal: false,
+        rows: rows.clone(),
+        hint: None,
+        partition_expr_version: None,
+    });
+    let parked_write =
+        tokio::spawn(async move { write_engine.handle_request(region_id, request).await });
+    tokio::time::timeout(Duration::from_secs(5), stall_listener.wait())
+        .await
+        .expect("the write should stall while the engine is over its write buffer limit");
+
+    // The mock does not notify on a pressure change, so edit completion retries the original write.
+    write_buffer_manager.set_should_stall(pressure_persists);
+    engine
+        .edit_region(region_id, test_region_edit(region_id, FileId::random()))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), parked_write)
+        .await
+        .expect("the parked write should be settled when the edit completes")
+        .unwrap();
+    assert_eq!(0, engine.stalling_count(region_id));
+    if !pressure_persists {
+        assert_eq!(1, result.unwrap().affected_rows);
+        return;
+    }
+
+    let err = result.unwrap_err();
+    assert_eq!(RetryHint::Retryable, err.retry_hint());
+    assert!(
+        matches!(
+            err.into_inner().as_any().downcast_ref::<Error>(),
+            Some(Error::RejectWrite { .. })
+        ),
+        "the parked write should be rejected with RejectWrite"
+    );
+    // The caller's retry goes through once the pressure is gone.
+    write_buffer_manager.set_should_stall(false);
+    put_rows(&engine, region_id, rows).await;
+}
+
 #[tokio::test]
 async fn test_stalled_write_fails_fast_if_region_closed_during_editing() {
     let mut env = TestEnv::new().await;
@@ -1125,7 +1202,8 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
     );
 }
 
-async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
+/// Waits for the worker to start an edit held at the manifest lock.
+pub(crate) async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1180,7 +1258,8 @@ async fn wait_worker_recv_event(rx: &mut mpsc::UnboundedReceiver<usize>) {
         .unwrap();
 }
 
-fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
+/// Builds an edit that adds a single level-zero file.
+pub(crate) fn test_region_edit(region_id: RegionId, file_id: FileId) -> RegionEdit {
     RegionEdit {
         files_to_add: vec![FileMeta {
             region_id,

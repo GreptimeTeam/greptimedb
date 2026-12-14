@@ -41,13 +41,25 @@ use crate::sst::FormatType;
 use crate::wal::Wal;
 use crate::worker::RegionWorkerLoop;
 
+/// Whether write requests may wait in the stalled queue when memory pressure applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StallMode {
+    /// New writes wait in the stalled queue while the engine or their region is over the write
+    /// buffer limit.
+    Stall,
+    /// Admits the requests without waiting. Callers use it when they have just checked that no
+    /// memory pressure applies (retries of the stalled queue), or when the requests must keep
+    /// their order behind region DDL, edit, and staging work.
+    Admit,
+}
+
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// Takes and handles all write requests.
     pub(crate) async fn handle_write_requests(
         &mut self,
         write_requests: &mut Vec<SenderWriteRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
-        allow_stall: bool,
+        stall_mode: StallMode,
     ) {
         if write_requests.is_empty() && bulk_requests.is_empty() {
             return;
@@ -81,16 +93,17 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
 
-        if self.write_buffer_manager.should_stall() && allow_stall {
+        if self.write_buffer_manager.should_stall() && stall_mode == StallMode::Stall {
             let stalled_count = (write_requests.len() + bulk_requests.len()) as i64;
             self.stalling_count.add(stalled_count);
             WRITE_STALL_TOTAL.inc_by(stalled_count as u64);
-            self.stalled_requests.append(write_requests, bulk_requests);
+            self.stalled_requests
+                .append(write_requests, bulk_requests, true);
             self.listener.on_write_stall();
             return;
         }
 
-        if allow_stall {
+        if stall_mode == StallMode::Stall {
             self.stall_region_write_requests(
                 &pressure.stalled_region_ids,
                 write_requests,
@@ -169,30 +182,81 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Handles stalled write requests whose regions no longer need to stall.
     pub(crate) async fn handle_stalled_requests(&mut self) {
+        if self.stalled_requests.is_empty() {
+            return;
+        }
+
         let region_ids = self
             .stalled_requests
             .requests
             .keys()
             .copied()
-            .collect::<HashSet<_>>();
-        let pressure = self.maybe_flush_write_regions(region_ids);
-        for region_id in &pressure.rejected_region_ids {
-            self.reject_region_stalled_requests(region_id);
-        }
-        let ready_region_ids = self
-            .stalled_requests
-            .requests
-            .keys()
-            .filter(|region_id| !pressure.stalled_region_ids.contains(region_id))
-            .copied()
             .collect::<Vec<_>>();
 
-        // These requests have already been stalled. Retry ready regions without stalling the
-        // same requests again. Regions that still exceed their limit remain in the queue until
-        // their own flush releases the pressure.
-        for region_id in ready_region_ids {
-            self.handle_region_stalled_requests(&region_id, false).await;
+        for region_id in region_ids {
+            // The hard limit counts the queued bytes, so check it before anything leaves the
+            // queue, and again before every region: admitting the previous region's writes may
+            // have refilled the engine buffer.
+            if self.should_reject_write() {
+                self.reject_stalled_requests();
+                return;
+            }
+
+            let pressure = self.maybe_flush_write_regions(HashSet::from([region_id]));
+            if pressure.rejected_region_ids.contains(&region_id) {
+                self.reject_region_stalled_requests(&region_id);
+                continue;
+            }
+
+            // A global stall blocks admission, but later regions may still need to reject writes.
+            if pressure.stalled_region_ids.contains(&region_id)
+                || self.write_buffer_manager.should_stall()
+            {
+                continue;
+            }
+
+            self.handle_region_stalled_requests(&region_id, StallMode::Admit)
+                .await;
         }
+    }
+
+    /// Handles the writes that waited for a finished edit, before the next queued edit starts.
+    ///
+    /// Only a write that a write buffer limit parked is at stake: admitting it while that pressure
+    /// still applies would exceed the limit, and returning it to the stalled queue would place it
+    /// behind the next edit. It is therefore rejected with [RejectWrite](crate::error::Error::RejectWrite),
+    /// which the caller retries. Writes that waited only for the edit keep their order and are
+    /// admitted, as are the parked ones once the pressure is gone.
+    pub(crate) async fn handle_edit_stalled_requests(&mut self, region_id: &RegionId) {
+        // Both limits count the queued bytes, so read the pressure before this queue is drained.
+        let pressure_persists = self.write_buffer_pressure_persists(region_id);
+
+        let (mut requests, mut bulk) = self.stalled_requests.remove(region_id);
+        self.stalling_count
+            .sub((requests.len() + bulk.len()) as i64);
+
+        if pressure_persists {
+            let mut rejected_requests = requests
+                .extract_if(.., |req| req.waited_on_pressure)
+                .collect::<Vec<_>>();
+            let mut rejected_bulk = bulk
+                .extract_if(.., |req| req.waited_on_pressure)
+                .collect::<Vec<_>>();
+            reject_write_requests(&mut rejected_requests, &mut rejected_bulk);
+        }
+
+        self.handle_write_requests(&mut requests, &mut bulk, StallMode::Admit)
+            .await;
+    }
+
+    /// Returns whether the engine or `region_id` is still over a write buffer limit.
+    fn write_buffer_pressure_persists(&mut self, region_id: &RegionId) -> bool {
+        if self.should_reject_write() || self.write_buffer_manager.should_stall() {
+            return true;
+        }
+        // Also schedules the region's flush, which is what would release its own pressure.
+        let pressure = self.maybe_flush_write_regions(HashSet::from([*region_id]));
+        !pressure.stalled_region_ids.is_empty() || !pressure.rejected_region_ids.is_empty()
     }
 
     /// Rejects all stalled requests.
@@ -243,20 +307,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Handles a specific region's stalled requests.
     ///
-    /// `allow_stall` should be false for backpressure retry paths to avoid stalling the same
-    /// requests again. It should remain true for non-backpressure retries, such as requests stalled
-    /// by alter, staging, and region editing. Global reject backpressure still applies before the
-    /// stall check.
+    /// The worker removes the region's requests from the stalled queue and admits them, so use
+    /// [StallMode::Stall] only for non-backpressure retries, such as requests stalled by alter,
+    /// staging, and region editing: re-stalling the same requests would count a new stall for
+    /// them. Backpressure retries pass [StallMode::Admit] after checking the pressure.
+    ///
+    /// Global reject backpressure still applies before the stall check.
     pub(crate) async fn handle_region_stalled_requests(
         &mut self,
         region_id: &RegionId,
-        allow_stall: bool,
+        stall_mode: StallMode,
     ) {
         debug!("Handles stalled requests for region {}", region_id);
         let (mut requests, mut bulk) = self.stalled_requests.remove(region_id);
         self.stalling_count
             .sub((requests.len() + bulk.len()) as i64);
-        self.handle_write_requests(&mut requests, &mut bulk, allow_stall)
+        self.handle_write_requests(&mut requests, &mut bulk, stall_mode)
             .await;
     }
 
@@ -282,7 +348,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.handle_write_requests(
             &mut current_region_write_requests,
             &mut current_region_bulk_requests,
-            true,
+            StallMode::Stall,
         )
         .await;
     }
@@ -324,7 +390,7 @@ impl<S> RegionWorkerLoop<S> {
             if self.stalled_requests.has_staging_drain(&region_id) {
                 self.stalling_count.add(1);
                 WRITE_STALL_TOTAL.inc();
-                self.stalled_requests.push(sender_req);
+                self.stalled_requests.push(sender_req, false);
                 self.listener.on_write_stall();
                 continue;
             }
@@ -384,7 +450,7 @@ impl<S> RegionWorkerLoop<S> {
                         );
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
-                        self.stalled_requests.push(sender_req);
+                        self.stalled_requests.push(sender_req, false);
                         if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
@@ -398,7 +464,7 @@ impl<S> RegionWorkerLoop<S> {
                         );
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
-                        self.stalled_requests.push(sender_req);
+                        self.stalled_requests.push(sender_req, false);
                         continue;
                     }
                     state => {
@@ -516,7 +582,7 @@ impl<S> RegionWorkerLoop<S> {
             if self.stalled_requests.has_staging_drain(&region_id) {
                 self.stalling_count.add(1);
                 WRITE_STALL_TOTAL.inc();
-                self.stalled_requests.push_bulk(bulk_req);
+                self.stalled_requests.push_bulk(bulk_req, false);
                 self.listener.on_write_stall();
                 continue;
             }
@@ -566,7 +632,7 @@ impl<S> RegionWorkerLoop<S> {
                         );
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
-                        self.stalled_requests.push_bulk(bulk_req);
+                        self.stalled_requests.push_bulk(bulk_req, false);
                         if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
@@ -693,8 +759,11 @@ impl<S> RegionWorkerLoop<S> {
             .collect::<Vec<_>>();
 
         stalled_count += stalled_write_requests.len() + stalled_bulk_requests.len();
-        self.stalled_requests
-            .append(&mut stalled_write_requests, &mut stalled_bulk_requests);
+        self.stalled_requests.append(
+            &mut stalled_write_requests,
+            &mut stalled_bulk_requests,
+            true,
+        );
 
         if stalled_count > 0 {
             let stalled_count = stalled_count as i64;

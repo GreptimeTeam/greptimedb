@@ -810,6 +810,9 @@ pub(crate) struct SenderWriteRequest {
     /// Result sender.
     pub(crate) sender: OptionOutputTx,
     pub(crate) request: WriteRequest,
+    /// Whether a write buffer limit parked this request in the stalled queue. Requests that wait
+    /// only for a region DDL, edit, or staging keep this `false`.
+    pub(crate) waited_on_pressure: bool,
 }
 
 pub(crate) struct SenderBulkRequest {
@@ -819,6 +822,9 @@ pub(crate) struct SenderBulkRequest {
     pub(crate) request: BulkPart,
     pub(crate) region_metadata: Option<RegionMetadataRef>,
     pub(crate) partition_expr_version: Option<u64>,
+    /// Whether a write buffer limit parked this request in the stalled queue. Requests that wait
+    /// only for a region DDL, edit, or staging keep this `false`.
+    pub(crate) waited_on_pressure: bool,
 }
 
 #[derive(Debug)]
@@ -991,6 +997,7 @@ impl WorkerRequest {
                 WorkerRequest::Write(SenderWriteRequest {
                     sender: sender.into(),
                     request: write_request,
+                    waited_on_pressure: false,
                 })
             }
             RegionRequest::Delete(v) => {
@@ -1006,6 +1013,7 @@ impl WorkerRequest {
                 WorkerRequest::Write(SenderWriteRequest {
                     sender: sender.into(),
                     request: write_request,
+                    waited_on_pressure: false,
                 })
             }
             RegionRequest::Create(v) => WorkerRequest::Ddl(SenderDdlRequest {

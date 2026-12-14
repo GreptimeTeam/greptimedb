@@ -34,6 +34,7 @@ use crate::region::{MitoRegion, MitoRegionRef};
 use crate::request::{BuildIndexRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx};
 use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
+use crate::worker::handle_write::StallMode;
 
 #[derive(Debug, Default)]
 pub(crate) struct RegionWriteBufferPressure {
@@ -623,13 +624,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // A pending close DDL may have removed the region. Reject queued writes as
             // not found, then stop instead of scheduling compaction for a closed region.
             if !self.regions.is_region_exists(region_id) {
-                self.handle_write_requests(&mut write_requests, &mut bulk_writes, false)
+                self.handle_write_requests(&mut write_requests, &mut bulk_writes, StallMode::Admit)
                     .await;
                 self.listener.on_flush_success(region_id);
                 return;
             }
             // Handle pending write requests, we don't stall these requests.
-            self.handle_write_requests(&mut write_requests, &mut bulk_writes, false)
+            self.handle_write_requests(&mut write_requests, &mut bulk_writes, StallMode::Admit)
                 .await;
         }
         // Maybe flush worker again.

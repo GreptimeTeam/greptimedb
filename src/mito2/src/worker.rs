@@ -102,6 +102,7 @@ use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_manifest::RegionEditQueues;
+use crate::worker::handle_write::StallMode;
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -1089,22 +1090,30 @@ impl StalledRequests {
             .unwrap_or_default()
     }
 
-    /// Appends stalled requests.
+    /// Returns true if no write request is waiting.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
+    /// Appends stalled requests. A retry may queue a write again behind an edit, so both
+    /// write paths preserve any earlier wait for memory pressure until edit completion.
     pub(crate) fn append(
         &mut self,
         requests: &mut Vec<SenderWriteRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
+        waited_on_pressure: bool,
     ) {
         for req in requests.drain(..) {
-            self.push(req);
+            self.push(req, waited_on_pressure);
         }
         for req in bulk_requests.drain(..) {
-            self.push_bulk(req);
+            self.push_bulk(req, waited_on_pressure);
         }
     }
 
     /// Pushes a stalled request to the buffer.
-    pub(crate) fn push(&mut self, req: SenderWriteRequest) {
+    pub(crate) fn push(&mut self, mut req: SenderWriteRequest, waited_on_pressure: bool) {
+        req.waited_on_pressure |= waited_on_pressure;
         let (size, requests, _) = self.requests.entry(req.request.region_id).or_default();
         let req_size = req.request.estimated_size();
         *size += req_size;
@@ -1112,7 +1121,8 @@ impl StalledRequests {
         requests.push(req);
     }
 
-    pub(crate) fn push_bulk(&mut self, req: SenderBulkRequest) {
+    pub(crate) fn push_bulk(&mut self, mut req: SenderBulkRequest, waited_on_pressure: bool) {
+        req.waited_on_pressure |= waited_on_pressure;
         let region_id = req.region_id;
         let (size, _, requests) = self.requests.entry(region_id).or_default();
         let req_size = req.request.estimated_size();
@@ -1445,13 +1455,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         // The channel is disconnected.
                         break;
                     } else {
-                        // Also flush this worker if other workers trigger flush as this worker may have
-                        // a large memtable to flush. We may not have chance to flush that memtable if we
-                        // never write to this worker. So only flushing other workers may not release enough
-                        // memory.
-                        self.maybe_flush_worker();
-                        // A flush job is finished, handles stalled requests.
-                        self.handle_stalled_requests().await;
+                        self.handle_flush_notification().await;
                         continue;
                     }
                 }
@@ -1487,10 +1491,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             if self.flush_receiver.has_changed().unwrap_or(false) {
-                // Always checks whether we could process stalled requests to avoid a request
-                // hangs too long.
-                // If the channel is closed, do nothing.
-                self.handle_stalled_requests().await;
+                // A notification the group sent while this batch ran may be the only reason to
+                // flush this worker, so it needs the same handling as one received above. A
+                // closed channel needs none.
+                self.handle_flush_notification().await;
             }
 
             // Try to recv more requests from the channel.
@@ -1678,7 +1682,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Handles all write requests first. So we can alter regions without
         // considering existing write requests.
-        self.handle_write_requests(write_requests, bulk_requests, true)
+        self.handle_write_requests(write_requests, bulk_requests, StallMode::Stall)
             .await;
 
         for ddl in ddl_requests.drain(..) {
@@ -1794,10 +1798,29 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if let Err(e) = self.flush_periodically() {
             error!(e; "Failed to flush regions periodically");
         }
+        // Crossing the write buffer limit wakes the workers only once. A region that could not
+        // flush at that time, for example because another flush held the slot, would otherwise
+        // wait for the next write or the auto flush interval while it holds memory, so retry the
+        // engine here on every periodic check.
+        self.maybe_flush_worker();
         // Retries the reloads that failed, and starts those no notification started.
         for region in self.regions.list_regions() {
             self.maybe_reload_region(region.region_id);
         }
+    }
+
+    /// Rechecks the write buffer pressure after the group reported that memory may be free.
+    ///
+    /// Notifications merge, and a worker only reads the current pressure when it handles one, so
+    /// handling a notification that a previous batch already observed costs a recheck but loses
+    /// nothing.
+    async fn handle_flush_notification(&mut self) {
+        // Also flush this worker if other workers trigger flush as this worker may have a large
+        // memtable to flush. We may not have chance to flush that memtable if we never write to
+        // this worker. So only flushing other workers may not release enough memory.
+        self.maybe_flush_worker();
+        // A flush job is finished, handles stalled requests.
+        self.handle_stalled_requests().await;
     }
 
     /// Handles region background request
@@ -1859,7 +1882,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             BackgroundNotify::EnterStaging(req) => self.handle_enter_staging_result(req).await,
             BackgroundNotify::StagingEnded(drained) => {
                 self.stalled_requests.remove_staging_drain(&region_id);
-                self.handle_region_stalled_requests(&region_id, true).await;
+                self.handle_region_stalled_requests(&region_id, StallMode::Stall)
+                    .await;
                 let _ = drained.send(());
             }
             BackgroundNotify::RegionEdit(req) => self.handle_region_edit_result(req).await,
@@ -2111,13 +2135,14 @@ impl<S> RegionWorkerLoop<S> {
         }
     }
 
-    /// Notifies the whole group that a flush job is finished so other
-    /// workers can handle stalled requests.
-    fn notify_group(&mut self) {
-        // Notifies all receivers.
+    /// Notifies the whole group that a flush job is finished or that memory was released, so
+    /// every worker rechecks the write buffer pressure.
+    ///
+    /// The sender rechecks as well instead of marking the notification seen: its receiver may
+    /// already hold the notification from a flush it has not handled, and consuming it here would
+    /// drop that worker's only reason to flush its own regions.
+    fn notify_group(&self) {
         let _ = self.flush_sender.send(());
-        // Marks the receiver in current worker as seen so the loop won't be waked up immediately.
-        self.flush_receiver.borrow_and_update();
     }
 }
 
