@@ -36,7 +36,7 @@ use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
 use datatypes::json::{self, JsonSettings};
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value as DataValue;
-use mito_codec::row_converter::TsidGenerator;
+pub use mito_codec::tsid::TsidHash;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
@@ -59,9 +59,15 @@ pub struct Exemplar {
 }
 
 impl Exemplar {
+    /// The hash every exemplar row derives its source series id with.
+    ///
+    /// It is fixed rather than taken from the source's data region so that building a row
+    /// never reads the source table, and one label set always maps to one id.
+    pub const TSID_HASH: TsidHash = TsidHash::Xxh3;
+
     /// Computes the metric-engine series identifier from sorted `series_labels`.
     pub fn tsid(&self) -> u64 {
-        TsidGenerator::from_sorted_tags(
+        Self::TSID_HASH.tsid_from_sorted_tags(
             self.series_labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str())),
