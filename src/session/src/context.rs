@@ -368,6 +368,7 @@ impl From<QueryContext> for api::v1::QueryContext {
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
+        extensions.retain(|key, _| !crate::query_options::is_frontend_only_query_option(key));
         if mutable_inner.read_preference != ReadPreference::Leader {
             extensions.insert(
                 READ_PREFERENCE_EXTENSION_KEY.to_string(),
@@ -1453,5 +1454,27 @@ mod test {
         let wire: api::v1::QueryContext = ctx.into();
         let restored = QueryContext::try_from(wire).unwrap();
         assert!(restored.memory_scope().is_none());
+    }
+
+    #[test]
+    fn test_frontend_join_options_stay_off_the_wire() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        let names = [
+            "query.enable_join_scan_bounds",
+            "datafusion.optimizer.join_reordering",
+        ];
+        for name in names {
+            ctx.configuration_parameter()
+                .set_query_option(name, "false")
+                .unwrap();
+        }
+        let snapshot = ctx.query_option_snapshot().unwrap();
+        for name in names {
+            assert_eq!(snapshot.extension(name), Some("false"));
+        }
+        let wire: api::v1::QueryContext = snapshot.into();
+        for name in names {
+            assert!(!wire.extensions.contains_key(name));
+        }
     }
 }
