@@ -862,10 +862,13 @@ print(json.dumps({"output": [{"records": {"rows": [[f"p{i}", i, int(n), 1] for i
         "$FAKE_REGION_ROWS"; exit 0; }
 done
 for arg in "$@"; do
-    # Only the lookup of the loaded table answers its ID; any other lookup answers another table first.
-    [[ "$arg" != *"information_schema.tables WHERE table_schema = 'public' AND table_name = 'agent_observations'"* ]] \
-        || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_TABLE_ID:-1024}]]}}]}"; exit 0; }
-    [[ "$arg" != *information_schema.tables* ]] || { echo '{"output": [{"records": {"rows": [[1], [1024]]}}]}'; exit 0; }
+    # Only the lookup of the loaded table's ID answers it; any other lookup answers another table first.
+    [[ "$arg" != *information_schema.tables* ]] || {
+        [[ "$arg" == *"SELECT table_id FROM"* && "$arg" == *"table_schema = 'public'"* && "$arg" == *"table_name = 'agent_observations'"* ]] \
+            && echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_TABLE_ID:-1024}]]}}]}" \
+            || echo '{"output": [{"records": {"rows": [[1], [1024]]}}]}'
+        exit 0
+    }
     [[ "$arg" != */v1/sql* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_COUNT:-6000}]]}}]}"; exit 0; }
     [[ "$arg" != */metrics ]] || {
         [[ "$FAKE_METRICS_RC" == 0 ]] || exit "$FAKE_METRICS_RC"
@@ -1081,17 +1084,13 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         threading.Thread(target=server.serve_forever, daemon=True).start()
         groups = groups or json.dumps([{"name": "crash", "configs": "D", "mode": "crash", "cycles": 2,
                                         "kill_after": [1, 1], "pin": pin}])
-        old = os.environ.copy()
-        os.environ.update({"OSWAL_SQL_URL": f"http://127.0.0.1:{server.server_port}/v1/sql",
-                           "FAKE_KILL_FLAG": str(flag), "FAKE_FOUND": str(found), "FAKE_BATCH_ROWS": "1000",
-                           "OSWAL_SAMPLE_SECONDS": "0.2", "FAKE_SAMPLE_RC": str(sample_rc)})
+        fixture = {"OSWAL_SQL_URL": f"http://127.0.0.1:{server.server_port}/v1/sql",
+                   "FAKE_KILL_FLAG": str(flag), "FAKE_FOUND": str(found), "FAKE_BATCH_ROWS": "1000",
+                   "OSWAL_SAMPLE_SECONDS": "0.2", "FAKE_SAMPLE_RC": str(sample_rc), "FAKE_FULL_METRICS": full_metrics}
         try:
             return self.run_cells(root, load_rc=0, metrics_rc=metrics_rc, groups=groups,
-                                  count=(env or {}).get("FAKE_COUNT", 6000),
-                                  env={"FAKE_FULL_METRICS": full_metrics} | (env or {}))
+                                  count=(env or {}).get("FAKE_COUNT", 6000), env=fixture | (env or {}))
         finally:
-            os.environ.clear()
-            os.environ.update(old)
             server.shutdown()
             server.server_close()
 
@@ -1308,8 +1307,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
     def test_a_scrape_whose_copy_fails_fails_the_restart_cell_before_the_kill(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # grep cannot write the filtered copy of a scrape.
-            grep = '#!/usr/bin/env bash\n[[ "$*" != *metrics.all* ]] || exit 2\nexec /usr/bin/grep "$@"\n'
+            # grep cannot write the filtered copy of the first scrape; a second one would succeed.
+            grep = ('#!/usr/bin/env bash\n[[ "$*" != *metrics.all* || -e "$FAKE_LOG.grep" ]] || '
+                    '{ touch "$FAKE_LOG.grep"; exit 2; }\nexec /usr/bin/grep "$@"\n')
             cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", bins={"grep": grep})
             self.assertNotEqual(cells.returncode, 0)
             cell = root / "results" / "cells" / "1-8-D"
@@ -1317,6 +1317,10 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertEqual((recorded["exit_code"], recorded["metrics_scraped"]), (4, False))
             self.assertFalse((cell / "metrics.prom").exists())
             self.assertNotIn("docker kill", log)
+            # The server is scraped once, then stopped and its log kept.
+            self.assertEqual(log.count("http://127.0.0.1:4000/metrics"), 1)
+            self.assertIn("docker stop -t 120 fakecid", log)
+            self.assertTrue((cell / "server.log").exists())
 
     def test_a_scrape_whose_copy_cannot_be_opened_fails_the_restart_cell_before_the_kill(self):
         with tempfile.TemporaryDirectory() as directory:

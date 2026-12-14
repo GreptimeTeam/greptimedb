@@ -169,7 +169,7 @@ stop_server() {
 restart() {
     local table count started deadline table_id replayed
     table=$(jq -er .table "$dir/greptimedb-1/load-result.json")
-    scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }
+    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server; exit 4; }
     # A flush before the kill leaves the restart less, or nothing, to replay. A server that never
     # requested one has no flush counter series.
     awk '/^greptime_mito_flush_requests_total/ {n += $NF} END {exit n > 0}' "$dir/metrics.prom" \
