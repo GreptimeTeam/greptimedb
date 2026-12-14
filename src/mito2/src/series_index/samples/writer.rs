@@ -408,6 +408,7 @@ impl SamplesWriter {
         };
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.file_id,
+            flush_series_index: Default::default(),
             parts,
             keys: Bytes::from(keys.into_boxed_slice()),
             blocks,

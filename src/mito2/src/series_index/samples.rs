@@ -30,7 +30,7 @@ pub(crate) mod writer;
 
 use bytes::Bytes;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -41,6 +41,7 @@ use store_api::storage::FileId;
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
+use crate::sst::file::FileMeta;
 use crate::sst::file::NarthexSamplePartMeta;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
@@ -309,6 +310,8 @@ impl From<&MemorySamplePart> for NarthexSamplePartMeta {
 #[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
+    /// Series file and sidecar published together on a retry of this encoded part.
+    flush_series_index: Mutex<Option<FileMeta>>,
     parts: Vec<MemorySamplePart>,
     /// Decoded keys addressed by the resident block descriptors.
     keys: Bytes,
