@@ -44,7 +44,7 @@ use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME};
 use store_api::storage::{RegionId, TableId};
 use table::TableRef;
-use table::metadata::{TableInfo, TableType};
+use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
@@ -569,26 +569,18 @@ impl DistExtensionPlanner {
             .map(|region| RegionId::new(table_info.table_id(), region.region_number()))
             .collect::<Vec<_>>();
 
-        // A selected region is trivially disjoint. For several regions the proof must
-        // use the captured scan and the physical route's table metadata, not a logical
-        // metric table's possibly incomplete partition columns.
-        let series_disjoint = if regions.len() <= 1 {
-            true
-        } else if captured_table.is_none() {
+        // For several regions the proof must use the captured scan.
+        let series_disjoint = if captured_table.is_none() && regions.len() > 1 {
             false
         } else {
-            let physical_info = if physical_table_id == table_info.table_id() {
-                Some(table_info.clone())
-            } else {
-                self.catalog_manager
-                    .table_info_by_id(physical_table_id)
-                    .await
-                    .ok()
-                    .flatten()
-            };
-            physical_info.is_some_and(|info| {
-                physical_regions_disjoint(&info, &physical_table_route.region_routes, &regions)
-            })
+            regions_series_disjoint(
+                &self.catalog_manager,
+                &table_info,
+                physical_table_id,
+                &physical_table_route.region_routes,
+                &regions,
+            )
+            .await
         };
         Ok((regions, series_disjoint))
     }
@@ -782,6 +774,59 @@ fn simplify_metric_partition_expr(
         }
         _ => None,
     }
+}
+
+/// Proves that no series of `table_info` spans two of its regions, over the routes of all its
+/// regions. Physical planning checks only the selected regions, a subset, so a proof here holds
+/// there unless the table is repartitioned in between.
+pub(crate) async fn table_series_disjoint(
+    catalog_manager: &CatalogManagerRef,
+    partition_rule_manager: &PartitionRuleManagerRef,
+    table_info: &TableInfoRef,
+) -> bool {
+    let Ok((physical_table_id, route)) = partition_rule_manager
+        .find_physical_table_route_with_id(table_info.table_id())
+        .await
+    else {
+        return false;
+    };
+    let regions = route
+        .region_routes
+        .iter()
+        .map(|route| RegionId::new(table_info.table_id(), route.region.id.region_number()))
+        .collect::<Vec<_>>();
+    regions_series_disjoint(
+        catalog_manager,
+        table_info,
+        physical_table_id,
+        &route.region_routes,
+        &regions,
+    )
+    .await
+}
+
+/// A single region is trivially disjoint. For several regions the proof uses the physical
+/// table's metadata, not a logical metric table's possibly incomplete partition columns.
+async fn regions_series_disjoint(
+    catalog_manager: &CatalogManagerRef,
+    table_info: &TableInfoRef,
+    physical_table_id: TableId,
+    routes: &[common_meta::rpc::router::RegionRoute],
+    regions: &[RegionId],
+) -> bool {
+    if regions.len() <= 1 {
+        return true;
+    }
+    let physical_info = if physical_table_id == table_info.table_id() {
+        Some(table_info.clone())
+    } else {
+        catalog_manager
+            .table_info_by_id(physical_table_id)
+            .await
+            .ok()
+            .flatten()
+    };
+    physical_info.is_some_and(|info| physical_regions_disjoint(&info, routes, regions))
 }
 
 /// Prove that every physical routing column belongs to the complete raw primary key.

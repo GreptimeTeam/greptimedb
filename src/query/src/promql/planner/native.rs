@@ -549,6 +549,26 @@ impl PromPlanner {
         )))
     }
 
+    /// Whether the routes of every region of the table `scan` reads keep each series in one region.
+    async fn routes_keep_series_in_one_region(
+        &self,
+        scan: &LogicalPlan,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<bool> {
+        let (LogicalPlan::TableScan(scan), Some(partition_rule_manager)) =
+            (scan, query_engine_state.partition_rule_manager())
+        else {
+            return Ok(false);
+        };
+        let table = self.table_from_source(&scan.source)?;
+        Ok(crate::dist_plan::table_series_disjoint(
+            query_engine_state.catalog_manager(),
+            partition_rule_manager,
+            &table.table_info(),
+        )
+        .await)
+    }
+
     /// The unit of the time index `scan` reads.
     fn scan_time_unit(&self, scan: &datafusion::logical_expr::TableScan) -> Result<ArrowTimeUnit> {
         let table = self.table_from_source(&scan.source)?;
@@ -1840,10 +1860,14 @@ impl PromPlanner {
         let canonical_merge = contains_canonical_merge(root);
         // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
         // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
-        // samples, and the `Final` merges the states above them. A table whose series can span
-        // regions still reads through a source below (`split_series`), which keeps the `Partial`
-        // above the regions. Histogram inputs stay above too: the infos a `Partial` records on
-        // skipped histogram samples go to the collector of the process that runs it.
+        // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
+        // series split across regions, so the routes must prove each series lives in one region;
+        // the table metadata is not enough, since a logical metric table can miss physical
+        // partition columns. Without the proof the scan reads through a source, which physical
+        // planning marks interleaved when the selected regions may split a series, and the
+        // `Partial` stays above the regions. Histogram inputs stay above too: the infos a
+        // `Partial` records on skipped histogram samples go to the collector of the process that
+        // runs it.
         let partial_on_regions = spans_regions
             && !cross_table
             && selectors.len() == 1
@@ -1854,7 +1878,10 @@ impl PromPlanner {
                 .iter()
                 .any(|(scan, ..)| is_sourced_plan(scan) || is_empty_discovered_input(scan))
             && native_tree_supported(&tree)
-            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
+            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)))
+            && self
+                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
+                .await?;
         let per_source_inputs = cross_table
             || (spans_regions && !partial_on_regions)
             || (any_partitioned && canonical_merge)
