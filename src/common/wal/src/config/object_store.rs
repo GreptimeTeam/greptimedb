@@ -140,29 +140,33 @@ impl ObjectStoreWalConfig {
     /// and the unpersisted backlog. The prefix is validated by
     /// [`validate_prefix`](Self::validate_prefix).
     pub fn validate(&self) -> Result<(), InvalidSetting> {
-        let invalid = |field, value, reason: &str| {
-            Err(InvalidSetting {
-                field,
-                value,
-                reason: reason.to_string(),
-            })
-        };
         if self.flush_interval < MIN_FLUSH_INTERVAL {
-            let value = format!("{:?}", self.flush_interval);
-            let reason = format!("must be at least {MIN_FLUSH_INTERVAL:?}");
-            return invalid("flush_interval", value, &reason);
+            return Err(InvalidSetting {
+                field: "flush_interval",
+                value: format!("{:?}", self.flush_interval),
+                reason: format!("must be at least {MIN_FLUSH_INTERVAL:?}"),
+            });
         }
         if self.max_batch_bytes.as_bytes() == 0 {
-            let value = self.max_batch_bytes.to_string();
-            return invalid("max_batch_bytes", value, "must be greater than 0");
+            return Err(InvalidSetting {
+                field: "max_batch_bytes",
+                value: self.max_batch_bytes.to_string(),
+                reason: "must be greater than 0".to_string(),
+            });
         }
         if self.max_unpersisted_bytes.as_bytes() == 0 {
-            let value = self.max_unpersisted_bytes.to_string();
-            return invalid("max_unpersisted_bytes", value, "must be greater than 0");
+            return Err(InvalidSetting {
+                field: "max_unpersisted_bytes",
+                value: self.max_unpersisted_bytes.to_string(),
+                reason: "must be greater than 0".to_string(),
+            });
         }
         if self.max_unpersisted_age.is_zero() {
-            let value = format!("{:?}", self.max_unpersisted_age);
-            return invalid("max_unpersisted_age", value, "must be greater than 0");
+            return Err(InvalidSetting {
+                field: "max_unpersisted_age",
+                value: format!("{:?}", self.max_unpersisted_age),
+                reason: "must be greater than 0".to_string(),
+            });
         }
         Ok(())
     }
