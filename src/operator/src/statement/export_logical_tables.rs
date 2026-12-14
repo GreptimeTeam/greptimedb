@@ -62,6 +62,7 @@ use crate::error::{self, InvalidLogicalTableExportSnafu, LogicalTableExportResou
 use crate::statement::StatementExecutor;
 use crate::statement::database_copy::DatabaseExportFile;
 use crate::statement::export_logical_tables::writers::{ExportWriteBudget, Payload, TableWriters};
+use crate::statement::export_timing::{ExportJobStats, ExportJobTimer};
 
 /// Export preprocessing and per-file limits. Query memory and spill remain
 /// governed by the query engine.
@@ -338,6 +339,7 @@ impl StatementExecutor {
             None,
         )
         .await
+        .map(|(summary, _)| summary)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -352,7 +354,8 @@ impl StatementExecutor {
         query_ctx: QueryContextRef,
         budget: Arc<ExportWriteBudget>,
         packed: Option<PackedWriterRef>,
-    ) -> Result<LogicalTableExportSummary> {
+    ) -> Result<(LogicalTableExportSummary, ExportJobStats)> {
+        let timer = ExportJobTimer::start();
         limits.validate()?;
         let (destination, stream) = tokio::select! {
             biased;
@@ -360,17 +363,25 @@ impl StatementExecutor {
             result = async {
                 unit.validate_table_routes(self.table_metadata_manager.table_route_manager()).await?;
                 let destination = LogicalExportDestination::new(directory, connection, &self.local_file_access, &self.remote_storage_access, packed).await?;
-                let output = self.query_engine.execute(unit.build_plan(time_range)?, query_ctx)
+                let output = timer.scan(self.query_engine.execute(unit.build_plan(time_range)?, query_ctx))
                     .await.context(error::ExecLogicalPlanSnafu)?;
                 let stream = match output.data {
                     OutputData::Stream(stream) => stream,
                     OutputData::RecordBatches(batches) => batches.as_stream(),
                     _ => return error::UnexpectedSnafu { violated: "expected physical query rows" }.fail(),
                 };
-                Ok((destination, stream))
+                Ok((destination, timer.wrap(stream)))
             } => result?,
         };
-        export_stream_managed(unit, stream, destination, limits, cancellation, budget).await
+        let summary =
+            export_stream_managed(unit, stream, destination, limits, cancellation, budget).await?;
+        let name = format!(
+            "{} ({} logical tables)",
+            unit.physical_table.table_info().name,
+            unit.logical_tables.len()
+        );
+        let stats = timer.finish(name, summary.rows);
+        Ok((summary, stats))
     }
 }
 
