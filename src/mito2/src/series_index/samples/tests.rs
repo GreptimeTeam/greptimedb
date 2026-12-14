@@ -310,7 +310,9 @@ async fn upload_memory_part(
     part: &super::bulk::NarthexBulkPart,
 ) -> FileHandle {
     let prefix = location::narthex_samples_dir(REGION_DIR, part.file_id());
-    part.upload(store, &prefix, region_id, None).await.unwrap();
+    part.upload(store, &prefix, region_id, None, false)
+        .await
+        .unwrap();
     samples_handle(
         RegionFileId::new(region_id, part.file_id()),
         part.parts()
@@ -2345,7 +2347,7 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
                 writer.push_memory(&batch)?;
                 let part = writer.finish_memory()?;
                 assert_eq!(part.parts().len(), 2);
-                part.upload(&target, &prefix_for_write, region_id, None)
+                part.upload(&target, &prefix_for_write, region_id, None, false)
                     .await
             } else {
                 let mut writer = format.writer(metadata, target, &prefix_for_write, file_id)?;

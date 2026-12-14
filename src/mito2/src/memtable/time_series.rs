@@ -16,7 +16,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, Bound, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::iter;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -226,6 +226,7 @@ pub struct TimeSeriesMemtable {
     merge_mode: MergeMode,
     /// Total written rows in memtable. This also includes deleted and duplicated rows.
     num_rows: AtomicUsize,
+    possibly_flushed: AtomicBool,
 }
 
 impl TimeSeriesMemtable {
@@ -251,6 +252,7 @@ impl TimeSeriesMemtable {
             dedup,
             merge_mode,
             num_rows: Default::default(),
+            possibly_flushed: AtomicBool::new(false),
         }
     }
 
@@ -309,6 +311,14 @@ impl Debug for TimeSeriesMemtable {
 impl Memtable for TimeSeriesMemtable {
     fn id(&self) -> MemtableId {
         self.id
+    }
+
+    fn mark_possibly_flushed(&self) {
+        self.possibly_flushed.store(true, Ordering::Relaxed);
+    }
+
+    fn is_possibly_flushed(&self) -> bool {
+        self.possibly_flushed.load(Ordering::Relaxed)
     }
 
     fn write(&self, kvs: &KeyValues) -> Result<()> {

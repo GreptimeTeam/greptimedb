@@ -64,6 +64,7 @@ impl NarthexBulkPart {
         prefix: &str,
         region_id: RegionId,
         cache: Option<&WriteCache>,
+        preserve_existing: bool,
     ) -> Result<()> {
         for (index, sample_part) in self.parts().iter().enumerate() {
             let bytes = &sample_part.bytes;
@@ -91,7 +92,9 @@ impl NarthexBulkPart {
                     )
                     .await?;
             } else if let Err(error) = write_object(store, &path, bytes.clone()).await {
-                if let Err(err) = store.delete_with(prefix).recursive(true).await {
+                if !preserve_existing
+                    && let Err(err) = store.delete_with(prefix).recursive(true).await
+                {
                     common_telemetry::warn!(err; "Cleaning failed Narthex upload {prefix}");
                 }
                 return Err(error).context(OpenDalSnafu);
