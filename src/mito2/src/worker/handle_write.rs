@@ -710,7 +710,6 @@ impl<S> RegionWorkerLoop<S> {
     }
 }
 
-/// What submitting the WAL entries of a write batch returned.
 enum Submitted {
     /// The log store refused the batch at submission. All contexts are
     /// consumed and their waiters are notified with the error.
