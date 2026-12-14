@@ -9549,8 +9549,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     )
     .await;
     assert_eq!(StatusCode::OK, status, "{body}");
-    let mut discovered = series_of(&body);
-    discovered.sort();
+    let discovered = series_of(&body);
     let mut expected = all_series.clone();
     expected.push(vec![
         ("__name__".to_string(), "nx_builder".to_string()),
@@ -9607,8 +9606,9 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
     }
 
-    // A request that states nothing, or states `false`, keeps the route the
-    // engine default names and answers from the same rows.
+    // An absent parameter leaves the engine or hint default in place; an
+    // explicit `false` overrides a hint of `true`. Both answer from the same
+    // rows here, which does not assert they take the same route.
     for path in [
         "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000",
         "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000&experimental_narthex=false",

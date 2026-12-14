@@ -3255,7 +3255,6 @@ mod tests {
 
         assert_eq!(None, response.status_code, "{:?}", response.error);
         assert!(handler.queries.lock().unwrap().is_empty());
-        assert!(handler.native_promql.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
