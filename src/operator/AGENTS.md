@@ -78,5 +78,7 @@ them when combining submissions so callers can distinguish admission from succes
 ### Write queue tests
 
 - Keep module-local tests alongside their implementations in `ledger.rs`,
-  `state.rs`, `settlement.rs`, `record.rs`, and `write_request.rs`.
+  `state.rs`, `settlement.rs`, `record.rs`, and `write_request.rs`; the
+  `write_request/attribution.rs` tests cover row ownership, filtering and
+  progress recording for `WriteAttribution`.
 - Keep tests close to the ownership layer they exercise.
