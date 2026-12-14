@@ -19715,3 +19715,117 @@ async fn count_values_with_an_empty_destination_is_rejected_on_both_routes() {
         assert_eq!(reason, decline_reason(&native), "`{query}`: {native}");
     }
 }
+
+/// The engine state a frontend plans with when it owns the regions: the dist planner is what makes
+/// a selector read through one source per region and puts a merge scan between them.
+fn build_dist_query_engine_state() -> QueryEngineState {
+    QueryEngineState::new(
+        new_memory_catalog_manager().unwrap(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Plugins::default(),
+        QueryOptions::default(),
+    )
+}
+
+/// The plan of `query` over `provider` after the real analyzer ran, which is where the merge scan
+/// boundaries are decided.
+async fn analyzed_dist_plan(query: &str, provider: DfTableSourceProvider) -> LogicalPlan {
+    let state = build_dist_query_engine_state();
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(query),
+        &state,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    state.optimize_logical_plan(plan).unwrap()
+}
+
+/// Whether `plan` publishes frames that carry each series' own labels, the one form of evaluated
+/// input a fused node reads above the merges.
+fn publishes_explicit_frames(plan: &LogicalPlan) -> bool {
+    SeriesFrameDeclaration::parse(plan.schema().as_arrow()).is_ok_and(|declaration| {
+        declaration.labels() == datatypes::series::frame::FrameLabelMode::Explicit
+    })
+}
+
+/// The compiled trees of the fused nodes whose inputs it cannot read, in plan order.
+///
+/// A node reads the scan it is bound to - which only exists where that scan is read - or the frames
+/// its inputs publish. Anything else is a node no physical plan can build.
+fn fused_nodes_with_an_unreadable_input(plan: &LogicalPlan) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        if let LogicalPlan::Extension(Extension { node }) = plan {
+            if let Some(merge) = node
+                .as_any()
+                .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+            {
+                // A merge scan hides the plan its regions run.
+                pending.push(merge.input());
+            }
+            if let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+                && fused.children().iter().any(|child| {
+                    !matches!(child, LogicalPlan::TableScan(_)) && !publishes_explicit_frames(child)
+                })
+            {
+                found.push(fused.tree().to_string());
+            }
+        }
+        pending.extend(plan.inputs());
+    }
+    found
+}
+
+/// A fused node the analyzer keeps above the merge reads the frames its inputs publish, so the
+/// merge below it has to carry a raw series source; a node bound to its own region scan reads that
+/// scan, and there is none above the merge.
+///
+/// A scalar broadcast drops the metadata labels, so the canonical pass collects the vector it
+/// broadcasts over, and the subtree that reads across series is cut under that collection. Bound to
+/// its own scan, that cut is one the analyzer refuses to place in the region - it reads across
+/// series, while a region holds only its own - so the merge scan becomes its input, and its rows are
+/// the table's columns rather than series frames: no physical plan can read them, and the statement
+/// fails instead of answering every region's share as the whole answer.
+#[tokio::test]
+async fn distributed_cross_series_segments_read_the_frames_above_the_merge() {
+    for (query, metadata_labels) in [
+        ("scalar(some_metric) * vector(2)", false),
+        ("vector(2) * scalar(some_metric)", false),
+        ("scalar(some_metric) + vector(2)", false),
+        // A name-dropping window over a table whose tag is a metadata label collects, which is what
+        // makes the multiplication above it read across series.
+        ("rate(some_metric[25m]) * 25 * 60", true),
+        ("rate(some_metric[25m]) * 25 + 0", true),
+    ] {
+        let provider = if metadata_labels {
+            let specs = vec![(
+                (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
+                2,
+                1,
+            )];
+            let tags = vec![vec!["job".to_string(), "__type__".to_string()]];
+            build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+        } else {
+            build_native_fused_table_provider().await
+        };
+        let plan = analyzed_dist_plan(query, provider).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` is still planned natively: {plan}"
+        );
+        let unreadable = fused_nodes_with_an_unreadable_input(&plan);
+        assert!(
+            unreadable.is_empty(),
+            "`{query}`: a fused node was left with an input it cannot read: {unreadable:#?}\n{plan}"
+        );
+    }
+}
