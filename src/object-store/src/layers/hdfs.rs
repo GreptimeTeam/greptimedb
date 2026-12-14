@@ -248,7 +248,7 @@ impl Service for HdfsCompatibilityService {
         to: &str,
         args: OpCopy,
     ) -> Result<Self::Copier> {
-        args.check(&Capability::new().with_copy(true))?;
+        args.check(&self.capability())?;
 
         let inner = Arc::clone(&self.inner);
         let context = ctx.clone();
@@ -509,6 +509,23 @@ mod tests {
                 .to_bytes()
                 .as_ref()
         );
+    }
+
+    #[tokio::test]
+    async fn test_conditional_copy_preserves_target() {
+        let (_directory, store) = test_store();
+        store.write("source", "new").await.unwrap();
+        store.write("target", "old").await.unwrap();
+        for result in [
+            store
+                .copy_with("source", "target")
+                .if_not_exists(true)
+                .await,
+            store.copy_with("source", "target").if_match("etag").await,
+        ] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
+        }
+        assert_eq!(store.read("target").await.unwrap().to_bytes(), "old");
     }
 
     /// A writer that starts failing once more than `fail_after` bytes have been
