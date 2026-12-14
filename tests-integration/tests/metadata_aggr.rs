@@ -407,13 +407,14 @@ async fn test_metadata_min_max_ts_distributed_empty_exact_and_split(#[case] enab
         (cnt, min_ts, max_ts)
     }
 
-    // 1. Empty distributed table: `(0, NULL, NULL)`.
+    // 1. Empty distributed table: `(0, NULL, NULL)`. Empty region read sets
+    // publish `Exact(0)` regardless of `experimental_metadata_aggr`, folding
+    // both enabled and disabled plans to `PlaceholderRowExec`.
     let all_sql = "SELECT count(*), min(ts), max(ts) FROM ts_extrema";
     assert_eq!(query_triple(frontend, all_sql).await, (0, None, None));
     let empty_plan = explain_count(frontend, all_sql).await;
-    assert_eq!(
-        empty_plan.contains("SeqScan:"),
-        !enabled,
+    assert!(
+        !empty_plan.contains("SeqScan:") && empty_plan.contains("PlaceholderRowExec"),
         "unexpected empty plan:\n{empty_plan}"
     );
 
