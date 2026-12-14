@@ -6467,14 +6467,12 @@ async fn test_exemplar_cross_schema_exact_identity() {
         .query_exemplars(query, QueryContext::arc())
         .await
         .unwrap();
-    assert_eq!(response.len(), 2);
-    assert_ne!(
-        response[0].series_labels["__table_id"],
-        response[1].series_labels["__table_id"]
-    );
+    // Both physical series share the same public label set, so they merge into one
+    // reported series; identical observations across them are deduplicated.
+    assert_eq!(response.len(), 1);
     assert_eq!(
-        response[0].series_labels["__tsid"],
-        response[1].series_labels["__tsid"]
+        response[0].series_labels,
+        BTreeMap::from([("__name__".to_string(), "identity".to_string())])
     );
     let encoded = serde_json::to_string(&response).unwrap();
     for series in &response {
