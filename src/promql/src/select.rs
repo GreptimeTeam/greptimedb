@@ -481,6 +481,7 @@ pub fn sort_instant(
             go_sort::sort_by(&mut keyed, |(a, _), (b, _)| {
                 b.is_nan() || if descending { b < a } else { b > a }
             });
+            order_equal_runs(&mut keyed);
             Ok(keyed.into_iter().map(|(_, item)| item).collect())
         }
         SortOrder::ByLabel(labels) | SortOrder::ByLabelDesc(labels) => {
@@ -504,6 +505,49 @@ pub fn sort_instant(
                 }
             });
             Ok(series)
+        }
+    }
+}
+
+/// Orders each run of equal values by the full label set. Prometheus leaves a tie to the storage
+/// order; the label order keeps the result from changing with the order its series arrived in.
+/// A NaN never equals another NaN and a zero carries a sign, so those runs are not one value told
+/// twice and keep the order the value sort gave them.
+fn order_equal_runs(keyed: &mut [(f64, Series)]) {
+    let mut start = 0;
+    while start < keyed.len() {
+        let value = keyed[start].0;
+        let mut end = start + 1;
+        while end < keyed.len() && keyed[end].0 == value {
+            end += 1;
+        }
+        if end - start > 1 && value != 0.0 && !value.is_nan() {
+            order_run_by_labels(&mut keyed[start..end]);
+        }
+        start = end;
+    }
+}
+
+/// Reorders a run of equal values by `labels.Compare`, building one label list per member rather
+/// than one per comparison. `dest_of` holds where each member moves; the swaps leave every member
+/// at its destination after one pass over the run.
+fn order_run_by_labels(run: &mut [(f64, Series)]) {
+    let mut ranked = run
+        .iter()
+        .enumerate()
+        .map(|(index, (_, item))| (labels_with_name(&item.metric), index))
+        .collect::<Vec<_>>();
+    // Stable, so members with the same label set keep their order in the input.
+    ranked.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut dest_of = vec![0; run.len()];
+    for (dest, (_, source)) in ranked.iter().enumerate() {
+        dest_of[*source] = dest;
+    }
+    for index in 0..run.len() {
+        while dest_of[index] != index {
+            let dest = dest_of[index];
+            run.swap(index, dest);
+            dest_of.swap(index, dest);
         }
     }
 }

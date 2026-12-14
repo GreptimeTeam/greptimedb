@@ -854,6 +854,141 @@ fn sort_by_label_accepts_inconsistent_natural_order() {
     }
 }
 
+/// Prometheus leaves a value tie to the order the samples came out of storage. Here a run of equal
+/// values follows the label sets, so reversing the input keeps the same output for both sorts.
+#[test]
+fn sort_orders_equal_values_by_labels_whatever_the_input_order() {
+    let labels: Vec<String> = (0..16).map(|index| format!("host=h{index:02}")).collect();
+    let reversed: Vec<String> = labels.iter().rev().cloned().collect();
+    let forward_values: Vec<(&str, Option<f64>)> = labels
+        .iter()
+        .map(|label| (label.as_str(), Some(7.0)))
+        .collect();
+    let backward_values: Vec<(&str, Option<f64>)> = reversed
+        .iter()
+        .map(|label| (label.as_str(), Some(7.0)))
+        .collect();
+
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let (schema, series) = instant(&forward_values);
+        calls::take_label_lists();
+        let forward = sort_instant(&order, &schema, series).unwrap();
+        let lists = calls::take_label_lists();
+        let (schema, series) = instant(&backward_values);
+        let backward = sort_instant(&order, &schema, series).unwrap();
+
+        assert_eq!(rendered(&forward), labels, "{order:?}");
+        assert_eq!(rendered(&backward), labels, "{order:?}");
+        assert_eq!(
+            lists,
+            labels.len(),
+            "{order:?} built a label list per comparison, not one per tied series"
+        );
+    }
+}
+
+/// Only the ties move: the distinct values keep their ranks, and each run of equal values comes out
+/// in label order rather than in the order its members arrived in.
+#[test]
+fn sort_breaks_only_the_ties_between_equal_values() {
+    let (schema, series) = instant(&[
+        ("host=d", Some(2.0)),
+        ("host=b", Some(3.0)),
+        ("host=c", Some(2.0)),
+        ("host=a", Some(3.0)),
+        ("host=f", Some(1.0)),
+    ]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
+    assert_eq!(
+        rendered(&ascending),
+        ["host=f", "host=c", "host=d", "host=a", "host=b"]
+    );
+    let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&descending),
+        ["host=a", "host=b", "host=c", "host=d", "host=f"]
+    );
+}
+
+/// A tie is decided by the whole label set `labels.Compare` reads, `__name__` included and the
+/// shorter set first, not by whichever label happens to differ.
+#[test]
+fn sort_breaks_ties_by_the_full_label_set() {
+    let (schema, series) = instant(&[
+        ("host=a,job=y", Some(1.0)),
+        ("host=b", Some(1.0)),
+        ("host=a,job=x", Some(1.0)),
+        ("__name__=n,host=a", Some(1.0)),
+        ("__name__=m,host=a", Some(1.0)),
+        ("host=a", Some(1.0)),
+    ]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&ascending),
+        [
+            "__name__=m,host=a",
+            "__name__=n,host=a",
+            "host=a",
+            "host=a,job=x",
+            "host=a,job=y",
+            "host=b",
+        ]
+    );
+}
+
+/// A NaN never equals another NaN and a zero carries a sign, so those runs are not one value told
+/// twice: they keep the order the value sort gives them, and are not read as a label tie. Input
+/// labels descend, so neither run can come out in label order by accident.
+#[test]
+fn sort_keeps_the_order_of_nan_and_zero_runs() {
+    let (schema, series) = instant(&[
+        ("host=b", Some(0.0)),
+        ("host=a", Some(-0.0)),
+        ("host=c", Some(f64::NAN)),
+        ("host=d", Some(f64::NAN)),
+    ]);
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&ascending),
+        ["host=b", "host=a", "host=d", "host=c"]
+    );
+}
+
+/// Building a label list per series is work a result with no tie does not need.
+#[test]
+fn sort_builds_no_label_lists_without_a_tie() {
+    let (schema, series) = instant(&[
+        ("host=c", Some(3.0)),
+        ("host=a", Some(1.0)),
+        ("host=b", Some(2.0)),
+    ]);
+    calls::take_label_lists();
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    let lists = calls::take_label_lists();
+    assert_eq!(rendered(&ascending), ["host=a", "host=b", "host=c"]);
+    assert_eq!(lists, 0, "an untied result built {lists} label lists");
+}
+
+/// A range result has no order to sort: with more than one grid point the series stay in the order
+/// they arrived in, ties included.
+#[test]
+fn sort_leaves_a_multi_step_result_alone() {
+    let schema = schema(3, 1);
+    let series: Vec<Series> = ["b", "a"]
+        .iter()
+        .map(|host| {
+            build(
+                &schema,
+                metric(&format!("host={host}")),
+                &vec![vec![Some(1.0)], vec![Some(1.0)], vec![Some(1.0)]],
+            )
+            .unwrap()
+        })
+        .collect();
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    assert_eq!(rendered(&ascending), ["host=b", "host=a"]);
+}
+
 #[test]
 fn natural_order_follows_natsort() {
     assert!(natural_less("a", "a1"));
