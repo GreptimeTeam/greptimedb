@@ -4924,16 +4924,27 @@ async fn test_compaction_fails_closed_on_missing_input_sst() {
         .expect_err("compaction must fail when a selected input is missing");
     let missing_id = missing.file_id().file_id().to_string();
     let mut chain = Vec::new();
+    let mut missing_object = false;
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
     while let Some(error) = current {
         chain.push(error.to_string());
+        // `source()` of a snafu variant exposes the shared `Arc<Error>` itself.
+        if let Some(error) = error.downcast_ref::<crate::error::Error>() {
+            missing_object |= error.is_object_not_found();
+        } else if let Some(error) = error.downcast_ref::<Arc<crate::error::Error>>() {
+            missing_object |= error.is_object_not_found();
+        }
         current = error.source();
     }
+    // Name the file it could not read. A failure reported for another SST, or a bare
+    // "not found" without the file identity, must not pass this test.
     assert!(
-        chain.iter().any(|message| {
-            message.contains(&missing_id) || message.to_ascii_lowercase().contains("not found")
-        }),
-        "compaction failed for an unrelated reason: {chain:?}"
+        chain.iter().any(|message| message.contains(&missing_id)),
+        "compaction failed without reporting the missing SST {missing_id}: {chain:?}"
+    );
+    assert!(
+        missing_object,
+        "compaction did not fail on a missing object: {chain:?}"
     );
     // Nothing was published: the failed unit keeps every input, including the missing one.
     assert_eq!(before, live_ids());

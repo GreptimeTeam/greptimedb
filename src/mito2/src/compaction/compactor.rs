@@ -664,12 +664,18 @@ impl MergeOutput {
 pub trait Compactor: Send + Sync + 'static {
     /// Merge SST files for a region.
     ///
+    /// A successful result removes every selected input and every expired SST, and adds the
+    /// merged outputs. A merge that filters or deletes all of its rows still removes its inputs,
+    /// so only an expiration-only plan returns no additions at all.
+    ///
     /// Fails the whole plan if any selected input cannot be merged. Independent outputs may
     /// share an input SST, so publishing the outputs that did succeed would remove a file whose
-    /// remaining rows were never rewritten. Expiration-only removals are returned as an empty
-    /// [`MergeOutput`] only when no merge was attempted. A cancelled plan returns the outputs
-    /// that already completed; only the task state, never a caller, decides whether such a
-    /// result may be published.
+    /// remaining rows were never rewritten. Outputs already written by the failing plan are
+    /// unreferenced; the manifest-aware GC reclaims them, this call does not.
+    ///
+    /// A cancelled plan returns the outputs that completed before cancellation, together with
+    /// the expired SSTs. Callers decide from the task state whether such a partial result may be
+    /// published, because the inputs of the skipped outputs are not in `files_to_remove`.
     async fn merge_ssts(
         &self,
         compaction_region: &CompactionRegion,
