@@ -305,21 +305,23 @@ mod tests {
     #[test]
     fn test_utc_session_folds_string_literal() {
         let schema = Arc::new(DFSchema::empty());
-        let mut expr = timestamp_assignment(Expr::Literal(
-            ScalarValue::Utf8(Some("-202168-11-16 18:40:39.918853+0000".to_string())),
-            None,
-        ));
+        let literal = || Some("-202168-11-16 18:40:39.918853+0000".to_string());
+        for value in [
+            ScalarValue::Utf8(literal()),
+            ScalarValue::LargeUtf8(literal()),
+            ScalarValue::Utf8View(literal()),
+        ] {
+            let mut expr = timestamp_assignment(Expr::Literal(value, None));
 
-        let changed = retarget_assignment_cast(&mut expr, &schema, None, &utc()).unwrap();
-
-        assert!(changed);
-        assert_eq!(
-            expr,
-            Expr::Literal(
-                ScalarValue::TimestampMillisecond(Some(-6441945398360082), None),
-                None
-            )
-        );
+            assert!(retarget_assignment_cast(&mut expr, &schema, None, &utc()).unwrap());
+            assert_eq!(
+                expr,
+                Expr::Literal(
+                    ScalarValue::TimestampMillisecond(Some(-6441945398360082), None),
+                    None
+                )
+            );
+        }
     }
 
     /// A UTC session keeps the plain assignment cast for anything it cannot fold.
@@ -347,13 +349,14 @@ mod tests {
         use datatypes::arrow::compute;
 
         let schema = Arc::new(DFSchema::empty());
-        for string in [
-            "2024-01-01",
-            "2024-01-01T00:00:00",
-            "2024-01-01 00:00:00Z",
-            "2024-01-01 00:00:00+08:00",
-            "2024-01-01 00:00:00.123456789",
-            "1970-01-01 00:00:00",
+        for (string, expected_changed) in [
+            ("2024-01-01", false),
+            ("2024-01-01T00:00:00", true),
+            ("2024-01-01 00:00:00Z", true),
+            ("2024-01-01 00:00:00+08:00", true),
+            ("2024-01-01 00:00:00.123456789", true),
+            ("1969-12-31 23:59:59.5Z", true),
+            ("1970-01-01 00:00:00", true),
         ] {
             for unit in [
                 TimeUnit::Second,
@@ -375,6 +378,7 @@ mod tests {
                 let original = expr.clone();
                 let changed = retarget_assignment_cast(&mut expr, &schema, None, &utc()).unwrap();
 
+                assert_eq!(changed, expected_changed, "{string} as {unit:?}");
                 if changed {
                     assert_eq!(
                         expr,
@@ -386,6 +390,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_utc_fold_leap_second_matches_direct_insert() {
+        let schema = Arc::new(DFSchema::empty());
+        let source = Expr::Literal(
+            ScalarValue::Utf8(Some("2016-12-31T23:59:60Z".to_string())),
+            None,
+        );
+        let mut expr = Expr::Cast(Cast::new(
+            Box::new(source),
+            DataType::Timestamp(TimeUnit::Second, None),
+        ));
+
+        assert!(retarget_assignment_cast(&mut expr, &schema, None, &utc()).unwrap());
+        assert_eq!(
+            expr,
+            Expr::Literal(ScalarValue::TimestampSecond(Some(1483228800), None), None)
+        );
     }
 
     /// A prepared `INSERT ... VALUES (?)` arrives here as a cast over an untyped

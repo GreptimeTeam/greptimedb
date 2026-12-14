@@ -1566,6 +1566,8 @@ pub async fn test_postgres_timezone(store_type: StorageType) {
 /// Epoch millis a direct insert stores for the #3500 literal
 /// `'-202168-11-16 18:40:39.918853+0000'`.
 const PREPARED_INSERT_TS_MILLIS: i64 = -6441945398360082;
+// Cannot round-trip through Float64, which would change the stored key.
+const PREPARED_INSERT_LARGE_INT: i64 = (1 << 53) + 1;
 
 pub async fn test_postgres_prepare_stmt_insert_literal(store_type: StorageType) {
     let (mut guard, fe_pg_server) =
@@ -1602,6 +1604,20 @@ pub async fn test_postgres_prepare_stmt_insert_literal(store_type: StorageType) 
         .await
         .unwrap();
     assert_eq!(client.execute(&mixed, &[&2i64]).await.unwrap(), 1);
+    let expression = client
+        .prepare_typed(
+            "insert into demo values(abs($1), '-202168-11-16 18:40:39.918853+0000')",
+            &[tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .execute(&expression, &[&PREPARED_INSERT_LARGE_INT])
+            .await
+            .unwrap(),
+        1
+    );
 
     let rows = client
         .query("select i, cast(ts as bigint) from demo order by i", &[])
@@ -1617,6 +1633,7 @@ pub async fn test_postgres_prepare_stmt_insert_literal(store_type: StorageType) 
             (0, PREPARED_INSERT_TS_MILLIS),
             (1, PREPARED_INSERT_TS_MILLIS),
             (2, PREPARED_INSERT_TS_MILLIS),
+            (PREPARED_INSERT_LARGE_INT, PREPARED_INSERT_TS_MILLIS),
         ]
     );
 
@@ -2592,6 +2609,13 @@ pub async fn test_mysql_prepare_stmt_insert_literal(store_type: StorageType) {
         .await
         .unwrap();
     assert_eq!(mixed.rows_affected(), 1);
+    let expression =
+        sqlx::query("insert into demo values(abs(?), '-202168-11-16 18:40:39.918853+0000')")
+            .bind(PREPARED_INSERT_LARGE_INT)
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(expression.rows_affected(), 1);
 
     // Year -202168 cannot be encoded as a MySQL DATETIME, so read epoch millis.
     let rows = sqlx::query("select i, cast(ts as bigint) as ts_millis from demo order by i")
@@ -2608,6 +2632,7 @@ pub async fn test_mysql_prepare_stmt_insert_literal(store_type: StorageType) {
             (0, PREPARED_INSERT_TS_MILLIS),
             (1, PREPARED_INSERT_TS_MILLIS),
             (2, PREPARED_INSERT_TS_MILLIS),
+            (PREPARED_INSERT_LARGE_INT, PREPARED_INSERT_TS_MILLIS),
         ]
     );
 
