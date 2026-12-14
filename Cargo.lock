@@ -6200,7 +6200,7 @@ dependencies = [
 [[package]]
 name = "greptime-proto"
 version = "0.1.0"
-source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=5272d03d7a429773576a3f8508f885bf9926e773#5272d03d7a429773576a3f8508f885bf9926e773"
+source = "git+https://github.com/GreptimeTeam/greptime-proto.git?rev=ff96d8d7107da7743658bcf51b641603299c7f23#ff96d8d7107da7743658bcf51b641603299c7f23"
 dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
