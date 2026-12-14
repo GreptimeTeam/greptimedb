@@ -115,8 +115,10 @@ async fn eval_series(instance: &Arc<Instance>, expr: &str, native: bool) -> Vec<
 }
 
 /// Two label sets whose FxHash ids collide stay two series in a Narthex table, because its ids
-/// come from XXH3: the query layer keys series by `__tsid`, and the old hash made it read them as
-/// one. A Narthex table answers PromQL on the native route only, so the query asks for it.
+/// come from XXH3. The ids the table stores are what separates the hashes: the labels share one
+/// `__tsid` in the flat table and hold one each in the Narthex table. The `TQL EVAL` at the end
+/// covers what a client reads back, not which hash stored the ids. A Narthex table answers PromQL
+/// on the native route only, so the query asks for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -151,17 +153,17 @@ async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
         )
         .await,
     );
-    // The ids are the ones a release before Narthex wrote, so the flat table still reads the two
-    // labels as one series.
-    assert_eq!(
-        vec![("host_000480".to_string(), 1.0)],
-        eval_series(
-            instance,
-            "flat_coll{host=~\"host_000480|host_002100\"}",
-            false
-        )
-        .await,
-    );
+
+    let mut narthex_tsids = stored_tsids(instance, "phy_narthex").await;
+    narthex_tsids.sort_unstable();
+    narthex_tsids.dedup();
+    assert_eq!(2, narthex_tsids.len(), "{narthex_tsids:?}");
+
+    // The same two labels collide under FxHash, so the flat table holds them under one id.
+    let mut flat_tsids = stored_tsids(instance, "phy_flat").await;
+    flat_tsids.sort_unstable();
+    flat_tsids.dedup();
+    assert_eq!(1, flat_tsids.len(), "{flat_tsids:?}");
 }
 
 async fn pg_connect(port: u16) -> tokio_postgres::Client {

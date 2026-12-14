@@ -25,25 +25,32 @@ use twox_hash::xxhash3_128::{DEFAULT_SECRET_LENGTH, RawHasher, SecretBuffer};
 use crate::row_converter::TsidGenerator;
 
 /// Default seed of the TSID hash.
+///
+/// Seed `0` leaves XXH3's secret equal to the crate's static default secret, so a generator
+/// borrows those bytes instead of deriving and copying its own.
 pub const DEFAULT_TSID_HASH_SEED: u64 = 0;
+
+// [`xxh3_stream`] relies on the seed above keeping the static default secret that
+// `SecretBuffer::default()` selects.
+const _: () = assert!(DEFAULT_TSID_HASH_SEED == 0);
 
 /// Terminator written after every label name and label value.
 ///
 /// It cannot appear in a UTF-8 encoded value, so the preimage is unambiguous.
 const TAG_TERMINATOR: u8 = 0xff;
 
-/// XXH3-128 over the default secret, with the secret and the stripe buffer held inline.
+/// XXH3-128 over the default secret, with only the stripe buffer held inline.
 ///
 /// [`twox_hash::XxHash3_128`] keeps its secret in a `Box`, so its streaming methods need the
 /// crate's `alloc` feature and allocate whenever a stream starts; [`RawHasher`] is the same
-/// algorithm with those bytes in the struct, so restarting a stream stays allocation free.
-type Xxh3Stream = RawHasher<[u8; DEFAULT_SECRET_LENGTH]>;
+/// algorithm without the allocation. Its secret is a `&'static [u8; _]` because seed
+/// [`DEFAULT_TSID_HASH_SEED`] uses the crate's static default secret unchanged, so a generator
+/// only holds a pointer to it.
+type Xxh3Stream = RawHasher<&'static [u8; DEFAULT_SECRET_LENGTH]>;
 
 /// Creates an empty [`Xxh3Stream`].
 fn xxh3_stream() -> Xxh3Stream {
-    let secret = SecretBuffer::with_seed(DEFAULT_TSID_HASH_SEED, [0; DEFAULT_SECRET_LENGTH])
-        .expect("the buffer is exactly DEFAULT_SECRET_LENGTH bytes");
-    RawHasher::new(secret)
+    RawHasher::new(SecretBuffer::default())
 }
 
 /// Deterministic 64-bit TSID generator for Narthex regions.
@@ -181,8 +188,9 @@ pub enum TsidBuilder {
     Fxhash(TsidGenerator),
     /// XXH3-128 low 64 bits, the algorithm of Narthex.
     ///
-    /// Boxed because the XXH3 stripe and secret buffers make this variant hundreds of
-    /// bytes while the FxHash state is 8 bytes, and one builder serves a whole request.
+    /// Boxed because the XXH3 streaming state, with its stripe buffer and accumulators,
+    /// is hundreds of bytes while the FxHash state is 8 bytes, and one builder serves a
+    /// whole request.
     Xxh3(Box<NarthexTsidGenerator>),
 }
 
