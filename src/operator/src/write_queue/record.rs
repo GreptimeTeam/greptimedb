@@ -527,6 +527,10 @@ pub(crate) struct RecordInit {
     /// the first-round history without sending an RPC.
     pub(crate) retry_budget: Duration,
     /// The retained-charge estimate for this record.
+    ///
+    /// Declared after `request` so that a rejected initializer drops the
+    /// request payload before this estimate's shared guards are released; see
+    /// [`Record::new`].
     pub(crate) charge: RecordCharge,
 }
 
@@ -600,8 +604,10 @@ impl Record {
     /// [`RecordInitError::AttributionRowCountMismatch`] when a tracked insert
     /// or delete attribution does not cover the request's rows, and
     /// [`RecordInitError::DeadlineOverflow`] when `now + retry_budget` is
-    /// not representable. No path creates a record; the consumed inputs,
-    /// including any shared guards, are dropped.
+    /// not representable. No path creates a record; a rejection drops the
+    /// unused inputs, releasing the request payload before the shared guards
+    /// covering it. Every fallible check runs before the initializer is
+    /// destructured so that this drop order holds on every failure path.
     ///
     /// A tracked bulk insert is not row-count checked here: its rows live in
     /// the Arrow IPC payload, which this constructor does not decode. The
@@ -609,6 +615,48 @@ impl Record {
     /// the capture layer builds both from the same row mask, and a mismatch
     /// is rejected when the acknowledgement cannot match the payload rows.
     pub(crate) fn new(init: RecordInit) -> Result<Self, RecordInitError> {
+        // Validate through borrows so a rejection drops the initializer intact.
+        // `RecordInit` declares `request` before `charge`, and struct fields
+        // drop in declaration order, so the request payload is released before
+        // the shared charges covering it. Destructuring first would move both
+        // into locals, which drop in reverse declaration order and would
+        // release the charge while the payload still exists.
+        if !init.first_round_outcome.is_compatible_with(init.retry_hint) {
+            return Err(RecordInitError::InconsistentRetryEvidence);
+        }
+        let target = write_request_target(&init.request).map_err(|error| match error {
+            WriteRequestTargetError::UnsupportedBody => RecordInitError::UnsupportedRequest,
+            WriteRequestTargetError::NotSingleRegion => RecordInitError::NotSingleRegionRequest,
+        })?;
+        if target.region_id != init.region_id {
+            return Err(RecordInitError::RegionMismatch);
+        }
+        // Every tracked row of an insert or delete belongs to the acknowledged
+        // row count, so the attribution must cover exactly the request's rows.
+        // Bulk inserts count rows in their Arrow payload, which
+        // `write_row_count` does not read, and untracked requests have no
+        // owner to acknowledge. A tracked attribution whose own spans overflow
+        // is rejected first: it could not acknowledge any request.
+        if init.attribution.is_tracked() {
+            let actual = init
+                .attribution
+                .try_row_count()
+                .map_err(|_| RecordInitError::AttributionRowCountOverflow)?;
+            if matches!(
+                &init.request.body,
+                Some(Body::Inserts(_) | Body::Deletes(_))
+            ) {
+                let expected = write_row_count(&init.request);
+                if actual != expected {
+                    return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
+                }
+            }
+        }
+        let deadline = Instant::now()
+            .checked_add(init.retry_budget)
+            .ok_or(RecordInitError::DeadlineOverflow)?;
+
+        // Every fallible check has passed; the initializer can be taken apart.
         let RecordInit {
             region_id,
             first_peer,
@@ -623,36 +671,6 @@ impl Record {
             retry_budget,
             charge,
         } = init;
-        if !first_round_outcome.is_compatible_with(retry_hint) {
-            return Err(RecordInitError::InconsistentRetryEvidence);
-        }
-        let target = write_request_target(&request).map_err(|error| match error {
-            WriteRequestTargetError::UnsupportedBody => RecordInitError::UnsupportedRequest,
-            WriteRequestTargetError::NotSingleRegion => RecordInitError::NotSingleRegionRequest,
-        })?;
-        if target.region_id != region_id {
-            return Err(RecordInitError::RegionMismatch);
-        }
-        // Every tracked row of an insert or delete belongs to the acknowledged
-        // row count, so the attribution must cover exactly the request's rows.
-        // Bulk inserts count rows in their Arrow payload, which
-        // `write_row_count` does not read, and untracked requests have no
-        // owner to acknowledge. A tracked attribution whose own spans overflow
-        // is rejected first: it could not acknowledge any request.
-        if attribution.is_tracked() {
-            let actual = attribution
-                .try_row_count()
-                .map_err(|_| RecordInitError::AttributionRowCountOverflow)?;
-            if matches!(&request.body, Some(Body::Inserts(_) | Body::Deletes(_))) {
-                let expected = write_row_count(&request);
-                if actual != expected {
-                    return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
-                }
-            }
-        }
-        let deadline = Instant::now()
-            .checked_add(retry_budget)
-            .ok_or(RecordInitError::DeadlineOverflow)?;
         // The shared guards belong to the request allocation they cover, not
         // to the whole-record estimate that remains on the record.
         let (charge, shared) = match charge {
@@ -711,7 +729,7 @@ impl Record {
         self.deadline
     }
 
-    /// Overwrites the deadline, modelling a window that has already expired.
+    /// Sets a deadline for deterministic boundary checks.
     #[cfg(test)]
     pub(crate) fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = deadline;
@@ -842,6 +860,8 @@ impl Record {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use api::v1::region::region_request::Body;
     use api::v1::region::{
         BulkInsertRequest, DeleteRequest, DeleteRequests, FlushRequest, InsertRequest,
@@ -1217,50 +1237,70 @@ pub(crate) mod tests {
         assert_eq!(insert_version(retained.request()), None);
     }
 
-    #[test]
-    fn test_record_new_failure_releases_shared_charge() {
-        let ledger = MemoryBudget::new(u64::MAX, 10);
-        let shared = Arc::new(ledger.reserve(50).unwrap());
-        let mut init = record_init(
-            RecordCharge::Estimated {
-                exclusive_bytes: 10,
-                shared: shared_guard_vec(&shared),
-            },
-            Duration::from_secs(60),
-        );
-        init.request = insert_request(&[RegionId::new(TEST_TABLE_ID, 2)]);
-        assert_eq!(Arc::strong_count(&shared), 2);
-        assert_eq!(ledger.retained_bytes(), 50);
+    /// A bulk-insert payload that reports the budget state observed at the
+    /// moment it is dropped, so a test can check whether the shared charge
+    /// covering it was still reserved.
+    struct BudgetProbePayload {
+        budget: MemoryBudget,
+        dropped: Arc<AtomicBool>,
+    }
 
-        assert_eq!(
-            Record::new(init).unwrap_err(),
-            RecordInitError::RegionMismatch
-        );
+    impl AsRef<[u8]> for BudgetProbePayload {
+        fn as_ref(&self) -> &[u8] {
+            &[]
+        }
+    }
 
-        // Rejection happens before the record takes ownership, so the shared
-        // guard and its reservation are dropped with the inputs.
-        assert_eq!(Arc::strong_count(&shared), 1);
-        assert_eq!(ledger.retained_bytes(), 50);
-        drop(shared);
-        assert_eq!(ledger.retained_bytes(), 0);
-        assert_eq!(ledger.retained_records(), 0);
+    impl Drop for BudgetProbePayload {
+        fn drop(&mut self) {
+            // The shared charge covers this payload. Releasing the charge
+            // first would make the budget look free while the payload still
+            // exists, which is exactly the wrong order this test rejects.
+            assert_eq!(
+                self.budget.retained_bytes(),
+                50,
+                "request payload dropped after its shared charge was released"
+            );
+            self.dropped.store(true, Ordering::SeqCst);
+        }
     }
 
     #[test]
-    fn test_record_new_rejects_request_for_other_region() {
+    fn test_record_new_drops_request_before_releasing_shared_charge_on_error() {
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let payload = Bytes::from_owner(BudgetProbePayload {
+            budget: ledger.clone(),
+            dropped: Arc::clone(&dropped),
+        });
         // Same table, different region: comparing table ids alone would accept
-        // this request, but it targets a region the record does not own.
-        let other_region = RegionId::new(TEST_TABLE_ID, 2);
+        // this request, but it targets a region the record does not own. The
+        // request is the payload's only owner.
+        let request = bulk_insert_request(RegionId::new(TEST_TABLE_ID, 2), &payload);
+        drop(payload);
         let init = record_init_for(
-            insert_request(&[other_region]),
-            RecordCharge::Unmeasurable,
+            request,
+            RecordCharge::Estimated {
+                exclusive_bytes: 10,
+                // The passed charge is the guard's only owner. An extra clone
+                // would keep the reservation alive and hide a wrong order.
+                shared: vec![Arc::new(ledger.reserve(50).unwrap())],
+            },
             Duration::from_secs(60),
         );
+        assert_eq!(ledger.retained_bytes(), 50);
+        assert!(!dropped.load(Ordering::SeqCst));
 
         assert_eq!(
             Record::new(init).unwrap_err(),
             RecordInitError::RegionMismatch
         );
+
+        // The payload dropped while its shared charge was still reserved, and
+        // the consumed guard released the budget only afterwards.
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
     }
 
     #[test]
