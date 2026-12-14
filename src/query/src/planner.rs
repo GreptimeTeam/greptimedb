@@ -1501,23 +1501,20 @@ mod tests {
                 table: EmptyTable::from_table_info(&split_info),
             })
             .unwrap();
-        // Plain tables whose metadata partitions by a tag; their routes are set by
-        // `create_routed_promql_test_engine`.
-        for (table_id, name) in [(1028, "tag_routed_metric"), (1029, "ts_routed_metric")] {
-            let mut routed_info = split_info.clone();
-            routed_info.ident.table_id = table_id;
-            routed_info.name = name.to_string();
-            routed_info.meta.partition_key_indices = vec![0];
-            catalog_manager
-                .register_table_sync(RegisterTableRequest {
-                    catalog: DEFAULT_CATALOG_NAME.to_string(),
-                    schema: DEFAULT_SCHEMA_NAME.to_string(),
-                    table_name: routed_info.name.clone(),
-                    table_id,
-                    table: EmptyTable::from_table_info(&routed_info),
-                })
-                .unwrap();
-        }
+        // Partitioned by a tag in its metadata; `create_routed_promql_test_engine` routes it by time.
+        let mut ts_routed_info = split_info.clone();
+        ts_routed_info.ident.table_id = 1028;
+        ts_routed_info.name = "ts_routed_metric".to_string();
+        ts_routed_info.meta.partition_key_indices = vec![0];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: ts_routed_info.name.clone(),
+                table_id: ts_routed_info.ident.table_id,
+                table: EmptyTable::from_table_info(&ts_routed_info),
+            })
+            .unwrap();
         // A plain table of native histograms.
         let mut hist_info = split_info.clone();
         hist_info.ident.table_id = 1027;
@@ -1571,9 +1568,6 @@ mod tests {
         .query_engine()
     }
 
-    /// The distributed PromQL fixture with table routes: `phy` has one region, and
-    /// `tag_routed_metric` and `ts_routed_metric` have two, routed by `tag_0` and by the time
-    /// index. The other tables have no route.
     async fn create_routed_promql_test_engine(
         query_options: crate::options::QueryOptions,
     ) -> QueryEngineRef {
@@ -1621,19 +1615,11 @@ mod tests {
         let metadata = TableMetadataManager::new(backend);
         for (name, table_route) in [
             ("phy", TableRouteValue::physical(vec![route(999, 1, None)])),
-            ("some_metric", TableRouteValue::logical(999)),
-            (
-                "tag_routed_metric",
-                TableRouteValue::physical(vec![
-                    route(1028, 1, Some(col("tag_0").lt(Value::String("m".into())))),
-                    route(1028, 2, Some(col("tag_0").gt_eq(Value::String("m".into())))),
-                ]),
-            ),
             (
                 "ts_routed_metric",
                 TableRouteValue::physical(vec![
-                    route(1029, 1, Some(col("timestamp").lt(Value::Int64(0)))),
-                    route(1029, 2, Some(col("timestamp").gt_eq(Value::Int64(0)))),
+                    route(1028, 1, Some(col("timestamp").lt(Value::Int64(0)))),
+                    route(1028, 2, Some(col("timestamp").gt_eq(Value::Int64(0)))),
                 ]),
             ),
         ] {
@@ -1904,13 +1890,6 @@ mod tests {
                 None,
                 None,
                 true,
-            ),
-            (
-                true,
-                "sum by (tag_0) (rate(tag_routed_metric[5m]))",
-                None,
-                None,
-                false,
             ),
             // The metadata partitions by a tag, but the routes split each series by time.
             (

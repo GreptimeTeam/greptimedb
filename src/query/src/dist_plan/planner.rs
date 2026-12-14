@@ -776,9 +776,8 @@ fn simplify_metric_partition_expr(
     }
 }
 
-/// Proves that no series of `table_info` spans two of its regions, over the routes of all its
-/// regions. Physical planning checks only the selected regions, a subset, so a proof here holds
-/// there unless the table is repartitioned in between.
+/// Checks all regions of the table, so the proof holds for any regions physical planning selects
+/// unless the table is repartitioned in between.
 pub(crate) async fn table_series_disjoint(
     catalog_manager: &CatalogManagerRef,
     partition_rule_manager: &PartitionRuleManagerRef,
@@ -805,8 +804,8 @@ pub(crate) async fn table_series_disjoint(
     .await
 }
 
-/// A single region is trivially disjoint. For several regions the proof uses the physical
-/// table's metadata, not a logical metric table's possibly incomplete partition columns.
+/// The proof uses the physical table's metadata, not a logical metric table's possibly incomplete
+/// partition columns.
 async fn regions_series_disjoint(
     catalog_manager: &CatalogManagerRef,
     table_info: &TableInfoRef,

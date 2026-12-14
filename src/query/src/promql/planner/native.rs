@@ -549,7 +549,6 @@ impl PromPlanner {
         )))
     }
 
-    /// Whether the routes of every region of the table `scan` reads keep each series in one region.
     async fn routes_keep_series_in_one_region(
         &self,
         scan: &LogicalPlan,
@@ -1861,13 +1860,10 @@ impl PromPlanner {
         // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
         // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
         // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
-        // series split across regions, so the routes must prove each series lives in one region;
-        // the table metadata is not enough, since a logical metric table can miss physical
-        // partition columns. Without the proof the scan reads through a source, which physical
-        // planning marks interleaved when the selected regions may split a series, and the
-        // `Partial` stays above the regions. Histogram inputs stay above too: the infos a
-        // `Partial` records on skipped histogram samples go to the collector of the process that
-        // runs it.
+        // series split across regions, so the routes must prove none is; the table metadata
+        // cannot, as a logical metric table may miss physical partition columns. Histogram
+        // inputs stay above too: the infos a `Partial` records on skipped histogram samples go to
+        // the collector of the process that runs it.
         let partial_on_regions = spans_regions
             && !cross_table
             && selectors.len() == 1
