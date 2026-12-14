@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use chrono::SecondsFormat;
 use common_base::readable_size::ReadableSize;
-use common_telemetry::{error, info};
+use common_telemetry::{error, info, warn};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 
@@ -80,6 +80,19 @@ pub async fn export_data(
         resume: options.resume,
     };
 
+    let already_done = manifest.completed_count() + manifest.skipped_count();
+    let chunks_left = manifest.chunks.len() - already_done;
+    if let Some(warning) = chunk_parallelism_warning(
+        options.chunk_parallelism,
+        chunks_left,
+        manifest.chunks.len(),
+    ) {
+        warn!("{warning}");
+    }
+    // A chunk runs its schemas' COPYs one after another, so each chunk in
+    // flight holds at most one COPY.
+    let max_copies_in_flight = options.chunk_parallelism.max(1).min(chunks_left);
+
     // One progress unit per chunk. Already completed/skipped chunks from a
     // previous run count up front so the reported total matches the chunk plan
     // regardless of resume position; each chunk finalized in this run (completed,
@@ -89,9 +102,8 @@ pub async fn export_data(
         "Export data chunks",
         Some(manifest.chunks.len() as u64),
     );
-    let already_done = (manifest.completed_count() + manifest.skipped_count()) as u64;
     if already_done > 0 {
-        progress.inc(already_done);
+        progress.inc(already_done as u64);
     }
 
     let started = Instant::now();
@@ -111,8 +123,34 @@ pub async fn export_data(
     };
 
     progress_phase.finish();
-    info!("{}", summarize_data_phase(&stats, started.elapsed()));
+    info!(
+        "{}",
+        summarize_data_phase(&stats, started.elapsed(), max_copies_in_flight)
+    );
     result
+}
+
+/// Explains why `--chunk-parallelism` cannot run as many chunks at once as it
+/// asks for, if it cannot.
+fn chunk_parallelism_warning(
+    chunk_parallelism: usize,
+    chunks_left: usize,
+    total_chunks: usize,
+) -> Option<String> {
+    if chunk_parallelism <= 1 || chunks_left == 0 || chunks_left >= chunk_parallelism {
+        return None;
+    }
+    Some(if total_chunks == 1 {
+        format!(
+            "--chunk-parallelism {chunk_parallelism} has no effect because the export is one chunk; \
+             split it with a --chunk-time-window shorter than the --start-time to --end-time range"
+        )
+    } else {
+        format!(
+            "--chunk-parallelism {chunk_parallelism} exceeds the {chunks_left} chunks left to export, \
+             so at most {chunks_left} run at once"
+        )
+    })
 }
 
 /// Interval between logs that show one schema's COPY DATABASE is still running.
@@ -138,8 +176,8 @@ struct ChunkStats {
     copies: Vec<SchemaCopy>,
     /// File listing plus packed index verification.
     finalize: Duration,
-    /// Sum of the pack-index object lengths; packed snapshots only.
-    bytes: Option<u64>,
+    /// Sum of the file lengths the chunk listing reported.
+    bytes: u64,
     /// Time from the start of the chunk export to its end.
     wall: Duration,
 }
@@ -160,11 +198,13 @@ impl fmt::Display for ChunkStats {
                 copy.schema, copy.wall, copy.server, copy.rows
             )?;
         }
-        write!(f, " finalize {:.2?}", self.finalize)?;
-        if let Some(bytes) = self.bytes {
-            write!(f, ", {}", ReadableSize(bytes))?;
-        }
-        Ok(())
+        write!(
+            f,
+            " finalize {:.2?}, {} ({}/s)",
+            self.finalize,
+            ReadableSize(self.bytes),
+            ReadableSize(per_sec(self.bytes, self.wall) as u64)
+        )
     }
 }
 
@@ -173,11 +213,18 @@ impl fmt::Display for ChunkStats {
 struct DataPhaseSummary {
     chunks: usize,
     rows: u64,
+    /// Wall time of the whole data phase.
     elapsed: Duration,
     rows_per_sec: f64,
-    bytes: Option<u64>,
+    bytes: u64,
+    bytes_per_sec: f64,
+    /// Server time summed over all COPYs, which may overlap.
     server: Duration,
+    /// COPY wall time summed over all COPYs, which may overlap.
     copy_wall: Duration,
+    /// `copy_wall / elapsed`.
+    avg_copies_in_flight: f64,
+    max_copies_in_flight: usize,
     /// `(chunk id, time range, wall time)`, slowest first.
     slowest: Vec<(u32, TimeRange, Duration)>,
 }
@@ -186,16 +233,19 @@ impl fmt::Display for DataPhaseSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Data phase: {} chunks this run, {} rows in {:.2?} ({:.0} rows/s)",
-            self.chunks, self.rows, self.elapsed, self.rows_per_sec
-        )?;
-        if let Some(bytes) = self.bytes {
-            write!(f, ", {}", ReadableSize(bytes))?;
-        }
-        write!(
-            f,
-            ", COPY server {:.2?} vs wall {:.2?}",
-            self.server, self.copy_wall
+            "Data phase: {} chunks this run, {} rows, {}; phase_wall {:.2?} ({:.0} rows/s, {}/s), \
+             copy_wall_sum {:.2?}, server_time_sum {:.2?}, avg_copies_in_flight {:.2}, \
+             max_copies_in_flight {}",
+            self.chunks,
+            self.rows,
+            ReadableSize(self.bytes),
+            self.elapsed,
+            self.rows_per_sec,
+            ReadableSize(self.bytes_per_sec as u64),
+            self.copy_wall,
+            self.server,
+            self.avg_copies_in_flight,
+            self.max_copies_in_flight
         )?;
         if !self.slowest.is_empty() {
             let slowest = self
@@ -209,10 +259,15 @@ impl fmt::Display for DataPhaseSummary {
     }
 }
 
-fn summarize_data_phase(stats: &[ChunkStats], elapsed: Duration) -> DataPhaseSummary {
+fn summarize_data_phase(
+    stats: &[ChunkStats],
+    elapsed: Duration,
+    max_copies_in_flight: usize,
+) -> DataPhaseSummary {
     let copies = || stats.iter().flat_map(|chunk| &chunk.copies);
     let rows = copies().map(|copy| copy.rows).sum();
-    let secs = elapsed.as_secs_f64();
+    let bytes = stats.iter().map(|chunk| chunk.bytes).sum();
+    let copy_wall: Duration = copies().map(|copy| copy.wall).sum();
     let mut slowest = stats
         .iter()
         .map(|chunk| (chunk.id, chunk.time_range.clone(), chunk.wall))
@@ -223,14 +278,28 @@ fn summarize_data_phase(stats: &[ChunkStats], elapsed: Duration) -> DataPhaseSum
         chunks: stats.len(),
         rows,
         elapsed,
-        rows_per_sec: if secs > 0.0 { rows as f64 / secs } else { 0.0 },
-        bytes: stats
-            .iter()
-            .filter_map(|chunk| chunk.bytes)
-            .reduce(|a, b| a + b),
+        rows_per_sec: per_sec(rows, elapsed),
+        bytes,
+        bytes_per_sec: per_sec(bytes, elapsed),
         server: copies().map(|copy| copy.server).sum(),
-        copy_wall: copies().map(|copy| copy.wall).sum(),
+        copy_wall,
+        avg_copies_in_flight: if elapsed.is_zero() {
+            0.0
+        } else {
+            copy_wall.div_duration_f64(elapsed)
+        },
+        max_copies_in_flight,
         slowest,
+    }
+}
+
+/// Returns `amount / elapsed` per second, or 0 for a zero `elapsed`.
+fn per_sec(amount: u64, elapsed: Duration) -> f64 {
+    let secs = elapsed.as_secs_f64();
+    if secs > 0.0 {
+        amount as f64 / secs
+    } else {
+        0.0
     }
 }
 
@@ -445,8 +514,7 @@ async fn export_chunk(
     }
 
     let finalize_started = Instant::now();
-    let files = list_chunk_files(context.storage, &context.schemas, chunk_id).await?;
-    let mut bytes = None;
+    let (files, bytes) = list_chunk_files(context.storage, &context.schemas, chunk_id).await?;
     if context.packed {
         use common_datasource::packed_snapshot::{PACK_INDEX_FILE, PackIndex};
         let mut expected = Vec::new();
@@ -470,7 +538,6 @@ async fn export_chunk(
             })?;
             expected.push(index_path);
             expected.extend(index.objects.iter().map(|o| format!("{prefix}{}", o.path)));
-            *bytes.get_or_insert(0) += index.objects.iter().map(|o| o.length).sum::<u64>();
         }
         expected.sort();
         if files != expected {
@@ -537,20 +604,25 @@ async fn copy_schema(
     })
 }
 
+/// Returns the chunk's sorted file paths and the sum of their lengths.
 async fn list_chunk_files(
     storage: &dyn SnapshotStorage,
     schemas: &[String],
     chunk_id: u32,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, u64)> {
     let mut files = Vec::new();
+    let mut bytes = 0;
 
     for schema in schemas {
         let prefix = data_dir_for_schema_chunk(schema, chunk_id);
-        files.extend(storage.list_files_recursive(&prefix).await?);
+        for (path, size) in storage.list_file_sizes_recursive(&prefix).await? {
+            files.push(path);
+            bytes += size;
+        }
     }
 
     files.sort();
-    Ok(files)
+    Ok((files, bytes))
 }
 
 #[cfg(test)]
@@ -564,7 +636,7 @@ mod tests {
             time_range: TimeRange::unbounded(),
             copies: Vec::new(),
             finalize: Duration::ZERO,
-            bytes: None,
+            bytes: 0,
             wall: Duration::from_secs(wall_secs),
         }
     }
@@ -587,19 +659,22 @@ mod tests {
             .map(|(idx, wall)| {
                 let mut stats = chunk_stats(idx as u32 + 1, *wall);
                 stats.copies = vec![schema_copy(100, 1, 2), schema_copy(50, 2, 3)];
-                stats.bytes = Some(1024);
+                stats.bytes = 1024;
                 stats
             })
             .collect::<Vec<_>>();
 
-        let summary = summarize_data_phase(&stats, Duration::from_secs(10));
+        let summary = summarize_data_phase(&stats, Duration::from_secs(10), 4);
 
         assert_eq!(summary.chunks, 7);
         assert_eq!(summary.rows, 7 * 150);
         assert_eq!(summary.rows_per_sec, 105.0);
-        assert_eq!(summary.bytes, Some(7 * 1024));
+        assert_eq!(summary.bytes, 7 * 1024);
+        assert_eq!(summary.bytes_per_sec, 716.8);
         assert_eq!(summary.server, Duration::from_secs(7 * 3));
         assert_eq!(summary.copy_wall, Duration::from_secs(7 * 5));
+        assert_eq!(summary.avg_copies_in_flight, 3.5);
+        assert_eq!(summary.max_copies_in_flight, 4);
         let slowest = summary
             .slowest
             .iter()
@@ -609,17 +684,63 @@ mod tests {
     }
 
     #[test]
-    fn test_summarize_data_phase_without_chunks_or_packed_bytes() {
-        let summary = summarize_data_phase(&[chunk_stats(1, 4)], Duration::ZERO);
+    fn test_summarize_data_phase_without_chunks_or_elapsed_time() {
+        let summary = summarize_data_phase(&[chunk_stats(1, 4)], Duration::ZERO, 1);
 
         assert_eq!(summary.chunks, 1);
         assert_eq!(summary.rows, 0);
         assert_eq!(summary.rows_per_sec, 0.0);
-        assert_eq!(summary.bytes, None);
+        assert_eq!(summary.bytes_per_sec, 0.0);
+        assert_eq!(summary.avg_copies_in_flight, 0.0);
 
-        let summary = summarize_data_phase(&[], Duration::from_secs(1));
+        let summary = summarize_data_phase(&[], Duration::from_secs(1), 0);
         assert_eq!(summary.chunks, 0);
         assert!(summary.slowest.is_empty());
+    }
+
+    #[test]
+    fn test_data_phase_summary_labels_sums_next_to_phase_wall() {
+        let mut stats = chunk_stats(2, 4);
+        stats.copies = vec![schema_copy(1000, 15, 16)];
+        stats.bytes = 4 * 1024 * 1024;
+
+        let summary = summarize_data_phase(&[stats], Duration::from_secs(8), 4);
+
+        assert_eq!(
+            summary.to_string(),
+            "Data phase: 1 chunks this run, 1000 rows, 4.0MiB; phase_wall 8.00s (125 rows/s, \
+             512.0KiB/s), copy_wall_sum 16.00s, server_time_sum 15.00s, avg_copies_in_flight 2.00, \
+             max_copies_in_flight 4; slowest: #2 [unbounded, unbounded) 4.00s"
+        );
+    }
+
+    #[test]
+    fn test_chunk_stats_display_reports_bytes_and_throughput() {
+        let mut stats = chunk_stats(3, 2);
+        stats.copies = vec![schema_copy(10, 1, 2)];
+        stats.bytes = 2048;
+
+        assert_eq!(
+            stats.to_string(),
+            "chunk 3 [unbounded, unbounded) in 2.00s: public (wall 2.00s, server 1.00s, rows 10), \
+             finalize 0.00ns, 2.0KiB (1.0KiB/s)"
+        );
+    }
+
+    #[test]
+    fn test_chunk_parallelism_warning() {
+        assert_eq!(chunk_parallelism_warning(1, 1, 1), None);
+        assert_eq!(chunk_parallelism_warning(4, 4, 10), None);
+        assert_eq!(chunk_parallelism_warning(4, 0, 1), None);
+        assert_eq!(
+            chunk_parallelism_warning(4, 1, 1).unwrap(),
+            "--chunk-parallelism 4 has no effect because the export is one chunk; split it with \
+             a --chunk-time-window shorter than the --start-time to --end-time range"
+        );
+        assert_eq!(
+            chunk_parallelism_warning(8, 3, 10).unwrap(),
+            "--chunk-parallelism 8 exceeds the 3 chunks left to export, so at most 3 run at once"
+        );
     }
 
     fn pending_manifest(n: u32) -> Manifest {
@@ -685,6 +806,9 @@ mod tests {
             unreachable!()
         }
         async fn list_files_recursive(&self, _: &str) -> Result<Vec<String>> {
+            unreachable!()
+        }
+        async fn list_file_sizes_recursive(&self, _: &str) -> Result<Vec<(String, u64)>> {
             unreachable!()
         }
         async fn delete_snapshot(&self) -> Result<()> {

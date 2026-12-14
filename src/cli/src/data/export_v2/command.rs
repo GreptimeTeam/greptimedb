@@ -1252,7 +1252,7 @@ async fn verify_snapshot(storage: &OpenDalStorage) -> Result<VerifyReport> {
         }
         let mut first_data_file: Option<String> = None;
         storage
-            .for_each_file_recursive("data/", |path| {
+            .for_each_file_recursive("data/", |path, _| {
                 let should_update = match &first_data_file {
                     Some(current) => path.as_str() < current.as_str(),
                     None => true,
@@ -1438,7 +1438,7 @@ async fn scan_data_files(storage: &OpenDalStorage, plan: &VerifyPlan) -> Result<
     };
 
     storage
-        .for_each_file_recursive("data/", |path| {
+        .for_each_file_recursive("data/", |path, _| {
             if plan.claimed_data_files.contains(&path) {
                 scan.existing_claimed_data_files.insert(path);
             } else {
