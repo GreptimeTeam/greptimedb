@@ -312,24 +312,31 @@ class TestRunnerHelpers(unittest.TestCase):
         self.assertIn("PARTITION ON COLUMNS (greptime_timestamp)", ordinary)
 
     def test_cluster_toml_configs_enable_gc_and_disable_file_logging(self):
+        import tomllib
+
         fake = object.__new__(runner.BenchmarkRunner)
         fake.bucket = "b"
         fake.region = "us-west-2"
         fake.run_prefix = "copy-database-bench/1-1"
         fake.s3_container_endpoint = ""
 
-        fe = fake._render_frontend_toml(4, "4GiB")
-        self.assertIn("[logging]", fe)
-        self.assertIn("enable_file_logging = false", fe)
-        self.assertIn('dir = "/data/logs"', fe)
+        fe = tomllib.loads(fake._render_frontend_toml(4, "4GiB"))
+        self.assertFalse(fe["logging"]["enable_file_logging"])
+        self.assertEqual(fe["logging"]["dir"], "/data/logs")
 
-        meta = fake._render_metasrv_toml()
-        self.assertIn("[gc]\nenable = true", meta)
-        self.assertIn("enable_file_logging = false", meta)
+        meta = tomllib.loads(fake._render_metasrv_toml())
+        self.assertTrue(meta["gc"]["enable"])
+        self.assertFalse(meta["logging"]["enable_file_logging"])
 
-        dn = fake._render_datanode_toml(0, "datanode0", 4, "4GiB")
-        self.assertIn("[region_engine.mito.gc]\nenable = true", dn)
-        self.assertIn("enable_file_logging = false", dn)
+        dn = tomllib.loads(fake._render_datanode_toml(0, "datanode0", 4, "4GiB"))
+        self.assertIsInstance(dn["region_engine"], list)
+        self.assertTrue(dn["region_engine"][0]["mito"]["gc"]["enable"])
+        self.assertIn("metric", dn["region_engine"][2])
+        self.assertFalse(dn["logging"]["enable_file_logging"])
+        self.assertEqual(dn["storage"]["bucket"], "b")
+
+        st = tomllib.loads(fake._render_standalone_toml(4, "4GiB"))
+        self.assertFalse(st["logging"]["enable_file_logging"])
 
     def test_metric_and_ordinary_line_protocol_format(self):
         tags = runner.metric_table_tags(5, 1600, 300, 10)

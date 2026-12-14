@@ -556,10 +556,12 @@ class BenchmarkRunner:
             '[http]\naddr = "0.0.0.0:5000"\n'
             '[meta_client]\nmetasrv_addrs = ["metasrv:3002"]\ntimeout = "30s"\nddl_timeout = "120s"\n'
             '[logging]\ndir = "/data/home/logs"\nenable_file_logging = false\n'
-            "[region_engine.mito.gc]\nenable = true\n"
             f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
             '[wal]\nprovider = "raft_engine"\ndir = "/data/wal"\n'
             + self._s3_toml_block("/data/home", "db")
+            + "[[region_engine]]\n[region_engine.mito.gc]\nenable = true\n"
+            + "[[region_engine]]\n[region_engine.file]\n"
+            + "[[region_engine]]\n[region_engine.metric]\n"
         )
 
     def _render_frontend_toml(self, q_par: int, mem_pool: str) -> str:
