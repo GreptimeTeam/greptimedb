@@ -298,6 +298,39 @@ class TestRunnerHelpers(unittest.TestCase):
             self.assertGreaterEqual(num, -(1 << 31))
             self.assertLess(num, 1 << 31)
 
+    def test_metric_and_ordinary_ddl_and_ts_partitions_use_greptime_timestamp_nanos(self):
+        start_ms = runner.iso_to_epoch_ms("2025-01-01T00:00:00Z")
+        end_ms = runner.iso_to_epoch_ms("2025-01-01T01:00:00Z")
+        phy = runner.build_physical_metric_ddl(10, 4, "ts", start_ms, end_ms)
+        self.assertIn("greptime_timestamp TIMESTAMP(9) TIME INDEX", phy)
+        self.assertIn("PARTITION ON COLUMNS (greptime_timestamp)", phy)
+        self.assertIn("greptime_timestamp < '2025-01-01 00:15:00.000'", phy)
+        logical = runner.build_logical_metric_ddl(0, [0, 1])
+        self.assertIn("greptime_timestamp TIMESTAMP(9) TIME INDEX", logical)
+        ordinary = runner.build_ordinary_table_ddl(0, 4, start_ms, end_ms)
+        self.assertIn("greptime_timestamp TIMESTAMP(9) TIME INDEX", ordinary)
+        self.assertIn("PARTITION ON COLUMNS (greptime_timestamp)", ordinary)
+
+    def test_cluster_toml_configs_enable_gc_and_disable_file_logging(self):
+        fake = object.__new__(runner.BenchmarkRunner)
+        fake.bucket = "b"
+        fake.region = "us-west-2"
+        fake.run_prefix = "copy-database-bench/1-1"
+        fake.s3_container_endpoint = ""
+
+        fe = fake._render_frontend_toml(4, "4GiB")
+        self.assertIn("[logging]", fe)
+        self.assertIn("enable_file_logging = false", fe)
+        self.assertIn('dir = "/data/logs"', fe)
+
+        meta = fake._render_metasrv_toml()
+        self.assertIn("[gc]\nenable = true", meta)
+        self.assertIn("enable_file_logging = false", meta)
+
+        dn = fake._render_datanode_toml(0, "datanode0", 4, "4GiB")
+        self.assertIn("[region_engine.mito.gc]\nenable = true", dn)
+        self.assertIn("enable_file_logging = false", dn)
+
     def test_metric_and_ordinary_line_protocol_format(self):
         tags = runner.metric_table_tags(5, 1600, 300, 10)
         self.assertEqual(len(tags), 10)

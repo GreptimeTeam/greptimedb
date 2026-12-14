@@ -110,23 +110,28 @@ def build_table_id_hash_partition_sql(database: str, table: str, partitions: int
     )
 
 
+def epoch_ms_to_sql_ts(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
 def build_ts_partition_clause(start_ms: int, end_ms: int, partitions: int) -> str:
     if partitions < 2:
         return ""
     bounds = [start_ms + (end_ms - start_ms) * idx // partitions for idx in range(1, partitions)]
     if len(set(bounds)) != len(bounds):
         raise ValueError(f"time window {start_ms}..{end_ms} is too narrow for {partitions} partitions")
-    exprs = [f"ts < {bounds[0]}"]
-    for low, high in zip(bounds, bounds[1:]):
-        exprs.append(f"ts >= {low} AND ts < {high}")
-    exprs.append(f"ts >= {bounds[-1]}")
-    return "PARTITION ON COLUMNS (ts) (\n  " + ",\n  ".join(exprs) + "\n)\n"
+    ts_bounds = [epoch_ms_to_sql_ts(bound) for bound in bounds]
+    exprs = [f"greptime_timestamp < '{ts_bounds[0]}'"]
+    for low, high in zip(ts_bounds, ts_bounds[1:]):
+        exprs.append(f"greptime_timestamp >= '{low}' AND greptime_timestamp < '{high}'")
+    exprs.append(f"greptime_timestamp >= '{ts_bounds[-1]}'")
+    return "PARTITION ON COLUMNS (greptime_timestamp) (\n  " + ",\n  ".join(exprs) + "\n)\n"
 
 
 def build_metric_columns_sql(tag_ids: list[int]) -> str:
     names = [f"tag_{tag:03d}" for tag in tag_ids]
     return (
-        "ts TIMESTAMP(3) TIME INDEX, "
+        "greptime_timestamp TIMESTAMP(9) TIME INDEX, "
         + ", ".join(f"{name} STRING" for name in names)
         + ", val DOUBLE, PRIMARY KEY ("
         + ", ".join(names)
@@ -170,7 +175,7 @@ def build_ordinary_table_ddl(
     part_clause = build_ts_partition_clause(start_ms, end_ms, partitions) if partitions > 1 else ""
     return (
         f"CREATE TABLE {ORDINARY_DB}.o{index:02d} (\n"
-        "  ts TIMESTAMP(3) TIME INDEX,\n"
+        "  greptime_timestamp TIMESTAMP(9) TIME INDEX,\n"
         "  service STRING,\n"
         "  host STRING,\n"
         "  region STRING,\n"
@@ -340,18 +345,28 @@ class SqlClient:
     def influx_write(self, database: str, payload: str) -> None:
         headers = {"Content-Type": "text/plain; charset=utf-8"}
         path = f"/v1/influxdb/write?db={urllib.parse.quote(database)}&precision=ms"
-        conn = self._conn()
-        try:
-            conn.request("POST", path, payload.encode("utf-8"), headers)
-            resp = conn.getresponse()
-            raw = resp.read()
-        except (OSError, http.client.HTTPException):
-            self._reset()
-            raise
-        if resp.status not in (200, 204):
-            raise RuntimeError(
-                f"InfluxDB write failed (HTTP {resp.status}): {raw.decode('utf-8', 'replace')[:400]}"
-            )
+        encoded = payload.encode("utf-8")
+        last_err: Exception | None = None
+        for attempt in range(3):
+            conn = self._conn()
+            try:
+                conn.request("POST", path, encoded, headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status in (200, 204):
+                    return
+                last_err = RuntimeError(
+                    f"InfluxDB write failed (HTTP {resp.status}): {raw.decode('utf-8', 'replace')[:400]}"
+                )
+                if resp.status < 500:
+                    raise last_err
+            except (OSError, http.client.HTTPException) as err:
+                self._reset()
+                last_err = err
+            if attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+        assert last_err is not None
+        raise last_err
 
 
 def check_images(requested_json: str) -> None:
@@ -477,9 +492,9 @@ class BenchmarkRunner:
             ]
         )
         self.etcd_container = name
-        self._wait_http(f"http://127.0.0.1:{self.etcd_port}/health", timeout=60)
+        self._wait_http(f"http://127.0.0.1:{self.etcd_port}/health", timeout=60, container=name)
 
-    def _wait_http(self, url: str, timeout: int = 120) -> None:
+    def _wait_http(self, url: str, timeout: int = 120, container: str | None = None) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -488,8 +503,76 @@ class BenchmarkRunner:
                         return
             except OSError:
                 pass
+            if container is not None:
+                inspect = subprocess.run(
+                    ["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", container],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                if inspect.returncode == 0 and inspect.stdout.strip().startswith("false "):
+                    tail = subprocess.run(
+                        ["docker", "logs", "--tail", "40", container],
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                    ).stdout
+                    raise RuntimeError(
+                        f"Container {container} exited before {url} became healthy "
+                        f"({inspect.stdout.strip()}):\n{tail}"
+                    )
             time.sleep(1)
         raise RuntimeError(f"Service did not become healthy at {url}")
+
+    def _render_standalone_toml(self, q_par: int, mem_pool: str) -> str:
+        return (
+            "enable_telemetry = false\n"
+            '[http]\naddr = "0.0.0.0:4000"\ntimeout = "0s"\nbody_limit = "128MB"\n'
+            '[grpc]\nbind_addr = "0.0.0.0:4001"\n'
+            "[mysql]\nenable = false\n[postgres]\nenable = false\n"
+            '[logging]\ndir = "/data/home/logs"\nenable_file_logging = false\n'
+            f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
+            '[wal]\nprovider = "raft_engine"\ndir = "/data/wal"\n'
+            + self._s3_toml_block("/data/home", "db")
+        )
+
+    def _render_metasrv_toml(self) -> str:
+        return (
+            "enable_telemetry = false\n"
+            'data_home = "/data/home"\n'
+            'backend = "etcd_store"\n'
+            'store_addrs = ["etcd:2379"]\n'
+            "[gc]\nenable = true\n"
+            '[logging]\ndir = "/data/home/logs"\nenable_file_logging = false\n'
+            '[grpc]\nbind_addr = "0.0.0.0:3002"\nserver_addr = "metasrv:3002"\n'
+            '[http]\naddr = "0.0.0.0:3000"\n'
+        )
+
+    def _render_datanode_toml(self, idx: int, dn_alias: str, q_par: int, mem_pool: str) -> str:
+        return (
+            f"node_id = {idx}\n"
+            "enable_telemetry = false\n"
+            f'[grpc]\nbind_addr = "0.0.0.0:3001"\nserver_addr = "{dn_alias}:3001"\n'
+            '[http]\naddr = "0.0.0.0:5000"\n'
+            '[meta_client]\nmetasrv_addrs = ["metasrv:3002"]\ntimeout = "30s"\nddl_timeout = "120s"\n'
+            '[logging]\ndir = "/data/home/logs"\nenable_file_logging = false\n'
+            "[region_engine.mito.gc]\nenable = true\n"
+            f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
+            '[wal]\nprovider = "raft_engine"\ndir = "/data/wal"\n'
+            + self._s3_toml_block("/data/home", "db")
+        )
+
+    def _render_frontend_toml(self, q_par: int, mem_pool: str) -> str:
+        return (
+            "enable_telemetry = false\n"
+            '[http]\naddr = "0.0.0.0:4000"\ntimeout = "0s"\nbody_limit = "128MB"\n'
+            '[grpc]\nbind_addr = "0.0.0.0:4001"\nserver_addr = "frontend:4001"\n'
+            "[mysql]\nenable = false\n[postgres]\nenable = false\n"
+            '[meta_client]\nmetasrv_addrs = ["metasrv:3002"]\ntimeout = "30s"\nddl_timeout = "120s"\n'
+            '[datanode.client]\nconnect_timeout = "10s"\n'
+            '[logging]\ndir = "/data/logs"\nenable_file_logging = false\n'
+            f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
+        )
 
     def start_cluster(self, image: str, tag: str) -> None:
         self.stop_greptime_containers(save_prefix=None)
@@ -505,16 +588,7 @@ class BenchmarkRunner:
             data_dir.mkdir(parents=True, exist_ok=True)
             wal_dir.mkdir(parents=True, exist_ok=True)
             cfg = cfg_dir / "standalone.toml"
-            cfg.write_text(
-                "enable_telemetry = false\n"
-                "[http]\naddr = \"0.0.0.0:4000\"\ntimeout = \"0s\"\nbody_limit = \"128MB\"\n"
-                "[grpc]\nbind_addr = \"0.0.0.0:4001\"\n"
-                "[mysql]\nenable = false\n[postgres]\nenable = false\n"
-                f"[query]\nparallelism = {q_par}\nmemory_pool_size = \"{mem_pool}\"\n"
-                "[wal]\nprovider = \"raft_engine\"\ndir = \"/data/wal\"\n"
-                + self._s3_toml_block("/data/home", "db"),
-                encoding="utf-8",
-            )
+            cfg.write_text(self._render_standalone_toml(q_par, mem_pool), encoding="utf-8")
             env["GREPTIMEDB_STANDALONE__STORAGE__ACCESS_KEY_ID"] = os.environ["AWS_ACCESS_KEY_ID"]
             env["GREPTIMEDB_STANDALONE__STORAGE__SECRET_ACCESS_KEY"] = os.environ["AWS_SECRET_ACCESS_KEY"]
             name = f"{self.owner}-standalone"
@@ -536,7 +610,7 @@ class BenchmarkRunner:
                 env=env,
             )
             self.active_containers = [name]
-            self._wait_http(f"http://127.0.0.1:{self.frontend_port}/health")
+            self._wait_http(f"http://127.0.0.1:{self.frontend_port}/health", container=name)
             self.cluster_pids = {"frontend": int(run_cmd(["docker", "inspect", "-f", "{{.State.Pid}}", name]).strip())}
             self.container_log_offsets = {name: 0}
             return
@@ -546,15 +620,7 @@ class BenchmarkRunner:
         meta_dir = self.disk_root / "metasrv-home"
         meta_dir.mkdir(parents=True, exist_ok=True)
         meta_cfg = cfg_dir / "metasrv.toml"
-        meta_cfg.write_text(
-            "enable_telemetry = false\n"
-            'data_home = "/data/home"\n'
-            'backend = "etcd_store"\n'
-            'store_addrs = ["etcd:2379"]\n'
-            '[grpc]\nbind_addr = "0.0.0.0:3002"\nserver_addr = "metasrv:3002"\n'
-            '[http]\naddr = "0.0.0.0:3000"\n',
-            encoding="utf-8",
-        )
+        meta_cfg.write_text(self._render_metasrv_toml(), encoding="utf-8")
         meta_name = f"{self.owner}-metasrv"
         run_cmd(
             [
@@ -569,7 +635,7 @@ class BenchmarkRunner:
             ]
         )
         self.active_containers.append(meta_name)
-        self._wait_http(f"http://127.0.0.1:{self.metasrv_port}/health", timeout=60)
+        self._wait_http(f"http://127.0.0.1:{self.metasrv_port}/health", timeout=60, container=meta_name)
 
         env["GREPTIMEDB_DATANODE__STORAGE__ACCESS_KEY_ID"] = os.environ["AWS_ACCESS_KEY_ID"]
         env["GREPTIMEDB_DATANODE__STORAGE__SECRET_ACCESS_KEY"] = os.environ["AWS_SECRET_ACCESS_KEY"]
@@ -585,14 +651,7 @@ class BenchmarkRunner:
             dn_wal.mkdir(parents=True, exist_ok=True)
             dn_cfg = cfg_dir / f"{dn_alias}.toml"
             dn_cfg.write_text(
-                f"node_id = {idx}\n"
-                "enable_telemetry = false\n"
-                f'[grpc]\nbind_addr = "0.0.0.0:3001"\nserver_addr = "{dn_alias}:3001"\n'
-                '[http]\naddr = "0.0.0.0:5000"\n'
-                '[meta_client]\nmetasrv_addrs = ["metasrv:3002"]\ntimeout = "30s"\nddl_timeout = "120s"\n'
-                f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
-                '[wal]\nprovider = "raft_engine"\ndir = "/data/wal"\n'
-                + self._s3_toml_block("/data/home", "db"),
+                self._render_datanode_toml(idx, dn_alias, q_par, mem_pool),
                 encoding="utf-8",
             )
             host_port = self.datanode_base_port + idx
@@ -614,20 +673,14 @@ class BenchmarkRunner:
                 env=env,
             )
             self.active_containers.append(dn_name)
-            self._wait_http(f"http://127.0.0.1:{host_port}/health")
+            self._wait_http(f"http://127.0.0.1:{host_port}/health", container=dn_name)
             self.cluster_pids[dn_alias] = int(run_cmd(["docker", "inspect", "-f", "{{.State.Pid}}", dn_name]).strip())
             self.container_log_offsets[dn_name] = 0
 
+        fe_logs = self.disk_root / "frontend-logs"
+        fe_logs.mkdir(parents=True, exist_ok=True)
         fe_cfg = cfg_dir / "frontend.toml"
-        fe_cfg.write_text(
-            "enable_telemetry = false\n"
-            '[http]\naddr = "0.0.0.0:4000"\ntimeout = "0s"\nbody_limit = "128MB"\n'
-            '[grpc]\nbind_addr = "0.0.0.0:4001"\nserver_addr = "frontend:4001"\n'
-            "[mysql]\nenable = false\n[postgres]\nenable = false\n"
-            '[meta_client]\nmetasrv_addrs = ["metasrv:3002"]\ntimeout = "30s"\nddl_timeout = "120s"\n'
-            f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n',
-            encoding="utf-8",
-        )
+        fe_cfg.write_text(self._render_frontend_toml(q_par, mem_pool), encoding="utf-8")
         fe_name = f"{self.owner}-frontend"
         run_cmd(
             [
@@ -636,13 +689,14 @@ class BenchmarkRunner:
                 "--user", f"{os.getuid()}:{os.getgid()}",
                 "--add-host", "host.docker.internal:host-gateway",
                 "-p", f"127.0.0.1:{self.frontend_port}:4000",
+                "-v", f"{fe_logs}:/data/logs",
                 "-v", f"{fe_cfg}:/etc/greptime/config.toml:ro",
                 *self._extra_env_flags(),
                 image, "frontend", "start", "-c", "/etc/greptime/config.toml",
             ]
         )
         self.active_containers.append(fe_name)
-        self._wait_http(f"http://127.0.0.1:{self.frontend_port}/health")
+        self._wait_http(f"http://127.0.0.1:{self.frontend_port}/health", container=fe_name)
         self.cluster_pids["frontend"] = int(run_cmd(["docker", "inspect", "-f", "{{.State.Pid}}", fe_name]).strip())
         self.container_log_offsets[fe_name] = 0
 
@@ -853,6 +907,7 @@ class BenchmarkRunner:
 
     def _run_cli_export(self, image: str, cell_dir: Path, cli_args: list[str]) -> dict:
         cli_name = f"{self.owner}-cli"
+        (cell_dir / "cli-logs").mkdir(parents=True, exist_ok=True)
         script = (
             'exec greptime "$@" --s3 --s3-region "$S3_REGION" '
             '--s3-access-key-id "$AWS_ACCESS_KEY_ID" '
@@ -948,7 +1003,7 @@ class BenchmarkRunner:
                 client = SqlClient(f"127.0.0.1:{self.frontend_port}", timeout=1800)
                 sql = (
                     f"EXPLAIN ANALYZE SELECT * FROM {METRIC_DB}.{PHYSICAL_TABLE} "
-                    f"WHERE ts >= '{ds['start_time']}' AND ts < '{ds['end_time']}' "
+                    f"WHERE greptime_timestamp >= '{ds['start_time']}' AND greptime_timestamp < '{ds['end_time']}' "
                     "ORDER BY __table_id"
                 )
                 out = client.sql(sql, METRIC_DB)
