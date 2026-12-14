@@ -524,6 +524,12 @@ def diagnose_explain_plan(plan_text: str) -> dict:
             match = re.search(r"regions?=(\d+)", line)
             if match:
                 merge_scan_regions = int(match.group(1))
+            else:
+                peers_match = re.search(r"peers=\[([^\]]+)\]", line)
+                if peers_match:
+                    peers = [p.strip() for p in peers_match.group(1).split("),") if p.strip()]
+                    if peers:
+                        merge_scan_regions = len(peers)
 
     return {
         "has_sort_exec": has_frontend_sort,

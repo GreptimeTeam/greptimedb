@@ -532,6 +532,9 @@ class BenchmarkRunner:
             "[mysql]\nenable = false\n[postgres]\nenable = false\n"
             '[logging]\ndir = "/data/home/logs"\nenable_file_logging = false\n'
             f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
+            'experimental_spill_mode = "custom"\n'
+            'experimental_spill_path = "/data/spill"\n'
+            'experimental_spill_max_temp_directory_size = "100GiB"\n'
             '[wal]\nprovider = "raft_engine"\ndir = "/data/wal"\n'
             + self._s3_toml_block("/data/home", "db")
         )
@@ -557,6 +560,9 @@ class BenchmarkRunner:
             '[meta_client]\nmetasrv_addrs = ["metasrv:3002"]\ntimeout = "30s"\nddl_timeout = "120s"\n'
             '[logging]\ndir = "/data/home/logs"\nenable_file_logging = false\n'
             f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
+            'experimental_spill_mode = "custom"\n'
+            'experimental_spill_path = "/data/spill"\n'
+            'experimental_spill_max_temp_directory_size = "100GiB"\n'
             '[wal]\nprovider = "raft_engine"\ndir = "/data/wal"\n'
             + self._s3_toml_block("/data/home", "db")
             + "[[region_engine]]\n[region_engine.mito.gc]\nenable = true\n"
@@ -574,6 +580,9 @@ class BenchmarkRunner:
             '[datanode.client]\nconnect_timeout = "10s"\n'
             '[logging]\ndir = "/data/logs"\nenable_file_logging = false\n'
             f'[query]\nparallelism = {q_par}\nmemory_pool_size = "{mem_pool}"\n'
+            'experimental_spill_mode = "custom"\n'
+            'experimental_spill_path = "/data/spill"\n'
+            'experimental_spill_max_temp_directory_size = "100GiB"\n'
         )
 
     def start_cluster(self, image: str, tag: str) -> None:
@@ -587,8 +596,10 @@ class BenchmarkRunner:
         if self.plan["topology"] == "standalone":
             data_dir = self.disk_root / "standalone-home"
             wal_dir = self.disk_root / "standalone-wal"
+            spill_dir = self.disk_root / "standalone-spill"
             data_dir.mkdir(parents=True, exist_ok=True)
             wal_dir.mkdir(parents=True, exist_ok=True)
+            spill_dir.mkdir(parents=True, exist_ok=True)
             cfg = cfg_dir / "standalone.toml"
             cfg.write_text(self._render_standalone_toml(q_par, mem_pool), encoding="utf-8")
             env["GREPTIMEDB_STANDALONE__STORAGE__ACCESS_KEY_ID"] = os.environ["AWS_ACCESS_KEY_ID"]
@@ -603,6 +614,7 @@ class BenchmarkRunner:
                     "-p", f"127.0.0.1:{self.frontend_port}:4000",
                     "-v", f"{data_dir}:/data/home",
                     "-v", f"{wal_dir}:/data/wal",
+                    "-v", f"{spill_dir}:/data/spill",
                     "-v", f"{cfg}:/etc/greptime/config.toml:ro",
                     "-e", "GREPTIMEDB_STANDALONE__STORAGE__ACCESS_KEY_ID",
                     "-e", "GREPTIMEDB_STANDALONE__STORAGE__SECRET_ACCESS_KEY",
@@ -649,8 +661,10 @@ class BenchmarkRunner:
             dn_name = f"{self.owner}-{dn_alias}"
             dn_home = self.disk_root / f"{dn_alias}-home"
             dn_wal = self.disk_root / f"{dn_alias}-wal"
+            dn_spill = self.disk_root / f"{dn_alias}-spill"
             dn_home.mkdir(parents=True, exist_ok=True)
             dn_wal.mkdir(parents=True, exist_ok=True)
+            dn_spill.mkdir(parents=True, exist_ok=True)
             dn_cfg = cfg_dir / f"{dn_alias}.toml"
             dn_cfg.write_text(
                 self._render_datanode_toml(idx, dn_alias, q_par, mem_pool),
@@ -666,6 +680,7 @@ class BenchmarkRunner:
                     "-p", f"127.0.0.1:{host_port}:5000",
                     "-v", f"{dn_home}:/data/home",
                     "-v", f"{dn_wal}:/data/wal",
+                    "-v", f"{dn_spill}:/data/spill",
                     "-v", f"{dn_cfg}:/etc/greptime/config.toml:ro",
                     "-e", "GREPTIMEDB_DATANODE__STORAGE__ACCESS_KEY_ID",
                     "-e", "GREPTIMEDB_DATANODE__STORAGE__SECRET_ACCESS_KEY",
@@ -680,7 +695,9 @@ class BenchmarkRunner:
             self.container_log_offsets[dn_name] = 0
 
         fe_logs = self.disk_root / "frontend-logs"
+        fe_spill = self.disk_root / "frontend-spill"
         fe_logs.mkdir(parents=True, exist_ok=True)
+        fe_spill.mkdir(parents=True, exist_ok=True)
         fe_cfg = cfg_dir / "frontend.toml"
         fe_cfg.write_text(self._render_frontend_toml(q_par, mem_pool), encoding="utf-8")
         fe_name = f"{self.owner}-frontend"
@@ -692,6 +709,7 @@ class BenchmarkRunner:
                 "--add-host", "host.docker.internal:host-gateway",
                 "-p", f"127.0.0.1:{self.frontend_port}:4000",
                 "-v", f"{fe_logs}:/data/logs",
+                "-v", f"{fe_spill}:/data/spill",
                 "-v", f"{fe_cfg}:/etc/greptime/config.toml:ro",
                 *self._extra_env_flags(),
                 image, "frontend", "start", "-c", "/etc/greptime/config.toml",

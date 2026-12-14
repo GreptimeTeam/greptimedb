@@ -192,6 +192,11 @@ class TestControlPlane(unittest.TestCase):
         self.assertFalse(diag["has_seq_scan"])
         self.assertEqual(diag["merge_scan_regions"], 16)
 
+        peers_diag = ctl.diagnose_explain_plan(
+            "0 | MergeScanExec: peers=[4398046511104(1024, 0), 4398046511105(1024, 1), 4398046511106(1024, 2), 4398046511107(1024, 3), ]"
+        )
+        self.assertEqual(peers_diag["merge_scan_regions"], 4)
+
     def test_scrub_detects_secret_and_allows_clean_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -329,6 +334,8 @@ class TestRunnerHelpers(unittest.TestCase):
         st_raw = fake._render_standalone_toml(4, "4GiB")
 
         self.assertIn("enable_file_logging = false", fe_raw)
+        self.assertIn('experimental_spill_mode = "custom"', fe_raw)
+        self.assertIn('experimental_spill_path = "/data/spill"', fe_raw)
         self.assertIn("[gc]\nenable = true", meta_raw)
         self.assertIn("[[region_engine]]\n[region_engine.mito.gc]\nenable = true", dn_raw)
         self.assertIn("enable_file_logging = false", st_raw)

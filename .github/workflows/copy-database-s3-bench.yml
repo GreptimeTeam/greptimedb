@@ -75,7 +75,7 @@ on:
       cases:
         description: 'Comma-separated cases: explain_physical,packed_p1,packed_p4,packed_p4_c4,metric_plain_p4,per_table_p4,ordinary_p1,ordinary_p4'
         type: string
-        default: 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4'
+        default: 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4,per_table_p4'
       rounds:
         description: 'Benchmark rounds per image (1..5; reverses image order on alternating rounds)'
         type: number
@@ -105,7 +105,7 @@ permissions:
   contents: read
 
 env:
-  SMOKE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.smoke) || 'true' }}
+  SMOKE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.smoke) || 'false' }}
   TOPOLOGY: ${{ inputs.topology || 'distributed' }}
   DATANODES: ${{ inputs.datanodes || '2' }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag || 'v1.4.0-beta.1' }}
@@ -120,7 +120,7 @@ env:
   PARTITION_BY: ${{ inputs.partition_by || 'table_id' }}
   ORDINARY_TABLES: ${{ inputs.ordinary_tables || '2' }}
   ORDINARY_ROWS_PER_TABLE: ${{ inputs.ordinary_rows_per_table || '2000000' }}
-  CASES: ${{ inputs.cases || 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4' }}
+  CASES: ${{ inputs.cases || 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4,per_table_p4' }}
   ROUNDS: ${{ inputs.rounds || '1' }}
   EXTRA_ENV: ${{ inputs.extra_env || '' }}
   QUERY_PARALLELISM: ${{ inputs.query_parallelism || '4' }}
