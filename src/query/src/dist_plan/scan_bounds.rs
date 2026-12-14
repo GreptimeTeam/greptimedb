@@ -1679,17 +1679,18 @@ mod tests {
         assert_eq!(handler.calls.load(Ordering::SeqCst), 3);
         assert_eq!(scope.remaining_work_units(), 52);
 
-        let recorded = handler.requests.lock().unwrap();
-        assert_eq!(recorded[0].0, p1);
-        assert_eq!(recorded[0].1.region_ids, vec![r0, r1]);
-        assert_eq!(
-            recorded[0].1.filters.as_ref(),
-            &[col("ts").lt(ts_ms(10_000))]
-        );
-        assert_eq!(recorded[1].0, p2);
-        assert_eq!(recorded[1].1.region_ids, vec![r2]);
-        assert_eq!(recorded[2].1.filters.as_ref(), &[col("ts").lt(ts_ms(10))]);
-        drop(recorded);
+        {
+            let recorded = handler.requests.lock().unwrap();
+            assert_eq!(recorded[0].0, p1);
+            assert_eq!(recorded[0].1.region_ids, vec![r0, r1]);
+            assert_eq!(
+                recorded[0].1.filters.as_ref(),
+                &[col("ts").lt(ts_ms(10_000))]
+            );
+            assert_eq!(recorded[1].0, p2);
+            assert_eq!(recorded[1].1.region_ids, vec![r2]);
+            assert_eq!(recorded[2].1.filters.as_ref(), &[col("ts").lt(ts_ms(10))]);
+        }
 
         // A single range inspection can cross its reservation. Debit the
         // overage against later scans and never return partial bounds.
