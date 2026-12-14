@@ -51,8 +51,9 @@ def hourly_estimate(env):
 
 
 def plan(env):
-    image = env["GREPTIMEDB_IMAGE"]
-    if not re.fullmatch(r"greptime/greptimedb(?:-nightly)?@sha256:[0-9a-f]{64}", image):
+    timing = env.get("TIMING_BENCH") == "1"
+    image = "source" if timing else env["GREPTIMEDB_IMAGE"]
+    if not timing and not re.fullmatch(r"greptime/greptimedb(?:-nightly)?@sha256:[0-9a-f]{64}", image):
         raise ValueError("image must be an immutable greptime/greptimedb sha256 reference")
     if not re.fullmatch(r"[0-9a-f]{40}", env["EXPECTED_COMMIT"]):
         raise ValueError("expected commit must be a full lowercase source SHA")
@@ -67,12 +68,13 @@ def plan(env):
     # Reserve 45m provision, 10m queue allowance and 20m cleanup beyond the job timeout.
     hourly = hourly_estimate(env)
     reservation = hourly * Decimal(minutes + 75) / 60 + OTHER_RESERVE_USD
-    if not prior.is_finite() or prior < 0 or prior >= 15 or prior + reservation > 20:
-        raise ValueError("campaign budget exhausted: prior spend must be below $15 and leave the full attempt reserve within $20")
+    cap = 15 if timing else 20
+    if not prior.is_finite() or prior < 0 or prior >= 15 or prior + reservation > cap:
+        raise ValueError(f"campaign budget exhausted: prior spend must be below $15 and leave the full attempt reserve within ${cap}")
     return {"image": image, "expected_commit": env["EXPECTED_COMMIT"],
             "logical_tables_per_group": tables, "smoke_logical_tables": 500,
             "timeout_minutes": minutes, "prefix": owned_prefix(env["RUN_PREFIX"]),
-            "instance_type": "c6id.4xlarge", "region": env["S3_REGION"],
+            "instance_type": "c6id.8xlarge" if timing else "c6id.4xlarge", "region": env["S3_REGION"],
             "prior_estimated_usd": str(prior), "attempt_reserve_usd": str(reservation),
             "ec2_hourly_usd": str(hourly), "other_reserve_usd": str(OTHER_RESERVE_USD),
             "cost_note": "Estimate, not an AWS billing total or a hard spending cap."}
@@ -127,8 +129,15 @@ def probe(s3, bucket, prefix):
 
 def cleanup(s3, bucket, prefix):
     owned_prefix(prefix)
-    for item in entries(s3, "list_objects_v2", bucket, prefix, ("Contents",)):
-        s3.delete_object(Bucket=bucket, Key=item["Key"])
+    keys = [{"Key": item["Key"]} for item in entries(s3, "list_objects_v2", bucket, prefix, ("Contents",))]
+    if os.environ.get("TIMING_BENCH") == "1":
+        for i in range(0, len(keys), 1000):
+            response = s3.delete_objects(Bucket=bucket, Delete={"Objects": keys[i:i+1000]})
+            if response.get("Errors"):
+                raise RuntimeError("failed to clean up benchmark objects")
+    else:
+        for item in keys:
+            s3.delete_object(Bucket=bucket, Key=item["Key"])
     after = inventory(s3, bucket, prefix)
     if after["objects"]:
         raise RuntimeError("owned S3 prefix is not empty after cleanup")

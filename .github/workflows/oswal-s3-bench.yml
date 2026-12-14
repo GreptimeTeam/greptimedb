@@ -1,159 +1,76 @@
 name: Object Store WAL S3 Benchmark
+run-name: Export v2 timing on EC2 and S3
 on:
   workflow_dispatch:
     inputs:
-      smoke:
-        description: 'Smoke run: ubuntu-latest and the MinIO fixture instead of EC2 and S3, 50000 rows, one round; its numbers mean nothing'
-        type: boolean
-        default: false
-      greptimedb_tag:
-        description: 'Docker Hub greptime/greptimedb tag; nightly = the newest v*-nightly-* tag (latest is a release without the object store WAL)'
-        type: string
-        default: nightly
-      greptimedb_image:
-        description: 'Full image reference with a tag or digest; used instead of greptimedb_tag when set'
-        type: string
-        default: ''
-      images:
-        description: 'JSON list of 2..4 {"label", "image"} to compare on one instance instead of greptimedb_tag and greptimedb_image: every cell runs once per image, in an order that reverses every other round; a label is up to 8 lowercase letters and digits, an image a full reference with a tag or digest, the first the reference of the ratios'
-        type: string
-        default: ''
-      warmup:
-        description: Before round 1, run the first load cell once per image and leave it out of every statistic
-        type: boolean
-        default: false
-      configs:
-        description: 'WAL configurations: R (Raft Engine, sync_write), R0 (Raft Engine, standalone default), D (durable), E (enqueued)'
-        type: string
-        default: R,D,E
-      extra_env:
-        description: 'Environment for every GreptimeDB container: a JSON object or K=V lines'
-        type: string
-        default: ''
-      restart:
-        description: 'After each load, SIGKILL the server, restart it on the same prefix and data home, and time recovery; object store cells set the WAL seal interval to 100ms, and E cannot restart'
-        type: boolean
-        default: false
-      groups:
-        description: 'JSON list of cell groups, each overriding configs, extra_env, concurrency, rounds, rows, restart, plus idle_seconds and partitions (regions of the loaded table), or mode crash with cycles, kill_after [min, max] and pin, or mode drop with write_seconds; empty = one group from the inputs above'
-        type: string
-        default: ''
-      instance_type:
-        description: EC2 instance type in the bucket region; the d of c6id gives a local NVMe instance store for the Raft Engine WAL
-        type: string
-        default: c6id.2xlarge
-      concurrency:
-        description: Comma-separated loader concurrency levels
-        type: string
-        default: '1,8'
-      rows:
-        description: Dataset rows (2000000 = o11ybench profile D)
-        type: number
-        default: 2000000
-      batch_rows:
-        description: Rows per write request
-        type: number
-        default: 1000
-      rounds:
-        description: Rounds; the configuration and image order alternates between rounds (R, D, E then E, D, R)
-        type: number
-        default: 2
-      runtime_image:
-        description: 'o11ybench runtime image: auto = AWS ECR Public; explicit tag/digest overrides'
-        type: string
-        default: auto
       benchmark_timeout_minutes:
-        description: Benchmark job timeout in minutes (1..360)
+        description: 'Release builds and measurements on one instance'
         type: number
-        default: 240
-      janitor_ttl_hours:
-        description: Instance lifetime before janitor eligibility (1..168 hours; at least timeout + 2h)
-        type: number
-        default: 8
+        default: 210
+      prior_spend_usd:
+        description: 'Cumulative estimate for earlier attempts, including failures'
+        type: string
+        required: true
 permissions:
   contents: read
+concurrency:
+  group: export-v2-timing-aws
+  cancel-in-progress: false
 env:
-  SMOKE: ${{ inputs.smoke }}
-  GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
-  GREPTIMEDB_IMAGE_INPUT: ${{ inputs.greptimedb_image }}
-  OSWAL_IMAGES: ${{ inputs.images }}
-  WARMUP: ${{ inputs.warmup }}
-  CONFIGS: ${{ inputs.configs }}
-  EXTRA_ENV: ${{ inputs.extra_env }}
-  RESTART: ${{ inputs.restart }}
-  OSWAL_GROUPS: ${{ inputs.groups }}
-  REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
-  CONCURRENCY: ${{ inputs.concurrency }}
-  ROWS: ${{ inputs.rows }}
-  BATCH_ROWS: ${{ inputs.batch_rows }}
-  ROUNDS: ${{ inputs.rounds }}
-  RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'public.ecr.aws/i8k6a5e1/greptime/o11ybenchruntime:77a84e1c8136@sha256:c482993ec177b026235d6cd0c61d4fb6d6f1088bc78bdc0e5964a5398de6dba0' }}
+  EXPECTED_COMMIT: ${{ github.sha }}
+  LOGICAL_TABLES_PER_GROUP: '1000'
+  EC2_HOURLY_USD: '1.8816'
+  TIMING_BENCH: '1'
   BENCHMARK_TIMEOUT_MINUTES: ${{ inputs.benchmark_timeout_minutes }}
-  JANITOR_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
+  PRIOR_SPEND_USD: ${{ inputs.prior_spend_usd }}
+  RUN_PREFIX: metric-snapshot-bench/${{ github.run_id }}-${{ github.run_attempt }}/
+  S3_BUCKET: ${{ vars.AWS_CI_TEST_BUCKET }}
+  S3_REGION: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
+  RUNNER_REGION: ${{ vars.EC2_RUNNER_REGION }}
 jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       instance_type: ${{ steps.runner.outputs.instance_type }}
-      greptimedb_images: ${{ steps.images.outputs.greptimedb_images }}
-      runtime_image: ${{ steps.runtime.outputs.runtime_image }}
+      run_id: ${{ steps.identity.outputs.run_id }}
+      run_prefix: ${{ steps.identity.outputs.run_prefix }}
     steps:
     - uses: actions/checkout@v4
       with:
         path: greptimedb
         persist-credentials: false
-    - name: Test benchmark scripts
+    - name: Test benchmark boundaries
       run: |
-        python3 greptimedb/tests/perf/test_oswal_s3_bench_scripts.py
-        python3 greptimedb/tests/perf/test_ci_runner_scripts.py
-    - name: Validate plan, budgets and image tag
-      id: plan
+        python3 -m py_compile greptimedb/.github/scripts/export-timing.py
+        TIMING_BENCH=0 python3 greptimedb/.github/scripts/tests/test_metric_snapshot_s3_ops.py
+        python3 greptimedb/.github/scripts/tests/test_metric_snapshot_fixture.py
+        python3 greptimedb/.github/scripts/tests/test_metric_snapshot_s3_bench.py
+    - name: Validate source, scale, region and cumulative budget
+      run: python3 greptimedb/.github/scripts/metric-snapshot-s3-ops.py plan
+    - name: Bind resource ownership to this validated attempt
+      id: identity
       run: |
-        python3 greptimedb/.github/scripts/oswal-s3-bench.py plan --smoke "$SMOKE" \
-          --concurrency "$CONCURRENCY" --rows "$ROWS" --batch-rows "$BATCH_ROWS" --rounds "$ROUNDS" \
-          --configs "$CONFIGS" --extra-env "$EXTRA_ENV" --restart "$RESTART" --groups "$OSWAL_GROUPS" \
-          --images "$OSWAL_IMAGES" --warmup "$WARMUP" \
-          --timeout-minutes "$BENCHMARK_TIMEOUT_MINUTES" --ttl-hours "$JANITOR_TTL_HOURS"
-        python3 greptimedb/.github/scripts/oswal-s3-bench.py image --tag "$GREPTIMEDB_TAG" --image "$GREPTIMEDB_IMAGE_INPUT" \
-          --images "$OSWAL_IMAGES"
-    - name: Configure AWS credentials for ECR Public
-      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
-      uses: aws-actions/configure-aws-credentials@v4
-      with:
-        aws-access-key-id: ${{ secrets.AWS_ECR_ACCESS_KEY_ID }}
-        aws-secret-access-key: ${{ secrets.AWS_ECR_SECRET_ACCESS_KEY }}
-        aws-region: us-east-1
-    - name: Login to Amazon ECR Public
-      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
-      uses: aws-actions/amazon-ecr-login@v2
-      with:
-        registry-type: public
-    - name: Pull every GreptimeDB image and record its version
-      id: images
+        echo "run_id=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        echo "run_prefix=$RUN_PREFIX" >> "$GITHUB_OUTPUT"
+    - uses: astral-sh/setup-uv@v6
+    - name: Check S3 access before allocating EC2
       env:
-        REQUESTED_IMAGES: ${{ steps.plan.outputs.requested_images }}
-      run: bash greptimedb/.github/scripts/oswal-s3-bench-run.sh check-images "$REQUESTED_IMAGES"
-    - name: Resolve CI runner
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/metric-snapshot-s3-ops.py probe
+    - name: Resolve the fixed benchmark runner
       id: runner
-      run: python3 greptimedb/.github/scripts/ci-runner-config.py --provider AWS --instance-type "$REQUESTED_INSTANCE_TYPE"
-    - name: Check bucket and runner regions
-      env:
-        BUCKET_REGION: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
-        RUNNER_REGION: ${{ vars.EC2_RUNNER_REGION }}
-      run: python3 greptimedb/.github/scripts/oswal-s3-bench.py regions --bucket "$BUCKET_REGION" --runner "$RUNNER_REGION"
-    - name: Pin the runtime image digest
-      id: runtime
-      run: bash greptimedb/.github/scripts/oswal-s3-bench-run.sh check-runtime "$RUNTIME_IMAGE"
+      run: python3 greptimedb/.github/scripts/ci-runner-config.py --provider AWS --instance-type c6id.8xlarge
   provision:
     needs: validate
-    if: ${{ !inputs.smoke }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
       label: ${{ steps.aws.outputs.label }}
       instance_id: ${{ steps.aws.outputs.instance_id }}
       runner_name: ${{ steps.aws.outputs.runner_name }}
+      started_at: ${{ steps.start.outputs.started_at }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -163,139 +80,169 @@ jobs:
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        aws-region: ${{ vars.EC2_RUNNER_REGION }}
+        aws-region: ${{ env.RUNNER_REGION }}
     - uses: astral-sh/setup-uv@v6
+    - name: Record allocation start
+      id: start
+      run: echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
     - name: Create ephemeral EC2 runner
       id: aws
       env:
         GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
-        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_REGION: ${{ env.RUNNER_REGION }}
         AWS_EC2_IMAGE_ID: ${{ vars.BENCHMARK_EC2_IMAGE_ID || 'auto' }}
         AWS_EC2_INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
         AWS_EC2_SUBNET_ID: ${{ vars.EC2_RUNNER_SUBNET_ID }}
         AWS_EC2_SECURITY_GROUP_ID: ${{ vars.EC2_RUNNER_SECURITY_GROUP_ID }}
         AWS_EC2_SYSTEM_DISK_GIB: '60'
-        AWS_EC2_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
-        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        AWS_EC2_TTL_HOURS: '6'
+        AWS_EC2_RUN_ID: ${{ needs.validate.outputs.run_id }}
       run: uv run greptimedb/.github/scripts/aws-ec2-runner-provision.py
   benchmark:
     needs:
     - validate
     - provision
-    if: ${{ !cancelled() && needs.validate.result == 'success' && (inputs.smoke || needs.provision.result == 'success') }}
-    runs-on: ${{ inputs.smoke && 'ubuntu-latest' || needs.provision.outputs.label }}
+    runs-on: ${{ needs.provision.outputs.label }}
     timeout-minutes: ${{ fromJSON(format('{0}', inputs.benchmark_timeout_minutes)) }}
     env:
-      INSTANCE_TYPE: ${{ inputs.smoke && 'ubuntu-latest' || needs.validate.outputs.instance_type }}
-      GREPTIMEDB_IMAGES: ${{ needs.validate.outputs.greptimedb_images }}
-      RUNTIME_IMAGE: ${{ needs.validate.outputs.runtime_image }}
-      RUN_PREFIX: oswal-bench/${{ github.run_id }}-${{ github.run_attempt }}
-      OWNER: o11ybench-oswal-${{ github.run_id }}-${{ github.run_attempt }}
-      RESULTS: ${{ github.workspace }}/oswal-results
-      CORPUS_DIR: ${{ github.workspace }}/oswal-corpus
-      PLAN: ${{ github.workspace }}/oswal-results/plan.json
-      WAL_ROOT: /mnt/oswal-wal
-      S3_BUCKET: ${{ inputs.smoke && 'greptime' || vars.AWS_CI_TEST_BUCKET }}
-      S3_REGION: ${{ inputs.smoke && 'us-west-2' || vars.AWS_CI_TEST_BUCKET_REGION }}
-      S3_ENDPOINT: ${{ inputs.smoke && 'http://127.0.0.1:9000' || '' }}
-      S3_CONTAINER_ENDPOINT: ${{ inputs.smoke && 'http://host.docker.internal:9000' || '' }}
+      RUN_PREFIX: ${{ needs.validate.outputs.run_prefix }}
+      RESULTS: ${{ github.workspace }}/export-results
+      DISK_ROOT: /mnt/metric-snapshot-disk
+      DATA_ROOT: /mnt/metric-snapshot-disk/data
     steps:
     - uses: actions/checkout@v4
       with:
         path: greptimedb
         persist-credentials: false
-    - name: Set up benchmark dependencies
-      uses: ./greptimedb/.github/actions/setup-linux-runner
-      with:
-        tools: curl jq python3 rsync
-        expected-architecture: x86_64
+        fetch-depth: 64
+    - name: Install native build tools
+      run: |
+        sudo -n apt-get update
+        sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends build-essential clang libclang-dev lld cmake pkg-config libssl-dev protobuf-compiler git curl iproute2 libudev-dev zlib1g-dev
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
     - uses: astral-sh/setup-uv@v6
-    - name: Start the MinIO fixture
-      if: inputs.smoke
+    - name: Mount the temporary local File data disk
       run: |
-        bash greptimedb/.github/scripts/pull-benchmark-image.sh greptime/minio:2024
-        docker compose -f greptimedb/tests-integration/fixtures/docker-compose.yml up -d --wait minio
-    - name: Configure AWS credentials for ECR Public
-      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
-      uses: aws-actions/configure-aws-credentials@v4
-      with:
-        aws-access-key-id: ${{ secrets.AWS_ECR_ACCESS_KEY_ID }}
-        aws-secret-access-key: ${{ secrets.AWS_ECR_SECRET_ACCESS_KEY }}
-        aws-region: us-east-1
-    - name: Login to Amazon ECR Public
-      if: startsWith(env.RUNTIME_IMAGE, 'public.ecr.aws/')
-      uses: aws-actions/amazon-ecr-login@v2
-      with:
-        registry-type: public
-    - name: Pull and check images, write the plan
+        device=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
+        test -n "$device"
+        if [[ "$(lsblk -nro TYPE "$device" | wc -l)" -ne 1 ]] || findmnt --source "$device" >/dev/null; then
+          echo 'Refusing partitioned or mounted instance storage' >&2
+          exit 1
+        fi
+        probe_status=0
+        sudo -n blkid -p "$device" || probe_status=$?
+        if ((probe_status != 2)); then
+          echo 'Refusing a disk with an existing signature or an unsuccessful signature probe' >&2
+          exit 1
+        fi
+        sudo -n mkfs.ext4 -q "$device"
+        sudo -n mkdir -p "$DISK_ROOT"
+        sudo -n mount -o noatime "$device" "$DISK_ROOT"
+        sudo -n chown "$(id -u):$(id -g)" "$DISK_ROOT"
+        findmnt -no SOURCE,FSTYPE -T "$DISK_ROOT"
+    - name: Probe the real same-region S3 bucket
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/metric-snapshot-s3-ops.py probe
+    - name: Build all three revisions on the same local disk
+      working-directory: greptimedb
+      env:
+        CARGO_PROFILE_RELEASE_DEBUG: '0'
+        CARGO_NET_RETRY: '5'
+        RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
       run: |
-        bash greptimedb/.github/scripts/oswal-s3-bench-run.sh pull
-        python3 greptimedb/.github/scripts/oswal-s3-bench.py plan --smoke "$SMOKE" --output "$PLAN" \
-          --concurrency "$CONCURRENCY" --rows "$ROWS" --batch-rows "$BATCH_ROWS" --rounds "$ROUNDS" \
-          --configs "$CONFIGS" --extra-env "$EXTRA_ENV" --restart "$RESTART" --groups "$OSWAL_GROUPS" \
-          --images "$OSWAL_IMAGES" --warmup "$WARMUP"
-        python3 greptimedb/.github/scripts/oswal-s3-bench.py manifest --results "$RESULTS" --images "$GREPTIMEDB_IMAGES" \
-          --runtime-image "$RUNTIME_IMAGE" --instance-type "$INSTANCE_TYPE" --region "$S3_REGION" --prefix "$RUN_PREFIX"
-    - name: Probe the bucket
+        mkdir -p "$RESULTS" "$DATA_ROOT"
+        export CARGO_TARGET_DIR="$DISK_ROOT/target"
+        exec > >(tee "$RESULTS/build.log") 2>&1
+        {
+          uptime; nproc; free -h; df -h "$DISK_ROOT"; findmnt -T "$DISK_ROOT"
+          echo "$S3_REGION c6id.8xlarge $GITHUB_SHA"
+          git log -3 --format='%H %s'
+          git rev-list --count bc2e1c1cb5..c8f3a80be6
+          for pair in base:bc2e1c1cb5c36c337780fbead580d47049890537 main:c8f3a80be647ef9974b9a35fca2a745b1073b724 timing:$GITHUB_SHA; do
+            git switch --detach "${pair#*:}"
+            git rev-parse HEAD
+            rustc --version
+            cargo build --release --locked --bin greptime -j 24
+            cp "$CARGO_TARGET_DIR/release/greptime" "$DISK_ROOT/${pair%:*}"
+            sha256sum "$DISK_ROOT/${pair%:*}"
+            "$DISK_ROOT/${pair%:*}" --version
+          done
+        }
+      shell: bash
+    - name: Prepare Python dependencies
+      run: uv venv --python 3.12 && uv pip install numpy pyarrow boto3 psutil
+    - name: Measure local and cold inputs, limited upload and packed Metric
       env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.smoke && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.smoke && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
-      run: uv run greptimedb/.github/scripts/oswal-s3-bench.py probe --bucket "$S3_BUCKET" --region "$S3_REGION" --endpoint "$S3_ENDPOINT" --prefix "$RUN_PREFIX"
-    - name: Prepare the Raft Engine WAL directory
-      run: bash greptimedb/.github/scripts/oswal-s3-bench-run.sh wal-disk "$WAL_ROOT"
-    - name: Generate the dataset once
-      run: bash greptimedb/.github/scripts/oswal-s3-bench-run.sh generate
-    - name: Load every cell
-      env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.smoke && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.smoke && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
-      run: bash greptimedb/.github/scripts/oswal-s3-bench-run.sh cells
-    - name: Summary
-      if: always()
-      run: python3 greptimedb/.github/scripts/oswal-s3-bench-summary.py --root "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
-    - name: Delete the run's S3 prefix
-      if: always()
-      env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.smoke && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.smoke && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
-      run: uv run greptimedb/.github/scripts/oswal-s3-bench.py cleanup --bucket "$S3_BUCKET" --region "$S3_REGION" --endpoint "$S3_ENDPOINT" --prefix "$RUN_PREFIX"
-    - name: Check the results hold no credentials
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: timeout --signal=INT --kill-after=1m 120m .venv/bin/python -u greptimedb/.github/scripts/export-timing.py
+    - name: Check results for credentials
+      id: scrub
       if: always()
       env:
-        AWS_ACCESS_KEY_ID: ${{ inputs.smoke && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.smoke && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
-      run: bash greptimedb/.github/scripts/oswal-s3-bench-run.sh scrub
-    - name: Upload results (no corpus)
-      if: always()
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: python3 greptimedb/.github/scripts/metric-snapshot-s3-ops.py scrub
+    - name: Upload bounded-retention evidence
+      if: ${{ always() && steps.scrub.outcome == 'success' }}
       uses: actions/upload-artifact@v4
       with:
-        name: oswal-s3-bench-${{ inputs.smoke && 'smoke' || 'ec2' }}-${{ github.run_id }}-${{ github.run_attempt }}
+        name: export-timing-${{ github.run_id }}-${{ github.run_attempt }}
         path: ${{ env.RESULTS }}
         if-no-files-found: warn
         retention-days: 14
   teardown:
     needs:
+    - validate
     - provision
-    - benchmark
-    if: ${{ always() && !inputs.smoke && (needs.provision.outputs.instance_id != '' || needs.provision.result != 'skipped') }}
+    # Start alongside the benchmark so an offline runner cannot hold cleanup in its queue.
+    if: ${{ always() && needs.validate.outputs.run_id != '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RUN_PREFIX: ${{ needs.validate.outputs.run_prefix }}
     steps:
     - uses: actions/checkout@v4
       with:
         path: greptimedb
         persist-credentials: false
+    - uses: astral-sh/setup-uv@v6
+    - name: Wait for completion within the allocation deadline
+      if: ${{ !cancelled() && needs.provision.result == 'success' && needs.provision.outputs.started_at != '' }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        STARTED_AT: ${{ needs.provision.outputs.started_at }}
+      run: python3 greptimedb/.github/scripts/metric-snapshot-s3-ops.py wait-for-benchmark --started-at "$STARTED_AT"
     - uses: aws-actions/configure-aws-credentials@v4
+      if: ${{ always() && needs.provision.result != 'skipped' }}
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        aws-region: ${{ vars.EC2_RUNNER_REGION }}
-    - uses: astral-sh/setup-uv@v6
-    - name: Delete EC2 and unregister runner
+        aws-region: ${{ env.RUNNER_REGION }}
+    - name: Delete EC2, its temporary disks and runner registration
+      if: ${{ always() && needs.provision.result != 'skipped' }}
       env:
         GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
-        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_REGION: ${{ env.RUNNER_REGION }}
         AWS_EC2_INSTANCE_ID: ${{ needs.provision.outputs.instance_id }}
         AWS_EC2_RUNNER_NAME: ${{ needs.provision.outputs.runner_name }}
-        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        AWS_EC2_RUN_ID: ${{ needs.validate.outputs.run_id }}
       run: uv run greptimedb/.github/scripts/aws-ec2-runner-teardown.py
+    - name: Remove and verify only this run's S3 prefix
+      if: always()
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/metric-snapshot-s3-ops.py cleanup
+    - name: Estimate the cumulative cloud cost
+      if: ${{ always() && needs.provision.outputs.started_at != '' }}
+      env:
+        STARTED_AT: ${{ needs.provision.outputs.started_at }}
+      shell: bash
+      run: python3 greptimedb/.github/scripts/metric-snapshot-s3-ops.py cost --started-at "$STARTED_AT" | tee -a "$GITHUB_STEP_SUMMARY"
