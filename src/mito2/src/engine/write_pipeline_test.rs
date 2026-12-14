@@ -51,7 +51,9 @@ use crate::engine::object_store_wal_test::{
 };
 use crate::engine::staging_test::enter_staging;
 use crate::region::MitoRegionRef;
-use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
+use crate::request::{
+    BackgroundNotify, OptionOutputTx, SenderWriteRequest, WorkerRequest, WriteRequest,
+};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, put_rows, reopen_region,
     rows_schema,
@@ -194,11 +196,30 @@ async fn test_inflight_write_is_invisible_until_durable() {
     let region = engine.get_region(region_id).unwrap();
 
     log_store.hold_creates();
-    let write = put_range(&engine, region_id, &schema, 0, 3);
-    wait_parked(&log_store, 1).await;
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let (tx, mut write) = oneshot::channel();
+    let request = WriteRequest::new(
+        region_id,
+        OpType::Put,
+        rows_of(&schema, build_rows(0, 3)),
+        Some(region.metadata()),
+    )
+    .unwrap();
+    let request = WorkerRequest::Write(SenderWriteRequest {
+        sender: OptionOutputTx::from(tx),
+        request,
+    });
+    engine
+        .inner
+        .workers
+        .submit_to_worker(region_id, request)
+        .await
+        .unwrap();
+    assert_eq!(1, wait_paused(paused).await);
+    assert!(write.try_recv().is_err());
     assert_eq!(0, count_rows(&engine, region_id).await);
     assert_eq!(0, region.version_control.committed_sequence());
-    assert!(!write.is_finished());
+    resume.send(()).unwrap();
 
     log_store.release_creates();
     assert_eq!(3, write.await.unwrap().unwrap());
@@ -923,6 +944,37 @@ async fn test_inflight_writes_count_toward_region_write_buffer() {
         .expect("the stalled write never went on");
     assert_eq!(1, stalled.unwrap().unwrap());
     assert_eq!(51, count_rows(&engine, region_id).await);
+}
+
+/// A write stalled by its region's writes in flight goes on without another request when they
+/// move to the memtables and make the engine's write buffer stall.
+#[tokio::test]
+async fn test_stalled_write_goes_on_when_applied_writes_stall_engine() {
+    let mut env = TestEnv::with_prefix("pipeline-region-buffer-engine-stall").await;
+    let rows = build_rows(0, 500);
+    let config = MitoConfig {
+        default_region_write_buffer_size: ReadableSize(estimated_size(rows.clone())),
+        global_write_buffer_size: ReadableSize::kb(1),
+        global_write_buffer_reject_size: ReadableSize::gb(1),
+        ..Default::default()
+    };
+    let (engine, log_store) = new_engine(&mut env, config).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+
+    log_store.hold_creates();
+    let held = put(&engine, region_id, rows_of(&schema, rows), false);
+    wait_parked(&log_store, 1).await;
+    let stalled = put_range(&engine, region_id, &schema, 500, 501);
+    wait_until(|| engine.stalling_count(region_id) == 1).await;
+
+    log_store.release_creates();
+    assert_eq!(500, held.await.unwrap().unwrap());
+    let stalled = tokio::time::timeout(WAIT, stalled)
+        .await
+        .expect("the stalled write never went on");
+    assert_eq!(1, stalled.unwrap().unwrap());
+    assert_eq!(501, count_rows(&engine, region_id).await);
 }
 
 /// The writes in flight of staging regions count toward the memtables staging regions may hold.

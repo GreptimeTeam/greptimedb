@@ -110,7 +110,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// behind it whose append has completed.
     pub(crate) async fn apply_front_write(&mut self, result: Option<Result<AppendBatchResponse>>) {
         // Safety: the caller waited for the front write.
-        let write = self.inflight_writes.queue.pop_front().unwrap();
+        let write = self.inflight_writes.pop_front().unwrap();
         self.apply_write(write, result).await;
         self.apply_ready_writes().await;
     }
@@ -125,7 +125,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     None => break,
                 },
             };
-            let write = self.inflight_writes.queue.pop_front().unwrap();
+            let write = self.inflight_writes.pop_front().unwrap();
             self.apply_write(write, result).await;
         }
     }
@@ -832,11 +832,12 @@ impl<S> RegionWorkerLoop<S> {
 
     /// Returns true if the engine needs to reject some write requests.
     pub(crate) fn should_reject_write(&self) -> bool {
-        // If memory usage reaches high threshold (we should also consider stalled requests and
-        // writes in flight) returns true.
+        // A write leaves the in-flight bytes after the memtables take it, so reading them first
+        // counts every write in one of the two.
+        let inflight_bytes = self.inflight_writes.engine_bytes();
         self.write_buffer_manager.memory_usage()
             + self.stalled_requests.estimated_size
-            + self.inflight_writes.engine_bytes()
+            + inflight_bytes
             >= self.config.global_write_buffer_reject_size.as_bytes() as usize
     }
 
@@ -929,7 +930,7 @@ struct Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        self.engine_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.engine_bytes.fetch_sub(self.bytes, Ordering::Release);
         if let Some((staging_regions, bytes)) = &self.staging {
             staging_regions.release_pending(*bytes);
         }
@@ -946,6 +947,8 @@ pub(crate) struct InFlightWrites {
     staging_regions: StagingRegionsRef,
     /// Number of batches in flight.
     batches: IntGauge,
+    /// Estimated size of the writes in flight of each region.
+    region_bytes: HashMap<RegionId, usize>,
     /// Whether the worker applied a write of a region with stalled requests.
     retry_stalled: bool,
 }
@@ -963,6 +966,7 @@ impl InFlightWrites {
             engine_bytes,
             staging_regions,
             batches,
+            region_bytes: HashMap::new(),
             retry_stalled: false,
         }
     }
@@ -972,15 +976,27 @@ impl InFlightWrites {
     }
 
     fn engine_bytes(&self) -> usize {
-        self.engine_bytes.load(Ordering::Relaxed)
+        self.engine_bytes.load(Ordering::Acquire)
     }
 
     /// Returns the estimated size of the writes of `region_id` in flight.
     pub(crate) fn region_bytes(&self, region_id: RegionId) -> usize {
-        self.queue
-            .iter()
-            .filter_map(|write| write.region_bytes.get(&region_id))
-            .sum()
+        self.region_bytes.get(&region_id).copied().unwrap_or(0)
+    }
+
+    /// Takes the front write, whose size the regions no longer count as it moves to their
+    /// memtables.
+    fn pop_front(&mut self) -> Option<InFlightWrite> {
+        let write = self.queue.pop_front()?;
+        for (region_id, bytes) in &write.region_bytes {
+            if let hash_map::Entry::Occupied(mut entry) = self.region_bytes.entry(*region_id) {
+                *entry.get_mut() -= bytes;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+        }
+        Some(write)
     }
 
     /// Returns whether the worker applied a write of a region with stalled requests since the
@@ -997,6 +1013,9 @@ impl InFlightWrites {
         region_bytes: HashMap<RegionId, usize>,
         staging_bytes: usize,
     ) {
+        for (region_id, bytes) in &region_bytes {
+            *self.region_bytes.entry(*region_id).or_default() += bytes;
+        }
         let bytes = region_bytes.values().sum();
         self.engine_bytes.fetch_add(bytes, Ordering::Relaxed);
         let staging = (staging_bytes > 0).then(|| {
