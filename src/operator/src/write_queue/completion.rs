@@ -28,18 +28,10 @@ use crate::write_queue::settlement::FinalSettlement;
 /// caller cannot reach this state. The entry still refuses a second
 /// publication so the single-settlement invariant lives in the entry itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct AlreadySettled;
 
 /// The result of waiting for a record settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum CompletionWait {
     /// A terminal settlement was published before the completion deadline.
     ///
@@ -64,10 +56,6 @@ pub(crate) enum CompletionWait {
 /// The handle retains the completion entry, which owns the completion charge
 /// and the record-slot charge. It does not retain the record or its payload
 /// charge.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct CompletionHandle {
     entry: Arc<CompletionEntry>,
 }
@@ -78,10 +66,6 @@ pub(crate) struct CompletionHandle {
 /// Settlement is published once; waiters only observe it. The entry owns both
 /// the completion charge and the record-slot charge, so they are released
 /// together when the last owner of the entry is dropped.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct CompletionEntry {
     state: Mutex<Option<CompletionState>>,
     notify: Notify,
@@ -100,19 +84,11 @@ pub(crate) struct CompletionEntry {
 /// be scheduled does not. The instant is sampled while the entry's state lock
 /// is held, so it is the logical linearization point of the settlement.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 struct CompletionState {
     settlement: FinalSettlement,
     settled_at: Instant,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl CompletionEntry {
     /// Creates an unsettled entry that owns `completion_charge` and
     /// `record_slot`.
@@ -203,10 +179,6 @@ impl CompletionEntry {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl CompletionHandle {
     /// Creates an observer handle sharing `entry`.
     ///
