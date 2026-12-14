@@ -122,10 +122,10 @@ lazy_static! {
             exponential_buckets(0.01, 10.0, 6).unwrap(),
         )
         .unwrap();
-    /// Number of writes whose WAL append is in flight in each worker.
+    /// Number of submitted write batches each worker has not applied yet.
     pub static ref WRITE_INFLIGHT_BATCHES: IntGaugeVec = register_int_gauge_vec!(
             "greptime_mito_write_inflight_batches",
-            "mito writes whose WAL append is in flight in each worker",
+            "mito submitted write batches waiting to be applied in each worker",
             &[WORKER_LABEL]
         ).unwrap();
     /// Elapsed time a worker waits for its writes in flight, by the reason it waits.

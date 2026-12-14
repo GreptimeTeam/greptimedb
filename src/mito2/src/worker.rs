@@ -42,7 +42,7 @@ pub(crate) use handle_write::test_hooks as write_test_hooks;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -277,6 +277,7 @@ impl WorkerGroup {
         let node_lease = Arc::new(NodeLease::default());
         let granted_leases = Arc::new(GrantedLeases::default());
         let staging_regions = StagingRegionsRef::default();
+        let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
 
         let workers = (0..config.num_workers)
@@ -312,6 +313,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    inflight_write_bytes: inflight_write_bytes.clone(),
                     stalling_count: WRITE_STALLING.with_label_values(&[&id_string]),
                 }
                 .start()
@@ -599,6 +601,7 @@ impl WorkerGroup {
         let node_lease = Arc::new(NodeLease::default());
         let granted_leases = Arc::new(GrantedLeases::default());
         let staging_regions = StagingRegionsRef::default();
+        let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
         let workers = (0..config.num_workers)
             .map(|id| {
@@ -639,6 +642,7 @@ impl WorkerGroup {
                     node_lease: node_lease.clone(),
                     granted_leases: granted_leases.clone(),
                     staging_regions: staging_regions.clone(),
+                    inflight_write_bytes: inflight_write_bytes.clone(),
                     stalling_count,
                 }
                 .start()
@@ -788,6 +792,8 @@ struct WorkerStarter<S> {
     node_lease: Arc<NodeLease>,
     granted_leases: Arc<GrantedLeases>,
     staging_regions: StagingRegionsRef,
+    /// Estimated size of the writes in flight in all workers.
+    inflight_write_bytes: Arc<AtomicUsize>,
     stalling_count: IntGauge,
 }
 
@@ -830,6 +836,7 @@ impl<S: LogStore> WorkerStarter<S> {
             sender: sender.clone(),
             receiver,
             inflight_writes: InFlightWrites::new(
+                self.inflight_write_bytes,
                 WRITE_INFLIGHT_BATCHES.with_label_values(&[&id_string]),
             ),
             wal_flush_receiver: self.wal.subscribe_flush_candidates(),
@@ -938,6 +945,12 @@ pub(crate) struct RegionWorker {
 }
 
 impl RegionWorker {
+    /// Returns the number of requests waiting in the worker's channel.
+    #[cfg(test)]
+    pub(crate) fn queued_requests(&self) -> usize {
+        self.sender.max_capacity() - self.sender.capacity()
+    }
+
     /// Submits request to background worker thread.
     async fn submit_request(&self, request: WorkerRequest) -> Result<()> {
         self.try_submit_request(request)
@@ -1460,7 +1473,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         // memory.
                         self.maybe_flush_worker();
                         // A flush job is finished, handles stalled requests.
-                        self.handle_stalled_requests().await;
+                        self.pipeline_stalled_requests().await;
                         continue;
                     }
                 }
@@ -1503,7 +1516,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 // Always checks whether we could process stalled requests to avoid a request
                 // hangs too long.
                 // If the channel is closed, do nothing.
-                self.handle_stalled_requests().await;
+                self.pipeline_stalled_requests().await;
             }
 
             // Try to recv more requests from the channel.
@@ -1596,7 +1609,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) {
         // Any request other than a write may change a region's state.
         if !general_requests.is_empty() || !ddl_requests.is_empty() {
-            self.drain_writes(DrainReason::Request).await;
+            // Once the worker stops running, its stop request is among them.
+            let reason = if self.running.load(Ordering::Relaxed) {
+                DrainReason::Request
+            } else {
+                DrainReason::Stop
+            };
+            self.drain_writes(reason).await;
         }
         for worker_req in general_requests.drain(..) {
             match worker_req {

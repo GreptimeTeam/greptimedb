@@ -30,6 +30,7 @@ use log_store::ObjectStoreLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use object_store::ObjectStore;
 use object_store::services::Memory;
+use prost::Message;
 use store_api::logstore::LogStore;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
@@ -38,25 +39,29 @@ use store_api::region_request::{
     RegionFlushRequest, RegionPutRequest, RegionRequest,
 };
 use store_api::storage::RegionId;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
+use crate::engine::listener::FlushCancellationListener;
 use crate::engine::object_store_wal_test::{
     count_rows, create_region, scan_rows, stored_entry_ids, wait_until, wal_config, wal_options,
 };
-use crate::metrics::WRITE_INFLIGHT_BATCHES;
 use crate::region::MitoRegionRef;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, put_rows, reopen_region,
     rows_schema,
 };
+use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::CHECK_REGION_INTERVAL;
 use crate::worker::write_test_hooks as test_hooks;
 
 /// How long a test waits to see that something does not happen.
 const SETTLE: Duration = Duration::from_millis(200);
+/// How long a test waits for something that must happen.
+const WAIT: Duration = Duration::from_secs(10);
 
 async fn new_log_store() -> Arc<ObjectStoreLogStore> {
     ObjectStoreLogStore::try_new(
@@ -133,8 +138,20 @@ async fn assert_pending<T>(task: &JoinHandle<T>) {
     assert!(!task.is_finished());
 }
 
-fn inflight_batches() -> i64 {
-    WRITE_INFLIGHT_BATCHES.with_label_values(&["0"]).get()
+/// Waits until the store holds `n` appends.
+async fn wait_parked(log_store: &ObjectStoreLogStore, n: usize) {
+    tokio::time::timeout(WAIT, log_store.wait_for_parked_creates(n))
+        .await
+        .unwrap_or_else(|_| panic!("the worker never submitted append {n}"))
+        .unwrap();
+}
+
+/// Waits until the worker pauses, and returns the number of batches it has in flight.
+async fn wait_paused(paused: oneshot::Receiver<usize>) -> usize {
+    tokio::time::timeout(WAIT, paused)
+        .await
+        .expect("the worker never paused")
+        .unwrap()
 }
 
 fn last_entry_id(region: &MitoRegionRef) -> u64 {
@@ -151,17 +168,15 @@ async fn test_inflight_write_is_invisible_until_durable() {
 
     log_store.hold_creates();
     let write = put_range(&engine, region_id, &schema, 0, 3);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     assert_pending(&write).await;
     assert_eq!(0, count_rows(&engine, region_id).await);
     assert_eq!(0, region.version_control.committed_sequence());
-    assert_eq!(1, inflight_batches());
 
     log_store.release_creates();
     assert_eq!(3, write.await.unwrap().unwrap());
     assert_eq!(3, count_rows(&engine, region_id).await);
     assert_eq!(3, region.version_control.committed_sequence());
-    assert_eq!(0, inflight_batches());
 }
 
 #[tokio::test]
@@ -174,12 +189,11 @@ async fn test_worker_submits_while_a_write_is_in_flight() {
 
     log_store.hold_creates();
     let write_a = put_range(&engine, a, &schema, 0, 3);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     // The worker submits the second write while the first is in flight, so the store seals
     // and creates a second object.
     let write_b = put_range(&engine, b, &schema, 0, 2);
-    log_store.wait_for_parked_creates(2).await.unwrap();
-    assert_eq!(2, inflight_batches());
+    wait_parked(&log_store, 2).await;
     assert!(!write_a.is_finished());
     assert!(!write_b.is_finished());
     assert_eq!(0, count_rows(&engine, b).await);
@@ -200,9 +214,9 @@ async fn test_failed_append_fails_every_inflight_write() {
 
     log_store.hold_creates();
     let write_a = put_range(&engine, region_id, &schema, 0, 3);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     let write_b = put_range(&engine, region_id, &schema, 3, 5);
-    log_store.wait_for_parked_creates(2).await.unwrap();
+    wait_parked(&log_store, 2).await;
     log_store.fail_creates();
     log_store.release_creates();
     write_a.await.unwrap().unwrap_err();
@@ -239,14 +253,14 @@ async fn test_later_inflight_write_of_a_key_wins() {
         rows_of(&schema, build_rows_for_key("a", 0, 1, 1)),
         false,
     );
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     let second = put(
         &engine,
         region_id,
         rows_of(&schema, build_rows_for_key("a", 0, 1, 2)),
         false,
     );
-    log_store.wait_for_parked_creates(2).await.unwrap();
+    wait_parked(&log_store, 2).await;
     log_store.release_creates();
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
@@ -262,6 +276,7 @@ async fn test_later_inflight_write_of_a_key_wins() {
     assert_eq!(expected, scan_rows(&engine, region_id).await);
 }
 
+/// A write prepared while a skip-WAL write waits behind a write in flight takes later sequences.
 #[tokio::test]
 async fn test_skip_wal_write_behind_inflight_write() {
     let mut env = TestEnv::with_prefix("pipeline-skip-wal").await;
@@ -272,18 +287,197 @@ async fn test_skip_wal_write_behind_inflight_write() {
 
     log_store.hold_creates();
     let logged = put_range(&engine, region_id, &schema, 0, 3);
-    log_store.wait_for_parked_creates(1).await.unwrap();
-    let skipped = put(&engine, region_id, rows_of(&schema, build_rows(3, 5)), true);
-    // The skip-WAL write waits behind the logged one.
-    assert_pending(&skipped).await;
+    wait_parked(&log_store, 1).await;
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let skipped = put(
+        &engine,
+        region_id,
+        rows_of(&schema, build_rows_for_key("a", 0, 1, 1)),
+        true,
+    );
+    assert_eq!(2, wait_paused(paused).await);
+    resume.send(()).unwrap();
+    let later = put(
+        &engine,
+        region_id,
+        rows_of(&schema, build_rows_for_key("a", 0, 1, 2)),
+        false,
+    );
+    wait_parked(&log_store, 2).await;
+    assert!(!skipped.is_finished());
 
     log_store.release_creates();
     logged.await.unwrap().unwrap();
     skipped.await.unwrap().unwrap();
-    assert_eq!(5, count_rows(&engine, region_id).await);
+    later.await.unwrap().unwrap();
     assert_eq!(5, region.version_control.committed_sequence());
+    let rows = scan_rows(&engine, region_id).await;
+    assert!(rows.contains("| a     | 2.0     |"), "{rows}");
     let entry_ids = stored_entry_ids(&log_store, region_id).await;
     assert_eq!(entry_ids.last().copied(), Some(last_entry_id(&region)));
+}
+
+/// Returns the size by which the write buffer accounts for a write of `rows`.
+fn estimated_size(rows: &[Row]) -> u64 {
+    (rows[0].encoded_len() * rows.len()) as u64
+}
+
+/// Writes in flight in every worker count toward the engine's write buffer rejection.
+#[tokio::test]
+async fn test_inflight_writes_of_all_workers_reject_writes() {
+    let mut env = TestEnv::with_prefix("pipeline-reject-engine").await;
+    let size = estimated_size(&build_rows(0, 50));
+    let config = MitoConfig {
+        num_workers: 2,
+        global_write_buffer_size: ReadableSize(size / 2),
+        global_write_buffer_reject_size: ReadableSize(size + 1),
+        ..Default::default()
+    };
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(config, &wal_config())
+        .await;
+    // `a` and `c` share a worker; `b` runs on the other one.
+    let (a, b, c) = (
+        RegionId::new(1, 1),
+        RegionId::new(1, 2),
+        RegionId::new(1, 3),
+    );
+    let (_, schema) = create_region(&engine, a).await;
+    create_region(&engine, b).await;
+    create_region(&engine, c).await;
+
+    log_store.hold_creates();
+    let write_a = put_range(&engine, a, &schema, 0, 50);
+    wait_parked(&log_store, 1).await;
+    let write_b = put_range(&engine, b, &schema, 0, 50);
+    wait_parked(&log_store, 2).await;
+    let error = tokio::time::timeout(WAIT, put_range(&engine, c, &schema, 0, 50))
+        .await
+        .expect("the engine admitted the write")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        StatusCode::StorageUnavailable,
+        error.status_code(),
+        "{error:?}"
+    );
+
+    log_store.release_creates();
+    write_a.await.unwrap().unwrap();
+    write_b.await.unwrap().unwrap();
+    for region_id in [a, b] {
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        50,
+        put_range(&engine, c, &schema, 0, 50)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+}
+
+/// A write in flight counts only the requests it took toward the write buffer rejection.
+#[tokio::test]
+async fn test_inflight_write_counts_only_requests_it_took() {
+    let mut env = TestEnv::with_prefix("pipeline-reject-taken").await;
+    let big = build_rows(0, 1000);
+    let size = estimated_size(&big);
+    let config = MitoConfig {
+        global_write_buffer_size: ReadableSize(size / 2),
+        global_write_buffer_reject_size: ReadableSize(size),
+        ..Default::default()
+    };
+    let (engine, log_store) = new_engine(&mut env, config).await;
+    let (region_id, missing) = (RegionId::new(1, 1), RegionId::new(1, 9));
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let worker = engine.inner.workers.worker(region_id);
+
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    log_store.hold_creates();
+    let first = put_range(&engine, region_id, &schema, 0, 1);
+    assert_eq!(1, wait_paused(paused).await);
+    wait_parked(&log_store, 1).await;
+    // The worker takes the next two writes in one batch and drops the one of a missing region.
+    let second = put_range(&engine, region_id, &schema, 1, 2);
+    wait_until(|| worker.queued_requests() == 1).await;
+    let dropped = put(&engine, missing, rows_of(&schema, big), false);
+    wait_until(|| worker.queued_requests() == 2).await;
+    resume.send(()).unwrap();
+    let error = dropped.await.unwrap().unwrap_err();
+    assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
+    wait_parked(&log_store, 2).await;
+    let third = put_range(&engine, region_id, &schema, 2, 3);
+    wait_parked(&log_store, 3).await;
+
+    log_store.release_creates();
+    for write in [first, second, third] {
+        assert_eq!(1, write.await.unwrap().unwrap());
+    }
+}
+
+/// A write stalled by memory pressure is retried without blocking the worker on its append.
+#[tokio::test]
+async fn test_stalled_write_retry_does_not_block_worker() {
+    let mut env = TestEnv::with_prefix("pipeline-stall-retry").await;
+    let listener = Arc::new(FlushCancellationListener::default());
+    let log_store = new_log_store().await;
+    let config = MitoConfig {
+        num_workers: 2,
+        global_write_buffer_size: ReadableSize::mb(1),
+        global_write_buffer_reject_size: ReadableSize::gb(1),
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with_log_store_and_time(
+            config,
+            log_store.clone(),
+            Arc::new(StdTimeProvider),
+            Some(listener.clone()),
+        )
+        .await;
+    // `filler` runs on the other worker.
+    let (region_id, filler) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (_, schema) = create_region(&engine, region_id).await;
+    create_region(&engine, filler).await;
+    put(
+        &engine,
+        filler,
+        rows_of(&schema, build_rows(0, 40_000)),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stalled = put_range(&engine, region_id, &schema, 0, 1);
+    wait_until(|| engine.stalling_count(region_id) == 1).await;
+    let flush = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .handle_request(filler, RegionRequest::Flush(RegionFlushRequest::default()))
+                .await
+        })
+    };
+    listener.wait_flush_started().await;
+
+    log_store.hold_creates();
+    listener.resume_flush();
+    flush.await.unwrap().unwrap();
+    wait_parked(&log_store, 1).await;
+    let later = put_range(&engine, region_id, &schema, 1, 2);
+    wait_parked(&log_store, 2).await;
+
+    log_store.release_creates();
+    assert_eq!(1, stalled.await.unwrap().unwrap());
+    assert_eq!(1, later.await.unwrap().unwrap());
 }
 
 /// A memtable freeze while a write is in flight leaves the write to the new mutable memtable.
@@ -314,7 +508,7 @@ async fn test_freeze_while_a_write_is_in_flight() {
 
     log_store.hold_creates();
     let write = put_range(&engine, region_id, &schema, 3, 5);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     // Rows that skip the WAL fill the engine's write buffer, so the next write of the worker
     // flushes the region.
     put(
@@ -351,7 +545,7 @@ async fn test_downgrade_waits_for_inflight_write() {
 
     log_store.hold_creates();
     let write = put_range(&engine, region_id, &schema, 0, 3);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     let downgrade = {
         let engine = engine.clone();
         tokio::spawn(async move {
@@ -394,7 +588,7 @@ async fn test_alter_waits_for_inflight_write() {
 
     log_store.hold_creates();
     let write = put_range(&engine, region_id, &schema, 0, 1);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     let alter = {
         let engine = engine.clone();
         let request = RegionAlterRequest {
@@ -442,7 +636,7 @@ async fn test_close_waits_for_inflight_write() {
 
     log_store.hold_creates();
     let write = put_range(&engine, region_id, &schema, 0, 3);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    wait_parked(&log_store, 1).await;
     let close = {
         let engine = engine.clone();
         tokio::spawn(async move {
@@ -463,6 +657,38 @@ async fn test_close_waits_for_inflight_write() {
     assert_eq!(3, count_rows(&engine, region_id).await);
 }
 
+/// A worker that leaves its loop with a write in flight waits for the append, and a failed
+/// append fails the write.
+#[tokio::test]
+async fn test_stop_waits_for_inflight_write() {
+    let mut env = TestEnv::with_prefix("pipeline-stop").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    log_store.hold_creates();
+    let write = put_range(&engine, region_id, &schema, 0, 3);
+    assert_eq!(1, wait_paused(paused).await);
+    let stop = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.stop().await })
+    };
+    // The stop request waits in the channel once the worker no longer runs, so the worker
+    // leaves its loop when it resumes.
+    let worker = engine.inner.workers.worker(region_id);
+    wait_until(|| worker.queued_requests() == 1).await;
+    resume.send(()).unwrap();
+    assert_pending(&stop).await;
+    assert!(!write.is_finished());
+
+    log_store.fail_creates();
+    log_store.release_creates();
+    write.await.unwrap().unwrap_err();
+    stop.await.unwrap().unwrap();
+}
+
 /// The writes of a batch with a DDL request are answered before the DDL runs.
 #[tokio::test]
 async fn test_writes_of_a_batch_precede_its_ddl() {
@@ -472,10 +698,7 @@ async fn test_writes_of_a_batch_precede_its_ddl() {
     let (_, schema) = create_region(&engine, region_id).await;
     create_region(&engine, other).await;
     let region = engine.get_region(region_id).unwrap();
-
-    log_store.hold_creates();
-    let held = put_range(&engine, other, &schema, 0, 1);
-    log_store.wait_for_parked_creates(1).await.unwrap();
+    let worker = engine.inner.workers.worker(region_id);
     let flush = |region_id| {
         let engine = engine.clone();
         tokio::spawn(async move {
@@ -487,14 +710,21 @@ async fn test_writes_of_a_batch_precede_its_ddl() {
                 .await
         })
     };
+
+    let (paused, resume) = test_hooks::pause_after_round(&engine.get_region(other).unwrap());
+    log_store.hold_creates();
+    let held = put_range(&engine, other, &schema, 0, 1);
+    assert_eq!(1, wait_paused(paused).await);
+    let blocker = flush(other);
+    wait_until(|| worker.queued_requests() == 1).await;
+    resume.send(()).unwrap();
     // The worker waits for the held write before it flushes `other`, so the write and the
     // flush below wait in its channel and arrive in one batch.
-    let blocker = flush(other);
-    tokio::time::sleep(SETTLE).await;
+    wait_until(|| worker.queued_requests() == 0).await;
     let write = put_range(&engine, region_id, &schema, 0, 3);
-    tokio::time::sleep(SETTLE).await;
+    wait_until(|| worker.queued_requests() == 1).await;
     let flushed = flush(region_id);
-    tokio::time::sleep(SETTLE).await;
+    wait_until(|| worker.queued_requests() == 2).await;
 
     log_store.release_creates();
     held.await.unwrap().unwrap();
@@ -530,14 +760,15 @@ async fn check_nothing_in_flight(engine: &MitoEngine) {
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
-    let writes: Vec<_> = (0..8)
-        .map(|i| put_range(engine, region_id, &schema, i * 2, i * 2 + 2))
-        .collect();
-    for write in writes {
+    let region = engine.get_region(region_id).unwrap();
+    for i in 0..4 {
+        let (paused, resume) = test_hooks::pause_after_round(&region);
+        let write = put_range(engine, region_id, &schema, i * 2, i * 2 + 2);
+        assert_eq!(0, wait_paused(paused).await);
+        resume.send(()).unwrap();
         assert_eq!(2, write.await.unwrap().unwrap());
-        assert_eq!(0, inflight_batches());
     }
-    assert_eq!(16, count_rows(engine, region_id).await);
+    assert_eq!(8, count_rows(engine, region_id).await);
 }
 
 /// The latest entry id of a region's topic, which a region with empty memtables raises to the
@@ -563,10 +794,10 @@ async fn test_topic_latest_entry_id_waits_for_inflight_write() {
     let (_, schema) = create_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
 
-    let (paused, resume) = test_hooks::pause_after_inflight_round(region_id);
+    let (paused, resume) = test_hooks::pause_after_round(&region);
     log_store.hold_creates();
     let write = put_range(&engine, region_id, &schema, 0, 3);
-    paused.await.unwrap();
+    assert_eq!(1, wait_paused(paused).await);
     log_store.release_creates();
     // The append completes while the worker is paused before its periodical tasks.
     wait_until(|| log_store.latest_entry_id(&region.provider).unwrap() > 0).await;
