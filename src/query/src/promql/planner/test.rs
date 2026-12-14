@@ -14690,7 +14690,8 @@ async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
 }
 
 /// A range function over a subquery that names no evaluation point answers nothing through its own
-/// kernel: the window is planned over the body's one point, which no window of the fold reads.
+/// kernel: the window is planned over the body's empty grid at the subquery's own step, which no
+/// window of the fold reads.
 #[tokio::test]
 async fn empty_subquery_grid_window_plans_the_body_before_the_fold() {
     let query = "sum_over_time(some_metric[1m:5m])";
@@ -14709,7 +14710,7 @@ async fn empty_subquery_grid_window_plans_the_body_before_the_fold() {
     let spec = input_grid.spec();
     assert_eq!(
         (spec.start_ms, spec.step_ms, spec.len),
-        (300_000, 1, 1),
+        (600_000, 300_000, 0),
         "`{query}` evaluates its body where a window reads it"
     );
     let output = op.output_grid.spec();

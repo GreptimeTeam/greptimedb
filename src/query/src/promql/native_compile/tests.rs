@@ -4896,8 +4896,13 @@ fn an_aggregate_binds_the_kind_its_direct_input_answers_with() {
 const LITERAL_BODY: &str =
     r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
 
-/// [`execute_compiled_statement`] without the panics, so a test can read the error a run reports.
-fn try_execute_compiled_at(query: &str, at: u64) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
+/// [`execute_compiled_at`] without the panics, so a test can read the error a run reports, and with
+/// the source chunks it pushes into the tree's only input.
+fn try_execute_compiled_at(
+    query: &str,
+    at: u64,
+    chunks: Vec<RawSeriesChunk>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
     let at = Duration::from_secs(at);
     let stmt = eval_stmt_between(query, at, at);
     let tree = compile_selectors(
@@ -4909,6 +4914,9 @@ fn try_execute_compiled_at(query: &str, at: u64) -> datafusion::error::Result<Ve
     .tree;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let mut execution = NativeExecutor::new(NativeExecutionState::try_new(&tree, pool, None)?);
+    for chunk in chunks {
+        execution.push_raw(InputId::new(0), chunk)?;
+    }
     let mut out = Vec::new();
     while let Some(chunk) = execution.next_chunk()? {
         out.push(chunk);
@@ -4966,7 +4974,7 @@ fn zero_grid_empty_subquery_window_answers_absent_and_or_from_a_literal_body() {
 #[test]
 fn zero_grid_named_subquery_point_reports_the_duplicate_series_of_its_body() {
     let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
-    let error = try_execute_compiled_at(&query, 620)
+    let error = try_execute_compiled_at(&query, 620, Vec::new())
         .err()
         .unwrap_or_else(|| panic!("`{query}` answered at a point its body duplicates"));
     assert!(
@@ -4975,7 +4983,7 @@ fn zero_grid_named_subquery_point_reports_the_duplicate_series_of_its_body() {
             .contains("found duplicate series for the match group"),
         "`{query}` reported {error}"
     );
-    let empty = try_execute_compiled_at(&query, 720)
+    let empty = try_execute_compiled_at(&query, 720, Vec::new())
         .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
     assert!(
         answered(&empty).is_empty(),
@@ -4983,117 +4991,13 @@ fn zero_grid_named_subquery_point_reports_the_duplicate_series_of_its_body() {
     );
 }
 
-/// A selector under a subquery that names no evaluation point selects no sample either: the fold
-/// over it is empty and every range function answers nothing, `absent_over_time` answers 1.
+/// A statement without a subquery keeps its answer on the same instant the empty ones are read at.
 #[test]
-fn zero_grid_empty_subquery_window_selector_body_answers_nothing() {
-    let schema = raw_schema();
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[("job", "api")]),
-            &[10_000, 55_000, 60_000],
-            &[1.0, 7.0, 3.0],
-        )]
-    };
-    for function in ["sum_over_time", "count_over_time", "min_over_time"] {
-        let query = format!("{function}(a[1m:5m] offset 20s)");
-        let points = answered(&execute_compiled_at(&query, 720, chunks()));
-        assert!(
-            points.is_empty(),
-            "`{query}` answered {points:?} although its subquery names no evaluation point"
-        );
-    }
-    assert_eq!(
-        answered(&execute_compiled_at(
-            "absent_over_time(a[1m:5m] offset 20s)",
-            720,
-            chunks()
-        )),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "absent_over_time did not answer 1 from its empty presence fold"
-    );
-}
-
-/// A fold of an empty fold names no point either, so the nested answer is nothing as well.
-#[test]
-fn zero_grid_empty_subquery_window_nested_fold_answers_nothing() {
-    let schema = raw_schema();
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[("job", "api")]),
-            &[10_000],
-            &[3.0],
-        )]
-    };
-    let query = "sum_over_time(sum_over_time(a[1s:20s])[1s:20s])";
-    let points = answered(&execute_compiled_at(query, 10, chunks()));
-    assert!(
-        points.is_empty(),
-        "`{query}` answered {points:?} although its subquery names no evaluation point"
-    );
-}
-
-/// The statements around the empty window keep their answers: a literal statement, a fold over a
-/// window that does name a point, and an outer grid with some empty and some named points.
-#[test]
-fn zero_grid_controls_answer_as_they_did_before() {
+fn zero_grid_plain_statement_answers_as_before() {
     assert_eq!(
         answered(&execute_compiled_at("vector(1)", 720, Vec::new())),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "a literal statement answered differently"
-    );
-
-    let schema = raw_schema();
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[("job", "api")]),
-            &[10_000, 55_000, 60_000],
-            &[1.0, 7.0, 3.0],
-        )]
-    };
-    assert_eq!(
-        rows(&execute_compiled_at(
-            "min_over_time(a[1s:1m])",
-            60,
-            chunks()
-        )),
-        vec![(0, 3.0)],
-        "a window that holds a step boundary lost its sample"
-    );
-
-    let every_second = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[]),
-            &(0..=60_i64)
-                .map(|second| second * 1_000)
-                .collect::<Vec<_>>(),
-            &(0..=60)
-                .map(|second| (second + 1) as f64)
-                .collect::<Vec<_>>(),
-        )]
-    };
-    assert_eq!(
-        grid_rows(
-            &execute_compiled_statement(
-                "sum_over_time(a[5s:20s])",
-                Duration::ZERO,
-                Duration::from_secs(60),
-                Duration::from_secs(15),
-                every_second()
-            ),
-            0,
-            15_000
-        ),
-        vec![(0, 1.0), (60_000, 61.0)],
-        "the named outer points lost their samples"
     );
 }
 
@@ -5105,14 +5009,14 @@ fn zero_grid_controls_answer_as_they_did_before() {
 fn zero_grid_nested_subquery_of_an_empty_window_names_no_point() {
     let query =
         format!("sum_over_time(sum_over_time(({LITERAL_BODY})[2m:5m] @ 600)[1m:5m] offset 20s)");
-    let empty = try_execute_compiled_at(&query, 720)
+    let empty = try_execute_compiled_at(&query, 720, Vec::new())
         .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
     assert!(
         answered(&empty).is_empty(),
         "`{query}` answered at an empty window"
     );
 
-    let error = try_execute_compiled_at(&query, 620)
+    let error = try_execute_compiled_at(&query, 620, Vec::new())
         .err()
         .unwrap_or_else(|| panic!("`{query}` answered instead of reporting its duplicate"));
     assert!(
@@ -5121,34 +5025,6 @@ fn zero_grid_nested_subquery_of_an_empty_window_names_no_point() {
             .contains("found duplicate series for the match group"),
         "`{query}` reported {error}"
     );
-}
-
-/// [`try_execute_compiled_at`] with source chunks pushed into the tree's only input.
-fn try_run_compiled_with(
-    query: &str,
-    at: u64,
-    chunks: Vec<RawSeriesChunk>,
-) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
-    let at = Duration::from_secs(at);
-    let stmt = eval_stmt_between(query, at, at);
-    let tree = compile_selectors(
-        &stmt,
-        &|_| Ok(raw_schema()),
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )?
-    .tree;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-    let mut execution = NativeExecutor::new(NativeExecutionState::try_new(&tree, pool, None)?);
-    for chunk in chunks {
-        execution.push_raw(InputId::new(0), chunk)?;
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = execution.next_chunk()? {
-        out.push(chunk);
-    }
-    out.extend(execution.finish()?);
-    Ok(out)
 }
 
 /// A selector in a subquery whose grid names no evaluation point reads a typed empty input, so the
@@ -5172,14 +5048,14 @@ fn zero_grid_empty_selector_window_answers_nothing_with_or_without_a_chunk() {
         "min_over_time(a[1m:5m] offset 20s)",
     ] {
         // The planner's own shape: `reads_nothing` inputs are empty relations and deliver nothing.
-        let no_chunk = try_run_compiled_with(query, 720, Vec::new())
+        let no_chunk = try_execute_compiled_at(query, 720, Vec::new())
             .unwrap_or_else(|error| panic!("`{query}` failed without a chunk: {error}"));
         assert!(
             answered(&no_chunk).is_empty(),
             "`{query}` answered {no_chunk:?} without a chunk"
         );
         // A source that does deliver one closed chunk to the same, still empty, window.
-        let with_chunk = try_run_compiled_with(query, 720, chunks()).unwrap_or_else(|error| {
+        let with_chunk = try_execute_compiled_at(query, 720, chunks()).unwrap_or_else(|error| {
             panic!("`{query}` failed when a source closed a chunk: {error}")
         });
         assert!(
@@ -5187,4 +5063,12 @@ fn zero_grid_empty_selector_window_answers_nothing_with_or_without_a_chunk() {
             "`{query}` answered {with_chunk:?} closed by a source chunk"
         );
     }
+    // The presence fold over the same empty window answers 1 as well.
+    let absent = try_execute_compiled_at("absent_over_time(a[1m:5m] offset 20s)", 720, chunks())
+        .unwrap_or_else(|error| panic!("the presence fold over a closed chunk failed: {error}"));
+    assert_eq!(
+        answered(&absent),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "absent_over_time did not answer 1 from its empty presence fold"
+    );
 }

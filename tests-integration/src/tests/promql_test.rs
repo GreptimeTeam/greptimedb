@@ -20483,6 +20483,42 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
         vec![(600_000, "a".to_string(), 3.0)],
         "{sql}"
     );
+
+    // A body that reads no table at all cannot answer from an empty window either, and its
+    // matching still refuses the duplicate it would produce where a window does name a point.
+    let body = r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
+    let sql = format!("TQL EVAL (720, 720, '1m') sum_over_time(({body})[1m:5m] offset 20s)");
+    observer.clear();
+    assert!(
+        native_result_rows(native_tql_output(&instance, &sql, true).await)
+            .await
+            .is_empty(),
+        "{sql}"
+    );
+    assert_eq!(
+        observer.answering_node().as_deref(),
+        Some("FusedSeriesExec"),
+        "{sql}"
+    );
+    let sql = format!("TQL EVAL (620, 620, '1m') sum_over_time(({body})[1m:5m] offset 20s)");
+    observer.clear();
+    let result = instance
+        .do_query(&sql, native_query_context(true, 4))
+        .await
+        .remove(0);
+    let error = match result {
+        Ok(output) => collect_error(output).await,
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(
+        observer.answering_node().as_deref(),
+        Some("FusedSeriesExec"),
+        "{sql}"
+    );
+    assert!(
+        error.contains("found duplicate series for the match group {} on the right hand-side"),
+        "{sql}: {error}"
+    );
 }
 
 /// Creates `split_a` and `split_b` in `db` on one physical metric table. With `narthex`, the
