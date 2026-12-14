@@ -92,10 +92,6 @@ pub(crate) const COMPLETION_STATE_ALLOWANCE: u64 = 256;
 ///   settlement (see [`AdmittedRecord`]), so no completion observer is left
 ///   unresolved.
 #[derive(Clone)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct Admission {
     inner: Arc<AdmissionInner>,
 }
@@ -109,7 +105,7 @@ pub(crate) struct Admission {
 ///
 /// # Charge ownership
 ///
-/// The charges reserved by one acceptance have four final owners:
+/// The four reserved charge components have three ownership holders:
 ///
 /// - the request charge (the caller's exclusive estimate plus
 ///   [`REQUEST_HANDLE_ALLOWANCE`]) belongs to the retained-request handle and
@@ -149,10 +145,6 @@ pub(crate) struct Admission {
 /// The record's first-round disposition describes an earlier stage and never
 /// determines the settlement.
 #[must_use = "dropping without settling publishes ReplayNotSent; call settle when the outcome is known"]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct AdmittedRecord {
     /// The record accepted by admission. Present for as long as this value is
     /// reachable: only the consuming [`Self::settle`] and the drop path
@@ -179,10 +171,6 @@ pub(crate) struct AdmittedRecord {
 /// released before this field publishes. [`AdmittedRecord::settle`] takes the
 /// entry out of the owner before publishing an explicit settlement, so the two
 /// paths cannot both publish.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 struct CompletionOwner {
     entry: Option<Arc<CompletionEntry>>,
 }
@@ -220,10 +208,6 @@ impl Drop for CompletionOwner {
 /// A rejected call commits none of the charges it would have reserved and
 /// leaks no record slot; see [`Admission::admit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum AdmissionError {
     /// The admission boundary is closed. It never accepts another record.
     Closed,
@@ -304,10 +288,6 @@ struct AdmissionState {
     next_entry_id: Option<EntryId>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl Admission {
     /// Creates an open admission boundary over the given budget.
     pub(crate) fn new(budget: MemoryBudget) -> Self {
@@ -452,10 +432,6 @@ impl Admission {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl AdmittedRecord {
     /// Returns the admitted record.
     ///
@@ -523,8 +499,7 @@ impl AdmittedRecord {
     /// registration is not lost. The publishing critical section allocates
     /// nothing and runs no user callback.
     ///
-    /// Extract bounded metadata with [`Self::record`] before calling this
-    /// method.
+    /// Bounded metadata is extracted with [`Self::record`] before settlement.
     pub(crate) fn settle(mut self, settlement: FinalSettlement) {
         // Release before taking the entry. The fields are moved out one at a
         // time rather than bound together, so a panic here unwinds the
