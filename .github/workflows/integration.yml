@@ -987,7 +987,7 @@ jobs:
 
   distributed-fuzztest-with-chaos:
     if: ${{ !cancelled() && needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && (github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && (github.event.action == 'opened' || github.event.action == 'ready_for_review')) || (github.event_name == 'workflow_dispatch' && (inputs.fuzz_profile == 'chaos' || inputs.fuzz_profile == 'all'))) && needs['build-greptime-ci'].result == 'success' && needs['prepare-fuzz-targets'].result == 'success' && needs.scope.outputs.fuzz_chaos != 'false' }}
-    name: Fuzz Test with Chaos (Distributed, ${{ matrix.mode.name }}, ${{ matrix.group.name }})
+    name: Fuzz Test with Chaos (Distributed, ${{ matrix.mode.name }}, ${{ matrix.group.name }}${{ matrix.fault && format(', {0}', matrix.fault) || '' }})
     runs-on: ubuntu-latest
     needs: [github-script-tests, build-greptime-ci, prepare-fuzz-targets, scope]
     timeout-minutes: 60
@@ -1037,6 +1037,20 @@ jobs:
               minio: true
               kafka: false
               values: "with-minio-repartition-gc.yaml"
+            fault: "network"
+          - group:
+              name: "Repartition"
+              id: "repartition"
+              targets: |
+                fuzz_repartition_table_chaos
+                fuzz_gc_repartition_chaos
+            mode:
+              name: "Local WAL repartition chaos"
+              id: "local-wal-repartition-chaos"
+              minio: true
+              kafka: false
+              values: "with-minio-repartition-gc.yaml"
+            fault: "pod"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1121,6 +1135,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: ${{ env.FUZZ_RUST_TOOLCHAIN }}
           GT_MYSQL_ADDR: 127.0.0.1:4002
+          GT_FUZZ_OVERRIDE_FAULT: ${{ matrix.fault }}
         with:
           targets: ${{ matrix.group.targets }}
           group: ${{ matrix.group.id }}
@@ -1149,7 +1164,7 @@ jobs:
         if: ${{ failure() && !cancelled() }}
         uses: ./.github/actions/upload-fuzz-artifacts
         with:
-          artifact-name: fuzz-distributed-chaos-${{ matrix.mode.id }}-${{ matrix.group.id }}
+          artifact-name: fuzz-distributed-chaos-${{ matrix.mode.id }}-${{ matrix.group.id }}${{ matrix.fault && format('-{0}', matrix.fault) || '' }}
       - name: Delete cluster
         if: success()
         shell: bash
