@@ -148,7 +148,8 @@ lazy_static! {
     /// How long one conditional create of the object store logstore takes at
     /// the object store, from issuing it to its result, client retries and the
     /// read that settles a refused create included, sampled for every create
-    /// that returns. Unlike the seal-to-durable time above, it leaves out the
+    /// of a WAL object that returns, so not for the capability probe of a new
+    /// store. Unlike the seal-to-durable time above, it leaves out the
     /// wait for an upload slot and the delay before a repeated attempt.
     pub static ref METRIC_OBJECT_STORE_WAL_CREATE_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_create_seconds",
