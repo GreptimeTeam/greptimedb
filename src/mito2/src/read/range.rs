@@ -248,13 +248,14 @@ impl RangeMeta {
     /// Splits the range if it can preserve the order.
     fn maybe_split(self, output: &mut Vec<RangeMeta>) {
         if self.can_split_preserve_order() {
-            let num_row_groups = self.indices[0].num_row_groups;
+            let num_row_groups = self.indices[0].num_row_groups as usize;
             debug_assert_eq!(1, self.row_group_indices.len());
             debug_assert_eq!(ALL_ROW_GROUPS, self.row_group_indices[0].row_group_index);
 
             output.reserve(self.row_group_indices.len());
-            let num_rows = self.num_rows / num_row_groups as usize;
-            // Splits by row group.
+            let rows_per_group = self.num_rows / num_row_groups;
+            let remainder = self.num_rows % num_row_groups;
+            // Spread the remainder to preserve the total row weight for adaptive sizing.
             for row_group_index in 0..num_row_groups {
                 output.push(RangeMeta {
                     time_range: self.time_range,
@@ -263,7 +264,7 @@ impl RangeMeta {
                         index: self.indices[0].index,
                         row_group_index: row_group_index as i64,
                     }],
-                    num_rows,
+                    num_rows: rows_per_group + usize::from(row_group_index < remainder),
                     num_rows_unknown: self.num_rows_unknown,
                 });
             }
@@ -1019,7 +1020,7 @@ mod tests {
                         index: 1,
                         row_group_index: 0
                     },],
-                    num_rows: 2,
+                    num_rows: 3,
                     num_rows_unknown: false,
                 },
                 RangeMeta {
@@ -1037,6 +1038,39 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn test_seq_scan_split_preserves_adaptive_partition_boundary() {
+        use table::table::scan::DEFAULT_MIN_ROWS_PER_SCAN_PARTITION;
+
+        use crate::sst::file::FileMeta;
+        use crate::test_util::new_noop_file_purger;
+
+        let num_rows = DEFAULT_MIN_ROWS_PER_SCAN_PARTITION + 1;
+        let file = FileHandle::new(
+            FileMeta {
+                num_rows: num_rows as u64,
+                num_row_groups: 2,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let mut ranges = Vec::new();
+        RangeMeta::push_seq_file_ranges(0, &[file], &mut ranges);
+        let ranges = maybe_split_ranges_for_seq_scan(ranges);
+        assert_eq!(ranges.len(), 2);
+        let total_rows: usize = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, range)| {
+                let partition = range.new_partition_range(i);
+                assert!(!partition.has_unknown_rows());
+                partition.num_rows
+            })
+            .sum();
+        // Losing even one row would keep the scan below the second-partition threshold.
+        assert_eq!(total_rows, num_rows);
     }
 
     #[test]

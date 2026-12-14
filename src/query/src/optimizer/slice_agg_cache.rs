@@ -722,10 +722,10 @@ mod tests {
             .insert(SliceAggCacheExtension { enabled: true });
         let rule = SliceAggCache::new(&QueryOptions::default());
 
-        // Plan A: adaptive P=1 scan with ProjectionExec dropping `ts` below RoundRobinBatch(8).
+        // Plan A: RoundRobinBatch(8) replaces the cooperative wrapper for the adaptive scan.
+        // A projection below the repartition drops `ts`.
         let build_repartitioned = || -> Arc<dyn ExecutionPlan> {
-            let scan =
-                Arc::new(CooperativeExec::new(make_bounded_scan(1))) as Arc<dyn ExecutionPlan>;
+            let scan = make_bounded_scan(1);
             let proj = Arc::new(
                 ProjectionExec::try_new(
                     vec![ProjectionExpr {
