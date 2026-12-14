@@ -62,6 +62,27 @@ pub type AccessLayerRef = Arc<AccessLayer>;
 /// SST write results.
 pub type SstInfoArray = SmallVec<[SstInfo; 2]>;
 
+/// Owns only external pairs that have not yet been handed to a publisher.
+/// Other users of `UncommittedSsts` can have ambiguous manifest commits.
+struct PendingNarthexPair(Option<Arc<UncommittedSsts>>);
+
+impl PendingNarthexPair {
+    // Cleanup drains the inventory before its first await. Run it independently so
+    // cancelling the caller while it waits for cleanup cannot strand the files.
+    fn start_cleanup(&mut self) -> Option<common_runtime::JoinHandle<()>> {
+        let files = self.0.take()?;
+        Some(common_runtime::spawn_compact(async move {
+            files.cleanup().await
+        }))
+    }
+}
+
+impl Drop for PendingNarthexPair {
+    fn drop(&mut self) {
+        self.start_cleanup();
+    }
+}
+
 /// Write operation type.
 #[derive(Eq, PartialEq, Debug, Clone, Copy, IntoStaticStr)]
 pub enum WriteType {
@@ -425,54 +446,56 @@ impl AccessLayer {
             .await
     }
 
-    /// Writes samples and their series index from one nonempty, sorted Narthex source.
-    /// The caller owns both artifacts on success and must publish them together.
-    /// No manifest edit is made here.
+    /// Writes samples and their series index from one nonempty, sorted flat source.
+    /// The writer keeps the input `__sequence` values. External bulk producers must
+    /// supply zeros throughout to use the destination region's admission sequence.
+    /// On success the caller owns both artifacts and must publish them together.
     pub async fn write_narthex_pair(
         self: &Arc<Self>,
-        request: SstWriteRequest,
+        metadata: RegionMetadataRef,
+        source: FlatSource,
     ) -> Result<(SstInfo, FileMeta)> {
-        let region_id = request.metadata.region_id;
-        snafu::ensure!(
-            request.sst_write_format == FormatType::Narthex,
-            crate::error::InvalidRequestSnafu {
-                region_id,
-                reason: "expected Narthex write format"
-            }
-        );
-        let guard = Arc::new(UncommittedSsts::new(
-            region_id,
-            self.clone(),
-            Some(request.cache_manager.clone()),
-        ));
-        let sequence = request.sequence_override();
-        let result = crate::sst::narthex::write_samples(
-            self,
-            request,
-            sequence,
-            Some(guard.clone()),
-            None,
-            true,
-        )
-        .await;
-        match result {
-            Ok((mut samples, Some(index))) if samples.len() == 1 => {
-                Ok((samples.pop().unwrap(), index))
-            }
-            Ok(_) => {
-                guard.cleanup().await;
-                crate::error::InvalidRequestSnafu {
-                    region_id,
-                    reason: "expected a nonempty Narthex sample/index pair",
-                }
-                .fail()
-            }
-            Err(error) => {
-                // The samples may already be finalized when the series writer fails.
-                guard.cleanup().await;
-                Err(error)
-            }
+        let region_id = metadata.region_id;
+        let request = SstWriteRequest {
+            metadata,
+            source,
+            op_type: OperationType::Flush,
+            sst_write_format: FormatType::Narthex,
+            max_sequence: None,
+            preserve_row_sequence: false,
+            cache_manager: Default::default(),
+            index_build_inputs: None,
+            index_options: Default::default(),
+            index_config: Default::default(),
+            inverted_index_config: Default::default(),
+            fulltext_index_config: Default::default(),
+            bloom_filter_index_config: Default::default(),
+        };
+        let files = Arc::new(UncommittedSsts::new(region_id, self.clone(), None));
+        let mut pending = PendingNarthexPair(Some(files.clone()));
+        let result =
+            crate::sst::narthex::write_samples(self, request, None, Some(files), None, true)
+                .await
+                .and_then(|(mut samples, index)| {
+                    if samples.len() == 1
+                        && let Some(pair) = samples.pop().zip(index)
+                    {
+                        return Ok(pair);
+                    }
+                    crate::error::InvalidRequestSnafu {
+                        region_id,
+                        reason: "expected a nonempty Narthex sample/index pair",
+                    }
+                    .fail()
+                });
+        if result.is_ok() {
+            pending.0 = None;
+        } else if let Some(cleanup) = pending.start_cleanup()
+            && let Err(error) = cleanup.await
+        {
+            warn!(error; "Failed to join Narthex pair cleanup for region {region_id}");
         }
+        result
     }
 
     /// Writes SSTs with explicit ownership and cooperative cancellation.

@@ -28,7 +28,9 @@ use crate::region::{
 use crate::request::{
     BackgroundNotify, CopyRegionFromFinished, CopyRegionFromRequest, WorkerRequest,
 };
-use crate::sst::file::FileMeta;
+use crate::series_index::samples::reader::SamplesReader;
+use crate::sst::file::{FileHandle, FileMeta, FileMetaRef};
+use crate::sst::file_purger::NoopFilePurger;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::{RegionWorkerLoop, WorkerRequestWithTime};
 
@@ -257,6 +259,7 @@ impl<S> RegionWorkerLoop<S> {
                 continue;
             }
             if narthex_format {
+                validate_narthex_sample_copy(region, source_region_id, file_meta).await?;
                 let (copied, objects) = prepare_narthex_copy(region, file_meta)?;
                 new_file_metas.push(copied);
                 file_descriptors.extend(objects);
@@ -368,6 +371,39 @@ fn file_descriptors_for_meta(file_meta: &FileMeta) -> Vec<FileDescriptor> {
     } else {
         vec![data]
     }
+}
+
+/// Physical COPY clears the source sequence and makes the destination the owner.
+/// If reads depend on that sequence, byte-copying the samples could resurrect an
+/// older value. Reject before copying any objects, until the rows are materialized.
+async fn validate_narthex_sample_copy(
+    target: &MitoRegionRef,
+    source_region_id: RegionId,
+    file: &FileMetaRef,
+) -> Result<()> {
+    if file.sequence.is_none() || (file.region_id == source_region_id && file.preserve_row_sequence)
+    {
+        return Ok(());
+    }
+    let layer = target.access_layer();
+    let reader = SamplesReader::open_cached(
+        layer.object_store().clone(),
+        FileHandle::new(file.clone(), Arc::new(NoopFilePurger)),
+        &layer.build_region_dir(file.region_id),
+        None,
+    )
+    .await?;
+    ensure!(
+        reader.sequence_override(source_region_id).is_none(),
+        InvalidRequestSnafu {
+            region_id: target.region_id,
+            reason: format!(
+                "Cannot physically copy Narthex samples {} that depend on the admission sequence of region {source_region_id}; compact the source first",
+                file.file_id
+            ),
+        }
+    );
+    Ok(())
 }
 
 /// Resolves byte-identical Narthex parts from the physical owner's inventory.

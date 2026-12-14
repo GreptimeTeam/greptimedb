@@ -158,8 +158,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   so cleanup for a rejected upload must finish before the retry.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
-  semantics. Physical COPY follows Parquet's
-  untrusted source-sequence semantics; repartition still assigns admission sequences.
+  semantics. Local bulk samples use the admission sequence only for unpreserved
+  files whose every part declares `all_sequences_zero` (missing is not proof).
+  Physical COPY clears source sequences and must reject samples that rely on a
+  read-time override; repartition still assigns admission sequences.
   The region worker owns COPY locks; task guards hold them through publication and
   installation so retries cannot race failure cleanup, including across region reopen.
   The last active or queued task removes its lock entry, including on cancellation.
