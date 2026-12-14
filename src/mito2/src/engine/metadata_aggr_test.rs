@@ -3551,8 +3551,8 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
         ]
     );
 
-    // 3. Disjoint memtable rows on day 3 (newer max) and day 0 (older min):
-    // PartialStatAggrExec merges metadata extrema with residual memtable rows.
+    // 3a. Disjoint memtable rows on day 3 (newer max): MIN comes from SSTs,
+    // MAX comes from residual memtable rows via PartialStatAggrExec.
     test_util::put_rows(&region, region_id, day_rows(3, 2)).await;
     let (split_plan, split_vals) = sql_multi_aggregate(
         &region,
@@ -3586,7 +3586,7 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
     let (state_plan, dist_states) = sql_multi_aggregate(
         &region,
         region_id,
-        hinted,
+        hinted.clone(),
         "SELECT __count_state(1), __min_state(ts), __max_state(ts) FROM t",
     )
     .await;
@@ -3596,6 +3596,69 @@ async fn test_metadata_aggr_min_max_ts_exact_empty_and_split() {
     );
     for (idx, expected) in split_vals.into_iter().enumerate() {
         let ScalarValue::Struct(state) = &dist_states[idx] else {
+            panic!("expected struct state at {idx}");
+        };
+        assert_eq!(
+            ScalarValue::try_from_array(state.column(0), 0).unwrap(),
+            expected
+        );
+    }
+
+    // 3b. Flush day 3 into a settled SST, then insert disjoint memtable rows
+    // on day 0 (older min): MIN comes from residual memtable rows while MAX
+    // comes from SST metadata.
+    test_util::flush_region(&region, region_id, None).await;
+    let manifest = region
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    assert_eq!(manifest.files.len(), 3);
+    wait_for_sst_meta_prewarm(&region, &manifest).await;
+
+    test_util::put_rows(&region, region_id, day_rows(0, 2)).await;
+    let (older_plan, older_vals) = sql_multi_aggregate(
+        &region,
+        region_id,
+        hinted.clone(),
+        "SELECT count(*), min(ts), max(ts) FROM t",
+    )
+    .await;
+    assert!(
+        older_plan.contains("PartialStatAggrExec: exact_rows=9"),
+        "{older_plan}"
+    );
+    let (_, older_oracle) = sql_multi_aggregate(
+        &region,
+        region_id,
+        ScanRequest::default(),
+        "SELECT count(*), min(ts), max(ts) FROM t",
+    )
+    .await;
+    assert_eq!(older_vals, older_oracle);
+    assert_eq!(
+        older_vals,
+        vec![
+            ScalarValue::Int64(Some(11)),
+            ScalarValue::TimestampMillisecond(Some(0), None),
+            ScalarValue::TimestampMillisecond(Some(3 * 86_400_000 + 1_000), None),
+        ]
+    );
+
+    let (older_state_plan, older_dist_states) = sql_multi_aggregate(
+        &region,
+        region_id,
+        hinted,
+        "SELECT __count_state(1), __min_state(ts), __max_state(ts) FROM t",
+    )
+    .await;
+    assert!(
+        older_state_plan.contains("PartialStatAggrExec: exact_rows=9"),
+        "{older_state_plan}"
+    );
+    for (idx, expected) in older_vals.into_iter().enumerate() {
+        let ScalarValue::Struct(state) = &older_dist_states[idx] else {
             panic!("expected struct state at {idx}");
         };
         assert_eq!(
