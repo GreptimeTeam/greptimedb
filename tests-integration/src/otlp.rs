@@ -1820,8 +1820,8 @@ WITH(
             .await;
         let instance = standalone.fe_instance();
         for (count, compressed, status) in [
-            (64, false, StatusCode::TOO_MANY_REQUESTS),
-            (64, true, StatusCode::TOO_MANY_REQUESTS),
+            (64, false, StatusCode::PAYLOAD_TOO_LARGE),
+            (64, true, StatusCode::PAYLOAD_TOO_LARGE),
             (1, true, StatusCode::PAYLOAD_TOO_LARGE),
         ] {
             let request = exemplar_metric_request(count);

@@ -820,7 +820,7 @@ impl ErrorExt for Error {
             Suspended { .. } => StatusCode::Suspended,
 
             MemoryLimitExceeded { source, .. } => match source {
-                source if source.is_request_too_large() => source.status_code(),
+                source if source.is_request_too_large() => StatusCode::InvalidArguments,
                 common_memory_manager::Error::MemoryAcquireTimeout { .. } => {
                     StatusCode::RuntimeResourcesExhausted
                 }
@@ -916,20 +916,16 @@ impl IntoResponse for Error {
 /// for retryable errors that would otherwise map to a non-retryable status (such as `400` or `500`),
 /// and `413 Payload Too Large` when a request's own size exceeds the memory limit.
 pub(crate) fn error_to_http_status(error: &dyn ErrorExt) -> HttpStatusCode {
-    let is_too_large = |cause: &dyn Any| {
-        cause
-            .downcast_ref::<common_memory_manager::Error>()
-            .is_some_and(common_memory_manager::Error::is_request_too_large)
+    let is_too_large = |cause: Option<&common_memory_manager::Error>| {
+        cause.is_some_and(common_memory_manager::Error::is_request_too_large)
     };
     let mut sources = std::iter::successors(error.source(), |&cause| cause.source());
-    if is_too_large(error.as_any())
+    if is_too_large(error.as_any().downcast_ref())
         || sources.any(|cause| {
-            cause
-                .downcast_ref::<common_memory_manager::Error>()
-                .is_some_and(common_memory_manager::Error::is_request_too_large)
+            is_too_large(cause.downcast_ref())
                 || cause
                     .downcast_ref::<BoxedError>()
-                    .is_some_and(|boxed| is_too_large(boxed.as_any()))
+                    .is_some_and(|boxed| is_too_large(boxed.as_any().downcast_ref()))
         })
     {
         return HttpStatusCode::PAYLOAD_TOO_LARGE;

@@ -63,9 +63,6 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
-            MemoryLimitExceeded { .. } if self.is_request_too_large() => {
-                StatusCode::InvalidArguments
-            }
             MemoryLimitExceeded { .. } => StatusCode::RuntimeResourcesExhausted,
             MemorySemaphoreClosed => StatusCode::Unexpected,
             MemoryAcquireTimeout { .. } => StatusCode::RuntimeResourcesExhausted,
@@ -96,7 +93,11 @@ mod tests {
     #[test]
     fn oversized_requests_are_not_retryable() {
         for (requested_bytes, status, hint) in [
-            (1025, StatusCode::InvalidArguments, RetryHint::NonRetryable),
+            (
+                1025,
+                StatusCode::RuntimeResourcesExhausted,
+                RetryHint::NonRetryable,
+            ),
             (
                 1024,
                 StatusCode::RuntimeResourcesExhausted,

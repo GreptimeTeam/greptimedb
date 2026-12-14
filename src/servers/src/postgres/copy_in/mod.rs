@@ -373,9 +373,7 @@ impl TableCopyMemory {
             .and_then(|bytes| bytes.checked_add(1024))
             .ok_or_else(|| bad_copy_data("COPY decode memory estimate overflow"))?
             as u64;
-        let guard = limiter.admit_stream(fixed_bytes).await.map_err(|error| {
-            convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-        })?;
+        let guard = limiter.admit_stream(fixed_bytes).await.map_err(convert_err)?;
         Ok(Self {
             limiter,
             guard,
@@ -437,9 +435,7 @@ impl TableCopyMemory {
                 .acquire_additional_with_policy(uncovered, self.limiter.policy())
                 .await
                 .context(crate::error::MemoryLimitExceededSnafu)
-                .map_err(|error| {
-                    convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-                })?;
+                .map_err(convert_err)?;
         }
         Ok(())
     }
@@ -665,9 +661,7 @@ impl CopyInState {
             .limiter
             .acquire(data.len() as u64)
             .await
-            .map_err(|error| {
-                convert_err(crate::prom_remote_write::map_memory_acquire_timeout(error))
-            })?;
+            .map_err(convert_err)?;
         while !data.is_empty() {
             let Payload::Table {
                 parser,
@@ -1476,9 +1470,7 @@ impl CopyHandler for PostgresServerHandlerInner {
                 self.memory_limiter
                     .check_request_fits(uncovered, state.granted_bytes())
                     .map_err(convert_err)?;
-                let memory_guard = self.memory_limiter.acquire(uncovered).await.map_err(|e| {
-                    convert_err(crate::prom_remote_write::map_memory_acquire_timeout(e))
-                })?;
+                let memory_guard = self.memory_limiter.acquire(uncovered).await.map_err(convert_err)?;
                 state.feed(&copy_data.data)?;
                 state.charge_chunk(memory_guard, buffered_after);
             } else {
