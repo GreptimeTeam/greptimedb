@@ -262,6 +262,7 @@ async fn test_staging_state_validation_patterns() {
 }
 
 #[tokio::test]
+#[cfg(not(feature = "test-shared-fs-region-migration"))]
 async fn test_enter_staging_rejects_file_storage_when_object_storage_required() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
