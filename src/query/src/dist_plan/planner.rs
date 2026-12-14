@@ -44,7 +44,7 @@ use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME};
 use store_api::storage::{RegionId, TableId};
 use table::TableRef;
-use table::metadata::{TableInfo, TableType};
+use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
@@ -52,7 +52,9 @@ use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
-use crate::dist_plan::merge_scan::{MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan};
+use crate::dist_plan::merge_scan::{
+    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, exports_native_state,
+};
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
@@ -279,12 +281,15 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        let direct_raw = matches!(input_plan, LogicalPlan::Extension(extension)
-            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>());
+        // A raw source or a native `Partial` only answers correctly on the regions, so a routing
+        // failure is returned rather than replaced by a local plan.
+        let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
+            || exports_native_state(input_plan)?;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
-            if direct_raw {
+            if requires_regions {
                 return Err(DataFusionError::Plan(
-                    "raw series source has no region route table".into(),
+                    "a region-local series plan has no region route table".into(),
                 ));
             }
             // no relation found in input plan, going to execute them locally
@@ -293,7 +298,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
 
         let (regions, series_disjoint) = match self.get_regions(&table_name, input_plan).await {
             Ok(regions) => regions,
-            Err(error) if direct_raw => {
+            Err(error) if requires_regions => {
                 return Err(error);
             }
             // Existing non-raw plans may still execute locally when no peers are found.
@@ -569,26 +574,18 @@ impl DistExtensionPlanner {
             .map(|region| RegionId::new(table_info.table_id(), region.region_number()))
             .collect::<Vec<_>>();
 
-        // A selected region is trivially disjoint. For several regions the proof must
-        // use the captured scan and the physical route's table metadata, not a logical
-        // metric table's possibly incomplete partition columns.
-        let series_disjoint = if regions.len() <= 1 {
-            true
-        } else if captured_table.is_none() {
+        // For several regions the proof must use the captured scan.
+        let series_disjoint = if captured_table.is_none() && regions.len() > 1 {
             false
         } else {
-            let physical_info = if physical_table_id == table_info.table_id() {
-                Some(table_info.clone())
-            } else {
-                self.catalog_manager
-                    .table_info_by_id(physical_table_id)
-                    .await
-                    .ok()
-                    .flatten()
-            };
-            physical_info.is_some_and(|info| {
-                physical_regions_disjoint(&info, &physical_table_route.region_routes, &regions)
-            })
+            regions_series_disjoint(
+                &self.catalog_manager,
+                &table_info,
+                physical_table_id,
+                &physical_table_route.region_routes,
+                &regions,
+            )
+            .await
         };
         Ok((regions, series_disjoint))
     }
@@ -784,9 +781,63 @@ fn simplify_metric_partition_expr(
     }
 }
 
+/// Checks all regions of the table, so the proof holds for any regions physical planning selects
+/// unless the table is repartitioned in between.
+pub(crate) async fn table_series_disjoint(
+    catalog_manager: &CatalogManagerRef,
+    partition_rule_manager: &PartitionRuleManagerRef,
+    table_info: &TableInfoRef,
+) -> bool {
+    let Ok((physical_table_id, route)) = partition_rule_manager
+        .find_physical_table_route_with_id(table_info.table_id())
+        .await
+    else {
+        return false;
+    };
+    let regions = route
+        .region_routes
+        .iter()
+        .map(|route| RegionId::new(table_info.table_id(), route.region.id.region_number()))
+        .collect::<Vec<_>>();
+    regions_series_disjoint(
+        catalog_manager,
+        table_info,
+        physical_table_id,
+        &route.region_routes,
+        &regions,
+    )
+    .await
+}
+
+/// The proof uses the physical table's metadata, not a logical metric table's possibly incomplete
+/// partition columns.
+async fn regions_series_disjoint(
+    catalog_manager: &CatalogManagerRef,
+    table_info: &TableInfoRef,
+    physical_table_id: TableId,
+    routes: &[common_meta::rpc::router::RegionRoute],
+    regions: &[RegionId],
+) -> bool {
+    if regions.len() <= 1 {
+        return true;
+    }
+    let physical_info = if physical_table_id == table_info.table_id() {
+        Some(table_info.clone())
+    } else {
+        catalog_manager
+            .table_info_by_id(physical_table_id)
+            .await
+            .ok()
+            .flatten()
+    };
+    physical_info.is_some_and(|info| physical_regions_disjoint(&info, routes, regions))
+}
+
 /// Prove that every physical routing column belongs to the complete raw primary key.
 /// Unknown indices, missing route expressions, or route columns not represented in physical
 /// partition metadata cannot establish disjointness. Reserved-looking names have no special status.
+/// Nor can a staging route: repartition publishes the target rule on it while the region may still
+/// serve rows laid out by the previous rule.
 fn physical_regions_disjoint(
     table_info: &TableInfo,
     routes: &[common_meta::rpc::router::RegionRoute],
@@ -815,14 +866,19 @@ fn physical_regions_disjoint(
         .iter()
         .map(|index| columns[*index].name.as_str())
         .collect::<std::collections::HashSet<_>>();
+    // `None` marks a region number with more than one route.
+    let mut routes_by_number = std::collections::HashMap::with_capacity(routes.len());
+    for route in routes {
+        routes_by_number
+            .entry(route.region.id.region_number())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(route));
+    }
     for region in regions {
-        let mut matching = routes
-            .iter()
-            .filter(|route| route.region.id.region_number() == region.region_number());
-        let Some(route) = matching.next() else {
+        let Some(Some(route)) = routes_by_number.get(&region.region_number()) else {
             return false;
         };
-        if matching.next().is_some() {
+        if route.is_leader_staging() {
             return false;
         }
         let Ok(Some(expression)) = PartitionExpr::from_json_str(&route.region.partition_expr())
@@ -1579,6 +1635,9 @@ mod tests {
         let mut duplicate = routes.clone();
         duplicate.push(routes[0].clone());
         assert!(!physical_regions_disjoint(&info, &duplicate, &regions));
+        let mut staging = routes.clone();
+        staging[1].set_leader_staging();
+        assert!(!physical_regions_disjoint(&info, &staging, &regions));
         let mut missing = routes.clone();
         missing[1] = region_route(2, None);
         assert!(!physical_regions_disjoint(&info, &missing, &regions));
