@@ -8277,9 +8277,11 @@ mod tests {
         failing.fail_next_list.store(true, Ordering::Relaxed);
         open_io(failing, &manual()).await.unwrap_err();
         let abandoned = prometheus::gather();
-        // The published names, which dashboards query. Under nextest each test
-        // runs in its own process, so no other test registered them first.
-        let expected = BTreeSet::from([
+        // The published names, pinned apart from the declarations. Under
+        // nextest each test runs in its own process, so no other test
+        // registered them first.
+        let mut expected = BTreeSet::from(COUNTERS);
+        expected.extend([
             "greptime_logstore_object_store_wal_skipped_segments_total",
             "greptime_logstore_object_store_wal_missing_history_accepted_total",
             "greptime_logstore_object_store_wal_deleted_objects_total",
@@ -8299,14 +8301,9 @@ mod tests {
             "greptime_logstore_object_store_wal_recovery_seconds",
             "greptime_logstore_object_store_wal_recovered_objects_total",
             "greptime_logstore_object_store_wal_read_seconds",
-            "greptime_logstore_object_store_wal_create_conflicts_total",
-            "greptime_logstore_object_store_wal_create_failures_total",
-            "greptime_logstore_object_store_wal_poisoned_total",
-            "greptime_logstore_object_store_wal_stalled_appends_total",
             "greptime_logstore_object_store_wal_stalled_append_seconds",
             "greptime_logstore_object_store_wal_io_permission_unavailable",
             "greptime_logstore_object_store_wal_failing",
-            "greptime_logstore_object_store_wal_rejected_appends_total",
         ]);
         assert_eq!(OBJECT_STORE_WAL_METRIC_COUNT, expected.len());
         let exported: BTreeSet<_> = abandoned
