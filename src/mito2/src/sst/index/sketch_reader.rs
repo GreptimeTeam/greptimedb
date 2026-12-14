@@ -162,7 +162,7 @@ fn sample_files(
 /// snapshot, resampling per operation, or replacing files that lack an index.
 #[async_trait]
 pub trait SketchReadHandler: Send + Sync + Debug {
-    /// Merges complete buckets across the selected files, preserving per-operation coverage gaps.
+    /// Merges complete buckets and reports coverage gaps for each column and sketch algorithm.
     async fn query(
         &self,
         context: SketchReadContext<'_>,

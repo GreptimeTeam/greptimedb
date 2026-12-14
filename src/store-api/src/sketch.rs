@@ -22,11 +22,13 @@ use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
 pub use request::{
-    RankPopulation, SketchQuery, SketchRequest, SketchSamplingOptions, SketchTimeRange,
+    ColumnSketchQuery, RankPopulation, SketchQuery, SketchRequest, SketchSamplingOptions,
+    SketchTimeRange,
 };
 pub use response::{
     ColumnSketchResult, FrequentValue, RankBounds, SketchBucket, SketchCoverage, SketchGap,
-    SketchGapReason, SketchResponse, SketchSamplingInfo, SketchStatus, SketchValue,
+    SketchGapReason, SketchResponse, SketchResultGroup, SketchSamplingInfo, SketchStatus,
+    SketchValue,
 };
 
 use crate::storage::RegionId;
