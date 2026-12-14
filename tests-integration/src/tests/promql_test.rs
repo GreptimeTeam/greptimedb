@@ -20950,6 +20950,74 @@ async fn native_promql_matrix_root_matches_legacy() {
     assert_eq!(native, legacy);
 }
 
+/// A subquery whose grid names no evaluation point selects no sample: the route answers the
+/// statement instead of refusing it. Every fold over it answers nothing, `absent_over_time` answers
+/// 1 because its presence fold is empty, `or` answers the operand that has a sample, and a matrix
+/// root answers no row.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_empty_subquery_grid",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE empty_grid (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO empty_grid (host, ts, val) VALUES ('a', 0, 3), ('a', 300000, 3), ('a', 600000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // `(660s, 720s]` holds no multiple of the 5m step, so the subquery names no evaluation point.
+    for (expr, expected) in [
+        ("min_over_time(empty_grid[1m:5m])", Vec::new()),
+        ("min_over_time((topk(1, empty_grid))[1m:5m])", Vec::new()),
+        ("sum_over_time(empty_grid[1m:5m])", Vec::new()),
+        (
+            "sum_over_time(empty_grid[1m:5m]) or vector(1)",
+            vec![(720_000, String::new(), 1.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (720, 720, '1m') {expr}");
+        observer.clear();
+        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+        assert_eq!(native, expected, "{sql}");
+        let legacy = native_rows(native_tql_output(&instance, &sql, false).await, None).await;
+        assert_eq!(native, legacy, "{sql}");
+    }
+
+    // `absent_over_time` answers 1 where its presence fold is empty, as Prometheus does. This is
+    // read against Prometheus alone: the existing route answers no row here, because its window
+    // rewrite hands the absent function no series at all rather than an empty window.
+    let sql = "TQL EVAL (720, 720, '1m') absent_over_time(empty_grid[1m:5m])";
+    assert_eq!(
+        native_rows(native_tql_output(&instance, &sql, true).await, None).await,
+        vec![(720_000, String::new(), 1.0)],
+        "{sql}"
+    );
+
+    // A matrix root of one answers the statement's layout with no row. Only the native answer is
+    // read here: the existing route's matrix root for this shape is planned by its own subquery
+    // rewrite, which this statement does not pin.
+    let sql = "TQL EVAL (720, 720, '1m') empty_grid[1m:5m]";
+    assert!(
+        native_result_rows(native_tql_output(&instance, &sql, true).await)
+            .await
+            .is_empty(),
+        "{sql}"
+    );
+
+    // `(540s, 600s]` does hold the 1m step boundary at 600s, so the fold answers its sample.
+    let sql = "TQL EVAL (600, 600, '1m') min_over_time(empty_grid[1m:1m])";
+    assert_eq!(
+        native_result_rows(native_tql_output(&instance, &sql, true).await).await,
+        vec![(600_000, "a".to_string(), 3.0)],
+        "{sql}"
+    );
+}
+
 /// Creates `split_a` and `split_b` in `db` on one physical metric table. With `narthex`, the
 /// physical table uses narthex storage and is partitioned on the time index at 300s, so every
 /// series is split across two regions; otherwise it is a default-storage, unpartitioned

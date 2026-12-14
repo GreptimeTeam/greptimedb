@@ -14796,6 +14796,90 @@ async fn subquery_inner_points_are_anchored_on_absolute_step_multiples() {
     );
 }
 
+/// Plans `query` at one instant on the native route, over the metric-engine table.
+async fn plan_native_at_instant(query: &str, at: u64) -> Result<LogicalPlan> {
+    let eval_stmt = EvalStmt {
+        expr: parser::parse(query).unwrap(),
+        start: UNIX_EPOCH + Duration::from_secs(at),
+        end: UNIX_EPOCH + Duration::from_secs(at),
+        interval: Duration::from_secs(60),
+        lookback_delta: Duration::from_secs(300),
+    };
+    PromPlanner::stmt_to_plan_with_annotations(
+        build_native_fused_table_provider().await,
+        &eval_stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+}
+
+/// A subquery that names no evaluation point selects no sample, so a matrix root of one answers no
+/// row - on the native route, which used to refuse the shape, and on the existing one alike.
+#[tokio::test]
+async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
+    // `(300s, 360s]` holds no multiple of the 5m step, so no evaluation point exists.
+    for query in ["some_metric[1m:5m]", "vector(1)[1m:5m]"] {
+        let plan = plan_native_at_instant(query, 360)
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
+        let LogicalPlan::EmptyRelation(empty) = &plan else {
+            panic!("`{query}` is not answered by an empty relation: {plan:?}");
+        };
+        assert!(!empty.produce_one_row, "`{query}` produces a row");
+        assert!(
+            plan.schema().field_with_unqualified_name(query).is_ok(),
+            "`{query}` does not publish its value under the statement: {}",
+            plan.schema()
+        );
+    }
+    // The existing route answers the same statement, and it answers no row either.
+    assert!(
+        run_subquery_offset_probe("on_grid[1m:5m]", 360, 360, 60)
+            .await
+            .is_empty()
+    );
+}
+
+/// A range function over a subquery that names no evaluation point answers nothing through its own
+/// kernel: the window is planned over the body's one point, which no window of the fold reads.
+#[tokio::test]
+async fn empty_subquery_grid_window_plans_the_body_before_the_fold() {
+    let query = "sum_over_time(some_metric[1m:5m])";
+    let plan = plan_native_at_instant(query, 360)
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
+    let fused =
+        find_fused_series(&plan).unwrap_or_else(|| panic!("`{query}` did not plan natively"));
+    let NativeExpr::Window { op, .. } = &fused.tree().root().expr else {
+        panic!("`{query}` is not a window: {:?}", fused.tree().root().expr);
+    };
+    let input_grid = op
+        .input_grid
+        .as_ref()
+        .expect("the subquery's window declares its body's grid");
+    let spec = input_grid.spec();
+    assert_eq!(
+        (spec.start_ms, spec.step_ms, spec.len),
+        (300_000, 1, 1),
+        "`{query}` evaluates its body where a window reads it"
+    );
+    let output = op.output_grid.spec();
+    assert_eq!(
+        (output.start_ms, output.step_ms, output.len),
+        (360_000, 60_000, 1),
+        "`{query}` left the statement's grid"
+    );
+    // The same statement over the existing route's table answers no row either.
+    assert!(
+        run_subquery_offset_probe("sum_over_time(on_grid[1m:5m])", 360, 360, 60)
+            .await
+            .is_empty(),
+        "`{query}` answered a sample in the existing route"
+    );
+}
+
 #[test]
 fn subquery_child_window_is_the_child_grid_window() {
     let child_window = PromPlanner::subquery_child_window;

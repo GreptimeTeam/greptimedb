@@ -220,6 +220,67 @@ fn native_planned(
     }
 }
 
+/// The statement's layout with no rows: a matrix root whose subquery names no evaluation point
+/// answers no sample, whatever its body would have published.
+fn empty_statement_answer(
+    expression: &str,
+    tree: &NativeTree,
+    source_tags: &[Vec<String>],
+    time_index: &str,
+    named_by_a_real_input: bool,
+    statement_kind: Option<FieldKind>,
+) -> Result<Option<NativePlanned>> {
+    let root = tree.root();
+    let root_kind = match statement_kind {
+        Some(FieldKind::Histogram) => match root.output_field_kind(Some(FieldKind::Histogram)) {
+            Some(root_kind) => root_kind,
+            None => return Ok(declined("root_declares_no_field_kind")),
+        },
+        Some(FieldKind::Float) | None => FieldKind::Float,
+    };
+    let output_tags = match &root.output {
+        NativeType::Scalar(_) => Vec::new(),
+        NativeType::Samples(_) => match fused_output_tags(root, source_tags) {
+            Some(output_tags) => with_row_name_column(root, output_tags),
+            None => return Ok(declined("root_has_no_output_labels")),
+        },
+        NativeType::AggregateState(_) => {
+            return Ok(declined("aggregate_state_is_not_a_statement_answer"));
+        }
+    };
+    let Some(root_fields) = native_root_fields(root) else {
+        return Ok(declined("root_has_no_value_columns"));
+    };
+    let time_index = if named_by_a_real_input {
+        time_index.to_string()
+    } else {
+        let value_names = expression_field_names(expression, &root_fields);
+        if value_names
+            .iter()
+            .any(|name| output_tags.iter().any(|tag| tag == name))
+        {
+            return Ok(declined("value_column_collides_with_a_tag"));
+        }
+        free_time_index(time_index, &value_names, &output_tags)
+    };
+    let Some(schema) = fused_output_schema(
+        expression,
+        &root_fields,
+        &output_tags,
+        &time_index,
+        root_kind,
+    )?
+    else {
+        return Ok(declined("output_column_names_collide"));
+    };
+    Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
+        EmptyRelation {
+            produce_one_row: false,
+            schema,
+        },
+    ))))
+}
+
 thread_local! {
     /// The cause recorded by the last refusal, reported by the offer that receives its `None`.
     ///
@@ -1140,11 +1201,6 @@ impl PromPlanner {
         // Every lowering below publishes on this grid, the child grid for a subquery root.
         let grid = child_grid.unwrap_or(statement);
         if selectors.is_empty() {
-            // An expression that reads no selector answers on its grid alone, and a subquery that
-            // names no evaluation point has none to answer on.
-            if reads_nothing {
-                return Ok(declined("no_kernel_for_the_statement_shape"));
-            }
             let mut compile_stmt = stmt.clone();
             compile_stmt.expr = effective_expr.clone();
             if sample_window.is_some() {
@@ -1205,6 +1261,17 @@ impl PromPlanner {
                     )
                 }
             };
+            // A subquery root that names no evaluation point answers no sample, whatever its body
+            // would publish: the body is planned for the statement's layout and the answer is that
+            // layout without rows.
+            if reads_nothing {
+                return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
+                    EmptyRelation {
+                        produce_one_row: false,
+                        schema: output_schema,
+                    },
+                ))));
+            }
             let node = FusedSeries::try_new_with_format(
                 Arc::from(expression.as_str()),
                 tree,
@@ -1672,7 +1739,7 @@ impl PromPlanner {
             if compiled_input.requirement.reads_nothing {
                 // The selector sits in a subquery whose grid names no evaluation point, so no
                 // sample reaches it: it reads the typed empty input rather than a scan.
-                *scan = empty_discovered_frame(schema).context(DataFusionPlanningSnafu)?;
+                *scan = empty_discovered_frame(schema)?;
                 input_time_units.push(RawTimeUnit::Millisecond);
                 continue;
             }
@@ -1890,6 +1957,19 @@ impl PromPlanner {
                 .with(|unproved| unproved.set(Some(UNPROVED_LABELSET_CHECK_NULLABLE_KEY)));
         }
         let root = tree.root();
+        // A subquery root that names no evaluation point answers no sample: its selectors were
+        // compiled as reads of nothing for the statement's layout, and the answer is that layout
+        // without rows.
+        if reads_nothing {
+            return empty_statement_answer(
+                &expression,
+                &tree,
+                &source_tags,
+                &time,
+                named_by_a_real_input,
+                statement_kind,
+            );
+        }
         let per_partition = region_local_segment(root);
         let locality = input_locality(root);
         let computed_key_case =
