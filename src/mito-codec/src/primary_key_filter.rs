@@ -132,7 +132,8 @@ enum CompiledFastPath {
     LtEq(Vec<u8>),
     Gt(Vec<u8>),
     GtEq(Vec<u8>),
-    /// Encoded literals of `col IN (...)`, keyed for one lookup per distinct primary key.
+    /// Encoded literals of `col IN (...)` or an equality disjunction, keyed for one lookup per
+    /// distinct primary key.
     InList(HashSet<Vec<u8>>),
 }
 
@@ -172,7 +173,7 @@ impl CompiledFastPath {
         } else if filter.is_gt_eq() {
             let value = filter.literal_value()?;
             Some(Self::GtEq(encoded(&value)?))
-        } else if filter.is_or_eq_chain() {
+        } else if filter.is_or_eq_chain() || filter.is_in_list() {
             let values = filter.literal_list_values()?;
             let mut list = HashSet::with_capacity(values.len());
             for value in values {
@@ -641,6 +642,21 @@ mod tests {
         let filters = Arc::new(vec![SimpleFilterEvaluator::try_new(&non_matching).unwrap()]);
         let mut filter = DensePrimaryKeyFilter::new(metadata, filters, codec);
         assert!(!filter.matches(&pk).unwrap());
+
+        // A disjunction that mixes the list with a comparison exposes no literal list, so the
+        // codec has to evaluate the disjunction value by value.
+        let mixed = pod()
+            .in_list(
+                vec![
+                    "greptime-frontend-6989d9899-22221".lit(),
+                    "greptime-frontend-6989d9899-22222".lit(),
+                ],
+                false,
+            )
+            .or(pod().eq("greptime-frontend-6989d9899-22223".lit()));
+        let filter = SimpleFilterEvaluator::try_new(&mixed).unwrap();
+        assert!(filter.literal_list_values().is_none());
+        assert!(CompiledFastPath::try_new(&filter, &ConcreteDataType::string_datatype()).is_none());
     }
 
     #[test]
@@ -650,8 +666,8 @@ mod tests {
         let codec = DensePrimaryKeyCodec::new(&metadata);
         let pod = || Expr::Column(Column::from_name("pod"));
 
-        // The `NULL` member stops the evaluator from flattening the disjunction into one chain, so
-        // the literals have to be readable through the retained `Or`.
+        // A disjunction of equalities is one chain, including a `NULL` member: that member has no
+        // encoded key, so it only lowers the candidate set.
         let matching = pod()
             .eq("greptime-frontend-6989d9899-22221".lit())
             .or(pod().eq("greptime-frontend-6989d9899-22222".lit()))

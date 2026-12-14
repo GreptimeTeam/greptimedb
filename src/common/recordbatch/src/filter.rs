@@ -197,10 +197,14 @@ impl SimpleFilterEvaluator {
         )
     }
 
-    /// Returns true for a disjunction of equality comparisons, including one kept as an `Or` node
-    /// so a child could keep its membership set.
+    /// Returns true for an OR chain of equality comparisons.
     pub fn is_or_eq_chain(&self) -> bool {
-        self.predicate.equality_literals_recursive().is_some()
+        matches!(self.predicate, SimplePredicate::OrEqChain { .. })
+    }
+
+    /// Returns true for a standalone `IN` list.
+    pub fn is_in_list(&self) -> bool {
+        matches!(self.predicate, SimplePredicate::InList(_))
     }
 
     /// Returns the literal of a bare comparison, without discarding compound conditions.
@@ -211,15 +215,23 @@ impl SimpleFilterEvaluator {
         Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
     }
 
-    /// Returns equality-OR literals, or None for other predicates or unsupported values.
+    /// Returns the literals of an equality `OR` chain or a standalone `IN` list, and none for a
+    /// mixed disjunction or any other predicate.
     pub fn literal_list_values(&self) -> Option<Vec<Value>> {
-        self.predicate
-            .equality_literals_recursive()?
-            .iter()
-            .map(|literal| {
-                Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
-            })
-            .collect()
+        match &self.predicate {
+            SimplePredicate::OrEqChain { literals } => literals
+                .iter()
+                .map(|literal| {
+                    Value::try_from(ScalarValue::try_from_array(literal.get().0, 0).ok()?).ok()
+                })
+                .collect(),
+            SimplePredicate::InList(in_list) => in_list
+                .literals()
+                .iter()
+                .map(|literal| Value::try_from(literal.clone()).ok())
+                .collect(),
+            _ => None,
+        }
     }
 
     pub fn evaluate_scalar(&self, input: &ScalarValue) -> Result<bool> {

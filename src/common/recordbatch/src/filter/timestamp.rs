@@ -20,7 +20,7 @@ use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datatypes::arrow::datatypes::{DataType, TimeUnit};
 
-use crate::filter::predicate::{EqChain, SimplePredicate};
+use crate::filter::predicate::{InList, SimplePredicate};
 
 /// Builds a tz-naive timestamp literal for `value` in `unit`.
 pub fn timestamp_scalar_value(value: i64, unit: TimeUnit) -> ScalarValue {
@@ -69,26 +69,31 @@ impl SimplePredicate {
             }
             Self::IsNull { .. } => Some(self.clone()),
             Self::Constant(value) => Some(Self::Constant(Some(value.unwrap_or(false)))),
-            Self::OrEqChain(chain) => {
-                let mut converted = Vec::with_capacity(chain.literals().len());
-                for literal in chain.literals() {
-                    let scalar = ScalarValue::try_from_array(literal.get().0, 0).ok()?;
-                    let (value, unit) = timestamp_scalar_parts(&scalar)?;
-                    let Some(value) = value else {
-                        continue;
-                    };
-                    let cast = div_mod_units(value, unit.into(), target_unit.into())?;
-                    if cast.remainder == 0 {
-                        converted.push(timestamp_scalar(cast.quotient, target_unit)?);
-                    }
-                }
+            Self::OrEqChain { literals } => {
+                let scalars = literals
+                    .iter()
+                    .map(|literal| ScalarValue::try_from_array(literal.get().0, 0).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                let converted = cast_timestamp_literals(scalars, target_unit)?;
                 if converted.is_empty() {
                     return Some(Self::Constant(Some(false)));
                 }
-                Some(Self::OrEqChain(EqChain::new(
-                    converted,
-                    Some(&DataType::Timestamp(target_unit, None)),
-                )))
+                let converted = converted
+                    .into_iter()
+                    .map(|literal| literal.to_scalar().ok())
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Self::OrEqChain {
+                    literals: converted,
+                })
+            }
+            Self::InList(in_list) => {
+                let converted =
+                    cast_timestamp_literals(in_list.literals().iter().cloned(), target_unit)?;
+                if converted.is_empty() {
+                    return Some(Self::Constant(Some(false)));
+                }
+                let target = DataType::Timestamp(target_unit, None);
+                Some(Self::InList(InList::try_new(converted, Some(&target))?))
             }
             Self::Comparison { literal, op, .. } => {
                 let scalar = ScalarValue::try_from_array(literal.get().0, 0).ok()?;
@@ -128,6 +133,29 @@ impl SimplePredicate {
             }
         }
     }
+}
+
+/// Converts the literals of a membership predicate to `target_unit`, dropping the ones no value
+/// stored in that unit can equal.
+///
+/// A literal that is not a tz-naive timestamp returns `None`: it doesn't compare against a
+/// tz-naive timestamp column at all.
+fn cast_timestamp_literals(
+    literals: impl Iterator<Item = ScalarValue>,
+    target_unit: TimeUnit,
+) -> Option<Vec<ScalarValue>> {
+    let mut converted = Vec::new();
+    for literal in literals {
+        let (value, unit) = timestamp_scalar_parts(&literal)?;
+        let Some(value) = value else {
+            continue;
+        };
+        let cast = div_mod_units(value, unit.into(), target_unit.into())?;
+        if cast.remainder == 0 {
+            converted.push(timestamp_scalar_value(cast.quotient, target_unit));
+        }
+    }
+    Some(converted)
 }
 
 /// Extracts the value and unit from a tz-naive timestamp scalar.
@@ -370,6 +398,20 @@ mod tests {
         let expr = col("ts")
             .eq(lit(ts_us(7_000_500)))
             .or(col("ts").eq(lit(ts_us(6_000_500))));
+        assert!(matches!(cast_to_ms(&expr), Some(TimestampUnitCast::Pruned)));
+    }
+
+    #[test]
+    fn cast_timestamp_unit_in_list_drops_unrepresentable_literals() {
+        // Only 7_000_000us is a whole millisecond; 7_000_500us cannot equal any ms row.
+        let expr = col("ts").in_list(vec![lit(ts_us(7_000_500)), lit(ts_us(7_000_000))], false);
+        assert_eq!(
+            vec![false, true],
+            eval_ms_mask(cast_to_ms(&expr), &[6_999, 7_000])
+        );
+
+        // A list where no literal is representable matches nothing.
+        let expr = col("ts").in_list(vec![lit(ts_us(7_000_500)), lit(ts_us(6_000_500))], false);
         assert!(matches!(cast_to_ms(&expr), Some(TimestampUnitCast::Pruned)));
     }
 
