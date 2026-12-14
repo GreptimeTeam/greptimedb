@@ -121,10 +121,10 @@
 //! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
 //!   remains unresolved.
 //!
-//! The later record/completion layer is responsible for publishing exactly
-//! one settlement per record and making that settlement observable to every
-//! waiter. When several facts hold at once, the earliest variant in this
-//! order is the settlement.
+//! The completion layer is responsible for publishing exactly one settlement
+//! per record and making that settlement observable to every waiter. When
+//! several facts hold at once, the earliest variant in this order is the
+//! settlement.
 //!
 //! [`SettlementEvidence`](settlement::SettlementEvidence) stores the
 //! terminal-result evidence used by this precedence in four typed fields;
