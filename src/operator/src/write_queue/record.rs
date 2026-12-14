@@ -1243,6 +1243,7 @@ pub(crate) mod tests {
     struct BudgetProbePayload {
         budget: MemoryBudget,
         dropped: Arc<AtomicBool>,
+        expected_retained_bytes: u64,
     }
 
     impl AsRef<[u8]> for BudgetProbePayload {
@@ -1258,8 +1259,8 @@ pub(crate) mod tests {
             // exists, which is exactly the wrong order this test rejects.
             assert_eq!(
                 self.budget.retained_bytes(),
-                50,
-                "request payload dropped after its shared charge was released"
+                self.expected_retained_bytes,
+                "request payload dropped after a charge covering it was released"
             );
             self.dropped.store(true, Ordering::SeqCst);
         }
@@ -1272,6 +1273,7 @@ pub(crate) mod tests {
         let payload = Bytes::from_owner(BudgetProbePayload {
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
+            expected_retained_bytes: 50,
         });
         // Same table, different region: comparing table ids alone would accept
         // this request, but it targets a region the record does not own. The
@@ -1787,6 +1789,41 @@ pub(crate) mod tests {
         assert_eq!(ledger.retained_bytes(), 50);
 
         drop(shared);
+        assert_eq!(ledger.retained_bytes(), 0);
+        assert_eq!(ledger.retained_records(), 0);
+    }
+
+    #[test]
+    fn test_retained_request_drops_request_before_releasing_shared_charge() {
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let payload = Bytes::from_owner(BudgetProbePayload {
+            budget: ledger.clone(),
+            dropped: Arc::clone(&dropped),
+            // The shared guard and the request charge are still reserved when
+            // the payload drops.
+            expected_retained_bytes: 50 + 10 + TEST_REQUEST_ALLOWANCE,
+        });
+        let request = bulk_insert_request(RegionId::new(TEST_TABLE_ID, 1), &payload);
+        drop(payload);
+        let mut record = record_with_request(
+            request,
+            10,
+            // The retained handle below becomes the guard's only owner, so its
+            // drop ends the reservation.
+            vec![Arc::new(ledger.reserve(50).unwrap())],
+        );
+        let request_charge = ledger.reserve(10 + TEST_REQUEST_ALLOWANCE).unwrap();
+        let retained = record.retain_request(request_charge).unwrap();
+        drop(record);
+        assert_eq!(ledger.retained_bytes(), 50 + 10 + TEST_REQUEST_ALLOWANCE);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        drop(retained);
+
+        // The last handle dropped the request before releasing the charges
+        // covering it, then released both guards.
+        assert!(dropped.load(Ordering::SeqCst));
         assert_eq!(ledger.retained_bytes(), 0);
         assert_eq!(ledger.retained_records(), 0);
     }
