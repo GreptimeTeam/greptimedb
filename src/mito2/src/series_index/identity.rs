@@ -100,7 +100,7 @@ impl ExactSeriesKey {
     }
 
     /// Constructs an identity from bytes already encoded or validated at the source.
-    pub(super) fn from_prevalidated_sparse_key(key: &[u8]) -> Option<Self> {
+    pub(crate) fn from_prevalidated_sparse_key(key: &[u8]) -> Option<Self> {
         let (table_id, tsid) =
             mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)?;
         Some(Self {

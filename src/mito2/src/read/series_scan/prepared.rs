@@ -14,11 +14,12 @@
 
 //! Scanner-wide columnar candidates and independent, lazy sample reads.
 
+mod candidates;
 mod narthex;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -398,7 +399,7 @@ impl ColumnarPreparedSource {
             None => (None, None),
         };
         let mut retained_rows = 0_usize;
-        let mut candidates = BTreeMap::<ExactSeriesKey, Candidate>::new();
+        let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               discovered_keys: Option<Arc<[ExactSeriesKey]>>|
          -> Result<_> {
@@ -458,6 +459,9 @@ impl ColumnarPreparedSource {
         let mut discovered_keys: Option<Arc<[ExactSeriesKey]>> = None;
         let mut first_sample_reader = true;
         while let Some((reader, index_range)) = series.readers.pop_front() {
+            let started = Instant::now();
+            candidates.finish_run(&reservation)?;
+            preparation_metrics.add_elapsed("columnar_prepare_merge", started.elapsed());
             if index_range.is_none()
                 && std::mem::take(&mut first_sample_reader)
                 && !candidates.is_empty()
@@ -471,7 +475,7 @@ impl ColumnarPreparedSource {
                     .try_grow(bytes.saturating_add(64))
                     .is_ok()
                 {
-                    discovered_keys = Some(candidates.keys().cloned().collect());
+                    discovered_keys = Some(candidates.keys(&reservation)?);
                 }
             }
             let (prepared, mut head) = match prefetched.take() {
@@ -601,9 +605,7 @@ impl ColumnarPreparedSource {
                 // that differ only in labels are different series and must both survive.
                 // Re-encoding the stored tags reconstructs keys within the sparse key limit.
                 let codec = SparsePrimaryKeyCodec::schemaless();
-                let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
                 let mut identity = Vec::new();
-                let mut previous: Option<Vec<u8>> = None;
                 let mut fresh = Vec::<(ExactSeriesKey, usize)>::new();
                 let mut encoded_key_bytes = 0_u64;
                 for row in 0..batch.num_rows() {
@@ -627,15 +629,15 @@ impl ColumnarPreparedSource {
                         )
                         .map_err(|e| invalid(e.to_string()))?;
                     encoded_key_bytes += identity.len() as u64;
-                    // Adjacent duplicates are the common case and never allocate a key.
-                    if previous.as_deref() == Some(identity.as_slice())
-                        || candidates.contains_key(identity.as_slice())
-                    {
+                    // Duplicates are the common case and never allocate a key.
+                    if candidates.contains(&identity) {
                         duplicate_rows += 1;
                         continue;
                     }
-                    let key = ExactSeriesKey::from_sparse_key(&identity, &mut offsets)?;
-                    previous = Some(identity.clone());
+                    // `validate_series_schema` rejected duplicate and reserved tag IDs, so the
+                    // codec output is a well-formed sparse key.
+                    let key = ExactSeriesKey::from_prevalidated_sparse_key(&identity)
+                        .ok_or_else(|| invalid("re-encoded series key lacks its prefix"))?;
                     fresh.push((key, row));
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
@@ -734,14 +736,11 @@ impl ColumnarPreparedSource {
                     } else {
                         None
                     };
-                    candidates.insert(
-                        exact.clone(),
-                        Candidate {
-                            key: exact,
-                            tags: values,
-                            metric,
-                        },
-                    );
+                    candidates.push(Candidate {
+                        key: exact,
+                        tags: values,
+                        metric,
+                    });
                 }
                 *preparation_metrics
                     .bytes
@@ -763,6 +762,10 @@ impl ColumnarPreparedSource {
             }
         }
         let started = Instant::now();
+        candidates.finish_run(&reservation)?;
+        preparation_metrics
+            .counts
+            .insert("prepare_unsorted_runs", candidates.unsorted_runs());
         preparation_metrics
             .counts
             .insert("prepare_unique_series", candidates.len() as u64);
@@ -771,8 +774,7 @@ impl ColumnarPreparedSource {
             .insert("prepare_retained_rows", retained_rows as u64);
         drop(discovered_keys);
         drop(discovered_key_reservation);
-        let mut candidates: Vec<_> = candidates.into_values().collect();
-        candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
         Ok(Self {
             context,

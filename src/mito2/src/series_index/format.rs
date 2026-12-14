@@ -356,18 +356,22 @@ pub(crate) fn field_id(field: &Field) -> Result<u32> {
         .ok_or_else(|| invalid(format!("missing column ID for {}", field.name())))
 }
 
-/// Checks whether a series index contains exactly the current non-reserved tags.
+/// Checks whether a series index contains exactly the current non-reserved tags, each once.
+///
+/// Discovery re-encodes series keys from these tags without validating them again.
 pub(crate) fn validate_series_schema(schema: &SchemaRef, metadata: &RegionMetadata) -> Result<()> {
     let mut ids = HashSet::new();
     for field in schema.fields().iter().skip(3) {
         let id = field_id(field)?;
+        if ReservedColumnId::is_reserved(id) || !ids.insert(id) {
+            return Err(invalid("duplicate or reserved series tag"));
+        }
         let column = metadata
             .column_by_id(id)
             .ok_or_else(|| invalid("series tag absent from scan schema"))?;
         if column.semantic_type != SemanticType::Tag || column.column_schema.name != *field.name() {
             return Err(invalid("series tag schema changed; rebuild series indexes"));
         }
-        ids.insert(id);
     }
     if metadata
         .primary_key_columns()
@@ -439,5 +443,9 @@ mod tests {
         let mut reordered = fields.clone();
         reordered[index..].reverse();
         validate(reordered).unwrap();
+        // Discovery encodes keys from these fields without validating them again.
+        let mut duplicated = fields.clone();
+        duplicated.push(fields[index].clone());
+        assert!(validate(duplicated).is_err());
     }
 }

@@ -2858,3 +2858,80 @@ fn constant_tag_array_holds_one_value_per_row() {
         &DataType::Utf8
     );
 }
+
+fn candidate_key(tsid: u64) -> ExactSeriesKey {
+    let mut bytes = Vec::new();
+    SparsePrimaryKeyCodec::schemaless()
+        .encode_internal(1, tsid, &mut bytes)
+        .unwrap();
+    ExactSeriesKey::from_prevalidated_sparse_key(&bytes).unwrap()
+}
+
+/// Feeds readers the way `prepare_inner` does and returns the candidate TSIDs.
+fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let mut runs = candidates::CandidateRuns::default();
+    for reader in readers {
+        runs.finish_run(&reservation).unwrap();
+        for &tsid in reader {
+            let key = candidate_key(tsid);
+            if !runs.contains(key.bytes()) {
+                runs.push(Candidate {
+                    key,
+                    tags: HashMap::new(),
+                    metric: None,
+                });
+            }
+        }
+    }
+    let candidates = runs.into_sorted(&reservation).unwrap();
+    assert_eq!(reservation.size(), 0);
+    candidates.into_iter().map(|c| c.key.id().tsid).collect()
+}
+
+#[test]
+fn candidate_runs_handle_unsorted_and_repeated_input() {
+    // In the second reader 3 moves every cursor past 2 before 2 is looked up.
+    assert_eq!(collect_candidates(&[vec![2, 4], vec![3, 2]]), [2, 3, 4]);
+    // An unsorted reader repeating its own fresh key keeps one copy.
+    assert_eq!(
+        collect_candidates(&[vec![2, 4], vec![5, 3, 5, 3], vec![1]]),
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        collect_candidates(&[vec![1, 1, 2, 2], vec![2, 2, 3]]),
+        [1, 2, 3]
+    );
+}
+
+#[test]
+fn candidate_runs_match_a_set_across_many_readers() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    for round in 0..50 {
+        let readers: Vec<Vec<u64>> = (0..1 + next(70))
+            .map(|_| {
+                let mut keys: Vec<u64> = (0..next(60)).map(|_| next(300)).collect();
+                if next(4) != 0 {
+                    keys.sort_unstable();
+                }
+                keys
+            })
+            .collect();
+        let expected: Vec<u64> = readers
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(collect_candidates(&readers), expected, "round {round}");
+    }
+}

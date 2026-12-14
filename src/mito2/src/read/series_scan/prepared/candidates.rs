@@ -1,0 +1,197 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use datafusion::execution::memory_pool::MemoryReservation;
+use snafu::ResultExt;
+
+use super::Candidate;
+use crate::error::{Result, ScanMemoryExhaustedSnafu};
+use crate::series_index::identity::ExactSeriesKey;
+
+/// Distinct series candidates collected from a sequence of readers.
+///
+/// Each reader appends its fresh keys to one run. Readers yield keys in canonical order, so a
+/// finished run is sorted and runs are merged like a binary counter: k readers cost
+/// O(N log k) comparisons instead of the O(N log N) of a tree insert per key. Lookups advance
+/// one cursor per stacked run. Every stacked run is sorted and disjoint from the others.
+///
+/// Sorted input is the fast path, not a requirement: a reader whose keys go backwards falls
+/// back to binary search, and its run is sorted and deduplicated when it finishes. Such a
+/// reader's repeated fresh keys are materialized until then.
+#[derive(Default)]
+pub(super) struct CandidateRuns {
+    stack: Vec<(Vec<Candidate>, usize)>,
+    run: Vec<Candidate>,
+    /// The current reader's previous input key, including keys found to be duplicates.
+    /// Empty before the reader's first key; a valid key always has a prefix.
+    last_input: Vec<u8>,
+    run_unsorted: bool,
+    unsorted_runs: u64,
+}
+
+impl CandidateRuns {
+    /// Returns whether `key` is already a candidate.
+    ///
+    /// Within one reader, a repeated key must be adjacent or the reader is unsorted; fresh keys
+    /// of the current reader are not searched until [`Self::finish_run`].
+    pub(super) fn contains(&mut self, key: &[u8]) -> bool {
+        if !self.last_input.is_empty() {
+            match key.cmp(self.last_input.as_slice()) {
+                Ordering::Equal => return true,
+                Ordering::Less if !self.run_unsorted => {
+                    self.run_unsorted = true;
+                    self.unsorted_runs += 1;
+                }
+                _ => {}
+            }
+        }
+        self.last_input.clear();
+        self.last_input.extend_from_slice(key);
+        if self.run_unsorted {
+            // Cursors only move forward, so they cannot answer a smaller key.
+            return self.stack.iter().any(|(run, _)| {
+                run.binary_search_by(|candidate| candidate.key.bytes().cmp(key))
+                    .is_ok()
+            });
+        }
+        for (run, cursor) in &mut self.stack {
+            *cursor = gallop(run, *cursor, key);
+            if run
+                .get(*cursor)
+                .is_some_and(|candidate| candidate.key.bytes() == key)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds a key that [`Self::contains`] did not find.
+    pub(super) fn push(&mut self, candidate: Candidate) {
+        self.run.push(candidate);
+    }
+
+    /// Closes the current reader's run. Call it before each reader starts.
+    pub(super) fn finish_run(&mut self, reservation: &MemoryReservation) -> Result<()> {
+        for (_, cursor) in &mut self.stack {
+            *cursor = 0;
+        }
+        self.last_input.clear();
+        let mut run = std::mem::take(&mut self.run);
+        if std::mem::take(&mut self.run_unsorted) {
+            run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            run.dedup_by(|a, b| a.key == b.key);
+        }
+        if run.is_empty() {
+            return Ok(());
+        }
+        self.stack.push((run, 0));
+        while let [.., (below, _), (top, _)] = self.stack.as_slice()
+            && top.len() * 2 >= below.len()
+        {
+            self.merge_top(reservation)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.run.len() + self.stack.iter().map(|(run, _)| run.len()).sum::<usize>()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Readers whose keys went backwards at least once.
+    pub(super) fn unsorted_runs(&self) -> u64 {
+        self.unsorted_runs
+    }
+
+    /// Snapshots the keys selected so far in key order. The current run must be finished.
+    pub(super) fn keys(
+        &mut self,
+        reservation: &MemoryReservation,
+    ) -> Result<Arc<[ExactSeriesKey]>> {
+        debug_assert!(self.run.is_empty());
+        self.collapse(reservation)?;
+        Ok(self
+            .stack
+            .first()
+            .map(|(run, _)| run.iter().map(|c| c.key.clone()).collect())
+            .unwrap_or_else(|| Arc::from([])))
+    }
+
+    /// Returns every candidate in key order.
+    pub(super) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<Vec<Candidate>> {
+        self.finish_run(reservation)?;
+        self.collapse(reservation)?;
+        Ok(self.stack.pop().map(|(run, _)| run).unwrap_or_default())
+    }
+
+    fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
+        while self.stack.len() > 1 {
+            self.merge_top(reservation)?;
+        }
+        Ok(())
+    }
+
+    /// Merges the two topmost runs. The output buffer coexists with both inputs, so it is
+    /// charged until they are freed; each candidate is charged once when it is created.
+    fn merge_top(&mut self, reservation: &MemoryReservation) -> Result<()> {
+        let (top, _) = self.stack.pop().unwrap();
+        let (below, _) = self.stack.pop().unwrap();
+        let bytes = (top.len() + below.len()) * size_of::<Candidate>();
+        reservation
+            .try_grow(bytes)
+            .context(ScanMemoryExhaustedSnafu)?;
+        let mut merged = Vec::with_capacity(top.len() + below.len());
+        let mut top = top.into_iter().peekable();
+        let mut below = below.into_iter().peekable();
+        while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
+            merged.push(if a.key < b.key {
+                below.next().unwrap()
+            } else {
+                top.next().unwrap()
+            });
+        }
+        merged.extend(below);
+        merged.extend(top);
+        reservation.shrink(bytes);
+        self.stack.push((merged, 0));
+        Ok(())
+    }
+}
+
+/// Returns the first position at or after `from` whose key is not less than `key`.
+///
+/// The answer is usually within a few slots of `from`, so probe outward before bisecting;
+/// a plain bisection over the remainder touches distant keys on every lookup.
+fn gallop(run: &[Candidate], from: usize, key: &[u8]) -> usize {
+    let less = |i: usize| run[i].key.bytes() < key;
+    let mut low = from;
+    let mut step = 1;
+    while low < run.len() && less(low) {
+        let next = low + step;
+        if next >= run.len() || !less(next) {
+            let high = next.min(run.len());
+            return low + 1 + run[low + 1..high].partition_point(|c| c.key.bytes() < key);
+        }
+        low = next;
+        step *= 2;
+    }
+    low
+}
