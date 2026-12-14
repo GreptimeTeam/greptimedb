@@ -977,9 +977,7 @@ pub async fn test_region_migration_with_live_writes(
     for writer in 0..WRITERS {
         let (instance, stop, ready_tx) = (instance.clone(), stop.clone(), ready_tx.clone());
         writers.spawn(async move {
-            // Acknowledged ids with the wall-clock span of their insert, in milliseconds.
             let mut acked = Vec::new();
-            let mut failed = 0;
             let mut id = writer as i64;
             while !stop.load(Ordering::Relaxed) {
                 let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
@@ -1008,12 +1006,11 @@ pub async fn test_region_migration_with_live_writes(
                             ) || err.is_retryable(),
                             "writer {writer}: unexpected error inserting id {id}: {err:?}"
                         );
-                        failed += 1;
                     }
                 }
                 id += WRITERS as i64;
             }
-            (acked, failed)
+            acked
         });
     }
     let mut ready = Vec::new();
@@ -1067,11 +1064,10 @@ pub async fn test_region_migration_with_live_writes(
 
     // Every acknowledged id. Writers own disjoint id sequences, so its size is the count.
     let mut expected = HashSet::new();
-    let (mut failed, mut overlapping) = (0, 0);
+    let mut overlapping = 0;
     tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(joined) = writers.join_next().await {
-            let (writer_acked, writer_failed) = joined.unwrap();
-            failed += writer_failed;
+            let writer_acked = joined.unwrap();
             // The procedure and the writers read the same millisecond clock. Strict
             // comparisons keep an insert that shares only a boundary millisecond from counting.
             overlapping += writer_acked
@@ -1085,7 +1081,7 @@ pub async fn test_region_migration_with_live_writes(
     .expect("writers did not stop within 30s after the migration");
     let acked = expected.len();
     info!(
-        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; acked inserts overlapping it: {overlapping}; writers got {acked} acked and {failed} failed inserts",
+        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; acked inserts overlapping it: {overlapping}; writers got {acked} acked inserts",
         procedure_end - procedure_start
     );
     assert!(
