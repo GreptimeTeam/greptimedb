@@ -1769,16 +1769,18 @@ pub struct ExpectedScanColumn {
 }
 
 /// Row bound and scan cost for the sources inspected at planning time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionScanBounds {
     /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
     pub max_rows: u64,
     /// Compressed SST bytes plus estimated memtable allocation, used only for costing.
+    // Keep the original field name on the version 1 Flight wire.
+    #[serde(rename = "max_storage_bytes")]
     pub scan_cost_bytes: u64,
 }
 
 /// Outcome of a memory-only metadata inspection on one region.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegionScanBoundsOutcome {
     /// An estimate is available only when every selected source was accounted for.
     pub bounds: Option<RegionScanBounds>,

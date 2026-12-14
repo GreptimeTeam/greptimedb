@@ -635,6 +635,8 @@ pub struct MergeScanExec {
     captured_remote_dyn_filters: Arc<Mutex<[Vec<CapturedDynFilter>; 2]>>,
     target_partition: usize,
     enable_per_region_metrics: bool,
+    /// Row bound and scan cost for this occurrence, separate from DataFusion statistics.
+    resolved_scan_bounds: Option<store_api::region_engine::RegionScanBounds>,
     /// The local build side when this stage is a materialized broadcast join.
     broadcast: Option<MergeScanBroadcast>,
 }
@@ -726,8 +728,23 @@ impl MergeScanExec {
             captured_remote_dyn_filters: Arc::default(),
             target_partition,
             enable_per_region_metrics,
+            resolved_scan_bounds: None,
             broadcast: None,
         })
+    }
+
+    /// Attaches planning-time row bound and scan cost resolved for this occurrence.
+    pub fn with_resolved_scan_bounds(
+        mut self,
+        bounds: Option<store_api::region_engine::RegionScanBounds>,
+    ) -> Self {
+        self.resolved_scan_bounds = bounds;
+        self
+    }
+
+    /// Returns the planning-time row bound and scan cost resolved for this occurrence.
+    pub fn resolved_scan_bounds(&self) -> Option<store_api::region_engine::RegionScanBounds> {
+        self.resolved_scan_bounds
     }
 
     /// Declares that this stage ships a materialized build side to its regions.

@@ -16,7 +16,7 @@ mod codec;
 
 use std::borrow::Borrow;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::region::{BatchRegionResponse, RegionResponse};
 use api::v1::ResponseHeader;
@@ -26,7 +26,7 @@ use api::v1::region::{
     RemoteDynFilterUpdate, region_request, remote_dyn_filter_request,
 };
 use arc_swap::ArcSwapOption;
-use arrow_flight::Ticket;
+use arrow_flight::{FlightDescriptor, Ticket};
 use async_stream::stream;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, ErrorExt};
@@ -34,12 +34,15 @@ use common_error::status_code::StatusCode;
 use common_grpc::flight::{FlightDecoder, FlightMessage};
 use common_meta::error::{self as meta_error, Result as MetaResult};
 use common_meta::node_manager::Datanode;
-use common_query::request::QueryRequest;
+use common_query::request::{
+    BatchScanBoundsRequest, BatchScanBoundsResponse, BatchScanBoundsWireRequest,
+    BatchScanBoundsWireResponse, QueryRequest,
+};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, SendableRecordBatchStream};
-use common_telemetry::error;
 use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
+use common_telemetry::{debug, error};
 use futures_util::Stream;
 use prost::Message;
 use query::query_engine::DefaultSerializer;
@@ -95,6 +98,13 @@ impl Datanode for RegionRequester {
             .map_err(BoxedError::new)
             .context(meta_error::ExternalSnafu)
     }
+
+    async fn handle_scan_bounds(
+        &self,
+        request: BatchScanBoundsRequest,
+    ) -> MetaResult<BatchScanBoundsResponse> {
+        Ok(self.get_scan_bounds_inner(request).await)
+    }
 }
 
 impl RegionRequester {
@@ -139,6 +149,75 @@ impl RegionRequester {
             .filter_map(move |flight_data| decode_flight_data(&mut decoder, flight_data));
 
         recordbatches_from_flight_message_stream(addr, flight_message_stream).await
+    }
+
+    /// Queries memory-resident scan upper bounds over `FlightService::get_flight_info`.
+    ///
+    /// Degrades expired budgets, `Status::unimplemented` from pre-upgrade datanodes, transport
+    /// errors, and malformed metadata cleanly to all-`None` bounds so planning never fails.
+    pub async fn get_scan_bounds_inner(
+        &self,
+        request: BatchScanBoundsRequest,
+    ) -> BatchScanBoundsResponse {
+        let fallback = || BatchScanBoundsResponse::unknown_for_regions(&request.region_ids);
+        if request.region_ids.is_empty() || Instant::now() >= request.deadline {
+            return fallback();
+        }
+        let Ok(wire_req) = BatchScanBoundsWireRequest::try_from_request(&request) else {
+            return fallback();
+        };
+        let Ok(cmd_bytes) = wire_req.to_bytes() else {
+            return fallback();
+        };
+        let remaining = request.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return fallback();
+        }
+        let Ok(mut flight_client) = self
+            .client
+            .make_flight_client(self.send_compression, self.accept_compression)
+        else {
+            return fallback();
+        };
+        let addr = flight_client.addr().to_string();
+        let mut grpc_request = tonic::Request::new(FlightDescriptor::new_cmd(cmd_bytes));
+        grpc_request.set_timeout(remaining);
+        match tokio::time::timeout_at(
+            request.deadline.into(),
+            flight_client.mut_inner().get_flight_info(grpc_request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                let info = response.into_inner();
+                match BatchScanBoundsWireResponse::decode_response(&info.app_metadata) {
+                    Ok(decoded) => decoded,
+                    Err(err) => {
+                        debug!(
+                            "Degrading Flight get_flight_info scan_bounds decode error from {}: {}",
+                            addr, err
+                        );
+                        fallback()
+                    }
+                }
+            }
+            Ok(Err(status)) => {
+                debug!(
+                    "Degrading Flight get_flight_info scan_bounds RPC from {} (code={}): {}",
+                    addr,
+                    status.code(),
+                    status.message()
+                );
+                fallback()
+            }
+            Err(_) => {
+                debug!(
+                    "Degrading Flight get_flight_info scan_bounds timeout from {}",
+                    addr
+                );
+                fallback()
+            }
+        }
     }
 
     /// Sends an owned or shared request without deep-cloning its protobuf payload.
@@ -1981,5 +2060,194 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(recordbatches.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_flight_scan_bounds_roundtrip_and_unimplemented_degradation() {
+        use std::pin::Pin;
+
+        use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+        use arrow_flight::{
+            Action, ActionType, Criteria, Empty, FlightData, FlightInfo, HandshakeRequest,
+            HandshakeResponse, PollInfo, PutResult, SchemaResult,
+        };
+        use common_query::request::RegionScanBoundsEntry;
+        use store_api::region_engine::RegionScanBounds;
+        use store_api::storage::RegionId;
+
+        type FlightStream<T> =
+            Pin<Box<dyn futures_util::Stream<Item = std::result::Result<T, Status>> + Send>>;
+
+        #[derive(Clone)]
+        struct TestFlightBoundsService {
+            unimplemented: bool,
+        }
+
+        #[tonic::async_trait]
+        impl FlightService for TestFlightBoundsService {
+            type HandshakeStream = FlightStream<HandshakeResponse>;
+            type ListFlightsStream = FlightStream<FlightInfo>;
+            type DoGetStream = FlightStream<FlightData>;
+            type DoPutStream = FlightStream<PutResult>;
+            type DoExchangeStream = FlightStream<FlightData>;
+            type DoActionStream = FlightStream<arrow_flight::Result>;
+            type ListActionsStream = FlightStream<ActionType>;
+
+            async fn handshake(
+                &self,
+                _: Request<tonic::Streaming<HandshakeRequest>>,
+            ) -> std::result::Result<Response<Self::HandshakeStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn list_flights(
+                &self,
+                _: Request<Criteria>,
+            ) -> std::result::Result<Response<Self::ListFlightsStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn get_flight_info(
+                &self,
+                request: Request<FlightDescriptor>,
+            ) -> std::result::Result<Response<FlightInfo>, Status> {
+                if self.unimplemented {
+                    return Err(Status::unimplemented("pre-upgrade datanode"));
+                }
+                let wire_req =
+                    BatchScanBoundsWireRequest::from_slice(&request.into_inner().cmd).unwrap();
+                let req = wire_req.into_request(Instant::now()).unwrap();
+                let resp = BatchScanBoundsResponse {
+                    regions: req
+                        .region_ids
+                        .into_iter()
+                        .map(|id| RegionScanBoundsEntry {
+                            region_id: id,
+                            bounds: Some(RegionScanBounds {
+                                max_rows: 1024,
+                                scan_cost_bytes: 8192,
+                            }),
+                        })
+                        .collect(),
+                    consumed_work_units: 7,
+                };
+                let bytes = BatchScanBoundsWireResponse::from_response(&resp)
+                    .to_bytes()
+                    .unwrap();
+                Ok(Response::new(FlightInfo::new().with_app_metadata(bytes)))
+            }
+
+            async fn poll_flight_info(
+                &self,
+                _: Request<FlightDescriptor>,
+            ) -> std::result::Result<Response<PollInfo>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn get_schema(
+                &self,
+                _: Request<FlightDescriptor>,
+            ) -> std::result::Result<Response<SchemaResult>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_get(
+                &self,
+                _: Request<Ticket>,
+            ) -> std::result::Result<Response<Self::DoGetStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_put(
+                &self,
+                _: Request<tonic::Streaming<FlightData>>,
+            ) -> std::result::Result<Response<Self::DoPutStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_exchange(
+                &self,
+                _: Request<tonic::Streaming<FlightData>>,
+            ) -> std::result::Result<Response<Self::DoExchangeStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn do_action(
+                &self,
+                _: Request<Action>,
+            ) -> std::result::Result<Response<Self::DoActionStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+
+            async fn list_actions(
+                &self,
+                _: Request<Empty>,
+            ) -> std::result::Result<Response<Self::ListActionsStream>, Status> {
+                Err(Status::unimplemented("unimplemented"))
+            }
+        }
+
+        async fn start_flight(unimplemented: bool) -> (RegionRequester, JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let task = tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(FlightServiceServer::new(TestFlightBoundsService {
+                        unimplemented,
+                    }))
+                    .serve_with_incoming(TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+            let requester = RegionRequester::new(
+                Client::with_manager_and_urls(
+                    ChannelManager::with_config(ChannelConfig::default(), None),
+                    [addr],
+                ),
+                false,
+                false,
+            );
+            (requester, task)
+        }
+
+        let r0 = RegionId::new(77, 0);
+        let r1 = RegionId::new(77, 1);
+
+        // 1. Upgraded datanode returns real bounds and consumed_work_units.
+        let (upgraded_client, upgraded_task) = start_flight(false).await;
+        let resp = upgraded_client
+            .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
+                77,
+                vec![r0, r1],
+                Duration::from_secs(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.consumed_work_units, 7);
+        assert_eq!(resp.regions.len(), 2);
+        assert_eq!(
+            resp.regions[0].bounds,
+            Some(RegionScanBounds {
+                max_rows: 1024,
+                scan_cost_bytes: 8192,
+            })
+        );
+        upgraded_task.abort();
+
+        // 2. Pre-upgrade datanode returning `Status::unimplemented` degrades silently to None bounds.
+        let (legacy_client, legacy_task) = start_flight(true).await;
+        let legacy_resp = legacy_client
+            .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
+                77,
+                vec![r0, r1],
+                Duration::from_secs(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy_resp,
+            BatchScanBoundsResponse::unknown_for_regions(&[r0, r1])
+        );
+        legacy_task.abort();
     }
 }
