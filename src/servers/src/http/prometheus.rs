@@ -1195,9 +1195,8 @@ impl RowWriter {
     }
 
     fn finish(&mut self) -> HashMap<Column, String> {
-        let Some(current) = self.current.take() else {
-            return HashMap::new();
-        };
+        // A row whose tags are all NULL never fills `current`, but it is still a series.
+        let current = self.current.take().unwrap_or_else(|| self.template.clone());
         current
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
@@ -1215,15 +1214,13 @@ impl RowWriter {
             for (j, array) in record_batch.columns().iter().enumerate() {
                 let column = schema.column_name_by_index(j).into();
 
+                // Prometheus has no NULL label value: an absent tag is an absent label.
                 if array.is_null(i) {
-                    self.insert(column, "Null");
                     continue;
                 }
 
                 match array.data_type() {
-                    DataType::Null => {
-                        self.insert(column, "Null");
-                    }
+                    DataType::Null => {}
                     DataType::Boolean => {
                         let array = array.as_boolean();
                         let v = array.value(i);
@@ -4683,6 +4680,38 @@ mod tests {
         assert_eq!(
             labels,
             HashSet::from(["host".to_string(), greptime_native_histogram().to_string(),])
+        );
+    }
+
+    #[test]
+    fn test_record_batches_to_series_omits_null_tags() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("job", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("az", ConcreteDataType::string_datatype(), true),
+        ]));
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![
+                Arc::new(StringVector::from(vec![Some("late"), None])) as _,
+                Arc::new(StringVector::from(vec![None::<&str>, None])) as _,
+            ],
+        )
+        .unwrap();
+        let batches = RecordBatches::try_new(schema, vec![batch]).unwrap();
+        let tag_columns = HashSet::from(["job".to_string(), "az".to_string()]);
+        let mut series = Vec::new();
+
+        record_batches_to_series(batches, &mut series, "series_api", &tag_columns).unwrap();
+
+        assert_eq!(
+            series,
+            vec![
+                HashMap::from([
+                    (Column::from("__name__"), "series_api".to_string()),
+                    (Column::from("job"), "late".to_string()),
+                ]),
+                HashMap::from([(Column::from("__name__"), "series_api".to_string())]),
+            ]
         );
     }
 
