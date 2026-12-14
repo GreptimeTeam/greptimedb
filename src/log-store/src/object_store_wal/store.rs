@@ -1456,10 +1456,12 @@ impl AppendResponse {
     /// Acknowledges a `durable` append, whose entries are durable and
     /// indexed, and times the acknowledgement if the caller still waits.
     fn acknowledge(self, response: AppendBatchResponse) {
-        let elapsed = self.requested_at.elapsed();
-        if self.sender.send(Ok(response)).is_ok() {
-            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.observe(elapsed.as_secs_f64());
+        // Observed before the answer, so a caller that has it sees the sample.
+        if !self.sender.is_closed() {
+            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
+                .observe(self.requested_at.elapsed().as_secs_f64());
         }
+        let _ = self.sender.send(Ok(response));
     }
 }
 
