@@ -5683,11 +5683,8 @@ mod tests {
         .query_engine()
     }
 
-    static SNAPSHOT_COUNT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     #[tokio::test]
     async fn test_explain_analyze_verbose_format_json_and_invalid_format_rejection() {
-        let _guard = SNAPSHOT_COUNT_TEST_LOCK.lock().await;
         let engine = create_numbers_test_engine().await;
         let query_ctx = QueryContext::arc();
 
@@ -5766,118 +5763,68 @@ mod tests {
 
     #[tokio::test]
     async fn test_estimated_rows_snapshot_runs_only_for_explain_analyze() {
-        use common_recordbatch::adapter::{EstimatedRows, plan_estimated_rows_snapshot_count};
-        use futures::StreamExt;
+        use common_recordbatch::DfRecordBatch;
+        use common_recordbatch::adapter::EstimatedRows;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
 
-        let _guard = SNAPSHOT_COUNT_TEST_LOCK.lock().await;
+        use crate::test_util::MockInputExec;
 
         let engine = create_numbers_test_engine().await;
         let df_engine = engine
             .as_any()
             .downcast_ref::<DatafusionQueryEngine>()
             .unwrap();
-
-        // 1. Ordinary SELECT triggers strictly 0 snapshot collector invocations (including EOF).
-        let base_ctx = QueryContext::arc();
-        let select_stmt =
-            QueryLanguageParser::parse_sql("SELECT number FROM numbers LIMIT 5", &base_ctx)
-                .unwrap();
-        let select_ctx = Arc::new(base_ctx.query_option_snapshot().unwrap());
-        let select_plan = engine
-            .planner()
-            .plan(&select_stmt, select_ctx.clone())
-            .await
-            .unwrap();
-        let before_select = plan_estimated_rows_snapshot_count();
-        let select_output = engine
-            .execute(select_plan.clone(), select_ctx)
-            .await
-            .unwrap();
-        let common_query::OutputData::Stream(select_stream) = select_output.data else {
-            panic!("expected stream");
-        };
-        let rows = util::collect(select_stream).await.unwrap();
-        assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
-        assert_eq!(
-            plan_estimated_rows_snapshot_count() - before_select,
-            0,
-            "ordinary SELECT must invoke snapshot collector 0 times"
-        );
-
-        // 2. Stage 0 EXPLAIN ANALYZE invokes snapshot collector strictly once.
-        let analyze_stmt = QueryLanguageParser::parse_sql(
-            "EXPLAIN ANALYZE SELECT number FROM numbers LIMIT 5",
-            &base_ctx,
-        )
+        let batch = DfRecordBatch::try_from_iter([(
+            "number",
+            Arc::new(UInt64Array::from_iter_values(0..5)) as ArrayRef,
+        )])
         .unwrap();
-        let analyze_ctx = Arc::new(base_ctx.query_option_snapshot().unwrap());
-        let analyze_plan = engine
-            .planner()
-            .plan(&analyze_stmt, analyze_ctx.clone())
-            .await
-            .unwrap();
-        let before_analyze = plan_estimated_rows_snapshot_count();
-        let analyze_output = engine.execute(analyze_plan, analyze_ctx).await.unwrap();
-        let common_query::OutputData::Stream(analyze_stream) = analyze_output.data else {
-            panic!("expected stream");
-        };
-        let _ = util::collect(analyze_stream).await.unwrap();
-        assert_eq!(
-            plan_estimated_rows_snapshot_count() - before_analyze,
-            1,
-            "Stage 0 EXPLAIN ANALYZE must invoke snapshot collector once"
-        );
-        // Subsequent ordinary query snapshot from same base_ctx stays non-analyze (`0` snapshots).
-        let after_ctx = Arc::new(base_ctx.query_option_snapshot().unwrap());
-        assert!(!after_ctx.is_explain_analyze());
+        let schema = batch.schema();
+        let input = Arc::new(MockInputExec::new(vec![vec![batch]], schema));
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(input.clone(), 0, Some(5)));
 
-        // 3. Stage 1 (Datanode wire context with explain = Some(verbose=true)):
-        //    snapshots once before stream polling, 0 times during partial metrics sampling and EOF.
-        let stage1_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .explain_options(Some(api::v1::ExplainOptions { verbose: true }))
-                .build(),
-        );
-        let mut engine_ctx = df_engine.engine_context(stage1_ctx).unwrap();
-        let phy_plan = df_engine
-            .create_physical_plan(&mut engine_ctx, &select_plan)
-            .await
-            .unwrap();
-        let before_stage1 = plan_estimated_rows_snapshot_count();
-        let mut stream = df_engine.execute_stream(&engine_ctx, &phy_plan).unwrap();
-        assert_eq!(
-            plan_estimated_rows_snapshot_count() - before_stage1,
-            1,
-            "Datanode Stage 1 must snapshot once before execution"
-        );
+        let ctx = df_engine.engine_context(QueryContext::arc()).unwrap();
+        let stream = df_engine.execute_stream(&ctx, &plan).unwrap();
+        let rows = util::collect(stream).await.unwrap();
+        assert_eq!(rows[0].num_rows(), 5);
+        assert_eq!(input.statistics_calls(), 0);
 
-        let after_init = plan_estimated_rows_snapshot_count();
-        let first_batch = stream.next().await.unwrap().unwrap();
-        assert!(first_batch.num_rows() > 0);
-        // Partial metrics sampling before EOF must not re-run snapshot collector.
-        let partial = stream.metrics().expect("verbose partial metrics");
-        assert!(
-            partial
-                .plan_metrics
-                .iter()
-                .all(|m| m.estimated_rows.is_none()),
-            "partial metrics must not run or populate estimated_rows"
-        );
-        while let Some(batch) = stream.next().await {
-            batch.unwrap();
+        for verbose in [false, true] {
+            let query_ctx = QueryContextBuilder::default()
+                .explain_options(Some(api::v1::ExplainOptions { verbose }))
+                .build();
+            let ctx = df_engine.engine_context(Arc::new(query_ctx)).unwrap();
+
+            // Stage 0 owns its snapshot. The stream adapter must not take another one.
+            let analyze: Arc<dyn ExecutionPlan> = Arc::new(DistAnalyzeExec::new(
+                plan.clone(),
+                verbose,
+                AnalyzeFormat::JSON,
+            ));
+            let before = input.statistics_calls();
+            let stream = df_engine.execute_stream(&ctx, &analyze).unwrap();
+            assert_eq!(input.statistics_calls(), before + 1);
+            util::collect(stream).await.unwrap();
+            assert_eq!(input.statistics_calls(), before + 1);
+
+            // On Stage 1 a consumer can stop immediately after the first batch.
+            let before = input.statistics_calls();
+            let mut stream = df_engine.execute_stream(&ctx, &plan).unwrap();
+            assert_eq!(input.statistics_calls(), before + 1);
+            let expected = Some(EstimatedRows::Inexact(5));
+            assert_eq!(
+                stream.metrics().unwrap().plan_metrics[0].estimated_rows,
+                expected
+            );
+            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 5);
+            let partial = stream.metrics().unwrap();
+            assert_eq!(partial.plan_metrics[0].estimated_rows, expected);
+            assert_eq!(input.statistics_calls(), before + 1);
+            assert!(stream.next().await.is_none());
+            let terminal = stream.metrics().unwrap();
+            assert_eq!(terminal.plan_metrics[0].estimated_rows, expected);
+            assert_eq!(input.statistics_calls(), before + 1);
         }
-        assert_eq!(
-            plan_estimated_rows_snapshot_count() - after_init,
-            0,
-            "partial sampling and EOF must trigger 0 extra snapshots"
-        );
-        let final_metrics = stream.metrics().expect("final metrics at EOF");
-        assert!(
-            final_metrics.plan_metrics.iter().any(|m| matches!(
-                m.estimated_rows,
-                Some(EstimatedRows::Exact(5) | EstimatedRows::Inexact(5))
-            )),
-            "final EOF metrics must attach pre-captured estimated_rows: {final_metrics:?}"
-        );
     }
 }

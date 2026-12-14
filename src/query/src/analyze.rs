@@ -1080,26 +1080,26 @@ mod tests {
     #[tokio::test]
     async fn test_empty_exec_verbose_json_and_terminal_stream_reuses_stage_0_snapshot() {
         use arrow::array::StringArray;
-        use common_recordbatch::adapter::plan_estimated_rows_snapshot_count;
 
         let input = empty_plan("x");
         assert!(input.metrics().is_none());
 
         let analyze: Arc<dyn ExecutionPlan> =
             Arc::new(DistAnalyzeExec::new(input, true, AnalyzeFormat::JSON));
-        let before = plan_estimated_rows_snapshot_count();
+        let exec = analyze.downcast_ref::<DistAnalyzeExec>().unwrap();
+        assert!(exec.stage_0_estimated_rows().is_none());
         let mut stream = analyze
             .execute(0, Arc::new(TaskContext::default()))
             .unwrap();
-        assert_eq!(
-            plan_estimated_rows_snapshot_count() - before,
-            1,
-            "DistAnalyzeExec::execute must snapshot Stage 0 once"
-        );
+        let snapshot = exec.stage_0_estimated_rows().unwrap();
+        assert_eq!(snapshot.as_ref(), &[Some(EstimatedRows::Exact(0))]);
 
         // Periodic sampling (`verbose = false`) must not recompute or attach estimated_rows.
         let periodic = analyze_plan_metrics_to_json_value(&analyze, false).unwrap();
-        assert_eq!(plan_estimated_rows_snapshot_count() - before, 1);
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &exec.stage_0_estimated_rows().unwrap()
+        ));
         assert!(periodic[0]["plan"].get("estimated_rows").is_none());
 
         // Drain the output stream (produces Stage 0 JSON from the pre-execution snapshot).
@@ -1123,11 +1123,10 @@ mod tests {
 
         // Terminal metrics (`verbose = true`) must reuse the exact same Stage 0 snapshot without recomputing.
         let terminal = analyze_plan_metrics_to_json_value(&analyze, true).unwrap();
-        assert_eq!(
-            plan_estimated_rows_snapshot_count() - before,
-            1,
-            "terminal metrics must reuse the cached Stage 0 snapshot without recomputing"
-        );
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &exec.stage_0_estimated_rows().unwrap()
+        ));
         assert_eq!(
             terminal[0]["plan"]["estimated_rows"], output_stage0["estimated_rows"],
             "terminal metrics must match output Stage 0 estimated_rows"

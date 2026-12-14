@@ -334,61 +334,38 @@ impl RecordBatchStreamAdapter {
         self.explain_verbose = verbose;
     }
 
-    fn collect_plan_metrics(&self, df_plan: &Arc<dyn ExecutionPlan>) -> RecordBatchMetrics {
-        collect_full_metrics_with_estimated_rows(
-            df_plan.as_ref(),
-            self.explain_verbose,
+    fn collect_plan_metrics(
+        &self,
+        df_plan: &dyn ExecutionPlan,
+        verbose: bool,
+    ) -> RecordBatchMetrics {
+        collect_full_metrics(
+            df_plan,
+            verbose,
             self.query_load_region_id,
             self.estimated_rows.clone(),
         )
     }
 
-    fn collect_partial_metrics(
-        df_plan: &dyn ExecutionPlan,
-        explain_verbose: bool,
-        query_load_region_id: Option<u64>,
-    ) -> RecordBatchMetrics {
-        if explain_verbose {
-            // Verbose in-progress snapshots have the same complete topology as
-            // the final snapshot, but use compact (Default) plan formatting.
-            collect_full_metrics(df_plan, false, query_load_region_id)
-        } else {
-            collect_lightweight_query_load_metrics(df_plan, query_load_region_id)
-        }
-    }
-
     fn update_plan_metrics(&mut self, final_metrics: bool) {
+        let plan = match &self.metrics_2 {
+            Metrics::Unresolved(plan) | Metrics::PartialResolved(plan, _) => plan,
+            Metrics::Unavailable | Metrics::Resolved(_) => return,
+        };
         if final_metrics {
-            let df_plan = match &self.metrics_2 {
-                Metrics::Unresolved(df_plan) | Metrics::PartialResolved(df_plan, _) => {
-                    df_plan.clone()
-                }
-                Metrics::Unavailable | Metrics::Resolved(_) => return,
-            };
-            let metrics = self.collect_plan_metrics(&df_plan);
-            self.metrics_2 = Metrics::Resolved(metrics);
-        } else {
-            let explain_verbose = self.explain_verbose;
-            let query_load_region_id = self.query_load_region_id;
-            match &mut self.metrics_2 {
-                Metrics::Unresolved(df_plan) => {
-                    let df_plan = df_plan.clone();
-                    let metrics = Self::collect_partial_metrics(
-                        df_plan.as_ref(),
-                        explain_verbose,
-                        query_load_region_id,
-                    );
-                    self.metrics_2 = Metrics::PartialResolved(df_plan, metrics);
-                }
-                Metrics::PartialResolved(df_plan, metrics) => {
-                    *metrics = Self::collect_partial_metrics(
-                        df_plan.as_ref(),
-                        explain_verbose,
-                        query_load_region_id,
-                    );
-                }
-                Metrics::Unavailable | Metrics::Resolved(_) => {}
+            self.metrics_2 =
+                Metrics::Resolved(self.collect_plan_metrics(plan.as_ref(), self.explain_verbose));
+            return;
+        }
+
+        // Cache only query load for drop. ANALYZE samples the live plan in metrics().
+        let load = collect_lightweight_query_load_metrics(plan.as_ref(), self.query_load_region_id);
+        match &mut self.metrics_2 {
+            Metrics::Unresolved(plan) => {
+                self.metrics_2 = Metrics::PartialResolved(plan.clone(), load);
             }
+            Metrics::PartialResolved(_, metrics) => *metrics = load,
+            Metrics::Unavailable | Metrics::Resolved(_) => {}
         }
     }
 }
@@ -417,16 +394,8 @@ fn record_query_stats(counters: &RegionQueryStatCounters, metrics: &RecordBatchM
         .fetch_add(region_scan_output_bytes(metrics) as u64, Ordering::Relaxed);
 }
 
-/// Collects the complete plan metrics used by terminal metrics and verbose analyze output.
+/// Collects the complete plan metrics used by terminal metrics and ANALYZE snapshots.
 fn collect_full_metrics(
-    df_plan: &dyn ExecutionPlan,
-    explain_verbose: bool,
-    query_load_region_id: Option<u64>,
-) -> RecordBatchMetrics {
-    collect_full_metrics_with_estimated_rows(df_plan, explain_verbose, query_load_region_id, None)
-}
-
-fn collect_full_metrics_with_estimated_rows(
     df_plan: &dyn ExecutionPlan,
     explain_verbose: bool,
     query_load_region_id: Option<u64>,
@@ -517,24 +486,17 @@ impl RecordBatchStream for RecordBatchStreamAdapter {
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         match &self.metrics_2 {
-            Metrics::Unresolved(df_plan) => {
-                if self.explain_verbose {
-                    Some(Self::collect_partial_metrics(
-                        df_plan.as_ref(),
-                        true,
-                        self.query_load_region_id,
-                    ))
-                } else {
-                    None
-                }
+            // A LIMIT can stop MergeScan before EOF, making this the last Stage 1
+            // snapshot. Keep compact formatting and reuse the pre-execution estimates.
+            Metrics::Unresolved(plan) | Metrics::PartialResolved(plan, _)
+                if self.explain_verbose || self.estimated_rows.is_some() =>
+            {
+                Some(self.collect_plan_metrics(plan.as_ref(), false))
             }
-            Metrics::PartialResolved(df_plan, metrics) => Some(if self.explain_verbose {
-                Self::collect_partial_metrics(df_plan.as_ref(), true, self.query_load_region_id)
-            } else {
-                metrics.clone()
-            }),
-            Metrics::Resolved(metrics) => Some(metrics.clone()),
-            Metrics::Unavailable => None,
+            Metrics::PartialResolved(_, metrics) | Metrics::Resolved(metrics) => {
+                Some(metrics.clone())
+            }
+            Metrics::Unresolved(_) | Metrics::Unavailable => None,
         }
     }
 
@@ -584,13 +546,9 @@ impl Drop for RecordBatchStreamAdapter {
     }
 }
 
-static PLAN_ESTIMATED_ROWS_SNAPSHOT_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Returns the total number of `EXPLAIN ANALYZE` plan-statistics snapshot runs
-/// executed in this process.
-pub fn plan_estimated_rows_snapshot_count() -> u64 {
-    PLAN_ESTIMATED_ROWS_SNAPSHOT_COUNT.load(Ordering::Relaxed)
-}
+/// Marker error returned when physical plan statistics evaluation fails for a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanStatisticsEvalError;
 
 /// Dual-state memoized physical-plan statistics evaluator.
 ///
@@ -598,10 +556,6 @@ pub fn plan_estimated_rows_snapshot_count() -> u64 {
 /// (`child_stats_requests`, `ChildStats::Skip` placeholders, and mandatory-child
 /// error propagation) while caching both `Ok` and `Err` outcomes so pre-order
 /// projection over every node runs in `O(N)`.
-/// Marker error returned when physical plan statistics evaluation fails for a node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlanStatisticsEvalError;
-
 #[derive(Default)]
 pub struct MemoizedPlanStatistics {
     cache: HashMap<
@@ -672,7 +626,6 @@ impl MemoizedPlanStatistics {
 
 /// Captures pre-order estimated row counts for `root` and all descendants.
 pub fn collect_plan_estimated_rows(root: &dyn ExecutionPlan) -> Vec<Option<EstimatedRows>> {
-    PLAN_ESTIMATED_ROWS_SNAPSHOT_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut memo = MemoizedPlanStatistics::new();
     let mut out = Vec::new();
     collect_plan_estimated_rows_preorder(root, &mut memo, &mut out);
@@ -1478,7 +1431,7 @@ mod test {
         assert_eq!(region_scan_output_bytes(&metrics), 42);
         assert_eq!(metrics.plan_metrics[0].plan_name, SERIES_SCAN_EXEC_NAME);
 
-        let full_metrics = collect_full_metrics(&plan, false, Some(42));
+        let full_metrics = collect_full_metrics(&plan, false, Some(42), None);
         assert_eq!(region_scan_output_bytes(&full_metrics), 42);
     }
 
@@ -1577,15 +1530,23 @@ mod test {
         let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
         adapter.set_metrics2(plan);
         adapter.set_explain_verbose(true);
+        let estimate = Some(EstimatedRows::Inexact(42));
+        adapter.set_estimated_rows(Some(Arc::from([estimate])));
 
+        assert_eq!(
+            adapter.metrics().unwrap().plan_metrics[0].estimated_rows,
+            estimate
+        );
         adapter.next().await.unwrap().unwrap();
         let partial = adapter.metrics().unwrap();
         assert_eq!(partial.plan_metrics.len(), 1);
+        assert_eq!(partial.plan_metrics[0].estimated_rows, estimate);
         assert_eq!(partial.plan_metrics[0].plan.trim_end(), "RegionScanExec");
         assert!(!partial.plan_metrics[0].plan.contains("files"));
 
         assert!(adapter.next().await.is_none());
         let final_metrics = adapter.metrics().unwrap();
+        assert_eq!(final_metrics.plan_metrics[0].estimated_rows, estimate);
         assert!(final_metrics.plan_metrics[0].plan.contains("files"));
     }
 
