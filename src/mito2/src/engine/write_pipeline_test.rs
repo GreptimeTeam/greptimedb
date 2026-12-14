@@ -893,12 +893,13 @@ async fn test_topic_latest_entry_id_waits_for_inflight_write() {
     );
 
     // The next check runs with an append held, and the worker goes on submitting.
+    time_provider.set_elapsed(0);
     log_store.hold_creates();
-    time_provider.set_elapsed(2 * CHECK_REGION_INTERVAL.as_millis() as i64);
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 3, 4);
     assert_eq!(1, wait_paused(paused).await);
     let (paused, resume_next) = test_hooks::pause_after_round(&region);
+    time_provider.set_elapsed(CHECK_REGION_INTERVAL.as_millis() as i64);
     resume.send(()).unwrap();
     let next = put_range(&engine, region_id, &schema, 4, 5);
     assert_eq!(2, wait_paused(paused).await);

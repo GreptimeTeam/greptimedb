@@ -28,6 +28,15 @@ use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
+    /// Returns whether the region waits for a reload that may start now. A flush of the old
+    /// instance would report to the replacement, so the reload waits until the flush reports
+    /// here, which checks again.
+    pub(crate) fn can_start_reload(&self, region: &MitoRegionRef) -> bool {
+        region.manifest_ctx.is_reload_pending()
+            && !self.catchup_regions.is_region_exists(region.region_id)
+            && !self.flush_scheduler.is_flush_requested(region.region_id)
+    }
+
     /// Starts reloading the region from its manifest and this node's WAL if a manifest version
     /// conflict or a failed tail replay round that found a newer manifest fenced it, and no
     /// catchup or reload of it runs.
@@ -35,12 +44,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let Some(region) = self.regions.get_region(region_id) else {
             return;
         };
-        // A flush of the old instance would report to the replacement, so the reload waits until
-        // the flush reports here, which checks again.
-        if !region.manifest_ctx.is_reload_pending()
-            || self.catchup_regions.is_region_exists(region_id)
-            || self.flush_scheduler.is_flush_requested(region_id)
-        {
+        if !self.can_start_reload(&region) {
             return;
         }
         // The worker drained its writes in flight before it got here and a Follower takes no
