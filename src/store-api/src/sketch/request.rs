@@ -23,13 +23,6 @@ use crate::sketch::invalid;
 use crate::sketch::scalar::{decode_value, encode_value};
 use crate::storage::RegionId;
 
-/// Maximum number of quantile operations in a request.
-pub const MAX_QUANTILES: u32 = 256;
-/// Maximum number of retained MG candidates per operation.
-pub const MAX_FREQUENT_VALUES: u32 = 1024;
-/// File sample limit for interactive SQL queries. Other callers may set their own limit.
-pub const MAX_SAMPLE_FILES: u32 = 65_536;
-
 /// Bounded, half-open event-time range. Endpoints retain their timestamp precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SketchTimeRange {
@@ -119,14 +112,6 @@ impl SketchRequest {
             Some("sketch request must select at least one query")
         } else if self.columns.iter().any(String::is_empty) {
             Some("missing sketch column name")
-        } else if self
-            .queries
-            .iter()
-            .filter(|q| matches!(q, SketchQuery::Quantile { .. }))
-            .count()
-            > MAX_QUANTILES as usize
-        {
-            Some("too many sketch quantiles")
         } else {
             self.queries.iter().find_map(SketchQuery::invalid_reason)
         };
@@ -149,8 +134,8 @@ impl SketchQuery {
             Self::Quantile { fraction, .. } if !(0.0..=1.0).contains(fraction) => {
                 Some("sketch quantile fraction must be finite and in [0, 1]")
             }
-            Self::FrequentValues { limit } if !(1..=MAX_FREQUENT_VALUES).contains(limit) => {
-                Some("sketch frequent value limit is outside supported range")
+            Self::FrequentValues { limit: 0 } => {
+                Some("sketch frequent value limit must be positive")
             }
             _ => None,
         }
