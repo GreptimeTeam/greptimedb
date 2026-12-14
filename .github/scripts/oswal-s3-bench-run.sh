@@ -169,7 +169,7 @@ stop_server() {
 restart() {
     local table count started deadline table_id replayed
     table=$(jq -er .table "$dir/greptimedb-1/load-result.json")
-    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server; exit 4; }
+    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server || true; exit 4; }
     # A flush before the kill leaves the restart less, or nothing, to replay. A server that never
     # requested one has no flush counter series.
     awk '/^greptime_mito_flush_requests_total/ {n += $NF} END {exit n > 0}' "$dir/metrics.prom" \
@@ -191,7 +191,7 @@ restart() {
     [[ "$count" == "$(jq .rows <<< "$spec")" ]] || { echo "$id: $count rows after restart" >&2; exit 5; }
     table_id=$(sql "SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '$table'" \
         | jq -er '.output[0].records.rows[0][0]')
-    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server; exit 4; }
+    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server || true; exit 4; }
     # The log is complete once the server has stopped.
     stop_server
     # Rows a flush committed before the kill come back from SSTs, so the table's regions must have
@@ -466,7 +466,7 @@ cell() {
     fi
     # An idle window: what the server sends with no writes, between two scrapes.
     if jq -e '.idle_seconds > 0' <<< "$spec" >/dev/null; then
-        phase=-idle; scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server; exit 4; }; phase=
+        phase=-idle; scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server || true; exit 4; }; phase=
         sleep "$(jq -r .idle_seconds <<< "$spec")"
     fi
     if jq -e '.restart' <<< "$spec" >/dev/null; then restart; fi

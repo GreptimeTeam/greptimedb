@@ -830,7 +830,7 @@ case "$1" in
         echo "{\"count_before\": 0, \"count_after\": $FAKE_ROWS, \"load_seconds\": 2, \"rows_per_second\": 3000, \"table\": \"agent_observations\"}" \
             > "$results/greptimedb-1/load-result.json" ;;
     kill) touch "${FAKE_KILL_FLAG:-/dev/null}" ;;
-    stop) touch "$FAKE_LOG.stopped" ;;
+    stop) touch "$FAKE_LOG.stopped"; exit "${FAKE_STOP_RC:-0}" ;;
     rm) [[ -z "${FAKE_LOAD_AFTER:-}" ]] || echo "$FAKE_LOAD_AFTER" > "$OSWAL_LOADAVG" ;;
     inspect) echo true ;;
     exec) [[ "$*" == *cpu.stat* ]] && echo 'usage_usec 5000000' || echo 'version: 1.4.0-test' ;;
@@ -903,8 +903,11 @@ done
 """
 
 
-CELL_SWITCHES = ("FAKE_FLUSHES", "FAKE_FLUSH_REASON", "FAKE_UNWRITABLE", "FAKE_UNRELATED", "FAKE_REPLAY", "FAKE_REPLAYED",
-                 "FAKE_REPLAYED_TABLE", "FAKE_TABLE_ID", "FAKE_FULL_METRICS", "FAKE_RESTART_METRICS_RC")
+# grep cannot write the filtered copy of the first scrape; a second one would succeed.
+FAIL_ONCE_GREP = r"""#!/usr/bin/env bash
+[[ "$*" != *metrics.all* || -e "$FAKE_LOG.grep" ]] || { touch "$FAKE_LOG.grep"; exit 2; }
+exec /usr/bin/grep "$@"
+"""
 
 
 class CellLifecycleTest(unittest.TestCase):  # the run script against fake docker and curl
@@ -926,7 +929,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         summary.parent.mkdir(parents=True)
         summary.write_text(json.dumps({"start": "2026-07-10T00:00:00Z", "end": "2026-07-10T01:00:00Z"}))
         # The switches tests pass through env; an exported copy would leak into every other test.
-        inherited = {k: v for k, v in os.environ.items() if k not in CELL_SWITCHES}
+        inherited = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_")}
         env = inherited | (env or {}) | {
             "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_LOG": str(root / "fake.log"),
             "FAKE_LOAD_RC": str(load_rc), "FAKE_METRICS_RC": str(metrics_rc), "FAKE_ROWS": "6000", "FAKE_COUNT": str(count),
@@ -1043,10 +1046,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             groups = json.dumps([{"name": "idle", "configs": "D", "idle_seconds": 1}])
-            # grep cannot write the filtered copy of the first scrape; a second one would succeed.
-            grep = ('#!/usr/bin/env bash\n[[ "$*" != *metrics.all* || -e "$FAKE_LOG.grep" ]] || '
-                    '{ touch "$FAKE_LOG.grep"; exit 2; }\nexec /usr/bin/grep "$@"\n')
-            cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups, bins={"grep": grep})
+            cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups, bins={"grep": FAIL_ONCE_GREP})
             self.assertNotEqual(cells.returncode, 0)
             cell = root / "results" / "cells" / "idle-1-8-D"
             self.assertEqual(json.loads((cell / "cell.json").read_text())["exit_code"], 4)
@@ -1293,7 +1293,6 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             cell = root / "results" / "cells" / "1-8-D"
             recorded = json.loads((cell / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["restart_scraped"]), (4, False))
-            # One scrape of each server, and the restarted one is stopped and its log kept.
             self.assertEqual(log.count("http://127.0.0.1:4000/metrics"), 2)
             self.assertEqual(log.count("docker stop -t 120 fakecid"), 1)
             self.assertFalse((cell / "metrics-restart.prom").exists())
@@ -1323,10 +1322,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
     def test_a_scrape_whose_copy_fails_fails_the_restart_cell_before_the_kill(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # grep cannot write the filtered copy of the first scrape; a second one would succeed.
-            grep = ('#!/usr/bin/env bash\n[[ "$*" != *metrics.all* || -e "$FAKE_LOG.grep" ]] || '
-                    '{ touch "$FAKE_LOG.grep"; exit 2; }\nexec /usr/bin/grep "$@"\n')
-            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", bins={"grep": grep})
+            # The server's stop fails as well.
+            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", bins={"grep": FAIL_ONCE_GREP},
+                                              env={"FAKE_STOP_RC": "1"})
             self.assertNotEqual(cells.returncode, 0)
             cell = root / "results" / "cells" / "1-8-D"
             recorded = json.loads((cell / "cell.json").read_text())
@@ -1415,13 +1413,9 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             (root / "loadavg").write_text("0.50 0.40 0.30 1/200 99\n")
             images = json.dumps([{"label": label, "image": f"docker.io/greptime/greptimedb-dev:{label}"}
                                  for label in ("base", "pr1")])
-            old = os.environ.copy()
-            os.environ.update({"OSWAL_LOADAVG": str(root / "loadavg"), "FAKE_LOAD_AFTER": "1.25 1.00 0.75 1/200 99"})
-            try:
-                cells, _, log, _ = self.run_cells(root, load_rc=0, images=images)
-            finally:
-                os.environ.clear()
-                os.environ.update(old)
+            cells, _, log, _ = self.run_cells(root, load_rc=0, images=images,
+                                              env={"OSWAL_LOADAVG": str(root / "loadavg"),
+                                                   "FAKE_LOAD_AFTER": "1.25 1.00 0.75 1/200 99"})
             self.assertEqual(cells.returncode, 0, cells.stdout + cells.stderr)
             starts = [line for line in log.splitlines() if line.startswith("docker run -d")]
             self.assertEqual([re.search(r"--name o11ybench-oswal-1-1-(\S+) ", line).group(1) for line in starts],
