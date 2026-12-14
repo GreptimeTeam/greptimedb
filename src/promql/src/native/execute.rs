@@ -908,6 +908,11 @@ impl InstantRuntime {
                 None => no_row_chunk(&self.answer, metric),
             };
         }
+        // A grid of no points names no instant, so there is nothing to select and no last point to
+        // bound the selection with: the series closes with a chunk that holds no row.
+        if spec.len == 0 {
+            return no_row_chunk(&self.answer, self.output_metric(&metric)?);
+        }
         let (mut indices, mut timestamps) = select_instants(
             window_time,
             &staleness,
