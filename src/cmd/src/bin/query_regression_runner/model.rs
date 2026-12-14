@@ -49,6 +49,9 @@ pub(super) enum Scenario {
         layout: Layout,
         #[serde(default)]
         queries: Vec<Query>,
+        /// Makes both targets wait for the region statistics of `tables` before they measure.
+        #[serde(default)]
+        require_region_statistics: bool,
     },
     #[serde(rename = "prom_remote_write_then_query")]
     PromRemoteWriteThenQuery {
@@ -232,6 +235,33 @@ pub(super) struct Query {
     pub(super) end: Option<String>,
     #[serde(default)]
     pub(super) step: Option<String>,
+    /// Statements the candidate target executes in the same request before `query`.
+    ///
+    /// `/v1/sql` gives every request its own session context, so a statement that configures the
+    /// session, e.g. `SET time_zone = 'UTC'`, only affects the statements of the request it is
+    /// sent with. The runner therefore sends these statements and `query` as one multi-statement
+    /// SQL string for every request of this query (validation, warmup and measurement). Only the
+    /// candidate target runs them, so a base build whose session does not have the setting still
+    /// measures the same query without it; use [`Self::base_session_sql`] to opt the base target
+    /// in as well. An `/v1/sql` request that carries a statement the session does not know fails
+    /// with `NotSupported` instead of ignoring it, so a build without the setting cannot run a
+    /// prefix that uses it.
+    #[serde(default)]
+    pub(super) candidate_session_sql: Vec<String>,
+    /// Statements the base target executes in the same request before `query`.
+    ///
+    /// Use this to opt the base build into the same session setting as the candidate, e.g. to
+    /// compare two rewrite implementations of the same query instead of the rewrite with the
+    /// default plan. The candidate keeps using [`Self::candidate_session_sql`].
+    #[serde(default)]
+    pub(super) base_session_sql: Vec<String>,
+    /// Plan node names the candidate target's untimed `EXPLAIN ANALYZE` of this query must name.
+    ///
+    /// The runner explains the query with the candidate's session statements in the same request,
+    /// once before any warmup, and fails the query on the candidate when the stage-0 plan text
+    /// names no such node. Defaults to none, so the candidate proves no plan.
+    #[serde(default)]
+    pub(super) candidate_require_plan_contains: Vec<String>,
     #[serde(default)]
     pub(super) warmup: usize,
     #[serde(default = "one")]
@@ -248,6 +278,47 @@ pub(super) struct Query {
     /// error.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) require_native: bool,
+}
+
+impl Query {
+    /// The SQL text of one request of this query for the target: the target's session
+    /// statements followed by `query`, or just the statement.
+    pub(super) fn request_sql(&self, candidate: bool) -> String {
+        self.request_at(candidate, &self.query)
+    }
+
+    /// The same request with `EXPLAIN ANALYZE` in front of `query`, so the untimed plan of the
+    /// query is read with the session statements the target sends for it.
+    pub(super) fn explain_sql(&self, candidate: bool) -> String {
+        self.request_at(candidate, &format!("EXPLAIN ANALYZE {}", self.query))
+    }
+
+    /// The session statements the target executes in the same request.
+    pub(super) fn session_sql(&self, candidate: bool) -> &[String] {
+        if candidate {
+            &self.candidate_session_sql
+        } else {
+            &self.base_session_sql
+        }
+    }
+
+    /// The SQL text of one request: the target's session statements and `statement`, or just
+    /// `statement`.
+    ///
+    /// Statements are joined with `;` separators, so both a prefixed and a bare statement stay
+    /// valid SQL.
+    fn request_at(&self, candidate: bool, statement: &str) -> String {
+        let statements = self.session_sql(candidate);
+        if statements.is_empty() {
+            return statement.to_string();
+        }
+        let prefix = statements
+            .iter()
+            .map(|statement| statement.trim().trim_end_matches(';'))
+            .collect::<Vec<_>>()
+            .join(";\n");
+        format!("{prefix};\n{statement}")
+    }
 }
 
 const fn one() -> usize {
@@ -277,4 +348,83 @@ pub(super) struct Measurement {
     pub(super) latency_ms_median: Option<f64>,
     pub(super) latency_ms_p95: Option<f64>,
     pub(super) status: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn query(candidate_session_sql: Vec<&str>) -> Query {
+        Query {
+            name: Some("q".to_string()),
+            kind: Some("sql".to_string()),
+            query: "SELECT 1".to_string(),
+            start: None,
+            end: None,
+            step: None,
+            candidate_session_sql: candidate_session_sql
+                .into_iter()
+                .map(ToString::to_string)
+                .collect(),
+            base_session_sql: Vec::new(),
+            candidate_require_plan_contains: Vec::new(),
+            warmup: 0,
+            iterations: 1,
+            thresholds: Map::new(),
+            require_native: false,
+        }
+    }
+
+    #[test]
+    fn request_sql_prefixes_only_the_candidate() {
+        let query = query(vec!["SET experimental_dist_join = true"]);
+        assert_eq!(
+            query.request_sql(true),
+            "SET experimental_dist_join = true;\nSELECT 1"
+        );
+        // The base target keeps the plain statement unless it has its own prefix.
+        assert_eq!(query.request_sql(false), "SELECT 1");
+    }
+
+    #[test]
+    fn request_sql_prefixes_the_base_session() {
+        let mut query = query(vec![]);
+        query.base_session_sql = vec!["SET experimental_dist_join = true".to_string()];
+        assert_eq!(
+            query.request_sql(false),
+            "SET experimental_dist_join = true;\nSELECT 1"
+        );
+        assert_eq!(query.request_sql(true), "SELECT 1");
+    }
+
+    #[test]
+    fn request_sql_normalizes_statement_separators() {
+        let query = query(vec![
+            "SET experimental_dist_join = true;",
+            " SET statement_timeout = '60s' ",
+        ]);
+        assert_eq!(
+            query.request_sql(true),
+            "SET experimental_dist_join = true;\nSET statement_timeout = '60s';\nSELECT 1"
+        );
+    }
+
+    #[test]
+    fn query_deserializes_without_session_sql() {
+        let query: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
+        assert!(query.candidate_session_sql.is_empty());
+        assert!(query.base_session_sql.is_empty());
+    }
+
+    #[test]
+    fn explain_sql_carries_the_target_session() {
+        let query = query(vec!["SET experimental_dist_join = true"]);
+        assert_eq!(
+            query.explain_sql(true),
+            "SET experimental_dist_join = true;\nEXPLAIN ANALYZE SELECT 1"
+        );
+        assert_eq!(query.explain_sql(false), "EXPLAIN ANALYZE SELECT 1");
+    }
 }

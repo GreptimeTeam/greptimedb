@@ -5136,7 +5136,7 @@ manifest_cache_size = "256MiB"
 sst_write_buffer_size = "8MiB"
 max_concurrent_scan_files = 384
 allow_stale_entries = false
-scan_memory_limit = "25%"
+scan_memory_limit = "30%"
 scan_memory_mode = "basic"
 scan_memory_on_exhausted = "fail"
 min_compaction_interval = "0s"
@@ -14273,7 +14273,7 @@ async fn test_otlp_cumulative_histogram_validation(
             &format!(
                 "select count(*) from greptime_metrics_exemplars e \
                  join greptime_physical_table m \
-                 on e.__table_id = m.__table_id and e.__tsid = m.__tsid \
+                 on e.__table_id = m.__table_id \
                  and e.le = m.le and e.series = m.series \
                  where e.greptime_metric = '{name}_bucket' \
                  and m.series = 'valid' and e.le = '1' and e.greptime_value = 0.25;"

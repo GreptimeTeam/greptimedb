@@ -173,7 +173,8 @@ pub struct MitoConfig {
     pub max_concurrent_scan_files: usize,
     /// Whether to allow stale entries read during replay.
     pub allow_stale_entries: bool,
-    /// Memory limit for table scans across all queries (default: 25% of system memory).
+    /// Memory limit for table scans across all queries (default: 30% of system memory).
+    /// 15% of it is set aside for reading row groups ahead of scans.
     /// Setting it to 0 or "unlimited" disables the limit.
     /// Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "50%").
     pub scan_memory_limit: MemoryLimit,
@@ -206,13 +207,19 @@ pub struct MitoConfig {
     /// When enabled, forces using BulkMemtable and BulkMemtableBuilder.
     pub default_flat_format: bool,
 
-    /// Answers eligible scalar COUNT queries from SST metadata by default.
-    /// May read Parquet footers to verify row counts. Non-append files also require
-    /// proof of uniqueness and the absence of deletes. The SST metadata cache
+    /// Uses SST metadata by default for eligible ungrouped `COUNT`, `MIN(ts)`,
+    /// and `MAX(ts)` queries, where `ts` is the time index. Parquet footers can
+    /// verify file bounds and manifest row counts. Non-append files also require
+    /// proof of uniqueness and the absence of deletes. During planning, each
+    /// region scan can fetch up to 128 footers missing from both in-memory
+    /// metadata caches.
+    ///
+    /// The SST metadata cache
     /// (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
     /// `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
-    /// Partial counts use captured source containers without a single-instant
-    /// snapshot across partitions. Append-mode scans only use full metadata counts.
+    /// Partial aggregates use captured source containers without a single-instant
+    /// snapshot across partitions. Only sequential scans can combine metadata
+    /// and scanned rows.
     pub experimental_metadata_aggr: bool,
 
     pub gc: GcConfig,
@@ -258,7 +265,7 @@ impl Default for MitoConfig {
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
             allow_stale_entries: false,
-            scan_memory_limit: MemoryLimit::Percentage(25),
+            scan_memory_limit: MemoryLimit::Percentage(30),
             scan_memory_mode: ScanMemoryMode::Basic,
             scan_memory_on_exhausted: OnExhaustedPolicy::Fail,
             index: IndexConfig::default(),

@@ -178,10 +178,10 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_REDACTED
-|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
 |_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
-|_|_|_CooperativeExec REDACTED
 |_|_|_SeqScan
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: b_key@1 IS NOT NULL REDACTED
 |_|_|_CooperativeExec REDACTED
@@ -273,10 +273,10 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_REDACTED
-|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
 |_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
-|_|_|_CooperativeExec REDACTED
 |_|_|_SeqScan
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
 |_|_|_|
 | 1_| 0_|_ProjectionExec: expr=[b_id@0 as b_id, b_key@1 as b_key, b_val@2 as b_val, random() as b_noise] REDACTED
 |_|_|_FilterExec: b_key@1 IS NOT NULL REDACTED

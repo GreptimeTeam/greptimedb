@@ -27,6 +27,14 @@ side effects live in `operator`.
 - `MergeScanExec` sends remote dyn filters captured in every filter pushdown
   phase in one request; the initial registration budget applies to all of them
   together (`dist_plan/dyn_filter_bridge.rs`).
+- `CountWildcardToTimeIndexRule` (`optimizer/count_wildcard.rs`) keeps `count(1)`
+  only for an aggregate over filters, projections, and aliases of one scan;
+  elsewhere it counts the time index. A batch without columns that crosses
+  `MergeScan` loses its row count. `COUNT(DISTINCT *)` counts distinct time
+  index values: `CountDistinctWildcardPlanner` plans it with
+  `CountDistinctWildcard` (common-query), and `plan_sql` resolves that before
+  returning, since substrait encoding (`CREATE VIEW`) keeps only the function
+  name. A user-written `COUNT(DISTINCT 1)` stays literal.
 - `RegionQueryHandler` changes require the frontend implementation to move with
   it.
 - DataFusion dependency changes follow the pinned-fork rule in the repo-wide

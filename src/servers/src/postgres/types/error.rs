@@ -390,7 +390,7 @@ impl From<StatusCode> for PgErrorCode {
             StatusCode::Unsupported => PgErrorCode::Ec0A000,
             StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch => PgErrorCode::Ec22023,
             StatusCode::Cancelled => PgErrorCode::Ec57014,
-            StatusCode::Suspended => PgErrorCode::Ec57P03,
+            StatusCode::Suspended | StatusCode::NotLeader => PgErrorCode::Ec57P03,
             StatusCode::DeadlineExceeded => PgErrorCode::Ec57014,
             StatusCode::External => PgErrorCode::Ec58000,
 
@@ -418,7 +418,7 @@ impl From<StatusCode> for PgErrorCode {
 
             StatusCode::TableColumnNotFound => PgErrorCode::Ec42703,
             StatusCode::TableColumnExists => PgErrorCode::Ec42701,
-            StatusCode::DatabaseNotFound => PgErrorCode::Ec42704,
+            StatusCode::DatabaseNotFound | StatusCode::ResourceNotFound => PgErrorCode::Ec42704,
             StatusCode::DatabaseAlreadyExists => PgErrorCode::Ec42P04,
             StatusCode::RegionReadonly => PgErrorCode::Ec25006,
 
@@ -534,5 +534,7 @@ mod tests {
         assert_status_code("undefined_table", StatusCode::TableNotFound);
         assert_status_code("internal_error", StatusCode::Unknown);
         assert_status_code("invalid_password", StatusCode::UserPasswordMismatch);
+        assert_status_code("cannot_connect_now", StatusCode::NotLeader);
+        assert_status_code("undefined_object", StatusCode::ResourceNotFound);
     }
 }

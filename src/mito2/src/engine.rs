@@ -183,6 +183,7 @@ use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_optio
 use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -271,6 +272,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -603,6 +605,16 @@ impl MitoEngine {
             .map(|r| r.primary_key_encoding())
     }
 
+    /// Returns the SST format the opened region actually stores.
+    ///
+    /// The manifest owns the format of an existing region, so an open request's options do
+    /// not decide it: ask here instead of re-deriving it from the request that opened the
+    /// region.
+    pub fn get_sst_format(&self, region_id: RegionId) -> Option<FormatType> {
+        self.find_region(region_id)
+            .map(|r| r.version().options.sst_format.unwrap_or_default())
+    }
+
     /// Handle substrait query and return a stream of record batches
     ///
     /// Notice that the output stream's ordering is not guranateed. If order
@@ -629,6 +641,7 @@ impl MitoEngine {
     ) -> Result<ScanBatchStream> {
         let mut scan_region = self.scan_region(region_id, request)?;
         scan_region.set_filter_deleted(filter_deleted);
+        scan_region.keep_fixed_columns();
         scan_region.scanner().await?.scan_batch()
     }
 
@@ -2243,6 +2256,7 @@ impl MitoEngine {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })

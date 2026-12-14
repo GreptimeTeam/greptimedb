@@ -102,6 +102,101 @@ fn test_narthex_requires_one_value_field() {
 }
 
 #[test]
+fn bulk_part_skips_blocks_rejected_by_primary_key() {
+    use crate::memtable::MemScanMetrics;
+    use crate::memtable::bulk::context::BulkIterContext;
+    use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter};
+
+    let metadata = metadata();
+    let undecodable = new_sparse_primary_key(&["b", "x"], &metadata, 1, 2);
+    let mut keys = Vec::new();
+    let mut times = Vec::new();
+    for (tsid, tags, rows) in [
+        (1, ["a", "x"], 40),
+        (2, ["b", "x"], 100),
+        (3, ["a", "y"], 60),
+    ] {
+        let key = new_sparse_primary_key(&tags, &metadata, 1, tsid);
+        keys.extend(std::iter::repeat_n(key, rows));
+        times.extend(0..rows as i64);
+    }
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let mut part = writer.finish_memory().unwrap();
+    // An unknown value encoding makes the block fail to decode, so reading succeeds only
+    // if the filter skips it before decoding.
+    let artifact = Arc::get_mut(&mut part.0).unwrap();
+    let corrupted = artifact
+        .blocks
+        .iter_mut()
+        .filter(|(_, block)| {
+            let start = block.key.offset as usize;
+            artifact.keys[start..start + block.key.length as usize] == undecodable[..]
+        })
+        .flat_map(|(_, block)| block.columns.iter_mut().filter(|c| c.role == 4))
+        .map(|column| column.payload.encoding = u16::MAX)
+        .count();
+    assert_eq!(1, corrupted);
+
+    let read = |tag_0: Option<&str>| {
+        let predicate = tag_0.map(|v| {
+            table::predicate::Predicate::new(vec![
+                datafusion_expr::col("tag_0").eq(datafusion_expr::lit(v)),
+            ])
+        });
+        let context = Arc::new(
+            BulkIterContext::new(
+                metadata.clone(),
+                None,
+                predicate,
+                false,
+                crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            )
+            .unwrap(),
+        );
+        let metrics = MemScanMetrics::default();
+        let rows = BulkPartBatchIter::with_source(
+            BatchSource::Narthex(part.blocks(batch.schema())),
+            context,
+            None,
+            3,
+            Some(metrics.clone()),
+        )
+        .map(|batch| batch.map(|batch| batch.num_rows()))
+        .sum::<crate::error::Result<usize>>();
+        (rows.ok(), metrics.data().prefilter_rows_filtered)
+    };
+
+    assert_eq!((Some(100), 100), read(Some("a")));
+    assert_eq!((Some(0), 200), read(Some("c")));
+    assert_eq!(None, read(Some("b")).0);
+    assert_eq!(None, read(None).0);
+}
+
+#[test]
+fn bulk_blocks_seek_moves_past_a_filter_error() {
+    let metadata = metadata();
+    let mut keys = vec![new_sparse_primary_key(&["a", "x"], &metadata, 1, 1); 40];
+    keys.extend(vec![
+        new_sparse_primary_key(&["b", "x"], &metadata, 1, 2);
+        100
+    ]);
+    let times = (0..40).chain(0..100).collect::<Vec<i64>>();
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let mut blocks = writer.finish_memory().unwrap().blocks(batch.schema());
+
+    blocks
+        .seek(&mut |_, _| Err(crate::series_index::columnar::invalid("filter error")))
+        .unwrap_err();
+    assert!(blocks.seek(&mut |_, _| Ok(true)).unwrap());
+    assert_eq!(100, blocks.decode().unwrap().num_rows());
+    assert!(!blocks.seek(&mut |_, _| Ok(true)).unwrap());
+}
+
+#[test]
 fn memory_block_keeps_one_large_primary_key() {
     use datatypes::arrow::array::{DictionaryArray, UInt32Array};
     use datatypes::arrow::compute::take_record_batch;
@@ -310,7 +405,9 @@ async fn upload_memory_part(
     part: &super::bulk::NarthexBulkPart,
 ) -> FileHandle {
     let prefix = location::narthex_samples_dir(REGION_DIR, part.file_id());
-    part.upload(store, &prefix, region_id, None).await.unwrap();
+    part.upload(store, &prefix, region_id, None, false)
+        .await
+        .unwrap();
     samples_handle(
         RegionFileId::new(region_id, part.file_id()),
         part.parts()
@@ -331,6 +428,7 @@ fn encode_tail(manifest: &Manifest, part: u32, groups: &[Group]) -> Vec<u8> {
         file_id: manifest.file_id,
         schema: &manifest.schema,
         part: manifest.files[part as usize].clone(),
+        use_file_sequence: false,
     };
     metadata::encode_part_tail(groups, &serde_json::to_vec(&descriptor).unwrap())
 }
@@ -1558,6 +1656,113 @@ async fn failed_writer_and_abort_remove_outputs() {
     assert!(format.writer(m, store, "wrong", FileId::random()).is_err());
 }
 
+// Neither read can complete until the other one starts.
+struct PairedRead {
+    inner: oio::Reader,
+    offsets: [u64; 2],
+    barrier: Arc<tokio::sync::Barrier>,
+    seen: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl PairedRead {
+    async fn rendezvous(&self, range: mock::BytesRange) {
+        if let Some(i) = self
+            .offsets
+            .iter()
+            .position(|&offset| offset == range.offset())
+        {
+            let bit = 1 << i;
+            let previous = self
+                .seen
+                .fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(previous & bit, 0, "duplicate read at {}", range.offset());
+            self.barrier.wait().await;
+        }
+    }
+}
+
+impl mock::Read for PairedRead {
+    async fn open(
+        &self,
+        range: mock::BytesRange,
+    ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        self.rendezvous(range).await;
+        self.inner.open(range).await
+    }
+
+    async fn read(&self, range: mock::BytesRange) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+        self.rendezvous(range).await;
+        self.inner.read(range).await
+    }
+}
+
+#[rstest::rstest]
+#[case::group_roots(false)]
+#[case::ipc_samples_and_keys(true)]
+#[tokio::test]
+async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        block_rows: 1,
+        metadata_bytes: 256,
+        ..Default::default()
+    };
+    let rows = [
+        (1, 7, 10, 1, 0, Some(7)),
+        (1, 8, 20, 1, 0, Some(8)),
+        (1, 9, 30, 1, 0, Some(9)),
+    ];
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let path = sample_part_path(&handle, 0);
+    let groups = part_groups(&store.read(&path).await.unwrap().to_bytes());
+    let mut request = full_request();
+    let (offsets, expected) = if ipc_pages {
+        assert_eq!(groups.len(), 1);
+        request.start = Some(10);
+        request.keys = Some(Arc::new(SampleKeySelection::from_iter([exact(
+            &meta,
+            &["a", "b"],
+            1,
+            7,
+        )])));
+        ([groups[0].start, groups[0].payload_end], vec![rows[0]])
+    } else {
+        assert_eq!(groups.len(), 3);
+        request.keys = Some(Arc::new(SampleKeySelection::from_iter([
+            exact(&meta, &["a", "b"], 1, 7),
+            exact(&meta, &["a", "b"], 1, 9),
+        ])));
+        (
+            [groups[0].root.payload.offset, groups[2].root.payload.offset],
+            vec![rows[0], rows[2]],
+        )
+    };
+    let seen = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let observed = seen.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |_, _, inner| {
+            Box::new(PairedRead {
+                inner,
+                offsets,
+                barrier: barrier.clone(),
+                seen: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = format.reader(store.layer(layer), handle).await.unwrap();
+    let stream = reader.read(request).unwrap();
+    let batches = tokio::time::timeout(Duration::from_secs(5), stream.try_collect::<Vec<_>>())
+        .await
+        .expect("selected reads must overlap")
+        .unwrap();
+    assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 3);
+    assert_eq!(collect_rows(&batches), expected);
+}
+
 struct RecordingRead {
     inner: oio::Reader,
     path: String,
@@ -2182,6 +2387,279 @@ impl mock::Write for FaultyWriter {
         self.inner.abort().await
     }
 }
+
+/// The samples have already finished when the series writer closes.
+#[rstest::rstest]
+#[case::success(false)]
+#[case::series_close_error(true)]
+#[tokio::test]
+async fn external_narthex_pair(#[case] fail_series: bool) {
+    use crate::access_layer::AccessLayer;
+    use crate::test_util::{TestEnv, sst_util::new_flat_source_from_record_batches};
+    use store_api::region_request::PathType;
+
+    let env = TestEnv::new().await;
+    let store = store().layer(
+        MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if fail_series && path.ends_with(".series") {
+                    Box::new(FaultyWriter {
+                        inner,
+                        fail_write: false,
+                        closing: None,
+                    })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap(),
+    );
+    let layer = Arc::new(AccessLayer::new(
+        "test/",
+        PathType::Data,
+        store.clone(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    ));
+    let metadata = metadata();
+    let source = new_flat_source_from_record_batches(vec![batch(
+        &metadata,
+        &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
+        false,
+    )]);
+    let result = layer.write_narthex_pair(metadata, source, false).await;
+    let objects: Vec<_> = store
+        .list_with("test/")
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.metadata().is_file())
+        .collect();
+    if fail_series {
+        assert!(
+            result.is_err(),
+            "a failed series close must reject the whole pair"
+        );
+        assert!(
+            objects.is_empty(),
+            "unpublished parts left behind: {objects:?}"
+        );
+    } else {
+        let (samples, index) = result.unwrap();
+        assert_eq!((samples.num_rows, samples.num_series), (2, 2));
+        assert_eq!(samples.time_range, index.time_range);
+        assert!(matches!(index.format, FileFormat::NarthexSeriesIndex(_)));
+        assert!(objects.iter().any(|e| e.path().ends_with(".samples")));
+        assert!(objects.iter().any(|e| e.path().ends_with(".series")));
+    }
+}
+
+#[tokio::test]
+async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction() {
+    use crate::manifest::action::RegionEdit;
+    use crate::test_util::{
+        TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
+        sst_util::new_flat_source_from_record_batches,
+    };
+    use common_recordbatch::RecordBatches;
+    use store_api::{
+        region_engine::RegionEngine, region_request::RegionRequest, storage::ScanRequest,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(Default::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.find_region(id).unwrap();
+    let metadata = region.metadata();
+    let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key.clone(), 1000, Some(11.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    let before_admission = region.version_control.committed_sequence();
+
+    // One row overwrites the earlier put; the other is visible only after admission.
+    let batch = sample_batch(
+        &metadata,
+        &[key.clone(), key],
+        vec![1000, 2000],
+        // Neither physical sequence determines visibility when the producer opts in.
+        vec![0, 42],
+        vec![api::v1::OpType::Put as u8; 2],
+        vec![Some(22.0), Some(33.0)],
+        false,
+    );
+    let (samples, index) = region
+        .access_layer
+        .write_narthex_pair(
+            metadata,
+            new_flat_source_from_record_batches(vec![batch]),
+            true,
+        )
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            id,
+            RegionEdit {
+                files_to_add: vec![FileMeta {
+                    region_id: id,
+                    file_id: samples.file_id,
+                    file_size: samples.file_size,
+                    num_rows: samples.num_rows as u64,
+                    num_series: samples.num_series,
+                    format: samples.format,
+                    time_range: samples.time_range,
+                    ..Default::default()
+                }],
+                series_indexes_to_add: vec![index],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let values = |request| {
+        let engine = &engine;
+        async move {
+            let rows =
+                RecordBatches::try_collect(engine.scan_to_stream(id, request).await.unwrap())
+                    .await
+                    .unwrap();
+            rows.iter()
+                .flat_map(|batch| {
+                    batch
+                        .df_record_batch()
+                        .column_by_name("field_0")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
+    assert_eq!(
+        values(ScanRequest {
+            snapshot_on_scan: true,
+            memtable_max_sequence: Some(before_admission),
+            ..Default::default()
+        })
+        .await,
+        [11.0]
+    );
+    crate::engine::compaction_test::compact(&engine, id).await;
+    assert_eq!(region.version().ssts.levels()[1].files.len(), 1);
+    assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_narthex_sample_tail_keeps_physical_sequences() {
+    let meta = metadata();
+    let store = store();
+    let file = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        meta.clone(),
+        &[batch(&meta, &[(1, 1, 0, 0, 1, Some(42))], false)],
+    )
+    .await;
+    let mut bytes = store
+        .read(&sample_part_path(&file, 0))
+        .await
+        .unwrap()
+        .to_vec();
+    let groups = part_groups(&bytes);
+    let start = bytes.len() - part_tail_size(&bytes);
+    let (_, descriptor) = metadata::decode_part_tail(&bytes[start..]).unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(descriptor).unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/compatibility/manifest/narthex/samples-descriptor.json"
+    ))
+    .unwrap();
+    legacy["file_id"] = serde_json::json!(file.meta_ref().file_id);
+    assert_eq!(actual, legacy);
+    // A legacy descriptor never opts in, even if every physical sequence is zero.
+    bytes.truncate(start);
+    bytes.extend(metadata::encode_part_tail(
+        &groups,
+        &serde_json::to_vec(&legacy).unwrap(),
+    ));
+    let file = rewrite_part(&store, file, bytes).await;
+    let handle = FileHandle::new(
+        FileMeta {
+            sequence: std::num::NonZeroU64::new(7),
+            ..file.meta_ref().clone()
+        },
+        new_noop_file_purger(),
+    );
+    let reader = reader::SamplesReader::open(store, handle, REGION_DIR)
+        .await
+        .unwrap();
+    assert_eq!(reader.sequence_override(meta.region_id), None);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn narthex_sequence_override_uses_producer_choice(
+    #[values(false, true)] ipc_pages: bool,
+    #[values(false, true)] use_file_sequence: bool,
+) {
+    let metadata = metadata();
+    let owner = metadata.region_id;
+    let foreign = RegionId::new(owner.table_id(), owner.region_number() + 1);
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        use_file_sequence,
+        part_bytes: 1,
+        block_rows: 1,
+        ..Default::default()
+    };
+    let store = store();
+    for sequences in [[0, 0], [3, 7]] {
+        let batches = sequences
+            .into_iter()
+            .enumerate()
+            .map(|(time, seq)| batch(&metadata, &[(1, 1, time as i64, seq, 1, Some(42))], false))
+            .collect::<Vec<_>>();
+        let file = build(&format, &store, metadata.clone(), &batches).await;
+        assert_eq!(sample_parts(&file).len(), 2);
+        for preserve_row_sequence in [false, true] {
+            let handle = FileHandle::new(
+                FileMeta {
+                    sequence: std::num::NonZeroU64::new(7),
+                    preserve_row_sequence,
+                    ..file.meta_ref().clone()
+                },
+                new_noop_file_purger(),
+            );
+            let reader = reader::SamplesReader::open(store.clone(), handle, REGION_DIR)
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.sequence_override(owner),
+                (!preserve_row_sequence && use_file_sequence).then_some(7)
+            );
+            assert_eq!(reader.sequence_override(foreign), Some(7));
+        }
+    }
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] direct: bool) {
@@ -2238,7 +2716,7 @@ async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] di
                 writer.push_memory(&batch)?;
                 let part = writer.finish_memory()?;
                 assert_eq!(part.parts().len(), 2);
-                part.upload(&target, &prefix_for_write, region_id, None)
+                part.upload(&target, &prefix_for_write, region_id, None, false)
                     .await
             } else {
                 let mut writer = format.writer(metadata, target, &prefix_for_write, file_id)?;

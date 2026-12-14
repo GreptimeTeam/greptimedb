@@ -631,9 +631,10 @@ pub fn create_mysql_column_def(schema: &SchemaRef) -> Result<Vec<Column>> {
 fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
     match status_code {
         StatusCode::Success => ErrorKind::ER_YES,
-        StatusCode::PartialFailure | StatusCode::Unknown | StatusCode::External => {
-            ErrorKind::ER_UNKNOWN_ERROR
-        }
+        StatusCode::PartialFailure
+        | StatusCode::Unknown
+        | StatusCode::External
+        | StatusCode::ResourceNotFound => ErrorKind::ER_UNKNOWN_ERROR,
         StatusCode::Unsupported => ErrorKind::ER_NOT_SUPPORTED_YET,
         StatusCode::Cancelled | StatusCode::DeadlineExceeded => ErrorKind::ER_QUERY_INTERRUPTED,
         StatusCode::RuntimeResourcesExhausted => ErrorKind::ER_OUT_OF_RESOURCES,
@@ -659,6 +660,7 @@ fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
         | StatusCode::PlanQuery
         | StatusCode::EngineExecuteQuery
         | StatusCode::RegionNotReady
+        | StatusCode::NotLeader
         | StatusCode::RegionBusy
         | StatusCode::TableUnavailable
         | StatusCode::StorageUnavailable
@@ -696,6 +698,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn resource_not_found_maps_to_generic_mysql_error() {
+        assert_eq!(
+            mysql_error_kind(&StatusCode::ResourceNotFound),
+            ErrorKind::ER_UNKNOWN_ERROR
+        );
+    }
 
     fn time_column() -> Column {
         create_mysql_column(&ConcreteDataType::time_nanosecond_datatype(), "t").unwrap()
@@ -878,5 +888,13 @@ mod tests {
         staged_times[0].to_mysql_bin(&mut bin, &col).unwrap();
         assert_eq!(&[0u8], bin.as_slice());
         assert_eq!(Value::Time(false, 0, 0, 0, 0, 0), decode_bin_time(&bin));
+    }
+
+    #[test]
+    fn test_not_leader_maps_to_internal_error() {
+        assert_eq!(
+            ErrorKind::ER_INTERNAL_ERROR,
+            mysql_error_kind(&StatusCode::NotLeader)
+        );
     }
 }

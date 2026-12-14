@@ -402,9 +402,9 @@ metadata_cache_tti = "5m"
 ## The query engine options.
 [query]
 
-## Enable experimental native PromQL execution for compatible standalone queries.
-## Requires in-process region transport. This is the engine-wide default: a
-## session SET query.experimental_native_promql = true or a per-request
+## Enable experimental native PromQL execution for compatible queries.
+## This is the engine-wide default: a session
+## SET query.experimental_native_promql = true or a per-request
 ## query.experimental_native_promql option overrides it, in that order.
 ## Default: false
 #+ experimental_native_promql = false

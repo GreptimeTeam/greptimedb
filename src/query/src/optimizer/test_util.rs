@@ -383,11 +383,87 @@ pub(crate) fn metadata_aggr_scanner(
     Box::new(scanner(
         ranges,
         None,
-        Some(StatisticsSplit {
+        Some(StatisticsSplit::from_exact_rows(
             exact_rows,
-            residual: Box::new(residual),
-        }),
+            Box::new(residual),
+        )),
     ))
+}
+
+/// Builds a `(body, ts)` scanner carrying either a split with `ts` extrema and
+/// a real residual batch, or complete extrema-only metadata (`exact_rows: None`).
+pub(crate) fn metadata_aggr_ts_scanner(
+    stats: store_api::region_engine::MetadataAggrStats,
+    residual_timestamps: Option<Vec<i64>>,
+) -> RegionScannerRef {
+    use datatypes::vectors::{StringVector, TimestampMillisecondVector, VectorRef};
+
+    let metadata = log_region_metadata();
+    let schema = metadata.schema.clone();
+    let make_batch = |timestamps: Vec<i64>| {
+        let len = timestamps.len();
+        let columns: Vec<VectorRef> = vec![
+            Arc::new(StringVector::from(vec![Some("row"); len])),
+            Arc::new(TimestampMillisecondVector::from_vec(timestamps)),
+        ];
+        RecordBatch::new(schema.clone(), columns).unwrap()
+    };
+
+    if let Some(residual_ts) = residual_timestamps {
+        let residual_len = residual_ts.len();
+        let residual_range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10_000),
+            num_rows: residual_len,
+            identifier: 1,
+        };
+        let mut residual_batches = HashMap::new();
+        residual_batches.insert(1, make_batch(residual_ts));
+        let residual = RangesScanner {
+            metadata: metadata.clone(),
+            schema: schema.clone(),
+            properties: ScannerProperties::new(vec![vec![residual_range]], true, residual_len)
+                .with_total_rows_is_exact(false),
+            batches: residual_batches,
+            statistics_split: None,
+        };
+
+        let whole_range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10_000),
+            num_rows: residual_len + stats.exact_rows.unwrap_or(1),
+            identifier: 0,
+        };
+        let mut whole_batches = HashMap::new();
+        whole_batches.insert(0, make_batch(vec![]));
+        Box::new(RangesScanner {
+            metadata,
+            schema,
+            properties: ScannerProperties::new(vec![vec![whole_range]], false, 0),
+            batches: whole_batches,
+            statistics_split: Some(StatisticsSplit {
+                stats,
+                residual: Box::new(residual),
+            }),
+        })
+    } else {
+        let range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10_000),
+            num_rows: 1,
+            identifier: 0,
+        };
+        let mut batches = HashMap::new();
+        batches.insert(0, make_batch(vec![9_999]));
+        Box::new(RangesScanner {
+            metadata,
+            schema,
+            properties: ScannerProperties::new(vec![vec![range]], false, 1)
+                .with_metadata_aggr_stats(Some(stats)),
+            batches,
+            statistics_split: None,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -445,6 +521,10 @@ impl RegionScanner for RangesScanner {
         Ok(RecordBatches::try_new(self.schema(), batches)
             .unwrap()
             .as_stream())
+    }
+
+    fn statistics_split_stats(&self) -> Option<&store_api::region_engine::MetadataAggrStats> {
+        self.statistics_split.as_ref().map(|split| &split.stats)
     }
 
     fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
