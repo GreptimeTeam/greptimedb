@@ -118,7 +118,8 @@ jobs:
     - name: Install native build tools
       run: |
         sudo -n apt-get update
-        sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends build-essential clang libclang-dev lld cmake pkg-config libssl-dev protobuf-compiler git curl iproute2 libudev-dev zlib1g-dev
+        sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends build-essential clang libclang-dev lld cmake pkg-config libssl-dev protobuf-compiler libprotobuf-dev git curl iproute2 libudev-dev zlib1g-dev
+        test -r /usr/include/google/protobuf/any.proto
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
     - uses: astral-sh/setup-uv@v6
@@ -173,7 +174,7 @@ jobs:
         }
       shell: bash
     - name: Prepare Python dependencies
-      run: uv venv --python 3.12 && uv pip install numpy pyarrow boto3 psutil
+      run: uv venv --python 3.12 && uv pip install numpy pyarrow boto3 psutil==6.1.1
     - name: Measure local and cold inputs, limited upload and packed Metric
       env:
         AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
