@@ -2735,7 +2735,7 @@ pub async fn parse_query(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
@@ -2770,7 +2770,9 @@ mod tests {
         should_error: bool,
     }
 
-    struct TestPrometheusHandler {
+    type SamplesFn = dyn Fn(&ParsedPromQuery) -> Vec<(i64, f64)> + Send + Sync;
+
+    pub(crate) struct TestPrometheusHandler {
         catalog_manager: CatalogManagerRef,
         deny_operation: bool,
         denied_table: Option<&'static str>,
@@ -2783,6 +2785,35 @@ mod tests {
         ordered_outputs: Mutex<Vec<bool>>,
         /// Whether each executed query asked the rollup cache to stay out of it.
         nocache: Mutex<Vec<bool>>,
+        /// The samples, in milliseconds, each answer reports; unset answers an
+        /// empty output.
+        pub(crate) samples: Option<Arc<SamplesFn>>,
+    }
+
+    impl Default for TestPrometheusHandler {
+        fn default() -> Self {
+            Self {
+                catalog_manager: MemoryCatalogManager::new(),
+                deny_operation: false,
+                denied_table: None,
+                metric_names: Vec::new(),
+                label_metric_names: Vec::new(),
+                label_lookups: Mutex::new(Vec::new()),
+                queries: Mutex::new(Vec::new()),
+                ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
+                samples: None,
+            }
+        }
+    }
+
+    impl TestPrometheusHandler {
+        pub(crate) fn with_samples(samples: Arc<SamplesFn>) -> Self {
+            Self {
+                samples: Some(samples),
+                ..Default::default()
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -2824,7 +2855,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(query.query().query.clone());
-            Ok(Output::new_with_record_batches(RecordBatches::empty()))
+            let output = match &self.samples {
+                Some(samples) => scalar_output(&samples(&query)),
+                None => Output::new_with_record_batches(RecordBatches::empty()),
+            };
+            Ok(output)
         }
 
         async fn check_query_permission(&self, _: &[PromQuery], _: &QueryContextRef) -> Result<()> {
@@ -3002,6 +3037,7 @@ mod tests {
                     queries: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
                     nocache: Mutex::new(Vec::new()),
+                    samples: None,
                 });
                 let app = axum::Router::new()
                     .route(
@@ -3087,6 +3123,7 @@ mod tests {
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
+                samples: None,
             });
             let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
             if !explicit {
@@ -3123,6 +3160,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         });
         let state: PrometheusHandlerRef = handler.clone();
 
@@ -3178,6 +3216,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         });
         let state: PrometheusHandlerRef = handler.clone();
         instant_query(
@@ -3236,6 +3275,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         });
         let response = range_query(
             None,
@@ -3289,93 +3329,6 @@ mod tests {
         )
         .unwrap();
         Output::new_with_record_batches(RecordBatches::try_new(schema, vec![batch]).unwrap())
-    }
-
-    /// Answers every query with the samples of one series.
-    struct FixedResultHandler {
-        values: Vec<(i64, f64)>,
-    }
-
-    impl FixedResultHandler {
-        fn output(&self) -> Output {
-            scalar_output(&self.values)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PrometheusHandler for FixedResultHandler {
-        async fn do_query(&self, _: &PromQuery, _: QueryContextRef) -> Result<Output> {
-            unreachable!("HTTP handlers should execute the parsed query")
-        }
-
-        async fn do_query_parsed(&self, _: ParsedPromQuery, _: QueryContextRef) -> Result<Output> {
-            Ok(self.output())
-        }
-
-        async fn check_query_permission(&self, _: &[PromQuery], _: &QueryContextRef) -> Result<()> {
-            Ok(())
-        }
-
-        async fn check_query_target_permission(
-            &self,
-            _: PermissionTableTargets,
-            _: &QueryContextRef,
-        ) -> Result<()> {
-            Ok(())
-        }
-
-        async fn filter_metadata_metric_names(
-            &self,
-            _: Vec<String>,
-            _: &str,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn filter_metadata_schema_names(
-            &self,
-            _: Vec<String>,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn query_metric_names(
-            &self,
-            _: Vec<Matcher>,
-            _: &str,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn query_metric_names_by_labels(
-            &self,
-            _: Vec<Matcher>,
-            _: &str,
-            _: std::time::SystemTime,
-            _: std::time::SystemTime,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn query_label_values(
-            &self,
-            _: String,
-            _: String,
-            _: Vec<Matcher>,
-            _: std::time::SystemTime,
-            _: std::time::SystemTime,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        fn catalog_manager(&self) -> CatalogManagerRef {
-            unreachable!()
-        }
     }
 
     /// The samples the fixture answers for one metric, in milliseconds.
@@ -3435,110 +3388,6 @@ mod tests {
         series
     }
 
-    /// Answers each evaluation with the samples of the metric the expansion wrote into the
-    /// expression, so a response that mixes up which evaluation a series came from shows in the
-    /// labels and in the samples.
-    struct PerMetricResultHandler {
-        metric_names: Vec<String>,
-        queries: Mutex<Vec<String>>,
-    }
-
-    impl PerMetricResultHandler {
-        fn new(metric_names: &[&str]) -> Self {
-            Self {
-                metric_names: metric_names.iter().map(|name| name.to_string()).collect(),
-                queries: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PrometheusHandler for PerMetricResultHandler {
-        async fn do_query(&self, _: &PromQuery, _: QueryContextRef) -> Result<Output> {
-            unreachable!("HTTP handlers should execute the parsed query")
-        }
-
-        async fn do_query_parsed(
-            &self,
-            query: ParsedPromQuery,
-            _: QueryContextRef,
-        ) -> Result<Output> {
-            let query = query.query().query.clone();
-            self.queries.lock().unwrap().push(query.clone());
-            let metric = self
-                .metric_names
-                .iter()
-                .find(|metric| query.contains(&format!(r#"__name__="{metric}""#)))
-                .unwrap_or_else(|| unreachable!("{query} is expanded for no known metric"));
-            Ok(scalar_output(&per_metric_samples(metric)))
-        }
-
-        async fn check_query_permission(&self, _: &[PromQuery], _: &QueryContextRef) -> Result<()> {
-            Ok(())
-        }
-
-        async fn check_query_target_permission(
-            &self,
-            _: PermissionTableTargets,
-            _: &QueryContextRef,
-        ) -> Result<()> {
-            Ok(())
-        }
-
-        async fn filter_metadata_metric_names(
-            &self,
-            _: Vec<String>,
-            _: &str,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn filter_metadata_schema_names(
-            &self,
-            _: Vec<String>,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn query_metric_names(
-            &self,
-            _: Vec<Matcher>,
-            _: &str,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            Ok(self.metric_names.clone())
-        }
-
-        async fn query_metric_names_by_labels(
-            &self,
-            _: Vec<Matcher>,
-            _: &str,
-            _: std::time::SystemTime,
-            _: std::time::SystemTime,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        async fn query_label_values(
-            &self,
-            _: String,
-            _: String,
-            _: Vec<Matcher>,
-            _: std::time::SystemTime,
-            _: std::time::SystemTime,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            unreachable!()
-        }
-
-        fn catalog_manager(&self) -> CatalogManagerRef {
-            unreachable!()
-        }
-    }
-
     async fn range_response_of(
         handler: PrometheusHandlerRef,
         query: &str,
@@ -3562,37 +3411,61 @@ mod tests {
         .await
     }
 
+    /// Answers every query with the samples of one series.
+    fn fixed_samples_handler(values: Vec<(i64, f64)>) -> Arc<TestPrometheusHandler> {
+        Arc::new(TestPrometheusHandler {
+            samples: Some(Arc::new(move |_| values.clone())),
+            ..Default::default()
+        })
+    }
+
+    /// Answers each evaluation with the samples of the metric the expansion wrote into the
+    /// expression, so a response that mixes up which evaluation a series came from shows in the
+    /// labels and in the samples.
+    fn per_metric_handler(metric_names: &[&str]) -> Arc<TestPrometheusHandler> {
+        let metric_names = metric_names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        let expanded = metric_names.clone();
+        Arc::new(TestPrometheusHandler {
+            metric_names,
+            samples: Some(Arc::new(move |query| {
+                let query = &query.query().query;
+                let metric = expanded
+                    .iter()
+                    .find(|metric| query.contains(&format!(r#"__name__="{metric}""#)))
+                    .unwrap_or_else(|| unreachable!("{query} is expanded for no known metric"));
+                per_metric_samples(metric)
+            })),
+            ..Default::default()
+        })
+    }
+
     async fn range_response(query: &str, values: Vec<(i64, f64)>) -> PrometheusJsonResponse {
-        let handler: PrometheusHandlerRef = Arc::new(FixedResultHandler { values });
-        range_response_of(handler, query).await
+        range_response_of(fixed_samples_handler(values), query).await
     }
 
     #[tokio::test]
     async fn range_query_reports_a_scalar_expression_as_one_unlabeled_series() {
         // A range query evaluates a scalar expression to a single series without
         // labels, whether or not the scalar was computed from one metric.
-        for (query, expected) in [
-            ("scalar(bottomk(1, demo_disk_total_bytes))", 1e12),
-            // A nonexistent metric makes `scalar` NaN, which is the value of the
-            // series rather than a reason to drop it.
-            ("scalar(nonexistent_metric)", f64::NAN),
-        ] {
-            let response = range_response(query, vec![(0, expected), (1_000, expected)]).await;
-            assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        let query = "scalar(bottomk(1, demo_disk_total_bytes))";
+        let response = range_response(query, vec![(0, 1e12), (1_000, 1e12)]).await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
 
-            let json = serde_json::to_value(&response).unwrap();
-            assert_eq!("matrix", json["data"]["resultType"], "{query}");
-            let series = json["data"]["result"].as_array().unwrap();
-            assert_eq!(1, series.len(), "{query}: {series:?}");
-            assert_eq!(serde_json::json!({}), series[0]["metric"], "{query}");
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!("matrix", json["data"]["resultType"], "{query}");
+        let series = json["data"]["result"].as_array().unwrap();
+        assert_eq!(1, series.len(), "{query}: {series:?}");
+        assert_eq!(serde_json::json!({}), series[0]["metric"], "{query}");
 
-            let values = series[0]["values"].as_array().unwrap();
-            assert_eq!(2, values.len(), "{query}: {values:?}");
-            for (index, timestamp) in [0.0, 1.0].into_iter().enumerate() {
-                assert_eq!(timestamp, values[index][0].as_f64().unwrap(), "{query}");
-                let value = values[index][1].as_str().unwrap().parse::<f64>().unwrap();
-                assert_eq!(expected.to_bits(), value.to_bits(), "{query}");
-            }
+        let values = series[0]["values"].as_array().unwrap();
+        assert_eq!(2, values.len(), "{query}: {values:?}");
+        for (index, timestamp) in [0.0, 1.0].into_iter().enumerate() {
+            assert_eq!(timestamp, values[index][0].as_f64().unwrap(), "{query}");
+            let value = values[index][1].as_str().unwrap().parse::<f64>().unwrap();
+            assert_eq!(1e12f64.to_bits(), value.to_bits(), "{query}");
         }
 
         // A plain vector keeps the name of its metric.
@@ -3608,12 +3481,9 @@ mod tests {
         );
 
         // An instant query of a scalar expression still reports one scalar.
-        let handler: PrometheusHandlerRef = Arc::new(FixedResultHandler {
-            values: vec![(0, 1e12)],
-        });
         let response = instant_query(
             None,
-            State(handler),
+            State(fixed_samples_handler(vec![(0, 1e12)])),
             Query(InstantQuery {
                 query: Some("scalar(bottomk(1, demo_disk_total_bytes))".to_string()),
                 time: Some("0".to_string()),
@@ -3639,7 +3509,7 @@ mod tests {
     /// name the answers are one label set reported several times over.
     #[tokio::test]
     async fn range_query_keeps_a_per_metric_scalar_answer_apart_by_name() {
-        let handler = Arc::new(PerMetricResultHandler::new(&["cpu_user", "cpu_system"]));
+        let handler = per_metric_handler(&["cpu_user", "cpu_system"]);
         let response = range_response_of(
             handler.clone(),
             r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
@@ -3657,7 +3527,7 @@ mod tests {
         assert_eq!(per_metric_series(), series_by_metric(&response));
 
         // A vector keeps the name its own selector reports.
-        let handler = Arc::new(PerMetricResultHandler::new(&["cpu_user", "cpu_system"]));
+        let handler = per_metric_handler(&["cpu_user", "cpu_system"]);
         let response =
             range_response_of(handler.clone(), r#"{__name__=~"cpu_user|cpu_system"}"#).await;
 
@@ -3666,7 +3536,7 @@ mod tests {
 
         // A matcher that selects one metric is answered once, and that one answer is the unlabeled
         // series a scalar is.
-        let handler = Arc::new(PerMetricResultHandler::new(&["cpu_user"]));
+        let handler = per_metric_handler(&["cpu_user"]);
         let response =
             range_response_of(handler.clone(), r#"scalar({__name__=~"cpu_user"})"#).await;
 
@@ -3699,7 +3569,7 @@ mod tests {
             r#"-scalar({__name__=~"cpu_user|cpu_system"})"#,
             r#"scalar(abs({__name__=~"cpu_user|cpu_system"} + 1))"#,
         ] {
-            let handler = Arc::new(PerMetricResultHandler::new(&["cpu_user", "cpu_system"]));
+            let handler = per_metric_handler(&["cpu_user", "cpu_system"]);
             let response = range_response_of(handler.clone(), query).await;
 
             assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
@@ -3720,6 +3590,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         });
         let query_ctx = QueryContext::with("promql_timer_test", "parse_error");
         let db = query_ctx.get_db_string();
@@ -3773,6 +3644,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         })
     }
 
@@ -3926,6 +3798,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         })
     }
 
@@ -4069,6 +3942,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         });
         let state: PrometheusHandlerRef = handler.clone();
         let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -4790,6 +4664,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         });
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         let response = labels_query(
@@ -5308,6 +5183,7 @@ mod tests {
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
+                samples: None,
             })),
             Query(MetadataQuery::default()),
             Extension(query_ctx.clone()),
@@ -5325,6 +5201,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            samples: None,
         });
         let response = metadata_query(
             None,

@@ -135,20 +135,94 @@ impl PrometheusGatewayService {
                 return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
             }
         };
-        let (metric_name, mut result_type) = retrieve_metric_name_and_result_type(query.expr());
+        let (metric_name, value_type) = retrieve_metric_name_and_result_type(query.expr());
+        // A scalar expression is answered as one series without labels, so a metric named inside
+        // the expression is not a label of that series.
+        let metric_name = match value_type {
+            ValueType::Scalar => None,
+            _ => metric_name,
+        };
         // Create the collector here so one strong reference spans planning, execution and the response;
         // the planner and executor find it by query id through the registry.
         let collector = ctx.remote_query_id().map(promql_annotation_collector);
         // A range query only returns a matrix, and matrix serialization sorts
         // samples and series, so execution order never reaches the response.
-        let query = if is_range_query {
-            result_type = ValueType::Matrix;
-            query.with_unordered_output()
+        let (query, result_type) = if is_range_query {
+            (query.with_unordered_output(), ValueType::Matrix)
         } else {
-            query
+            (query, value_type)
         };
         let result = self.handler.do_query_parsed(query, ctx).await;
 
         PrometheusJsonResponse::from_query_result(result, metric_name, result_type, collector).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+
+    use super::*;
+    use crate::http::prometheus::tests::TestPrometheusHandler;
+
+    async fn response_of(query: &str, is_range_query: bool) -> PrometheusJsonResponse {
+        let handler = Arc::new(TestPrometheusHandler::with_samples(Arc::new(|_| {
+            vec![(0, 1e12)]
+        })));
+        let service = PrometheusGatewayService::new(handler, None);
+        let response = service
+            .handle_inner(
+                PromQuery {
+                    query: query.to_string(),
+                    start: "0".to_string(),
+                    end: "1".to_string(),
+                    step: "1s".to_string(),
+                    ..Default::default()
+                },
+                Arc::new(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                is_range_query,
+            )
+            .await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        response
+    }
+
+    #[tokio::test]
+    async fn range_query_reports_a_scalar_expression_as_one_unlabeled_series() {
+        let response = response_of("scalar(bottomk(1, demo_disk_total_bytes))", true).await;
+
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!("matrix", json["data"]["resultType"]);
+        let series = json["data"]["result"].as_array().unwrap();
+        assert_eq!(1, series.len(), "{series:?}");
+        assert_eq!(serde_json::json!({}), series[0]["metric"]);
+    }
+
+    #[tokio::test]
+    async fn range_query_keeps_the_metric_name_of_a_vector() {
+        let response = response_of("bottomk(1, demo_disk_total_bytes)", true).await;
+
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!("matrix", json["data"]["resultType"]);
+        assert_eq!(
+            serde_json::json!({"__name__": "demo_disk_total_bytes"}),
+            json["data"]["result"][0]["metric"]
+        );
+    }
+
+    #[tokio::test]
+    async fn instant_query_keeps_reporting_a_scalar() {
+        let response = response_of("scalar(bottomk(1, demo_disk_total_bytes))", false).await;
+
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!("scalar", json["data"]["resultType"]);
+        let result = json["data"]["result"].as_array().unwrap();
+        assert_eq!(0.0, result[0].as_f64().unwrap());
+        assert_eq!(1e12, result[1].as_str().unwrap().parse::<f64>().unwrap());
     }
 }
