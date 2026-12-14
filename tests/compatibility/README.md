@@ -118,7 +118,6 @@ series JSON written by mito2. The samples tests also verify descriptor ownership
 `legacy_narthex_sample_tail_does_not_claim_zero_sequences` opens a zero-valued
 sample SST with the frozen legacy descriptor: without `use_file_sequence`, the
 reader keeps its physical sequences. Only parts proven all-zero add this field.
-The reader also accepts the earlier `all_sequences_zero` spelling.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).

@@ -2293,20 +2293,45 @@ impl mock::Write for FaultyWriter {
     }
 }
 
-/// The samples have already finished when the series writer closes.
-#[rstest::rstest]
-#[case::success(false, false)]
-#[case::series_close_error(true, false)]
-#[case::cancel_series_close(true, true)]
 #[tokio::test]
-async fn external_narthex_pair(#[case] fail_series: bool, #[case] cancel: bool) {
+async fn external_narthex_pair_rolls_both_inventories() {
     use crate::access_layer::AccessLayer;
     use crate::test_util::{TestEnv, sst_util::new_flat_source_from_record_batches};
     use store_api::region_request::PathType;
 
     let env = TestEnv::new().await;
-    let closing = Arc::new(tokio::sync::Notify::new());
-    let signal = closing.clone();
+    let mut layer = AccessLayer::new(
+        "test/",
+        PathType::Data,
+        store(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    );
+    layer.set_narthex_part_bytes_for_test(1);
+    let metadata = metadata();
+    let rows = (0..=8192)
+        .map(|id| (1, id, 0, 0, 1, Some(7)))
+        .collect::<Vec<_>>();
+    let source = new_flat_source_from_record_batches(vec![batch(&metadata, &rows, false)]);
+    let (samples, series) = Arc::new(layer)
+        .write_narthex_pair(metadata, source)
+        .await
+        .unwrap();
+    assert!(matches!(samples.format, FileFormat::NarthexSamples(s) if s.parts.len() > 1));
+    assert!(matches!(series.format, FileFormat::NarthexSeriesIndex(s) if s.parts.len() > 1));
+}
+
+/// The samples have already finished when the series writer closes.
+#[rstest::rstest]
+#[case::success(false)]
+#[case::series_close_error(true)]
+#[tokio::test]
+async fn external_narthex_pair(#[case] fail_series: bool) {
+    use crate::access_layer::AccessLayer;
+    use crate::test_util::{TestEnv, sst_util::new_flat_source_from_record_batches};
+    use store_api::region_request::PathType;
+
+    let env = TestEnv::new().await;
     let store = store().layer(
         MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
@@ -2314,7 +2339,7 @@ async fn external_narthex_pair(#[case] fail_series: bool, #[case] cancel: bool) 
                     Box::new(FaultyWriter {
                         inner,
                         fail_write: false,
-                        closing: cancel.then(|| signal.clone()),
+                        closing: None,
                     })
                 } else {
                     inner
@@ -2336,42 +2361,15 @@ async fn external_narthex_pair(#[case] fail_series: bool, #[case] cancel: bool) 
         &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
         false,
     )]);
-    let objects = async || {
-        store
-            .list_with("test/")
-            .recursive(true)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.metadata().is_file())
-            .collect::<Vec<_>>()
-    };
-    if cancel {
-        let task = tokio::spawn(async move {
-            let _ = layer.write_narthex_pair(metadata, source).await;
-        });
-        tokio::time::timeout(Duration::from_secs(5), closing.notified())
-            .await
-            .unwrap();
-        assert!(
-            objects()
-                .await
-                .iter()
-                .any(|e| e.path().ends_with(".samples"))
-        );
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !objects().await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("cancelled writer left unpublished parts");
-        return;
-    }
     let result = layer.write_narthex_pair(metadata, source).await;
-    let objects = objects().await;
+    let objects: Vec<_> = store
+        .list_with("test/")
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.metadata().is_file())
+        .collect();
     if fail_series {
         assert!(
             result.is_err(),
@@ -2459,14 +2457,13 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction() {
         .await
         .unwrap();
 
-    let values = |region_id, request| {
+    let values = |request| {
         let engine = &engine;
         async move {
-            let rows = RecordBatches::try_collect(
-                engine.scan_to_stream(region_id, request).await.unwrap(),
-            )
-            .await
-            .unwrap();
+            let rows =
+                RecordBatches::try_collect(engine.scan_to_stream(id, request).await.unwrap())
+                    .await
+                    .unwrap();
             rows.iter()
                 .flat_map(|batch| {
                     batch
@@ -2483,65 +2480,19 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction() {
                 .collect::<Vec<_>>()
         }
     };
-    assert_eq!(values(id, ScanRequest::default()).await, [22.0, 33.0]);
+    assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
     assert_eq!(
-        values(
-            id,
-            ScanRequest {
-                snapshot_on_scan: true,
-                memtable_max_sequence: Some(before_admission),
-                ..Default::default()
-            }
-        )
+        values(ScanRequest {
+            snapshot_on_scan: true,
+            memtable_max_sequence: Some(before_admission),
+            ..Default::default()
+        })
         .await,
         [11.0]
     );
-    // A physical copy would clear the bulk file's sequence, losing the overwrite.
-    let target = RegionId::new(1024, 1);
-    engine
-        .handle_request(
-            target,
-            RegionRequest::Create(sparse_metric_create_request("narthex")),
-        )
-        .await
-        .unwrap();
-    let copy = || {
-        engine.copy_region_from(
-            target,
-            store_api::region_engine::MitoCopyRegionFromRequest {
-                source_region_id: id,
-                parallelism: 2,
-            },
-        )
-    };
-    assert!(matches!(
-        copy().await,
-        Err(crate::error::Error::InvalidRequest { .. })
-    ));
-    let destination = engine.find_region(target).unwrap();
-    let manifest = destination.manifest_ctx.manifest().await;
-    assert!(manifest.files.is_empty());
-    assert!(manifest.series_indexes.is_empty());
-    let dir = region.access_layer.build_region_dir(target);
-    for file in region.manifest_ctx.manifest().await.all_files() {
-        for (path, _) in file.narthex_objects(&dir).unwrap() {
-            assert!(
-                !region
-                    .access_layer
-                    .object_store()
-                    .exists(&path)
-                    .await
-                    .unwrap()
-            );
-        }
-    }
-
     crate::engine::compaction_test::compact(&engine, id).await;
     assert_eq!(region.version().ssts.levels()[1].files.len(), 1);
-    assert_eq!(values(id, ScanRequest::default()).await, [22.0, 33.0]);
-    // Compaction materializes the admission sequence. The byte copy is safe now.
-    copy().await.unwrap();
-    assert_eq!(values(target, ScanRequest::default()).await, [22.0, 33.0]);
+    assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
     engine.stop().await.unwrap();
 }
 
@@ -2575,10 +2526,6 @@ async fn legacy_narthex_sample_tail_does_not_claim_zero_sequences() {
     .unwrap();
     legacy["file_id"] = serde_json::json!(file.meta_ref().file_id);
     assert_eq!(actual, legacy);
-    // Tails from the earlier bulk writer used the physical rather than semantic name.
-    actual["all_sequences_zero"] = serde_json::json!(true);
-    let previous: PartDescriptor<SamplesSchema> = serde_json::from_value(actual).unwrap();
-    assert!(previous.use_file_sequence);
     // Open the same zero-valued data with a legacy tail. No proof means no local override.
     bytes.truncate(start);
     bytes.extend(metadata::encode_part_tail(

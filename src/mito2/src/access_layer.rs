@@ -62,27 +62,6 @@ pub type AccessLayerRef = Arc<AccessLayer>;
 /// SST write results.
 pub type SstInfoArray = SmallVec<[SstInfo; 2]>;
 
-/// Owns only external pairs that have not yet been handed to a publisher.
-/// Other users of `UncommittedSsts` can have ambiguous manifest commits.
-struct PendingNarthexPair(Option<Arc<UncommittedSsts>>);
-
-impl PendingNarthexPair {
-    // Cleanup drains the inventory before its first await. Run it independently so
-    // cancelling the caller while it waits for cleanup cannot strand the files.
-    fn start_cleanup(&mut self) -> Option<common_runtime::JoinHandle<()>> {
-        let files = self.0.take()?;
-        Some(common_runtime::spawn_compact(async move {
-            files.cleanup().await
-        }))
-    }
-}
-
-impl Drop for PendingNarthexPair {
-    fn drop(&mut self) {
-        self.start_cleanup();
-    }
-}
-
 /// Write operation type.
 #[derive(Eq, PartialEq, Debug, Clone, Copy, IntoStaticStr)]
 pub enum WriteType {
@@ -176,6 +155,8 @@ pub struct AccessLayer {
     puffin_manager_factory: PuffinManagerFactory,
     /// Intermediate manager for inverted index.
     intermediate_manager: IntermediateManager,
+    #[cfg(any(test, feature = "test"))]
+    pub(crate) narthex_part_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for AccessLayer {
@@ -201,7 +182,15 @@ impl AccessLayer {
             object_store,
             puffin_manager_factory,
             intermediate_manager,
+            #[cfg(any(test, feature = "test"))]
+            narthex_part_bytes: None,
         }
+    }
+
+    /// Force early samples and series rollover in integration tests using this layer only.
+    #[cfg(any(test, feature = "test"))]
+    pub fn set_narthex_part_bytes_for_test(&mut self, bytes: u64) {
+        self.narthex_part_bytes = Some(bytes);
     }
 
     /// Returns the directory of the table.
@@ -472,28 +461,30 @@ impl AccessLayer {
             bloom_filter_index_config: Default::default(),
         };
         let files = Arc::new(UncommittedSsts::new(region_id, self.clone(), None));
-        let mut pending = PendingNarthexPair(Some(files.clone()));
-        let result =
-            crate::sst::narthex::write_samples(self, request, None, Some(files), None, true)
-                .await
-                .and_then(|(mut samples, index)| {
-                    if samples.len() == 1
-                        && let Some(pair) = samples.pop().zip(index)
-                    {
-                        return Ok(pair);
-                    }
-                    crate::error::InvalidRequestSnafu {
-                        region_id,
-                        reason: "expected a nonempty Narthex sample/index pair",
-                    }
-                    .fail()
-                });
-        if result.is_ok() {
-            pending.0 = None;
-        } else if let Some(cleanup) = pending.start_cleanup()
-            && let Err(error) = cleanup.await
-        {
-            warn!(error; "Failed to join Narthex pair cleanup for region {region_id}");
+        let result = crate::sst::narthex::write_samples(
+            self,
+            request,
+            None,
+            Some(files.clone()),
+            None,
+            true,
+        )
+        .await
+        .and_then(|(mut samples, index)| {
+            if samples.len() == 1
+                && let Some(pair) = samples.pop().zip(index)
+            {
+                return Ok(pair);
+            }
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "expected a nonempty Narthex sample/index pair",
+            }
+            .fail()
+        });
+        if result.is_err() {
+            // Samples may already be finalized when the series writer fails.
+            files.cleanup().await;
         }
         result
     }

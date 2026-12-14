@@ -65,8 +65,7 @@ or `arrow_ipc`. Both layouts store canonical sparse keys in the group key area. 
 directory endpoints. Inclusive timestamp bounds permit pruning without scanning
 the directory. The directory carries row and block or run counts.
 
-Both layouts also support an optional top-level JSON boolean `use_file_sequence`
-(the reader also accepts the earlier spelling `all_sequences_zero`).
+Both layouts also support an optional top-level JSON boolean `use_file_sequence`.
 The writer emits `true` only when every physical `__sequence` in **this part** is
 zero. `false` or an absent field (including legacy descriptors) provides no
 such evidence. The required fields above are unchanged.
@@ -77,9 +76,7 @@ admission sequence only when it is present, `preserve_row_sequence` is false,
 and **every part** declares `use_file_sequence: true`. A zero batch, page, or
 selected subset is not sufficient. Foreign files still use the destination's
 admission sequence when present, regardless of the flag. Substitution precedes
-snapshot filtering and merging, including compaction. Physical region COPY
-clears source-domain sequence metadata, so it rejects files that require this
-substitution until the effective sequences have been materialized by compaction.
+snapshot filtering and merging, including compaction.
 
 The current reader requires the descriptor fields shown above. To move an existing
 experimental Narthex table to this layout, export its samples with the previous

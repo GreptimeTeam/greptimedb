@@ -166,11 +166,17 @@ pub(crate) async fn write_samples(
         || layer.object_store().clone(),
         |cache| cache.file_cache().local_store(),
     );
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        ..Default::default()
+    };
+    #[cfg(any(test, feature = "test"))]
+    let format = ColumnarSamplesFormat {
+        part_bytes: layer.narthex_part_bytes.unwrap_or(format.part_bytes),
+        ..format
+    };
     let mut writer = Box::new(crate::series_index::samples::writer::SamplesWriter::new(
-        ColumnarSamplesFormat {
-            ipc_pages,
-            ..Default::default()
-        },
+        format,
         request.metadata.clone(),
         store,
         &prefix,
@@ -349,7 +355,13 @@ impl SeriesSstWriter {
             time_range,
             ..Default::default()
         };
-        let mut writer = ColumnarSeriesFormat::default().narthex_writer(
+        let format = ColumnarSeriesFormat::default();
+        #[cfg(any(test, feature = "test"))]
+        let format = ColumnarSeriesFormat {
+            part_bytes: layer.narthex_part_bytes.unwrap_or(format.part_bytes),
+            ..format
+        };
+        let mut writer = format.narthex_writer(
             metadata,
             cache.map_or_else(
                 || layer.object_store().clone(),

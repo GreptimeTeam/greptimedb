@@ -284,11 +284,7 @@ struct PartDescriptor<S> {
     part: Part,
     /// All sequences in this part are zero placeholders. A local reader uses the file
     /// sequence only when every part agrees and row sequences aren't preserved.
-    #[serde(
-        default,
-        alias = "all_sequences_zero",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     use_file_sequence: bool,
 }
 
