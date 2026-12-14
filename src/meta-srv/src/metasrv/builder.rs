@@ -232,14 +232,17 @@ impl MetasrvBuilder {
 
         let options = options.unwrap_or_default();
         options.gc.validate()?;
-        // The failure detector works in whole milliseconds, and a zero floor makes φ
-        // undefined once every recent heartbeat interval is identical.
-        ensure!(
-            options.failure_detector.min_std_deviation >= Duration::from_millis(1),
-            error::InvalidArgumentsSnafu {
-                err_msg: "failure_detector.min_std_deviation must be at least 1ms",
-            }
-        );
+        if options.enable_region_failover {
+            // `PhiAccrualFailureDetector::from_options` truncates `min_std_deviation` to
+            // whole milliseconds, so a sub-millisecond floor becomes `0.0` and `phi()`
+            // panics once every recent heartbeat interval is identical.
+            ensure!(
+                options.failure_detector.min_std_deviation >= Duration::from_millis(1),
+                error::InvalidArgumentsSnafu {
+                    err_msg: "failure_detector.min_std_deviation must be at least 1ms",
+                }
+            );
+        }
         if let Some(plugins) = &plugins
             && plugins.get::<auth::UserProviderRef>().is_some()
         {
@@ -1051,7 +1054,7 @@ mod tests {
     async fn test_builder_rejects_sub_millisecond_min_std_deviation() {
         for min_std_deviation in ["0s", "500us"] {
             let options: MetasrvOptions = toml::from_str(&format!(
-                "[failure_detector]\nmin_std_deviation = \"{min_std_deviation}\"\n"
+                "enable_region_failover = true\nallow_region_failover_on_local_wal = true\n[failure_detector]\nmin_std_deviation = \"{min_std_deviation}\"\n"
             ))
             .unwrap();
 
@@ -1065,8 +1068,20 @@ mod tests {
             assert!(err.to_string().contains("min_std_deviation"));
         }
 
-        let options: MetasrvOptions =
-            toml::from_str("[failure_detector]\nmin_std_deviation = \"1ms\"\n").unwrap();
+        let options: MetasrvOptions = toml::from_str(
+            "enable_region_failover = true\nallow_region_failover_on_local_wal = true\n[failure_detector]\nmin_std_deviation = \"1ms\"\n",
+        )
+        .unwrap();
+        MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+
+        let options: MetasrvOptions = toml::from_str(
+            "enable_region_failover = false\nallow_region_failover_on_local_wal = true\n[failure_detector]\nmin_std_deviation = \"0s\"\n",
+        )
+        .unwrap();
         MetasrvBuilder::new()
             .options(options)
             .build()
