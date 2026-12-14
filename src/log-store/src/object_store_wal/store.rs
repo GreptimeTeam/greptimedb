@@ -8177,32 +8177,31 @@ mod tests {
         assert_eq!(MAX_IN_FLIGHT_CREATES + 1, acknowledged);
     }
 
-    /// Values of the upload queue gauges.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    struct Queue {
+    struct QueueGaugeValues {
         creates_in_flight: i64,
         sealed_batches: i64,
         unpersisted_bytes: i64,
     }
 
-    fn queue_gauges() -> Queue {
-        Queue {
+    fn queue_gauges() -> QueueGaugeValues {
+        QueueGaugeValues {
             creates_in_flight: METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT.get(),
             sealed_batches: METRIC_OBJECT_STORE_WAL_SEALED_BATCHES.get(),
             unpersisted_bytes: METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES.get(),
         }
     }
 
-    fn queue_since(base: Queue) -> Queue {
+    fn queue_since(base: QueueGaugeValues) -> QueueGaugeValues {
         let current = queue_gauges();
-        Queue {
+        QueueGaugeValues {
             creates_in_flight: current.creates_in_flight - base.creates_in_flight,
             sealed_batches: current.sealed_batches - base.sealed_batches,
             unpersisted_bytes: current.unpersisted_bytes - base.unpersisted_bytes,
         }
     }
 
-    async fn wait_for_queue(base: Queue, expected: Queue) {
+    async fn wait_for_queue(base: QueueGaugeValues, expected: QueueGaugeValues) {
         wait_until(|| queue_since(base) == expected).await;
     }
 
@@ -8278,12 +8277,15 @@ mod tests {
         failing.fail_next_list.store(true, Ordering::Relaxed);
         open_io(failing, &manual()).await.unwrap_err();
         let abandoned = prometheus::gather();
-        // The names come from the declarations, so a metric left out of the
-        // registration at open fails here.
+        // The names are those the declarations register, so a metric left out
+        // of the registration at open fails here. Under nextest each test runs
+        // in its own process, so no other test registered them first.
         let declarations = include_str!("../metrics.rs");
-        let names: Vec<_> = declarations
-            .split('"')
-            .filter(|text| text.starts_with("greptime_logstore_object_store_wal_"))
+        let names: BTreeSet<_> = declarations
+            .split("!(")
+            .skip(1)
+            .filter_map(|call| call.trim_start().strip_prefix('"')?.split('"').next())
+            .filter(|name| name.starts_with("greptime_logstore_object_store_wal_"))
             .collect();
         assert_eq!(
             declarations
@@ -8379,7 +8381,7 @@ mod tests {
         let slots = MAX_IN_FLIGHT_CREATES as i64;
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: slots,
                 sealed_batches: slots + 1,
                 unpersisted_bytes: 0,
@@ -8431,7 +8433,7 @@ mod tests {
         let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: slots,
                 sealed_batches: slots + 2,
                 unpersisted_bytes: 0,
@@ -8448,7 +8450,7 @@ mod tests {
         releases.insert(object_seq, release);
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: slots,
                 sealed_batches: slots + 2,
                 unpersisted_bytes: 0,
@@ -8468,7 +8470,7 @@ mod tests {
         release.send(true).unwrap();
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: 1,
                 sealed_batches: slots + 2,
                 unpersisted_bytes: 0,
@@ -8482,7 +8484,7 @@ mod tests {
         }
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: 0,
                 sealed_batches: 0,
                 unpersisted_bytes: 0,
@@ -8506,7 +8508,7 @@ mod tests {
         store.append_batch(vec![first]).await.unwrap();
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: 0,
                 sealed_batches: 0,
                 unpersisted_bytes: first_bytes,
@@ -8535,7 +8537,7 @@ mod tests {
         timeout(WAIT, seal).await.unwrap().unwrap().unwrap();
         let sealed_bytes = store.io.get(1).await.unwrap().len() as i64;
         assert_eq!(
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: 1,
                 sealed_batches: 1,
                 unpersisted_bytes: sealed_bytes + second_bytes
@@ -8547,7 +8549,7 @@ mod tests {
         store.seal_open_batch().await.unwrap();
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: 0,
                 sealed_batches: 0,
                 unpersisted_bytes: 0,
@@ -8571,7 +8573,7 @@ mod tests {
         let other_backlog = unpersisted_bytes(&other).await;
         wait_for_queue(
             initial,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: 1,
                 sealed_batches: 1,
                 unpersisted_bytes: other_backlog,
@@ -8589,7 +8591,7 @@ mod tests {
         assert!(backlog > 0);
         wait_for_queue(
             base,
-            Queue {
+            QueueGaugeValues {
                 creates_in_flight: 2,
                 sealed_batches: 2,
                 unpersisted_bytes: backlog,
