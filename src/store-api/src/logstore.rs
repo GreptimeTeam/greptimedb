@@ -18,6 +18,7 @@ pub mod entry;
 pub mod provider;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
 
 use common_error::ext::ErrorExt;
@@ -25,6 +26,10 @@ use entry::Entry;
 use futures::Stream;
 
 pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>, E>> + Send + 'a>>;
+
+/// Completes with the outcome of a batch admitted by [`LogStore::submit_batch`].
+pub type AppendTicket<E> =
+    Pin<Box<dyn Future<Output = Result<AppendBatchResponse, E>> + Send + Sync>>;
 
 pub use crate::logstore::entry::Id as EntryId;
 use crate::logstore::provider::Provider;
@@ -68,6 +73,29 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// Appends a batch of entries and returns a response containing a map where the key is a region id
     /// while the value is the id of the last successfully written entry of the region.
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse, Self::Error>;
+
+    /// Admits a batch of entries and returns a ticket for the outcome of its
+    /// append, so that the caller can submit more batches before it awaits
+    /// the ticket.
+    ///
+    /// The batches of one caller are admitted in call order and their tickets
+    /// complete in admission order. A ticket completes with what
+    /// [`Self::append_batch`] would return for the batch. An error returned
+    /// here means the batch was not admitted.
+    ///
+    /// An implementation that returns a ticket before the append completes
+    /// must assign entry ids itself: the caller may submit its next batch
+    /// before the previous ticket completes, so ids the caller assigns could
+    /// repeat those of the previous batch.
+    ///
+    /// The default appends the batch and returns a completed ticket.
+    async fn submit_batch(
+        &self,
+        entries: Vec<Entry>,
+    ) -> Result<AppendTicket<Self::Error>, Self::Error> {
+        let response = self.append_batch(entries).await?;
+        Ok(Box::pin(std::future::ready(Ok(response))))
+    }
 
     /// Creates a new `EntryStream` to asynchronously generates `Entry` with ids
     /// starting from `id`.

@@ -37,7 +37,8 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::logstore::entry::{Entry, NaiveEntry};
 use store_api::logstore::provider::{ObjectStoreProvider, Provider};
 use store_api::logstore::{
-    AppendBatchResponse, EntryId, LogStore, ObjectStoreWalIoPermit, SendableEntryStream,
+    AppendBatchResponse, AppendTicket, EntryId, LogStore, ObjectStoreWalIoPermit,
+    SendableEntryStream,
 };
 use store_api::storage::RegionId;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -643,6 +644,49 @@ impl ObjectStoreLogStore {
         }
     }
 
+    /// Checks `entries` and sends them to the actor, which admits appends in
+    /// the order they are sent, and returns a ticket for the answer.
+    async fn send_append(&self, entries: Vec<Entry>) -> Result<AppendTicket<Error>> {
+        ensure!(
+            !self.stopped.load(Ordering::Acquire),
+            ObjectStoreWalStoppedSnafu
+        );
+        self.check_terminal()?;
+        if entries.is_empty() {
+            return Ok(Box::pin(std::future::ready(Ok(
+                AppendBatchResponse::default(),
+            ))));
+        }
+        for entry in &entries {
+            let region_id = self.region_of(entry.provider())?;
+            ensure!(
+                region_id == entry.region_id(),
+                MismatchedWalRegionSnafu {
+                    region_id: entry.region_id(),
+                    reason: format!("provider belongs to region {region_id}"),
+                }
+            );
+            ensure!(entry.is_complete(), IncompleteWalEntrySnafu { region_id });
+        }
+
+        let requested_at = Instant::now();
+        let (sender, receiver) = oneshot::channel();
+        self.append_tx
+            .send((
+                entries,
+                AppendResponse {
+                    sender,
+                    requested_at,
+                },
+            ))
+            .await
+            .ok()
+            .context(ObjectStoreWalStoppedSnafu)?;
+        Ok(Box::pin(async move {
+            receiver.await.ok().context(ObjectStoreWalStoppedSnafu)?
+        }))
+    }
+
     /// Releases the region: its watermark moves up to the release in memory
     /// and a release record of it goes into an object sealed at once, and the
     /// call returns once that object is durable and indexed, in both
@@ -990,40 +1034,20 @@ impl LogStore for ObjectStoreLogStore {
     }
 
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse> {
-        ensure!(
-            !self.stopped.load(Ordering::Acquire),
-            ObjectStoreWalStoppedSnafu
-        );
-        self.check_terminal()?;
-        if entries.is_empty() {
-            return Ok(AppendBatchResponse::default());
-        }
-        for entry in &entries {
-            let region_id = self.region_of(entry.provider())?;
-            ensure!(
-                region_id == entry.region_id(),
-                MismatchedWalRegionSnafu {
-                    region_id: entry.region_id(),
-                    reason: format!("provider belongs to region {region_id}"),
-                }
-            );
-            ensure!(entry.is_complete(), IncompleteWalEntrySnafu { region_id });
-        }
+        self.send_append(entries).await?.await
+    }
 
-        let requested_at = Instant::now();
-        let (response_tx, response_rx) = oneshot::channel();
-        self.append_tx
-            .send((entries, response_tx))
-            .await
-            .ok()
-            .context(ObjectStoreWalStoppedSnafu)?;
-        let response = response_rx.await.ok().context(ObjectStoreWalStoppedSnafu)?;
-        // Only an acknowledgement is timed; an append that failed never got one.
-        if self.ack_mode == AckMode::Durable && response.is_ok() {
-            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
-                .observe(requested_at.elapsed().as_secs_f64());
+    /// In the `durable` mode the ticket completes once the object holding the
+    /// entries is durable and indexed. In the `enqueued` mode the batch is
+    /// appended first and the ticket is complete.
+    async fn submit_batch(&self, entries: Vec<Entry>) -> Result<AppendTicket<Error>> {
+        match self.ack_mode {
+            AckMode::Durable => self.send_append(entries).await,
+            AckMode::Enqueued => {
+                let response = self.append_batch(entries).await?;
+                Ok(Box::pin(std::future::ready(Ok(response))))
+            }
         }
-        response
     }
 
     /// Reads the provider's region from `entry_id`, hiding obsolete entries.
@@ -1405,7 +1429,29 @@ impl LogStore for ObjectStoreLogStore {
     }
 }
 
-type AppendResponse = oneshot::Sender<Result<AppendBatchResponse>>;
+/// Answers an append and keeps when it was requested, which times its
+/// acknowledgement.
+struct AppendResponse {
+    sender: oneshot::Sender<Result<AppendBatchResponse>>,
+    requested_at: Instant,
+}
+
+impl AppendResponse {
+    fn send(
+        self,
+        result: Result<AppendBatchResponse>,
+    ) -> std::result::Result<(), Result<AppendBatchResponse>> {
+        self.sender.send(result)
+    }
+
+    /// Acknowledges a `durable` append, whose entries are durable and
+    /// indexed, and times the acknowledgement.
+    fn acknowledge(self, response: AppendBatchResponse) {
+        METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
+            .observe(self.requested_at.elapsed().as_secs_f64());
+        let _ = self.sender.send(Ok(response));
+    }
+}
 
 type QueuedAppend = (Vec<Entry>, AppendResponse);
 
@@ -2443,9 +2489,9 @@ impl Actor {
             self.collect();
         }
         for waiter in batch.waiters {
-            let _ = waiter.response.send(Ok(AppendBatchResponse {
+            waiter.response.acknowledge(AppendBatchResponse {
                 last_entry_ids: waiter.last_entry_ids,
-            }));
+            });
         }
         for waiter in batch.release_waiters {
             let _ = waiter.send(Ok(()));
@@ -7852,6 +7898,210 @@ mod tests {
 
         store.begin_stop();
         assert_stopped(&append(&store, region_id, "a3").await.unwrap_err());
+        store.stop().await.unwrap();
+    }
+
+    async fn submit(
+        store: &ObjectStoreLogStore,
+        region_id: RegionId,
+        data: &str,
+    ) -> AppendTicket<Error> {
+        match store
+            .submit_batch(vec![entry(store, region_id, data)])
+            .await
+        {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+    }
+
+    /// Submits a batch and seals it as an object of its own, whose create
+    /// `hold_creates` parks as the `parked`th.
+    async fn submit_and_seal(
+        store: &ObjectStoreLogStore,
+        region_id: RegionId,
+        data: &str,
+        parked: usize,
+    ) -> AppendTicket<Error> {
+        let ticket = submit(store, region_id, data).await;
+        store.wait_for_admitted_appends(parked).await.unwrap();
+        assert!(inspect_actor(store, |actor| actor.flush_open_batch()).await);
+        timeout(WAIT, store.wait_for_parked_creates(parked))
+            .await
+            .unwrap()
+            .unwrap();
+        ticket
+    }
+
+    fn is_pending(ticket: &mut AppendTicket<Error>) -> bool {
+        ticket.now_or_never().is_none()
+    }
+
+    #[tokio::test]
+    async fn test_store_submitted_batches_complete_in_admission_order() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &manual()).await;
+        let region_id = region(1);
+        store.hold_creates();
+        let mut first = submit(&store, region_id, "a1").await;
+        let mut second = submit(&store, region_id, "a2").await;
+        store.wait_for_admitted_appends(2).await.unwrap();
+        assert!(inspect_actor(&store, |actor| actor.flush_open_batch()).await);
+        timeout(WAIT, store.wait_for_parked_creates(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(is_pending(&mut first));
+        assert!(is_pending(&mut second));
+
+        store.release_creates();
+        let second = timeout(WAIT, second).await.unwrap().unwrap();
+        // The earlier ticket completed no later than the later one.
+        let first = first.now_or_never().unwrap().unwrap();
+        assert_eq!(HashMap::from([(region_id, id(1, 1))]), first.last_entry_ids);
+        assert_eq!(
+            HashMap::from([(region_id, id(1, 2))]),
+            second.last_entry_ids
+        );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_submitted_batches_complete_in_order_across_objects() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &manual()).await;
+        let region_id = region(1);
+        store.hold_creates();
+        let mut first = submit_and_seal(&store, region_id, "a1", 1).await;
+        let mut second = submit_and_seal(&store, region_id, "a2", 2).await;
+        assert!(is_pending(&mut first));
+        assert!(is_pending(&mut second));
+
+        store.release_creates();
+        let second = timeout(WAIT, second).await.unwrap().unwrap();
+        let first = first.now_or_never().unwrap().unwrap();
+        assert_eq!(HashMap::from([(region_id, id(1, 1))]), first.last_entry_ids);
+        assert_eq!(
+            HashMap::from([(region_id, id(2, 1))]),
+            second.last_entry_ids
+        );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_failed_create_fails_every_submitted_batch() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &manual()).await;
+        let region_id = region(1);
+        store.hold_creates();
+        let first = submit_and_seal(&store, region_id, "a1", 1).await;
+        let second = submit_and_seal(&store, region_id, "a2", 2).await;
+
+        store.fail_creates();
+        store.release_creates();
+        for ticket in [first, second] {
+            let error = timeout(WAIT, ticket).await.unwrap().unwrap_err();
+            assert!(
+                matches!(unwrap_shared(&error), Error::WalObjectStore { .. }),
+                "unexpected error: {error:?}"
+            );
+        }
+
+        // A later batch succeeds above the ids of the failed ones.
+        store.allow_creates();
+        let third = submit(&store, region_id, "a3").await;
+        store.wait_for_admitted_appends(3).await.unwrap();
+        store.seal_open_batch().await.unwrap();
+        let third = timeout(WAIT, third).await.unwrap().unwrap();
+        assert!(third.last_entry_ids[&region_id] > id(2, 1));
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_submit_refuses_on_stop_and_waits_for_a_full_channel() {
+        let _serialized = SERIALIZED.lock().await;
+        let region_id = region(1);
+
+        // A store with a terminal error refuses the batch when it is
+        // submitted, not in the ticket.
+        let store = open(memory_store(), &eager()).await;
+        let entries = vec![entry(&store, region_id, "t1")];
+        set_terminal(
+            &store.terminal_error,
+            CorruptedWalObjectSnafu { reason: "test" }.build(),
+        );
+        let error = store.submit_batch(entries).await.err().unwrap();
+        assert!(
+            matches!(unwrap_shared(&error), Error::CorruptedWalObject { .. }),
+            "unexpected error: {error:?}"
+        );
+        store.stop().await.unwrap();
+
+        // The sealed batches are full: the next append is held back, the
+        // actor stops reading the channel, and the channel fills up.
+        let store = open(memory_store(), &eager()).await;
+        store.hold_creates();
+        let mut tickets = Vec::new();
+        for index in 1..MAX_SEALED_BATCHES {
+            tickets.push(submit(&store, region_id, &format!("a{index}")).await);
+            store.wait_for_admitted_appends(index).await.unwrap();
+        }
+        tickets.push(submit(&store, region_id, "held").await);
+        timeout(WAIT, async {
+            while !inspect_actor(&store, |actor| actor.stalled.is_some()).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for index in 0..APPEND_BUFFER {
+            tickets.push(submit(&store, region_id, &format!("q{index}")).await);
+        }
+        assert_eq!(0, store.append_tx.capacity());
+        // The next submit waits for room instead of failing.
+        let mut blocked = store.submit_batch(vec![entry(&store, region_id, "blocked")]);
+        assert!((&mut blocked).now_or_never().is_none());
+
+        store.release_creates();
+        match timeout(WAIT, blocked).await.unwrap() {
+            Ok(ticket) => tickets.push(ticket),
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+        for (index, ticket) in tickets.into_iter().enumerate() {
+            let response = timeout(WAIT, ticket).await.unwrap().unwrap();
+            assert_eq!(
+                HashMap::from([(region_id, id(index as u64 + 1, 1))]),
+                response.last_entry_ids
+            );
+        }
+
+        // A stopped store refuses the batch when it is submitted.
+        store.begin_stop();
+        let error = store
+            .submit_batch(vec![entry(&store, region_id, "late")])
+            .await
+            .err()
+            .unwrap();
+        assert_stopped(&error);
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_enqueued_submit_returns_a_completed_ticket() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &enqueued(manual())).await;
+        let region_id = region(1);
+        let ticket = submit(&store, region_id, "a1").await;
+        let submitted = ticket.now_or_never().unwrap().unwrap();
+        assert_eq!(
+            HashMap::from([(region_id, id(1, 1))]),
+            submitted.last_entry_ids
+        );
+        let appended = append(&store, region_id, "a2").await.unwrap();
+        assert_eq!(
+            HashMap::from([(region_id, id(1, 2))]),
+            appended.last_entry_ids
+        );
         store.stop().await.unwrap();
     }
 
