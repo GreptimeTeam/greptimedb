@@ -156,28 +156,35 @@ pub struct SketchCoverage {
     pub null_rows: Option<u64>,
 }
 
-/// One column/query result. Partial coverage remains explicit even when a value exists.
+/// Column identity and coverage shared by operations on the same physical sketch.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ColumnSketchResult {
+pub struct SketchResultGroup {
     pub column_name: String,
     pub column_id: ColumnId,
-    pub query: SketchQuery,
     /// Nonempty buckets wholly inside the requested range; `missing_files` may be nonzero.
     /// On incomplete coverage these diagnostics need not include later files.
     pub buckets: Vec<SketchBucket>,
     /// Unusable files intersecting the requested range; absence is not treated as zero rows.
     pub gaps: Vec<SketchGap>,
-    /// Absent when no usable estimate exists.
-    pub value: Option<SketchValue>,
     /// Absent coverage does not imply the window is covered.
     pub coverage: Option<SketchCoverage>,
+}
+
+/// Estimate for one requested operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSketchResult {
+    /// Index into [`SketchResponse::groups`].
+    pub group_index: u32,
+    pub query: SketchQuery,
+    /// Absent when no usable estimate exists.
+    pub value: Option<SketchValue>,
 }
 
 /// SST-only response. Memtables and logical deduplication are not included.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SketchResponse {
-    /// One result per requested column and operation, in column order then query order.
-    /// Repeated columns or operations are not coalesced in the response.
+    pub groups: Vec<SketchResultGroup>,
+    /// One result per requested item, in the original order, including duplicates.
     pub results: Vec<ColumnSketchResult>,
     /// Present when sampling was requested; estimates and represented rows remain unscaled.
     pub sampling_info: Option<SketchSamplingInfo>,
@@ -358,64 +365,73 @@ fn check_ranks(below: f64, at_or_below: Option<f64>) -> Result<(), BoxedError> {
     Ok(())
 }
 
+impl TryFrom<SketchResultGroup> for pb::SketchResultGroup {
+    type Error = BoxedError;
+
+    fn try_from(group: SketchResultGroup) -> Result<Self, Self::Error> {
+        let buckets = group
+            .buckets
+            .into_iter()
+            .map(|bucket| {
+                Ok(pb::SketchBucket {
+                    time_range: Some(bucket.time_range.try_into()?),
+                    covered_files: bucket.covered_files,
+                    missing_files: bucket.missing_files,
+                    represented_rows: bucket.represented_rows,
+                })
+            })
+            .collect::<Result<_, BoxedError>>()?;
+        let gaps = group
+            .gaps
+            .into_iter()
+            .map(|gap| pb::SketchGap {
+                source_region_id: gap.source_region_id.as_u64(),
+                file_id: gap.file_id.as_bytes().to_vec(),
+                index_version: gap.index_version,
+                reason: match gap.reason {
+                    SketchGapReason::NotConfigured => pb::SketchGapReason::NotConfigured as i32,
+                    SketchGapReason::MissingIndex => pb::SketchGapReason::MissingIndex as i32,
+                    SketchGapReason::LegacyFormat => pb::SketchGapReason::LegacyFormat as i32,
+                    SketchGapReason::ScopeMismatch => pb::SketchGapReason::ScopeMismatch as i32,
+                    SketchGapReason::Incompatible => pb::SketchGapReason::Incompatible as i32,
+                },
+            })
+            .collect();
+        Ok(Self {
+            column_name: group.column_name,
+            column_id: group.column_id,
+            buckets,
+            gaps,
+            coverage: group.coverage.map(Into::into),
+        })
+    }
+}
+
 impl TryFrom<SketchResponse> for pb::SketchResponse {
     type Error = BoxedError;
 
     fn try_from(response: SketchResponse) -> Result<Self, Self::Error> {
+        let groups = response
+            .groups
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>, _>>()?;
         let results = response
             .results
             .into_iter()
             .map(|result| {
-                let buckets = result
-                    .buckets
-                    .into_iter()
-                    .map(|bucket| {
-                        Ok(pb::SketchBucket {
-                            time_range: Some(bucket.time_range.try_into()?),
-                            covered_files: bucket.covered_files,
-                            missing_files: bucket.missing_files,
-                            represented_rows: bucket.represented_rows,
-                        })
-                    })
-                    .collect::<Result<_, BoxedError>>()?;
-                let gaps = result
-                    .gaps
-                    .into_iter()
-                    .map(|gap| pb::SketchGap {
-                        source_region_id: gap.source_region_id.as_u64(),
-                        file_id: gap.file_id.as_bytes().to_vec(),
-                        index_version: gap.index_version,
-                        reason: match gap.reason {
-                            SketchGapReason::NotConfigured => {
-                                pb::SketchGapReason::NotConfigured as i32
-                            }
-                            SketchGapReason::MissingIndex => {
-                                pb::SketchGapReason::MissingIndex as i32
-                            }
-                            SketchGapReason::LegacyFormat => {
-                                pb::SketchGapReason::LegacyFormat as i32
-                            }
-                            SketchGapReason::ScopeMismatch => {
-                                pb::SketchGapReason::ScopeMismatch as i32
-                            }
-                            SketchGapReason::Incompatible => {
-                                pb::SketchGapReason::Incompatible as i32
-                            }
-                        },
-                    })
-                    .collect();
+                if result.group_index as usize >= groups.len() {
+                    return Err(invalid("sketch result group index out of bounds"));
+                }
                 Ok(pb::ColumnSketchResult {
-                    column_name: result.column_name,
-                    column_id: result.column_id,
+                    group_index: result.group_index,
                     query: Some(result.query.try_into()?),
-                    buckets,
-                    gaps,
                     value: result.value.map(TryInto::try_into).transpose()?,
-                    coverage: result.coverage.map(Into::into),
                 })
             })
-            .collect::<Result<_, BoxedError>>()?;
+            .collect::<Result<Vec<_>, BoxedError>>()?;
         Ok(Self {
+            groups,
             results,
             sampling_info: response
                 .sampling_info
@@ -430,65 +446,83 @@ impl TryFrom<SketchResponse> for pb::SketchResponse {
     }
 }
 
+impl TryFrom<pb::SketchResultGroup> for SketchResultGroup {
+    type Error = BoxedError;
+
+    fn try_from(group: pb::SketchResultGroup) -> Result<Self, Self::Error> {
+        let buckets = group
+            .buckets
+            .into_iter()
+            .map(|bucket| {
+                Ok(SketchBucket {
+                    time_range: bucket
+                        .time_range
+                        .ok_or_else(|| invalid("missing bucket range"))?
+                        .try_into()?,
+                    covered_files: bucket.covered_files,
+                    missing_files: bucket.missing_files,
+                    represented_rows: bucket.represented_rows,
+                })
+            })
+            .collect::<Result<_, BoxedError>>()?;
+        let gaps = group
+            .gaps
+            .into_iter()
+            .map(|gap| {
+                let reason = match pb::SketchGapReason::try_from(gap.reason)
+                    .map_err(|_| invalid("unknown gap reason"))?
+                {
+                    pb::SketchGapReason::NotConfigured => SketchGapReason::NotConfigured,
+                    pb::SketchGapReason::MissingIndex => SketchGapReason::MissingIndex,
+                    pb::SketchGapReason::LegacyFormat => SketchGapReason::LegacyFormat,
+                    pb::SketchGapReason::ScopeMismatch => SketchGapReason::ScopeMismatch,
+                    pb::SketchGapReason::Incompatible => SketchGapReason::Incompatible,
+                };
+                Ok(SketchGap {
+                    source_region_id: RegionId::from_u64(gap.source_region_id),
+                    file_id: FileId::from_bytes(
+                        gap.file_id
+                            .try_into()
+                            .map_err(|_| invalid("file UUID must be 16 bytes"))?,
+                    ),
+                    index_version: gap.index_version,
+                    reason,
+                })
+            })
+            .collect::<Result<_, BoxedError>>()?;
+        Ok(Self {
+            column_name: group.column_name,
+            column_id: group.column_id,
+            buckets,
+            gaps,
+            coverage: group.coverage.map(TryInto::try_into).transpose()?,
+        })
+    }
+}
+
 impl TryFrom<pb::SketchResponse> for SketchResponse {
     type Error = BoxedError;
 
     fn try_from(response: pb::SketchResponse) -> Result<Self, Self::Error> {
+        let groups = response
+            .groups
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>, _>>()?;
         let results = response
             .results
             .into_iter()
             .map(|result| {
-                let buckets = result
-                    .buckets
-                    .into_iter()
-                    .map(|bucket| {
-                        Ok(SketchBucket {
-                            time_range: bucket
-                                .time_range
-                                .ok_or_else(|| invalid("missing bucket range"))?
-                                .try_into()?,
-                            covered_files: bucket.covered_files,
-                            missing_files: bucket.missing_files,
-                            represented_rows: bucket.represented_rows,
-                        })
-                    })
-                    .collect::<Result<_, BoxedError>>()?;
-                let gaps = result
-                    .gaps
-                    .into_iter()
-                    .map(|gap| {
-                        let reason = match pb::SketchGapReason::try_from(gap.reason)
-                            .map_err(|_| invalid("unknown gap reason"))?
-                        {
-                            pb::SketchGapReason::NotConfigured => SketchGapReason::NotConfigured,
-                            pb::SketchGapReason::MissingIndex => SketchGapReason::MissingIndex,
-                            pb::SketchGapReason::LegacyFormat => SketchGapReason::LegacyFormat,
-                            pb::SketchGapReason::ScopeMismatch => SketchGapReason::ScopeMismatch,
-                            pb::SketchGapReason::Incompatible => SketchGapReason::Incompatible,
-                        };
-                        Ok(SketchGap {
-                            source_region_id: RegionId::from_u64(gap.source_region_id),
-                            file_id: FileId::from_bytes(
-                                gap.file_id
-                                    .try_into()
-                                    .map_err(|_| invalid("file UUID must be 16 bytes"))?,
-                            ),
-                            index_version: gap.index_version,
-                            reason,
-                        })
-                    })
-                    .collect::<Result<_, BoxedError>>()?;
+                if result.group_index as usize >= groups.len() {
+                    return Err(invalid("sketch result group index out of bounds"));
+                }
                 Ok(ColumnSketchResult {
-                    column_name: result.column_name,
-                    column_id: result.column_id,
+                    group_index: result.group_index,
                     query: result
                         .query
                         .ok_or_else(|| invalid("missing result query"))?
                         .try_into()?,
-                    buckets,
-                    gaps,
                     value: result.value.map(TryInto::try_into).transpose()?,
-                    coverage: result.coverage.map(TryInto::try_into).transpose()?,
                 })
             })
             .collect::<Result<_, BoxedError>>()?;
@@ -512,6 +546,7 @@ impl TryFrom<pb::SketchResponse> for SketchResponse {
             })
             .transpose()?;
         Ok(Self {
+            groups,
             results,
             sampling_info,
         })
@@ -583,13 +618,9 @@ mod tests {
                 rows_squared_sum: 512.0,
                 max_file_rows: 1,
             }),
-            results: vec![ColumnSketchResult {
+            groups: vec![SketchResultGroup {
                 column_name: "__table_id".to_string(),
                 column_id: 3,
-                query: SketchQuery::Rank {
-                    value: Value::UInt32(42),
-                    population: RankPopulation::AllRowsNullsFirst,
-                },
                 buckets: vec![SketchBucket {
                     time_range: SketchTimeRange {
                         start: Timestamp::new_nanosecond(1001),
@@ -605,10 +636,6 @@ mod tests {
                     index_version: None,
                     reason: SketchGapReason::MissingIndex,
                 }],
-                value: Some(SketchValue::Rank {
-                    fraction: 0.5,
-                    fraction_le: Some(0.9),
-                }),
                 coverage: Some(SketchCoverage {
                     status: SketchStatus::IncompleteCoverage,
                     candidate_files: 1000,
@@ -616,6 +643,17 @@ mod tests {
                     covered_files: 511,
                     represented_rows: 102400,
                     null_rows: Some(0),
+                }),
+            }],
+            results: vec![ColumnSketchResult {
+                group_index: 0,
+                query: SketchQuery::Rank {
+                    value: Value::UInt32(42),
+                    population: RankPopulation::AllRowsNullsFirst,
+                },
+                value: Some(SketchValue::Rank {
+                    fraction: 0.5,
+                    fraction_le: Some(0.9),
                 }),
             }],
         }
@@ -631,19 +669,23 @@ mod tests {
             SketchGapReason::Incompatible,
         ] {
             let mut expected = response();
-            expected.results[0].gaps[0].reason = reason;
+            expected.groups[0].gaps[0].reason = reason;
             let wire = pb::SketchResponse::try_from(expected.clone()).unwrap();
-            assert_eq!(wire.results[0].gaps[0].file_id, vec![17; 16]);
+            assert_eq!(wire.groups[0].gaps[0].file_id, vec![17; 16]);
             assert_eq!(SketchResponse::try_from(wire).unwrap(), expected);
         }
         let mut expected = response();
-        let mut unavailable_result = expected.results[0].clone();
-        unavailable_result.column_name = "other".to_string();
-        unavailable_result.column_id = 4;
-        unavailable_result.query = SketchQuery::DistinctCount;
-        unavailable_result.value = None;
-        unavailable_result.coverage = None;
-        expected.results.push(unavailable_result);
+        let mut unavailable_group = expected.groups[0].clone();
+        unavailable_group.column_name = "other".to_string();
+        unavailable_group.column_id = 4;
+        unavailable_group.coverage = None;
+        expected.groups.push(unavailable_group);
+        expected.results.push(ColumnSketchResult {
+            group_index: 1,
+            query: SketchQuery::DistinctCount,
+            value: None,
+        });
+        expected.results.push(expected.results[0].clone());
         let wire = pb::SketchResponse::try_from(expected.clone()).unwrap();
         assert_eq!(SketchResponse::try_from(wire).unwrap(), expected);
     }
@@ -653,35 +695,41 @@ mod tests {
         let valid = pb::SketchResponse::try_from(response()).unwrap();
         for length in [0, 15, 17] {
             let mut invalid = valid.clone();
-            invalid.results[0].gaps[0].file_id = vec![17; length];
+            invalid.groups[0].gaps[0].file_id = vec![17; length];
             assert!(SketchResponse::try_from(invalid).is_err());
         }
         let mut invalid_reason = valid.clone();
-        invalid_reason.results[0].gaps[0].reason = 999;
+        invalid_reason.groups[0].gaps[0].reason = 999;
         assert!(SketchResponse::try_from(invalid_reason).is_err());
         let mut invalid_status = valid.clone();
-        invalid_status.results[0].coverage.as_mut().unwrap().status = 999;
+        invalid_status.groups[0].coverage.as_mut().unwrap().status = 999;
         assert!(SketchResponse::try_from(invalid_status).is_err());
         let mut missing_query = valid.clone();
         missing_query.results[0].query = None;
         assert!(SketchResponse::try_from(missing_query).is_err());
+        let mut bad_index = valid.clone();
+        bad_index.results[0].group_index = 1;
+        assert!(SketchResponse::try_from(bad_index).is_err());
+        let mut missing_group = valid.clone();
+        missing_group.groups.clear();
+        assert!(SketchResponse::try_from(missing_group).is_err());
         let mut missing_range = valid;
-        missing_range.results[0].buckets[0].time_range = None;
+        missing_range.groups[0].buckets[0].time_range = None;
         assert!(SketchResponse::try_from(missing_range).is_err());
     }
 
     #[test]
     fn omitted_status_and_gap_reason_decode_conservatively() {
         let mut wire = pb::SketchResponse::try_from(response()).unwrap();
-        wire.results[0].coverage = Some(pb::SketchCoverage::default());
-        wire.results[0].gaps[0].reason = 0;
-        let result = SketchResponse::try_from(wire)
+        wire.groups[0].coverage = Some(pb::SketchCoverage::default());
+        wire.groups[0].gaps[0].reason = 0;
+        let group = SketchResponse::try_from(wire)
             .unwrap()
-            .results
+            .groups
             .pop()
             .unwrap();
-        assert_eq!(result.coverage.unwrap().status, SketchStatus::Unavailable);
-        assert_eq!(result.gaps[0].reason, SketchGapReason::MissingIndex);
+        assert_eq!(group.coverage.unwrap().status, SketchStatus::Unavailable);
+        assert_eq!(group.gaps[0].reason, SketchGapReason::MissingIndex);
     }
 
     #[test]

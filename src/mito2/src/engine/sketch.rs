@@ -51,7 +51,7 @@ mod tests {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use common_time::Timestamp;
-    use store_api::sketch::{SketchQuery, SketchTimeRange};
+    use store_api::sketch::{ColumnSketchQuery, SketchQuery, SketchTimeRange};
 
     use super::*;
     use crate::test_util::TestEnv;
@@ -66,8 +66,10 @@ mod tests {
                 start: Timestamp::new_microsecond(1001),
                 end: Timestamp::new_microsecond(1000),
             },
-            columns: vec!["value".into()],
-            queries: vec![SketchQuery::DistinctCount],
+            items: vec![ColumnSketchQuery {
+                column: "value".into(),
+                op: SketchQuery::DistinctCount,
+            }],
         };
         let region_id = RegionId::new(1, 1);
         assert_eq!(
