@@ -400,10 +400,9 @@ impl Iterator for BulkPartBatchIter {
             match batch.and_then(|batch| self.process_batch(batch)) {
                 Ok(Some(result)) => return Some(Ok(result)),
                 Ok(None) => continue, // This batch was filtered out, try next
-                Err(e) => {
-                    self.report_mem_scan_metrics();
-                    return Some(Err(e));
-                }
+                // Metrics are reported on exhaustion or drop, so batches read after an
+                // error are still counted.
+                Err(e) => return Some(Err(e)),
             }
         }
 

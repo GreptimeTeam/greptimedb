@@ -175,6 +175,28 @@ fn bulk_part_skips_blocks_rejected_by_primary_key() {
 }
 
 #[test]
+fn bulk_blocks_seek_moves_past_a_filter_error() {
+    let metadata = metadata();
+    let mut keys = vec![new_sparse_primary_key(&["a", "x"], &metadata, 1, 1); 40];
+    keys.extend(vec![
+        new_sparse_primary_key(&["b", "x"], &metadata, 1, 2);
+        100
+    ]);
+    let times = (0..40).chain(0..100).collect::<Vec<i64>>();
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let mut blocks = writer.finish_memory().unwrap().blocks(batch.schema());
+
+    blocks
+        .seek(&mut |_, _| Err(crate::series_index::columnar::invalid("filter error")))
+        .unwrap_err();
+    assert!(blocks.seek(&mut |_, _| Ok(true)).unwrap());
+    assert_eq!(100, blocks.decode().unwrap().num_rows());
+    assert!(!blocks.seek(&mut |_, _| Ok(true)).unwrap());
+}
+
+#[test]
 fn memory_block_keeps_one_large_primary_key() {
     use datatypes::arrow::array::{DictionaryArray, UInt32Array};
     use datatypes::arrow::compute::take_record_batch;

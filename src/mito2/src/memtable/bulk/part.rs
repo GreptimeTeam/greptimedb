@@ -66,7 +66,7 @@ use crate::error::{
     NewRecordBatchSnafu, Result,
 };
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
-use crate::memtable::bulk::part_reader::ParquetBulkPartIter;
+use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter, ParquetBulkPartIter};
 use crate::memtable::time_series::{ValueBuilder, Values};
 use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
 use crate::region::options::MergeMode;
@@ -1506,8 +1506,8 @@ impl EncodedBulkPart {
         let parquet_part = match &self.payload {
             EncodedBulkPayload::Parquet(part) => part,
             EncodedBulkPayload::Narthex(part) => {
-                let iter = super::part_reader::BulkPartBatchIter::with_source(
-                    super::part_reader::BatchSource::Narthex(part.blocks(self.schema.clone())),
+                let iter = BulkPartBatchIter::with_source(
+                    BatchSource::Narthex(part.blocks(self.schema.clone())),
                     context,
                     sequence,
                     self.metadata.num_series as usize,
