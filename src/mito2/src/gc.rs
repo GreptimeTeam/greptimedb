@@ -689,7 +689,10 @@ impl LocalGcWorker {
 
         // Nothing else reclaims the manifest and the drop marker of a dropped region. Remove the
         // directory before notifying extensions, which may check whether it is gone. A
-        // referenced SST keeps it until the pass after the reference goes away.
+        // referenced SST keeps it until the pass after the reference goes away. The recursive
+        // delete may also take a Parquet file written after its check. Only the retired region
+        // publishes Parquet files here, and it publishes none once it enters staging, so such a
+        // file is referenced by no region.
         let mut dropped_dir_pending = false;
         if region.is_none() {
             let region_dir = self.access_layer.build_region_dir(region_id);
@@ -783,12 +786,13 @@ impl LocalGcWorker {
             let listed = if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
                 narthex_object_dir(region_dir, file_id, entry.path()).is_some()
             } else {
-                // The full listing collects Parquet files only from the region root.
+                // The full listing collects Parquet files only from the region root, and GC
+                // deletes them by the canonical name of the parsed ID.
                 location::parent_dir(entry.path().trim_start_matches('/'))
                     == Some(region_dir.trim_start_matches('/'))
                     && matches!(
                         location::parse_sst_object_path(entry.name()),
-                        Ok((_, SstObjectType::Parquet))
+                        Ok((file_id, SstObjectType::Parquet)) if entry.name() == format!("{file_id}.parquet")
                     )
             };
             if listed {

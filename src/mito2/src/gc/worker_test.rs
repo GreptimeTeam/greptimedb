@@ -1857,6 +1857,57 @@ async fn test_gc_retries_dropped_region_with_sst_written_after_listing() {
 }
 
 #[tokio::test]
+async fn test_gc_does_not_retry_dropped_region_with_non_canonical_sst_name() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1024, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let layer = engine.get_region(region_id).unwrap().access_layer.clone();
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    // `FileId` parses the simple UUID form, but GC deletes the hyphenated name.
+    let sst = format!("{}.parquet", FileId::random().to_string().replace('-', ""));
+    store
+        .write(
+            &object_store::util::join_path(&region_dir, &sst),
+            Bytes::from_static(b"sst"),
+        )
+        .await
+        .unwrap();
+
+    let worker = LocalGcWorker::try_new(
+        layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, None)]),
+        engine.mito_config().gc.clone(),
+        FileRefsManifest::default(),
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let report = worker.run().await.unwrap();
+    assert!(!report.need_retry_regions.contains(&region_id));
+    assert!(store.exists(&region_dir).await.unwrap());
+}
+
+#[tokio::test]
 async fn test_partial_drop_after_gc_removes_dropped_region_dir() {
     use store_api::region_request::RegionDropRequest;
 
