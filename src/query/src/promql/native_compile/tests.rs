@@ -5122,3 +5122,69 @@ fn zero_grid_nested_subquery_of_an_empty_window_names_no_point() {
         "`{query}` reported {error}"
     );
 }
+
+/// [`try_execute_compiled_at`] with source chunks pushed into the tree's only input.
+fn try_run_compiled_with(
+    query: &str,
+    at: u64,
+    chunks: Vec<RawSeriesChunk>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
+    let at = Duration::from_secs(at);
+    let stmt = eval_stmt_between(query, at, at);
+    let tree = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )?
+    .tree;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut execution = NativeExecutor::new(NativeExecutionState::try_new(&tree, pool, None)?);
+    for chunk in chunks {
+        execution.push_raw(InputId::new(0), chunk)?;
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = execution.next_chunk()? {
+        out.push(chunk);
+    }
+    out.extend(execution.finish()?);
+    Ok(out)
+}
+
+/// A selector in a subquery whose grid names no evaluation point reads a typed empty input, so the
+/// statement answers nothing. That holds for the shape the planner builds -- no chunk at all -- and
+/// for a source that does hand the selection one closed chunk to buffer: a grid of no points
+/// selects no instant either way, and nothing is invented at the point the series closes.
+#[test]
+fn zero_grid_empty_selector_window_answers_nothing_with_or_without_a_chunk() {
+    let schema = raw_schema();
+    let chunks = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[("job", "api")]),
+            &[10_000],
+            &[3.0],
+        )]
+    };
+    for query in [
+        "sum_over_time(a[1m:5m] offset 20s)",
+        "min_over_time(a[1m:5m] offset 20s)",
+    ] {
+        // The planner's own shape: `reads_nothing` inputs are empty relations and deliver nothing.
+        let no_chunk = try_run_compiled_with(query, 720, Vec::new())
+            .unwrap_or_else(|error| panic!("`{query}` failed without a chunk: {error}"));
+        assert!(
+            answered(&no_chunk).is_empty(),
+            "`{query}` answered {no_chunk:?} without a chunk"
+        );
+        // A source that does deliver one closed chunk to the same, still empty, window.
+        let with_chunk = try_run_compiled_with(query, 720, chunks()).unwrap_or_else(|error| {
+            panic!("`{query}` failed when a source closed a chunk: {error}")
+        });
+        assert!(
+            answered(&with_chunk).is_empty(),
+            "`{query}` answered {with_chunk:?} closed by a source chunk"
+        );
+    }
+}

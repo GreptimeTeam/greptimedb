@@ -15020,3 +15020,36 @@ fn a_held_chunk_is_released_as_the_broadcast_hands_it_on() {
     drop(execution);
     assert_eq!(pool.reserved(), 0);
 }
+
+/// An instant selection over a grid of no points selects no instant: the series still closes, once,
+/// with a chunk that holds no row, and the absent last point never becomes a selection range. The
+/// same series on a one-point grid selects its sample as before.
+#[test]
+fn an_instant_selection_over_a_grid_of_no_points_closes_without_a_row() {
+    let empty = grid(600_000, 300_000, 0);
+    let schema = raw_schema();
+    let tree = NativeTree::try_new(instant(input(), 300_000, 0, Arc::clone(&empty))).unwrap();
+    let mut execution = executor(&tree, pool());
+    execution
+        .push_raw(InputId::new(0), raw_chunk(&schema, &[10_000], &[3.0], true))
+        .unwrap();
+    let out = run(&mut execution);
+    assert_eq!(out.len(), 1, "the series has to close exactly once");
+    assert!(out[0].is_last, "the closing chunk lost its finality");
+    assert_eq!(
+        out[0].series.time.len(),
+        0,
+        "a grid of no points published a row"
+    );
+    assert_eq!(decided(&out), Vec::new());
+
+    // The control: the same sample on a one-point grid of the same step is still selected.
+    let one = grid(300_000, 300_000, 1);
+    let tree = NativeTree::try_new(instant(input(), 300_000, 0, Arc::clone(&one))).unwrap();
+    let mut execution = executor(&tree, pool());
+    execution
+        .push_raw(InputId::new(0), raw_chunk(&schema, &[10_000], &[3.0], true))
+        .unwrap();
+    let out = run(&mut execution);
+    assert_eq!(decided(&out), vec![(0, Some(3.0))]);
+}
