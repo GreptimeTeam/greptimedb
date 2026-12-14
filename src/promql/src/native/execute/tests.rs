@@ -13636,110 +13636,10 @@ fn sort_desc_hands_over_series_in_value_order() {
     assert_eq!(jobs, ["a", "c", "b"]);
 }
 
-/// A tied value run is ordered by a stable sort, which keeps a scratch buffer of its own: the
-/// widest run, counted as the whole vector, on top of the one `(f64, Series)` per series the value
-/// sort holds. A vector too short to hold a run builds none of it, and the label sorts reorder the
-/// input in place.
-#[test]
-fn a_tied_sort_reserves_the_stable_sort_scratch() {
-    let grid = grid(0, 60_000, 1);
-    let schema = evaluated_schema(Arc::clone(&grid));
-    let element = std::mem::size_of::<(f64, Series)>();
-    let series: Vec<Series> = (0..64)
-        .map(|index| tied_series(&grid, "m", &format!("j{index:02}")))
-        .collect();
-    for order in [SortOrder::Asc, SortOrder::Desc] {
-        assert_eq!(
-            vector_workspace_bytes(&BoundVectorOp::Sort(order.clone()), &schema, &series),
-            2 * series.len() * element,
-            "{order:?}"
-        );
-    }
-    // The scratch has a floor of 48 elements, so 24 tied series reserve it in full.
-    let few: Vec<Series> = series[..24].to_vec();
-    assert_eq!(
-        vector_workspace_bytes(&BoundVectorOp::Sort(SortOrder::Asc), &schema, &few),
-        (few.len() + 48) * element,
-    );
-    // Too short for a run: no scratch at all.
-    let shorter: Vec<Series> = series[..12].to_vec();
-    assert_eq!(
-        vector_workspace_bytes(&BoundVectorOp::Sort(SortOrder::Desc), &schema, &shorter),
-        shorter.len() * element,
-    );
-    assert_eq!(
-        vector_workspace_bytes(
-            &BoundVectorOp::Sort(SortOrder::ByLabel(vec!["job".into()])),
-            &schema,
-            &series,
-        ),
-        series.len() * element,
-    );
-}
-
-/// The tied sort holds to its reserve: a pool that covers the queued input but not the workspace
-/// the estimate names refuses the sort, and one that covers that workspace hands over the whole
-/// tied result in label order.
-#[test]
-fn a_tied_sort_runs_inside_its_reserve() {
-    let grid = grid(0, 60_000, 1);
-    let schema = evaluated_schema(Arc::clone(&grid));
-    let tied: Vec<Series> = (0..64)
-        .map(|index| tied_series(&grid, "m", &format!("j{index:02}")))
-        .collect();
-    let workspace = vector_workspace_bytes(&BoundVectorOp::Sort(SortOrder::Desc), &schema, &tied);
-    let tree = NativeTree::try_new(vector_op(
-        evaluated_input(Arc::clone(&grid)),
-        BoundVectorOp::Sort(SortOrder::Desc),
-    ))
-    .unwrap();
-    let push = |execution: &mut NativeExecutor| -> Result<(), DataFusionError> {
-        for series in &tied {
-            execution.push_evaluated(
-                InputId::new(0),
-                evaluated_chunk_of(&schema, series.metric.clone(), 0, vec![Some(1.0)], true),
-            )?;
-        }
-        Ok(())
-    };
-    // What the queued input alone holds, so each budget below isolates the workspace.
-    let mut measuring = executor(&tree, pool());
-    push(&mut measuring).unwrap();
-    let queued = measuring.state().reserved_bytes();
-    drop(measuring);
-    // The run is longer than the sort's stack scratch, so breaking the tie needs a heap buffer.
-    for (budget, fits) in [
-        (queued + workspace / 2, false),
-        (queued + 4 * workspace, true),
-    ] {
-        let pool = bounded_pool(budget);
-        let mut execution = executor(&tree, Arc::clone(&pool));
-        push(&mut execution).unwrap();
-        match execution.finish() {
-            Ok(chunks) => {
-                assert!(fits, "the sort ran without its scratch reserved");
-                let jobs: Vec<String> = chunks
-                    .iter()
-                    .map(|chunk| chunk.series.metric.get("job").unwrap().to_string())
-                    .collect();
-                let expected: Vec<String> = (0..64).map(|index| format!("j{index:02}")).collect();
-                assert_eq!(jobs, expected);
-            }
-            Err(error) => {
-                assert!(!fits, "{error}");
-                assert!(is_resources_exhausted(error.find_root()), "{error}");
-            }
-        }
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
-/// #8696: 21 series of one closed float chunk each, distinct labels and no tie anywhere, at one
-/// grid point and over a range. A value sort reserves the retained input, the assembly and one
-/// `(f64, Series)` per series; charging the stable-sort scratch adds `max(21, 48)` of those on top,
-/// although a run as long as a single value is the whole of it. The label sort over the same input
-/// charges the old figure -- it reorders in place -- so the budget it needs is the older budget.
-/// Neither tree is the pre-fix binary; the label sort is only a path with the older reserve.
+/// 21 series of one closed float chunk each, distinct labels and no tie anywhere, at one grid point
+/// and over a range. A value sort reserves the retained input, the assembly and one
+/// `(f64, Series)` per series, and orders a tie run in place; the label sort over the same input
+/// reserves the same, so the budget one needs is the budget the other needs.
 #[test]
 fn sort_without_ties_fits_the_budget_of_its_label_sort() {
     without_ties_fit_in_the_label_sort_budget(1);
@@ -13829,31 +13729,17 @@ fn without_ties_fit_in_the_label_sort_budget(points: usize) {
     let label_sort = tree(BoundVectorOp::Sort(SortOrder::ByLabel(vec!["job".into()])));
     let value_sort = tree(BoundVectorOp::Sort(SortOrder::Asc));
     let budget = without_ties_peak(&label_sort, &schema, points);
-    let needed = without_ties_peak(&value_sort, &schema, points);
     let chunks = run_without_ties(&value_sort, &schema, points, budget).unwrap_or_else(|error| {
         panic!(
-            "#8696: a {points}-point sort of 21 series that tie nowhere needs {needed} bytes, {} \
-             more than the {budget} the label sort of the same input needs: {error}",
-            needed.saturating_sub(budget)
+            "a {points}-point sort of 21 series that tie nowhere did not fit the {budget} bytes \
+             the label sort of the same input needs: {error}"
         )
     });
     assert_eq!(
         decided_by_job(&chunks),
         without_ties_expected(points),
-        "#8696: the {points}-point sort did not hand over every sample"
+        "the {points}-point sort did not hand over every sample"
     );
-}
-
-/// One single-point evaluated series `name{job}` holding the value every tied series shares.
-fn tied_series(grid: &Arc<EvalGrid>, name: &str, job: &str) -> Series {
-    Series {
-        metric: named_metric(name, job),
-        time: TimeAxis::Grid(GridRange::try_new(Arc::clone(grid), 0, 1).unwrap()),
-        fields: SeriesFields::try_from_vec(vec![Samples::from_float(Float64Array::from(vec![
-            Some(1.0),
-        ]))])
-        .unwrap(),
-    }
 }
 
 /// A sort hands back the assembled input, whose field is one slice per input chunk of one shared

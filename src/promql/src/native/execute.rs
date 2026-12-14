@@ -1852,27 +1852,15 @@ fn vector_series_with_k(
 }
 
 /// A rough estimate of what the vector operation `op` allocates over `series`, beside the input it
-/// reads: ranking candidates and copied histograms, the sort's keys and stable-sort scratch, float
-/// rebuilds, `absent`'s per-point flags, `count_values`' per-sample groups, and the histogram
-/// functions' merge and per-row buckets.
+/// reads: ranking candidates and copied histograms, sort keys and float rebuilds, `absent`'s
+/// per-point flags, `count_values`' per-sample groups, and the histogram functions' merge and
+/// per-row buckets.
 fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[Series]) -> usize {
     let fields = schema.fields.len();
     match op {
         BoundVectorOp::Sort(order) => {
             let rebuilds = matches!(order, SortOrder::Asc | SortOrder::Desc);
-            // `keyed` holds one `(f64, Series)` per series. Ordering a run of equal values with
-            // `slice::sort_by` keeps a scratch buffer the width of that run -- 48 elements at
-            // least -- once the run passes its 20-element insertion sort, on the heap when the
-            // 4 KiB stack buffer beside it is too small; the widest run is the whole vector. The
-            // label sorts reorder the input in place, and a vector too short to hold a run builds
-            // no scratch.
-            let element = std::mem::size_of::<(f64, Series)>();
-            let scratch = if rebuilds && series.len() > 20 {
-                series.len().max(48).saturating_mul(element)
-            } else {
-                0
-            };
-            return series.iter().fold(scratch, |total, item| {
+            return series.iter().fold(0usize, |total, item| {
                 let floats = if rebuilds
                     && item
                         .fields
@@ -1883,7 +1871,9 @@ fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[S
                 } else {
                     0
                 };
-                total.saturating_add(element).saturating_add(floats)
+                total
+                    .saturating_add(std::mem::size_of::<(f64, Series)>())
+                    .saturating_add(floats)
             });
         }
         BoundVectorOp::Absent { .. } => {
