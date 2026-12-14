@@ -836,7 +836,9 @@ impl<S: LogStore> WorkerStarter<S> {
             sender: sender.clone(),
             receiver,
             inflight_writes: InFlightWrites::new(
+                self.id,
                 self.inflight_write_bytes,
+                self.staging_regions.clone(),
                 WRITE_INFLIGHT_BATCHES.with_label_values(&[&id_string]),
             ),
             wal_flush_receiver: self.wal.subscribe_flush_candidates(),
@@ -1428,6 +1430,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             RequestBuffer::with_capacity(self.config.worker_request_batch_size);
 
         while self.running.load(Ordering::Relaxed) {
+            // The rows of an applied write moved from in flight to the memtables, so its regions
+            // may no longer need to stall. Requests stalled by the engine's write buffer wait
+            // for a flush.
+            if self.inflight_writes.take_retry_stalled()
+                && !self.write_buffer_manager.should_stall()
+            {
+                self.pipeline_stalled_requests().await;
+            }
+
             // Clear the buffer before handling next batch of requests.
             write_req_buffer.clear();
             ddl_req_buffer.clear();
@@ -1610,7 +1621,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         bulk_requests: &mut Vec<SenderBulkRequest>,
     ) {
         // Any request other than a write may change a region's state.
-        if !general_requests.is_empty() || !ddl_requests.is_empty() {
+        if !general_requests.is_empty() {
             let reason = if general_requests
                 .iter()
                 .any(|req| matches!(req, WorkerRequest::Stop))
@@ -1723,8 +1734,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.pipeline_write_requests(write_requests, bulk_requests)
                 .await;
         } else {
-            self.handle_write_requests(write_requests, bulk_requests, true)
+            self.submit_write_requests(write_requests, bulk_requests, true)
                 .await;
+            self.drain_writes(DrainReason::Request).await;
         }
 
         for ddl in ddl_requests.drain(..) {
