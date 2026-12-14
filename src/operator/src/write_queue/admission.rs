@@ -163,7 +163,7 @@ pub(crate) struct AdmittedRecord {
     record_charge: ChargeGuard,
     /// The retained-request handle. Dropping it releases this value's request
     /// reference and, with it, the shared guards the handle owns.
-    payload: Arc<RetainedRequest>,
+    retained_request: Arc<RetainedRequest>,
     /// Publishes the drop fallback. Declared after the fields it must outlive,
     /// so an implicit drop releases the record, its charge and the request
     /// handle before publishing the fallback settlement.
@@ -227,11 +227,11 @@ impl Drop for CompletionOwner {
 )]
 pub(crate) enum AdmissionError {
     /// The admission boundary is closed. It never accepts another record.
-    ///
-    /// The entry-id space is finite as well: once the successor of the last
-    /// assignable id no longer exists, no record can ever be accepted again,
-    /// so admission reports the same terminal rejection.
     Closed,
+    /// This admission's entry-id space is exhausted, so it can never assign an
+    /// id or accept another record. The lifecycle boundary itself may still be
+    /// open; unlike [`Self::Closed`], no transition caused this rejection.
+    EntryIdExhausted,
     /// The queue is draining; new records are not accepted.
     Draining,
     /// The record is structurally inconsistent: its planning-time table id
@@ -288,9 +288,11 @@ impl Reservation {
 /// a [`ChargeGuard`] takes only the budget lock, including on admission error
 /// paths that unwind while the admission lock is held, so that order is
 /// preserved there too. The critical section in [`Admission::admit`] runs no
-/// user callbacks; every fallible check precedes its mutation and the
-/// entry-id counter is committed last. `parking_lot::Mutex` has no poisoning,
-/// so an unwind still releases both locks.
+/// user callbacks; no fallible step mutates shared admission state, and the
+/// entry-id counter is committed last. A lock guard is released on unwind in
+/// either mutex implementation; `parking_lot::Mutex` additionally does not
+/// poison, so a panic in one caller cannot leave later `admit` or `transition`
+/// calls observing a poisoned lock.
 struct AdmissionInner {
     state: Mutex<AdmissionState>,
     budget: MemoryBudget,
@@ -357,8 +359,9 @@ impl Admission {
     ///
     /// The retry window starts at acceptance: [`Record::start_admission_window`]
     /// is sampled only after the reservation succeeds, so time spent waiting
-    /// for the budget lock does not consume the retry budget. The completion
-    /// entry and its observer already exist when this method returns.
+    /// for the budget lock does not consume the retry budget. On success, the
+    /// completion entry and its observer already exist when this method
+    /// returns.
     ///
     /// Admission moves the record's shared charges into the retained-request
     /// handle. It cannot tell which shared allocation a request can still
@@ -408,11 +411,11 @@ impl Admission {
         }
         // Entry ids are finite: the next id is read without consuming the
         // counter; its successor is committed only after every fallible step
-        // succeeds. `u64::MAX` is assignable; its missing successor means no
-        // later record can be accepted, so admission reports the terminal
-        // rejection.
+        // succeeds. `u64::MAX` is assignable; its missing successor means this
+        // admission can never assign another id. That is a terminal rejection
+        // of its own kind, not a closed lifecycle boundary.
         let Some(entry_id) = state.next_entry_id else {
-            return Err(AdmissionError::Closed);
+            return Err(AdmissionError::EntryIdExhausted);
         };
 
         let reservation = Reservation::new(&self.inner.budget, exclusive_bytes)
@@ -432,10 +435,10 @@ impl Admission {
         } = reservation;
         let entry = Arc::new(CompletionEntry::new(completion, record_slot));
         let handle = CompletionHandle::new(Arc::clone(&entry));
-        let payload = record
+        let retained_request = record
             .retain_request(request)
             .map_err(|_| AdmissionError::InvalidRecord)?;
-        let payload = Arc::new(payload);
+        let retained_request = Arc::new(retained_request);
 
         record.assign_entry_id(entry_id);
         state.next_entry_id = entry_id.checked_add(1);
@@ -443,7 +446,7 @@ impl Admission {
         Ok(AdmittedRecord {
             record,
             record_charge,
-            payload,
+            retained_request,
             owner: CompletionOwner { entry: Some(entry) },
             completion: Some(handle),
         })
@@ -485,7 +488,7 @@ impl AdmittedRecord {
     /// change, so it is not exposed here.
     #[cfg(test)]
     pub(crate) fn retained_request_for_test(&self) -> Arc<RetainedRequest> {
-        Arc::clone(&self.payload)
+        Arc::clone(&self.retained_request)
     }
 
     /// Settles once with the owner's outcome, releasing the record, the
@@ -538,7 +541,7 @@ impl AdmittedRecord {
         drop(self.record);
         drop(estimate);
         drop(self.record_charge);
-        drop(self.payload);
+        drop(self.retained_request);
         if let Some(entry) = self.owner.take() {
             // This consuming method is the entry's only explicit settler and
             // completion handles cannot publish, so the entry is still
@@ -557,6 +560,7 @@ impl fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Closed => f.write_str("the admission boundary is closed"),
+            Self::EntryIdExhausted => f.write_str("the admission entry-id space is exhausted"),
             Self::Draining => f.write_str("the queue is draining"),
             Self::InvalidRecord => f.write_str("the record is not valid for admission"),
             Self::Unmeasurable => f.write_str("the record charge is not measurable"),
@@ -790,14 +794,21 @@ mod tests {
         assert_eq!(last.record().entry_id(), Some(EntryId::MAX));
         assert_eq!(budget.retained_records(), 1);
 
-        // The successor of the last id does not exist, so no record can ever
-        // be accepted again; the call is rejected without reserving anything.
+        // The successor of the last id does not exist, so this admission can
+        // never assign another id; the call is rejected without reserving
+        // anything.
+        let error = admission.admit(record(10)).err().unwrap();
+        assert_eq!(error, AdmissionError::EntryIdExhausted);
         assert_eq!(
-            admission.admit(record(10)).err().unwrap(),
-            AdmissionError::Closed
+            error.to_string(),
+            "the admission entry-id space is exhausted"
         );
         assert_eq!(budget.retained_records(), 1);
         assert_eq!(budget.retained_bytes(), admitted_bytes(10));
+
+        // Only the id space is exhausted; the lifecycle boundary itself is
+        // still open and can take its normal transitions.
+        admission.transition(QueueState::Draining).unwrap();
 
         drop(last);
         assert_unaccounted(&budget);

@@ -192,8 +192,10 @@ impl CompletionEntry {
             });
         }
 
-        // Still holding the lock: no settlement exists at this instant, so any
-        // later one is published after this clock reading.
+        // Still holding the lock: no settlement exists at this instant. Any
+        // settlement published after this check samples its publication time
+        // after this clock reading, so it is classified by when it was
+        // actually published rather than this earlier reading.
         if Instant::now() >= completion_deadline {
             return Some(CompletionWait::Timeout);
         }
