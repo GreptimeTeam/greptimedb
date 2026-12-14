@@ -9385,7 +9385,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         setup_test_prom_app_with_frontend(store_type, "prom_narthex_labels").await;
     let client = TestClient::new(app).await;
 
-    let write = |metric: &str, pod: Option<&str>, value: f64, timestamp: i64| {
+    let series = |metric: &str, pod: Option<&str>, value: f64, timestamp: i64| {
         let mut labels = vec![
             Label {
                 name: prom_store::METRIC_NAME_LABEL.to_string(),
@@ -9402,32 +9402,30 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
                 value: pod.to_string(),
             });
         }
-        let write_request = WriteRequest {
-            timeseries: vec![TimeSeries {
-                labels,
-                samples: vec![Sample { value, timestamp }],
-                ..Default::default()
-            }],
+        TimeSeries {
+            labels,
+            samples: vec![Sample { value, timestamp }],
             ..Default::default()
-        };
-        prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap()
+        }
     };
 
     // The write creates `nx_phy` with Narthex storage, so every read below goes
     // through it instead of a Parquet physical table.
-    for (metric, pod, value, timestamp) in [
-        ("nx_metric", Some("pod_a"), 1.5, 1000),
-        ("nx_metric", Some("pod_b"), 2.5, 2000),
-        ("nx_builder", None, 3.5, 3000),
-    ] {
-        let res = client
-            .post("/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true")
-            .header("Content-Encoding", "snappy")
-            .body(write(metric, pod, value, timestamp))
-            .send()
-            .await;
-        assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    }
+    let write_request = WriteRequest {
+        timeseries: vec![
+            series("nx_metric", Some("pod_a"), 1.5, 1000),
+            series("nx_metric", Some("pod_b"), 2.5, 2000),
+            series("nx_builder", None, 3.5, 3000),
+        ],
+        ..Default::default()
+    };
+    let res = client
+        .post("/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true")
+        .header("Content-Encoding", "snappy")
+        .body(prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
     let res = client
         .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
         .send()
@@ -9477,28 +9475,6 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     }
 
     let labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
-    for (status, body) in [
-        get(
-            &client,
-            "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000&experimental_narthex=true",
-        )
-        .await,
-        post_form(
-            &client,
-            "/v1/prometheus/api/v1/labels",
-            &[
-                ("match[]", "nx_metric"),
-                ("start", "0"),
-                ("end", "10000"),
-                ("experimental_narthex", "true"),
-            ],
-        )
-        .await,
-    ] {
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(labels, body);
-    }
-
     let all_series = vec![
         vec![
             ("__name__".to_string(), "nx_metric".to_string()),
@@ -9511,27 +9487,26 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
             ("pod".to_string(), "pod_b".to_string()),
         ],
     ];
-    for (status, body) in [
-        get(
-            &client,
-            "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000&experimental_narthex=true",
-        )
-        .await,
-        post_form(
-            &client,
-            "/v1/prometheus/api/v1/series",
-            &[
-                ("match[]", "nx_metric"),
-                ("start", "0"),
-                ("end", "10000"),
-                ("experimental_narthex", "true"),
-            ],
-        )
-        .await,
-    ] {
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(all_series, series_of(&body), "{body}");
-    }
+    let labels_path = "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000";
+    let series_path = "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000";
+    let nx_metric_form = [("match[]", "nx_metric"), ("start", "0"), ("end", "10000")];
+
+    // The URL and a form body both switch the route on.
+    let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    let mut form = nx_metric_form.to_vec();
+    form.push(("experimental_narthex", "true"));
+    let (status, body) = post_form(&client, "/v1/prometheus/api/v1/labels", &form).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+
+    let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+    let (status, body) = post_form(&client, "/v1/prometheus/api/v1/series", &form).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
 
     // The selector's label matcher filters the series and is not reported as a label.
     let (status, body) = get(
@@ -9543,20 +9518,19 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     assert_eq!(all_series[1..], series_of(&body), "{body}");
 
     // Metric discovery over both metrics the physical table holds.
+    let mut discovered = all_series.clone();
+    discovered.push(vec![
+        ("__name__".to_string(), "nx_builder".to_string()),
+        ("job".to_string(), "demo".to_string()),
+    ]);
+    discovered.sort();
     let (status, body) = get(
         &client,
         r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_.*"}&start=0&end=10000&experimental_narthex=true"#,
     )
     .await;
     assert_eq!(StatusCode::OK, status, "{body}");
-    let discovered = series_of(&body);
-    let mut expected = all_series.clone();
-    expected.push(vec![
-        ("__name__".to_string(), "nx_builder".to_string()),
-        ("job".to_string(), "demo".to_string()),
-    ]);
-    expected.sort();
-    assert_eq!(expected, discovered, "{body}");
+    assert_eq!(discovered, series_of(&body), "{body}");
 
     // Label values and metric names keep their own paths, so they neither need
     // nor read the switch.
@@ -9581,18 +9555,10 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     // Reading the same rows out of Narthex SST files rather than the memtable
     // answers identically.
     flush_table(&client, "nx_metric").await;
-    let (status, body) = get(
-        &client,
-        "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000&experimental_narthex=true",
-    )
-    .await;
+    let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(labels, body);
-    let (status, body) = get(
-        &client,
-        "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000&experimental_narthex=true",
-    )
-    .await;
+    let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(all_series, series_of(&body), "{body}");
 
@@ -9606,38 +9572,25 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
     }
 
-    // An absent parameter leaves the engine or hint default in place; an
-    // explicit `false` overrides a hint of `true`. Both answer from the same
-    // rows here, which does not assert they take the same route.
+    // An absent parameter leaves the engine default in place and an explicit
+    // `false` is accepted; both answer from the same rows here, which does not
+    // assert they take the same route.
     for path in [
-        "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000",
-        "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000&experimental_narthex=false",
+        labels_path.to_string(),
+        format!("{labels_path}&experimental_narthex=false"),
     ] {
-        let (status, body) = get(&client, path).await;
+        let (status, body) = get(&client, &path).await;
         assert_eq!(StatusCode::OK, status, "{path}: {body}");
         assert_eq!(labels, body, "{path}");
     }
     for path in [
-        "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000",
-        "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000&experimental_narthex=false",
+        series_path.to_string(),
+        format!("{series_path}&experimental_narthex=false"),
     ] {
-        let (status, body) = get(&client, path).await;
+        let (status, body) = get(&client, &path).await;
         assert_eq!(StatusCode::OK, status, "{path}: {body}");
         assert_eq!(all_series, series_of(&body), "{path}");
     }
-    let (status, body) = post_form(
-        &client,
-        "/v1/prometheus/api/v1/series",
-        &[
-            ("match[]", "nx_metric"),
-            ("start", "0"),
-            ("end", "10000"),
-            ("experimental_narthex", "false"),
-        ],
-    )
-    .await;
-    assert_eq!(StatusCode::OK, status, "{body}");
-    assert_eq!(all_series, series_of(&body), "{body}");
 
     guard.remove_all().await;
 }
