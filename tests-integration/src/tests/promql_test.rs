@@ -20998,6 +20998,30 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
         "{sql}"
     );
 
+    // An `offset` moves the windows the fold reads, and the subquery's body is still evaluated
+    // outside all of them: `(640s, 700s]` holds no multiple of the 5m step, and `@ 700` names the
+    // same window at a statement instant of 720s. The body would select the sample at 600s from
+    // the point it is evaluated at, which is exactly what must not reach the fold.
+    for (expr, expected) in [
+        ("sum_over_time(empty_grid[1m:5m] offset 20s)", Vec::new()),
+        ("sum_over_time(empty_grid[1m:5m] @ 700)", Vec::new()),
+        (
+            "absent_over_time(empty_grid[1m:5m] offset 20s)",
+            vec![(720_000, String::new(), 1.0)],
+        ),
+        (
+            "sum_over_time(empty_grid[1m:5m] offset 20s) or vector(2)",
+            vec![(720_000, String::new(), 2.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (720, 720, '1m') {expr}");
+        assert_eq!(
+            native_rows(native_tql_output(&instance, &sql, true).await, None).await,
+            expected,
+            "{sql}"
+        );
+    }
+
     // A matrix root of one answers the statement's layout with no row. Only the native answer is
     // read here: the existing route's matrix root for this shape is planned by its own subquery
     // rewrite, which this statement does not pin.

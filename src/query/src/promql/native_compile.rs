@@ -2020,10 +2020,12 @@ fn empty_subquery_window(
 
 /// The one-point grid the body of a subquery whose grid names no evaluation point is evaluated on.
 ///
-/// The fold shifts its input by the fold offset and reads `(end - range, end]` at the window ending
-/// `end`, the earliest of which ends at `outer.start_ms - fold_offset`. The point returned here ends
-/// the range before it, so no window of the fold reads it: a sample published there is dropped, and
-/// the fold answers nothing.
+/// The fold shifts its input by the fold offset, so it reads `(end - range, end]` at the window
+/// whose end is `end` in the shifted timeline, that is `(end - fold - range, end - fold]` in the
+/// sample's own. The earliest of those windows ends at `outer.start_ms - fold_offset` and the point
+/// returned here is its open lower bound, which the fold drops: a sample published there is never
+/// read, and the fold answers nothing. Placing the point on the original timeline is what keeps an
+/// offset (or an `@` anchor) from carrying it back into a window.
 fn unreadable_input_grid(outer: &EvalGrid, window: &RangeWindow) -> Result<Arc<EvalGrid>> {
     let outer = outer.spec();
     let fold_offset = match window.anchor_ms {
@@ -2033,8 +2035,10 @@ fn unreadable_input_grid(outer: &EvalGrid, window: &RangeWindow) -> Result<Arc<E
         None => Some(window.offset_ms),
     };
     let point = fold_offset
-        .and_then(|fold_offset| outer.start_ms.checked_add(fold_offset))
-        .and_then(|earliest_end| earliest_end.checked_sub(window.range_ms))
+        .map(|fold_offset| {
+            i128::from(outer.start_ms) - i128::from(fold_offset) - i128::from(window.range_ms)
+        })
+        .and_then(|point| i64::try_from(point).ok())
         .ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "the subquery's window from {}ms over {}ms is out of range",
