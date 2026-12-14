@@ -3886,7 +3886,7 @@ mod tests {
 
     use super::*;
     use crate::error::{WalObjectConflictSnafu, WalObjectStoreSnafu};
-    use crate::metrics::METRIC_OBJECT_STORE_WAL_CREATE_SECONDS;
+    use crate::metrics::{METRIC_OBJECT_STORE_WAL_CREATE_SECONDS, OBJECT_STORE_WAL_METRIC_COUNT};
     use crate::object_store_wal::batch::{POSITION_LIMIT, entry_id};
     use crate::object_store_wal::format::{
         FOOTER_ENTRY_LEN, FixedTrailer, MIN_OBJECT_LEN, TRAILER_LEN, decode_footer, decode_object,
@@ -8277,28 +8277,18 @@ mod tests {
         failing.fail_next_list.store(true, Ordering::Relaxed);
         open_io(failing, &manual()).await.unwrap_err();
         let abandoned = prometheus::gather();
-        // The names are those the declarations register, so a metric left out
-        // of the registration at open fails here. Under nextest each test runs
-        // in its own process, so no other test registered them first.
-        let declarations = include_str!("../metrics.rs");
-        let names: BTreeSet<_> = declarations
-            .split("!(")
-            .skip(1)
-            .filter_map(|call| call.trim_start().strip_prefix('"')?.split('"').next())
+        // Under nextest each test runs in its own process, so no other test
+        // registered them first.
+        let exported: Vec<_> = abandoned
+            .iter()
+            .map(|family| family.name())
             .filter(|name| name.starts_with("greptime_logstore_object_store_wal_"))
             .collect();
         assert_eq!(
-            declarations
-                .matches("static ref METRIC_OBJECT_STORE_WAL_")
-                .count(),
-            names.len()
+            OBJECT_STORE_WAL_METRIC_COUNT,
+            exported.len(),
+            "exported: {exported:?}"
         );
-        for name in names {
-            assert!(
-                abandoned.iter().any(|family| family.name() == name),
-                "{name} is not exported"
-            );
-        }
 
         let store = open(memory_store(), &manual()).await;
         // The actor of a manual store handles nothing before the scrape, and

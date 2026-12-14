@@ -89,7 +89,29 @@ lazy_static! {
         &[LOGSTORE_LABEL, PARTITION_LABEL],
     )
     .unwrap();
+}
 
+/// Declares the object store WAL metrics together with
+/// `init_object_store_wal_metrics`, which registers every one of them.
+macro_rules! object_store_wal_metrics {
+    ($($(#[$attr:meta])* pub static ref $name:ident: $ty:ty = $init:expr;)*) => {
+        lazy_static! {
+            $($(#[$attr])* pub static ref $name: $ty = $init;)*
+        }
+
+        /// The number of object store WAL metrics.
+        #[cfg(test)]
+        pub(crate) const OBJECT_STORE_WAL_METRIC_COUNT: usize = [$(stringify!($name)),*].len();
+
+        /// Registers the object store WAL metrics, so they are exported at 0
+        /// before their first change.
+        pub(crate) fn init_object_store_wal_metrics() {
+            $(lazy_static::initialize(&$name);)*
+        }
+    };
+}
+
+object_store_wal_metrics! {
     /// Counter of segments a read of the object store logstore skipped because
     /// they did not decode.
     pub static ref METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL: IntCounter = register_int_counter!(
@@ -366,35 +388,4 @@ lazy_static! {
         "object store logstore appends rejected while the object store refuses the backlog total",
     )
     .unwrap();
-}
-
-/// Registers the object store WAL metrics, so they are exported at 0 before their first change.
-pub(crate) fn init_object_store_wal_metrics() {
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_MISSING_HISTORY_ACCEPTED_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_RELEASE_RECORDS_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATE_SECONDS);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_SEALED_BATCHES);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_OBJECT_BYTES);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATED_OBJECTS_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_INDEXED_BYTES);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_RECOVERY_SECONDS);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_READ_SECONDS);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_POISONED_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_FAILING);
-    lazy_static::initialize(&METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL);
 }
