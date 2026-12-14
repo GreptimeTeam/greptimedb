@@ -1284,7 +1284,8 @@ mod tests {
 
         merged(run(&executor, &cache, &live(0)).await.unwrap());
         for slide in 1..=2 {
-            merged(run(&executor, &cache, &older).await.unwrap());
+            let rows = merged(run(&executor, &cache, &older).await.unwrap());
+            assert_eq!((0..20).map(at_step).collect::<Vec<_>>(), points(&rows));
             let rows = merged(run(&executor, &cache, &live(slide)).await.unwrap());
             assert_eq!(
                 (100 + slide..160 + slide).map(at_step).collect::<Vec<_>>(),
