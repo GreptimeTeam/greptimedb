@@ -373,10 +373,10 @@ mod tests {
         let right: StringKey = SchemaLock::write("a.b", "c").into();
         assert_ne!(left, right);
 
-        // Database-level DDL takes a schema write lock while table-level DDL takes a read
-        // lock on its own database, so these two must not contend either.
+        // Both are write locks, so only the lock key is compared: with a `.` join
+        // `greptime` + `b.c` and `greptime.b` + `c` would share one key.
         let left: StringKey = SchemaLock::write("greptime", "b.c").into();
-        let right: StringKey = SchemaLock::read("greptime.b", "c").into();
+        let right: StringKey = SchemaLock::write("greptime.b", "c").into();
         assert_ne!(left, right);
     }
 
