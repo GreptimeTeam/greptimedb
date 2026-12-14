@@ -1257,15 +1257,7 @@ impl HttpServer {
     }
 
     fn route_splunk<S>(log_state: LogState, memory_limiter: ServerMemoryLimiter) -> Router<S> {
-        Router::new()
-            .route(
-                "/services/collector/health",
-                routing::get(splunk::handle_health),
-            )
-            .route(
-                "/services/collector/health/1.0",
-                routing::get(splunk::handle_health),
-            )
+        let ingest = Router::new()
             // The event endpoint plus its base and versioned aliases all serve
             // the same handler (Splunk JSON event protocol).
             .route(
@@ -1296,7 +1288,18 @@ impl HttpServer {
                 BatchingProtocol::Splunk,
                 set_http_write_batching,
             ))
-            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope));
+
+        Router::new()
+            .route(
+                "/services/collector/health",
+                routing::get(splunk::handle_health),
+            )
+            .route(
+                "/services/collector/health/1.0",
+                routing::get(splunk::handle_health),
+            )
+            .merge(ingest)
             .with_state(log_state)
     }
 
@@ -1569,7 +1572,7 @@ impl HttpServer {
         influxdb_handler: InfluxdbLineProtocolHandlerRef,
         memory_limiter: ServerMemoryLimiter,
     ) -> Router<S> {
-        Router::new()
+        let write = Router::new()
             .route("/write", routing::post(influxdb_write_v1))
             .route("/api/v2/write", routing::post(influxdb_write_v2))
             .layer(middleware::from_fn_with_state(
@@ -1580,13 +1583,16 @@ impl HttpServer {
                 ServiceBuilder::new()
                     .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true)),
             )
-            .route("/ping", routing::get(influxdb_ping))
-            .route("/health", routing::get(influxdb_health))
             .layer(middleware::from_fn_with_state(
                 BatchingProtocol::Influxdb,
                 set_http_write_batching,
             ))
-            .route_layer(middleware::from_fn(authorize::bind_schema_scope))
+            .route_layer(middleware::from_fn(authorize::bind_schema_scope));
+
+        Router::new()
+            .route("/ping", routing::get(influxdb_ping))
+            .route("/health", routing::get(influxdb_health))
+            .merge(write)
             .with_state(influxdb_handler)
     }
 

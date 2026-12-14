@@ -26,7 +26,7 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use common_base::secrets::{ExposeSecret, SecretString};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
-use common_catalog::parse_catalog_and_schema_from_db_string;
+use common_catalog::{build_db_string, parse_catalog_and_schema_from_db_string};
 use common_error::ext::ErrorExt;
 use common_telemetry::warn;
 use common_time::Timezone;
@@ -216,8 +216,8 @@ pub async fn bind_schema_scope(mut req: Request, next: Next) -> Response {
             ctx.current_user(),
         )
     });
-    if let (Some(provider), Some((catalog, schema, user))) = (user_provider, scope)
-        && let Err(error) = provider.authorize(&catalog, &schema, &user).await
+    if let (Some(provider), Some((catalog, schema, user))) = (user_provider, scope.as_ref())
+        && let Err(error) = provider.authorize(catalog, schema, user).await
     {
         warn!(error; "schema authorization failed");
         crate::metrics::METRIC_AUTH_FAILURE
@@ -233,6 +233,10 @@ pub async fn bind_schema_scope(mut req: Request, next: Next) -> Response {
             return splunk_hec_err(StatusCode::FORBIDDEN, 4);
         }
         return ErrorResponse::from_error(error).into_response();
+    }
+    if let (Some(ctx), Some((catalog, schema, _))) = (req.extensions().get::<QueryContext>(), scope)
+    {
+        ctx.set_metrics_db(build_db_string(&catalog, &schema));
     }
     next.run(req).await
 }
@@ -271,6 +275,7 @@ pub(crate) async fn select_database(
     }
     query_ctx.set_current_catalog(&catalog);
     query_ctx.set_current_schema(&schema);
+    query_ctx.set_metrics_db(build_db_string(&catalog, &schema));
     Ok(())
 }
 

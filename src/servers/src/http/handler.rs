@@ -1091,6 +1091,7 @@ async fn resolve_sql_database(
         }
         query_ctx.set_current_catalog(&catalog);
         query_ctx.set_current_schema(&schema);
+        query_ctx.set_metrics_db(build_db_string(&catalog, &schema));
         return Ok(true);
     }
 
@@ -1118,6 +1119,7 @@ async fn resolve_sql_database(
     {
         Ok(true) => {
             query_ctx.set_current_schema(DEFAULT_SCHEMA_NAME);
+            query_ctx.set_metrics_db(build_db_string(&catalog, DEFAULT_SCHEMA_NAME));
             Ok(false)
         }
         Ok(false) => Ok(false),
@@ -1179,7 +1181,7 @@ pub async fn index() -> axum::response::Html<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
@@ -1199,7 +1201,8 @@ mod tests {
     use crate::http::authorize::tests::ScopedUserProvider;
     use crate::query_handler::sql::SqlQueryHandler;
 
-    struct TestSqlQueryHandler {
+    #[derive(Default)]
+    pub(crate) struct TestSqlQueryHandler {
         outputs: Mutex<Vec<Result<Output>>>,
     }
 

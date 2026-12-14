@@ -238,6 +238,20 @@ impl QueryContext {
                 .allow_default_schema_fallback,
         )
     }
+
+    /// Records the effective database for HTTP metrics after schema admission.
+    pub fn set_metrics_db(&self, db: String) {
+        self.mutable_query_context_data.write().unwrap().metrics_db = Some(db);
+    }
+
+    /// Returns the admitted database label shared by clones of this request.
+    pub fn metrics_db(&self) -> Option<String> {
+        self.mutable_query_context_data
+            .read()
+            .unwrap()
+            .metrics_db
+            .clone()
+    }
 }
 
 /// This fields hold data that is only valid to current query context
@@ -253,6 +267,10 @@ pub struct QueryContextMutableFields {
     /// SqlQueryInterceptor::pre_parsing. Never serialized over the wire.
     #[builder(default)]
     allow_default_schema_fallback: bool,
+    /// Process-local HTTP metrics label, set only after Stage 2 schema admission.
+    /// Never serialized over the wire.
+    #[builder(default)]
+    metrics_db: Option<String>,
 }
 
 impl Display for QueryContext {
@@ -1230,6 +1248,17 @@ mod test {
         fork.set_skip_wal(true);
         assert!(!context.skip_wal());
         assert!(fork.skip_wal());
+    }
+
+    #[test]
+    fn test_metrics_db_is_shared_locally_only() {
+        let ctx = QueryContext::with("greptime", "requested");
+        assert_eq!(ctx.metrics_db(), None);
+        ctx.clone().set_metrics_db("custom-analytics".to_string());
+        assert_eq!(ctx.metrics_db().as_deref(), Some("custom-analytics"));
+
+        let wire: api::v1::QueryContext = ctx.into();
+        assert_eq!(QueryContext::try_from(wire).unwrap().metrics_db(), None);
     }
 
     #[test]
