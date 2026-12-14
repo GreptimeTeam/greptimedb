@@ -56,12 +56,13 @@
 //! by record settlement.
 //!
 //! Dropping an admitted record without an explicit settlement publishes
-//! [`FinalSettlement::ReplayNotSent`]. That fallback is valid only for this
+//! [`FinalSettlement::ReplayNotSent`](settlement::FinalSettlement::ReplayNotSent).
+//! That fallback is valid only for this
 //! pre-replay core, which starts no replay and tracks no authorization or
 //! invocation state; a future replay integration must keep the settlement
 //! owner alive across the whole lifecycle and settle
-//! [`FinalSettlement::IssueUnknown`] from evidence once an invocation may have
-//! entered the transport boundary.
+//! [`FinalSettlement::IssueUnknown`](settlement::FinalSettlement::IssueUnknown)
+//! from evidence once an invocation may have entered the transport boundary.
 //!
 //! # Memory accounting
 //!
