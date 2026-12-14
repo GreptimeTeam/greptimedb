@@ -30,7 +30,7 @@ use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
-use store_api::storage::{TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{MetadataAggrHint, TimeSeriesDistribution, TimeSeriesRowSelector};
 
 use crate::dummy_catalog::DummyTableProvider;
 
@@ -118,7 +118,7 @@ impl ScanHintRule {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
         let provider = provider.clone_for_scan();
-        provider.with_metadata_aggr_hint();
+        provider.with_metadata_aggr_hint(MetadataAggrHint::row_count());
         let mut scan = scan.clone();
         scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(provider)));
         aggregate.input = std::sync::Arc::new(LogicalPlan::TableScan(scan));
@@ -848,8 +848,11 @@ mod test {
                 .build()
                 .unwrap();
             let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-            assert_eq!(scan_requests(&rewritten)[0].metadata_aggr_hint, expected);
-            assert!(!provider.scan_request().metadata_aggr_hint);
+            assert_eq!(
+                scan_requests(&rewritten)[0].metadata_aggr_hint,
+                expected.then(MetadataAggrHint::row_count)
+            );
+            assert!(provider.scan_request().metadata_aggr_hint.is_none());
             assert!(!ScanHintRule::optimize(rewritten).unwrap().transformed);
         }
         let plan = LogicalPlanBuilder::from(scan_plan(provider.clone(), "t"))
@@ -860,7 +863,7 @@ mod test {
             .build()
             .unwrap();
         let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-        assert!(!scan_requests(&rewritten)[0].metadata_aggr_hint);
+        assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
         let plan = LogicalPlanBuilder::from(scan_plan(provider, "t"))
             .filter(col("v0").gt(lit(1.0)))
             .unwrap()
@@ -869,7 +872,7 @@ mod test {
             .build()
             .unwrap();
         let rewritten = ScanHintRule::optimize(plan).unwrap().data;
-        assert!(!scan_requests(&rewritten)[0].metadata_aggr_hint);
+        assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
     }
 
     #[test]
