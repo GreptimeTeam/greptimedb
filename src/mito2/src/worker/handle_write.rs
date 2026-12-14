@@ -905,6 +905,7 @@ pub(crate) struct InFlightWrite {
     region_bytes: HashMap<RegionId, usize>,
     worker_id: WorkerId,
     _charge: Charge,
+    batches: IntGauge,
 }
 
 impl Drop for InFlightWrite {
@@ -914,16 +915,15 @@ impl Drop for InFlightWrite {
             let e = Arc::new(WorkerStoppedSnafu { id: self.worker_id }.build());
             fail_region_ctxs(e, &mut self.region_ctxs);
         }
+        self.batches.dec();
     }
 }
 
-/// What a write in flight counts toward the write buffer limits and metrics until it is
-/// dropped.
+/// What a write counts toward the write buffer limits until it is dropped.
 struct Charge {
     bytes: usize,
     engine_bytes: Arc<AtomicUsize>,
     staging: Option<(StagingRegionsRef, usize)>,
-    batches: IntGauge,
 }
 
 impl Drop for Charge {
@@ -932,7 +932,6 @@ impl Drop for Charge {
         if let Some((staging_regions, bytes)) = &self.staging {
             staging_regions.release_pending(*bytes);
         }
-        self.batches.dec();
     }
 }
 
@@ -1012,12 +1011,10 @@ impl InFlightWrites {
             self.staging_regions.add_pending(staging_bytes);
             (self.staging_regions.clone(), staging_bytes)
         });
-        self.batches.inc();
         Charge {
             bytes,
             engine_bytes: self.engine_bytes.clone(),
             staging,
-            batches: self.batches.clone(),
         }
     }
 
@@ -1032,6 +1029,7 @@ impl InFlightWrites {
         for (region_id, bytes) in &region_bytes {
             *self.region_bytes.entry(*region_id).or_default() += bytes;
         }
+        self.batches.inc();
         self.queue.push_back(InFlightWrite {
             region_ctxs,
             ticket,
@@ -1039,6 +1037,7 @@ impl InFlightWrites {
             region_bytes,
             worker_id: self.worker_id,
             _charge: charge,
+            batches: self.batches.clone(),
         });
     }
 
@@ -1812,7 +1811,6 @@ mod tests {
         assert_eq!(150, staging_regions.pending_bytes());
         assert_eq!(2, batches.get());
 
-        // The applied front write no longer counts.
         drop(writes.pop_front().unwrap());
         assert_eq!(50, writes.region_bytes(region_id));
         assert_eq!(50, engine_bytes.load(Ordering::Relaxed));

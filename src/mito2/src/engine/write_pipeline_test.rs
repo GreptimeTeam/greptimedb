@@ -23,13 +23,10 @@ use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_time::util::current_time_millis;
-use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema as DtColumnSchema;
 use log_store::ObjectStoreLogStore;
 use log_store::noop::log_store::NoopLogStore;
-use object_store::ObjectStore;
-use object_store::services::Memory;
 use store_api::logstore::LogStore;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
@@ -44,10 +41,12 @@ use tokio::task::JoinHandle;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::basic_test::build_bulk_insert_request;
+use crate::engine::flush_test::set_write_buffer_size_to_current_usage;
 use crate::engine::lease_test::promote_to_await_leader_lease;
-use crate::engine::listener::{EventListener, FlushCancellationListener};
+use crate::engine::listener::{EventListener, FlushCancellationListener, FlushListener};
 use crate::engine::object_store_wal_test::{
-    count_rows, create_region, scan_rows, stored_entry_ids, wait_until, wal_config, wal_options,
+    count_rows, create_region, new_log_store, scan_rows, stored_entry_ids, wait_until, wal_config,
+    wal_options,
 };
 use crate::engine::staging_test::enter_staging;
 use crate::region::MitoRegionRef;
@@ -65,17 +64,6 @@ use crate::worker::write_test_hooks as test_hooks;
 
 /// How long a test waits for something that must happen.
 const WAIT: Duration = Duration::from_secs(10);
-
-async fn new_log_store() -> Arc<ObjectStoreLogStore> {
-    ObjectStoreLogStore::try_new(
-        ObjectStore::new(Memory::default()).unwrap(),
-        &wal_config(),
-        0,
-        FIXED_DIRECTORY_GENERATION,
-    )
-    .await
-    .unwrap()
-}
 
 /// Creates an engine with one worker on a durable object store WAL.
 async fn new_engine(
@@ -528,7 +516,7 @@ async fn test_rejected_write_leaves_nothing_in_flight() {
     assert_eq!(1, held.await.unwrap().unwrap());
 }
 
-/// A write stalled by memory pressure is retried without blocking the worker on its append.
+/// Another worker's flush retries a stalled write without blocking the worker on its append.
 #[tokio::test]
 async fn test_stalled_write_retry_does_not_block_worker() {
     let mut env = TestEnv::with_prefix("pipeline-stall-retry").await;
@@ -905,6 +893,47 @@ async fn test_topic_latest_entry_id_waits_for_inflight_write() {
         topic_latest_entry_id < last_entry_id(&region),
         "the topic's latest entry id {topic_latest_entry_id} passes an unflushed write"
     );
+}
+
+/// A finished flush retries the writes its region stalled and waits for them before it ends, as a
+/// later request of the same batch may change the region.
+#[tokio::test]
+async fn test_finished_flush_waits_for_the_writes_it_retries() {
+    let mut env = TestEnv::with_prefix("pipeline-flush-retry").await;
+    let listener = Arc::new(FlushListener::default());
+    let log_store = new_log_store().await;
+    let config = MitoConfig {
+        num_workers: 1,
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with_log_store_and_time(
+            config,
+            log_store.clone(),
+            Arc::new(StdTimeProvider),
+            Some(listener.clone()),
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    put_range(&engine, region_id, &schema, 0, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    set_write_buffer_size_to_current_usage(&engine, region_id).await;
+
+    log_store.hold_creates();
+    let drain = test_hooks::drain_started(&region);
+    // The write stalls and flushes its region, whose flush retries it.
+    let stalled = put_range(&engine, region_id, &schema, 2, 3);
+    wait_parked(&log_store, 1).await;
+    wait_drain(drain).await;
+    assert_eq!(0, listener.success_count());
+
+    log_store.release_creates();
+    assert_eq!(1, stalled.await.unwrap().unwrap());
+    assert_eq!(3, count_rows(&engine, region_id).await);
 }
 
 /// Rows whose first row is much larger than the others, so the write buffer accounts for far
