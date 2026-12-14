@@ -1616,6 +1616,14 @@ mod tests {
         for (name, table_route) in [
             ("phy", TableRouteValue::physical(vec![route(999, 1, None)])),
             (
+                "split_metric",
+                TableRouteValue::physical(vec![route(1026, 1, None)]),
+            ),
+            (
+                "hist_metric",
+                TableRouteValue::physical(vec![route(1027, 1, None)]),
+            ),
+            (
                 "ts_routed_metric",
                 TableRouteValue::physical(vec![
                     route(1028, 1, Some(col("timestamp").lt(Value::Int64(0)))),
