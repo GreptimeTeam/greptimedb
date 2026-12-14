@@ -522,6 +522,27 @@ mod tests {
                     column_name: "__table_id".to_string(),
                     op: SketchQuery::DistinctCount,
                 },
+                ColumnSketchQuery {
+                    column_name: "host".to_string(),
+                    op: SketchQuery::Rank {
+                        value: "m".into(),
+                        population: RankPopulation::NonNull,
+                    },
+                },
+                ColumnSketchQuery {
+                    column_name: "cpu".to_string(),
+                    op: SketchQuery::Rank {
+                        value: Value::UInt32(70),
+                        population: RankPopulation::NonNull,
+                    },
+                },
+                ColumnSketchQuery {
+                    column_name: "host".to_string(),
+                    op: SketchQuery::Rank {
+                        value: "z".into(),
+                        population: RankPopulation::NonNull,
+                    },
+                },
             ],
         };
         let wire = request.clone().into_proto(region_id).unwrap();
