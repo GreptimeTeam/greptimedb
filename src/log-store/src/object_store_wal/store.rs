@@ -7318,7 +7318,7 @@ mod tests {
             entry_id: 0,
             data: Vec::new(),
         });
-        let error = store.append_batch(vec![entry]).await.unwrap_err();
+        let error = store.submit_batch(vec![entry]).await.err().unwrap();
         assert!(
             matches!(error, Error::MismatchedWalRegion { .. }),
             "unexpected error: {error:?}"
@@ -7330,7 +7330,7 @@ mod tests {
             headers: vec![MultiplePartHeader::First],
             parts: vec![b"a1".to_vec()],
         });
-        let error = store.append_batch(vec![incomplete]).await.unwrap_err();
+        let error = store.submit_batch(vec![incomplete]).await.err().unwrap();
         assert!(
             matches!(error, Error::IncompleteWalEntry { region_id: actual, .. } if actual == region_id),
             "unexpected error: {error:?}"
@@ -7913,7 +7913,7 @@ mod tests {
         .expect("submit a batch")
     }
 
-    /// Records the order in which tickets wake the task polling them.
+    /// Records the order in which tickets first wake the task polling them.
     struct WakeRecorder {
         index: usize,
         woken: Arc<Mutex<Vec<usize>>>,
@@ -7921,7 +7921,10 @@ mod tests {
 
     impl futures::task::ArcWake for WakeRecorder {
         fn wake_by_ref(this: &Arc<Self>) {
-            this.woken.lock().unwrap().push(this.index);
+            let mut woken = this.woken.lock().unwrap();
+            if !woken.contains(&this.index) {
+                woken.push(this.index);
+            }
         }
     }
 
@@ -7935,7 +7938,10 @@ mod tests {
                 woken: woken.clone(),
             }));
             let mut context = std::task::Context::from_waker(&waker);
-            assert!(ticket.as_mut().poll(&mut context).is_pending());
+            // Outside the cooperative budget, a pending ticket wakes only when
+            // the actor answers it or drops it.
+            let mut poll = tokio::task::unconstrained(ticket.as_mut());
+            assert!(poll.poll_unpin(&mut context).is_pending());
         }
         woken
     }
@@ -8144,6 +8150,7 @@ mod tests {
         for append in appends {
             timeout(WAIT, append).await.unwrap().unwrap().unwrap();
         }
+        let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
         let held = {
             let store = store.clone();
             tokio::spawn(async move {
@@ -8155,11 +8162,9 @@ mod tests {
         wait_until(|| METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get() == stalled + 1).await;
         assert!(!held.is_finished());
 
-        let releaser = tokio::spawn(async move {
-            while let Some((_, release)) = parked.recv().await {
-                let _ = release.send(true);
-            }
-        });
+        // Creating the oldest object admits the held append. Its own object
+        // stays parked, so the submission does not wait for it.
+        releases.remove(&1).unwrap().send(true).unwrap();
         let response = timeout(WAIT, held)
             .await
             .unwrap()
@@ -8170,6 +8175,14 @@ mod tests {
             HashMap::from([(region_id, id(MAX_SEALED_BATCHES as u64, 1))]),
             response.last_entry_ids
         );
+        let releaser = tokio::spawn(async move {
+            for (_, release) in releases {
+                let _ = release.send(true);
+            }
+            while let Some((_, release)) = parked.recv().await {
+                let _ = release.send(true);
+            }
+        });
 
         store.begin_stop();
         let error = store

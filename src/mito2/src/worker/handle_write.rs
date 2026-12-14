@@ -1288,7 +1288,6 @@ mod tests {
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
 
-        // The append error comes in the ticket.
         let ticket = submit_ticket(&wal, &mut region_ctxs).await;
         assert!(!complete_wal(ticket.await, &mut region_ctxs));
         check_wal_failure(region_ctxs, rx, version_control).await;
