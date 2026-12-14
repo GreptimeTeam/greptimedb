@@ -75,13 +75,6 @@ impl Exemplar {
     }
 }
 
-/// A logical table an exemplar batch inherits series identity from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExemplarSource {
-    /// Table id of the logical table, stored in the exemplar row.
-    pub table_id: TableId,
-}
-
 /// Validated batch of exemplars kept in sparse normalized form through schema reconciliation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExemplarBatch {
@@ -244,7 +237,7 @@ impl ExemplarBatch {
     /// Validates exemplar source IDs and timestamp precision without building protobuf rows.
     pub(crate) fn validate_for_destination(
         &self,
-        sources: &HashMap<String, ExemplarSource>,
+        resolved_table_ids: &HashMap<String, TableId>,
         destination: &TableInfo,
     ) -> Result<()> {
         let target_unit = destination
@@ -255,7 +248,7 @@ impl ExemplarBatch {
             .map(|ts| ts.unit())
             .unwrap_or(TimeUnit::Nanosecond);
         for exemplar in &self.exemplars {
-            sources
+            resolved_table_ids
                 .get(exemplar.metric.as_ref())
                 .copied()
                 .with_context(|| InvalidInsertRequestSnafu {
@@ -280,7 +273,7 @@ impl ExemplarBatch {
     /// without padding unrelated schema tags across rows.
     pub(crate) fn to_unpadded_region_requests(
         &self,
-        sources: &HashMap<String, ExemplarSource>,
+        resolved_table_ids: &HashMap<String, TableId>,
         destination: &TableInfo,
     ) -> Result<Vec<RegionInsertRequest>> {
         if self.exemplars.is_empty() {
@@ -337,16 +330,15 @@ impl ExemplarBatch {
 
             let mut rows = Vec::with_capacity(group.len());
             for exemplar in group {
-                let source = sources
+                let table_id = resolved_table_ids
                     .get(exemplar.metric.as_ref())
                     .copied()
                     .with_context(|| InvalidInsertRequestSnafu {
                         reason: format!(
-                            "exemplar source {} identity was not resolved",
+                            "exemplar source {} table ID was not resolved",
                             exemplar.metric
                         ),
                     })?;
-                let table_id = source.table_id;
                 let tsid = exemplar.tsid();
                 let timestamp = Timestamp::new_nanosecond(exemplar.timestamp)
                     .convert_to(target_unit)

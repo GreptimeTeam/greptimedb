@@ -4985,7 +4985,7 @@ async fn test_exemplar_source_identity_policy() {
         panic!("expected stream")
     };
     let batches = util::collect_batches(stream).await.unwrap();
-    let mut ids = batches
+    let ids = batches
         .iter()
         .flat_map(|batch| {
             batch
@@ -4995,10 +4995,7 @@ async fn test_exemplar_source_identity_policy() {
                 .to_vec()
         })
         .collect::<Vec<_>>();
-    let mut expected = vec![source.table_id(), replacement.table_id()];
-    expected.sort_unstable();
-    ids.sort_unstable();
-    assert_eq!(ids, expected);
+    assert_eq!(ids, vec![source.table_id(), replacement.table_id()]);
 }
 
 /// The `(__table_id, __tsid)` the series of `physical` is stored under in its data region.
