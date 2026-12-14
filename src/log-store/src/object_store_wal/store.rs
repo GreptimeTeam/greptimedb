@@ -9672,6 +9672,7 @@ mod tests {
         // Two more appends queue behind the stalled one. The fourth is
         // submitted, and its ticket is complete once the submission returns.
         let third = spawn_append_batch(&store, vec![entry(&store, region_id, "a3")]);
+        wait_until(|| store.append_tx.capacity() == APPEND_BUFFER - 1).await;
         let fourth = {
             let store = store.clone();
             tokio::spawn(async move {
@@ -9680,9 +9681,7 @@ mod tests {
                 ticket.now_or_never().expect("the ticket is complete")
             })
         };
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        wait_until(|| store.append_tx.capacity() == APPEND_BUFFER - 2).await;
         assert!(!third.is_finished() && !fourth.is_finished());
         assert!(parked.try_recv().is_err());
 

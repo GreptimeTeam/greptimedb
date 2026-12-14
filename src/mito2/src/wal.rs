@@ -656,6 +656,9 @@ mod tests {
                 .unwrap();
         }
         let ticket = writer.submit_to_wal().await.unwrap();
+        let provider = Provider::raft_engine_provider(b.as_u64());
+        let log_store = env.log_store.as_ref().unwrap();
+        assert_eq!(2, log_store.latest_entry_id(&provider).unwrap());
         let response = ticket.now_or_never().unwrap().unwrap();
         assert_eq!(HashMap::from([(a, 1), (b, 2)]), response.last_entry_ids);
         // An append that fails, here on a gap in the entry ids, completes its

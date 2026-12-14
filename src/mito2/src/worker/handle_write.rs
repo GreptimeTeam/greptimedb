@@ -947,6 +947,7 @@ mod tests {
             &self,
             entries: Vec<Entry>,
         ) -> LogStoreResult<AppendTicket<Self::Error>> {
+            assert!(!entries.is_empty(), "submitted an empty batch");
             if self.refuse_submit {
                 return IllegalStateSnafu {}.fail();
             }
