@@ -26,7 +26,7 @@ mod util;
 use std::sync::Arc;
 
 use auth::{PermissionCheckerRef, UserProviderRef};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::{Router as AxumRouter, middleware, routing};
 use servers::http::authorize::{AuthState, check_admin_auth};
 
@@ -86,10 +86,6 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
                 )
                 .with_state(metasrv.clone()),
         )
-        .route(
-            "/procedure/status",
-            routing::get(procedure::procedure_status).with_state(metasrv),
-        )
         .route("/health", routing::get(health::health))
         .route(
             "/node-lease",
@@ -141,13 +137,6 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
                     .with_state(table_id_allocator_handler.clone()),
             ),
         )
-        .method_not_allowed_fallback(|format| async move {
-            invalid_request_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Method not allowed".to_string(),
-                format,
-            )
-        })
         .fallback(|format| async move {
             invalid_request_response(
                 StatusCode::NOT_FOUND,
@@ -156,7 +145,23 @@ pub(crate) fn builtin_admin_router(metasrv: Arc<Metasrv>) -> AxumRouter {
             )
         })
         // Axum layers only routes already registered; unrendered admin replies return 500.
-        .layer(middleware::map_response(render_admin_reply));
+        .layer(middleware::map_response(render_admin_reply))
+        .route(
+            "/procedure/status",
+            routing::get(procedure::procedure_status)
+                .with_state(metasrv)
+                .route_layer(middleware::map_response(async |format, response| {
+                    let rendered = render_admin_reply(format, response).await;
+                    ([(header::CACHE_CONTROL, "no-store")], rendered)
+                })),
+        )
+        .method_not_allowed_fallback(|format| async move {
+            invalid_request_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Method not allowed".to_string(),
+                format,
+            )
+        });
 
     AxumRouter::new().nest("/admin", admin_router)
 }
@@ -571,6 +576,7 @@ mod axum_admin_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CACHE_CONTROL));
         let body = get_body_string(response).await;
         assert!(body.contains("status"));
     }

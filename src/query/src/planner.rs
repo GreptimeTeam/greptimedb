@@ -57,6 +57,7 @@ use crate::error::{
     Result, SqlSnafu, UnimplementedSnafu,
 };
 use crate::log_query::planner::LogQueryPlanner;
+use crate::optimizer::count_wildcard::CountWildcardToTimeIndexRule;
 use crate::optimizer::expr_depth;
 use crate::options::{NativePromqlExtension, ScheduledTimeExtension};
 use crate::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
@@ -640,6 +641,7 @@ impl DfLogicalPlanner {
         let plan = RangePlanRewriter::new(table_provider, query_ctx.clone())
             .rewrite(result)
             .await?;
+        let plan = CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(plan)?;
 
         // Optimize logical plan by extension rules
         let plan = self
@@ -697,32 +699,35 @@ impl DfLogicalPlanner {
         query_ctx: QueryContextRef,
         native_route_allowed: bool,
     ) -> Result<LogicalPlan> {
-        let mut engine_context = self.derive_session_state_with_scheduled_time(query_ctx)?;
+        let engine_context = self.derive_session_state_with_scheduled_time(query_ctx)?;
         let query_ctx = engine_context.query_ctx();
+        let mut scheduled_state = engine_context.state().clone();
         // Whether the statement is offered to the native fused-series compiler. This is the one
         // switch the route reads: it states what the query asks for, and no source of it is derived
         // from the fallback option, which answers a distributed plan that cannot be pushed down.
-        let native_promql = engine_context
-            .state()
+        let native_promql = scheduled_state
             .config_options()
             .extensions
             .get::<NativePromqlExtension>()
             .is_some_and(|options| options.requested);
         let promql_annotations = query_ctx.remote_query_id().map(promql_annotation_collector);
         if let Some(collector) = &promql_annotations {
-            engine_context
+            scheduled_state
                 .config_mut()
                 .options_mut()
                 .extensions
                 .insert(collector.clone());
         }
+        let plan_decoder = Arc::new(DefaultPlanDecoder::new(
+            scheduled_state.clone(),
+            &query_ctx,
+        )?);
         let table_provider = DfTableSourceProvider::new(
             self.engine_state.catalog_manager().clone(),
             self.engine_state.disallow_cross_catalog_query(),
-            query_ctx,
-            engine_context.new_plan_decoder()?,
-            engine_context
-                .state()
+            query_ctx.clone(),
+            plan_decoder,
+            scheduled_state
                 .config_options()
                 .sql_parser
                 .enable_ident_normalization,
@@ -739,9 +744,10 @@ impl DfLogicalPlanner {
         .map_err(BoxedError::new)
         .context(QueryPlanSnafu)?;
 
+        let context = QueryEngineContext::new(scheduled_state, query_ctx);
         Ok(self
             .engine_state
-            .optimize_by_extension_rules(plan, &engine_context)?)
+            .optimize_by_extension_rules(plan, &context)?)
     }
 
     #[tracing::instrument(skip_all)]

@@ -30,6 +30,8 @@ pub struct SketchSamplingInfo {
     pub fingerprint: u64,
     /// Sum of squared per-file weights. Each weight is the maximum represented rows
     /// across the requested operations on that file, or zero if none contribute.
+    /// On early return, row weights reflect only the operations examined; the file
+    /// selection counts and fingerprint still identify the original sample.
     pub rows_squared_sum: f64,
     pub max_file_rows: u64,
 }
@@ -141,6 +143,8 @@ pub enum SketchStatus {
 }
 
 /// File counts are distinct across the window, not sums of per-bucket counts.
+/// Incomplete results may stop at the first gap for this column and algorithm.
+/// Contribution counts then describe only the files examined, not the whole window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SketchCoverage {
     pub status: SketchStatus,
@@ -159,6 +163,7 @@ pub struct ColumnSketchResult {
     pub column_id: ColumnId,
     pub query: SketchQuery,
     /// Nonempty buckets wholly inside the requested range; `missing_files` may be nonzero.
+    /// On incomplete coverage these diagnostics need not include later files.
     pub buckets: Vec<SketchBucket>,
     /// Unusable files intersecting the requested range; absence is not treated as zero rows.
     pub gaps: Vec<SketchGap>,
