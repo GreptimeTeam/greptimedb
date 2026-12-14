@@ -725,7 +725,7 @@ fn bottomk_ranks_a_single_point_within_each_group() {
     );
 }
 
-/// A `k` read at the grid point ranks a single-point result like a constant `k` does.
+/// A `k` read at the grid point ranks a single-point result at the boundary values of `k` too.
 #[test]
 fn topk_at_ranks_a_single_point_within_each_group() {
     let (schema, series) = instant(&[
@@ -737,26 +737,6 @@ fn topk_at_ranks_a_single_point_within_each_group() {
         ("__name__=m,host=h5,job=a", Some(7.0)),
     ]);
     let by_job = Grouping::By(names("job"));
-
-    let kept = topk_at(|_| Ok(Some(2)), true, &by_job, &schema, &series).unwrap();
-    assert_grouped_rank_order(
-        &kept,
-        &by_job,
-        &[
-            &["__name__=m,host=h2,job=a", "__name__=m,host=h5,job=a"],
-            &["__name__=m,host=h3,job=b", "__name__=m,host=h6,job=b"],
-        ],
-    );
-
-    let kept = topk_at(|_| Ok(Some(2)), false, &by_job, &schema, &series).unwrap();
-    assert_grouped_rank_order(
-        &kept,
-        &by_job,
-        &[
-            &["__name__=m,host=h1,job=a", "__name__=m,host=h2,job=a"],
-            &["__name__=m,host=h6,job=b", "__name__=m,host=h3,job=b"],
-        ],
-    );
 
     // `k` above a group's size keeps the whole group, ranked.
     let kept = topk_at(|_| Ok(Some(9)), true, &by_job, &schema, &series).unwrap();

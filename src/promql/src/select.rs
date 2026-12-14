@@ -170,9 +170,6 @@ pub fn topk_at(
             }
         }
     }
-    // Only a single point ranks the result, listing each group's members together; a group's own
-    // position is left open. A grid of several points answers one series per input, in the order
-    // the input arrived in.
     if points != 1 {
         order.extend(0..series.len());
     }
