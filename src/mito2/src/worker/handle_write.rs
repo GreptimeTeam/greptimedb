@@ -863,6 +863,7 @@ mod tests {
     use api::v1::helper::{tag_column_schema, time_index_column_schema};
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, Row, Rows};
+    use common_error::ext::ErrorExt;
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
@@ -1349,9 +1350,23 @@ mod tests {
         rx: oneshot::Receiver<Result<AffectedRows>>,
         version_control: crate::region::version::VersionControlRef,
     ) {
-        // All contexts are consumed and waiters are notified with the error.
+        // All contexts are consumed and waiters are notified with the error
+        // of the log store.
         assert!(region_ctxs.is_empty());
-        assert!(rx.await.unwrap().is_err());
+        let error = rx.await.unwrap().unwrap_err();
+        let crate::error::Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let crate::error::Error::WriteWal { source, .. } = source.as_ref() else {
+            panic!("unexpected error: {source:?}");
+        };
+        assert!(
+            matches!(
+                source.as_any().downcast_ref::<LogStoreError>(),
+                Some(LogStoreError::IllegalState { .. })
+            ),
+            "unexpected error: {source:?}"
+        );
         let current = version_control.current();
         assert_eq!(current.last_sequence, 1);
         assert_eq!(current.committed_sequence, 0);
