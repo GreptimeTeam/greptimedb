@@ -48,6 +48,7 @@ use crate::sst::file::RegionFileId;
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows_for_key, column_metadata_to_column_schema, put_rows,
+    rows_schema,
 };
 use crate::time_provider::mock::MockTimeProvider;
 
@@ -4854,6 +4855,117 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     assert_files().await;
     assert_eq!(
         (0..20).map(|ts| ts * 1000).collect::<Vec<_>>(),
+        sorted_scan_timestamps(&engine, region_id).await
+    );
+    engine.stop().await.unwrap();
+}
+
+/// Compaction must not turn a missing input SST into a manifest edit that forgets the file.
+/// The failed unit keeps every input referenced, so restoring the object and retrying rewrites
+/// the same rows instead of losing them.
+#[tokio::test]
+async fn test_compaction_fails_closed_on_missing_input_sst() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let create = CreateRequestBuilder::new()
+        .insert_option("compaction.type", "twcs")
+        .insert_option("compaction.twcs.time_window", "1h")
+        .build();
+    let columns = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for ts in 0..4 {
+        put_and_flush(&engine, region_id, &columns, ts..ts + 1).await;
+    }
+
+    let region = engine.get_region(region_id).unwrap();
+    let store = region.access_layer.object_store().clone();
+    let table_dir = region.table_dir().to_string();
+    let path_type = region.access_layer.path_type();
+    let live_ids = || {
+        region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.keys().copied())
+            .collect::<HashSet<_>>()
+    };
+    let mut files: Vec<_> = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files().cloned())
+        .collect();
+    assert_eq!(4, files.len());
+    files.sort_unstable_by_key(|file| file.meta_ref().sequence);
+    let before = live_ids();
+    // Keep the object bytes so the retry sees exactly the file that went missing.
+    let missing = files[2].clone();
+    let missing_path = missing.file_path(&table_dir, path_type);
+    let bytes = store.read(&missing_path).await.unwrap().to_vec();
+    store.delete(&missing_path).await.unwrap();
+
+    let err = engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest::default()),
+        )
+        .await
+        .expect_err("compaction must fail when a selected input is missing");
+    let missing_id = missing.file_id().file_id().to_string();
+    let mut chain = Vec::new();
+    let mut missing_object = false;
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(error) = current {
+        chain.push(error.to_string());
+        // `source()` of a snafu variant exposes the shared `Arc<Error>` itself.
+        if let Some(error) = error.downcast_ref::<crate::error::Error>() {
+            missing_object |= error.is_object_not_found();
+        } else if let Some(error) = error.downcast_ref::<Arc<crate::error::Error>>() {
+            missing_object |= error.is_object_not_found();
+        }
+        current = error.source();
+    }
+    // Name the file it could not read. A failure reported for another SST, or a bare
+    // "not found" without the file identity, must not pass this test.
+    assert!(
+        chain.iter().any(|message| message.contains(&missing_id)),
+        "compaction failed without reporting the missing SST {missing_id}: {chain:?}"
+    );
+    assert!(
+        missing_object,
+        "compaction did not fail on a missing object: {chain:?}"
+    );
+    // Nothing was published: the failed unit keeps every input, including the missing one.
+    assert_eq!(before, live_ids());
+    assert_eq!(
+        before,
+        region
+            .manifest_ctx
+            .manifest()
+            .await
+            .files
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>()
+    );
+
+    // Restoring the object lets the next compaction rewrite the same rows.
+    store.write(&missing_path, bytes).await.unwrap();
+    compact(&engine, region_id).await;
+    assert_eq!(1, live_ids().len());
+    assert_eq!(
+        (0..4).map(|ts| ts * 1000).collect::<Vec<_>>(),
         sorted_scan_timestamps(&engine, region_id).await
     );
     engine.stop().await.unwrap();
