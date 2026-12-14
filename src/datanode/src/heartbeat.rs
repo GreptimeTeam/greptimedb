@@ -155,6 +155,8 @@ impl HeartbeatTask {
         })
     }
 
+    /// Opens a heartbeat stream and spawns the task that handles its responses.
+    /// `leases_notifier` is notified after each handled response that carries a region lease.
     pub async fn create_streams(
         meta_client: &MetaClient,
         local_gc_enabled: bool,
@@ -254,7 +256,7 @@ impl HeartbeatTask {
     pub async fn start(
         &self,
         event_receiver: RegionServerEventReceiver,
-        notify: Option<Arc<Notify>>,
+        leases_notifier: Option<Arc<Notify>>,
     ) -> Result<()> {
         let Some((running, mut shutdown)) = self.try_mark_running() else {
             warn!("Heartbeat task started multiple times");
@@ -288,7 +290,7 @@ impl HeartbeatTask {
             running.clone(),
             handler_executor.clone(),
             mailbox.clone(),
-            notify.clone(),
+            leases_notifier.clone(),
             quit_signal.clone(),
         )
         .await?;
@@ -543,7 +545,7 @@ impl HeartbeatTask {
                             running.clone(),
                             handler_executor.clone(),
                             mailbox.clone(),
-                            notify.clone(),
+                            leases_notifier.clone(),
                             quit_signal.clone(),
                         )
                         .await
