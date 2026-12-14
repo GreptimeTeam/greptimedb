@@ -67,7 +67,7 @@ fn narthex_partition_filter_ignores_empty_and_matching_rules() {
 }
 
 #[test]
-fn column_positions_keep_first_match_and_tag_order() {
+fn column_positions_keep_first_match() {
     use datatypes::arrow::datatypes::{DataType, Field};
     let schema = Arc::new(Schema::new(vec![
         Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
@@ -76,7 +76,7 @@ fn column_positions_keep_first_match_and_tag_order() {
         Field::new("tag_a", DataType::Utf8, true),
         Field::new("tag_b", DataType::Utf8, true),
     ]));
-    let positions = column_positions(&schema);
+    let positions = format::column_positions(&schema);
     for field in schema.fields() {
         assert_eq!(
             positions.get(field.name().as_str()),
@@ -85,35 +85,6 @@ fn column_positions_keep_first_match_and_tag_order() {
             field.name()
         );
     }
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![10])),
-            Arc::new(UInt64Array::from(vec![20])),
-            Arc::new(StringArray::from(vec![Some("b")])),
-            Arc::new(StringArray::from(vec![Some("a")])),
-            Arc::new(StringArray::from(vec![Some("first")])),
-        ],
-    )
-    .unwrap();
-    // Tags are sorted by name, so the resolved arrays follow that order rather than
-    // the batch column order, and a duplicated name resolves to its first column.
-    let mut tags = vec![(3u32, "tag_b".to_string()), (2u32, "tag_a".to_string())];
-    tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-    let batch_schema = batch.schema();
-    let positions = column_positions(&batch_schema);
-    let resolved = tags
-        .iter()
-        .map(|(id, name)| {
-            let strings = batch
-                .column(positions[name.as_str()])
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            (*id, strings.value(0))
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(resolved, vec![(2, "a"), (3, "b")]);
 }
 
 async fn fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {

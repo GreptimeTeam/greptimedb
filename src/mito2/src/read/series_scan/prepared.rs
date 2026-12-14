@@ -81,16 +81,6 @@ fn invalid(reason: impl Into<String>) -> Error {
     .build()
 }
 
-/// Resolves column names to their first position in one pass: `Schema::index_of`
-/// rescans the fields for every name, which is quadratic over a wide schema.
-fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
-    let mut positions = HashMap::with_capacity(schema.fields().len());
-    for (index, field) in schema.fields().iter().enumerate() {
-        positions.entry(field.name().as_str()).or_insert(index);
-    }
-    positions
-}
-
 /// Errors are shared too: a failed execution must not restart discovery in another partition.
 #[derive(Default)]
 pub(crate) struct Preparation {
@@ -427,7 +417,7 @@ impl ColumnarPreparedSource {
             tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.discovered_keys = discovered_keys;
-            let positions = column_positions(&schema);
+            let positions = format::column_positions(&schema);
             let projection = request
                 .projection
                 .iter()
@@ -600,7 +590,7 @@ impl ColumnarPreparedSource {
                     .downcast_ref::<UInt64Array>()
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let batch_schema = batch.schema();
-                let positions = column_positions(&batch_schema);
+                let positions = format::column_positions(&batch_schema);
                 let tag_arrays = tags
                     .iter()
                     .map(|(id, name)| {

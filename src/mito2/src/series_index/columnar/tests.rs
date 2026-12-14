@@ -410,6 +410,81 @@ async fn aggregation_projection_and_independent_reads() {
     assert!(reader.read(req).is_err());
 }
 
+#[tokio::test]
+async fn reordered_repeated_projection_keeps_requested_order() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        ..Default::default()
+    };
+    let a = new_sparse_primary_key(&["", "x"], &meta, 1, 10);
+    let b = new_sparse_primary_key(&["b", "y"], &meta, 1, 20);
+    let handle = build(&format, &store, &[batch(&[a, b], false, 0)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let projection = ["tag_1", TABLE_ID_COLUMN, "tag_1", TSID_COLUMN, "tag_0"];
+    let batches = reader
+        .read(request(&projection))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        assert_eq!(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            projection.to_vec()
+        );
+        let tag_1 = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let repeated_tag_1 = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let table_id = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let tsid = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let tag_0 = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            assert_eq!(tag_1.value(row), repeated_tag_1.value(row));
+            rows.push((
+                tag_1.value(row).to_owned(),
+                tag_0.value(row).to_owned(),
+                table_id.value(row),
+                tsid.value(row),
+            ));
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        vec![
+            ("x".to_owned(), "".to_owned(), 1, 10),
+            ("y".to_owned(), "b".to_owned(), 1, 20),
+        ]
+    );
+}
+
 /// Reads every series row as `(tsid, row count, tag_0)` in artifact order.
 async fn read_rows(
     format: &ColumnarSeriesFormat,

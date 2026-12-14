@@ -14,7 +14,7 @@
 
 //! Reader and writer interfaces for native series and samples files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::arrow::buffer::ScalarBuffer;
-use datatypes::arrow::datatypes::{Field, SchemaRef};
+use datatypes::arrow::datatypes::{Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
@@ -345,6 +345,16 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
         Ok(Box::pin(self.read(request)?.map_ok(MergeSamples::Batch)))
     }
+}
+
+/// Resolves column names to their first position in one pass: `Schema::index_of`
+/// rescans the fields for every name, which is quadratic over a wide schema.
+pub(crate) fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
+    let mut positions = HashMap::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        positions.entry(field.name().as_str()).or_insert(index);
+    }
+    positions
 }
 
 /// Reads a column ID from an artifact schema field.
