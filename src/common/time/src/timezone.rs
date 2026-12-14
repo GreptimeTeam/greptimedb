@@ -126,7 +126,8 @@ impl Timezone {
     /// Within the base period in effect at `at`, takes the smallest offset seen on at least three
     /// month starts of that year, rather than tzdata's base offset alone: tzdata marks Irish winter
     /// time as negative DST, and short shifts such as Morocco's Ramadan time must not count as
-    /// standard time. Falls back to the base offset when no offset reaches three month starts.
+    /// standard time. Falls back to the base offset when no offset reaches three month starts, and
+    /// never exceeds it, so a zone on DST for most of the year before a base change keeps its base.
     pub fn standard_offset_at(&self, at: DateTime<Utc>) -> i64 {
         match self {
             Self::Offset(offset) => offset.local_minus_utc().into(),
@@ -146,6 +147,7 @@ impl Timezone {
                     .min()
                     .copied()
                     .unwrap_or_else(|| base_at.num_seconds())
+                    .min(base_at.num_seconds())
             }
         }
     }
@@ -222,6 +224,16 @@ mod tests {
                 expected,
                 almaty.standard_offset_at(at),
                 "Almaty 2024-{month}-{day}"
+            );
+        }
+        // Amman spent most of 2022 on +03:00 DST before moving permanently to +03:00 in October
+        let amman = Timezone::from_tz_string("Asia/Amman").unwrap();
+        for (month, day, expected) in [(1, 15, 2 * 3600), (7, 1, 2 * 3600), (12, 1, 3 * 3600)] {
+            let at = Utc.with_ymd_and_hms(2022, month, day, 0, 0, 0).unwrap();
+            assert_eq!(
+                expected,
+                amman.standard_offset_at(at),
+                "Amman 2022-{month}-{day}"
             );
         }
     }
