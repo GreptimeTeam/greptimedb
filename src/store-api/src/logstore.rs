@@ -78,23 +78,27 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// append, so that the caller can submit more batches before it awaits
     /// the ticket.
     ///
-    /// The batches of one caller are admitted in call order and their tickets
-    /// complete in admission order. A ticket completes with what
-    /// [`Self::append_batch`] would return for the batch. An error returned
-    /// here means the batch was not admitted.
+    /// A ticket completes with what [`Self::append_batch`] would return for
+    /// the batch. An error returned here means the batch was not admitted.
+    ///
+    /// The batches of one caller are admitted in call order. A ticket succeeds
+    /// only after every earlier ticket of the caller has completed, while a
+    /// ticket may fail before earlier ones complete. A batch without entries
+    /// completes at once.
     ///
     /// An implementation that returns a ticket before the append completes
     /// must assign entry ids itself: the caller may submit its next batch
     /// before the previous ticket completes, so ids the caller assigns could
     /// repeat those of the previous batch.
     ///
-    /// The default appends the batch and returns a completed ticket.
+    /// The default appends the batch and returns a ticket completed with the
+    /// outcome.
     async fn submit_batch(
         &self,
         entries: Vec<Entry>,
     ) -> Result<AppendTicket<Self::Error>, Self::Error> {
-        let response = self.append_batch(entries).await?;
-        Ok(Box::pin(std::future::ready(Ok(response))))
+        let result = self.append_batch(entries).await;
+        Ok(Box::pin(std::future::ready(result)))
     }
 
     /// Creates a new `EntryStream` to asynchronously generates `Entry` with ids

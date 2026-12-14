@@ -1044,8 +1044,8 @@ impl LogStore for ObjectStoreLogStore {
         match self.ack_mode {
             AckMode::Durable => self.send_append(entries).await,
             AckMode::Enqueued => {
-                let response = self.append_batch(entries).await?;
-                Ok(Box::pin(std::future::ready(Ok(response))))
+                let result = self.append_batch(entries).await;
+                Ok(Box::pin(std::future::ready(result)))
             }
         }
     }
@@ -7906,13 +7906,13 @@ mod tests {
         region_id: RegionId,
         data: &str,
     ) -> AppendTicket<Error> {
-        match store
-            .submit_batch(vec![entry(store, region_id, data)])
-            .await
-        {
-            Ok(ticket) => ticket,
-            Err(error) => panic!("unexpected error: {error:?}"),
-        }
+        timeout(
+            WAIT,
+            store.submit_batch(vec![entry(store, region_id, data)]),
+        )
+        .await
+        .unwrap()
+        .expect("submit a batch")
     }
 
     /// Submits a batch and seals it as an object of its own, whose create
@@ -7953,6 +7953,15 @@ mod tests {
             .unwrap();
         assert!(is_pending(&mut first));
         assert!(is_pending(&mut second));
+        let empty = store.submit_batch(Vec::new()).await.expect("submit");
+        assert!(
+            empty
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .last_entry_ids
+                .is_empty()
+        );
 
         store.release_creates();
         let second = timeout(WAIT, second).await.unwrap().unwrap();
@@ -7969,15 +7978,31 @@ mod tests {
     #[tokio::test]
     async fn test_store_submitted_batches_complete_in_order_across_objects() {
         let _serialized = SERIALIZED.lock().await;
-        let store = open(memory_store(), &manual()).await;
+        let (store, _io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
         let region_id = region(1);
-        store.hold_creates();
-        let mut first = submit_and_seal(&store, region_id, "a1", 1).await;
-        let mut second = submit_and_seal(&store, region_id, "a2", 2).await;
+        let mut first = submit(&store, region_id, "a1").await;
+        let mut second = submit(&store, region_id, "a2").await;
+        let mut releases = parked_operations(&mut parked, 2).await;
+
+        // Object 2 is created first, but its ticket waits for object 1.
+        releases.remove(&2).unwrap().send(true).unwrap();
+        timeout(WAIT, async {
+            while !inspect_actor(&store, |actor| {
+                actor.sealed.iter().any(|batch| {
+                    batch.object_seq == 2 && matches!(batch.state, CreateState::Created)
+                })
+            })
+            .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(is_pending(&mut first));
         assert!(is_pending(&mut second));
 
-        store.release_creates();
+        releases.remove(&1).unwrap().send(true).unwrap();
         let second = timeout(WAIT, second).await.unwrap().unwrap();
         let first = first.now_or_never().unwrap().unwrap();
         assert_eq!(HashMap::from([(region_id, id(1, 1))]), first.last_entry_ids);
@@ -8007,11 +8032,17 @@ mod tests {
             );
         }
 
-        // A later batch succeeds above the ids of the failed ones.
         store.allow_creates();
+        let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
         let third = submit(&store, region_id, "a3").await;
         store.wait_for_admitted_appends(3).await.unwrap();
         store.seal_open_batch().await.unwrap();
+        // The acknowledgement is timed when the actor answers, before the
+        // ticket is polled.
+        assert_eq!(
+            acknowledged + 1,
+            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count()
+        );
         let third = timeout(WAIT, third).await.unwrap().unwrap();
         assert!(third.last_entry_ids[&region_id] > id(2, 1));
         store.stop().await.unwrap();
@@ -8063,10 +8094,7 @@ mod tests {
         assert!((&mut blocked).now_or_never().is_none());
 
         store.release_creates();
-        match timeout(WAIT, blocked).await.unwrap() {
-            Ok(ticket) => tickets.push(ticket),
-            Err(error) => panic!("unexpected error: {error:?}"),
-        }
+        tickets.push(timeout(WAIT, blocked).await.unwrap().expect("submit"));
         for (index, ticket) in tickets.into_iter().enumerate() {
             let response = timeout(WAIT, ticket).await.unwrap().unwrap();
             assert_eq!(
@@ -8075,7 +8103,6 @@ mod tests {
             );
         }
 
-        // A stopped store refuses the batch when it is submitted.
         store.begin_stop();
         let error = store
             .submit_batch(vec![entry(&store, region_id, "late")])

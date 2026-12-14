@@ -20,9 +20,7 @@ pub(crate) mod entry_reader;
 pub(crate) mod raw_entry_reader;
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::mem;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -37,7 +35,7 @@ use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
-use store_api::logstore::{AppendBatchResponse, LogStore, WalReadUpperBound};
+use store_api::logstore::{AppendBatchResponse, AppendTicket, LogStore, WalReadUpperBound};
 use store_api::storage::RegionId;
 use tokio::sync::watch;
 
@@ -389,7 +387,7 @@ impl<S: LogStore> Wal<S> {
 
 /// Completes with the outcome of a WAL batch submitted by
 /// [`WalWriter::submit_to_wal`].
-pub type WalTicket = Pin<Box<dyn Future<Output = Result<AppendBatchResponse>> + Send + Sync>>;
+pub type WalTicket = AppendTicket<crate::error::Error>;
 
 /// WAL batch writer.
 pub struct WalWriter<S: LogStore> {
@@ -660,6 +658,13 @@ mod tests {
         let ticket = writer.submit_to_wal().await.unwrap();
         let response = ticket.now_or_never().unwrap().unwrap();
         assert_eq!(HashMap::from([(a, 1), (b, 2)]), response.last_entry_ids);
+        // An append that fails, here on a gap in the entry ids, is admitted and
+        // completes its ticket with the error.
+        writer
+            .add_entry(a, 3, &entry, &Provider::raft_engine_provider(a.as_u64()))
+            .unwrap();
+        let ticket = writer.submit_to_wal().await.unwrap();
+        assert!(ticket.now_or_never().unwrap().is_err());
 
         // So does Noop, whose ticket holds what its append returns.
         let wal = Wal::new(Arc::new(NoopLogStore));

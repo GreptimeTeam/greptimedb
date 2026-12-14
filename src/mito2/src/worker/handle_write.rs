@@ -866,7 +866,7 @@ mod tests {
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{ArrayRef, StringArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
-    use futures::stream;
+    use futures::{FutureExt, stream};
     use log_store::error::{
         Error as LogStoreError, IllegalStateSnafu, InvalidProviderSnafu, Result as LogStoreResult,
     };
@@ -911,13 +911,16 @@ mod tests {
     }
 
     /// A log store that fails to build entries for `failing_region`, fails the
-    /// whole batch when `fail_append` is true, and admits the batch but fails
-    /// its ticket when `fail_ticket` is true.
+    /// whole batch when `fail_append` is true, refuses to admit it when
+    /// `refuse_submit` is true, and completes its ticket from `pending_ticket`
+    /// when one is set.
     #[derive(Debug, Default)]
     struct MockLogStore {
         failing_region: Option<RegionId>,
         fail_append: bool,
-        fail_ticket: bool,
+        refuse_submit: bool,
+        pending_ticket:
+            std::sync::Mutex<Option<oneshot::Receiver<LogStoreResult<AppendBatchResponse>>>>,
     }
 
     #[async_trait::async_trait]
@@ -944,11 +947,15 @@ mod tests {
             &self,
             entries: Vec<Entry>,
         ) -> LogStoreResult<AppendTicket<Self::Error>> {
-            if self.fail_ticket {
-                return Ok(Box::pin(async { IllegalStateSnafu {}.fail() }));
+            if self.refuse_submit {
+                return IllegalStateSnafu {}.fail();
             }
-            let response = self.append_batch(entries).await?;
-            Ok(Box::pin(std::future::ready(Ok(response))))
+            let pending = self.pending_ticket.lock().unwrap().take();
+            if let Some(pending) = pending {
+                return Ok(Box::pin(async move { pending.await.unwrap() }));
+            }
+            let result = self.append_batch(entries).await;
+            Ok(Box::pin(std::future::ready(result)))
         }
 
         async fn read(
@@ -1097,12 +1104,14 @@ mod tests {
         };
         let version_control = ctx.version_control().clone();
         let mut contexts = HashMap::from([(region_id, ctx)]);
-        let submitted = submit_wal(&wal, &mut contexts).await;
-        if skip_wal {
-            assert!(matches!(submitted, Submitted::NoWal));
-        } else {
-            assert!(matches!(submitted, Submitted::Failed));
-            assert!(contexts.is_empty());
+        match submit_wal(&wal, &mut contexts).await {
+            Submitted::NoWal => assert!(skip_wal),
+            Submitted::Ticket(ticket) => {
+                assert!(!skip_wal);
+                assert!(!complete_wal(ticket.await, &mut contexts));
+                assert!(contexts.is_empty());
+            }
+            Submitted::Failed => panic!("the batch is not admitted"),
         }
         if skip_wal {
             let ctx = contexts.get_mut(&region_id).unwrap();
@@ -1281,18 +1290,17 @@ mod tests {
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
 
-        assert!(matches!(
-            submit_wal(&wal, &mut region_ctxs).await,
-            Submitted::Failed
-        ));
+        // The append error comes in the ticket.
+        let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+        assert!(!complete_wal(ticket.await, &mut region_ctxs));
         check_wal_failure(region_ctxs, rx, version_control).await;
     }
 
     #[tokio::test]
-    async fn test_write_wal_ticket_failure() {
+    async fn test_write_wal_submit_failure() {
         let region_id = RegionId::new(1, 1);
         let wal = Wal::new(Arc::new(MockLogStore {
-            fail_ticket: true,
+            refuse_submit: true,
             ..Default::default()
         }));
 
@@ -1301,9 +1309,34 @@ mod tests {
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
 
-        let ticket = submit_ticket(&wal, &mut region_ctxs).await;
+        assert!(matches!(
+            submit_wal(&wal, &mut region_ctxs).await,
+            Submitted::Failed
+        ));
+        check_wal_failure(region_ctxs, rx, version_control).await;
+    }
+
+    #[tokio::test]
+    async fn test_write_wal_pending_ticket_failure() {
+        let region_id = RegionId::new(1, 1);
+        let (ticket_tx, ticket_rx) = oneshot::channel();
+        let wal = Wal::new(Arc::new(MockLogStore {
+            pending_ticket: std::sync::Mutex::new(Some(ticket_rx)),
+            ..Default::default()
+        }));
+
+        let mut region_ctxs = HashMap::new();
+        let (ctx, mut rx) = new_region_ctx(region_id, false);
+        let version_control = ctx.version_control().clone();
+        region_ctxs.insert(region_id, ctx);
+
+        let mut ticket = submit_ticket(&wal, &mut region_ctxs).await;
         // The admitted batch keeps its waiters until the ticket completes.
+        assert!((&mut ticket).now_or_never().is_none());
+        assert!(rx.try_recv().is_err());
         assert_eq!(1, region_ctxs.len());
+
+        ticket_tx.send(IllegalStateSnafu {}.fail()).unwrap();
         assert!(!complete_wal(ticket.await, &mut region_ctxs));
         check_wal_failure(region_ctxs, rx, version_control).await;
     }
