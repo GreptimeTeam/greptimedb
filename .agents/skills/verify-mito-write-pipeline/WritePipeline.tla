@@ -199,8 +199,8 @@ ExternalDemote ==
 \* schedule_flush nor schedule_flush_task rechecks the role. The guard admits an undrained freeze
 \* in any downgrading state, for example after a later apply, which the code cannot reach. This
 \* sound over-approximation is kept on purpose: the narrow race is reachable, and excluding every
-\* undrained downgrading freeze would hide it. A staging region with rows is refused; schedule_flush returns on empty memtables and
-\* merges into an active flush.
+\* undrained downgrading freeze would hide it. A staging region with rows is refused;
+\* schedule_flush returns on empty memtables and merges into an active flush.
 Freeze ==
   /\ WorkerFree
   /\ role \in {"Writable", "Downgrading"}
