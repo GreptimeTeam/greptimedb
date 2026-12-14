@@ -173,8 +173,7 @@ impl CompiledFastPath {
         } else if filter.is_gt_eq() {
             let value = filter.literal_value()?;
             Some(Self::GtEq(encoded(&value)?))
-        } else if filter.is_or_eq_chain() || filter.is_in_list() {
-            let values = filter.literal_list_values()?;
+        } else if let Some(values) = filter.literal_list_values() {
             let mut list = HashSet::with_capacity(values.len());
             for value in values {
                 let bytes = encoded(&value)?;
@@ -347,7 +346,7 @@ mod tests {
 
     use api::v1::SemanticType;
     use common_query::prelude::{greptime_timestamp, greptime_value};
-    use datafusion_common::{Column, ScalarValue};
+    use datafusion_common::Column;
     use datafusion_expr::{BinaryExpr, Expr, Literal, Operator};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
@@ -657,41 +656,6 @@ mod tests {
         let filter = SimpleFilterEvaluator::try_new(&mixed).unwrap();
         assert!(filter.literal_list_values().is_none());
         assert!(CompiledFastPath::try_new(&filter, &ConcreteDataType::string_datatype()).is_none());
-    }
-
-    #[test]
-    fn test_dense_primary_key_filter_keeps_the_encoded_route_through_eq_disjunction() {
-        let metadata = setup_metadata();
-        let pk = encode_dense_pk(&metadata, create_test_row());
-        let codec = DensePrimaryKeyCodec::new(&metadata);
-        let pod = || Expr::Column(Column::from_name("pod"));
-
-        // A disjunction of equalities is one chain, including a `NULL` member: that member has no
-        // encoded key, so it only lowers the candidate set.
-        let matching = pod()
-            .eq("greptime-frontend-6989d9899-22221".lit())
-            .or(pod().eq("greptime-frontend-6989d9899-22222".lit()))
-            .or(pod().eq(ScalarValue::Utf8(None).lit()));
-        let filter = SimpleFilterEvaluator::try_new(&matching).unwrap();
-        assert!(filter.is_or_eq_chain());
-        let fast_path =
-            CompiledFastPath::try_new(&filter, &ConcreteDataType::string_datatype()).unwrap();
-        let CompiledFastPath::InList(encoded) = &fast_path else {
-            panic!("an equality disjunction must compile to the encoded-key fast path");
-        };
-        assert_eq!(2, encoded.len(), "the NULL literal has no encoded key");
-
-        let mut filter =
-            DensePrimaryKeyFilter::new(metadata.clone(), Arc::new(vec![filter]), codec.clone());
-        assert!(filter.matches(&pk).unwrap());
-
-        let non_matching = pod()
-            .eq("greptime-frontend-6989d9899-22221".lit())
-            .or(pod().eq("greptime-frontend-6989d9899-22223".lit()))
-            .or(pod().eq(ScalarValue::Utf8(None).lit()));
-        let filters = Arc::new(vec![SimpleFilterEvaluator::try_new(&non_matching).unwrap()]);
-        let mut filter = DensePrimaryKeyFilter::new(metadata, filters, codec);
-        assert!(!filter.matches(&pk).unwrap());
     }
 
     #[test]

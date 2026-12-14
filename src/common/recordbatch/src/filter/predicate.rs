@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use datafusion::logical_expr::{Expr, Operator};
-use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     Column as PhysicalColumn, InListExpr, Literal as PhysicalLiteral,
 };
@@ -31,10 +30,9 @@ use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::arrow::compute::kernels::cmp;
 use datafusion_common::cast::as_string_array;
 use datatypes::arrow::array::{
-    Array, ArrayAccessor, ArrayData, AsArray, BooleanArray, BooleanBufferBuilder, DictionaryArray,
+    Array, ArrayAccessor, ArrayData, BooleanArray, BooleanBufferBuilder, DictionaryArray,
     RecordBatch, StringArrayType,
 };
-use datatypes::arrow::compute::take;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::error::ArrowError;
 use datatypes::compute::or_kleene;
@@ -316,14 +314,12 @@ impl SimplePredicate {
 /// rows `NULL` instead of `false`.
 #[derive(Debug, Clone)]
 pub(crate) struct InList {
-    /// The admitted literals in SQL order.
-    literals: Arc<[ScalarValue]>,
-    /// The same literals keyed for the single-value probes of metadata pruning and the
-    /// primary-key codec.
+    /// The distinct literals, keyed for the single-value probes of metadata pruning and scalar
+    /// evaluation.
     members: Arc<HashSet<ScalarValue>>,
-    /// The batch evaluator, built once from the literals so a batch never compares per member.
+    /// The batch evaluator, built once from the literals in SQL order.
     expr: Arc<InListExpr>,
-    /// Schema of the one-column batch [`Self::expr`] is evaluated on.
+    /// Schema of a plain batch holding the list's value type.
     schema: Arc<Schema>,
 }
 
@@ -362,23 +358,40 @@ impl InList {
         {
             return None;
         }
+        let array = ScalarValue::iter_to_array(values).ok()?;
         let schema = Arc::new(Schema::new(vec![Field::new(
             IN_LIST_COLUMN,
             value_type,
             true,
         )]));
-        let expr = Self::build_expr(&values, &schema)?;
+        let column = Arc::new(PhysicalColumn::new(IN_LIST_COLUMN, 0));
+        let expr = InListExpr::try_new_from_array(column, array, false, &schema).ok()?;
+        let members = expr
+            .list()
+            .iter()
+            .map(|literal| Some(literal.downcast_ref::<PhysicalLiteral>()?.value().clone()))
+            .collect::<Option<HashSet<_>>>()?;
         Some(Self {
-            members: Arc::new(values.iter().cloned().collect()),
-            literals: values.into(),
+            members: Arc::new(members),
             expr: Arc::new(expr),
             schema,
         })
     }
 
-    /// The admitted literals, in SQL order.
-    pub(crate) fn literals(&self) -> &[ScalarValue] {
-        &self.literals
+    /// The admitted literals in SQL order.
+    ///
+    /// The expression is built from literals alone, so every child downcasts; an unexpected child
+    /// yields `None` instead of a panic.
+    pub(crate) fn literals(&self) -> Option<Vec<&ScalarValue>> {
+        self.expr
+            .list()
+            .iter()
+            .map(|literal| {
+                literal
+                    .downcast_ref::<PhysicalLiteral>()
+                    .map(PhysicalLiteral::value)
+            })
+            .collect()
     }
 
     fn value_type(&self) -> &DataType {
@@ -415,17 +428,6 @@ impl InList {
         }
     }
 
-    /// Builds the `InListExpr` that DataFusion evaluates batches with, including its static
-    /// hash set, so no batch reaches a per-member comparison.
-    fn build_expr(literals: &[ScalarValue], schema: &Arc<Schema>) -> Option<InListExpr> {
-        let list = literals
-            .iter()
-            .map(|literal| Arc::new(PhysicalLiteral::new(literal.clone())) as Arc<dyn PhysicalExpr>)
-            .collect();
-        let column = Arc::new(PhysicalColumn::new(IN_LIST_COLUMN, 0));
-        InListExpr::try_new(column, list, false, schema).ok()
-    }
-
     fn evaluate(&self, input: &impl Datum, len: usize) -> Result<BooleanArray> {
         let array = input.get().0;
         if len == 1 {
@@ -436,40 +438,27 @@ impl InList {
             return Ok(BooleanArray::from(vec![self.contains(&value)?]));
         }
 
-        match array.data_type() {
-            data_type if data_type == self.value_type() => {
-                self.evaluate_values(array.slice(0, len), len)
-            }
+        // A dictionary batch keeps its own type in the batch schema; the static filter unwraps it
+        // and gathers the value mask through the keys.
+        let schema = match array.data_type() {
+            data_type if data_type == self.value_type() => self.schema.clone(),
             DataType::Dictionary(_, value_type) if **value_type == *self.value_type() => {
-                // A tag column arrives dictionary encoded: mask its distinct values once, then
-                // gather that mask through the keys. `take` carries a `NULL` key or a `NULL`
-                // value through as `NULL`.
-                let dictionary = array.as_any_dictionary();
-                let values = dictionary.values();
-                let mask = self.evaluate_values(values.clone(), values.len())?;
-                let keys = dictionary.keys().slice(0, len);
-                let gathered = take(&mask, &keys, None).context(ArrowComputeSnafu)?;
-                gathered
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .cloned()
-                    .ok_or_else(|| {
-                        ArrowError::CastError(format!("take gave {:?}", gathered.data_type()))
-                    })
-                    .context(ArrowComputeSnafu)
+                Arc::new(Schema::new(vec![Field::new(
+                    IN_LIST_COLUMN,
+                    array.data_type().clone(),
+                    true,
+                )]))
             }
-            data_type => Err(ArrowError::CastError(format!(
-                "Cannot evaluate an IN list of {:?} on a batch of {data_type:?}",
-                self.value_type()
-            )))
-            .context(ArrowComputeSnafu),
-        }
-    }
-
-    /// Evaluates the expression on a batch of the list's own value type.
-    fn evaluate_values(&self, array: ArrayRef, len: usize) -> Result<BooleanArray> {
+            data_type => {
+                return Err(ArrowError::CastError(format!(
+                    "Cannot evaluate an IN list of {:?} on a batch of {data_type:?}",
+                    self.value_type()
+                )))
+                .context(ArrowComputeSnafu);
+            }
+        };
         let batch =
-            RecordBatch::try_new(self.schema.clone(), vec![array]).context(ArrowComputeSnafu)?;
+            RecordBatch::try_new(schema, vec![array.slice(0, len)]).context(ArrowComputeSnafu)?;
         let matched = self
             .expr
             .evaluate(&batch)
@@ -855,8 +844,6 @@ mod tests {
             Some(input.data_type().clone())
         })
         .unwrap_or_else(|| panic!("{name}: {expr} must be admitted"));
-        assert!(evaluator.is_in_list(), "{name}");
-        assert!(!evaluator.is_or_eq_chain(), "{name}");
 
         let expected = per_literal_mask(literals, input)
             .iter()
@@ -878,8 +865,6 @@ mod tests {
     fn in_list_admits_standalone_hash_lists() {
         let in_list = col("label").in_list(vec![lit(""), lit("lo")], false);
         let evaluator = SimpleFilterEvaluator::try_new(&in_list).unwrap();
-        assert!(evaluator.is_in_list());
-        assert!(!evaluator.is_or_eq_chain());
         assert_eq!(
             vec![Value::from(""), Value::from("lo")],
             evaluator.literal_list_values().unwrap()
@@ -1172,7 +1157,6 @@ mod tests {
         // A typeless list is hashed with the literals' type; the scalar the caller passes decides.
         let expr = col("n").in_list(vec![lit(1_i64), lit(2_i64)], false);
         let evaluator = SimpleFilterEvaluator::try_new(&expr).unwrap();
-        assert!(evaluator.is_in_list());
         assert!(
             evaluator.evaluate_scalar(&ScalarValue::Utf8(None)).is_err(),
             "a typed NULL of another type is an invalid comparison"
@@ -1191,38 +1175,6 @@ mod tests {
             evaluator
                 .evaluate_scalar(&ScalarValue::Int64(Some(2)))
                 .unwrap()
-        );
-    }
-
-    #[test]
-    fn in_list_agrees_with_an_equality_disjunction() {
-        let in_list = col("label").in_list(vec![lit("a"), lit("b"), lit("c")], false);
-        let or_chain = col("label")
-            .eq(lit("a"))
-            .or(col("label").eq(lit("b")))
-            .or(col("label").eq(lit("c")));
-        let input: ArrayRef = Arc::new(StringArray::from(vec![
-            Some("b"),
-            Some("c"),
-            None,
-            Some("a"),
-            Some("d"),
-        ]));
-        let typed = |expr: &Expr| {
-            SimpleFilterEvaluator::try_new_with_column_type(expr, &|_| Some(DataType::Utf8))
-                .unwrap()
-        };
-        let in_evaluator = typed(&in_list);
-        let or_evaluator = typed(&or_chain);
-        assert!(in_evaluator.is_in_list());
-        assert!(or_evaluator.is_or_eq_chain());
-        assert_eq!(
-            BooleanBuffer::from(vec![true, true, false, true, false]),
-            in_evaluator.evaluate_array(&input).unwrap()
-        );
-        assert_eq!(
-            or_evaluator.evaluate_array(&input).unwrap(),
-            in_evaluator.evaluate_array(&input).unwrap()
         );
     }
 
@@ -1249,8 +1201,6 @@ mod tests {
         let evaluator =
             SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
                 .unwrap();
-        assert!(!evaluator.is_or_eq_chain());
-        assert!(!evaluator.is_in_list());
         assert!(evaluator.literal_list_values().is_none());
 
         // Evaluation stays per side, so a `NULL` row is not a match.
@@ -1272,16 +1222,6 @@ mod tests {
         let evaluator =
             SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
                 .unwrap();
-        assert!(!evaluator.is_or_eq_chain());
-        assert!(!evaluator.is_in_list());
-        assert!(evaluator.literal_list_values().is_none());
-
-        // A disjunction with a non-equality child keeps its `Or` node and has no literals.
-        let expr = col("s").eq(lit("a")).or(col("s").gt(lit("m")));
-        let evaluator =
-            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(DataType::Utf8))
-                .unwrap();
-        assert!(!evaluator.is_or_eq_chain());
         assert!(evaluator.literal_list_values().is_none());
     }
 

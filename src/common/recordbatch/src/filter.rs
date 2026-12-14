@@ -202,11 +202,6 @@ impl SimpleFilterEvaluator {
         matches!(self.predicate, SimplePredicate::OrEqChain { .. })
     }
 
-    /// Returns true for a standalone `IN` list.
-    pub fn is_in_list(&self) -> bool {
-        matches!(self.predicate, SimplePredicate::InList(_))
-    }
-
     /// Returns the literal of a bare comparison, without discarding compound conditions.
     pub fn literal_value(&self) -> Option<Value> {
         let SimplePredicate::Comparison { literal, .. } = &self.predicate else {
@@ -226,8 +221,8 @@ impl SimpleFilterEvaluator {
                 })
                 .collect(),
             SimplePredicate::InList(in_list) => in_list
-                .literals()
-                .iter()
+                .literals()?
+                .into_iter()
                 .map(|literal| Value::try_from(literal.clone()).ok())
                 .collect(),
             _ => None,
