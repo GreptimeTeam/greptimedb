@@ -2118,7 +2118,9 @@ mod tests {
                 "unpartitioned metadata over one region",
                 &one_region,
                 1,
-                [Some(true), Some(true), Some(false)],
+                // A single region lets #11151 place the splittable `sum` partial there, so its
+                // remote plan carries aggregate state instead of a raw source.
+                [Some(true), Some(false), Some(false)],
             ),
             (
                 "unpartitioned metadata over two regions cut by time",
