@@ -4937,3 +4937,210 @@ fn an_aggregate_binds_the_kind_its_direct_input_answers_with() {
         "{error:?}"
     );
 }
+
+/// The body the empty-window tests fold: `vector(1) - on() (vector(2) or label_replace(...))`
+/// evaluates from no input at all and pairs one right-hand `{} = 2` and one `{k="b"} = 3` against
+/// `vector(1)` in the same, empty, match group.
+const LITERAL_BODY: &str =
+    r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
+
+/// [`execute_compiled_statement`] without the panics, so a test can read the error a run reports.
+fn try_execute_compiled_at(query: &str, at: u64) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
+    let at = Duration::from_secs(at);
+    let stmt = eval_stmt_between(query, at, at);
+    let tree = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )?
+    .tree;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut execution = NativeExecutor::new(NativeExecutionState::try_new(&tree, pool, None)?);
+    let mut out = Vec::new();
+    while let Some(chunk) = execution.next_chunk()? {
+        out.push(chunk);
+    }
+    out.extend(execution.finish()?);
+    Ok(out)
+}
+
+/// A subquery whose window `(640s, 700s]` holds no 5m boundary names no evaluation point, so the
+/// body is evaluated on a grid of no points at the subquery's own step, and every fold over it
+/// answers nothing while the enclosing set operation still answers its other operand.
+#[test]
+fn zero_grid_empty_subquery_window_answers_absent_and_or_from_a_literal_body() {
+    let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
+    let stmt = eval_stmt_between(&query, Duration::from_secs(720), Duration::from_secs(720));
+    let compiled = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    let (_, op) = root_window(&compiled.tree);
+    assert_eq!(
+        child_grid(op),
+        (900_000, 300_000, 0),
+        "the body's grid is not the subquery's step with no point"
+    );
+
+    for function in ["sum_over_time", "count_over_time"] {
+        let query = format!("{function}(({LITERAL_BODY})[1m:5m] offset 20s)");
+        let points = answered(&execute_compiled_at(&query, 720, Vec::new()));
+        assert!(
+            points.is_empty(),
+            "`{query}` answered {points:?} although its subquery names no evaluation point"
+        );
+    }
+    let query = format!("absent_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
+    assert_eq!(
+        answered(&execute_compiled_at(&query, 720, Vec::new())),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "`{query}` did not answer 1 from its empty presence fold"
+    );
+    let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s) or vector(2)");
+    assert_eq!(
+        answered(&execute_compiled_at(&query, 720, Vec::new())),
+        vec![(None, Vec::new(), vec![(0, Some(2.0))])],
+        "`{query}` did not fall back to its other operand"
+    );
+}
+
+/// At 620s the same subquery window `(540s, 600s]` does hold the 5m boundary at 600s, so the body
+/// runs there and its `on()` matching finds two right-hand series in one group: the duplicate that
+/// PromQL refuses. 720s stays the control that answers nothing.
+#[test]
+fn zero_grid_named_subquery_point_reports_the_duplicate_series_of_its_body() {
+    let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
+    let error = try_execute_compiled_at(&query, 620)
+        .err()
+        .unwrap_or_else(|| panic!("`{query}` answered at a point its body duplicates"));
+    assert!(
+        error
+            .to_string()
+            .contains("found duplicate series for the match group"),
+        "`{query}` reported {error}"
+    );
+    let empty = try_execute_compiled_at(&query, 720)
+        .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
+    assert!(
+        answered(&empty).is_empty(),
+        "`{query}` answered at an empty window"
+    );
+}
+
+/// A selector under a subquery that names no evaluation point selects no sample either: the fold
+/// over it is empty and every range function answers nothing, `absent_over_time` answers 1.
+#[test]
+fn zero_grid_empty_subquery_window_selector_body_answers_nothing() {
+    let schema = raw_schema();
+    let chunks = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[("job", "api")]),
+            &[10_000, 55_000, 60_000],
+            &[1.0, 7.0, 3.0],
+        )]
+    };
+    for function in ["sum_over_time", "count_over_time", "min_over_time"] {
+        let query = format!("{function}(a[1m:5m] offset 20s)");
+        let points = answered(&execute_compiled_at(&query, 720, chunks()));
+        assert!(
+            points.is_empty(),
+            "`{query}` answered {points:?} although its subquery names no evaluation point"
+        );
+    }
+    assert_eq!(
+        answered(&execute_compiled_at(
+            "absent_over_time(a[1m:5m] offset 20s)",
+            720,
+            chunks()
+        )),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "absent_over_time did not answer 1 from its empty presence fold"
+    );
+}
+
+/// A fold of an empty fold names no point either, so the nested answer is nothing as well.
+#[test]
+fn zero_grid_empty_subquery_window_nested_fold_answers_nothing() {
+    let schema = raw_schema();
+    let chunks = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[("job", "api")]),
+            &[10_000],
+            &[3.0],
+        )]
+    };
+    let query = "sum_over_time(sum_over_time(a[1s:20s])[1s:20s])";
+    let points = answered(&execute_compiled_at(query, 10, chunks()));
+    assert!(
+        points.is_empty(),
+        "`{query}` answered {points:?} although its subquery names no evaluation point"
+    );
+}
+
+/// The statements around the empty window keep their answers: a literal statement, a fold over a
+/// window that does name a point, and an outer grid with some empty and some named points.
+#[test]
+fn zero_grid_controls_answer_as_they_did_before() {
+    assert_eq!(
+        answered(&execute_compiled_at("vector(1)", 720, Vec::new())),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "a literal statement answered differently"
+    );
+
+    let schema = raw_schema();
+    let chunks = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[("job", "api")]),
+            &[10_000, 55_000, 60_000],
+            &[1.0, 7.0, 3.0],
+        )]
+    };
+    assert_eq!(
+        rows(&execute_compiled_at(
+            "min_over_time(a[1s:1m])",
+            60,
+            chunks()
+        )),
+        vec![(0, 3.0)],
+        "a window that holds a step boundary lost its sample"
+    );
+
+    let every_second = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[]),
+            &(0..=60_i64)
+                .map(|second| second * 1_000)
+                .collect::<Vec<_>>(),
+            &(0..=60)
+                .map(|second| (second + 1) as f64)
+                .collect::<Vec<_>>(),
+        )]
+    };
+    assert_eq!(
+        grid_rows(
+            &execute_compiled_statement(
+                "sum_over_time(a[5s:20s])",
+                Duration::ZERO,
+                Duration::from_secs(60),
+                Duration::from_secs(15),
+                every_second()
+            ),
+            0,
+            15_000
+        ),
+        vec![(0, 1.0), (60_000, 61.0)],
+        "the named outer points lost their samples"
+    );
+}
