@@ -79,7 +79,7 @@ impl ObjectStoreIo {
     /// overwriting a durable object.
     pub(crate) fn new(store: ObjectStore, prefix: impl AsRef<str>) -> Result<Self> {
         ensure!(
-            store.info().capability().write_with_if_not_exists,
+            store.info().capability().write_with_if_not_exists(),
             InvalidWalObjectStoreSnafu {
                 reason: "object store does not support conditional create",
             }

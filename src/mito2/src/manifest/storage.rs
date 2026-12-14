@@ -240,7 +240,7 @@ impl ManifestObjectStore {
     pub(crate) fn with_conditional_publication(mut self, enabled: bool) -> Result<Self> {
         let capability = self.object_store.info().capability();
         ensure!(
-            !enabled || capability.write_with_if_not_exists,
+            !enabled || capability.write_with_if_not_exists(),
             UnsupportedOperationSnafu {
                 err_msg: format!(
                     "conditional create is required for manifest {} of a region whose writes need a lease",
