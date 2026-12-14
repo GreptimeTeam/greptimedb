@@ -1716,11 +1716,10 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
     };
     let action = || RegionMetaActionList::with_action(RegionMetaAction::Edit(edit()));
     let before = manifest.manifest_version().await;
-    let cancellation = tokio_util::sync::CancellationToken::new();
     // A stale precondition is terminal for the remote unit, not for the region.
     // Its error would be classified as ambiguous if it came from the commit.
     let stale = manifest
-        .update_manifest_for_remote_compaction(edit(), &cancellation, |_, _| {
+        .update_manifest_for_remote_compaction(edit(), |_, _| {
             crate::error::StaleCompactionExecutionSnafu { region_id }.fail()
         })
         .await
@@ -1730,7 +1729,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
 
     armed.store(true, Ordering::SeqCst);
     let error = manifest
-        .update_manifest_for_remote_compaction(edit(), &cancellation, |_, _| Ok(()))
+        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
         .await
         .unwrap_err();
     let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
@@ -1751,7 +1750,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         assert_eq!(action(), RegionMetaActionList::decode(bytes).unwrap());
     }
     let sibling = manifest
-        .update_manifest_for_remote_compaction(edit(), &cancellation, |_, _| Ok(()))
+        .update_manifest_for_remote_compaction(edit(), |_, _| Ok(()))
         .await;
     assert_eq!(ambiguous, sibling.is_err());
     engine.stop().await.unwrap();
@@ -4804,11 +4803,11 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     let target = &second.job.compaction_region;
     let merged = compactor.merge_ssts(target, plan).await.unwrap();
     region.set_altering().unwrap();
-    let mut publish = Box::pin(compactor.update_manifest(target, merged));
-    assert!(futures::poll!(&mut publish).is_pending());
-    assert!(region.manifest_ctx.manifest_manager.try_write().is_ok());
+    let (edit, _) = timeout(WAIT, compactor.update_manifest(target, merged))
+        .await
+        .unwrap()
+        .unwrap();
     region.switch_state_to_writable(crate::region::RegionLeaderState::Altering);
-    let (edit, _) = timeout(WAIT, publish).await.unwrap().unwrap();
     assert!(!edit.files_to_add.is_empty());
     let mut expected = &original - &removed;
     expected.extend(edit.files_to_add.iter().map(|f| f.file_id));

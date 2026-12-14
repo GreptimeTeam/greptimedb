@@ -23,7 +23,6 @@ pub(crate) mod version;
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -50,7 +49,7 @@ use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{PathType, StagingPartitionDirective};
 use store_api::sst_entry::{self, ManifestSstEntry};
 use store_api::storage::{FileId, RegionId, SequenceNumber};
-use tokio::sync::{Notify, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::RwLockWriteGuard;
 use tokio_util::sync::CancellationToken;
 pub use utils::*;
 
@@ -130,31 +129,22 @@ pub enum RegionRoleState {
     Follower,
 }
 
-#[derive(PartialEq, Eq)]
-enum CompactionPublishAction {
-    Publish,
-    WaitForAlter,
-    Reject,
-}
-
 impl RegionRoleState {
-    fn compaction_publish_action(self) -> CompactionPublishAction {
-        use RegionLeaderState as Leader;
+    /// Returns whether local compaction can publish a manifest edit.
+    fn can_publish_compaction(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(
+                RegionLeaderState::Writable
+                    | RegionLeaderState::Editing
+                    | RegionLeaderState::Downgrading
+            )
+        )
+    }
 
-        match self {
-            Self::Leader(Leader::Writable | Leader::Editing | Leader::Downgrading) => {
-                CompactionPublishAction::Publish
-            }
-            Self::Leader(Leader::Altering) => CompactionPublishAction::WaitForAlter,
-            Self::Follower
-            | Self::Leader(
-                Leader::Staging
-                | Leader::EnteringStaging
-                | Leader::EndingStaging
-                | Leader::Dropping
-                | Leader::Truncating,
-            ) => CompactionPublishAction::Reject,
-        }
+    /// Remote publication revalidates the captured schema and inputs under the manifest lock.
+    fn can_publish_remote_compaction(self) -> bool {
+        self.can_publish_compaction() || self == Self::Leader(RegionLeaderState::Altering)
     }
 
     /// Returns whether a region in this state can replay pending tails: a leader that is
@@ -1341,9 +1331,6 @@ impl MitoRegion {
                 }
                 .build()
             })?;
-        if expect == RegionLeaderState::Altering {
-            self.manifest_ctx.alter_finished.notify_waiters();
-        }
         Ok(())
     }
 
@@ -1871,8 +1858,6 @@ pub(crate) struct ManifestContext {
     /// The state of the region. The region checks the state before updating
     /// manifest.
     state: AtomicCell<RegionRoleState>,
-    /// Wakes remote publishers when ALTER finishes or the leader loses its role.
-    alter_finished: Notify,
     /// Decides whether a promotion to Leader applies. The lock covers checking or changing it and
     /// the role change.
     promotion_fence: Mutex<PromotionFence>,
@@ -1918,7 +1903,6 @@ impl ManifestContext {
             conditional_publication: manager.is_conditional_publication(),
             manifest_manager: tokio::sync::RwLock::new(manager),
             state: AtomicCell::new(state),
-            alter_finished: Notify::new(),
             promotion_fence: Mutex::new(PromotionFence {
                 downgrade_started_at: Instant::now(),
                 staging_started_at: Instant::now(),
@@ -2274,13 +2258,10 @@ impl ManifestContext {
     pub(crate) async fn update_manifest_for_remote_compaction(
         &self,
         mut edit: RegionEdit,
-        cancellation: &CancellationToken,
         check: impl FnOnce(&RegionManifest, &mut RegionEdit) -> Result<()>,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        let mut manager = self
-            .lock_remote_compaction_manifest(|| self.manifest_manager.write(), cancellation)
-            .await?;
-        let manifest = manager.manifest();
+        let mut manager = self.manifest_manager.write().await;
+        let manifest = self.remote_compaction_manifest(&manager)?;
         check(&manifest, &mut edit)?;
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         Self::validate_edit_actions(&manifest, &action_list)?;
@@ -2301,58 +2282,31 @@ impl ManifestContext {
         Ok((edit, version))
     }
 
-    /// Acquires the read guard for the remote SST hook's preflight checks.
-    pub(crate) async fn read_manifest_for_remote_compaction(
+    /// Returns the manifest for a guarded remote publication. Also used to preflight
+    /// the SST hook: do not report files if publication is already known to be invalid.
+    pub(crate) fn remote_compaction_manifest(
         &self,
-        cancellation: &CancellationToken,
-    ) -> Result<RwLockReadGuard<'_, RegionManifestManager>> {
-        self.lock_remote_compaction_manifest(|| self.manifest_manager.read(), cancellation)
-            .await
-    }
-
-    /// Acquires the manifest guard for a remote SST hook or commit. A publisher
-    /// waiting for ALTER releases the lock that ALTER needs to finish.
-    async fn lock_remote_compaction_manifest<G, F>(
-        &self,
-        lock: impl Fn() -> F,
-        cancellation: &CancellationToken,
-    ) -> Result<G>
-    where
-        G: Deref<Target = RegionManifestManager>,
-        F: Future<Output = G>,
-    {
-        loop {
-            // Registering before the state check also catches ALTER finishing before the await.
-            let finished = self.alter_finished.notified();
-            let manager = lock().await;
-            let region_id = manager.manifest().metadata.region_id;
-            let state = self.state.load();
-            let action = state.compaction_publish_action();
-            ensure!(
-                action != CompactionPublishAction::Reject,
-                UpdateManifestSnafu { region_id, state }
-            );
-            ensure!(
-                !manager.is_stopped() && !self.is_stopped(),
-                RegionStoppedSnafu { region_id }
-            );
-            if action == CompactionPublishAction::Publish {
-                self.ensure_leader_lease_or_downgrading(region_id)?;
-                self.ensure_commit_deadline(&manager)?;
-                return Ok(manager);
-            }
-            drop(manager);
-            tokio::select! {
-                _ = self.stopped.cancelled() => return RegionStoppedSnafu { region_id }.fail(),
-                _ = cancellation.cancelled() => return crate::error::CompactionCancelledSnafu.fail(),
-                _ = finished => {}
-            }
-        }
+        manager: &RegionManifestManager,
+    ) -> Result<Arc<RegionManifest>> {
+        let manifest = manager.manifest();
+        let region_id = manifest.metadata.region_id;
+        let state = self.state.load();
+        ensure!(
+            state.can_publish_remote_compaction(),
+            UpdateManifestSnafu { region_id, state }
+        );
+        ensure!(
+            !manager.is_stopped() && !self.is_stopped(),
+            RegionStoppedSnafu { region_id }
+        );
+        self.ensure_leader_lease_or_downgrading(region_id)?;
+        self.ensure_commit_deadline(manager)?;
+        Ok(manifest)
     }
 
     fn check_compaction_state(state: RegionRoleState, region_id: RegionId) -> Result<()> {
         ensure!(
-            state.compaction_publish_action() == CompactionPublishAction::Publish,
+            state.can_publish_compaction(),
             UpdateManifestSnafu { region_id, state }
         );
         Ok(())
@@ -3172,9 +3126,6 @@ impl ManifestContext {
             });
         match updated {
             Ok(previous) => {
-                if previous == RegionRoleState::Leader(RegionLeaderState::Altering) {
-                    self.alter_finished.notify_waiters();
-                }
                 // A follower is in no staging session, including a staged edit or a staging
                 // entry that has already recorded its partition info.
                 if previous == RegionRoleState::Leader(RegionLeaderState::Staging)
@@ -3765,33 +3716,6 @@ mod tests {
 
     async fn build_test_region(env: &SchedulerEnv) -> MitoRegion {
         build_test_region_with_checkpoint_distance(env, 10).await
-    }
-
-    #[tokio::test]
-    async fn test_remote_compaction_wait_for_alter_ends_on_cancel_or_demotion() {
-        let env = SchedulerEnv::new().await;
-        let region = build_test_region(&env).await;
-        region.set_altering().unwrap();
-        let ctx = &region.manifest_ctx;
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let other = tokio_util::sync::CancellationToken::new();
-        let mut cancelled = Box::pin(ctx.read_manifest_for_remote_compaction(&cancellation));
-        let mut demoted = Box::pin(ctx.read_manifest_for_remote_compaction(&other));
-        assert!(futures::poll!(&mut cancelled).is_pending());
-        assert!(futures::poll!(&mut demoted).is_pending());
-        cancellation.cancel();
-        assert!(matches!(
-            cancelled.await,
-            Err(Error::CompactionCancelled { .. })
-        ));
-        region.set_role(RegionRole::Follower);
-        assert!(matches!(
-            demoted.await,
-            Err(Error::UpdateManifest {
-                state: RegionRoleState::Follower,
-                ..
-            })
-        ));
     }
 
     #[tokio::test]
