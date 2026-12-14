@@ -21,7 +21,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
 use common_query::prelude::{greptime_timestamp, greptime_value};
-use metric_engine::batch_modifier::{TagColumnInfo, modify_batch_sparse};
+use metric_engine::batch_modifier::{TagColumnInfo, TsidHash, modify_batch_sparse};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
@@ -199,10 +199,13 @@ pub(in crate::batcher::logical_table) fn columns_taxonomy(
 /// and applies sparse primary key modification. On success, each input batch has
 /// one corresponding output batch, preserving table/batch order and each batch's
 /// row count and row order.
+///
+/// `tsid_hash` must be the hash the target data region stores its `__tsid` with.
 pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
     table_batches: &[TableBatch],
     name_to_ids: &HashMap<String, u32>,
     partition_columns_set: &HashSet<&str>,
+    tsid_hash: TsidHash,
 ) -> Result<Vec<RecordBatch>> {
     let mut modified_batches: Vec<RecordBatch> =
         Vec::with_capacity(table_batches.iter().map(|b| b.batches.len()).sum());
@@ -233,6 +236,7 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
                     table_id,
                     &tag_columns,
                     &essential_col_indices,
+                    tsid_hash,
                 )?;
                 modify_elapsed += start.elapsed();
                 batch
@@ -307,7 +311,7 @@ mod tests {
     use arrow::array::{Array, StringArray, TimestampMillisecondArray};
     use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
-    use metric_engine::batch_modifier::modify_batch_sparse;
+    use metric_engine::batch_modifier::{TsidHash, modify_batch_sparse};
     use smallvec::SmallVec;
 
     use crate::batcher::logical_table::batch_convert::{
@@ -506,11 +510,13 @@ mod tests {
         // Resolve taxonomy FOR EACH BATCH.
         let (tag_columns2, indices2) =
             columns_taxonomy(&batch2.schema(), "table", &name_to_ids, &partition_columns).unwrap();
-        let modified2 = modify_batch_sparse(batch2, 123, &tag_columns2, &indices2).unwrap();
+        let modified2 =
+            modify_batch_sparse(batch2, 123, &tag_columns2, &indices2, TsidHash::Fxhash).unwrap();
 
         let (tag_columns3, indices3) =
             columns_taxonomy(&batch3.schema(), "table", &name_to_ids, &partition_columns).unwrap();
-        let modified3 = modify_batch_sparse(batch3, 123, &tag_columns3, &indices3).unwrap();
+        let modified3 =
+            modify_batch_sparse(batch3, 123, &tag_columns3, &indices3, TsidHash::Fxhash).unwrap();
 
         let pk2 = modified2
             .column(0)
@@ -544,9 +550,13 @@ mod tests {
 
         let name_to_ids = HashMap::from([("tag1".to_string(), 1)]);
         let partition_columns = HashSet::new();
-        let modified =
-            transform_logical_batches_to_physical(&table_batches, &name_to_ids, &partition_columns)
-                .unwrap();
+        let modified = transform_logical_batches_to_physical(
+            &table_batches,
+            &name_to_ids,
+            &partition_columns,
+            TsidHash::Fxhash,
+        )
+        .unwrap();
 
         assert_eq!(1, modified.len());
         assert_eq!(3, modified[0].num_columns());
@@ -569,9 +579,13 @@ mod tests {
         // tag1 is missing from name_to_ids, causing columns_taxonomy to fail.
         let name_to_ids = HashMap::new();
         let partition_columns = HashSet::new();
-        let err =
-            transform_logical_batches_to_physical(&table_batches, &name_to_ids, &partition_columns)
-                .unwrap_err();
+        let err = transform_logical_batches_to_physical(
+            &table_batches,
+            &name_to_ids,
+            &partition_columns,
+            TsidHash::Fxhash,
+        )
+        .unwrap_err();
 
         assert!(
             err.to_string()
@@ -601,9 +615,13 @@ mod tests {
 
         let name_to_ids = HashMap::from([("tag1".to_string(), 1), ("tag2".to_string(), 2)]);
         let partition_columns = HashSet::new();
-        let modified =
-            transform_logical_batches_to_physical(&table_batches, &name_to_ids, &partition_columns)
-                .unwrap();
+        let modified = transform_logical_batches_to_physical(
+            &table_batches,
+            &name_to_ids,
+            &partition_columns,
+            TsidHash::Fxhash,
+        )
+        .unwrap();
 
         assert_eq!(2, modified.len());
 
@@ -638,9 +656,13 @@ mod tests {
         // tag1 is missing from name_to_ids, causing batch1 to fail.
         let name_to_ids = HashMap::from([("tag2".to_string(), 2)]);
         let partition_columns = HashSet::new();
-        let err =
-            transform_logical_batches_to_physical(&table_batches, &name_to_ids, &partition_columns)
-                .unwrap_err();
+        let err = transform_logical_batches_to_physical(
+            &table_batches,
+            &name_to_ids,
+            &partition_columns,
+            TsidHash::Fxhash,
+        )
+        .unwrap_err();
 
         assert!(err.to_string().contains("tag1"));
     }

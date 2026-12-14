@@ -155,13 +155,15 @@ impl HeartbeatTask {
         })
     }
 
+    /// Opens a heartbeat stream and spawns the task that handles its responses.
+    /// `leases_notifier` is notified after each handled response that carries a region lease.
     pub async fn create_streams(
         meta_client: &MetaClient,
         local_gc_enabled: bool,
         running: Arc<AtomicBool>,
         handler_executor: HeartbeatResponseHandlerExecutorRef,
         mailbox: MailboxRef,
-        mut notify: Option<Arc<Notify>>,
+        leases_notifier: Option<Arc<Notify>>,
         quit_signal: Arc<Notify>,
     ) -> Result<(HeartbeatSender, HeartbeatConfig)> {
         let client_id = meta_client.id();
@@ -216,11 +218,14 @@ impl HeartbeatTask {
                         .with_label_values(&["follower"])
                         .set(follower_region_lease_count);
                 }
+                let has_lease = res.region_lease.is_some();
                 let ctx = HeartbeatResponseHandlerContext::new(mailbox.clone(), res);
                 if let Err(e) = Self::handle_response(ctx, handler_executor.clone()).await {
                     error!(e; "Error while handling heartbeat response");
                 }
-                if let Some(notify) = notify.take() {
+                // Every stream notifies on each lease; the startup wait consumes only the first,
+                // later ones refill a permit nobody waits for.
+                if has_lease && let Some(notify) = &leases_notifier {
                     notify.notify_one();
                 }
                 if !running.load(Ordering::Acquire) {
@@ -251,7 +256,7 @@ impl HeartbeatTask {
     pub async fn start(
         &self,
         event_receiver: RegionServerEventReceiver,
-        notify: Option<Arc<Notify>>,
+        leases_notifier: Option<Arc<Notify>>,
     ) -> Result<()> {
         let Some((running, mut shutdown)) = self.try_mark_running() else {
             warn!("Heartbeat task started multiple times");
@@ -285,7 +290,7 @@ impl HeartbeatTask {
             running.clone(),
             handler_executor.clone(),
             mailbox.clone(),
-            notify,
+            leases_notifier.clone(),
             quit_signal.clone(),
         )
         .await?;
@@ -540,7 +545,7 @@ impl HeartbeatTask {
                             running.clone(),
                             handler_executor.clone(),
                             mailbox.clone(),
-                            None,
+                            leases_notifier.clone(),
                             quit_signal.clone(),
                         )
                         .await
@@ -902,5 +907,180 @@ mod tests {
         .unwrap();
         assert_eq!(task.node_epoch, record + 1);
         assert!(task.start_time_ms >= now && task.start_time_ms < record);
+    }
+
+    #[tokio::test]
+    async fn test_leases_notifier_survives_reconnect() {
+        use std::sync::atomic::AtomicUsize;
+
+        use api::v1::meta::heartbeat_server::{Heartbeat, HeartbeatServer};
+        use api::v1::meta::{
+            AskLeaderRequest, AskLeaderResponse, Error as MetaError, HeartbeatResponse,
+            MailboxMessage, PROTOCOL_VERSION, RegionLease, ResponseHeader,
+        };
+        use common_meta::instruction::Instruction;
+        use futures::FutureExt;
+        use futures::stream::{BoxStream, unfold};
+        use mito2::test_util::TestEnv;
+        use store_api::region_engine::RegionEngine;
+        use tonic::{Request, Response, Status, Streaming};
+
+        // The first stream acts as a metasrv that has not won the election yet: it answers
+        // the handshake as not leader and aborts. The second one grants the lease on release.
+        struct ReconnectingHeartbeatServer {
+            addr: String,
+            connections: Arc<AtomicUsize>,
+            non_lease_handled: mpsc::UnboundedSender<()>,
+            release_lease: Arc<Notify>,
+        }
+
+        fn response(header: ResponseHeader) -> HeartbeatResponse {
+            HeartbeatResponse {
+                header: Some(header),
+                heartbeat_config: Some(api::v1::meta::HeartbeatConfig {
+                    heartbeat_interval_ms: 20,
+                    retry_interval_ms: 20,
+                    gc_enabled: false,
+                }),
+                ..Default::default()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Heartbeat for ReconnectingHeartbeatServer {
+            type HeartbeatStream =
+                BoxStream<'static, std::result::Result<HeartbeatResponse, Status>>;
+
+            async fn ask_leader(
+                &self,
+                _: Request<AskLeaderRequest>,
+            ) -> std::result::Result<Response<AskLeaderResponse>, Status> {
+                Ok(Response::new(AskLeaderResponse {
+                    header: Some(ResponseHeader::success()),
+                    leader: Some(Peer {
+                        addr: self.addr.clone(),
+                        ..Default::default()
+                    }),
+                }))
+            }
+
+            async fn heartbeat(
+                &self,
+                request: Request<Streaming<HeartbeatRequest>>,
+            ) -> std::result::Result<Response<Self::HeartbeatStream>, Status> {
+                let mut requests = request.into_inner();
+                let connection = self.connections.fetch_add(1, Ordering::Relaxed);
+                let non_lease_handled = self.non_lease_handled.clone();
+                let release_lease = self.release_lease.clone();
+                Ok(Response::new(Box::pin(async_stream::try_stream! {
+                    requests.message().await?;
+                    if connection == 0 {
+                        yield response(ResponseHeader {
+                            protocol_version: PROTOCOL_VERSION,
+                            error: Some(MetaError::is_not_leader()),
+                        });
+                        Err(Status::aborted("not leader"))?;
+                    }
+                    yield response(ResponseHeader::success());
+                    requests.message().await?;
+                    yield response(ResponseHeader::success());
+                    // The datanode handles the responses of a stream in order, so its reply to
+                    // this instruction means the response before it has been handled.
+                    let marker = MailboxMessage::json_message(
+                        "marker",
+                        "metasrv",
+                        "datanode",
+                        0,
+                        &Instruction::CloseRegions(vec![]),
+                        None,
+                    )
+                    .unwrap();
+                    yield HeartbeatResponse {
+                        mailbox_message: Some(marker),
+                        ..response(ResponseHeader::success())
+                    };
+                    while let Some(request) = requests.message().await? {
+                        if request.mailbox_message.is_some() {
+                            break;
+                        }
+                    }
+                    let _ = non_lease_handled.send(());
+                    release_lease.notified().await;
+                    yield HeartbeatResponse {
+                        region_lease: Some(RegionLease {
+                            lease_seconds: 20,
+                            ..Default::default()
+                        }),
+                        ..response(ResponseHeader::success())
+                    };
+                    while requests.message().await?.is_some() {
+                        yield response(ResponseHeader::success());
+                    }
+                })))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (non_lease_handled, mut non_lease_rx) = mpsc::unbounded_channel();
+        let release_lease = Arc::new(Notify::new());
+        let server = ReconnectingHeartbeatServer {
+            addr: addr.clone(),
+            connections: connections.clone(),
+            non_lease_handled,
+            release_lease: release_lease.clone(),
+        };
+        let incoming = unfold(listener, |listener| async move {
+            let stream = listener.accept().await.map(|(stream, _)| stream);
+            Some((stream, listener))
+        });
+        let service =
+            HeartbeatServer::new(server).accept_compressed(tonic::codec::CompressionEncoding::Zstd);
+        let grpc = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming),
+        );
+        let mut client = MetaClientBuilder::datanode_default_options(NODE_ID).build();
+        client.start(&[addr]).await.unwrap();
+
+        let mut env = TestEnv::new().await;
+        let engine = Arc::new(env.create_engine(Default::default()).await);
+        let mut server = mock_region_server();
+        server.register_engine(engine.clone());
+        let task = HeartbeatTask::try_new(
+            &DatanodeOptions {
+                node_id: Some(NODE_ID),
+                ..Default::default()
+            },
+            server,
+            Arc::new(client),
+            kv_backend_with_record(None).await,
+            Arc::new(DummyCacheInvalidator),
+            Plugins::default(),
+            Arc::new(ResourceStatImpl::default()),
+        )
+        .await
+        .unwrap();
+
+        let notifier = Arc::new(Notify::new());
+        let (_events, receiver) = crate::event_listener::new_region_server_event_channel();
+        task.start(receiver, Some(notifier.clone())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), non_lease_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(notifier.notified().now_or_never().is_none());
+
+        release_lease.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), notifier.notified())
+            .await
+            .unwrap();
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+
+        task.close().unwrap();
+        grpc.abort();
+        engine.stop().await.unwrap();
     }
 }

@@ -2738,7 +2738,7 @@ mod tests {
     #[tokio::test]
     async fn test_sketch_request_checks_region_leadership_and_capability() {
         use common_time::Timestamp;
-        use store_api::sketch::{SketchQuery, SketchRequest, SketchTimeRange};
+        use store_api::sketch::{ColumnSketchQuery, SketchQuery, SketchRequest, SketchTimeRange};
 
         let server = mock_region_server();
         let region_id = RegionId::new(1, 1);
@@ -2747,8 +2747,10 @@ mod tests {
                 start: Timestamp::new_millisecond(0),
                 end: Timestamp::new_millisecond(1),
             },
-            columns: vec!["v".into()],
-            queries: vec![SketchQuery::DistinctCount],
+            items: vec![ColumnSketchQuery {
+                column_name: "v".into(),
+                op: SketchQuery::DistinctCount,
+            }],
             sampling: None,
         }
         .into_proto(region_id)
