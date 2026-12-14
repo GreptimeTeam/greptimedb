@@ -138,8 +138,11 @@ impl CompactionSstReaderBuilder<'_> {
             // We use special cache strategy for compaction.
             .with_cache(CacheStrategy::Compaction(self.cache))
             .with_filter_deleted(self.filter_deleted)
-            // We ignore file not found error during compaction.
-            .with_ignore_file_not_found(true)
+            // Compaction never tolerates a missing input. The edit it publishes removes every
+            // input from the manifest, so reading a missing file as an empty range would delete
+            // that file's rows permanently. Only the query path may opt in to skipping missing
+            // files, and that choice must never reach this builder.
+            .with_ignore_file_not_found(false)
             .with_merge_mode(self.merge_mode);
 
         // Narthex prepared reads take sample time bounds from ScanInput::time_range;
@@ -160,6 +163,10 @@ impl CompactionSstReaderBuilder<'_> {
     }
 
     /// Reads the footers of all inputs concurrently, keeping the input order.
+    ///
+    /// A file that cannot be read fails the whole merge. Footers not only size the output
+    /// row groups and drive JSON2 schema planning; the published edit removes every input
+    /// regardless, so skipping an unreadable file would drop its rows silently.
     async fn collect_parquet_metadata(&self) -> Result<Vec<Arc<ParquetMetaData>>> {
         if self.narthex_format {
             return Ok(Vec::new());
@@ -169,22 +176,23 @@ impl CompactionSstReaderBuilder<'_> {
             .iter()
             .map(|file_handle| self.read_parquet_metadata(file_handle))
             .collect();
-        let metadata: Vec<_> = futures::stream::iter(reads)
+        futures::stream::iter(reads)
             .buffered(MAX_CONCURRENT_METADATA_READS)
             .try_collect()
-            .await?;
-        Ok(metadata.into_iter().flatten().collect())
+            .await
     }
 
-    /// Reads the parquet metadata of `file_handle`, or `None` if the file is gone.
+    /// Reads the parquet metadata of `file_handle`.
+    ///
+    /// A missing file is an error, not an empty input: see [`Self::collect_parquet_metadata`].
     async fn read_parquet_metadata(
         &self,
         file_handle: &FileHandle,
-    ) -> Result<Option<Arc<ParquetMetaData>>> {
+    ) -> Result<Arc<ParquetMetaData>> {
         let file_path =
             file_handle.file_path(self.sst_layer.table_dir(), self.sst_layer.path_type());
         let file_size = file_handle.meta_ref().file_size;
-        match self
+        let metadata = self
             .sst_layer
             .read_sst(file_handle.clone())
             .cache(CacheStrategy::Compaction(self.cache.clone()))
@@ -194,12 +202,8 @@ impl CompactionSstReaderBuilder<'_> {
                 &mut MetadataCacheMetrics::default(),
                 PageIndexPolicy::default(),
             )
-            .await
-        {
-            Ok(metadata) => Ok(Some(metadata.0.parquet_metadata())),
-            Err(e) if e.is_object_not_found() => Ok(None),
-            Err(e) => Err(e),
-        }
+            .await?;
+        Ok(metadata.0.parquet_metadata())
     }
 }
 
@@ -719,5 +723,87 @@ mod tests {
             output.max_row_group_decoded_size >= 512 * 64 * 1024,
             "{output:?}"
         );
+    }
+
+    /// An input that disappears after its footer was read must fail the stream. The compaction
+    /// edit removes every input, so returning the remaining rows would delete this file's rows.
+    #[rstest::rstest]
+    #[case::primary_key(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_compaction_reader_fails_when_input_disappears(#[case] flat_format: bool) {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(crate::config::MitoConfig {
+                default_flat_format: flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: rows_at(&[1_000, 2_000]),
+            },
+        )
+        .await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(1, inputs.len());
+        let built = CompactionSstReaderBuilder {
+            metadata: version.metadata.clone(),
+            sst_layer: region.access_layer.clone(),
+            cache: engine.cache_manager(),
+            inputs: &inputs,
+            append_mode: false,
+            filter_deleted: true,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+            narthex_format: false,
+        }
+        .build_flat_sst_reader()
+        .await;
+
+        // Remove the object once the footers are resolved; only the data ranges remain.
+        let path = inputs[0].file_path(
+            region.access_layer.table_dir(),
+            region.access_layer.path_type(),
+        );
+        region
+            .access_layer
+            .object_store()
+            .delete(&path)
+            .await
+            .unwrap();
+
+        let err = match built {
+            Err(e) => e,
+            Ok(mut source) => loop {
+                match source.next_batch().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("reader finished without reporting the missing input"),
+                    Err(e) => break e,
+                }
+            },
+        };
+        assert!(err.is_object_not_found(), "{err:?}");
     }
 }
