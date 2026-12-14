@@ -76,6 +76,8 @@ pub mod region_hook;
 #[cfg(test)]
 mod row_selector_test;
 #[cfg(test)]
+mod scan_bounds_test;
+#[cfg(test)]
 mod scan_corrupt;
 #[cfg(test)]
 mod scan_test;
@@ -142,9 +144,10 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BatchPutResponse, BatchResponses, MitoCopyRegionFromRequest, MitoCopyRegionFromResponse,
-    RegionEngine, RegionManifestInfo, RegionRole, RegionScannerRef, RegionStatistic,
-    RemapManifestsRequest, RemapManifestsResponse, SetRegionRoleStateResponse,
-    SettableRegionRoleState, SyncRegionFromRequest, SyncRegionFromResponse,
+    RegionEngine, RegionManifestInfo, RegionRole, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
+    SetRegionRoleStateResponse, SettableRegionRoleState, SyncRegionFromRequest,
+    SyncRegionFromResponse,
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
@@ -1633,6 +1636,32 @@ impl EngineInner {
         Ok(scan_region)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> RegionScanBoundsOutcome {
+        let Some(region) = self.workers.get_region(region_id) else {
+            return RegionScanBoundsOutcome::default();
+        };
+        #[cfg(feature = "enterprise")]
+        let has_extension_range_provider = self.extension_range_provider_factory.is_some();
+        #[cfg(not(feature = "enterprise"))]
+        let has_extension_range_provider = false;
+        let version_data = region.version_control.current();
+        if version_data.is_dropped {
+            return RegionScanBoundsOutcome::default();
+        }
+        let cache_strategy = CacheStrategy::EnableAll(self.workers.cache_manager());
+        crate::read::scan_region::bounds::scan_version_bounds(
+            &version_data.version,
+            &cache_strategy,
+            has_extension_range_provider,
+            request,
+        )
+        .await
+    }
+
     #[cfg(feature = "enterprise")]
     fn maybe_fill_extension_range_provider(
         &self,
@@ -2002,6 +2031,14 @@ impl RegionEngine for MitoEngine {
             .region_scanner()
             .await
             .map_err(BoxedError::new)
+    }
+
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(self.inner.scan_bounds(region_id, request).await)
     }
 
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {
