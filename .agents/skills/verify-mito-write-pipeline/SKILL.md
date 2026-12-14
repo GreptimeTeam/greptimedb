@@ -32,7 +32,7 @@ keeps TLC's output, traces included, under `runs/` in that cache and prints the 
 | Property | Holds when | Harm if broken |
 | --- | --- | --- |
 | `NoApplyAfterWorkerLeave` | No write is applied after the worker fenced writes: a graceful change to DowngradingLeader or Follower, a close, or a drop. | The new leader misses a write the old leader applied after its downgrade. |
-| `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | Remote catchup checks only that it replayed to `max(expected_last_entry_id, acknowledged_entry_id)` (`region/catchup.rs`), and `hand_over` bounds the source tail by the report, so the destination need not cover a later acknowledged write. It is lost when nothing else covers it, that is, when it is in no published SST. |
+| `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | `remote_wal_catchup` only requires replay to reach at least `max(expected_last_entry_id, acknowledged_entry_id)` (`region/catchup.rs`) and may still recover a later entry from the durable WAL. `hand_over` bounds the source tail by the report, so on that path a later acknowledged write that no published SST covers is omitted and lost. |
 | `ApplyOrderIsWalOrder` | Memtable apply order equals WAL order. | The published `last_entry_id` moves backward. |
 | `AckedIsDurableAndApplied` | An acknowledged write was durably appended and applied to a memtable before it was acknowledged. | A crash loses an acknowledged write, or a client cannot read its own write. |
 | `AckedVisible` | While the region is served (not closed or dropped), an acknowledged write is in an SST, the mutable memtable, or the frozen memtable under flush. | Acknowledged rows vanish from reads after a flush until restart. |
@@ -97,7 +97,7 @@ worker-run state change drains.
 
 | Action | Kind | Code | Atomicity |
 | --- | --- | --- | --- |
-| `Submit` | worker | `handle_write_requests` → `process_write_requests`, `write_wal` (`worker/handle_write.rs`) | With `Serial` nothing else runs until `ApplyReady`. |
+| `Submit` | worker | `handle_write_requests` → `process_write_requests`, `write_wal` (`worker/handle_write.rs`) | With `Serial` the worker dispatches no other request until it finishes this write (`ApplyReady`); WAL completion and an outside role change still interleave, as `TrunkExternal` shows. |
 | `StoreOk`, `StoreFail` | env | the `LogStore::append_batch` future resolves | |
 | `ApplyReady` retiring a failed ticket | worker | `write_wal`'s error branch (`set_error`); `handle_write_requests` returns and dropped `WriteNotify`s answer | One worker round in the code, split into `StoreFail` and this step. |
 | `ApplyReady`, `ApplyAny` | worker | `fail_writes_after_lease_expiry`, `RegionWriteCtx::write_memtables` → `publish_sequence_and_entry_id` (`region_write_ctx.rs`), then dropped `WriteNotify`s answer | `ApplyAny` (`PrefixApply = FALSE`) picks any completed ticket. |
@@ -108,7 +108,7 @@ worker-run state change drains.
 | `Drop` | worker | `handle_drop_request` → `drop_region` (`worker/handle_drop.rs`) | Terminal role `Dropped`. |
 | `OtherChange` | worker | `Alter` → `execute_alter_request` (`worker/handle_alter.rs`), `Truncate` → `handle_truncate_request` (`worker/handle_truncate.rs`), `EditRequest` → `handle_incoming_region_edit` (`worker/handle_manifest.rs`); no data effect | Each stands for the whole change; writes arriving meanwhile stall or fail before the WAL and are taken after it. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`) | Not drained and not a worker fence. |
-| `Freeze` | worker | `FlushScheduler::schedule_flush` → `schedule_flush_task` (`flush.rs`): `freeze_mutable`, `into_flush_job` snapshots `last_entry_id` | Every trigger goes through `schedule_flush`. |
+| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `freeze_mutable`, `into_flush_job` snapshots `last_entry_id` | Every trigger first schedules through `schedule_flush`. A pending task that `on_flush_success` resumes calls `schedule_flush_task` directly and rechecks only for empty memtables, not `schedule_flush`'s other checks or the trigger's role check. |
 | `FlushWrite` | env | `flush_memtables` → `write_ssts` (`flush.rs`) | The SST holds what the frozen memtable held at this step. |
 | `FlushPublish` | env | rest of `flush_memtables`: `update_manifest` (`region.rs`), whose state check accepts a writable or downgrading leader | Linearization point of the flush; a later outside demotion counts as after it. |
 | `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit`, `wal.obsolete` up to `cap_wal_release` (`manifest/action.rs`) | Delivered after an outside demotion; returns early once the region is gone. |
@@ -158,7 +158,8 @@ git -C src diff 4fc21410cfd -- mito2/src/{worker.rs,worker/,region_write_ctx.rs,
     mito2/src/{region/version.rs,region/opener.rs,flush.rs,engine.rs,manifest/action.rs,wal.rs} \
     log-store/src/ common/wal/src/config/ datanode/src/heartbeat/handler/downgrade_region.rs \
     store-api/src/{region_engine.rs,logstore.rs} common/meta/src/region_registry.rs \
-    meta-srv/src/procedure/wal_prune.rs meta-srv/src/procedure/wal_prune/
+    meta-srv/src/procedure/wal_prune.rs meta-srv/src/procedure/wal_prune/ \
+    mito2/src/region/catchup.rs
 ```
 
 If the diff touches a cited function, guard or default, recheck it, and move the sync commit

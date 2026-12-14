@@ -172,12 +172,12 @@ OtherReady(h) ==
   /\ h = "Alter" => ~\E i \in Ids : applyMem[i] = mem
 
 \* Worker: another state change that shares the drain.
-OtherChange ==
-  \E h \in OtherHandlers :
-    /\ WorkerFree /\ Drained(h) /\ OtherReady(h)
-    /\ MarkChange
-    /\ UNCHANGED <<writeVars, flushVars, role, workerFenced, reportDue, reported,
-                   applyAfterWorkerLeave, applyAfterAnyLeave>>
+OtherChangeBy(h) ==
+  /\ WorkerFree /\ Drained(h) /\ OtherReady(h)
+  /\ MarkChange
+  /\ UNCHANGED <<writeVars, flushVars, role, workerFenced, reportDue, reported,
+                 applyAfterWorkerLeave, applyAfterAnyLeave>>
+OtherChange == \E h \in OtherHandlers : OtherChangeBy(h)
 
 \* Environment: a role change made outside the worker, not bound to drain. It can leave the
 \* region a (still flushable) downgrading leader or a Follower, and fences nothing for the worker.
@@ -187,13 +187,15 @@ ExternalDemote ==
   /\ UNCHANGED <<writeVars, flushVars, workerFenced, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave, undrainedChange>>
 
-\* Worker: start a flush of a writable or downgrading leader whose mutable memtable holds rows.
-\* Background triggers need a writable region, a Flush DDL a flushable one, and a staging region
-\* with rows is refused. schedule_flush returns on empty memtables and merges into an active
-\* flush. Freeze it and snapshot last_entry_id. No drain.
+\* Worker: start a flush of a writable or downgrading leader whose mutable memtable holds rows,
+\* in schedule_flush_task. Background triggers need a writable region and do not drain. A
+\* downgrading leader freezes only through a Flush DDL, a request, so after the request drain. A
+\* staging region with rows is refused. schedule_flush returns on empty memtables and merges into
+\* an active flush. Freeze it and snapshot last_entry_id.
 Freeze ==
   /\ WorkerFree
   /\ role \in {"Writable", "Downgrading"}
+  /\ role = "Downgrading" => fifo = <<>>
   /\ flushMem = -1
   /\ \E i \in Ids : applyMem[i] = mem
   /\ mem < MaxMem
@@ -253,5 +255,8 @@ AckedVisible ==
 \* Recoverable unless the region was dropped on purpose; a closed region can be reopened.
 AckedRecoverable ==
   role = "Dropped" \/ \A i \in acked : i \in sst \/ (i \in durable /\ i > obsoleteUpTo)
+\* Checks the alter guard: an alter waits while any memtable holds rows.
+AlterWaitsForEmptyMemtables ==
+  (flushMem # -1 \/ \E i \in Ids : applyMem[i] = mem) => ~ENABLED OtherChangeBy("Alter")
 EveryWriteAnswered == \A i \in Ids : [](i < nextId => <>(i \in acked \cup failed))
 =============================================================================
