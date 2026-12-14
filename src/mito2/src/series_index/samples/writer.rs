@@ -842,6 +842,7 @@ impl SamplesWriter {
             file_id: self.manifest.file_id,
             schema: &self.manifest.schema,
             part: Part::from_groups(part_id, &groups)?,
+            use_file_sequence: self.options.use_file_sequence,
         };
         let descriptor = serde_json::to_vec(&descriptor).context(SerdeJsonSnafu)?;
         require(
