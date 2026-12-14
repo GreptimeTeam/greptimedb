@@ -515,7 +515,7 @@ impl CompactionContext {
 
     /// Checks each physical input once before output tasks begin. A missing input only skips
     /// reusing its imported summaries; the reader still fails the merge when it cannot read that
-    /// input, so its rows are never dropped by the published edit.
+    /// input, unless the shared emergency switch allows skipping it.
     async fn prepare_index_inputs<'a>(
         &mut self,
         inputs: impl Iterator<Item = &'a FileHandle>,
@@ -671,7 +671,9 @@ pub trait Compactor: Send + Sync + 'static {
     /// Fails the whole plan if any selected input cannot be merged. Independent outputs may
     /// share an input SST, so publishing the outputs that did succeed would remove a file whose
     /// remaining rows were never rewritten. Outputs already written by the failing plan are
-    /// unreferenced; the manifest-aware GC reclaims them, this call does not.
+    /// unreferenced; the manifest-aware GC reclaims them, this call does not. The emergency
+    /// switch shared with the query path, `GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND`, turns a missing
+    /// input into an empty one instead, which drops its rows when the edit is published.
     ///
     /// A cancelled plan returns the outputs that completed before cancellation, together with
     /// the expired SSTs. Callers decide from the task state whether such a partial result may be
@@ -857,6 +859,9 @@ impl DefaultSstMerger {
             time_range: output.output_time_range,
             merge_mode,
             read_parallelism: write_opts.encode_parallelism,
+            // Shared with the query path: an operator who enables it accepts that the missing
+            // input's rows are dropped by the edit this merge publishes.
+            ignore_file_not_found: crate::read::scan_region::ignore_file_not_found(),
         };
         // Matching file scopes need no additional region filtering. Rollover and
         // time slicing still require output-scoped accumulation.
@@ -2043,6 +2048,7 @@ mod tests {
                 time_range: None,
                 merge_mode: MergeMode::LastRow,
                 read_parallelism: 1,
+                ignore_file_not_found: false,
             }
             .build_flat_sst_reader()
             .await

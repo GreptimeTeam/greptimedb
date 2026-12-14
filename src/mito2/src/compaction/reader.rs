@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
+use common_telemetry::error;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
@@ -58,6 +59,12 @@ pub(crate) struct CompactionSstReaderBuilder<'a> {
     pub(crate) merge_mode: MergeMode,
     /// Max number of inputs decoded concurrently ahead of the merge.
     pub(crate) read_parallelism: usize,
+    /// Reads a missing input as an empty range instead of failing the merge.
+    ///
+    /// The edit a successful merge publishes removes every input from the manifest, so enabling
+    /// this drops the rows of the missing input. It mirrors the emergency switch the query path
+    /// honors and exists to keep a datanode usable until the object is restored.
+    pub(crate) ignore_file_not_found: bool,
 }
 
 impl CompactionSstReaderBuilder<'_> {
@@ -138,11 +145,10 @@ impl CompactionSstReaderBuilder<'_> {
             // We use special cache strategy for compaction.
             .with_cache(CacheStrategy::Compaction(self.cache))
             .with_filter_deleted(self.filter_deleted)
-            // Compaction never tolerates a missing input. The edit it publishes removes every
-            // input from the manifest, so reading a missing file as an empty range would delete
-            // that file's rows permanently. Only the query path may opt in to skipping missing
-            // files, and that choice must never reach this builder.
-            .with_ignore_file_not_found(false)
+            // A missing input fails the merge by default: the published edit removes every
+            // input, so reading it as an empty range would delete its rows. The emergency
+            // switch shared with the query path makes that loss an explicit operator choice.
+            .with_ignore_file_not_found(self.ignore_file_not_found)
             .with_merge_mode(self.merge_mode);
 
         // Narthex prepared reads take sample time bounds from ScanInput::time_range;
@@ -164,9 +170,10 @@ impl CompactionSstReaderBuilder<'_> {
 
     /// Reads the footers of all inputs concurrently, keeping the input order.
     ///
-    /// A file that cannot be read fails the whole merge. Footers not only size the output
-    /// row groups and drive JSON2 schema planning; the published edit removes every input
-    /// regardless, so skipping an unreadable file would drop its rows silently.
+    /// A file that cannot be read fails the whole merge: footers not only size the output row
+    /// groups and drive JSON2 schema planning, the published edit removes every input regardless,
+    /// so skipping an unreadable file drops its rows. Only an operator who enables
+    /// [`CompactionSstReaderBuilder::ignore_file_not_found`] accepts that loss.
     async fn collect_parquet_metadata(&self) -> Result<Vec<Arc<ParquetMetaData>>> {
         if self.narthex_format {
             return Ok(Vec::new());
@@ -176,19 +183,19 @@ impl CompactionSstReaderBuilder<'_> {
             .iter()
             .map(|file_handle| self.read_parquet_metadata(file_handle))
             .collect();
-        futures::stream::iter(reads)
+        let metadata: Vec<Option<_>> = futures::stream::iter(reads)
             .buffered(MAX_CONCURRENT_METADATA_READS)
             .try_collect()
-            .await
+            .await?;
+        Ok(metadata.into_iter().flatten().collect())
     }
 
-    /// Reads the parquet metadata of `file_handle`.
-    ///
-    /// A missing file is an error, not an empty input: see [`Self::collect_parquet_metadata`].
+    /// Reads the parquet metadata of `file_handle`, or `None` when the object is gone and
+    /// skipping is enabled.
     async fn read_parquet_metadata(
         &self,
         file_handle: &FileHandle,
-    ) -> Result<Arc<ParquetMetaData>> {
+    ) -> Result<Option<Arc<ParquetMetaData>>> {
         let file_path =
             file_handle.file_path(self.sst_layer.table_dir(), self.sst_layer.path_type());
         let file_size = file_handle.meta_ref().file_size;
@@ -202,8 +209,18 @@ impl CompactionSstReaderBuilder<'_> {
                 &mut MetadataCacheMetrics::default(),
                 PageIndexPolicy::default(),
             )
-            .await?;
-        Ok(metadata.0.parquet_metadata())
+            .await;
+        match metadata {
+            Ok(metadata) => Ok(Some(metadata.0.parquet_metadata())),
+            Err(error) if self.ignore_file_not_found && error.is_object_not_found() => {
+                error!(
+                    error; "Compaction input is missing and is read as empty; its rows are lost when the edit commits, file: {}",
+                    file_handle.file_id().file_id()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -415,6 +432,7 @@ mod tests {
                 merge_mode: MergeMode::LastRow,
                 read_parallelism: 1,
                 narthex_format: false,
+                ignore_file_not_found: false,
             }
             .build_flat_sst_reader()
             .await
@@ -597,6 +615,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            ignore_file_not_found: false,
         }
         .build_flat_sst_reader()
         .await
@@ -688,6 +707,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            ignore_file_not_found: false,
         }
         .build_flat_sst_reader_and_row_group_size(102_400)
         .await
@@ -778,6 +798,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            ignore_file_not_found: false,
         }
         .build_flat_sst_reader()
         .await;
@@ -805,5 +826,102 @@ mod tests {
             },
         };
         assert!(err.is_object_not_found(), "{err:?}");
+    }
+
+    /// The emergency switch shared with the query path also applies to compaction: a missing
+    /// input is read as an empty range and the merge keeps going. The edit it then publishes
+    /// removes that input, so this is an accepted loss, not a repair.
+    #[rstest::rstest]
+    #[case::primary_key(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_compaction_skips_missing_input_when_configured(#[case] flat_format: bool) {
+        use datatypes::arrow::array::AsArray;
+        use datatypes::arrow::datatypes::TimestampMillisecondType;
+
+        use crate::cache::CacheManager;
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(crate::config::MitoConfig {
+                default_flat_format: flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        for ts in [1_000, 3_000] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: rows_at(&[ts]),
+                },
+            )
+            .await;
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Flush(RegionFlushRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let mut inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(2, inputs.len());
+        inputs.sort_unstable_by_key(|file| file.meta_ref().sequence);
+        let path = inputs[1].file_path(
+            region.access_layer.table_dir(),
+            region.access_layer.path_type(),
+        );
+        region
+            .access_layer
+            .object_store()
+            .delete(&path)
+            .await
+            .unwrap();
+
+        // A fresh cache reads the footer from the store instead of the one flush cached.
+        let mut source = CompactionSstReaderBuilder {
+            metadata: version.metadata.clone(),
+            sst_layer: region.access_layer.clone(),
+            cache: Arc::new(
+                CacheManager::builder()
+                    .sst_meta_cache_size(1024 * 1024)
+                    .build(),
+            ),
+            inputs: &inputs,
+            append_mode: false,
+            filter_deleted: true,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+            narthex_format: false,
+            ignore_file_not_found: true,
+        }
+        .build_flat_sst_reader()
+        .await
+        .unwrap();
+
+        let mut timestamps = Vec::new();
+        while let Some(batch) = source.next_batch().await.unwrap() {
+            timestamps.extend_from_slice(
+                batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>()
+                    .values(),
+            );
+        }
+        assert_eq!(vec![1_000], timestamps);
     }
 }

@@ -261,7 +261,10 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   empty range and then removing it would lose its rows, so `compaction/reader.rs`
   propagates every input read error, and a unit publishes only after all of its
   outputs merged. A whole-plan `merge_ssts` returns an error instead of the
-  outputs that did succeed, since slices may share an input SST.
+  outputs that did succeed, since slices may share an input SST. Compaction
+  honors `GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND` (`read/scan_region.rs`), the
+  emergency switch the query path introduced: enabling it skips a missing input
+  and accepts that the published edit drops that input's rows.
 - Manifest and runtime file views share immutable `FileMetaRef` values. The engine-local
   metadata interner compares complete metadata before sharing; file identity alone is insufficient.
   Partition expressions are shared by table and complete expression content, so historical
