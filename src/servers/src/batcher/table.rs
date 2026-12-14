@@ -406,7 +406,8 @@ mod tests {
                 let Err(error) = batcher.acquire(2048, held.granted_bytes()).await else {
                     panic!("body and conversion together exceed the entire quota");
                 };
-                assert_eq!(error.status_code(), StatusCode::RateLimited);
+                // The request can never fit with its own held permits, so retrying will not help.
+                assert_eq!(error.status_code(), StatusCode::InvalidArguments);
                 let additional = batcher.acquire(1024, held.granted_bytes()).await.unwrap();
                 assert_eq!(memory.used_bytes(), 4096);
                 drop(additional);
