@@ -8278,22 +8278,20 @@ mod tests {
         failing.fail_next_list.store(true, Ordering::Relaxed);
         open_io(failing, &manual()).await.unwrap_err();
         let abandoned = prometheus::gather();
-        for name in COUNTERS.into_iter().chain([
-            "greptime_logstore_object_store_wal_created_objects_total",
-            "greptime_logstore_object_store_wal_recovery_seconds",
-            "greptime_logstore_object_store_wal_recovered_objects_total",
-            "greptime_logstore_object_store_wal_append_ack_seconds",
-            "greptime_logstore_object_store_wal_create_seconds",
-            "greptime_logstore_object_store_wal_seal_to_durable_seconds",
-            "greptime_logstore_object_store_wal_object_bytes",
-            "greptime_logstore_object_store_wal_stalled_append_seconds",
-            "greptime_logstore_object_store_wal_indexed_bytes",
-            "greptime_logstore_object_store_wal_indexed_objects",
-            "greptime_logstore_object_store_wal_creates_in_flight",
-            "greptime_logstore_object_store_wal_sealed_batches",
-            "greptime_logstore_object_store_wal_unpersisted_bytes",
-            "greptime_logstore_object_store_wal_failing",
-        ]) {
+        // The names come from the declarations, so a metric left out of the
+        // registration at open fails here.
+        let declarations = include_str!("../metrics.rs");
+        let names: Vec<_> = declarations
+            .split('"')
+            .filter(|text| text.starts_with("greptime_logstore_object_store_wal_"))
+            .collect();
+        assert_eq!(
+            declarations
+                .matches("static ref METRIC_OBJECT_STORE_WAL_")
+                .count(),
+            names.len()
+        );
+        for name in names {
             assert!(
                 abandoned.iter().any(|family| family.name() == name),
                 "{name} is not exported"
