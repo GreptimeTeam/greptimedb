@@ -1,0 +1,23 @@
+src/mito2/src/compaction/compactor/remote_publication.rs
+  s_5a35534c9e6de0::t_5a79c093d69911 135,139-142,159,161
+src/mito2/src/engine/compaction_test.rs
+  s_5a35534c9e6de0::t_e4a5dea14ff15b 1719,1723,1733,1754,4806-4811
+src/mito2/src/region.rs
+  s_5a35534c9e6de0::t_3a5334e3369daf 26,53,133-139,141-159,1344-1346,1874-1875,1921,2277,2280-2283,2304-2305,2307-2350,2355,3175-3177,3770-3796
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "186d1aff5a1d2500b575301224a9423897aad282",
+  "prompts": {},
+  "sessions": {
+    "s_5a35534c9e6de0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25478-1796-78d0-a315-327bfcd7579d",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
