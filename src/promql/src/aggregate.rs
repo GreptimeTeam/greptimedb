@@ -651,11 +651,14 @@ pub(crate) fn finished_histogram(
 
 /// Bytes [`finish_histogram_group`] allocates for one group's result.
 fn histogram_finish_bytes(group: &Group, width: usize) -> usize {
+    // A compensation a fold no add reached does not hold is charged as held, as the fold charges it.
     let payload = group
         .histograms
         .values()
         .fold(0usize, |bytes, accumulator| {
-            bytes.saturating_add(accumulator_bytes(accumulator))
+            bytes
+                .saturating_add(accumulator_bytes(accumulator))
+                .saturating_add(accumulator.pending_compensation_bytes())
         });
     let rows = group.histograms.len();
     let fields = width.saturating_mul(
@@ -1447,8 +1450,9 @@ impl HistogramAccumulator {
         }
     }
 
-    /// Heap bytes of the compensation the next add allocates, with the live value's layout, for a
-    /// fold that holds none yet; zero once it holds one or is poisoned.
+    /// Heap bytes of a compensation with the live value's layout, for a fold that holds none yet:
+    /// what the next add allocates, and what the estimates charge as held. Zero once it holds one or
+    /// is poisoned.
     pub(crate) fn pending_compensation_bytes(&self) -> usize {
         if self.compensation.is_some() || self.evidence.poisoned {
             return 0;

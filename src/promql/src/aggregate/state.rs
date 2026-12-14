@@ -269,11 +269,15 @@ pub(super) fn exported_payload_bytes(accumulator: &HistogramAccumulator) -> usiz
     .map(|histogram| histogram.heap_bytes())
     .max()
     .unwrap_or(0);
-    size_of::<HistogramState>().saturating_add(
-        HISTOGRAM_LAYOUT_ROW_BYTES
-            .saturating_add(widest)
-            .saturating_mul(2),
-    )
+    // A fold no add reached holds no compensation, and the export builds one with the value's
+    // layout: charged as held, as the fold charges it.
+    size_of::<HistogramState>()
+        .saturating_add(
+            HISTOGRAM_LAYOUT_ROW_BYTES
+                .saturating_add(widest)
+                .saturating_mul(2),
+        )
+        .saturating_add(accumulator.pending_compensation_bytes())
 }
 
 /// Emits one span per contiguous run of single-field states.
