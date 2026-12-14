@@ -74,7 +74,7 @@ impl SimplePredicate {
                     .iter()
                     .map(|literal| ScalarValue::try_from_array(literal.get().0, 0).ok())
                     .collect::<Option<Vec<_>>>()?;
-                let converted = cast_timestamp_literals(scalars, target_unit)?;
+                let converted = cast_timestamp_literals(scalars.into_iter(), target_unit)?;
                 if converted.is_empty() {
                     return Some(Self::Constant(Some(false)));
                 }

@@ -343,7 +343,7 @@ impl InList {
                 ScalarValue::Dictionary(_, value) => *value,
                 value => value,
             };
-            if value.is_null() || !Self::supports(value.data_type()) {
+            if value.is_null() || !Self::supports(&value.data_type()) {
                 return None;
             }
             match &value_type {
@@ -352,7 +352,7 @@ impl InList {
                         return None;
                     }
                 }
-                None => value_type = Some(value.data_type().clone()),
+                None => value_type = Some(value.data_type()),
             }
             values.push(value);
         }
@@ -899,7 +899,8 @@ mod tests {
         );
         let dictionary = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
         assert!(
-            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(dictionary)).is_some()
+            SimpleFilterEvaluator::try_new_with_column_type(&expr, &|_| Some(dictionary.clone()))
+                .is_some()
         );
     }
 
