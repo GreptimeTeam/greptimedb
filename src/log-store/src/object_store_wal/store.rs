@@ -8135,7 +8135,13 @@ mod tests {
         let stalled = METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get();
         // The sealed batches are full, so the next append is held back and its
         // submission waits for the admission.
-        for append in spawn_appends(&store, region_id, MAX_SEALED_BATCHES - 1).await {
+        let appends = timeout(
+            WAIT,
+            spawn_appends(&store, region_id, MAX_SEALED_BATCHES - 1),
+        )
+        .await
+        .unwrap();
+        for append in appends {
             timeout(WAIT, append).await.unwrap().unwrap().unwrap();
         }
         let held = {
