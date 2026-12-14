@@ -337,14 +337,20 @@ impl Drop for RequestTimer {
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::result::Result as StdResult;
     use std::time::Duration;
 
     use async_trait::async_trait;
     use chrono::FixedOffset;
+    use client::{Client, Database, OutputData};
     use common_error::ext::BoxedError;
     use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
+    use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper};
     use common_time::Timezone;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::vectors::{Int32Vector, StringVector, VectorRef};
     use futures::stream::{self, BoxStream};
     use query::options::FLOW_SCHEDULED_TIME_MILLIS;
     use session::context::QueryContext;
@@ -359,7 +365,81 @@ mod tests {
 
     use super::*;
     use crate::error::{ExecuteGrpcRequestSnafu, InvalidParameterSnafu};
+    use crate::grpc::GrpcServerConfig;
+    use crate::grpc::builder::GrpcServerBuilder;
     use crate::query_handler::grpc::GrpcQueryHandler;
+    use crate::server::Server;
+
+    struct MismatchedBatchQueryHandler;
+
+    #[async_trait]
+    impl GrpcQueryHandler for MismatchedBatchQueryHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "value",
+                ConcreteDataType::int32_datatype(),
+                false,
+            )]));
+            let column: VectorRef = Arc::new(Int32Vector::from_slice([1]));
+            let first_batch = RecordBatch::new(schema.clone(), [column]);
+            let batch_schema = schema.clone();
+            let mismatched_batch = stream::once(async move {
+                let column: VectorRef = Arc::new(StringVector::from_slice(&["wrong type"]));
+                RecordBatch::new(batch_schema, [column])
+            });
+            let batches = Box::pin(stream::iter([first_batch]).chain(mismatched_batch));
+            let batches = RecordBatchStreamWrapper::new(schema, batches);
+            Ok(Output::new_with_stream(Box::pin(batches)))
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_flight_schema_type_mismatch_after_batch() {
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(MismatchedBatchQueryHandler),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let mut server =
+            GrpcServerBuilder::new(GrpcServerConfig::default(), common_runtime::query_runtime())
+                .flight_handler(Arc::new(handler))
+                .build();
+        server
+            .start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+
+        let client = Client::with_query_and_control_managers(
+            Default::default(),
+            Default::default(),
+            vec![server.bind_addr().unwrap().to_string()],
+        );
+        let database = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+        let output = database.sql("SELECT 1").await.unwrap();
+        let OutputData::Stream(mut batches) = output.data else {
+            panic!("expected a Flight result stream");
+        };
+        assert_eq!(batches.next().await.unwrap().unwrap().num_rows(), 1);
+
+        let error = batches.next().await.unwrap().unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::SchemaTypeMismatch);
+        let message = error.output_msg();
+        assert!(
+            message.contains("Column 'value' type mismatch: expected Int32, got Utf8"),
+            "{message}"
+        );
+        assert!(batches.next().await.is_none());
+        server.shutdown().await.unwrap();
+    }
 
     struct BlockingQueryHandler {
         started: Arc<Notify>,

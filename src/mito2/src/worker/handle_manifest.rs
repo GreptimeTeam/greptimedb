@@ -16,9 +16,11 @@
 //!
 //! It updates the manifest and applies the changes to the region in background.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use common_telemetry::{debug, info, warn};
 use parquet::file::metadata::PageIndexPolicy;
@@ -41,11 +43,11 @@ use crate::manifest::action::{
 use crate::memtable::MemtableBuilderProvider;
 use crate::metrics::WRITE_CACHE_INFLIGHT_DOWNLOAD;
 use crate::region::opener::{
-    RegionLoadCacheTask, sanitize_region_options, version_builder_from_manifest,
+    RegionLoadCacheTask, sanitize_region_options, version_builder_from_manifest_fields,
 };
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DdlRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
@@ -63,6 +65,7 @@ pub(crate) type RegionEditQueues = HashMap<RegionId, RegionEditQueue>;
 pub(crate) enum RegionEditDispatch {
     Started,
     Queued,
+    Completed,
     Rejected,
 }
 
@@ -103,8 +106,7 @@ impl RegionEditQueue {
     }
 
     fn dequeue(&mut self) -> Option<RegionEditRequest> {
-        fn mergeable_import(request: &RegionEditRequest) -> Option<bool> {
-            let RegionEditKind::Import { external } = request.kind;
+        fn mergeable_edit_kind(request: &RegionEditRequest) -> Option<RegionEditKind> {
             let edit = &request.edit;
             // Only the `RegionEdit`:
             // 1. contains the "raw" (file without a sequence) files to add,
@@ -125,17 +127,17 @@ impl RegionEditQueue {
                 && edit.flushed_sequence.is_none()
                 && edit.committed_sequence.is_none()
                 && edit.wal_recovery == WalRecoveryEdit::default())
-            .then_some(external)
+            .then_some(request.kind)
         }
 
         let mut merged = self.requests.pop_front()?;
-        let Some(external) = mergeable_import(&merged) else {
+        let Some(kind) = mergeable_edit_kind(&merged) else {
             return Some(merged);
         };
 
-        // Merging must preserve the source and staging binding of every import.
+        // Merged edits share their kind (including the ingestion version) and staging binding.
         while let Some(request) = self.requests.pop_front_if(|request| {
-            mergeable_import(request) == Some(external)
+            mergeable_edit_kind(request) == Some(kind)
                 && request.staging_partition_expr == merged.staging_partition_expr
         }) {
             merged.edit.files_to_add.extend(request.edit.files_to_add);
@@ -322,14 +324,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Here it assumes the leader has backfilled the partition_expr of the metadata.
         let metadata = manifest.metadata.clone();
 
-        let version_builder = version_builder_from_manifest(
-            &manifest,
-            metadata,
-            region.file_purger.clone(),
-            new_mutable,
-            region_options,
-        );
-        let version = version_builder.build();
+        let version =
+            version_builder_from_manifest_fields(&manifest, metadata, new_mutable, region_options)
+                .add_series_indexes(
+                    region.file_purger.clone(),
+                    manifest.series_indexes.values().cloned(),
+                )
+                .add_files(region.file_purger.clone(), manifest.files.values().cloned())
+                .build();
         region.version_control.overwrite_current(Arc::new(version));
         // Restore last sequence from the manifest.
         if let Some(sequence) = manifest.committed_sequence {
@@ -342,9 +344,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    fn is_import_without_staging_binding(request: &RegionEditRequest) -> bool {
-        matches!(request.kind, RegionEditKind::Import { .. })
-            && request.staging_partition_expr.is_none()
+    fn is_edit_without_staging_binding(request: &RegionEditRequest) -> bool {
+        request.staging_partition_expr.is_none()
     }
 
     /// Whether EnterStaging is pending in the worker, flush, or compaction queue.
@@ -356,14 +357,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             || self.pending_ddls.has_enter_staging(region_id)
     }
 
-    /// Handles a newly received edit, rejecting unbound imports while EnterStaging drains
-    /// previously accepted edits. Queued edits bypass this admission check.
+    /// While EnterStaging drains admitted edits, new imports and direct ingestion need a staging
+    /// binding. Queued edits bypass this admission check.
     pub(crate) fn handle_incoming_region_edit(
         &mut self,
         request: RegionEditRequest,
     ) -> RegionEditDispatch {
         let region_id = request.region_id;
-        if Self::is_import_without_staging_binding(&request)
+        if Self::is_edit_without_staging_binding(&request)
             && self.has_pending_enter_staging(region_id)
         {
             request
@@ -374,7 +375,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.handle_region_edit(request)
     }
 
-    /// Executes an admitted edit and reports whether it started, queued, or failed synchronously.
+    /// Executes an admitted edit and reports whether the queue can continue draining.
     fn handle_region_edit(&mut self, request: RegionEditRequest) -> RegionEditDispatch {
         let region_id = request.region_id;
         let Some(region) = self.regions.get_region(region_id) else {
@@ -384,8 +385,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Rejected;
         };
 
-        // Unbound imports must not be acknowledged into a manifest that staging can discard.
-        if Self::is_import_without_staging_binding(&request) && region.in_staging_session() {
+        // Unbound imports and direct ingestion cannot publish into a discardable staging manifest.
+        if Self::is_edit_without_staging_binding(&request) && region.in_staging_session() {
             request
                 .waiters
                 .reply_with(|| RejectWriteInStagingSnafu { region_id }.fail());
@@ -449,12 +450,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             preload_sst_cache,
             staging_partition_expr: _,
         } = request;
-        let RegionEditKind::Import { external } = kind;
-        let preparation = prepare_region_edit(&region, &mut edit, external);
-        if let Err(error) = preparation {
-            let error = Arc::new(error);
-            waiters.reply_with(|| Err(error.clone()).context(EditRegionSnafu { region_id }));
-            return RegionEditDispatch::Rejected;
+        let ingested_bytes = match prepare_region_edit(&region, &mut edit, kind) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let error = Arc::new(error);
+                waiters.reply_with(|| Err(error.clone()).context(EditRegionSnafu { region_id }));
+                return RegionEditDispatch::Rejected;
+            }
+        };
+
+        if matches!(kind, RegionEditKind::Ingest { .. }) && edit.files_to_add.is_empty() {
+            waiters.reply_with(|| Ok(()));
+            return RegionEditDispatch::Completed;
         }
 
         // Allow retrieving `is_staging` before spawn the edit region task.
@@ -482,14 +489,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         common_runtime::spawn_global(async move {
             let result = edit_region(
                 &region,
-                &mut edit,
+                &edit,
                 cache_manager,
                 listener,
                 is_staging,
                 preload_sst_cache,
             )
             .await
-            .map(|()| RegionEditOutcome::Written)
+            .map(|()| {
+                if ingested_bytes > 0 {
+                    region
+                        .region_stats
+                        .ingested_parquet_bytes
+                        .fetch_add(ingested_bytes, Ordering::Relaxed);
+                }
+                RegionEditOutcome::Written
+            })
             .map_err(Arc::new);
             let notify = WorkerRequest::Background {
                 region_id,
@@ -583,62 +598,30 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             false
         } else {
             let written = matches!(edit_result.result, Ok(RegionEditOutcome::Written));
-            let wake_series_index = written
-                && edit_result.update_region_state
-                && edit_result
-                    .edit
-                    .files_to_add
-                    .iter()
-                    .any(|file| matches!(file.format, file::FileFormat::NarthexSamples(_)));
             let need_compaction = self.config.schedule_compaction_after_edit
+                && edit_result.update_region_state
                 && written
                 && !edit_result.edit.files_to_add.is_empty();
 
             if written {
-                let mut edit = edit_result.edit;
-                // A background publication can be superseded before its notification arrives.
-                let guard = if !edit_result.update_region_state {
-                    Some(region.manifest_ctx.manifest_manager.read().await)
-                } else {
-                    None
-                };
-                if let Some(manager) = &guard {
-                    let manifest = manager.manifest();
-                    edit.series_indexes_to_add.retain_mut(|file| {
-                        if let Some(current) = manifest.series_indexes.get(&file.file_id) {
-                            *file = current.as_ref().clone();
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    edit.series_indexes_to_remove
-                        .retain(|id| !manifest.series_indexes.contains_key(&id.file_id()));
-                    region
-                        .version_control
-                        .apply_edit(Some(edit), &[], region.file_purger.clone());
-                } else {
-                    let preload = edit_result.preload_sst_cache.then(|| {
-                        edit.files_to_add
-                            .iter()
-                            .chain(&edit.series_indexes_to_add)
-                            .filter(|file| !matches!(file.format, file::FileFormat::Parquet))
-                            .map(|file| (file.file_id(), file.level))
-                            .collect::<Vec<_>>()
-                    });
-                    region.apply_published_edit(edit, &[]).await;
-                    if let Some(files) = preload
-                        && let Some(cache) = self.cache_manager.write_cache()
-                    {
-                        preload_narthex_files(&region, cache, &self.listener, files);
-                    }
+                let edit = edit_result.edit;
+                let preload = edit_result.preload_sst_cache.then(|| {
+                    edit.files_to_add
+                        .iter()
+                        .chain(&edit.series_indexes_to_add)
+                        .filter(|file| !matches!(file.format, file::FileFormat::Parquet))
+                        .map(|file| (file.file_id(), file.level))
+                        .collect::<Vec<_>>()
+                });
+                self.apply_published_edit(&region, edit, &[]).await;
+                if let Some(files) = preload
+                    && let Some(cache) = self.cache_manager.write_cache()
+                {
+                    preload_narthex_files(&region, cache, &self.listener, files);
                 }
             }
             if edit_result.update_region_state {
                 region.switch_state_to_writable(RegionLeaderState::Editing);
-                if wake_series_index && let Some(state) = &self.series_index_task_state {
-                    state.wake(region.region_id);
-                }
             }
 
             need_compaction
@@ -812,11 +795,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let Some(request) = next else {
                 return;
             };
-            // Rejected edits produce no completion notification. Keep draining them so neither
+            // Synchronously completed or rejected edits produce no completion notification. Keep draining them so neither
             // the next edit nor the staging boundary is stranded. Execution bypasses admission.
             match self.handle_region_edit(request) {
                 RegionEditDispatch::Started | RegionEditDispatch::Queued => return,
-                RegionEditDispatch::Rejected => continue,
+                RegionEditDispatch::Completed | RegionEditDispatch::Rejected => continue,
             }
         }
     }
@@ -826,6 +809,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         &self,
         region: MitoRegionRef,
         truncate: RegionTruncate,
+        ranges: Vec<file::FileTimeRange>,
         sender: OptionOutputTx,
     ) {
         // Marks the region as truncating.
@@ -838,6 +822,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         let request_sender = self.sender.clone();
         let manifest_ctx = region.manifest_ctx.clone();
+        let retire_series_indexes = matches!(truncate.kind, TruncateKind::Partial { .. })
+            && region.version().options.sst_format == Some(crate::sst::FormatType::Narthex);
         let durability_barrier = self
             .wal
             .durability_barrier(region.region_id, &region.provider);
@@ -852,16 +838,21 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 } => durability_barrier.wait(*truncated_entry_id).await,
                 _ => Ok(()),
             };
-            // Write region truncated to manifest.
-            let action_list =
-                RegionMetaActionList::with_action(RegionMetaAction::Truncate(truncate.clone()));
-
             let result = match durable {
-                Ok(()) => manifest_ctx
-                    // Only a writable region starts truncating, never a staging one.
-                    .update_manifest(RegionLeaderState::Truncating, action_list, false)
-                    .await
-                    .map(|_| ()),
+                Ok(()) if retire_series_indexes => {
+                    manifest_ctx
+                        .update_manifest_for_partial_truncate(truncate.clone(), &ranges)
+                        .await
+                }
+                Ok(()) => {
+                    let actions = RegionMetaActionList::with_action(RegionMetaAction::Truncate(
+                        truncate.clone(),
+                    ));
+                    manifest_ctx
+                        .update_manifest(RegionLeaderState::Truncating, actions, false)
+                        .await
+                        .map(|_| Vec::new())
+                }
                 Err(e) => Err(e),
             };
 
@@ -1025,25 +1016,35 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
+/// Prepares the edit and returns the newly ingested Parquet bytes to count after publication.
 fn prepare_region_edit(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
-    external: bool,
-) -> Result<()> {
+    kind: RegionEditKind,
+) -> Result<u64> {
+    let external = match kind {
+        RegionEditKind::Import { external } => external,
+        RegionEditKind::Ingest { .. } => true,
+    };
+    let is_ingest = matches!(kind, RegionEditKind::Ingest { .. });
     let region_id = region.region_id;
     region.version().options.validate_file_formats(
         region_id,
         &edit.files_to_add,
         &edit.series_indexes_to_add,
     )?;
-    snafu::ensure!(
-        edit.series_indexes_to_add.is_empty(),
-        crate::error::InvalidRequestSnafu {
-            region_id,
-            reason: "only a pinned Narthex maintenance build can publish sequence coverage",
-        }
-    );
     let current = region.version_control.current();
+    // The worker checks the current routing version before publishing new files.
+    let ingest_scope = match kind {
+        RegionEditKind::Ingest {
+            partition_expr_version,
+        } => {
+            region.check_partition_expr_version(Some(partition_expr_version))?;
+            parse_partition_expr(current.version.metadata.partition_expr.as_deref())?
+                .map(file::PartitionExprRef::from)
+        }
+        RegionEditKind::Import { .. } => None,
+    };
     snafu::ensure!(
         edit.files_to_remove
             .iter()
@@ -1054,23 +1055,13 @@ fn prepare_region_edit(
             reason: "Unsupported SST level",
         }
     );
-    let sequence =
-        if edit.files_to_add.is_empty() {
-            None
-        } else {
-            let sequence = current.last_sequence.checked_add(1).context(
-                crate::error::InvalidRequestSnafu {
-                    region_id,
-                    reason: "Region sequence exhausted",
-                },
-            )?;
-            edit.committed_sequence = Some(sequence);
-            NonZeroU64::new(sequence)
-        };
-    for file in &mut edit.files_to_add {
-        file.sequence = sequence;
-        file.preserve_row_sequence = false;
-        file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
+    // Single-file edits need no allocation for duplicate detection.
+    let single_file = edit.files_to_add.len() == 1;
+    let mut seen = HashSet::new();
+    let mut ingested_bytes = 0u64;
+    let next_sequence = current.last_sequence.checked_add(1);
+    let mut assigns_sequence = false;
+    edit.files_to_add.retain_mut(|file| {
         // The proof is a statement about the bytes, so a visible object keeps whatever it already
         // states; an external caller proves nothing about an object this region has not seen.
         let visible = current
@@ -1081,53 +1072,55 @@ fn prepare_region_edit(
             .filter_map(|level| level.files.get(&file.file_id))
             .find(|handle| handle.file_id() == file.file_id());
         if let Some(visible) = visible {
-            file.row_sequence_provenance = visible.meta_ref().row_sequence_provenance;
+            if is_ingest {
+                return false;
+            }
+            let existing = visible.meta_ref();
+            file.row_sequence_provenance = existing.row_sequence_provenance;
+            if matches!(file.format, file::FileFormat::NarthexSamples(_)) {
+                file.sequence = existing.sequence;
+                file.preserve_row_sequence = existing.preserve_row_sequence;
+                file.dedup_marker_trusted = existing.dedup_marker_trusted;
+                return true;
+            }
         } else if external {
             file.row_sequence_provenance = None;
+            if is_ingest {
+                if !single_file && !seen.insert(file.file_id()) {
+                    return false;
+                }
+                file.partition_expr = ingest_scope.clone();
+                if matches!(file.format, file::FileFormat::Parquet) {
+                    ingested_bytes = ingested_bytes.saturating_add(file.file_size);
+                }
+            }
         }
+        assigns_sequence = true;
+        file.sequence = next_sequence.and_then(NonZeroU64::new);
+        file.preserve_row_sequence = false;
+        file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
+        true
+    });
+    if assigns_sequence {
+        edit.committed_sequence =
+            Some(next_sequence.context(crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "Region sequence exhausted",
+            })?);
     }
-    Ok(())
+    Ok(ingested_bytes)
 }
 
 /// Checks the edit, writes and applies it.
 async fn edit_region(
     region: &MitoRegionRef,
-    edit: &mut RegionEdit,
+    edit: &RegionEdit,
     cache_manager: CacheManagerRef,
     listener: WorkerListener,
     is_staging: bool,
     preload_sst_cache: bool,
 ) -> Result<()> {
     let region_id = region.region_id;
-    // Editing fences new Narthex publications. Read the manifest after taking
-    // that fence so a retired input cannot silently acknowledge invalidation.
-    if !edit.series_indexes_to_remove.is_empty() {
-        let manifest = region.manifest_ctx.manifest().await;
-        let mut windows = HashSet::new();
-        for id in &edit.series_indexes_to_remove {
-            let file = manifest
-                .series_indexes
-                .get(&id.file_id())
-                .filter(|file| file.file_id() == *id)
-                .context(RegionBusySnafu { region_id })?;
-            if let Some(window) = file.series_window() {
-                windows.insert(window.start);
-            }
-        }
-        edit.series_indexes_to_remove.extend(
-            manifest
-                .series_indexes
-                .values()
-                .filter(|file| {
-                    file.series_window()
-                        .is_some_and(|w| windows.contains(&w.start))
-                })
-                .map(|file| file.file_id()),
-        );
-        edit.series_indexes_to_remove
-            .sort_unstable_by_key(|id| id.file_id());
-        edit.series_indexes_to_remove.dedup();
-    }
     let narthex_format =
         region.version().options.sst_format == Some(crate::sst::FormatType::Narthex);
     if narthex_format {
@@ -1299,38 +1292,46 @@ mod tests {
             (Some("a"), None),
             (Some("a"), Some("b")),
         ] {
-            for (left_external, right_external) in
-                [(true, true), (false, false), (true, false), (false, true)]
-            {
+            let external = RegionEditKind::Import { external: true };
+            let internal = RegionEditKind::Import { external: false };
+            let ingest = |partition_expr_version| RegionEditKind::Ingest {
+                partition_expr_version,
+            };
+            for (left_kind, right_kind) in [
+                (external, external),
+                (internal, internal),
+                (external, internal),
+                (internal, external),
+                (ingest(1), ingest(1)),
+                (ingest(0), ingest(1)),
+                (external, ingest(0)),
+                (ingest(0), external),
+            ] {
                 let region_id = RegionId::new(1, 1);
                 let mut queue = RegionEditQueue::new(region_id);
                 let mut receivers = Vec::new();
-                for (binding, external) in [(left, left_external), (right, right_external)] {
+                for (binding, kind) in [(left, left_kind), (right, right_kind)] {
                     let (sender, receiver) = tokio::sync::oneshot::channel();
                     let mut request =
                         RegionEditRequest::new(region_id, RegionEdit::default(), false, sender);
-                    request.kind = RegionEditKind::Import { external };
+                    request.kind = kind;
                     request.staging_partition_expr = binding.map(str::to_string);
                     assert!(matches!(queue.enqueue(request), RegionEditDispatch::Queued));
                     receivers.push(receiver);
                 }
                 let first = queue.dequeue().unwrap();
                 assert_eq!(left, first.staging_partition_expr.as_deref());
-                assert!(
-                    matches!(first.kind, RegionEditKind::Import { external } if external == left_external)
-                );
+                assert_eq!(left_kind, first.kind);
                 first.waiters.reply_with(|| Ok(()));
                 assert!(receivers[0].try_recv().unwrap().is_ok());
-                if left != right || left_external != right_external {
+                if left != right || left_kind != right_kind {
                     assert!(matches!(
                         receivers[1].try_recv(),
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                     ));
                     let second = queue.dequeue().unwrap();
                     assert_eq!(right, second.staging_partition_expr.as_deref());
-                    assert!(
-                        matches!(second.kind, RegionEditKind::Import { external } if external == right_external)
-                    );
+                    assert_eq!(right_kind, second.kind);
                     second.waiters.reply_with(|| Ok(()));
                 }
                 assert!(receivers[1].try_recv().unwrap().is_ok());
@@ -1372,14 +1373,24 @@ mod tests {
             files_to_add: vec![file()],
             ..Default::default()
         };
-        prepare_region_edit(&region, &mut external, true).unwrap();
+        prepare_region_edit(
+            &region,
+            &mut external,
+            RegionEditKind::Import { external: true },
+        )
+        .unwrap();
         assert!(!proved(&external), "an external caller proves nothing");
 
         let mut inventory = RegionEdit {
             files_to_add: vec![file()],
             ..Default::default()
         };
-        prepare_region_edit(&region, &mut inventory, false).unwrap();
+        prepare_region_edit(
+            &region,
+            &mut inventory,
+            RegionEditKind::Import { external: false },
+        )
+        .unwrap();
         assert!(
             proved(&inventory),
             "a staging or copy route keeps the proof its inventory states"
@@ -1409,7 +1420,7 @@ mod tests {
             level: 2,
             ..Default::default()
         };
-        let mut edit = if remove {
+        let edit = if remove {
             RegionEdit {
                 files_to_remove: vec![file],
                 ..Default::default()
@@ -1424,7 +1435,7 @@ mod tests {
         // Exercise persistence-side rejection, not the earlier worker admission guard.
         let error = edit_region(
             &region,
-            &mut edit,
+            &edit,
             engine.cache_manager(),
             WorkerListener::default(),
             false,

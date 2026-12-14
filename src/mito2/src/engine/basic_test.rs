@@ -856,6 +856,87 @@ async fn test_region_usage_with_format(flat_format: bool) {
 }
 
 #[tokio::test]
+async fn test_heartbeat_storage_stats_snapshot() {
+    let mut env = TestEnv::with_prefix("heartbeat-storage-stats-snapshot").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows_for_key("a", 0, 10, 0),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    put_rows(&engine, region_id, rows).await;
+    assert_eq!(engine.heartbeat_statistic(region_id).unwrap().num_rows, 0);
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    let before_flush = engine.heartbeat_statistic(region_id).unwrap();
+    assert_eq!(before_flush.num_rows, 10);
+    assert!(before_flush.memtable_size > 0);
+
+    flush_region(&engine, region_id, None).await;
+    let fresh = engine.region_statistic(region_id).unwrap();
+    let cached = engine.heartbeat_statistic(region_id).unwrap();
+    assert!(fresh.sst_num > 0);
+    assert_eq!(cached.sst_num, 0);
+    assert_eq!(cached.num_rows, fresh.num_rows);
+    assert_eq!(cached.min_timestamp, fresh.min_timestamp);
+    assert_eq!(cached.max_timestamp, fresh.max_timestamp);
+    assert_eq!(cached.memtable_size, before_flush.memtable_size);
+    assert_eq!(cached.wal_size, before_flush.wal_size);
+    assert_eq!(cached.manifest, fresh.manifest);
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    assert_eq!(
+        engine.heartbeat_statistic(region_id).unwrap().sst_num,
+        fresh.sst_num
+    );
+
+    // A late refresh of the closed instance must not replace the reopened region's sample.
+    let old_region = engine.find_region(region_id).unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows_for_key("b", 20, 30, 0),
+        },
+    )
+    .await;
+    // Keep the second batch in the WAL. Opening must seed the first report after replay.
+    let before_close = engine.region_statistic(region_id).unwrap();
+    assert_eq!(before_close.num_rows, fresh.num_rows + 10);
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    let recovered = engine.heartbeat_statistic(region_id).unwrap();
+    let live = engine.region_statistic(region_id).unwrap();
+    assert!(live.memtable_size > 0);
+    assert_eq!(recovered.memtable_size, live.memtable_size);
+    assert_eq!(recovered.sst_size, fresh.sst_size);
+    assert_eq!(recovered.num_rows, before_close.num_rows);
+    assert_eq!(recovered.min_timestamp, before_close.min_timestamp);
+    assert_eq!(recovered.max_timestamp, before_close.max_timestamp);
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows_for_key("c", 30, 40, 0),
+        },
+    )
+    .await;
+    assert!(engine.refresh_region_storage_stats_while(|| true));
+    crate::region::MitoRegion::refresh_storage_stats(&Arc::downgrade(&old_region));
+    assert_eq!(
+        engine.heartbeat_statistic(region_id).unwrap().num_rows,
+        recovered.num_rows + 10
+    );
+}
+
+#[tokio::test]
 async fn test_region_usage_time_range() {
     test_region_usage_time_range_with_format(false).await;
     test_region_usage_time_range_with_format(true).await;

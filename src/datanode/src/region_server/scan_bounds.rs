@@ -297,7 +297,7 @@ mod tests {
             BatchScanBoundsWireResponse::decode_response(&flight_info.app_metadata).unwrap();
         assert_eq!(decoded.regions.len(), 1);
         assert_eq!(decoded.regions[0].bounds.map(|b| b.max_rows), Some(2));
-        assert!(decoded.regions[0].bounds.unwrap().max_storage_bytes > 0);
+        assert!(decoded.regions[0].bounds.unwrap().scan_cost_bytes > 0);
 
         // Snapshot fence in header degrades to None bounds.
         let fenced_ctx = QueryContext::arc();

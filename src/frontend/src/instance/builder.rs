@@ -64,7 +64,9 @@ use crate::error::{
 use crate::events::EventHandlerImpl;
 use crate::frontend::FrontendOptions;
 use crate::instance::Instance;
+use crate::instance::dashboard::StoredTableReaderImpl;
 use crate::instance::entity_graph::EntityGraphProviderImpl;
+use crate::instance::metadata_visibility::PermissionBasedVisibility;
 use crate::instance::otlp::TraceAuxCache;
 use crate::instance::region_query::FrontendRegionQueryHandler;
 use crate::promql_query_cache::PromqlRollupCache;
@@ -368,6 +370,14 @@ impl FrontendBuilder {
                 plugins.get::<PermissionCheckerRef>(),
             ));
             kv_catalog.set_entity_graph_provider(provider);
+
+            if let Some(checker) = plugins.get::<PermissionCheckerRef>() {
+                kv_catalog.set_stored_table_reader(Arc::new(StoredTableReaderImpl(
+                    Arc::downgrade(&query_engine),
+                )));
+                kv_catalog
+                    .set_metadata_visibility_provider(Arc::new(PermissionBasedVisibility(checker)));
+            }
         }
 
         let frontend_peer_addr = self.options.peer_addr();
@@ -459,7 +469,6 @@ impl FrontendBuilder {
                 })?;
                 info!(
                     max_bytes = config.max_bytes(),
-                    chunk = ?config.chunk(),
                     tail = ?config.tail(),
                     ttl = ?config.ttl(),
                     "PromQL rollup cache enabled"

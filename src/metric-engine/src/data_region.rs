@@ -164,6 +164,7 @@ impl DataRegion {
                     SemanticType::Tag => {
                         if !c.column_schema.data_type.is_string() {
                             return ColumnTypeMismatchSnafu {
+                                column: &c.column_schema.name,
                                 expect: ConcreteDataType::string_datatype(),
                                 actual: c.column_schema.data_type.clone(),
                             }
@@ -285,6 +286,8 @@ impl DataRegion {
 
 #[cfg(test)]
 mod test {
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_query::prelude::{greptime_timestamp, greptime_value};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
@@ -376,15 +379,24 @@ mod test {
             semantic_type: SemanticType::Tag,
             column_schema: ColumnSchema::new("tag2", ConcreteDataType::int64_datatype(), false),
         }];
-        let result = env
+        let error = env
             .data_region()
             .add_columns(
                 env.default_physical_region_id(),
                 new_columns,
                 IndexOptions::Inverted,
             )
-            .await;
-        assert!(result.is_err());
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::SchemaTypeMismatch);
+        assert_eq!(
+            error.output_msg(),
+            format!(
+                "Column 'tag2' type mismatch: expected {:?}, got {:?}",
+                ConcreteDataType::string_datatype(),
+                ConcreteDataType::int64_datatype(),
+            ),
+        );
     }
 
     // A duplicate column inside one batch must agree with the first occurrence instead of

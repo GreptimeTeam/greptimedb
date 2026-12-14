@@ -148,9 +148,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Before the removal, so no catchup promotes an unregistered instance.
         region.stop().await;
         self.regions.remove_region(region_id);
-        if let Some(state) = &self.series_index_task_state {
-            state.forget_wake(region_id);
-        }
+        self.series_index_task_state.forget_wake(region_id);
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
         region.deactivate_region_manifest_size_metric();

@@ -900,15 +900,14 @@ impl RegionScanner for SeriesScan {
         predicate.is_some()
     }
 
-    fn time_range_fingerprint(
+    fn time_range_fingerprints(
         &self,
-        start: common_time::Timestamp,
-        end: common_time::Timestamp,
-    ) -> Option<store_api::region_engine::TimeRangeFingerprint> {
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<store_api::region_engine::TimeRangeRows> {
         if self.ranges_narrowed {
-            return None;
+            return vec![store_api::region_engine::TimeRangeRows::Unknown; ranges.len()];
         }
-        self.stream_ctx.time_range_fingerprint(start, end)
+        self.stream_ctx.time_range_fingerprints(ranges)
     }
 
     fn add_dyn_filter_to_predicate(
@@ -918,14 +917,17 @@ impl RegionScanner for SeriesScan {
         if self.stream_ctx.input.requires_narthex_preparation() {
             return vec![false; filter_exprs.len()];
         }
-        self.properties.clear_exact_num_rows();
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        // The added filters change the predicate group the preflight inspects.
-        self.clear_preflight_cache();
+        if matched.iter().copied().any(std::convert::identity) {
+            self.properties.mask_for_dyn_filters();
+            // The added filters change the predicate group the preflight inspects.
+            self.clear_preflight_cache();
+        }
         matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
         self.stream_ctx.input.predicate.clear_dyn_filters();

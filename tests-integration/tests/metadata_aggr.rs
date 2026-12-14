@@ -73,6 +73,74 @@ async fn test_metadata_count_non_append(#[case] configured: Option<bool>) {
     assert_count_and_scan(frontend, 2, true).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metadata_count_time_range() {
+    // Pins that predicate absorption still publishes an exact count.
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("metadata_count_time_range")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let frontend = standalone.fe_instance();
+
+    execute_sql(
+        frontend,
+        "CREATE TABLE metadata_count (
+            host STRING, ts TIMESTAMP TIME INDEX, v BIGINT, PRIMARY KEY(host)
+        ) ENGINE=mito WITH (append_mode = 'false')",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO metadata_count VALUES ('a', 1000, 1), ('a', 2000, 2)",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('metadata_count')").await;
+    // The overwrite exercises deduplication: the count must use the deduplicated
+    // rows, not the physical rows of the two SSTs.
+    execute_sql(
+        frontend,
+        "INSERT INTO metadata_count VALUES
+            ('b', 3000, 3), ('b', 3000, 33), ('b', 4000, 4)",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('metadata_count')").await;
+
+    // Both SSTs lie inside the requested range, so the predicate can be
+    // answered from the manifest.
+    assert_count_and_scan_sql(
+        frontend,
+        "SELECT count(*) FROM metadata_count WHERE ts >= 1000 AND ts < 5000",
+        4,
+        false,
+    )
+    .await;
+
+    // The window covers only the first SST, whose rows are all visible, so
+    // the count stays exact without a scan.
+    assert_count_and_scan_sql(
+        frontend,
+        "SELECT count(*) FROM metadata_count WHERE ts >= 1000 AND ts < 3000",
+        2,
+        false,
+    )
+    .await;
+
+    // The window partially covers the second SST, so the count needs the
+    // residual scan.
+    assert_count_and_scan_sql(
+        frontend,
+        "SELECT count(*) FROM metadata_count WHERE ts >= 3000 AND ts < 4000",
+        1,
+        true,
+    )
+    .await;
+}
+
 #[rstest::rstest]
 #[case::enabled(true)]
 #[case::disabled(false)]
@@ -283,6 +351,76 @@ async fn test_metadata_count_logical_metric_skips_other_table_footers() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_empty_window_folds_without_flag_and_dict_pk_folds_with_flag() {
+    common_telemetry::init_default_ut_logging();
+    let standalone_off = GreptimeDbStandaloneBuilder::new("metadata_count_empty_window_off")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: false,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let fe_off = standalone_off.fe_instance();
+
+    execute_sql(
+        fe_off,
+        "CREATE TABLE empty_win (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+        ) ENGINE=mito WITH (append_mode = 'true')",
+    )
+    .await;
+    execute_sql(
+        fe_off,
+        "INSERT INTO empty_win VALUES ('a', 0, 1), ('a', 50, 2), ('a', 99, 3)",
+    )
+    .await;
+    execute_sql(fe_off, "ADMIN FLUSH_TABLE('empty_win')").await;
+
+    // ScanHintRule sets metadata_aggr_hint = true on SQL COUNT(*); even with
+    // experimental_metadata_aggr = false, the empty read set proves Exact(0)
+    // and folds COUNT(*) to PlaceholderRowExec without executing any scan.
+    let empty_sql = "SELECT count(*) FROM empty_win WHERE ts >= 100 AND ts < 101";
+    assert_count(fe_off, empty_sql, 0).await;
+    let empty_plan = explain_count(fe_off, empty_sql).await;
+    assert!(empty_plan.contains("PlaceholderRowExec"), "{empty_plan}");
+    assert!(!empty_plan.contains("UnorderedScan:"), "{empty_plan}");
+    assert!(!empty_plan.contains("SeqScan:"), "{empty_plan}");
+
+    // With experimental_metadata_aggr = true, SQL equality on a dictionary-encoded
+    // STRING PRIMARY KEY normalizes through AggrFilters and folds COUNT(*).
+    let standalone_on = GreptimeDbStandaloneBuilder::new("metadata_count_dict_pk_on")
+        .with_mito_config(MitoConfig {
+            experimental_metadata_aggr: true,
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .build()
+        .await;
+    let fe_on = standalone_on.fe_instance();
+
+    execute_sql(
+        fe_on,
+        "CREATE TABLE dict_pk_count (
+            host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT
+        ) ENGINE=mito WITH (append_mode = 'false')",
+    )
+    .await;
+    execute_sql(
+        fe_on,
+        "INSERT INTO dict_pk_count VALUES ('a', 1000, 1), ('a', 2000, 2)",
+    )
+    .await;
+    execute_sql(fe_on, "ADMIN FLUSH_TABLE('dict_pk_count')").await;
+
+    let dict_sql = "SELECT count(*) FROM dict_pk_count WHERE host = 'a'";
+    assert_count(fe_on, dict_sql, 2).await;
+    let dict_plan = explain_count(fe_on, dict_sql).await;
+    assert!(dict_plan.contains("PlaceholderRowExec"), "{dict_plan}");
+    assert!(!dict_plan.contains("SeqScan:"), "{dict_plan}");
+}
+
 async fn execute_sql(frontend: &Instance, sql: &str) -> Output {
     SqlQueryHandler::do_query(frontend, sql, QueryContext::arc())
         .await
@@ -291,21 +429,7 @@ async fn execute_sql(frontend: &Instance, sql: &str) -> Output {
 }
 
 async fn assert_count_and_scan(frontend: &Instance, expected: i64, expect_scan: bool) {
-    assert_count(frontend, COUNT_SQL, expected).await;
-
-    // ANALYZE includes the actual region plan below the frontend MergeScan.
-    let plan = explain_count(frontend, COUNT_SQL).await;
-    assert_eq!(
-        plan.contains("SeqScan:"),
-        expect_scan,
-        "unexpected region plan:\n{plan}"
-    );
-    if !expect_scan {
-        assert!(
-            plan.contains("PlaceholderRowExec"),
-            "expected the region scan to be replaced by a literal projection:\n{plan}"
-        );
-    }
+    assert_count_and_scan_sql(frontend, COUNT_SQL, expected, expect_scan).await;
 }
 
 async fn assert_count(frontend: &Instance, sql: &str, expected: i64) {
@@ -329,6 +453,31 @@ async fn assert_count(frontend: &Instance, sql: &str, expected: i64) {
         })
         .collect::<Vec<_>>();
     assert_eq!(counts, vec![Some(expected)], "{sql}");
+}
+
+async fn assert_count_and_scan_sql(
+    frontend: &Instance,
+    sql: &str,
+    expected: i64,
+    expect_scan: bool,
+) {
+    assert_count(frontend, sql, expected).await;
+
+    // ANALYZE includes the actual region plan below the frontend MergeScan.
+    let plan = explain_count(frontend, sql).await;
+    assert_eq!(
+        plan.contains("SeqScan:"),
+        expect_scan,
+        "unexpected region plan:
+{plan}"
+    );
+    if !expect_scan {
+        assert!(
+            plan.contains("PlaceholderRowExec"),
+            "expected the region scan to be replaced by a literal projection:
+{plan}"
+        );
+    }
 }
 
 async fn explain_count(frontend: &Instance, sql: &str) -> String {

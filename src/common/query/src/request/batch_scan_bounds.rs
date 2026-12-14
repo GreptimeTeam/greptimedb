@@ -469,7 +469,7 @@ mod tests {
                     region_id: r0,
                     bounds: Some(RegionScanBounds {
                         max_rows: 8_192,
-                        max_storage_bytes: 65_536,
+                        scan_cost_bytes: 65_536,
                     }),
                 },
                 RegionScanBoundsEntry {
