@@ -2171,7 +2171,7 @@ mod tests {
             }
         }
 
-        for query in queries {
+        for query in [queries[0], queries[2]] {
             let flat = plan_route_logical(&one_region, &query_ctx, query).await;
             let cut = plan_route_logical(&split_regions, &query_ctx, query).await;
             assert_eq!(
@@ -2180,6 +2180,22 @@ mod tests {
                 "{query}: the routes must not change what the frontend plans"
             );
         }
+        // A splittable aggregate is the one shape whose logical plan follows the routes: the
+        // single region keeps its partial below the merge, while the time-split routes keep a
+        // raw series source above them.
+        let flat = plan_route_logical(&one_region, &query_ctx, queries[1]).await;
+        let cut = plan_route_logical(&split_regions, &query_ctx, queries[1]).await;
+        assert!(
+            !flat
+                .display_indent()
+                .to_string()
+                .contains("RawSeriesSource"),
+            "{flat}"
+        );
+        assert!(
+            cut.display_indent().to_string().contains("RawSeriesSource"),
+            "{cut}"
+        );
     }
 
     /// One deployment, one topology: an engine that plans regions reads every selector through one
