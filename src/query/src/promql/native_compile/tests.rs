@@ -3015,12 +3015,10 @@ fn a_subquery_grid_follows_its_range_step_and_offset() {
     }
 }
 
-/// A subquery whose grid names no evaluation point selects no sample, so every window of its fold
-/// is empty. The body keeps its own fields and is evaluated on one point no window reads, which is
-/// what leaves the fold's answer to the kernel: `absent_over_time` still answers 1, and a set
-/// operation over the empty input still answers its other operand.
+/// The body of a subquery that names no evaluation point keeps its own fields and binds every
+/// selector to a read of nothing, which is what leaves the fold's answer to the kernel.
 #[test]
-fn empty_subquery_grid_evaluates_its_body_before_every_window() {
+fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
     let compiled = compile_selectors(
         &eval_stmt("rate(x[1ms:1m] @ 0.001)"),
         &|_| Ok(raw_schema()),
@@ -3029,23 +3027,6 @@ fn empty_subquery_grid_evaluates_its_body_before_every_window() {
     )
     .expect("a subquery that names no evaluation point compiles");
     let (body, op) = root_window(&compiled.tree);
-    // The anchored fold reads `(-2ms, -1ms]`, so the body's one point is `-2ms`.
-    assert_eq!(
-        child_grid(op),
-        (-2, 1, 1),
-        "the body is not evaluated before the fold's earliest window"
-    );
-    let spec = op.output_grid.spec();
-    assert_eq!(
-        (spec.start_ms, spec.step_ms, spec.len),
-        (0, 5_000, 21),
-        "the answer does not leave the statement on its own grid"
-    );
-    assert_eq!(
-        evaluated(body).eval_grid.as_ref().unwrap().spec().start_ms,
-        -2,
-        "the body was evaluated on a grid the fold reads"
-    );
     assert_eq!(compiled.inputs.len(), 1);
     assert!(
         compiled
@@ -3053,6 +3034,85 @@ fn empty_subquery_grid_evaluates_its_body_before_every_window() {
             .iter()
             .all(|input| input.requirement.reads_nothing),
         "a selector of the body still reads the table"
+    );
+    assert_eq!(
+        evaluated(body).fields.as_ref(),
+        raw_schema().fields.as_ref(),
+        "the body lost its own fields"
+    );
+    let spec = op.output_grid.spec();
+    assert_eq!(
+        (spec.start_ms, spec.step_ms, spec.len),
+        (0, 5_000, 21),
+        "the answer does not leave the statement on its own grid"
+    );
+}
+
+/// The one point the body is evaluated at lies outside every window the fold reads, whatever the
+/// subquery's offset or anchor does to those windows. A body that publishes without reading any
+/// sample must therefore still answer nothing, and the enclosing expression answers exactly what an
+/// empty input means to it: `or` answers its other operand, `absent_over_time` answers 1.
+#[test]
+fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
+    let schema = raw_schema();
+    let chunks = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[("job", "api")]),
+            &[10_000, 55_000, 60_000],
+            &[1.0, 7.0, 3.0],
+        )]
+    };
+    // `(52s, 58s]` holds no multiple of the 30s step, so the subquery names no evaluation point,
+    // and the point its body is evaluated at must not be shifted into that window either.
+    for query in [
+        "sum_over_time(vector(1)[6s:30s] offset 2s)",
+        "sum_over_time(vector(1)[6s:30s] @ 58)",
+        "sum_over_time(vector(1)[6s:30s] offset 2s @ 58)",
+    ] {
+        let points = answered(&execute_compiled_at(query, 60, chunks()));
+        assert!(
+            points.is_empty(),
+            "`{query}` answered {points:?} although its subquery names no evaluation point"
+        );
+    }
+    // `(41s, 47s]` holds no multiple of the 30s step either; a negative offset moves the windows
+    // the other way and must stay empty too.
+    let negative = "sum_over_time(vector(1)[6s:30s] offset -2s)";
+    let points = answered(&execute_compiled_at(negative, 45, chunks()));
+    assert!(
+        points.is_empty(),
+        "`{negative}` answered {points:?} although its subquery names no evaluation point"
+    );
+    assert_eq!(
+        answered(&execute_compiled_at(
+            "sum_over_time(vector(1)[6s:30s] offset 2s) or vector(2)",
+            60,
+            chunks()
+        )),
+        vec![(None, Vec::new(), vec![(0, Some(2.0))])],
+        "`or` answers vector(2) where the shifted fold answers nothing"
+    );
+    assert_eq!(
+        answered(&execute_compiled_at(
+            "absent_over_time(vector(1)[6s:30s] offset 2s)",
+            60,
+            chunks()
+        )),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "absent_over_time answers 1 where its shifted presence fold is empty"
+    );
+    // The control: `(59s, 60s]` does hold the 1m step boundary at 60s, so this fold answers its
+    // sample and the offset above does not hide a real window.
+    assert_eq!(
+        rows(&execute_compiled_at(
+            "min_over_time(a[1s:1m])",
+            60,
+            chunks()
+        )),
+        vec![(0, 3.0)],
+        "a window that holds a step boundary lost its sample"
     );
 }
 

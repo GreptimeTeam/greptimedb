@@ -219,67 +219,6 @@ fn native_planned(
     }
 }
 
-/// The statement's layout with no rows: a matrix root whose subquery names no evaluation point
-/// answers no sample, whatever its body would have published.
-fn empty_statement_answer(
-    expression: &str,
-    tree: &NativeTree,
-    source_tags: &[Vec<String>],
-    time_index: &str,
-    named_by_a_real_input: bool,
-    statement_kind: Option<FieldKind>,
-) -> Result<Option<NativePlanned>> {
-    let root = tree.root();
-    let root_kind = match statement_kind {
-        Some(FieldKind::Histogram) => match root.output_field_kind(Some(FieldKind::Histogram)) {
-            Some(root_kind) => root_kind,
-            None => return Ok(declined("root_declares_no_field_kind")),
-        },
-        Some(FieldKind::Float) | None => FieldKind::Float,
-    };
-    let output_tags = match &root.output {
-        NativeType::Scalar(_) => Vec::new(),
-        NativeType::Samples(_) => match fused_output_tags(root, source_tags) {
-            Some(output_tags) => with_row_name_column(root, output_tags),
-            None => return Ok(declined("root_has_no_output_labels")),
-        },
-        NativeType::AggregateState(_) => {
-            return Ok(declined("aggregate_state_is_not_a_statement_answer"));
-        }
-    };
-    let Some(root_fields) = native_root_fields(root) else {
-        return Ok(declined("root_has_no_value_columns"));
-    };
-    let time_index = if named_by_a_real_input {
-        time_index.to_string()
-    } else {
-        let value_names = expression_field_names(expression, &root_fields);
-        if value_names
-            .iter()
-            .any(|name| output_tags.iter().any(|tag| tag == name))
-        {
-            return Ok(declined("value_column_collides_with_a_tag"));
-        }
-        free_time_index(time_index, &value_names, &output_tags)
-    };
-    let Some(schema) = fused_output_schema(
-        expression,
-        &root_fields,
-        &output_tags,
-        &time_index,
-        root_kind,
-    )?
-    else {
-        return Ok(declined("output_column_names_collide"));
-    };
-    Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
-        EmptyRelation {
-            produce_one_row: false,
-            schema,
-        },
-    ))))
-}
-
 thread_local! {
     /// The cause recorded by the last refusal, reported by the offer that receives its `None`.
     ///
@@ -1909,19 +1848,6 @@ impl PromPlanner {
                 .with(|unproved| unproved.set(Some(UNPROVED_LABELSET_CHECK_NULLABLE_KEY)));
         }
         let root = tree.root();
-        // A subquery root that names no evaluation point answers no sample: its selectors were
-        // compiled as reads of nothing for the statement's layout, and the answer is that layout
-        // without rows.
-        if reads_nothing {
-            return empty_statement_answer(
-                &expression,
-                &tree,
-                &source_tags,
-                &time,
-                named_by_a_real_input,
-                statement_kind,
-            );
-        }
         let per_partition = region_local_segment(root);
         let locality = input_locality(root);
         let computed_key_case =
@@ -2135,6 +2061,22 @@ impl PromPlanner {
             }
             free_time_index(&time, &value_names, &output_tags)
         };
+        // A matrix root that names no evaluation point answers the statement's own layout without
+        // rows. It is the layout the non-empty answer publishes, time column and value names
+        // included, so the two can differ only in whether a row is there.
+        if reads_nothing {
+            let Some(schema) =
+                fused_output_schema(&expression, &root_fields, &output_tags, &time, root_kind)?
+            else {
+                return Ok(declined("output_column_names_collide"));
+            };
+            return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
+                EmptyRelation {
+                    produce_one_row: false,
+                    schema,
+                },
+            ))));
+        }
 
         if required_placement || matches!(locality, InputLocality::SinglePartition) {
             let segment_metric = if cross_table { None } else { metric.clone() };
