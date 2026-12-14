@@ -879,11 +879,9 @@ fn sort_orders_equal_values_by_labels_whatever_the_input_order() {
 
         assert_eq!(rendered(&forward), labels, "{order:?}");
         assert_eq!(rendered(&backward), labels, "{order:?}");
-        assert_eq!(
-            lists,
-            labels.len(),
-            "{order:?} built a label list per comparison, not one per tied series"
-        );
+        // The comparison reads the label sets in place: sixteen tied series build no list at all,
+        // where one per comparison, or one per member, would both show up here.
+        assert_eq!(lists, 0, "{order:?} built {lists} label lists for a tie");
     }
 }
 
@@ -938,19 +936,66 @@ fn sort_breaks_ties_by_the_full_label_set() {
 
 /// A NaN never equals another NaN and a zero carries a sign, so those runs are not one value told
 /// twice: they keep the order the value sort gives them, and are not read as a label tie. Input
-/// labels descend, so neither run can come out in label order by accident.
+/// labels descend against both arrival orders, so neither run can come out in label order by
+/// accident, and `Less` reverses the NaNs in both directions.
 #[test]
 fn sort_keeps_the_order_of_nan_and_zero_runs() {
     let (schema, series) = instant(&[
         ("host=b", Some(0.0)),
         ("host=a", Some(-0.0)),
+        ("host=f", Some(5.0)),
         ("host=c", Some(f64::NAN)),
         ("host=d", Some(f64::NAN)),
     ]);
-    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
     assert_eq!(
         rendered(&ascending),
-        ["host=b", "host=a", "host=d", "host=c"]
+        ["host=b", "host=a", "host=f", "host=d", "host=c"]
+    );
+    let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
+    assert_eq!(
+        rendered(&descending),
+        ["host=f", "host=b", "host=a", "host=d", "host=c"]
+    );
+}
+
+/// One sample per series: the tie reorder moves whole series, so every label keeps its own grid
+/// position and value bits, a `-0.0` beside a `+0.0` included.
+#[test]
+fn sort_ties_keep_each_sample_with_its_labels() {
+    let (schema, series) = instant(&[
+        ("host=d", Some(1.0)),
+        ("host=b", Some(0.0)),
+        ("host=c", Some(-0.0)),
+        ("host=a", Some(1.0)),
+        ("host=f", Some(1.0)),
+    ]);
+    let samples = |list: &[Series]| -> Vec<(String, Vec<(usize, u64)>)> {
+        list.iter()
+            .map(|series| {
+                let field = &series.fields.as_slice()[0];
+                let read = series
+                    .time
+                    .positions()
+                    .map(|(point, row)| match field.sample(row) {
+                        SampleRef::Float(value) => (point, value.to_bits()),
+                        _ => panic!("{}: not a float sample", render(&series.metric)),
+                    })
+                    .collect();
+                (render(&series.metric), read)
+            })
+            .collect()
+    };
+    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
+    assert_eq!(
+        samples(&ascending),
+        [
+            ("host=b".to_string(), vec![(0, 0.0f64.to_bits())]),
+            ("host=c".to_string(), vec![(0, (-0.0f64).to_bits())]),
+            ("host=a".to_string(), vec![(0, 1.0f64.to_bits())]),
+            ("host=d".to_string(), vec![(0, 1.0f64.to_bits())]),
+            ("host=f".to_string(), vec![(0, 1.0f64.to_bits())]),
+        ]
     );
 }
 

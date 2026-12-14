@@ -512,7 +512,8 @@ pub fn sort_instant(
 /// Orders each run of equal values by the full label set. Prometheus leaves a tie to the storage
 /// order; the label order keeps the result from changing with the order its series arrived in.
 /// A NaN never equals another NaN and a zero carries a sign, so those runs are not one value told
-/// twice and keep the order the value sort gave them.
+/// twice and keep the order the value sort gave them. The sort is stable, so members whose label
+/// sets are equal keep the order they hold in the run.
 fn order_equal_runs(keyed: &mut [(f64, Series)]) {
     let mut start = 0;
     while start < keyed.len() {
@@ -522,33 +523,9 @@ fn order_equal_runs(keyed: &mut [(f64, Series)]) {
             end += 1;
         }
         if end - start > 1 && value != 0.0 && !value.is_nan() {
-            order_run_by_labels(&mut keyed[start..end]);
+            keyed[start..end].sort_by(|(_, a), (_, b)| compare_labels(&a.metric, &b.metric));
         }
         start = end;
-    }
-}
-
-/// Reorders a run of equal values by `labels.Compare`, building one label list per member rather
-/// than one per comparison. `dest_of` holds where each member moves; the swaps leave every member
-/// at its destination after one pass over the run.
-fn order_run_by_labels(run: &mut [(f64, Series)]) {
-    let mut ranked = run
-        .iter()
-        .enumerate()
-        .map(|(index, (_, item))| (labels_with_name(&item.metric), index))
-        .collect::<Vec<_>>();
-    // Stable, so members with the same label set keep their order in the input.
-    ranked.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let mut dest_of = vec![0; run.len()];
-    for (dest, (_, source)) in ranked.iter().enumerate() {
-        dest_of[*source] = dest;
-    }
-    for index in 0..run.len() {
-        while dest_of[index] != index {
-            let dest = dest_of[index];
-            run.swap(index, dest);
-            dest_of.swap(index, dest);
-        }
     }
 }
 
@@ -681,9 +658,45 @@ fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
     labels
 }
 
-/// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first.
+/// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first. Reads both
+/// label sets in place: a `SeriesLabels` keeps its ordinary labels sorted by name, so the pairs come
+/// out of a merge with `__name__` compared where it sorts, and no list is built per comparison.
 fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
-    labels_with_name(a).cmp(&labels_with_name(b))
+    let (mut a_index, mut a_named) = (0, false);
+    let (mut b_index, mut b_named) = (0, false);
+    loop {
+        match (
+            next_label(a, &mut a_index, &mut a_named),
+            next_label(b, &mut b_index, &mut b_named),
+        ) {
+            (Some(a), Some(b)) => match a.cmp(&b) {
+                Ordering::Equal => {}
+                order => return order,
+            },
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
+/// The next label pair of `metric` in name order, its `__name__` where it sorts and never twice.
+fn next_label<'a>(
+    metric: &'a SeriesLabels,
+    index: &mut usize,
+    named: &mut bool,
+) -> Option<(&'a str, &'a str)> {
+    let tags = metric.tags();
+    let tag = tags.get(*index);
+    if let (false, Some(name)) = (*named, metric.name())
+        && tag.is_none_or(|tag| tag.name.as_ref() > "__name__")
+    {
+        *named = true;
+        return Some(("__name__", name));
+    }
+    let tag = tag?;
+    *index += 1;
+    Some((tag.name.as_ref(), tag.value.as_ref()))
 }
 
 /// `github.com/facette/natsort.Compare`, which `sort_by_label` uses: digit runs compare as
