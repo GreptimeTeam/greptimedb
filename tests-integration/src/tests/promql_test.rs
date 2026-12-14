@@ -21627,10 +21627,6 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
         let plan =
             plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
                 .await;
-        println!(
-            "### pre-split logical plan of `{query}`\n{}",
-            plan.display_indent()
-        );
         saved.push(plan);
     }
 
@@ -21641,19 +21637,6 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
         query_ctx.clone(),
     )
     .await;
-    let partitions = native_output_text(
-        instance
-            .do_query(
-                "SELECT partition_expression, partition_description FROM information_schema.partitions \
-                 WHERE table_name = 'nx_route_phy' ORDER BY partition_ordinal_position",
-                query_ctx.clone(),
-            )
-            .await
-            .remove(0)
-            .unwrap(),
-    )
-    .await;
-    println!("### partitions after the split\n{partitions}");
 
     let expected = vec![(300_000, "h0".to_string(), 1.0)];
     // Only the outer topk reads a frame the stage below it computed; the bare window merges raw
@@ -21666,16 +21649,9 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
             let replanned =
                 plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
                     .await;
-            let replanned_display = replanned.display_indent().to_string();
             let (physical, rows) =
                 execute_planned_statement(&instance, replanned, query_ctx.clone()).await;
             let regions = merge_scan_region_counts(&physical);
-            let display = datafusion::physical_plan::displayable(physical.as_ref())
-                .indent(true)
-                .to_string();
-            println!(
-                "### control `{query}`: regions {regions:?}\n{replanned_display}\n{display}\nrows {rows:?}"
-            );
             let converged = regions.iter().all(|count| *count == 2);
             control = Some((regions, rows));
             if converged {
@@ -21698,13 +21674,6 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
         if !refused {
             let (physical, rows) =
                 execute_planned_statement(&instance, plan, query_ctx.clone()).await;
-            println!(
-                "### saved `{query}`: regions {:?}\n{}\nrows {rows:?}",
-                merge_scan_region_counts(&physical),
-                datafusion::physical_plan::displayable(physical.as_ref())
-                    .indent(true)
-                    .to_string()
-            );
             assert_eq!(
                 vec![2],
                 merge_scan_region_counts(&physical),
@@ -21726,7 +21695,6 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
             .execute(plan, query_ctx.clone())
             .await
             .expect_err("the saved plan must not answer from region-local frames");
-        println!("### saved `{query}` refused\n{error:?}");
         assert!(
             format!("{error:?}").contains("may split a series"),
             "`{query}`: the saved plan failed for a reason other than the split routes: {error:?}"
