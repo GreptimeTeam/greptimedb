@@ -2302,7 +2302,7 @@ impl PrometheusHandler for Instance {
 macro_rules! validate_db_permission {
     ($stmt: expr, $query_ctx: expr) => {
         if let Some(database) = &$stmt.database {
-            validate_catalog_and_schema($query_ctx.current_catalog(), database, $query_ctx)
+            validate_catalog_and_schema($query_ctx.current_catalog(), &database.value, $query_ctx)
                 .map_err(BoxedError::new)
                 .context(SqlExecInterceptedSnafu)?;
         }
@@ -9406,7 +9406,8 @@ mod tests {
                     .map(|stmt| match stmt {
                         Statement::ShowTables(mut show) => {
                             if show.database.is_none() {
-                                show.database = Some(query_ctx.current_schema());
+                                show.database =
+                                    Some(sql::ast::Ident::new(query_ctx.current_schema()));
                             }
                             let Statement::ShowTables(filtered) =
                                 parse_one_sql("SHOW TABLES WHERE Tables_in_public = 'source'")

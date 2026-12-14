@@ -14,7 +14,6 @@
 
 use std::fmt::{self, Display};
 
-use common_query::rendered_ident_for_name;
 use serde::Serialize;
 use sqlparser_derive::{Visit, VisitMut};
 
@@ -47,11 +46,6 @@ macro_rules! format_kind {
     };
 }
 
-/// Renders a stored table or database name so that the statement parses back to it.
-fn rendered_name(name: &str) -> Ident {
-    rendered_ident_for_name('"', name)
-}
-
 #[cfg(feature = "enterprise")]
 pub mod trigger;
 
@@ -66,8 +60,8 @@ pub struct ShowDatabases {
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct ShowColumns {
     pub kind: ShowKind,
-    pub table: String,
-    pub database: Option<String>,
+    pub table: Ident,
+    pub database: Option<Ident>,
     pub full: bool,
 }
 
@@ -77,9 +71,9 @@ impl Display for ShowColumns {
         if self.full {
             write!(f, "FULL ")?;
         }
-        write!(f, "COLUMNS IN {}", rendered_name(&self.table))?;
+        write!(f, "COLUMNS IN {}", self.table)?;
         if let Some(database) = &self.database {
-            write!(f, " IN {}", rendered_name(database))?;
+            write!(f, " IN {}", database)?;
         }
         format_kind!(self, f);
         Ok(())
@@ -90,15 +84,15 @@ impl Display for ShowColumns {
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct ShowIndex {
     pub kind: ShowKind,
-    pub table: String,
-    pub database: Option<String>,
+    pub table: Ident,
+    pub database: Option<Ident>,
 }
 
 impl Display for ShowIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SHOW INDEX IN {}", rendered_name(&self.table))?;
+        write!(f, "SHOW INDEX IN {}", self.table)?;
         if let Some(database) = &self.database {
-            write!(f, " IN {}", rendered_name(database))?;
+            write!(f, " IN {}", database)?;
         }
         format_kind!(self, f);
 
@@ -110,15 +104,15 @@ impl Display for ShowIndex {
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct ShowRegion {
     pub kind: ShowKind,
-    pub table: String,
-    pub database: Option<String>,
+    pub table: Ident,
+    pub database: Option<Ident>,
 }
 
 impl Display for ShowRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SHOW REGION IN {}", rendered_name(&self.table))?;
+        write!(f, "SHOW REGION IN {}", self.table)?;
         if let Some(database) = &self.database {
-            write!(f, " IN {}", rendered_name(database))?;
+            write!(f, " IN {}", database)?;
         }
         format_kind!(self, f);
         Ok(())
@@ -150,7 +144,7 @@ impl Display for ShowDatabases {
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct ShowTables {
     pub kind: ShowKind,
-    pub database: Option<String>,
+    pub database: Option<Ident>,
     pub full: bool,
 }
 
@@ -162,7 +156,7 @@ impl Display for ShowTables {
         }
         write!(f, "TABLES")?;
         if let Some(database) = &self.database {
-            write!(f, " IN {}", rendered_name(database))?;
+            write!(f, " IN {}", database)?;
         }
         format_kind!(self, f);
 
@@ -174,14 +168,14 @@ impl Display for ShowTables {
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct ShowTableStatus {
     pub kind: ShowKind,
-    pub database: Option<String>,
+    pub database: Option<Ident>,
 }
 
 impl Display for ShowTableStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SHOW TABLE STATUS")?;
         if let Some(database) = &self.database {
-            write!(f, " IN {}", rendered_name(database))?;
+            write!(f, " IN {}", database)?;
         }
 
         format_kind!(self, f);
@@ -247,14 +241,14 @@ impl Display for ShowCreateFlow {
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct ShowFlows {
     pub kind: ShowKind,
-    pub database: Option<String>,
+    pub database: Option<Ident>,
 }
 
 impl Display for ShowFlows {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SHOW FLOWS")?;
         if let Some(database) = &self.database {
-            write!(f, " IN {}", rendered_name(database))?;
+            write!(f, " IN {}", database)?;
         }
         format_kind!(self, f);
 
@@ -294,14 +288,14 @@ impl Display for ShowCreateView {
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
 pub struct ShowViews {
     pub kind: ShowKind,
-    pub database: Option<String>,
+    pub database: Option<Ident>,
 }
 
 impl Display for ShowViews {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SHOW VIEWS")?;
         if let Some(database) = &self.database {
-            write!(f, " IN {}", rendered_name(database))?;
+            write!(f, " IN {}", database)?;
         }
         format_kind!(self, f);
 

@@ -18,7 +18,7 @@ pub mod trigger;
 use std::fmt::{Debug, Display};
 
 use api::v1;
-use common_query::{AddColumnLocation, rendered_ident_for_name};
+use common_query::AddColumnLocation;
 use datatypes::schema::{FulltextOptions, SkippingIndexOptions};
 use itertools::Itertools;
 use serde::Serialize;
@@ -107,7 +107,7 @@ pub enum AlterTableOperation {
     },
     /// `RENAME <new_table_name>`
     RenameTable {
-        new_table_name: String,
+        new_table_name: Ident,
     },
     SetIndex {
         options: SetIndexOperation,
@@ -286,7 +286,7 @@ impl Display for AlterTableOperation {
             }
             AlterTableOperation::DropColumn { name } => write!(f, r#"DROP COLUMN {name}"#),
             AlterTableOperation::RenameTable { new_table_name } => {
-                write!(f, "RENAME {}", rendered_ident_for_name('"', new_table_name))
+                write!(f, "RENAME {new_table_name}")
             }
             AlterTableOperation::ModifyColumnType {
                 column_name,

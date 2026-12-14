@@ -181,9 +181,9 @@ fn resolve_statement_database_scope(
     query_ctx: &QueryContextRef,
 ) -> Result<Option<(String, String)>> {
     let database = match stmt {
-        Statement::ShowTables(show) => Some(show.database.as_deref()),
-        Statement::ShowTableStatus(show) => Some(show.database.as_deref()),
-        Statement::ShowViews(show) => Some(show.database.as_deref()),
+        Statement::ShowTables(show) => Some(show.database.as_ref().map(|d| d.value.as_str())),
+        Statement::ShowTableStatus(show) => Some(show.database.as_ref().map(|d| d.value.as_str())),
+        Statement::ShowViews(show) => Some(show.database.as_ref().map(|d| d.value.as_str())),
         _ => None,
     };
     if let Some(database) = database {
