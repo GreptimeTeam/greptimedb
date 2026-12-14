@@ -919,8 +919,14 @@ async fn test_rfc_11016_sparse_fieldless_legacy_and_stale_manifest_rows() {
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::unordered("1000000", 1)]
+#[case::separate_parts("1", 4)]
 #[tokio::test]
-async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() {
+async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget(
+    #[case] encode_bytes_threshold: &str,
+    #[case] num_ranges: usize,
+) {
     let mut env = TestEnv::new().await;
     let engine = env
         .create_engine(MitoConfig {
@@ -936,7 +942,10 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
         .insert_option("max_row_group_row_count", "3")
         .insert_option("memtable.type", "bulk")
         .insert_option("memtable.bulk.merge_threshold", "16")
-        .insert_option("memtable.bulk.encode_row_threshold", "1")
+        .insert_option(
+            "memtable.bulk.encode_bytes_threshold",
+            encode_bytes_threshold,
+        )
         .build();
     let schema = rows_schema(&create);
     engine
@@ -1050,7 +1059,7 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
         .await
         .unwrap();
 
-    // Append four separate parts outside the query window.
+    // Four writes outside the query window can share a single unordered range.
     let arrow_schema = Arc::new(Schema::new(vec![
         Field::new("tag_0", ArrowDataType::Utf8, true),
         Field::new("field_0", ArrowDataType::Float64, true),
@@ -1095,7 +1104,13 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
             .unwrap();
     }
 
-    // Inspecting the memtable exceeds the one-unit allowance. Charge all four ranges and skip the SST.
+    let region = engine.get_region(region_id).unwrap();
+    let memtables = region.version().memtables.list_memtables();
+    assert_eq!(memtables.len(), 1);
+    assert_eq!(memtables[0].stats().num_ranges, num_ranges);
+
+    // Charge the ranges returned by stats() even for a disjoint memtable.
+    // One unit lets us inspect the memtable but not proceed to the SST.
     assert_eq!(
         engine
             .scan_bounds(
@@ -1110,18 +1125,19 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
             .unwrap(),
         RegionScanBoundsOutcome {
             bounds: None,
-            consumed_work_units: 5,
+            consumed_work_units: 1 + num_ranges,
         }
     );
 
-    // Budget `10` (1 memtable + 4 parts + 1 SST + 4 row groups) succeeds with (10, file.file_size).
+    // One memtable, its reported ranges, one SST and four cached row groups.
+    let budget = 1 + num_ranges + 1 + 4;
     assert_eq!(
         engine
             .scan_bounds(
                 region_id,
                 &RegionScanBoundsRequest {
                     filters: vec![col("ts").gt_eq(ts_ms(0)).and(col("ts").lt(ts_ms(10)))],
-                    max_work_units: Some(10),
+                    max_work_units: Some(budget),
                     ..Default::default()
                 },
             )
@@ -1132,7 +1148,7 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
                 max_rows: 10,
                 scan_cost_bytes: file.file_size,
             }),
-            consumed_work_units: 10,
+            consumed_work_units: budget,
         }
     );
 
