@@ -14537,7 +14537,7 @@ async fn test_otlp_cumulative_histogram_validation(
             &format!(
                 "select count(*) from greptime_metrics_exemplars e \
                  join greptime_physical_table m \
-                 on e.__table_id = m.__table_id and e.__tsid = m.__tsid \
+                 on e.__table_id = m.__table_id \
                  and e.le = m.le and e.series = m.series \
                  where e.greptime_metric = '{name}_bucket' \
                  and m.series = 'valid' and e.le = '1' and e.greptime_value = 0.25;"
