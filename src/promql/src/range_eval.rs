@@ -1492,7 +1492,9 @@ impl RangeEvaluator {
         let spec = self.grid.spec();
         let ends = match self.replay {
             Replay::PerPoint => i128::from(spec.len),
-            Replay::Once | Replay::EveryPoint => 1,
+            // An anchored or smoothing point is only ever the first one, and a grid of no points
+            // has none to take its window from.
+            Replay::Once | Replay::EveryPoint => i128::from(spec.len.min(1)),
         };
         let (start, step) = (i128::from(spec.start_ms), i128::from(spec.step_ms));
         let lowest = i128::from(timestamp) - after;
@@ -1741,12 +1743,12 @@ impl RangeEvaluator {
         Ok(())
     }
 
-    /// The number of leading grid points whose windows are read; an anchored selector reads
-    /// only the first.
+    /// The number of leading grid points whose windows are read; an anchored selector reads only
+    /// the first, and a grid of no points has none to read.
     fn points_read(&self) -> usize {
         match self.replay {
             Replay::PerPoint => self.grid.spec().len as usize,
-            Replay::Once | Replay::EveryPoint => 1,
+            Replay::Once | Replay::EveryPoint => usize::from(self.grid.spec().len > 0),
         }
     }
 }
@@ -1896,20 +1898,18 @@ pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
 
 /// The inner grid of a subquery read by `window` from the outer grid `outer`: the multiples of
 /// `step_ms` after `start - F - range` up to the last window end, where `F` is the fold offset
-/// of `window`; with `@`, the only window end is `start - F`. `None` when no multiple falls in
-/// the windows, and `None` for an outer grid of no points, whose windows name no instant at all.
-pub fn subquery_grid(
-    outer: GridSpec,
-    window: RangeWindow,
-    step_ms: i64,
-) -> Result<Option<GridSpec>> {
+/// of `window`; with `@`, the only window end is `start - F`.
+///
+/// The grid names no point -- [`GridSpec::len`] is zero and it is the one description of that
+/// state, so a caller never invents a point of its own -- when no multiple falls in the windows,
+/// and whenever `outer` itself names no point: nothing reads a grid whose parent is empty.
+/// A boundary past `i64` is not an error then: the grid names no point, so its start describes
+/// where the windows would resume and `outer.start_ms` is what says that.
+pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Result<GridSpec> {
     if step_ms <= 0 {
         return Err(DataFusionError::Plan(format!(
             "subquery step must be positive, got {step_ms} ms"
         )));
-    }
-    if outer.len == 0 {
-        return Ok(None);
     }
     let fold_offset = i128::from(fold_offset(outer, window)?);
     let step = i128::from(step_ms);
@@ -1920,15 +1920,18 @@ pub fn subquery_grid(
     };
     let first = ((start - fold_offset - i128::from(window.range_ms)).div_euclid(step) + 1) * step;
     let last = last_eval - fold_offset;
-    if first > last {
-        return Ok(None);
-    }
-    let len = u64::try_from((last - first) / step + 1)
-        .map_err(|_| DataFusionError::Plan("subquery grid has too many points".into()))?;
-    let first = i64::try_from(first).map_err(|_| {
-        DataFusionError::Plan(format!("subquery grid start {first} ms is out of range"))
-    })?;
-    GridSpec::try_new(first, step_ms, len)
-        .map(Some)
+    let (start_ms, len) = if outer.len == 0 || first > last {
+        // No point is read, so a boundary past `i64` is not an error: it only says where the
+        // windows would resume, and the parent's start says that when the boundary cannot.
+        (i64::try_from(first).unwrap_or(outer.start_ms), 0)
+    } else {
+        let len = u64::try_from((last - first) / step + 1)
+            .map_err(|_| DataFusionError::Plan("subquery grid has too many points".into()))?;
+        let start_ms = i64::try_from(first).map_err(|_| {
+            DataFusionError::Plan(format!("subquery grid start {first} ms is out of range"))
+        })?;
+        (start_ms, len)
+    };
+    GridSpec::try_new(start_ms, step_ms, len)
         .map_err(|error| DataFusionError::External(Box::new(error)))
 }

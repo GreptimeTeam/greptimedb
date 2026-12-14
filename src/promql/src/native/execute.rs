@@ -713,6 +713,11 @@ impl InstantRuntime {
         if spec.step_ms <= 0 || self.selection.lookback_ms < 0 {
             return 0;
         }
+        // A grid of no points decides nothing, and its absent last point is not a bound to derive
+        // one from.
+        if spec.len == 0 {
+            return 0;
+        }
         let query_end = grid_end_ms(spec);
         if query_end < spec.start_ms {
             return 0;

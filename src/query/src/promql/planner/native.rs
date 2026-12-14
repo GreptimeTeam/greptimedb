@@ -1102,22 +1102,21 @@ impl PromPlanner {
         // `@ start()` and `@ end()` inside the subquery still resolve against the statement's
         // bounds.
         // A subquery root whose grid names no evaluation point answers nothing: its body is planned
-        // on the statement's grid for its fields, and every selector in it reads no sample.
-        let mut reads_nothing = false;
-        let child_grid = if let Some(subquery) = subquery_root {
-            let Ok(outer) = statement_grid(&stmt) else {
-                return Ok(declined("subquery_outer_grid_unavailable"));
-            };
-            match subquery_child_grid(&stmt, &outer, subquery).context(DataFusionPlanningSnafu)? {
-                Some(child) => Some(child.grid),
-                None => {
-                    reads_nothing = true;
-                    None
-                }
+        // on that grid for its fields, and every selector in it reads no sample.
+        let child_grid = match subquery_root {
+            Some(subquery) => {
+                let Ok(outer) = statement_grid(&stmt) else {
+                    return Ok(declined("subquery_outer_grid_unavailable"));
+                };
+                Some(
+                    subquery_child_grid(&stmt, &outer, subquery)
+                        .context(DataFusionPlanningSnafu)?
+                        .grid,
+                )
             }
-        } else {
-            None
+            None => None,
         };
+        let reads_nothing = child_grid.as_ref().is_some_and(|grid| grid.spec().len == 0);
         let effective_expr = match subquery_root {
             Some(subquery) => subquery.expr.as_ref(),
             None => &stmt.expr,
