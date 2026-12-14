@@ -192,11 +192,14 @@ ExternalDemote ==
 
 \* Worker: freeze the mutable memtable of a writable or downgrading leader that holds rows, and
 \* snapshot last_entry_id (schedule_flush_task). A freeze never drains by itself. A downgrading
-\* leader freezes through a Flush DDL, after the request drain (worker.rs), or when a background
-\* selection's is_writable check (handle_flush.rs flush_periodically and the other selectors)
-\* races a demotion made outside the worker (MitoEngine::set_region_role), since neither
-\* schedule_flush nor schedule_flush_task rechecks the role. Admitting the undrained case covers
-\* both. A staging region with rows is refused; schedule_flush returns on empty memtables and
+\* leader freezes through a Flush DDL, after the request drain (worker.rs), or undrained when a
+\* demotion made outside the worker (MitoEngine::set_region_role) lands between a background
+\* selector's is_writable check (handle_flush.rs flush_periodically and the other selectors) and
+\* freeze_mutable, inside one synchronous call that no worker apply can interleave: neither
+\* schedule_flush nor schedule_flush_task rechecks the role. The guard admits an undrained freeze
+\* in any downgrading state, for example after a later apply, which the code cannot reach. This
+\* sound over-approximation is kept on purpose: the narrow race is reachable, and excluding every
+\* undrained downgrading freeze would hide it. A staging region with rows is refused; schedule_flush returns on empty memtables and
 \* merges into an active flush.
 Freeze ==
   /\ WorkerFree

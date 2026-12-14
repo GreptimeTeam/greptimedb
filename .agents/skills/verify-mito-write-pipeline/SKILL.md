@@ -33,7 +33,7 @@ keeps TLC's output, traces included, under `runs/` in that cache and prints the 
 | Property | Holds when | Harm if broken |
 | --- | --- | --- |
 | `NoApplyAfterWorkerLeave` | No write is applied after the worker fenced writes: a graceful change to DowngradingLeader or Follower, a close, or a drop. | A write applied after the fence makes migration miss it only when the report or the recovery boundary misses it too (`ReportCoversAcked`, `AckedRecoverable`). |
-| `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | `remote_wal_catchup` only requires replay to reach at least `max(expected_last_entry_id, acknowledged_entry_id)` (`region/catchup.rs`) and may still recover a later entry from the durable WAL. `hand_over` bounds the source tail by the report, so on that path a later acknowledged write that no published SST covers is omitted and lost. |
+| `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | `remote_wal_catchup` only requires replay to reach at least `max(expected_last_entry_id, acknowledged_entry_id)` (`region/catchup.rs`) and may still recover a later entry from the durable WAL. A handover that uses the source's report (`UptoKind::Reported` in `hand_over`, `region/catchup.rs`; `worker/handle_catchup.rs`) bounds the source tail by it, so a later acknowledged write that no published SST covers is omitted and lost. A prepared takeover uses a separately listed bound (`UptoKind::Listed`). |
 | `ApplyOrderIsWalOrder` | Memtable apply order equals WAL order. | The published `last_entry_id` moves backward. |
 | `AckedIsDurableAndApplied` | An acknowledged write was durably appended and applied to a memtable before it was acknowledged. | A crash loses an acknowledged write, or a client cannot read its own write. |
 | `AckedVisible` | While the region is served (not closed or dropped), an acknowledged write is in an SST, the mutable memtable, or the frozen memtable under flush. | Acknowledged rows vanish from reads after a flush until restart. |
@@ -60,7 +60,10 @@ keeps TLC's output, traces included, under `runs/` in that cache and prints the 
 - **Completion order.** `StoreOk` completes the oldest pending append; `StoreFail` fails one or
   more of the oldest and may leave later ones pending (the object store WAL's `roll_back`). A
   simplification, not a requirement: `ReadyLen` already holds an early completion behind a
-  pending one.
+  pending one. `StoreFail` means the append failed with nothing persisted. An ambiguous outcome is
+  outside the model: an error returned after the entry persisted, and the later replay of an
+  entry whose caller got an error (`KafkaLogStore::append_batch` submits to the producers before
+  it awaits the results).
 - **One writable epoch.** The fence and `ExternalDemote` are one-way; `Close` and `Drop` are
   terminal. A re-promotion starts an epoch the model does not follow.
 - **One ticket, one unit of data**: one entry id, one memtable, one SST, an install that succeeds
@@ -89,11 +92,12 @@ keeps TLC's output, traces included, under `runs/` in that cache and prints the 
 
 Worker actions run one at a time, as steps of `RegionWorkerLoop::run` (`worker.rs`);
 environment actions run between any two. Each action's guard in `WritePipeline.tla` is its
-precondition, and its comment gives the code's reason. "The drain" is `Drained`: a worker-run
-state change, including a flush result, waits until no write is in flight. At the sync commit the
-serial loop gives it for free (`WorkerFree` with `Serial`); a pipelined worker waits for its queue
-at the top of `handle_requests` and before other worker-run state changes. `SkipDrainOf` removes
-it from one handler while the others still drain. A freeze never drains by itself.
+precondition, and its comment gives the code's reason. "The drain" is `Drained`, a precondition
+of each represented worker-run state change (`Downgrade`, `Close`, `Drop`, `FlushDone`,
+`OtherChange`): no write is in flight. At the sync commit the serial loop gives it for free
+(`WorkerFree` with `Serial`). A pipelined worker must establish it before each of these handlers;
+the top of `handle_requests` is one candidate implementation site. `SkipDrainOf` removes it from
+one handler while the others still drain. A freeze never drains by itself.
 
 | Action | Kind | Code | Atomicity |
 | --- | --- | --- | --- |
@@ -108,7 +112,7 @@ it from one handler while the others still drain. A freeze never drains by itsel
 | `Drop` | worker | `handle_drop_request` → `drop_region` (`worker/handle_drop.rs`) | Terminal role `Dropped`. |
 | `OtherChange` | worker | `Alter` → `execute_alter_request` (`worker/handle_alter.rs`), `Truncate` → `handle_truncate_request` (`worker/handle_truncate.rs`), `EditRequest` → `handle_incoming_region_edit` (`worker/handle_manifest.rs`); no data effect | Each stands for the whole change; writes arriving meanwhile stall or fail before the WAL and are taken after it. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`) | Not drained and not a worker fence. |
-| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `freeze_mutable`, `into_flush_job` snapshots `last_entry_id` | Every trigger first schedules through `schedule_flush`. A downgrading leader freezes through a Flush DDL, after the request drain, or when a background selection's `is_writable` check races an outside demotion (`flush_periodically` and the other selectors in `worker/handle_flush.rs`; `MitoEngine::set_region_role`), since neither scheduling function rechecks the role; the model admits the undrained case, which covers both. A pending task that `on_flush_success` resumes calls `schedule_flush_task` directly and rechecks only for empty memtables, not `schedule_flush`'s other checks or the trigger's role check. |
+| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `freeze_mutable`, `into_flush_job` snapshots `last_entry_id` | Every trigger first schedules through `schedule_flush`. A downgrading leader freezes through a Flush DDL, after the request drain, or when a background selection's `is_writable` check is overtaken by an outside demotion before `freeze_mutable`, inside one synchronous call (`flush_periodically` and the other selectors in `worker/handle_flush.rs`; `MitoEngine::set_region_role`), since neither scheduling function rechecks the role. The model admits an undrained freeze in any downgrading state, also after a later worker step: a sound over-approximation, kept on purpose because the narrow race is reachable and excluding every undrained downgrading freeze would hide it. A pending task that `on_flush_success` resumes calls `schedule_flush_task` directly and rechecks only for empty memtables, not `schedule_flush`'s other checks or the trigger's role check. |
 | `FlushWrite` | env | `flush_memtables` → `write_ssts` (`flush.rs`) | The SST holds what the frozen memtable held at this step. |
 | `FlushPublish` | env | rest of `flush_memtables`: `update_manifest` (`region.rs`), whose state check accepts a writable or downgrading leader | Linearization point of the flush; a later outside demotion counts as after it. |
 | `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit`, `wal.obsolete` up to `cap_wal_release` (`manifest/action.rs`) | Delivered after an outside demotion; returns early once the region is gone. |
@@ -161,7 +165,7 @@ git -C src diff 4fc21410cfd -- mito2/src/{worker.rs,worker/,region_write_ctx.rs,
     log-store/src/ common/wal/src/config/ datanode/src/heartbeat/handler/downgrade_region.rs \
     store-api/src/{region_engine.rs,logstore.rs} common/meta/src/region_registry.rs \
     meta-srv/src/procedure/wal_prune.rs meta-srv/src/procedure/wal_prune/ \
-    mito2/src/region/catchup.rs
+    mito2/src/{region/catchup.rs,memtable/version.rs,compaction/scheduler.rs}
 ```
 
 If the diff touches a cited function, guard or default, recheck it, and move the sync commit
@@ -192,7 +196,10 @@ story. Then:
    violating observations and every step between them are reachable in the code, in that order,
    for the affected WAL provider and worker mode. Consecutive model steps may map to one code
    operation, as `StoreFail` and retiring the failed ticket do. If the code cannot take the steps
-   the trace takes, the model is wrong: fix the model and its table row, not the property.
+   the trace takes, the model is wrong: fix the model and its table row, not the property. A
+   counterexample with an undrained freeze of a downgrading leader after a worker step that
+   followed the demotion is not reachable as such; map it to the `Freeze` race only if no worker
+   step lies between the outside demotion and the freeze.
 3. If every step matches, the defect is real. Replay it as a test, one call per action, with
    `WorkerListener` hooks (`worker.rs`) such as `on_write_wal_end` holding a step. If the test
    does not fail, treat the model as wrong until you can show otherwise. Without a test, say that
