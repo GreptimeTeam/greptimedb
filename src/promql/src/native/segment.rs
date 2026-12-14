@@ -132,12 +132,9 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
     matches!(&node.expr, NativeExpr::Window { op, .. } if op.input_grid.is_some())
 }
 
-/// Whether the tree-shape rule of the `FusedSeries` arm of `Categorizer::check_extension_plan`
-/// (`src/query/src/dist_plan/commutativity.rs`) admits `node`, which is the rule that arm calls.
-///
-/// A segment bound to the scan it reads is only readable where that scan is read, so only an
-/// admitted node may be cut that way; one the analyzer keeps above the merge is cut over the frames
-/// its inputs publish instead.
+/// Whether a segment over `node` can run inside a region. Shared by `segment_tree` and the
+/// `FusedSeries` arm of `Categorizer::check_extension_plan`; a cut that fails it reads its inputs'
+/// series frames instead of a bare scan.
 pub fn region_local_segment(node: &NativeNode) -> bool {
     !reads_across_series(node) || pointwise_operand(node) || independent_scan_pair(node)
 }
