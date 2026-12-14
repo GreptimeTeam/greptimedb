@@ -2854,7 +2854,7 @@ async fn test_truncate_while_indexing_encoded_bulk_part_removes_uploaded_sst() {
 #[derive(Debug, Default, Clone)]
 struct RebuildSketchProvider {
     fail_manual_plan: bool,
-    build_on_flush: bool,
+    build_on_flush: Arc<AtomicBool>,
     memory_limit: Option<usize>,
     manual_build: bool,
     manual_finished: Arc<AtomicBool>,
@@ -2892,7 +2892,9 @@ impl IndexKindHandler for RebuildSketchProvider {
                 )));
             }
         }
-        if context.build_type == IndexBuildType::Flush && !self.build_on_flush {
+        if context.build_type == IndexBuildType::Flush
+            && !self.build_on_flush.load(Ordering::Relaxed)
+        {
             return Ok(None);
         }
         if matches!(
@@ -3234,12 +3236,13 @@ async fn assert_sketch_rows(
     assert_eq!(bytes.as_ref(), expected_rows.to_le_bytes().as_slice());
 }
 
-fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins) {
+fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
     use crate::test_util::sparse_metric_create_request;
 
     let plugins = Plugins::new();
+    let build_on_flush = Arc::new(AtomicBool::new(true));
     plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
-        build_on_flush: true,
+        build_on_flush: build_on_flush.clone(),
         ..Default::default()
     }));
     let mut request = sparse_metric_create_request("narthex");
@@ -3250,7 +3253,7 @@ fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins) {
             datatypes::schema::HLL_KEY.into(),
             r#"{"precision":10}"#.into(),
         );
-    (request, plugins)
+    (request, plugins, build_on_flush)
 }
 
 #[rstest::rstest]
@@ -3263,7 +3266,7 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins) = narthex_sketch_setup();
+    let (mut request, plugins, _) = narthex_sketch_setup();
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3336,7 +3339,7 @@ async fn test_narthex_sample_compaction_preserves_series_sketches() {
 
     let mut env = TestEnv::new().await;
     let config = async_build_mode_config(false);
-    let (mut request, plugins) = narthex_sketch_setup();
+    let (mut request, plugins, _) = narthex_sketch_setup();
     request.column_metadatas[0]
         .column_schema
         .set_inverted_index(true);
@@ -3391,12 +3394,15 @@ async fn test_narthex_sample_compaction_preserves_series_sketches() {
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::all_indexed(true)]
+#[case::first_unindexed(false)]
 #[tokio::test]
-async fn test_narthex_series_merge_imports_all_four_sketches() {
+async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) {
     use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
     let mut env = TestEnv::new().await;
-    let (request, plugins) = narthex_sketch_setup();
+    let (request, plugins, build_on_flush) = narthex_sketch_setup();
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3408,11 +3414,24 @@ async fn test_narthex_series_merge_imports_all_four_sketches() {
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
     for ts in 0..4 {
+        build_on_flush.store(ts > 0 || first_indexed, Ordering::Relaxed);
         engine
             .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
             .await
             .unwrap();
         flush_region(&engine, id, None).await;
+        if ts < 3 {
+            let version = region.version();
+            let files = version.ssts.series_indexes();
+            assert_eq!(files.len(), ts as usize + 1);
+            assert_eq!(
+                files
+                    .values()
+                    .filter(|file| file.meta_ref().exists_index())
+                    .count(),
+                ts as usize + usize::from(first_indexed)
+            );
+        }
     }
     let index = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -3424,14 +3443,18 @@ async fn test_narthex_series_merge_imports_all_four_sketches() {
                 .find(|index| index.meta_ref().num_rows == 4)
             {
                 assert_eq!(version.ssts.series_indexes().len(), 1);
-                break index.index_id();
+                break index.clone();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert_sketch_rows(&region.access_layer, index, 4).await;
+    if first_indexed {
+        assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
+    } else {
+        assert_eq!(index.meta_ref().index_version(), None);
+    }
     engine.stop().await.unwrap();
 }
 

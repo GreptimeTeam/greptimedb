@@ -196,6 +196,7 @@ pub(crate) async fn merge_series_sidecars(
 ) -> Result<()> {
     let scope =
         crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    // A sketch covering only some inputs cannot describe the merged series index.
     if sources.iter().any(|source| {
         source.meta_ref().partition_expr != scope || !source.meta_ref().exists_index()
     }) {
