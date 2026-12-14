@@ -1961,20 +1961,19 @@ fn subquery_window(
 ///
 /// The subquery names no evaluation instant, so it selects no sample: every window of the fold is
 /// empty and the fold answers nothing, whatever its body computes. The body is compiled on its own
-/// fields for that reason - a selector under it binds a read of nothing, and a node that would
-/// publish samples without reading any publishes only at [`unreadable_input_grid`], which no window
-/// reads. Keeping the body's own grid off the windows, rather than the body's shapes out of the
-/// compiler, leaves the fold's answer to the kernel: `absent_over_time` still answers at each point
-/// its presence fold finds no sample at, and a set operation over the empty input still answers
-/// its other operand.
+/// fields over [`empty_input_grid`], which names no point either, so a body that publishes samples
+/// without reading any publishes none. Keeping the body's own grid off the windows, rather than the
+/// body's shapes out of the compiler, leaves the fold's answer to the kernel: `absent_over_time`
+/// still answers at each point its presence fold finds no sample at, and a set operation over the
+/// empty input still answers its other operand.
 fn empty_subquery_window(
     context: &Context,
     function: RangeFunction,
     subquery: &SubqueryExpr,
 ) -> Result<NativeNode> {
     let SubqueryExpr { expr, .. } = subquery;
-    let (window, _step_ms) = subquery_window_and_step(context.stmt, subquery)?;
-    let input_grid = unreadable_input_grid(&context.grid, &window)?;
+    let (window, step_ms) = subquery_window_and_step(context.stmt, subquery)?;
+    let input_grid = empty_input_grid(&context.grid, &window, step_ms)?;
     let inner = compile_expr(
         &Context {
             stmt: context.stmt,
@@ -2012,15 +2011,14 @@ fn empty_subquery_window(
     })
 }
 
-/// The one-point grid the body of a subquery whose grid names no evaluation point is evaluated on.
+/// The empty grid the body of a subquery whose grid names no evaluation point is evaluated on.
 ///
-/// The fold shifts its input by the fold offset, so it reads `(end - range, end]` at the window
-/// whose end is `end` in the shifted timeline, that is `(end - fold - range, end - fold]` in the
-/// sample's own. The earliest of those windows ends at `outer.start_ms - fold_offset` and the point
-/// returned here is its open lower bound, which the fold drops: a sample published there is never
-/// read, and the fold answers nothing. Placing the point on the original timeline is what keeps an
-/// offset (or an `@` anchor) from carrying it back into a window.
-fn unreadable_input_grid(outer: &EvalGrid, window: &RangeWindow) -> Result<Arc<EvalGrid>> {
+/// It starts at the first multiple of the subquery's own step after its earliest window opens --
+/// the boundary [`promql::range_eval::subquery_grid`] would have started a non-empty grid at -- and
+/// names no point. The fold shifts its input by the fold offset, so it reads `(end - range, end]` at
+/// the window whose end is `end` in the shifted timeline, that is `(end - fold - range, end - fold]`
+/// in the sample's own; the earliest of those windows ends at `outer.start_ms - fold_offset`.
+fn empty_input_grid(outer: &EvalGrid, window: &RangeWindow, step_ms: i64) -> Result<Arc<EvalGrid>> {
     let outer = outer.spec();
     let fold_offset = match window.anchor_ms {
         Some(anchor) => anchor
@@ -2028,18 +2026,20 @@ fn unreadable_input_grid(outer: &EvalGrid, window: &RangeWindow) -> Result<Arc<E
             .and_then(|end| outer.start_ms.checked_sub(end)),
         None => Some(window.offset_ms),
     };
-    let point = fold_offset
+    let start = fold_offset
         .map(|fold_offset| {
-            i128::from(outer.start_ms) - i128::from(fold_offset) - i128::from(window.range_ms)
+            let open =
+                i128::from(outer.start_ms) - i128::from(fold_offset) - i128::from(window.range_ms);
+            (open.div_euclid(i128::from(step_ms)) + 1) * i128::from(step_ms)
         })
-        .and_then(|point| i64::try_from(point).ok())
+        .and_then(|start| i64::try_from(start).ok())
         .ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "the subquery's window from {}ms over {}ms is out of range",
                 outer.start_ms, window.range_ms
             ))
         })?;
-    let spec = GridSpec::try_new(point, 1, 1).map_err(|error| {
+    let spec = GridSpec::try_new(start, step_ms, 0).map_err(|error| {
         DataFusionError::Plan(format!("the subquery's grid is invalid: {error}"))
     })?;
     EvalGrid::try_deferred(spec)

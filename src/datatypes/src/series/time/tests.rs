@@ -1023,3 +1023,98 @@ mod acceptance {
         assert_eq!(axis.timestamp(rows), None, "past the last row");
     }
 }
+
+/// A grid of no points keeps its start and its step; there is no last point for the length to
+/// bound.
+#[test]
+fn zero_grid_spec_is_a_valid_specification() {
+    let spec = GridSpec::try_new(1_000, 5_000, 0).expect("a zero-length grid is a valid grid");
+    assert_eq!((spec.start_ms, spec.step_ms, spec.len), (1_000, 5_000, 0));
+}
+
+/// A deferred grid of no points materializes an empty timestamp array, and every axis cut from it
+/// carries no row: nothing is bounded, nothing is indexed, and a walk visits no position.
+#[test]
+fn zero_grid_deferred_grid_materializes_no_timestamp_and_carries_no_row() {
+    let grid = Arc::new(
+        EvalGrid::try_deferred(GridSpec::try_new(-5, 1_000, 0).expect("a zero-length grid"))
+            .expect("a deferred grid of no points"),
+    );
+    assert!(!grid.is_materialized());
+    let timestamps = grid.timestamps().expect("an empty grid materializes");
+    assert_eq!(timestamps.len(), 0);
+    assert!(grid.is_materialized());
+
+    let axis = TimeAxis::Grid(GridRange::try_new(grid.clone(), 0, 0).expect("the empty range"));
+    assert!(axis.is_empty());
+    assert_eq!(axis.len(), 0);
+    assert_eq!(axis.first_position(), None);
+    assert_eq!(axis.last_position(), None);
+    assert_eq!(axis.timestamp(0), None);
+    assert_eq!(axis.positions().count(), 0);
+    assert_eq!(&axis.timestamps().unwrap()[..], &[] as &[i64]);
+    assert_eq!(axis.runs().count(), 0);
+
+    let sparse = TimeAxis::from_grid_spans(grid.clone(), Vec::new()).expect("no span");
+    assert!(sparse.is_empty());
+    assert_eq!(sparse.first_position(), None);
+    assert_eq!(sparse.last_position(), None);
+    assert_eq!(&sparse.timestamps().unwrap()[..], &[] as &[i64]);
+
+    let materialized =
+        EvalGrid::try_new(GridSpec::try_new(-5, 1_000, 0).expect("a zero-length grid"))
+            .expect("a materialized grid of no points");
+    assert!(materialized.is_materialized());
+    assert_eq!(materialized.timestamps().unwrap().len(), 0);
+    assert!(GridRange::try_new(Arc::new(materialized), 0, 1).is_err());
+}
+
+/// An empty grid writes the same plain spec text as any other, and decoding it gives back a grid
+/// of no points rather than a refusal.
+#[test]
+fn zero_grid_survives_a_serde_round_trip() {
+    let spec = GridSpec::try_new(1_000, 5_000, 0).expect("a zero-length grid");
+    let text = serde_json::to_string(&spec).unwrap();
+    assert_eq!(text, r#"{"start_ms":1000,"step_ms":5000,"len":0}"#);
+    assert_eq!(serde_json::from_str::<GridSpec>(&text).unwrap(), spec);
+
+    let grid = EvalGrid::try_new(spec).expect("a materialized grid of no points");
+    let text = serde_json::to_string(&grid).unwrap();
+    let decoded: EvalGrid = serde_json::from_str(&text).expect("an empty grid decodes");
+    assert_eq!(decoded.spec(), spec);
+    assert!(!decoded.is_materialized());
+    assert_eq!(decoded.timestamps().unwrap().len(), 0);
+}
+
+/// The step still has to be positive, whatever the length, and a non-empty grid still bounds its
+/// last point exactly as before.
+#[test]
+fn zero_grid_keeps_the_step_check_and_bounds_a_non_empty_grid() {
+    assert!(GridSpec::try_new(0, 0, 0).is_err());
+    assert!(GridSpec::try_new(0, -1, 0).is_err());
+    assert!(
+        EvalGrid::try_new(GridSpec {
+            start_ms: 0,
+            step_ms: 0,
+            len: 0,
+        })
+        .is_err()
+    );
+    assert!(
+        EvalGrid::try_deferred(GridSpec {
+            start_ms: 0,
+            step_ms: -1,
+            len: 0,
+        })
+        .is_err()
+    );
+
+    let spec = GridSpec::try_new(0, 1_000, 3).expect("a non-empty grid");
+    assert_eq!((spec.start_ms, spec.step_ms, spec.len), (0, 1_000, 3));
+    let grid = EvalGrid::try_new(spec).expect("a materialized non-empty grid");
+    assert_eq!(&grid.timestamps().unwrap()[..], &[0, 1_000, 2_000]);
+    assert!(GridSpec::try_new(i64::MAX, 1, 2).is_err());
+    assert!(GridSpec::try_new(i64::MIN, i64::MAX, 4).is_err());
+    assert!(GridSpec::try_new(0, i64::MAX, u64::MAX).is_err());
+    assert!(GridSpec::try_new(i64::MIN, 1, 2).is_ok());
+}
