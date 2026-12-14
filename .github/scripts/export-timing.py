@@ -320,6 +320,51 @@ def throttle(name):
                 tc("del", "dev", iface, "root", "handle", "71:")
 
 
+@contextmanager
+def limit_input(name, network):
+    # Separate HTTPS replies from local RPC and leave small ACK packets alone.
+    with (out / (name + "-tc.log")).open("a") as log:
+        def call(*args):
+            print(*args, file=log, flush=True)
+            subprocess.run(["sudo", "-n", *args], stdout=log, stderr=subprocess.STDOUT, check=True)
+
+        dev = "benchifb" if network else "lo"
+        if network:
+            call("ip", "link", "add", dev, "type", "ifb")
+            call("ip", "link", "set", dev, "up")
+        try:
+            call("tc", "qdisc", "replace", "dev", dev, "root", "handle", "72:", "tbf",
+                 "rate", "240mbit", "burst", "512kb", "latency", "200ms")
+            if network:
+                call("tc", "qdisc", "add", "dev", iface, "ingress")
+                call("tc", "filter", "add", "dev", iface, "parent", "ffff:", "protocol", "ip",
+                     "prio", "1", "u32", "match", "u16", "0x0000", "0xfc00", "at", "2", "action", "pass")
+                call("tc", "filter", "add", "dev", iface, "parent", "ffff:", "protocol", "ip",
+                     "prio", "2", "u32", "match", "ip", "protocol", "6", "0xff",
+                     "match", "ip", "sport", "443", "0xffff", "action", "mirred", "egress", "redirect", "dev", dev)
+            yield
+        finally:
+            call("tc", "-s", "qdisc", "show", "dev", dev)
+            if network:
+                call("tc", "qdisc", "del", "dev", iface, "ingress")
+                call("ip", "link", "del", dev)
+            else:
+                call("tc", "qdisc", "del", "dev", dev, "root", "handle", "72:")
+
+
+def isolate(db):
+    end = block * 8
+    db.load(0, 8)
+    mode = "dist" if db.dist else "solo"
+    for i in range(5):
+        variants = [("native", 1), ("ingress", 1), ("ingress", 4)] if db.remote else [("disk", 1), ("rpc", 1)]
+        for kind, chunks in (variants if i % 2 == 0 else reversed(variants)):
+            db.restart()
+            label = f"test-{kind}-{mode}-c{chunks}-{i}"
+            with limit_input(label, db.remote) if kind in ("rpc", "ingress") else nullcontext():
+                trial(db, label, "series", end, end, chunks=chunks)
+
+
 def overhead(db):
     db.load(0, 4)
     pilot = trial(db, "pilot", "series", 4 * block, 4 * block)
@@ -395,14 +440,19 @@ def run(name, task, **kwargs):
 if __name__ == "__main__":
     with ThreadingHTTPServer(("127.0.0.1", 4300), Capture) as recording:
         threading.Thread(target=recording.serve_forever, daemon=True).start()
-        run("overhead", overhead)
-        run("local-dist", large, dist=True)
-        run("cold-dist", large, dist=True, remote=True)
-        run("local", large)
-        run("cold", large, remote=True)
-        run("small", small)
-        run("metric", metric)
-        run("metric-dist", metric, dist=True)
+        if os.environ.get("ISOLATE_SCAN") == "true":
+            run("limited-dist", isolate, dist=True, remote=True)
+            run("limited-solo", isolate, remote=True)
+            run("transfer", isolate, dist=True)
+        else:
+            run("overhead", overhead)
+            run("local-dist", large, dist=True)
+            run("cold-dist", large, dist=True, remote=True)
+            run("local", large)
+            run("cold", large, remote=True)
+            run("small", small)
+            run("metric", metric)
+            run("metric-dist", metric, dist=True)
         recording.shutdown()
     if failures:
         raise SystemExit(f"Failed groups: {failures}")

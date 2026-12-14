@@ -7,6 +7,10 @@ on:
         description: 'Release builds and measurements on one instance'
         type: number
         default: 210
+      isolate_scan:
+        description: 'Follow-up on cold reads and distributed transfer'
+        type: boolean
+        default: false
       prior_spend_usd:
         description: 'Cumulative estimate for earlier attempts, including failures'
         type: string
@@ -21,6 +25,7 @@ env:
   LOGICAL_TABLES_PER_GROUP: '1000'
   EC2_HOURLY_USD: '1.8816'
   TIMING_BENCH: '1'
+  ISOLATE_SCAN: ${{ inputs.isolate_scan }}
   BENCHMARK_TIMEOUT_MINUTES: ${{ inputs.benchmark_timeout_minutes }}
   PRIOR_SPEND_USD: ${{ inputs.prior_spend_usd }}
   RUN_PREFIX: metric-snapshot-bench/${{ github.run_id }}-${{ github.run_attempt }}/
@@ -147,7 +152,16 @@ jobs:
         AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       run: uv run greptimedb/.github/scripts/metric-snapshot-s3-ops.py probe
-    - name: Build all three revisions on the same local disk
+    - name: Check ingress shaping support
+      if: inputs.isolate_scan
+      run: |
+        if ! sudo -n modprobe ifb; then
+          sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+          sudo -n modprobe ifb
+        fi
+        sudo -n modprobe act_mirred
+        sudo -n modprobe cls_u32
+    - name: Build selected revisions on the same local disk
       working-directory: greptimedb
       env:
         CARGO_PROFILE_RELEASE_DEBUG: '0'
@@ -163,6 +177,7 @@ jobs:
           git log -3 --format='%H %s'
           git rev-list --count bc2e1c1cb5..c8f3a80be6
           for pair in base:bc2e1c1cb5c36c337780fbead580d47049890537 main:c8f3a80be647ef9974b9a35fca2a745b1073b724 timing:$GITHUB_SHA; do
+            if [[ "$ISOLATE_SCAN" == true && "$pair" != timing:* ]]; then continue; fi
             git switch --detach "${pair#*:}"
             git rev-parse HEAD
             rustc --version
@@ -179,7 +194,10 @@ jobs:
       env:
         AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      run: timeout --signal=INT --kill-after=1m 120m .venv/bin/python -u greptimedb/.github/scripts/export-timing.py
+      run: |
+        minutes=120
+        if [[ "$ISOLATE_SCAN" == true ]]; then minutes=60; fi
+        timeout --signal=INT --kill-after=1m "${minutes}m" .venv/bin/python -u greptimedb/.github/scripts/export-timing.py
     - name: Check results for credentials
       id: scrub
       if: always()
