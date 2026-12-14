@@ -2215,12 +2215,7 @@ fn histogram_bytes(view: &HistogramView<'_>) -> usize {
 /// holding floats only are skipped rather than scanned.
 fn histogram_output_bytes(series: &Series) -> usize {
     field_segments(&series.fields)
-        .filter(|segment| {
-            matches!(
-                segment.dense(),
-                Some(DenseSamplesRef::Histogram(_) | DenseSamplesRef::Mixed(_))
-            )
-        })
+        .filter(|segment| !matches!(segment.dense(), Some(DenseSamplesRef::Float(_))))
         .flat_map(|segment| segment.iter())
         .filter_map(|sample| match sample {
             SampleRef::Histogram(view) => Some(histogram_bytes(&view)),
@@ -2230,14 +2225,14 @@ fn histogram_output_bytes(series: &Series) -> usize {
         .saturating_mul(2)
 }
 
-/// The bytes of the largest histogram row `series` holds, which a kernel that writes a histogram
-/// per row materializes and then copies into its output. Zero for a float-only series.
-fn largest_histogram_row_bytes(series: &Series) -> usize {
-    series
-        .fields
-        .iter()
-        .filter_map(histogram_row_bytes)
-        .fold(0usize, usize::max)
+/// The bytes a kernel that writes one histogram per row holds while it builds that row: the widest
+/// histogram `series` carries plus the [`FloatHistogram`] it materializes that row in, the caliber
+/// [`window_workspace_bytes`] uses for one in-flight row. Zero for a series with no histogram.
+fn in_flight_histogram_bytes(series: &Series) -> usize {
+    let Some(widest) = series.fields.iter().filter_map(histogram_row_bytes).max() else {
+        return 0;
+    };
+    widest.saturating_add(std::mem::size_of::<FloatHistogram>())
 }
 
 /// The bytes a histogram table row takes before its bucket lists: the schema, zero threshold, sum,
@@ -4690,15 +4685,15 @@ impl NodeState {
         };
         // Only arithmetic keeps a histogram sample. A dynamic scalar builds a histogram table of
         // its own, one row per output point; a literal maps the payload into the output
-        // `mapped_workspace_bytes` already bills, so just the one row it materializes and copies
-        // stays unbilled.
+        // `mapped_workspace_bytes` already bills, so just the histogram it materializes for the
+        // row it is writing stays unbilled.
         let workspace = match broadcast.op {
             BroadcastOp::Arithmetic(_) => match &broadcast.scalar {
                 BroadcastScalar::Dynamic { .. } => {
                     workspace.saturating_add(histogram_output_bytes(&chunk.series))
                 }
                 BroadcastScalar::Literal(_) => {
-                    workspace.saturating_add(largest_histogram_row_bytes(&chunk.series))
+                    workspace.saturating_add(in_flight_histogram_bytes(&chunk.series))
                 }
             },
             BroadcastOp::Compare(_) => workspace,
