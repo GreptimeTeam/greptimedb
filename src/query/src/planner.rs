@@ -2044,9 +2044,12 @@ mod tests {
     }
 
     /// A regional `Partial` is placed on the routes logical planning read; if physical planning
-    /// reads routes that split a series, planning fails instead of aggregating each fragment.
+    /// reads routes that split a series, or cannot read them, planning fails instead of
+    /// aggregating each fragment or planning the regional plan locally.
     #[tokio::test]
-    async fn test_native_regional_partial_fails_on_routes_changed_before_physical_planning() {
+    async fn test_native_regional_partial_rechecks_routes_at_physical_planning() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
         use common_meta::instruction::CacheIdent;
         use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
         use common_meta::key::{MetadataKey, MetadataValue};
@@ -2107,9 +2110,21 @@ mod tests {
             .await
             .unwrap();
 
+        let error = crate::error::Error::from(state.create_physical_plan(&plan).await.unwrap_err());
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+        assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+
+        backend
+            .delete(&TableRouteKey::new(1029).to_bytes(), false)
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
         let error = state.create_physical_plan(&plan).await.unwrap_err();
         assert!(
-            error.to_string().contains("changed during planning"),
+            error.to_string().contains("Partition rule manager error"),
             "{error}"
         );
     }

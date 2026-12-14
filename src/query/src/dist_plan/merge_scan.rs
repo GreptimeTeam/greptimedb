@@ -90,7 +90,7 @@ fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<Que
     context.session_config().get_extension()
 }
 
-fn exports_native_state(plan: &LogicalPlan) -> Result<bool> {
+pub(crate) fn exports_native_state(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|node| {
         Ok(matches!(node, LogicalPlan::Extension(extension)
         if extension
@@ -761,11 +761,11 @@ impl MergeScanExec {
     /// changed since, nothing above the regions can regroup a series split across them.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
         if !disjoint && exports_native_state(&self.plan)? {
-            return Err(DataFusionError::Plan(format!(
-                "the routes of table {} changed during planning and may split a series across \
-                 regions; retry the query",
-                self.table
-            )));
+            return Err(crate::error::RoutesChangedDuringPlanningSnafu {
+                table: self.table.to_string(),
+            }
+            .build()
+            .into());
         }
         if !disjoint
             && matches!(&self.plan, LogicalPlan::Extension(extension)

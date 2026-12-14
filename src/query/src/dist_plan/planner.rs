@@ -52,7 +52,9 @@ use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
-use crate::dist_plan::merge_scan::{MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan};
+use crate::dist_plan::merge_scan::{
+    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, exports_native_state,
+};
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
@@ -279,12 +281,15 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        let direct_raw = matches!(input_plan, LogicalPlan::Extension(extension)
-            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>());
+        // A raw source or a native `Partial` only answers correctly on the regions, so a routing
+        // failure is returned rather than replaced by a local plan.
+        let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
+            || exports_native_state(input_plan)?;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
-            if direct_raw {
+            if requires_regions {
                 return Err(DataFusionError::Plan(
-                    "raw series source has no region route table".into(),
+                    "a region-local series plan has no region route table".into(),
                 ));
             }
             // no relation found in input plan, going to execute them locally
@@ -293,7 +298,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
 
         let (regions, series_disjoint) = match self.get_regions(&table_name, input_plan).await {
             Ok(regions) => regions,
-            Err(error) if direct_raw => {
+            Err(error) if requires_regions => {
                 return Err(error);
             }
             // Existing non-raw plans may still execute locally when no peers are found.
@@ -831,6 +836,8 @@ async fn regions_series_disjoint(
 /// Prove that every physical routing column belongs to the complete raw primary key.
 /// Unknown indices, missing route expressions, or route columns not represented in physical
 /// partition metadata cannot establish disjointness. Reserved-looking names have no special status.
+/// Nor can a staging route: repartition publishes the target rule on it while the region may still
+/// serve rows laid out by the previous rule.
 fn physical_regions_disjoint(
     table_info: &TableInfo,
     routes: &[common_meta::rpc::router::RegionRoute],
@@ -859,14 +866,19 @@ fn physical_regions_disjoint(
         .iter()
         .map(|index| columns[*index].name.as_str())
         .collect::<std::collections::HashSet<_>>();
+    // `None` marks a region number with more than one route.
+    let mut routes_by_number = std::collections::HashMap::with_capacity(routes.len());
+    for route in routes {
+        routes_by_number
+            .entry(route.region.id.region_number())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(route));
+    }
     for region in regions {
-        let mut matching = routes
-            .iter()
-            .filter(|route| route.region.id.region_number() == region.region_number());
-        let Some(route) = matching.next() else {
+        let Some(Some(route)) = routes_by_number.get(&region.region_number()) else {
             return false;
         };
-        if matching.next().is_some() {
+        if route.is_leader_staging() {
             return false;
         }
         let Ok(Some(expression)) = PartitionExpr::from_json_str(&route.region.partition_expr())
@@ -1623,6 +1635,9 @@ mod tests {
         let mut duplicate = routes.clone();
         duplicate.push(routes[0].clone());
         assert!(!physical_regions_disjoint(&info, &duplicate, &regions));
+        let mut staging = routes.clone();
+        staging[1].set_leader_staging();
+        assert!(!physical_regions_disjoint(&info, &staging, &regions));
         let mut missing = routes.clone();
         missing[1] = region_route(2, None);
         assert!(!physical_regions_disjoint(&info, &missing, &regions));
