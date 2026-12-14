@@ -327,8 +327,9 @@ fn timestamp_to_timestamp_ms_expr(val: i64, unit: TimeUnit) -> Expr {
 
 /// Parses `string` into a `target_type` timestamp the way a plain
 /// `INSERT ... VALUES` does: GreptimeDB's parser, then a unit conversion that
-/// rounds toward negative infinity (arrow's cast truncates toward zero, which
-/// differs for pre-epoch values with a sub-unit fraction).
+/// rounds toward negative infinity (arrow's timestamp-to-timestamp cast
+/// truncates toward zero, which differs for pre-epoch values with a sub-unit
+/// fraction).
 pub(crate) fn cast_string_to_timestamp(
     string: &str,
     target_type: &DataType,

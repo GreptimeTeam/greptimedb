@@ -37,20 +37,20 @@ use crate::optimizer::type_conversion::cast_string_to_timestamp;
 /// afterwards is value-preserving — arrow only shifts values in the opposite
 /// direction.
 ///
-/// String literals are folded with GreptimeDB's own timestamp parser in every
-/// session, UTC included, so a prepared `INSERT` parses them exactly like a
-/// direct `INSERT ... VALUES`, which never goes through arrow's parser.
+/// String literals are folded in every session, UTC included, with the
+/// timestamp parser and unit conversion a direct `INSERT ... VALUES` uses. A
+/// string that parser rejects keeps the plain assignment cast in UTC.
 ///
 /// The source query is left untouched. Reinterpreting a value where it is
 /// *produced* would change what the source query means: pushing the conversion
 /// below a `UNION`'s `DISTINCT`, for instance, moves the dedup key from the raw
 /// strings to parsed instants and silently drops rows.
 ///
-/// # Why `TypeCoercion` runs here
+/// # Why `TypeCoercion` runs here in non-UTC sessions
 ///
-/// The rewrite reads source types, and those are only settled once a `UNION`'s
-/// branch types have been reconciled: before coercion a union carries its loose
-/// schema (the first branch's types), so a mixed
+/// The timezone cast reads source types, and those are only settled once a
+/// `UNION`'s branch types have been reconciled: before coercion a union
+/// carries its loose schema (the first branch's types), so a mixed
 /// `SELECT 'string' UNION ALL SELECT CAST(.. AS TIMESTAMP)` still looks like a
 /// string. Retargeting that cast would leave `Timestamp(None) ->
 /// Timestamp(Some(tz))` behind once coercion retypes the union — the one
@@ -60,6 +60,11 @@ use crate::optimizer::type_conversion::cast_string_to_timestamp;
 /// INSERT is still identifiable: `exec_dml_statement` strips the `Dml` node and
 /// executes its input, so by the time the analyzer runs, an assignment
 /// projection is indistinguishable from any other projection.
+///
+/// A UTC session adds no timezone cast and only folds string literals, so it
+/// skips the early coercion. Coercing a prepared statement before its
+/// parameters are bound would fix their types early: `abs($1)` would become
+/// `abs(CAST($1 AS Float64))` and the parameter would be inferred as `Float64`.
 ///
 /// Explicit casts stay out of this: the SQL layer turns a user's
 /// `CAST(x AS TIMESTAMP)` into an `arrow_cast` call, which only becomes an
@@ -81,7 +86,11 @@ pub(crate) fn rewrite_insert_assignments(
     config: &ConfigOptions,
 ) -> Result<LogicalPlan> {
     let timezone = session_timezone(query_ctx);
-    let plan = TypeCoercion::new().analyze(plan, config)?;
+    let plan = if timezone.cast_name.is_some() {
+        TypeCoercion::new().analyze(plan, config)?
+    } else {
+        plan
+    };
     rewrite_assignment(plan, &timezone)
 }
 
@@ -249,7 +258,7 @@ fn lineage_literal(plan: &LogicalPlan, output_idx: usize) -> Option<&ScalarValue
 }
 
 fn convert_literal(value: &ScalarValue, unit: TimeUnit, timezone: &Timezone) -> Option<Expr> {
-    let ScalarValue::Utf8(Some(value)) = value else {
+    let Some(Some(value)) = value.try_as_str() else {
         return None;
     };
     cast_string_to_timestamp(value, &DataType::Timestamp(unit, None), Some(timezone))
