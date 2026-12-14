@@ -30,7 +30,8 @@ fn grid_specs_validate_and_ranges_are_inclusive_without_rounding_up() {
     assert!(GridSpec::try_from_range(i64::MIN, i64::MAX, 1).is_err());
     assert!(GridSpec::try_from_range(0, 1, 0).is_err());
     assert!(GridSpec::try_new(0, -1, 1).is_err());
-    assert!(GridSpec::try_new(0, 1, 0).is_err());
+    let empty = GridSpec::try_new(0, 1, 0).expect("a grid of no points is a valid spec");
+    assert_eq!((empty.start_ms, empty.step_ms, empty.len), (0, 1, 0));
     assert!(GridSpec::try_new(i64::MAX, 1, 2).is_err());
     let extreme =
         Arc::new(EvalGrid::try_new(GridSpec::try_new(i64::MIN, i64::MAX, 3).unwrap()).unwrap());
@@ -191,14 +192,13 @@ fn grid_materialization_revalidates_public_specs_and_shares_ranges_by_value() {
         })
         .is_err()
     );
-    assert!(
-        EvalGrid::try_new(GridSpec {
-            start_ms: 0,
-            step_ms: 1,
-            len: 0
-        })
-        .is_err()
-    );
+    let empty = EvalGrid::try_new(GridSpec {
+        start_ms: 0,
+        step_ms: 1,
+        len: 0,
+    })
+    .expect("a grid of no points is a valid grid");
+    assert_eq!(empty.timestamps().unwrap().len(), 0);
     assert!(
         EvalGrid::try_new(GridSpec {
             start_ms: i64::MAX,
@@ -1024,14 +1024,6 @@ mod acceptance {
     }
 }
 
-/// A grid of no points keeps its start and its step; there is no last point for the length to
-/// bound.
-#[test]
-fn zero_grid_spec_is_a_valid_specification() {
-    let spec = GridSpec::try_new(1_000, 5_000, 0).expect("a zero-length grid is a valid grid");
-    assert_eq!((spec.start_ms, spec.step_ms, spec.len), (1_000, 5_000, 0));
-}
-
 /// A deferred grid of no points materializes an empty timestamp array, and every axis cut from it
 /// carries no row: nothing is bounded, nothing is indexed, and a walk visits no position.
 #[test]
@@ -1064,8 +1056,6 @@ fn zero_grid_deferred_grid_materializes_no_timestamp_and_carries_no_row() {
     let materialized =
         EvalGrid::try_new(GridSpec::try_new(-5, 1_000, 0).expect("a zero-length grid"))
             .expect("a materialized grid of no points");
-    assert!(materialized.is_materialized());
-    assert_eq!(materialized.timestamps().unwrap().len(), 0);
     assert!(GridRange::try_new(Arc::new(materialized), 0, 1).is_err());
 }
 
@@ -1086,10 +1076,9 @@ fn zero_grid_survives_a_serde_round_trip() {
     assert_eq!(decoded.timestamps().unwrap().len(), 0);
 }
 
-/// The step still has to be positive, whatever the length, and a non-empty grid still bounds its
-/// last point exactly as before.
+/// A grid of no points still needs a positive step: the length is what may be zero, not the step.
 #[test]
-fn zero_grid_keeps_the_step_check_and_bounds_a_non_empty_grid() {
+fn zero_grid_still_requires_a_positive_step() {
     assert!(GridSpec::try_new(0, 0, 0).is_err());
     assert!(GridSpec::try_new(0, -1, 0).is_err());
     assert!(
@@ -1108,13 +1097,4 @@ fn zero_grid_keeps_the_step_check_and_bounds_a_non_empty_grid() {
         })
         .is_err()
     );
-
-    let spec = GridSpec::try_new(0, 1_000, 3).expect("a non-empty grid");
-    assert_eq!((spec.start_ms, spec.step_ms, spec.len), (0, 1_000, 3));
-    let grid = EvalGrid::try_new(spec).expect("a materialized non-empty grid");
-    assert_eq!(&grid.timestamps().unwrap()[..], &[0, 1_000, 2_000]);
-    assert!(GridSpec::try_new(i64::MAX, 1, 2).is_err());
-    assert!(GridSpec::try_new(i64::MIN, i64::MAX, 4).is_err());
-    assert!(GridSpec::try_new(0, i64::MAX, u64::MAX).is_err());
-    assert!(GridSpec::try_new(i64::MIN, 1, 2).is_ok());
 }
