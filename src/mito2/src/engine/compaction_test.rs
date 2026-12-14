@@ -4802,7 +4802,12 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     let plan = std::mem::take(&mut second.job.picker_output);
     let target = &second.job.compaction_region;
     let merged = compactor.merge_ssts(target, plan).await.unwrap();
-    let (edit, _) = compactor.update_manifest(target, merged).await.unwrap();
+    region.set_altering().unwrap();
+    let (edit, _) = timeout(WAIT, compactor.update_manifest(target, merged))
+        .await
+        .unwrap()
+        .unwrap();
+    region.switch_state_to_writable(crate::region::RegionLeaderState::Altering);
     assert!(!edit.files_to_add.is_empty());
     let mut expected = &original - &removed;
     expected.extend(edit.files_to_add.iter().map(|f| f.file_id));
