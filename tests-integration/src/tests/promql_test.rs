@@ -60,6 +60,8 @@ use super::test_util::{
 use crate::cluster::GreptimeDbClusterBuilder;
 use crate::standalone::GreptimeDbStandaloneBuilder;
 use crate::tests::test_util::MockInstance;
+use meta_srv::gc::GcSchedulerOptions;
+use mito2::gc::GcConfig;
 
 #[allow(clippy::too_many_arguments)]
 async fn promql_query(
@@ -21494,5 +21496,213 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                 DifferentialShape::SumRate | DifferentialShape::SumSelector => {}
             }
         }
+    }
+}
+
+/// Plans `promql` at the single evaluation point `start` and returns the plan, without executing it.
+async fn plan_promql_statement(
+    instance: &Arc<Instance>,
+    promql: &str,
+    query_ctx: Arc<QueryContext>,
+    start: SystemTime,
+    interval: Duration,
+    lookback: Duration,
+) -> datafusion::logical_expr::LogicalPlan {
+    let query = PromQuery {
+        query: promql.to_string(),
+        ..PromQuery::default()
+    };
+    let QueryStatement::Promql(mut eval_stmt, alias) =
+        QueryLanguageParser::parse_promql(&query, &query_ctx).unwrap()
+    else {
+        unreachable!("a PromQL statement parses as one")
+    };
+    eval_stmt.start = start;
+    eval_stmt.end = start;
+    eval_stmt.interval = interval;
+    eval_stmt.lookback_delta = lookback;
+    instance
+        .query_engine()
+        .planner()
+        .plan(&QueryStatement::Promql(eval_stmt, alias), query_ctx)
+        .await
+        .unwrap()
+}
+
+/// Executes an already planned statement and reports its physical plan and its rows.
+async fn execute_planned_statement(
+    instance: &Arc<Instance>,
+    plan: datafusion::logical_expr::LogicalPlan,
+    query_ctx: Arc<QueryContext>,
+) -> (Arc<dyn ExecutionPlan>, Vec<(i64, String, f64)>) {
+    let output = instance
+        .query_engine()
+        .execute(plan, query_ctx)
+        .await
+        .unwrap();
+    let physical = output
+        .meta
+        .plan
+        .clone()
+        .expect("the engine reports its physical plan");
+    let rows = native_rows(output, Some("host")).await;
+    (physical, rows)
+}
+
+/// The regions each merge scan in `plan` dispatches its region plan to.
+fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
+    let mut counts = Vec::new();
+    let mut stack = vec![Arc::clone(plan)];
+    while let Some(node) = stack.pop() {
+        if let Ok(merge) = Arc::downcast::<MergeScanExec>(node.clone()) {
+            counts.push(merge.region_count());
+        }
+        stack.extend(node.children().into_iter().cloned());
+    }
+    counts
+}
+
+/// Plans `topk(1, rate(..))` over an unpartitioned Narthex table, splits that table by time through
+/// the repartition DDL, and executes the saved plan as well as a fresh one. The saved plan keeps the
+/// tree the frontend committed to while the whole series lived in one region, and its first physical
+/// planning - the only step that reads the region routes - happens after the split.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
+    common_telemetry::init_default_ut_logging();
+    let (store_config, _store_guard) =
+        crate::test_util::get_test_store_config(&crate::test_util::StorageType::File);
+    let home_dir = common_test_util::temp_dir::create_temp_dir("narthex_topk_rate_pre_split_home");
+    let cluster = GreptimeDbClusterBuilder::new("distributed_narthex_topk_rate_pre_split")
+        .await
+        // The repartition task stages manifests in the storage every node reads.
+        .with_store_config(store_config)
+        .with_shared_home_dir(Arc::new(home_dir))
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        // The repartition task retires the source regions, which needs metadatasrv's GC.
+        .with_metasrv_gc_config(GcSchedulerOptions {
+            enable: true,
+            gc_cooldown_period: Duration::from_nanos(1),
+            ..Default::default()
+        })
+        .with_datanode_gc_config(GcConfig {
+            enable: true,
+            lingering_time: Some(Duration::from_secs(0)),
+            unknown_file_lingering_time: Duration::from_secs(0),
+            ..Default::default()
+        })
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    let query_ctx = native_query_context(true, 2);
+    execute_all(
+        &instance,
+        "CREATE TABLE nx_route_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
+         WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
+         CREATE TABLE nx_route (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
+         ENGINE=metric WITH ('on_physical_table' = 'nx_route_phy'); \
+         INSERT INTO nx_route (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
+         ADMIN FLUSH_TABLE('nx_route_phy');",
+        query_ctx.clone(),
+    )
+    .await;
+
+    let at = UNIX_EPOCH + Duration::from_secs(300);
+    let interval = Duration::from_secs(5);
+    let lookback = Duration::from_secs(300);
+    let queries = ["rate(nx_route[5m])", "topk(1, rate(nx_route[5m]))"];
+
+    // Planned while the table is one unpartitioned region, and never physically planned here.
+    let mut saved = Vec::new();
+    for query in queries {
+        let plan =
+            plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
+                .await;
+        println!(
+            "### pre-split logical plan of `{query}`\n{}",
+            plan.display_indent()
+        );
+        saved.push(plan);
+    }
+
+    execute_all(
+        &instance,
+        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (ts) \
+         (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00')",
+        query_ctx.clone(),
+    )
+    .await;
+    let partitions = native_output_text(
+        instance
+            .do_query(
+                "SELECT partition_expression, partition_description FROM information_schema.partitions \
+                 WHERE table_name = 'nx_route_phy' ORDER BY partition_ordinal_position",
+                query_ctx.clone(),
+            )
+            .await
+            .remove(0)
+            .unwrap(),
+    )
+    .await;
+    println!("### partitions after the split\n{partitions}");
+
+    let expected = vec![(300_000, "h0".to_string(), 1.0)];
+    for (query, plan) in queries.iter().zip(saved) {
+        // The control first: a fresh plan made after the split, whose regions both hold one sample.
+        let mut control = None;
+        for _ in 0..20 {
+            let replanned =
+                plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
+                    .await;
+            let replanned_display = replanned.display_indent().to_string();
+            let (physical, rows) =
+                execute_planned_statement(&instance, replanned, query_ctx.clone()).await;
+            let regions = merge_scan_region_counts(&physical);
+            let display = datafusion::physical_plan::displayable(physical.as_ref())
+                .indent(true)
+                .to_string();
+            println!(
+                "### control `{query}`: regions {regions:?}\n{replanned_display}\n{display}\nrows {rows:?}"
+            );
+            let converged = regions.iter().all(|count| *count == 2);
+            control = Some((regions, rows));
+            if converged {
+                break;
+            }
+            // The frontend's route cache is invalidated asynchronously after the DDL.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let (control_regions, control_rows) = control.expect("the control ran");
+        assert_eq!(
+            vec![2],
+            control_regions,
+            "`{query}`: the split must reach the control's scan"
+        );
+        assert_eq!(
+            expected, control_rows,
+            "`{query}`: the re-planned statement answers the whole series"
+        );
+
+        // The saved plan's first physical planning happens here, after the split.
+        let (physical, rows) = execute_planned_statement(&instance, plan, query_ctx.clone()).await;
+        let regions = merge_scan_region_counts(&physical);
+        let display = datafusion::physical_plan::displayable(physical.as_ref())
+            .indent(true)
+            .to_string();
+        println!("### saved `{query}`: regions {regions:?}\n{display}\nrows {rows:?}");
+        assert_eq!(
+            vec![2],
+            regions,
+            "`{query}`: the saved plan reads both regions: {display}"
+        );
+        assert_eq!(
+            control_rows, rows,
+            "`{query}`: the plan saved before the split answers what the fresh one answers: {display}"
+        );
     }
 }
