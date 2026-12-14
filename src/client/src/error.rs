@@ -15,7 +15,7 @@
 use std::any::Any;
 
 use common_error::define_from_tonic_status;
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use snafu::{Location, OptionExt, Snafu, location};
@@ -105,6 +105,8 @@ pub enum Error {
         addr: String,
         code: Code,
         source: BoxedError,
+        /// Transport evidence about whether the region request was submitted.
+        submission_disposition: SubmissionDisposition,
         #[snafu(implicit)]
         location: Location,
     },
@@ -226,6 +228,17 @@ impl ErrorExt for Error {
             | Error::CreateTlsChannel { source, .. } => source.retry_hint(),
             Error::ConvertSchema { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
+        }
+    }
+
+    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
+        match self {
+            Error::RegionServer {
+                submission_disposition,
+                ..
+            } => Some(*submission_disposition),
+            Error::External { source, .. } => source.submission_disposition(),
+            _ => None,
         }
     }
 }
