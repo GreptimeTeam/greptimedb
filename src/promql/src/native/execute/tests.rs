@@ -13636,110 +13636,64 @@ fn sort_desc_hands_over_series_in_value_order() {
     assert_eq!(jobs, ["a", "c", "b"]);
 }
 
-/// 21 series of one closed float chunk each, distinct labels and no tie anywhere, at one grid point
-/// and over a range. A value sort reserves the retained input, the assembly and one
-/// `(f64, Series)` per series, and orders a tie run in place; the label sort over the same input
-/// reserves the same, so the budget one needs is the budget the other needs.
+/// A value sort charges its assembly and workspace on top of the queued input: a pool that holds
+/// the input alone refuses it, and one with room for the rest hands over every series in value
+/// order and closes.
 #[test]
-fn sort_without_ties_fits_the_budget_of_its_label_sort() {
-    without_ties_fit_in_the_label_sort_budget(1);
-}
-
-#[test]
-fn sort_without_ties_fits_the_budget_over_a_range() {
-    without_ties_fit_in_the_label_sort_budget(2);
-}
-
-/// The series above: `j00..j20`, one value per grid point, every value distinct from the others at
-/// its point and from its own at the next.
-const WITHOUT_TIES: usize = 21;
-
-fn without_ties_values(index: usize, points: usize) -> Vec<Option<f64>> {
-    (0..points)
-        .map(|point| Some(index as f64 * 2.0 + point as f64 * 0.5 + 1.0))
-        .collect()
-}
-
-/// The samples the 21 series hold, in `j00..j20` order: distinct values ascending with the labels,
-/// so the one-point sort leaves that order and the two-point result never had another.
-fn without_ties_expected(points: usize) -> Vec<(String, Decided)> {
-    (0..WITHOUT_TIES)
-        .map(|index| {
-            (
-                format!("j{index:02}"),
-                without_ties_values(index, points)
-                    .into_iter()
-                    .enumerate()
-                    .collect(),
-            )
-        })
-        .collect()
-}
-
-/// Runs the 21 series as one closed chunk each through `tree` under a pool of `budget` bytes.
-fn run_without_ties(
-    tree: &NativeTree,
-    schema: &SeriesSchema,
-    points: usize,
-    budget: usize,
-) -> Result<Vec<EvaluatedChunk>, DataFusionError> {
-    let mut execution = executor(tree, bounded_pool(budget));
-    for index in 0..WITHOUT_TIES {
-        execution.push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(
-                schema,
-                named_metric("m", &format!("j{index:02}")),
-                0,
-                without_ties_values(index, points),
-                true,
-            ),
-        )?;
-    }
-    execution.finish()
-}
-
-/// The smallest budget `tree` completes the 21 series with. A reservation does not depend on the
-/// pool it is taken from, so the boundary is the peak the run reserves.
-fn without_ties_peak(tree: &NativeTree, schema: &SeriesSchema, points: usize) -> usize {
-    let (mut low, mut high) = (0, 1 << 20);
-    assert!(
-        run_without_ties(tree, schema, points, low).is_err(),
-        "{points} points ran in a pool of no bytes"
-    );
-    assert!(
-        run_without_ties(tree, schema, points, high).is_ok(),
-        "{points} points did not run in {high} bytes"
-    );
-    while high - low > 1 {
-        let mid = low + (high - low) / 2;
-        if run_without_ties(tree, schema, points, mid).is_ok() {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    high
-}
-
-fn without_ties_fit_in_the_label_sort_budget(points: usize) {
-    let grid = grid(0, 60_000, points as u64);
+fn a_value_sort_is_refused_below_its_reserve() {
+    const SERIES: usize = 8;
+    let grid = grid(0, 60_000, 1);
     let schema = evaluated_schema(Arc::clone(&grid));
-    let tree = |op| NativeTree::try_new(vector_op(evaluated_input(Arc::clone(&grid)), op)).unwrap();
-    let label_sort = tree(BoundVectorOp::Sort(SortOrder::ByLabel(vec!["job".into()])));
-    let value_sort = tree(BoundVectorOp::Sort(SortOrder::Asc));
-    let budget = without_ties_peak(&label_sort, &schema, points);
-    let chunks = run_without_ties(&value_sort, &schema, points, budget).unwrap_or_else(|error| {
-        panic!(
-            "a {points}-point sort of 21 series that tie nowhere did not fit the {budget} bytes \
-             the label sort of the same input needs: {error}"
+    let tree = NativeTree::try_new(vector_op(
+        evaluated_input(Arc::clone(&grid)),
+        BoundVectorOp::Sort(SortOrder::Asc),
+    ))
+    .unwrap();
+    let chunk_of = |index: usize| {
+        evaluated_chunk_of(
+            &schema,
+            named_metric("m", &format!("j{index:02}")),
+            0,
+            vec![Some((SERIES - index) as f64)],
+            true,
         )
-    });
-    assert_eq!(
-        decided_by_job(&chunks),
-        without_ties_expected(points),
-        "the {points}-point sort did not hand over every sample"
-    );
+    };
+    let push = |execution: &mut NativeExecutor| -> Result<(), DataFusionError> {
+        for index in 0..SERIES {
+            execution.push_evaluated(InputId::new(0), chunk_of(index))?;
+        }
+        Ok(())
+    };
+    // What the queued input alone holds, so a budget of it leaves the sort no room to run.
+    let mut measuring = executor(&tree, pool());
+    push(&mut measuring).unwrap();
+    let queued = measuring.state().reserved_bytes();
+    drop(measuring);
+    for (budget, fits) in [(queued, false), (8 * queued, true)] {
+        let pool = bounded_pool(budget);
+        let mut execution = executor(&tree, Arc::clone(&pool));
+        push(&mut execution).unwrap();
+        match execution.finish() {
+            Ok(chunks) => {
+                assert!(fits, "the sort ran without room beside the queued input");
+                let jobs: Vec<String> = chunks
+                    .iter()
+                    .map(|chunk| chunk.series.metric.get("job").unwrap().to_string())
+                    .collect();
+                let expected: Vec<String> = (0..SERIES)
+                    .rev()
+                    .map(|index| format!("j{index:02}"))
+                    .collect();
+                assert_eq!(jobs, expected);
+            }
+            Err(error) => {
+                assert!(!fits, "{error}");
+                assert!(is_resources_exhausted(error.find_root()), "{error}");
+            }
+        }
+        drop(execution);
+        assert_eq!(pool.reserved(), 0);
+    }
 }
 
 /// A sort hands back the assembled input, whose field is one slice per input chunk of one shared

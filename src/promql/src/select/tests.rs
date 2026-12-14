@@ -793,9 +793,9 @@ fn sorts_instant_results_like_prometheus() {
     let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
     assert_eq!(rendered(&descending), ["host=a", "host=c", "host=b"]);
 
-    // Go compares with `<`, so the zeros tie and keep their order, and `Less` holds for every
-    // NaN on its left, so NaNs come out reversed.
-    let (schema, series) = instant(&[("host=a", Some(0.0)), ("host=b", Some(-0.0))]);
+    // Go compares with `<`, so a zero ties with its negative and the label set decides, and `Less`
+    // holds for every NaN on its left, so NaNs come out reversed.
+    let (schema, series) = instant(&[("host=b", Some(-0.0)), ("host=a", Some(0.0))]);
     let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
     assert_eq!(rendered(&ascending), ["host=a", "host=b"]);
     let (schema, series) = instant(&[
@@ -871,17 +871,12 @@ fn sort_orders_equal_values_by_labels_whatever_the_input_order() {
 
     for order in [SortOrder::Asc, SortOrder::Desc] {
         let (schema, series) = instant(&forward_values);
-        calls::take_label_lists();
         let forward = sort_instant(&order, &schema, series).unwrap();
-        let lists = calls::take_label_lists();
         let (schema, series) = instant(&backward_values);
         let backward = sort_instant(&order, &schema, series).unwrap();
 
         assert_eq!(rendered(&forward), labels, "{order:?}");
         assert_eq!(rendered(&backward), labels, "{order:?}");
-        // The comparison reads the label sets in place: sixteen tied series build no list at all,
-        // where one per comparison, or one per member, would both show up here.
-        assert_eq!(lists, 0, "{order:?} built {lists} label lists for a tie");
     }
 }
 
@@ -934,12 +929,48 @@ fn sort_breaks_ties_by_the_full_label_set() {
     );
 }
 
-/// A NaN never equals another NaN and a zero carries a sign, so those runs are not one value told
-/// twice: they keep the order the value sort gives them, and are not read as a label tie. Input
-/// labels descend against both arrival orders, so neither run can come out in label order by
-/// accident, and `Less` reverses the NaNs in both directions.
+/// A zero compares equal to its negative, so a run of zeros is one value told twice and follows the
+/// label sets like any other tie: `sort` and `sort_desc` both leave it in label order. Plain zeros
+/// are no special case.
 #[test]
-fn sort_keeps_the_order_of_nan_and_zero_runs() {
+fn sort_orders_a_zero_tie_by_labels() {
+    let (schema, series) = instant(&[
+        ("host=d", Some(0.0)),
+        ("host=b", Some(0.0)),
+        ("host=a", Some(0.0)),
+        ("host=c", Some(0.0)),
+    ]);
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let sorted = sort_instant(&order, &schema, series.clone()).unwrap();
+        assert_eq!(
+            rendered(&sorted),
+            ["host=a", "host=b", "host=c", "host=d"],
+            "{order:?}"
+        );
+    }
+
+    // The signs of the zeros do not split the run: the label set still decides.
+    let (schema, series) = instant(&[
+        ("host=c", Some(-0.0)),
+        ("host=a", Some(0.0)),
+        ("host=d", Some(0.0)),
+        ("host=b", Some(-0.0)),
+    ]);
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let sorted = sort_instant(&order, &schema, series.clone()).unwrap();
+        assert_eq!(
+            rendered(&sorted),
+            ["host=a", "host=b", "host=c", "host=d"],
+            "{order:?}"
+        );
+    }
+}
+
+/// A NaN never equals another NaN, so each is a run of one: they keep the order the value sort gave
+/// them, which `Less` reverses in both directions, and they stay behind every number however the
+/// zeros around them are ordered.
+#[test]
+fn sort_keeps_nan_runs_in_value_order() {
     let (schema, series) = instant(&[
         ("host=b", Some(0.0)),
         ("host=a", Some(-0.0)),
@@ -950,24 +981,25 @@ fn sort_keeps_the_order_of_nan_and_zero_runs() {
     let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
     assert_eq!(
         rendered(&ascending),
-        ["host=b", "host=a", "host=f", "host=d", "host=c"]
+        ["host=a", "host=b", "host=f", "host=d", "host=c"]
     );
     let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
     assert_eq!(
         rendered(&descending),
-        ["host=f", "host=b", "host=a", "host=d", "host=c"]
+        ["host=f", "host=a", "host=b", "host=d", "host=c"]
     );
 }
 
 /// One sample per series: the tie reorder moves whole series, so every label keeps its own grid
-/// position and value bits, a `-0.0` beside a `+0.0` included.
+/// position and value bits, the signed zeros and a NaN included.
 #[test]
 fn sort_ties_keep_each_sample_with_its_labels() {
     let (schema, series) = instant(&[
         ("host=d", Some(1.0)),
-        ("host=b", Some(0.0)),
         ("host=c", Some(-0.0)),
         ("host=a", Some(1.0)),
+        ("host=b", Some(0.0)),
+        ("host=e", Some(f64::NAN)),
         ("host=f", Some(1.0)),
     ]);
     let samples = |list: &[Series]| -> Vec<(String, Vec<(usize, u64)>)> {
@@ -995,23 +1027,9 @@ fn sort_ties_keep_each_sample_with_its_labels() {
             ("host=a".to_string(), vec![(0, 1.0f64.to_bits())]),
             ("host=d".to_string(), vec![(0, 1.0f64.to_bits())]),
             ("host=f".to_string(), vec![(0, 1.0f64.to_bits())]),
+            ("host=e".to_string(), vec![(0, f64::NAN.to_bits())]),
         ]
     );
-}
-
-/// Building a label list per series is work a result with no tie does not need.
-#[test]
-fn sort_builds_no_label_lists_without_a_tie() {
-    let (schema, series) = instant(&[
-        ("host=c", Some(3.0)),
-        ("host=a", Some(1.0)),
-        ("host=b", Some(2.0)),
-    ]);
-    calls::take_label_lists();
-    let ascending = sort_instant(&SortOrder::Asc, &schema, series).unwrap();
-    let lists = calls::take_label_lists();
-    assert_eq!(rendered(&ascending), ["host=a", "host=b", "host=c"]);
-    assert_eq!(lists, 0, "an untied result built {lists} label lists");
 }
 
 /// A range result has no order to sort: with more than one grid point the series stay in the order

@@ -511,10 +511,8 @@ pub fn sort_instant(
 
 /// Orders each run of equal values by the full label set. Prometheus leaves a tie to the storage
 /// order; the label order keeps the result from changing with the order its series arrived in.
-/// A NaN never equals another NaN and a zero carries a sign, so those runs are not one value told
-/// twice and keep the order the value sort gave them. Members whose label sets are equal show the
-/// same labels and, inside a run, the same value at the same point, so exchanging them changes no
-/// sample a result carries, and the sort runs in place inside the run it orders.
+/// A zero equals its own negative, so both signs are one run; a NaN never equals another NaN, so a
+/// run holds one series and keeps the place the value sort gave it.
 fn order_equal_runs(keyed: &mut [(f64, Series)]) {
     let mut start = 0;
     while start < keyed.len() {
@@ -523,7 +521,7 @@ fn order_equal_runs(keyed: &mut [(f64, Series)]) {
         while end < keyed.len() && keyed[end].0 == value {
             end += 1;
         }
-        if end - start > 1 && value != 0.0 && !value.is_nan() {
+        if end - start > 1 {
             keyed[start..end]
                 .sort_unstable_by(|(_, a), (_, b)| compare_labels(&a.metric, &b.metric));
         }
