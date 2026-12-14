@@ -111,7 +111,7 @@ generate() {
 scrape_metrics() {
     curl --noproxy '*' -fsS --max-time 30 http://127.0.0.1:4000/metrics > "$dir/metrics.all" || { rm -f "$dir/metrics.all"; return 1; }
     # grep exits 1 when nothing matched; a failed grep or an output it cannot open fails the scrape.
-    { grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|greptime_mito_(request_wait_time|write_stage_elapsed|handle_request_elapsed)|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
+    { grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|greptime_mito_(request_wait_time|write_stage_elapsed|handle_request_elapsed)(_(bucket|sum|count))?([[:space:]{]|$)|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
         "$dir/metrics.all" || (($? == 1)); } > "$dir/metrics$phase.prom" || { rm -f "$dir/metrics.all" "$dir/metrics$phase.prom"; return 1; }
     rm -f "$dir/metrics.all"
     case "$phase" in "") metrics_scraped=true ;; -restart) restart_scraped=true ;; esac
