@@ -1812,10 +1812,7 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        assert_matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        );
+        assert!(rx.is_empty());
     }
 
     #[tokio::test]
