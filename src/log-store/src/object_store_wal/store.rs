@@ -1037,7 +1037,7 @@ impl LogStore for ObjectStoreLogStore {
         self.send_append(entries).await?.await
     }
 
-    /// In the `durable` mode the ticket completes once the object holding the
+    /// In the `durable` mode the ticket succeeds once the object holding the
     /// entries is durable and indexed. In the `enqueued` mode the batch is
     /// appended first and the ticket is complete.
     async fn submit_batch(&self, entries: Vec<Entry>) -> Result<AppendTicket<Error>> {
@@ -8039,10 +8039,10 @@ mod tests {
 
         releases.remove(&2).unwrap().send(true).unwrap();
 
-        // The retry succeeds in object 3. Its ticket is dropped unpolled, and
-        // the actor still times the acknowledgement when it answers.
+        // The retry succeeds in object 3. The actor times its acknowledgement
+        // when it answers, before the ticket is polled.
         let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
-        drop(submit(&store, region_id, "a3").await);
+        let third = submit(&store, region_id, "a3").await;
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(3, object_seq);
         release.send(true).unwrap();
@@ -8050,7 +8050,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The wait can return from the catalog before the actor answers.
+        inspect_actor(&store, |_| ()).await;
         assert!(METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count() > acknowledged);
+        let third = timeout(WAIT, third).await.unwrap().unwrap();
+        assert_eq!(HashMap::from([(region_id, id(3, 1))]), third.last_entry_ids);
         store.stop().await.unwrap();
     }
 
@@ -8125,18 +8129,40 @@ mod tests {
     #[tokio::test]
     async fn test_store_enqueued_submit_returns_a_completed_ticket() {
         let _serialized = SERIALIZED.lock().await;
-        let store = open(memory_store(), &enqueued(manual())).await;
+        let (store, _io, mut parked) =
+            open_parking_creates(memory_store(), &enqueued(eager())).await;
         let region_id = region(1);
-        let ticket = submit(&store, region_id, "a1").await;
-        let submitted = ticket.now_or_never().unwrap().unwrap();
+        let stalled = METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get();
+        // The sealed batches are full, so the next append is held back and its
+        // submission waits for the admission.
+        for append in spawn_appends(&store, region_id, MAX_SEALED_BATCHES - 1).await {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap();
+        }
+        let held = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let entries = vec![entry(&store, region_id, "held")];
+                let ticket = store.submit_batch(entries).await.expect("submit");
+                ticket.now_or_never()
+            })
+        };
+        wait_until(|| METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get() == stalled + 1).await;
+        assert!(!held.is_finished());
+
+        let releaser = tokio::spawn(async move {
+            while let Some((_, release)) = parked.recv().await {
+                let _ = release.send(true);
+            }
+        });
+        let response = timeout(WAIT, held)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the ticket is complete")
+            .unwrap();
         assert_eq!(
-            HashMap::from([(region_id, id(1, 1))]),
-            submitted.last_entry_ids
-        );
-        let appended = append(&store, region_id, "a2").await.unwrap();
-        assert_eq!(
-            HashMap::from([(region_id, id(1, 2))]),
-            appended.last_entry_ids
+            HashMap::from([(region_id, id(MAX_SEALED_BATCHES as u64, 1))]),
+            response.last_entry_ids
         );
 
         store.begin_stop();
@@ -8147,6 +8173,7 @@ mod tests {
             .unwrap();
         assert_stopped(&error);
         store.stop().await.unwrap();
+        releaser.abort();
     }
 
     #[tokio::test]

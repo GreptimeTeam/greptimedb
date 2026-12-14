@@ -666,7 +666,7 @@ mod tests {
         let ticket = writer.submit_to_wal().await.unwrap();
         assert!(ticket.now_or_never().unwrap().is_err());
 
-        // So does Noop, whose ticket holds what its append returns.
+        // Noop's ticket holds the response of a direct append.
         let wal = Wal::new(Arc::new(NoopLogStore));
         let mut writer = wal.writer();
         writer

@@ -1021,7 +1021,6 @@ mod tests {
         }
     }
 
-    /// Submits the WAL entries of `region_ctxs` and returns the ticket.
     async fn submit_ticket(
         wal: &Wal<MockLogStore>,
         region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>,
@@ -1330,9 +1329,12 @@ mod tests {
         region_ctxs.insert(region_id, ctx);
 
         // Submitting does not wait for the ticket.
-        let mut ticket = submit_ticket(&wal, &mut region_ctxs)
-            .now_or_never()
-            .unwrap();
+        let mut ticket = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            submit_ticket(&wal, &mut region_ctxs),
+        )
+        .await
+        .unwrap();
         // The submitted batch keeps its waiters until the ticket completes.
         assert!((&mut ticket).now_or_never().is_none());
         assert!(rx.try_recv().is_err());

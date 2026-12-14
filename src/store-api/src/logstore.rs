@@ -27,7 +27,7 @@ use futures::Stream;
 
 pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>, E>> + Send + 'a>>;
 
-/// Completes with the outcome of a batch admitted by [`LogStore::submit_batch`].
+/// Completes with the outcome of a batch submitted through [`LogStore::submit_batch`].
 pub type AppendTicket<E> =
     Pin<Box<dyn Future<Output = Result<AppendBatchResponse, E>> + Send + Sync>>;
 
@@ -82,9 +82,11 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// the batch, which may be a refusal. An error returned here means the
     /// batch was refused before a ticket was issued.
     ///
-    /// The batches of one caller are taken in call order. The ticket of a
-    /// batch with entries succeeds only after every earlier ticket of the
-    /// caller has completed, while it may fail before earlier ones complete.
+    /// A caller that awaits each submission before it starts the next has its
+    /// batches taken in that order; it may leave the tickets pending. The
+    /// ticket of a batch with entries succeeds only after every earlier ticket
+    /// of the caller has completed, while it may fail before earlier ones
+    /// complete.
     /// A batch without entries completes at once, even while earlier tickets
     /// are pending, so it is no barrier.
     ///
