@@ -20,9 +20,12 @@ step on the affected path.
 - For object storage, compare in-flight counts by operation with completions.
   Use `opendal_operation_executing` and `opendal_http_executing` where exposed.
   Find the time of the last OpenDAL event for the affected request.
-- For Metasrv, check `status` and `lock_keys` in `information_schema.procedure_info`.
-  Verify conflicting keys against acquisition logs. Follow pending mailbox
-  requests to the datanode. Declared keys alone do not prove ownership.
+- For Metasrv, check `status`, `lock_keys`, and `start_time` in
+  `information_schema.procedure_info`. `lock_keys` lists declared keys.
+  A `start_time` past the Unix epoch means the runner acquired all declared
+  locks. If it is still at the epoch, inspect `ProcedureGuard::key_guards`
+  and the pending lock request in memory to identify any locks already held.
+  Follow pending mailbox requests to the datanode.
 
 ## Step 2. Capture stacks
 
