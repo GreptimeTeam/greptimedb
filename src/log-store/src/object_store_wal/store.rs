@@ -1041,12 +1041,10 @@ impl LogStore for ObjectStoreLogStore {
     /// entries is durable and indexed. In the `enqueued` mode the batch is
     /// appended first and the ticket is complete.
     async fn submit_batch(&self, entries: Vec<Entry>) -> Result<AppendTicket<Error>> {
+        let ticket = self.send_append(entries).await?;
         match self.ack_mode {
-            AckMode::Durable => self.send_append(entries).await,
-            AckMode::Enqueued => {
-                let result = self.append_batch(entries).await;
-                Ok(Box::pin(std::future::ready(result)))
-            }
+            AckMode::Durable => Ok(ticket),
+            AckMode::Enqueued => Ok(Box::pin(std::future::ready(ticket.await))),
         }
     }
 
@@ -7915,22 +7913,16 @@ mod tests {
         .expect("submit a batch")
     }
 
-    /// Submits a batch and seals it as an object of its own, whose create
-    /// `hold_creates` parks as the `parked`th.
-    async fn submit_and_seal(
-        store: &ObjectStoreLogStore,
-        region_id: RegionId,
-        data: &str,
-        parked: usize,
-    ) -> AppendTicket<Error> {
-        let ticket = submit(store, region_id, data).await;
-        store.wait_for_admitted_appends(parked).await.unwrap();
-        assert!(inspect_actor(store, |actor| actor.flush_open_batch()).await);
-        timeout(WAIT, store.wait_for_parked_creates(parked))
-            .await
-            .unwrap()
-            .unwrap();
-        ticket
+    /// Records the order in which tickets wake the task polling them.
+    struct WakeRecorder {
+        index: usize,
+        woken: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl futures::task::ArcWake for WakeRecorder {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.woken.lock().unwrap().push(this.index);
+        }
     }
 
     fn is_pending(ticket: &mut AppendTicket<Error>) -> bool {
@@ -7951,22 +7943,28 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(is_pending(&mut first));
-        assert!(is_pending(&mut second));
-        let empty = store.submit_batch(Vec::new()).await.expect("submit");
-        assert!(
-            empty
-                .now_or_never()
-                .unwrap()
-                .unwrap()
-                .last_entry_ids
-                .is_empty()
-        );
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        for (index, ticket) in [(1, &mut first), (2, &mut second)] {
+            let waker = futures::task::waker(Arc::new(WakeRecorder {
+                index,
+                woken: woken.clone(),
+            }));
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(ticket.as_mut().poll(&mut context).is_pending());
+        }
+        let empty = store
+            .submit_batch(Vec::new())
+            .now_or_never()
+            .unwrap()
+            .expect("submit");
+        let empty = empty.now_or_never().unwrap().unwrap();
+        assert!(empty.last_entry_ids.is_empty());
 
         store.release_creates();
+        wait_until(|| woken.lock().unwrap().len() == 2).await;
+        assert_eq!(vec![1, 2], *woken.lock().unwrap());
+        let first = timeout(WAIT, first).await.unwrap().unwrap();
         let second = timeout(WAIT, second).await.unwrap().unwrap();
-        // The earlier ticket completed no later than the later one.
-        let first = first.now_or_never().unwrap().unwrap();
         assert_eq!(HashMap::from([(region_id, id(1, 1))]), first.last_entry_ids);
         assert_eq!(
             HashMap::from([(region_id, id(1, 2))]),
@@ -8016,14 +8014,14 @@ mod tests {
     #[tokio::test]
     async fn test_store_failed_create_fails_every_submitted_batch() {
         let _serialized = SERIALIZED.lock().await;
-        let store = open(memory_store(), &manual()).await;
+        let (store, _io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
         let region_id = region(1);
-        store.hold_creates();
-        let first = submit_and_seal(&store, region_id, "a1", 1).await;
-        let second = submit_and_seal(&store, region_id, "a2", 2).await;
+        let first = submit(&store, region_id, "a1").await;
+        let second = submit(&store, region_id, "a2").await;
+        let mut releases = parked_operations(&mut parked, 2).await;
 
-        store.fail_creates();
-        store.release_creates();
+        // Object 1 fails while the create of object 2 is still parked.
+        releases.remove(&1).unwrap().send(false).unwrap();
         for ticket in [first, second] {
             let error = timeout(WAIT, ticket).await.unwrap().unwrap_err();
             assert!(
@@ -8032,19 +8030,19 @@ mod tests {
             );
         }
 
-        store.allow_creates();
+        releases.remove(&2).unwrap().send(true).unwrap();
+
         let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
         let third = submit(&store, region_id, "a3").await;
-        store.wait_for_admitted_appends(3).await.unwrap();
-        store.seal_open_batch().await.unwrap();
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(3, object_seq);
+        release.send(true).unwrap();
         // The acknowledgement is timed when the actor answers, before the
         // ticket is polled.
-        assert_eq!(
-            acknowledged + 1,
-            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count()
-        );
+        wait_until(|| METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count() > acknowledged)
+            .await;
         let third = timeout(WAIT, third).await.unwrap().unwrap();
-        assert!(third.last_entry_ids[&region_id] > id(2, 1));
+        assert_eq!(HashMap::from([(region_id, id(3, 1))]), third.last_entry_ids);
         store.stop().await.unwrap();
     }
 
@@ -8129,6 +8127,14 @@ mod tests {
             HashMap::from([(region_id, id(1, 2))]),
             appended.last_entry_ids
         );
+
+        store.begin_stop();
+        let error = store
+            .submit_batch(vec![entry(&store, region_id, "late")])
+            .await
+            .err()
+            .unwrap();
+        assert_stopped(&error);
         store.stop().await.unwrap();
     }
 

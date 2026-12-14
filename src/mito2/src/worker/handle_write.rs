@@ -910,10 +910,8 @@ mod tests {
         }
     }
 
-    /// A log store that fails to build entries for `failing_region`, fails the
-    /// whole batch when `fail_append` is true, refuses to admit it when
-    /// `refuse_submit` is true, and completes its ticket from `pending_ticket`
-    /// when one is set.
+    /// A log store whose entry building, appends, submits and tickets tests
+    /// can make fail.
     #[derive(Debug, Default)]
     struct MockLogStore {
         failing_region: Option<RegionId>,
@@ -1330,7 +1328,10 @@ mod tests {
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
 
-        let mut ticket = submit_ticket(&wal, &mut region_ctxs).await;
+        // Submitting does not wait for the ticket.
+        let mut ticket = submit_ticket(&wal, &mut region_ctxs)
+            .now_or_never()
+            .unwrap();
         // The admitted batch keeps its waiters until the ticket completes.
         assert!((&mut ticket).now_or_never().is_none());
         assert!(rx.try_recv().is_err());

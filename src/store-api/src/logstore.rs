@@ -81,10 +81,11 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// A ticket completes with what [`Self::append_batch`] would return for
     /// the batch. An error returned here means the batch was not admitted.
     ///
-    /// The batches of one caller are admitted in call order. A ticket succeeds
-    /// only after every earlier ticket of the caller has completed, while a
-    /// ticket may fail before earlier ones complete. A batch without entries
-    /// completes at once.
+    /// The batches of one caller are admitted in call order. The ticket of a
+    /// batch with entries succeeds only after every earlier ticket of the
+    /// caller has completed, while it may fail before earlier ones complete.
+    /// A batch without entries completes at once, even while earlier tickets
+    /// are pending, so it is no barrier.
     ///
     /// An implementation that returns a ticket before the append completes
     /// must assign entry ids itself: the caller may submit its next batch
