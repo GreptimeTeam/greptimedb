@@ -13734,6 +13734,116 @@ fn a_tied_sort_runs_inside_its_reserve() {
     }
 }
 
+/// #8696: 21 series of one closed float chunk each, distinct labels and no tie anywhere, at one
+/// grid point and over a range. A value sort reserves the retained input, the assembly and one
+/// `(f64, Series)` per series; charging the stable-sort scratch adds `max(21, 48)` of those on top,
+/// although a run as long as a single value is the whole of it. The label sort over the same input
+/// charges the old figure -- it reorders in place -- so the budget it needs is the older budget.
+/// Neither tree is the pre-fix binary; the label sort is only a path with the older reserve.
+#[test]
+fn sort_without_ties_fits_the_budget_of_its_label_sort() {
+    without_ties_fit_in_the_label_sort_budget(1);
+}
+
+#[test]
+fn sort_without_ties_fits_the_budget_over_a_range() {
+    without_ties_fit_in_the_label_sort_budget(2);
+}
+
+/// The series above: `j00..j20`, one value per grid point, every value distinct from the others at
+/// its point and from its own at the next.
+const WITHOUT_TIES: usize = 21;
+
+fn without_ties_values(index: usize, points: usize) -> Vec<Option<f64>> {
+    (0..points)
+        .map(|point| Some(index as f64 * 2.0 + point as f64 * 0.5 + 1.0))
+        .collect()
+}
+
+/// The samples the 21 series hold, in `j00..j20` order: distinct values ascending with the labels,
+/// so the one-point sort leaves that order and the two-point result never had another.
+fn without_ties_expected(points: usize) -> Vec<(String, Decided)> {
+    (0..WITHOUT_TIES)
+        .map(|index| {
+            (
+                format!("j{index:02}"),
+                without_ties_values(index, points)
+                    .into_iter()
+                    .enumerate()
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// Runs the 21 series as one closed chunk each through `tree` under a pool of `budget` bytes.
+fn run_without_ties(
+    tree: &NativeTree,
+    schema: &SeriesSchema,
+    points: usize,
+    budget: usize,
+) -> Result<Vec<EvaluatedChunk>, DataFusionError> {
+    let mut execution = executor(tree, bounded_pool(budget));
+    for index in 0..WITHOUT_TIES {
+        execution.push_evaluated(
+            InputId::new(0),
+            evaluated_chunk_of(
+                schema,
+                named_metric("m", &format!("j{index:02}")),
+                0,
+                without_ties_values(index, points),
+                true,
+            ),
+        )?;
+    }
+    execution.finish()
+}
+
+/// The smallest budget `tree` completes the 21 series with. A reservation does not depend on the
+/// pool it is taken from, so the boundary is the peak the run reserves.
+fn without_ties_peak(tree: &NativeTree, schema: &SeriesSchema, points: usize) -> usize {
+    let (mut low, mut high) = (0, 1 << 20);
+    assert!(
+        run_without_ties(tree, schema, points, low).is_err(),
+        "{points} points ran in a pool of no bytes"
+    );
+    assert!(
+        run_without_ties(tree, schema, points, high).is_ok(),
+        "{points} points did not run in {high} bytes"
+    );
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if run_without_ties(tree, schema, points, mid).is_ok() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
+fn without_ties_fit_in_the_label_sort_budget(points: usize) {
+    let grid = grid(0, 60_000, points as u64);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let tree = |op| NativeTree::try_new(vector_op(evaluated_input(Arc::clone(&grid)), op)).unwrap();
+    let label_sort = tree(BoundVectorOp::Sort(SortOrder::ByLabel(vec!["job".into()])));
+    let value_sort = tree(BoundVectorOp::Sort(SortOrder::Asc));
+    let budget = without_ties_peak(&label_sort, &schema, points);
+    let needed = without_ties_peak(&value_sort, &schema, points);
+    let chunks = run_without_ties(&value_sort, &schema, points, budget).unwrap_or_else(|error| {
+        panic!(
+            "#8696: a {points}-point sort of 21 series that tie nowhere needs {needed} bytes, {} \
+             more than the {budget} the label sort of the same input needs: {error}",
+            needed.saturating_sub(budget)
+        )
+    });
+    assert_eq!(
+        decided_by_job(&chunks),
+        without_ties_expected(points),
+        "#8696: the {points}-point sort did not hand over every sample"
+    );
+}
+
 /// One single-point evaluated series `name{job}` holding the value every tied series shares.
 fn tied_series(grid: &Arc<EvalGrid>, name: &str, job: &str) -> Series {
     Series {
