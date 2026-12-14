@@ -57,6 +57,7 @@ use crate::error::{
     Result, SqlSnafu, UnimplementedSnafu,
 };
 use crate::log_query::planner::LogQueryPlanner;
+use crate::optimizer::count_wildcard::CountWildcardToTimeIndexRule;
 use crate::optimizer::expr_depth;
 use crate::options::{NativePromqlExtension, ScheduledTimeExtension};
 use crate::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
@@ -640,6 +641,7 @@ impl DfLogicalPlanner {
         let plan = RangePlanRewriter::new(table_provider, query_ctx.clone())
             .rewrite(result)
             .await?;
+        let plan = CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(plan)?;
 
         // Optimize logical plan by extension rules
         let plan = self

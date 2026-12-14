@@ -102,6 +102,101 @@ fn test_narthex_requires_one_value_field() {
 }
 
 #[test]
+fn bulk_part_skips_blocks_rejected_by_primary_key() {
+    use crate::memtable::MemScanMetrics;
+    use crate::memtable::bulk::context::BulkIterContext;
+    use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter};
+
+    let metadata = metadata();
+    let undecodable = new_sparse_primary_key(&["b", "x"], &metadata, 1, 2);
+    let mut keys = Vec::new();
+    let mut times = Vec::new();
+    for (tsid, tags, rows) in [
+        (1, ["a", "x"], 40),
+        (2, ["b", "x"], 100),
+        (3, ["a", "y"], 60),
+    ] {
+        let key = new_sparse_primary_key(&tags, &metadata, 1, tsid);
+        keys.extend(std::iter::repeat_n(key, rows));
+        times.extend(0..rows as i64);
+    }
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let mut part = writer.finish_memory().unwrap();
+    // An unknown value encoding makes the block fail to decode, so reading succeeds only
+    // if the filter skips it before decoding.
+    let artifact = Arc::get_mut(&mut part.0).unwrap();
+    let corrupted = artifact
+        .blocks
+        .iter_mut()
+        .filter(|(_, block)| {
+            let start = block.key.offset as usize;
+            artifact.keys[start..start + block.key.length as usize] == undecodable[..]
+        })
+        .flat_map(|(_, block)| block.columns.iter_mut().filter(|c| c.role == 4))
+        .map(|column| column.payload.encoding = u16::MAX)
+        .count();
+    assert_eq!(1, corrupted);
+
+    let read = |tag_0: Option<&str>| {
+        let predicate = tag_0.map(|v| {
+            table::predicate::Predicate::new(vec![
+                datafusion_expr::col("tag_0").eq(datafusion_expr::lit(v)),
+            ])
+        });
+        let context = Arc::new(
+            BulkIterContext::new(
+                metadata.clone(),
+                None,
+                predicate,
+                false,
+                crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            )
+            .unwrap(),
+        );
+        let metrics = MemScanMetrics::default();
+        let rows = BulkPartBatchIter::with_source(
+            BatchSource::Narthex(part.blocks(batch.schema())),
+            context,
+            None,
+            3,
+            Some(metrics.clone()),
+        )
+        .map(|batch| batch.map(|batch| batch.num_rows()))
+        .sum::<crate::error::Result<usize>>();
+        (rows.ok(), metrics.data().prefilter_rows_filtered)
+    };
+
+    assert_eq!((Some(100), 100), read(Some("a")));
+    assert_eq!((Some(0), 200), read(Some("c")));
+    assert_eq!(None, read(Some("b")).0);
+    assert_eq!(None, read(None).0);
+}
+
+#[test]
+fn bulk_blocks_seek_moves_past_a_filter_error() {
+    let metadata = metadata();
+    let mut keys = vec![new_sparse_primary_key(&["a", "x"], &metadata, 1, 1); 40];
+    keys.extend(vec![
+        new_sparse_primary_key(&["b", "x"], &metadata, 1, 2);
+        100
+    ]);
+    let times = (0..40).chain(0..100).collect::<Vec<i64>>();
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let mut blocks = writer.finish_memory().unwrap().blocks(batch.schema());
+
+    blocks
+        .seek(&mut |_, _| Err(crate::series_index::columnar::invalid("filter error")))
+        .unwrap_err();
+    assert!(blocks.seek(&mut |_, _| Ok(true)).unwrap());
+    assert_eq!(100, blocks.decode().unwrap().num_rows());
+    assert!(!blocks.seek(&mut |_, _| Ok(true)).unwrap());
+}
+
+#[test]
 fn memory_block_keeps_one_large_primary_key() {
     use datatypes::arrow::array::{DictionaryArray, UInt32Array};
     use datatypes::arrow::compute::take_record_batch;
