@@ -1100,8 +1100,12 @@ impl MergeScanExec {
                         .inspect_err(|_| record_merge_scan_schema_error())?;
                         advertised_schema = df_batch.schema_ref().clone();
                     }
-                    let batch =
-                        patch_batch_timezone(arrow_schema.clone(), df_batch.columns().to_vec())?;
+                    let num_rows = df_batch.num_rows();
+                    let batch = patch_batch_timezone(
+                        arrow_schema.clone(),
+                        df_batch.columns().to_vec(),
+                        num_rows,
+                    )?;
                     metric.record_output_batch_rows(batch.num_rows());
                     timer.mark_first_consume();
 
