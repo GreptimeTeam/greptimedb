@@ -312,19 +312,20 @@ impl RangeMeta {
                 .get_parquet_meta_data_from_mem_cache(file.file_id())
                 .await;
             if let Some(parquet_meta) = parquet_meta {
-                // Scans each row group.
-                for row_group_index in 0..file.meta_ref().num_row_groups {
+                // Legacy manifests may omit the row group count. The cached footer is authoritative.
+                let num_row_groups = parquet_meta.num_row_groups();
+                for row_group_index in 0..num_row_groups {
                     let time_range = parquet_row_group_time_range(
                         file.meta_ref(),
                         &parquet_meta,
-                        row_group_index as usize,
+                        row_group_index,
                     );
-                    let num_rows = parquet_meta.row_group(row_group_index as usize).num_rows();
+                    let num_rows = parquet_meta.row_group(row_group_index).num_rows();
                     ranges.push(RangeMeta {
                         time_range: time_range.unwrap_or_else(|| file.time_range()),
                         indices: smallvec![SourceIndex {
                             index: file_index,
-                            num_row_groups: file.meta_ref().num_row_groups,
+                            num_row_groups: num_row_groups as u64,
                         }],
                         row_group_indices: smallvec![RowGroupIndex {
                             index: file_index,
@@ -1221,6 +1222,85 @@ mod tests {
             "merging unknown 0 with known 100 must preserve num_rows_unknown"
         );
         assert!(unknown_legacy.new_partition_range(0).has_unknown_rows());
+    }
+
+    #[tokio::test]
+    async fn test_unordered_scan_legacy_sst_unknown_row_groups() {
+        use std::time::Instant;
+
+        use common_base::readable_size::ReadableSize;
+        use common_recordbatch::util;
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+        use store_api::storage::{RegionId, ScanRequest};
+
+        use crate::config::MitoConfig;
+        use crate::read::scan_region::{Scanner, StreamContext};
+        use crate::read::unordered_scan::UnorderedScan;
+        use crate::test_util::{self, CreateRequestBuilder, TestEnv, new_noop_file_purger};
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                sst_meta_cache_size: ReadableSize::mb(16),
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(100, 1);
+        let create = CreateRequestBuilder::new()
+            .insert_option("append_mode", "true")
+            .insert_option("max_row_group_row_count", "2048")
+            .build();
+        let rows = api::v1::Rows {
+            schema: test_util::rows_schema(&create),
+            rows: test_util::build_rows(0, 2_049),
+        };
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        test_util::put_rows(&engine, region_id, rows).await;
+        test_util::flush_region(&engine, region_id, Some(2_048)).await;
+
+        let Scanner::Unordered(scan) = engine
+            .scanner(region_id, ScanRequest::default())
+            .await
+            .unwrap()
+        else {
+            panic!("expected an unordered scan");
+        };
+        let input = scan.input();
+        assert_eq!(input.files.len(), 1);
+        // Keep the real SST and its cache key, changing only the legacy manifest field.
+        let mut meta = input.files[0].meta_ref().clone();
+        meta.num_row_groups = 0;
+        let file = FileHandle::new(meta, new_noop_file_purger());
+        input
+            .cache_strategy
+            .remove_parquet_meta_data(file.file_id())
+            .await;
+
+        for warm in [false, true] {
+            let input = input.with_sources(vec![file.clone()], vec![]).unwrap();
+            let ranges = RangeMeta::unordered_scan_ranges(&input).await;
+            if warm {
+                assert_eq!(ranges.len(), 2);
+                for (i, range) in ranges.iter().enumerate() {
+                    assert_eq!(range.indices[0].num_row_groups, 2);
+                    assert_eq!(range.row_group_indices[0].row_group_index, i as i64);
+                }
+            } else {
+                assert_eq!(ranges.len(), 1);
+                assert_eq!(
+                    ranges[0].row_group_indices[0].row_group_index,
+                    ALL_ROW_GROUPS
+                );
+            }
+            let ctx = StreamContext::with_ranges(input, ranges, Instant::now());
+            let stream = UnorderedScan::new(ctx).build_stream().await.unwrap();
+            let batches = util::collect(stream).await.unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2_049);
+        }
     }
 
     #[tokio::test]
