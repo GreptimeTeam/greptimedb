@@ -14,8 +14,9 @@
 
 //! Lazy, selective sample reads with independent traversal and pinned lifetimes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::Range;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashSet, btree_set};
+use std::ops::{Bound, Range};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -31,6 +32,7 @@ use datatypes::arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
 use object_store::ObjectStore;
 use snafu::ResultExt;
 use store_api::storage::consts;
@@ -38,8 +40,9 @@ use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
+    SampleDiscoveryCache,
 };
-use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
+use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::format::{
     FloatPutBlock, MergeSamples, PutSequence, SampleKeySelection, SampleTimeView, SampleTimestamps,
@@ -400,6 +403,19 @@ impl SamplesReader {
     }
 }
 impl SamplesFormatReader for SamplesReader {
+    fn sample_discovery_cache<'a>(
+        &self,
+        table_id: Option<u32>,
+        predicates: &mut dyn Iterator<Item = Option<(u32, &'a str)>>,
+    ) -> Option<SampleDiscoveryCache> {
+        self.cache.as_ref()?.sample_discovery(
+            self.handle.file_id(),
+            self.manifest.file_id,
+            table_id,
+            predicates,
+        )
+    }
+
     fn supports_page_batches(&self) -> bool {
         self.manifest.schema.layout == SamplesLayout::ArrowIpc
     }
@@ -447,10 +463,7 @@ impl SamplesFormatReader for SamplesReader {
         Ok(Box::pin(stream.and_then(|item| async move {
             match item {
                 MergeSamples::Key(key) => Ok(key),
-                MergeSamples::Batch(batch) => batch
-                    .into_key()
-                    .ok_or_else(|| invalid("expected a series discovery key")),
-                MergeSamples::FloatPut { .. } => Err(invalid("expected a series discovery key")),
+                _ => Err(invalid("expected a series discovery key")),
             }
         })))
     }
@@ -539,7 +552,7 @@ impl SamplesReader {
                     } else {
                         let tail_groups = tail_groups.clone();
                         metadata_cache::load(
-                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object),
+                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object.clone()),
                             |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
@@ -595,8 +608,9 @@ impl SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
-                            yield MergeSamples::Batch(batch);
+                        let directory_cache = cache.as_ref().map(|cache| (cache, &object));
+                        for item in decoder.read_group::<KEYS_ONLY>(&reader, group, directory_cache, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                            yield item;
                         }
                     }
                 }
@@ -605,34 +619,27 @@ impl SamplesReader {
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             if empty { return; }
-            let ids = request.keys.as_deref().map(SampleKeySelection::ids);
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
+            let allow_float_put = allow_float_put && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond);
+            let ids = request.keys.as_deref().map(SampleKeySelection::ids);
             let samples = samples_meta(&handle)?;
             // The stream reuses its output and read buffers. Only the synchronous decoder
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
-            // Only the consumer identity is hoisted: a reservation still belongs to one block's
-            // batch, so it is registered per block and released with that batch.
-            let buffers_consumer = request.memory_pool.as_ref()
-                .map(|_| MemoryConsumer::new("ColumnarSamplesBuffers"));
+            // Each yielded block owns its charge under the stream's shared registration.
+            let buffers_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesBuffers").register(pool));
             // Traversal state: the last block this stream visited, whatever it selected, and
             // whether it is the block immediately before the next one in the artifact.
             let mut previous: Option<BlockOrder> = None;
             let mut adjacent = true;
-            // Content state: the last block whose exact key this stream loaded. Selection can
-            // skip a block inside a page, a whole page, or a whole part, so this state is not
-            // advanced by a block whose key was pruned: the two loaded keys on either side of a
-            // gap are still compared with each other.
-            let mut loaded_key: Option<BlockOrder> = None;
-            // The last loaded key of the previous group, with the pool bytes it is charged. A
-            // reference is a location inside one part, so the exact bytes are what decides
-            // whether a series continues into another; this copy outlives every per-part
-            // reservation, so it has a consumer of its own.
-            let boundary_reservation = request.memory_pool.as_ref()
-                .map(|pool| MemoryConsumer::new("ColumnarSamplesBoundaryKey").register(pool));
-            let mut spanning_key: Option<Arc<ExactSeriesKey>> = None;
-            let mut spanning_bytes = 0usize;
+            let mut selected_indices = [0; metadata::MAX_LEAF_BLOCKS];
+            // Key references are ordered within a group. Only the last loaded key can recur;
+            // keep it across pruned blocks and group boundaries to check exact-key ordering.
+            let mut loaded: Option<(BlockOrder, SelectedKey)> = None;
+            let key_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesCurrentKey").register(pool));
             let mut group_id = 0u64;
             for part in &manifest.files {
                 let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
@@ -676,15 +683,13 @@ impl SamplesReader {
                     let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
                     let mut children = children.into_iter(); let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
-                    // Exact keys live in the group's key area, outside every metadata page. Every
-                    // block of one series references the same copy, so one load serves them all.
-                    let keys_reservation = request.memory_pool.as_ref()
-                        .map(|pool| MemoryConsumer::new("ColumnarSamplesKeys").register(pool));
-                    // `KeyRef` is the cache key; its fields are readable, so the map needs no
-                    // ordering or hashing of the reference type itself.
-                    let mut group_keys = HashMap::<(u64, u32), Arc<ExactSeriesKey>>::new();
+                    let frame_reservation = request.memory_pool.as_ref()
+                        .map(|pool| MemoryConsumer::new("ColumnarSamplesKeyFrames").register(pool));
                     let mut frames = GroupKeyReader {
-                        selection: request.keys.as_deref().map(SampleKeySelection::keys),
+                        selection: GroupKeySelection::new(
+                            request.keys.as_deref().map(SampleKeySelection::keys),
+                            group.blocks > 1,
+                        ),
                         ..Default::default()
                     };
                     loop {
@@ -697,120 +702,122 @@ impl SamplesReader {
                             page
                         };
                         let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
-                        let table_span = request.table_id.filter(|_| ids.is_none())
-                            .map(|table_id| leaf_table_span(blocks, table_id));
-                        let mut prefetched = PrefetchedBlocks::default();
-                        for (block_index, block) in blocks.iter().enumerate() {
-                            row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
-                            block_count += 1;
-                            let order = block.order(group_id);
-                            if let Some(prior) = &previous {
-                                if prior.group() == order.group() {
-                                    // References name one group’s key area: only a block of the same
-                                    // group may be compared with the previous block's reference.
-                                    prior.precedes(&order, adjacent)?;
-                                } else {
-                                    // Across a group boundary the references name unrelated key areas,
-                                    // so only the ordered identifier applies here. Whether the same
-                                    // series continues is decided on the exact keys below.
-                                    require(prior.id() <= order.id(), "unordered sample series keys")?;
-                                }
-                            } else if complete { require(block.ordinal == 0, "initial sample ordinal is not zero")?; }
-                            for column in &block.columns {
-                                column.payload.validate(payload_position, group.payload_end, false)?;
-                                payload_position = column.payload.end()?;
+                        payload_position = leaf_payload_end(blocks, payload_position)?;
+                        // Page::decode checked adjacent descriptors within the leaf.
+                        let first = blocks.first().ok_or_else(|| invalid("empty sample leaf"))?;
+                        let first_order = first.order(group_id);
+                        if let Some(prior) = &previous {
+                            if prior.group() == group_id {
+                                prior.precedes(&first_order, adjacent)?;
+                            } else {
+                                // Key references belong to their own groups. Compare exact
+                                // key bytes below when the request loads them.
+                                require(prior.id() <= first_order.id(), "unordered sample series keys")?;
                             }
-                            // Ownership is exact, so it needs the block's key rather than its
-                            // coarse identifier. Pruned blocks never load one, and every key this
-                            // page selects was already fetched in one merged read.
-                            let key_id = (block.key.offset, block.key.length);
-                            let same_reference = KEYS_ONLY
-                                && loaded_key.as_ref().is_some_and(|prior| {
-                                    prior.group() == group_id && prior.key() == block.key
+                        } else if complete {
+                            require(first.ordinal == 0, "initial sample ordinal is not zero")?;
+                        }
+                        if complete {
+                            block_count += blocks.len() as u64;
+                            row_count = blocks.iter().try_fold(row_count, |rows, block| {
+                                rows.checked_add(u64::from(block.rows))
+                                    .ok_or_else(|| invalid("samples row count overflow"))
+                            })?;
+                        }
+                        let selected = select_leaf_blocks(blocks, &request, ids, &mut selected_indices);
+                        let mut prefetched = PrefetchedBlocks::default();
+                        for (selected_index, &block_index) in selected.iter().enumerate() {
+                            let block_index = usize::from(block_index);
+                            let block = &blocks[block_index];
+                            let order = if block_index == 0 { first_order } else { block.order(group_id) };
+                            let (owner, same_reference) = {
+                                let prior = loaded.as_ref();
+                                let same_reference = prior.is_some_and(|(prior, _)| {
+                                    prior.group() == order.group() && prior.key() == block.key
                                 });
-                            let mut owner = false;
-                            let selected = match &table_span {
-                                Some(span) => span.contains(&block_index)
-                                    && overlaps_time(block.min, block.max, &request),
-                                None => matches(block.bounds(), &request, ids),
-                            };
-                            if selected {
-                                if let std::collections::hash_map::Entry::Vacant(slot) =
-                                    group_keys.entry(key_id)
-                                {
-                                    let carried = spanning_key.as_ref().filter(|key|
-                                        loaded_key.as_ref().is_some_and(|last| last.group() != group_id)
-                                        && key.id() == block.id && key.bytes().len() == block.key.length as usize);
-                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), &mut metrics).await?;
-                                    slot.insert(key);
-                                }
-                                let key = group_keys
-                                    .get(&key_id)
+                                let new_key = if same_reference {
+                                    None
+                                } else {
+                                    let carried = prior
+                                        .filter(|(prior, key)| {
+                                            prior.group() != order.group()
+                                                && key.exact.id() == block.id
+                                                && key.exact.bytes().len() == block.key.length as usize
+                                        })
+                                        .map(|(_, key)| &key.exact);
+                                    match frames.key_from_current_frame(
+                                        group.payload_end, block.key, carried, key_reservation.as_ref(),
+                                    )? {
+                                        CachedKey::Hit(key) => key,
+                                        CachedKey::Miss => frames.key(
+                                            &keys, group, block, carried,
+                                            frame_reservation.as_ref(), key_reservation.as_ref(), &mut metrics,
+                                        ).await?,
+                                    }
+                                };
+                                let key = new_key.as_ref()
+                                    .or_else(|| prior.map(|(_, key)| key))
                                     .ok_or_else(|| invalid("missing sample key"))?;
-                                // A key that parses but claims another identifier is a malformed
-                                // reference: ownership would silently point at the wrong series.
                                 require(
-                                    key.id() == block.id,
+                                    key.exact.id() == block.id,
                                     "sample block series key disagrees with its identifier",
                                 )?;
-                                // Only the keys this stream loaded can be checked here: a reference
-                                // is a location, and selection prunes blocks without reading theirs,
-                                // so unvisited ranges are validated structurally only. The check is
-                                // chained across such gaps - it compares the last *loaded* key, not
-                                // the last visited block - so skipping a block cannot hide the keys
-                                // on either side of it. Loaded keys must be nondecreasing, and a
-                                // repeated key must continue its series instead of restarting it.
-                                // That is also the only way a series that spans a group boundary is
-                                // recognised: its two references name unrelated key areas.
-                                if let Some(prior) = &loaded_key {
-                                    let prior_key = if prior.group() == order.group() {
-                                        let reference = prior.key();
-                                        group_keys.get(&(reference.offset, reference.length))
-                                    } else {
-                                        spanning_key.as_ref()
+                                // A repeated reference within this leaf already passed the
+                                // time and ordinal checks when the metadata page was decoded.
+                                if let Some((prior, prior_key)) = prior
+                                    && !(same_reference && selected_index != 0)
+                                {
+                                    let consecutive = match block_index.checked_sub(1) {
+                                        Some(index) => blocks[index].order(group_id) == *prior,
+                                        None => adjacent && previous.as_ref() == Some(prior),
                                     };
-                                    if let Some(prior_key) = prior_key {
-                                        // The exact-next-block rules only hold when nothing was
-                                        // traversed in between; a gap still requires the order and
-                                        // the ordinal to keep increasing.
-                                        let consecutive =
-                                            adjacent && previous.as_ref() == Some(prior);
-                                        require(key >= prior_key, "unordered sample exact series keys")?;
-                                        if key == prior_key {
-                                            prior.continues(&order, consecutive)?;
-                                        } else if consecutive {
-                                            // A new series starts at ordinal zero, which the
-                                            // structural check above only covers inside one group.
+                                    let order_by_key = if same_reference {
+                                        Ordering::Equal
+                                    } else {
+                                        key.exact.cmp(&prior_key.exact)
+                                    };
+                                    match order_by_key {
+                                        Ordering::Less => Err(invalid("unordered sample exact series keys"))?,
+                                        Ordering::Equal => prior.continues(&order, consecutive)?,
+                                        Ordering::Greater if consecutive => {
                                             require(block.ordinal == 0, "first sample block has nonzero ordinal")?;
                                         }
+                                        Ordering::Greater => {}
                                     }
                                 }
-                                loaded_key = Some(order);
-                                owner = owns(key.bytes(), &request);
+                                let owner = key.selected;
+                                if let Some(key) = new_key {
+                                    if let Some((_, prior)) = loaded.replace((order, key))
+                                        && let Some(reservation) = &key_reservation
+                                    {
+                                        reservation.shrink(retained_key_bytes(prior.exact.bytes().len() as u32));
+                                    }
+                                } else if let Some((previous, _)) = loaded.as_mut() {
+                                    *previous = order;
+                                }
+                                (owner, same_reference)
+                            };
+                            if !owner {
+                                continue;
                             }
                             if KEYS_ONLY {
-                                // Keep the same descriptor validation without reading row payloads.
-                                previous = Some(order);
-                                adjacent = true;
-                                if owner && !same_reference {
-                                    let key = group_keys
-                                        .get(&key_id)
+                                // The loaded key remains charged until this stream moves to
+                                // another reference. No sample payload or empty Arrow batch is needed.
+                                if !same_reference {
+                                    let (_, key) = loaded.as_ref()
                                         .ok_or_else(|| invalid("missing sample key"))?;
-                                    yield MergeSamples::Key(key.as_ref().clone());
+                                    yield MergeSamples::Key(key.exact.clone());
                                 }
                                 continue;
                             }
-                            let batch = if owner {
-                                if block_index >= prefetched.end {
-                                    // Release the previous window before reserving the next one.
-                                    drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), &mut metrics).await?;
-                                }
-                                *metrics.counts.entry("blocks").or_default() += 1;
-                                *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
-                                let prepared = prefetched.plan(block_index);
-                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
-                            } else { None };
+                            if block_index >= prefetched.end {
+                                // Release the previous window before reserving the next one.
+                                drop(std::mem::take(&mut prefetched));
+                                prefetched = prefetch_blocks(&payload, blocks, &selected[selected_index..], &payload_projection, &request, &mut metrics).await?;
+                            }
+                            metrics.dense_blocks.blocks += 1;
+                            metrics.dense_blocks.decoded_rows += u64::from(block.rows);
+                            let batch = read_block(&payload, block, prefetched.plan(block_index), &manifest, &request, allow_float_put, buffers_reservation.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?;
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
                             // reservation is then the only charge alive with the batch.
@@ -818,37 +825,22 @@ impl SamplesReader {
                             if let Some((batch, _reservation)) = batch {
                                 // `read_block` reserves the key bytes the batch can retain
                                 // after the group or selection is released.
-                                let key = group_keys
-                                    .get(&key_id)
-                                    .ok_or_else(|| invalid("missing sample key"))?
-                                    .as_ref().clone();
-                                *metrics.counts.entry("batches").or_default() += 1;
+                                let (_, key) = loaded.as_ref()
+                                    .ok_or_else(|| invalid("missing sample key"))?;
+                                let key = key.exact.clone();
+                                metrics.dense_blocks.batches += 1;
                                 let (rows, output) = match batch {
                                     DecodedBlock::Arrow(batch) => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Series { batch, key })),
                                     DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { key, block }),
                                 };
-                                *metrics.counts.entry("output_rows").or_default() += rows as u64;
+                                metrics.dense_blocks.output_rows += rows as u64;
                                 yield output;
                             }
-                            previous = Some(order); adjacent = true;
                         }
-                    }
-                    // The next group's references name its own key area, so the last loaded block's
-                    // exact key is the only thing that can prove a series continues there. It is
-                    // kept, with its own pool charge, only while another group remains to be read. A
-                    // group that loaded nothing leaves the carried key alone: it is still the last
-                    // key this stream read.
-                    if let Some(loaded) = loaded_key.filter(|loaded| loaded.group() == group_id) {
-                        let reference = loaded.key();
-                        let more_groups = index + 1 < groups.len() || part.part_id as usize + 1 < manifest.files.len();
-                        let retain = group_keys.get(&(reference.offset, reference.length)).filter(|_| more_groups);
-                        retain_boundary_key(
-                            boundary_reservation.as_ref(),
-                            &mut spanning_bytes,
-                            &mut spanning_key,
-                            retain,
-                            keys_reservation.as_ref(),
-                        )?;
+                        // Boundary checks use the last physical descriptor, even if the
+                        // request selected no rows in this leaf.
+                        previous = blocks.last().map(|block| block.order(group_id));
+                        adjacent = true;
                     }
                     if complete { require(row_count == group.rows && block_count == group.blocks, "sample group totals mismatch")?; }
                 }
@@ -857,59 +849,33 @@ impl SamplesReader {
         }))
     }
 }
-/// Every block records the exact series key that owns its rows. A coarse identifier
-/// match is not ownership: a colliding partner shares the identifier.
-fn owns(key: &[u8], request: &SamplesReadRequest) -> bool {
-    request
-        .keys
-        .as_ref()
-        .is_none_or(|keys| keys.keys().contains(key))
+/// Leaf decoding validates every payload and its order within that page. Only the boundary
+/// against the previous visited page is unknown when reading a decoded leaf.
+fn leaf_payload_end(blocks: &[Block], previous_end: u64) -> Result<u64> {
+    let first = blocks
+        .first()
+        .and_then(|block| block.columns.first())
+        .ok_or_else(|| invalid("missing initial sample payload"))?;
+    require(
+        first.payload.offset >= previous_end,
+        "sample payload outside area",
+    )?;
+    let last = blocks
+        .last()
+        .and_then(|block| block.columns.last())
+        .ok_or_else(|| invalid("missing final sample payload"))?;
+    last.payload.end()
 }
 
-/// Retained bytes per cached key beyond the key bytes themselves: the boxed key and the
-/// allocator's rounding of the key's own allocation. The map entry is not charged, matching the
-/// per-block identity allowance, so a page of short keys still fits a small scan pool.
-const KEY_ENTRY_BYTES: usize = std::mem::size_of::<ExactSeriesKey>() + BUFFER_ALIGNMENT;
+/// The decoded identity and its membership in the request's exact selection.
+pub(super) struct SelectedKey {
+    exact: ExactSeriesKey,
+    selected: bool,
+}
 
-/// Retained bytes of one cached key: its bytes, the boxed key, and the allocator's rounding.
+/// Account for the exact identity, key bytes, and allocator rounding.
 fn retained_key_bytes(length: u32) -> usize {
-    length as usize + KEY_ENTRY_BYTES
-}
-
-/// Replaces the exact key that carries one series across a group boundary.
-///
-/// Unlike the keys of a group's blocks, this copy outlives every per-group reservation, so it has a
-/// consumer of its own: a replacement is charged before it is made, and the previous charge goes
-/// back as soon as it is replaced or no longer needed.
-fn retain_boundary_key(
-    reservation: Option<&MemoryReservation>,
-    charged: &mut usize,
-    slot: &mut Option<Arc<ExactSeriesKey>>,
-    key: Option<&Arc<ExactSeriesKey>>,
-    group_pool: Option<&MemoryReservation>,
-) -> Result<()> {
-    if let Some(key) = key
-        && slot
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(key, current))
-    {
-        return Ok(());
-    }
-    *slot = None;
-    if let Some(reservation) = reservation {
-        let _ = reservation.try_shrink(*charged);
-    }
-    *charged = 0;
-    if let Some(key) = key {
-        let bytes = retained_key_bytes(key.bytes().len() as u32);
-        if let Some(pool) = group_pool {
-            pool.shrink(bytes);
-        }
-        reserve_scan(reservation, bytes)?;
-        *slot = Some(key.clone());
-        *charged = bytes;
-    }
-    Ok(())
+    length as usize + std::mem::size_of::<SelectedKey>() + BUFFER_ALIGNMENT
 }
 
 pub(crate) fn reserve_scan(reservation: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
@@ -923,12 +889,115 @@ pub(crate) fn reserve_scan(reservation: Option<&MemoryReservation>, bytes: usize
 
 #[derive(Default)]
 struct GroupKeyReader<'a> {
-    selection: Option<&'a BTreeSet<ExactSeriesKey>>,
+    selection: GroupKeySelection<'a>,
     offsets: Vec<u64>,
     cached: Option<(usize, bytes::Bytes)>,
 }
 
+#[derive(Default)]
+struct GroupKeySelection<'a> {
+    keys: Option<&'a BTreeSet<ExactSeriesKey>>,
+    ordered: bool,
+    remaining: Option<btree_set::Range<'a, ExactSeriesKey>>,
+    validator: SparsePrimaryKeyValidator,
+}
+
+impl<'a> GroupKeySelection<'a> {
+    fn new(keys: Option<&'a BTreeSet<ExactSeriesKey>>, multiple_blocks: bool) -> Self {
+        Self {
+            keys,
+            ordered: multiple_blocks && keys.is_some_and(|keys| keys.len() > 1),
+            ..Default::default()
+        }
+    }
+
+    fn find(&mut self, bytes: &[u8]) -> Option<&'a ExactSeriesKey> {
+        let keys = self.keys?;
+        if self.ordered {
+            if let Some(remaining) = self.remaining.as_mut() {
+                if let Some(key) = remaining.next()
+                    && key.bytes() == bytes
+                {
+                    return Some(key);
+                }
+                // A gap can skip any number of selected keys. Bound the cost of
+                // seeking by using indexed lookups for the rest of the group.
+                self.ordered = false;
+                self.remaining = None;
+            } else {
+                let mut remaining =
+                    keys.range::<[u8], _>((Bound::Included(bytes), Bound::Unbounded));
+                let matched = remaining.next().filter(|key| key.bytes() == bytes);
+                self.ordered = matched.is_some();
+                self.remaining = matched.map(|_| remaining);
+                return matched;
+            }
+        }
+        keys.get(bytes)
+    }
+
+    fn reuse_or_decode_key(&mut self, bytes: &[u8]) -> Result<SelectedKey> {
+        // A coarse match may be a TSID collision. Only a match on every stored key byte
+        // establishes ownership when the request selected exact keys.
+        if let Some(key) = self.find(bytes) {
+            return Ok(SelectedKey {
+                exact: key.clone(),
+                selected: true,
+            });
+        }
+        self.validator.validate(bytes).context(DecodeSnafu)?;
+        let exact = ExactSeriesKey::from_prevalidated_sparse_key(bytes)
+            .ok_or_else(|| invalid("truncated sample key prefix"))?;
+        Ok(SelectedKey {
+            exact,
+            selected: self.keys.is_none(),
+        })
+    }
+}
+
+enum CachedKey {
+    Hit(Option<SelectedKey>),
+    Miss,
+}
+
 impl GroupKeyReader<'_> {
+    /// Uses the stream's current decoded key frame without polling the frame loader.
+    fn key_from_current_frame(
+        &mut self,
+        key_start: u64,
+        key: metadata::KeyRef,
+        carried: Option<&ExactSeriesKey>,
+        key_pool: Option<&MemoryReservation>,
+    ) -> Result<CachedKey> {
+        use super::key_pages::PAGE_BYTES;
+
+        let Some((index, page)) = self.cached.as_ref() else {
+            return Ok(CachedKey::Miss);
+        };
+        // Pages enter the cache only after their logical length is validated.
+        // References outside this frame go through the general loader.
+        let Some(position) = key.offset.checked_sub(key_start) else {
+            return Ok(CachedKey::Miss);
+        };
+        if key.length == 0 || position / PAGE_BYTES as u64 != *index as u64 {
+            return Ok(CachedKey::Miss);
+        }
+        let start = (position % PAGE_BYTES as u64) as usize;
+        let Some(bytes) = start
+            .checked_add(key.length as usize)
+            .and_then(|end| page.get(start..end))
+        else {
+            return Ok(CachedKey::Miss);
+        };
+        if carried.is_some_and(|prior| prior.bytes() == bytes) {
+            return Ok(CachedKey::Hit(None));
+        }
+        reserve_scan(key_pool, retained_key_bytes(key.length))?;
+        Ok(CachedKey::Hit(Some(
+            self.selection.reuse_or_decode_key(bytes)?,
+        )))
+    }
+
     async fn load_directory(
         &mut self,
         reader: &PartArea,
@@ -957,15 +1026,18 @@ impl GroupKeyReader<'_> {
         Ok(())
     }
 
+    /// Loads a new exact key, or returns no replacement if the key matches the carried one.
+    #[allow(clippy::too_many_arguments)]
     async fn key(
         &mut self,
         reader: &PartArea,
         group: &metadata::Group,
         block: &Block,
-        carried: Option<&Arc<ExactSeriesKey>>,
-        pool: Option<&MemoryReservation>,
+        carried: Option<&ExactSeriesKey>,
+        frame_pool: Option<&MemoryReservation>,
+        key_pool: Option<&MemoryReservation>,
         metrics: &mut ColumnarReadMetrics,
-    ) -> Result<Arc<ExactSeriesKey>> {
+    ) -> Result<Option<SelectedKey>> {
         use super::key_pages::PAGE_BYTES;
         block.key.validate(group.keys())?;
         let mut position = block.key.offset - group.payload_end;
@@ -974,10 +1046,11 @@ impl GroupKeyReader<'_> {
         let assembly_bytes = if spans_frames { length } else { 0 };
         let charge = retained_key_bytes(block.key.length) + assembly_bytes;
         if carried.is_none() {
-            reserve_scan(pool, charge)?;
+            reserve_scan(key_pool, charge)?;
         }
         if self.offsets.is_empty() {
-            self.load_directory(reader, group, pool, metrics).await?;
+            self.load_directory(reader, group, frame_pool, metrics)
+                .await?;
         }
         let mut assembled = Vec::new();
         let mut matching = carried;
@@ -987,7 +1060,7 @@ impl GroupKeyReader<'_> {
             let within = (position % PAGE_BYTES as u64) as usize;
             if self.cached.as_ref().is_none_or(|(i, _)| *i != index) {
                 if let Some((_, old)) = self.cached.take()
-                    && let Some(pool) = pool
+                    && let Some(pool) = frame_pool
                 {
                     pool.shrink(old.len());
                 }
@@ -996,24 +1069,24 @@ impl GroupKeyReader<'_> {
                     (group.logical_key_end - group.payload_end - index as u64 * PAGE_BYTES as u64)
                         .min(PAGE_BYTES as u64) as usize;
                 let stored = (range.end - range.start) as usize;
-                reserve_scan(pool, decoded)?;
+                reserve_scan(frame_pool, decoded)?;
                 let page = if stored == decoded {
-                    fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
+                    fetch_ranges(reader, std::slice::from_ref(&range), frame_pool, metrics)
                         .await?
                         .pop()
                         .ok_or_else(|| invalid("missing sample key frame"))?
                 } else {
                     let load = async {
-                        reserve_scan(pool, stored)?;
+                        reserve_scan(frame_pool, stored)?;
                         let bytes =
-                            fetch_ranges(reader, std::slice::from_ref(&range), pool, metrics)
+                            fetch_ranges(reader, std::slice::from_ref(&range), frame_pool, metrics)
                                 .await?
                                 .pop()
                                 .ok_or_else(|| invalid("missing sample key frame"))?;
                         let raw = zstd::bulk::decompress(&bytes, decoded)
                             .map_err(|e| invalid(format!("sample key decompression: {e}")))?;
                         require(raw.len() == decoded, "invalid decoded key frame length")?;
-                        if let Some(pool) = pool {
+                        if let Some(pool) = frame_pool {
                             pool.shrink(stored);
                         }
                         Ok(raw.into())
@@ -1033,14 +1106,14 @@ impl GroupKeyReader<'_> {
             if let Some(prior) = matching
                 && prior.bytes()[consumed..consumed + take] != *slice
             {
-                reserve_scan(pool, charge)?;
+                reserve_scan(key_pool, charge)?;
                 assembled.reserve_exact(assembly_bytes);
                 assembled.extend_from_slice(&prior.bytes()[..consumed]);
                 matching = None;
             }
             if matching.is_none() {
                 if !spans_frames {
-                    return self.reuse_or_decode_key(slice).map(Arc::new);
+                    return self.selection.reuse_or_decode_key(slice).map(Some);
                 }
                 if consumed == 0 {
                     assembled.reserve_exact(assembly_bytes);
@@ -1050,40 +1123,22 @@ impl GroupKeyReader<'_> {
             consumed += take;
             position += take as u64;
         }
-        if let Some(prior) = matching {
-            return Ok(Arc::clone(prior));
+        if matching.is_some() {
+            return Ok(None);
         }
-        let key = self.reuse_or_decode_key(&assembled)?;
-        if let Some(pool) = pool {
+        let key = self.selection.reuse_or_decode_key(&assembled)?;
+        if let Some(pool) = key_pool {
             pool.shrink(length);
         }
-        Ok(Arc::new(key))
-    }
-
-    fn reuse_or_decode_key(&self, bytes: &[u8]) -> Result<ExactSeriesKey> {
-        // The complete stored key determines whether it shares discovery's identity.
-        if let Some(key) = self.selection.and_then(|keys| keys.get(bytes)) {
-            return Ok(key.clone());
-        }
-        ExactSeriesKey::from_prevalidated_sparse_key(bytes)
-            .ok_or_else(|| invalid("truncated sample key prefix"))
+        Ok(Some(key))
     }
 }
 
-/// Leaf decoding validates ordering by table and series ID.
-fn leaf_table_span(blocks: &[Block], table_id: u32) -> std::ops::Range<usize> {
-    let start = blocks.partition_point(|block| block.id.table_id < table_id);
-    let end = start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
-    start..end
-}
-
-fn overlaps_time(min: i64, max: i64, request: &SamplesReadRequest) -> bool {
-    !request.start.is_some_and(|start| max < start) && !request.end.is_some_and(|end| min >= end)
-}
-
-/// Bounds-only pruning. Selection itself is exact and decided by [`owns`].
+/// Bounds-only pruning. The loaded key decides exact selection.
 fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSeriesId]>) -> bool {
-    if !overlaps_time(bounds.min, bounds.max, request) {
+    if request.start.is_some_and(|start| bounds.max < start)
+        || request.end.is_some_and(|end| bounds.min >= end)
+    {
         return false;
     }
     let mut first = bounds.first;
@@ -1105,6 +1160,86 @@ fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSer
         ids.get(ids.partition_point(|id| *id < first))
             .is_some_and(|id| *id <= last)
     })
+}
+/// Lists the physical positions that overlap this request. The decoded page size bounds
+/// the output, so selection can use one stream-local buffer without a heap allocation.
+fn select_leaf_blocks<'a>(
+    blocks: &[Block],
+    request: &SamplesReadRequest,
+    ids: Option<&[MetricSeriesId]>,
+    selected: &'a mut [u16; metadata::MAX_LEAF_BLOCKS],
+) -> &'a [u16] {
+    let mut count = 0;
+    let mut record = |index: usize| {
+        selected[count] = index as u16;
+        count += 1;
+    };
+    let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+        return &[];
+    };
+    let Some(ids) = ids else {
+        let mut start = 0;
+        let mut end = blocks.len();
+        if let Some(table_id) = request.table_id {
+            if table_id < first.id.table_id || table_id > last.id.table_id {
+                return &[];
+            }
+            // Blocks are ordered by table and series ID within the leaf.
+            if first.id.table_id < table_id {
+                start = blocks.partition_point(|block| block.id.table_id < table_id);
+            }
+            if last.id.table_id > table_id {
+                end =
+                    start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
+            }
+        }
+        for (index, block) in (start..end).zip(&blocks[start..end]) {
+            if !request.start.is_some_and(|start| block.max < start)
+                && !request.end.is_some_and(|end| block.min >= end)
+            {
+                record(index);
+            }
+        }
+        return &selected[..count];
+    };
+    let mut lower = first.id;
+    let mut upper = last.id;
+    if let Some(table_id) = request.table_id {
+        lower = lower.max(MetricSeriesId { table_id, tsid: 0 });
+        upper = upper.min(MetricSeriesId {
+            table_id,
+            tsid: u64::MAX,
+        });
+    }
+    if lower > upper {
+        return &[];
+    }
+    let mut position = 0;
+    let start = ids.partition_point(|id| *id < lower);
+    for &id in ids[start..].iter().take_while(|&&id| id <= upper) {
+        // Advance linearly for nearby IDs. Seek across larger nonmatching spans.
+        for _ in 0..4 {
+            if blocks.get(position).is_none_or(|block| block.id >= id) {
+                break;
+            }
+            position += 1;
+        }
+        if blocks.get(position).is_some_and(|block| block.id < id) {
+            position += blocks[position..].partition_point(|block| block.id < id);
+        }
+        while let Some(block) = blocks.get(position) {
+            if block.id != id {
+                break;
+            }
+            if !request.start.is_some_and(|start| block.max < start)
+                && !request.end.is_some_and(|end| block.min >= end)
+            {
+                record(position);
+            }
+            position += 1;
+        }
+    }
+    &selected[..count]
 }
 
 /// Reuses validated immutable metadata; traversal remains local to each stream.
@@ -1147,10 +1282,29 @@ async fn load_metadata_page(
     )
     .await
 }
-/// Keep column loads separate from metadata for future Mito cache integration.
+/// Looks up a column's stored bytes in payload offset order.
+fn payload_buffer(buffers: &[(u64, bytes::Bytes)], offset: u64) -> Option<&bytes::Bytes> {
+    let index = buffers
+        .binary_search_by_key(&offset, |entry| entry.0)
+        .ok()?;
+    Some(&buffers[index].1)
+}
+
+/// Finds a payload whose position is known from the reader projection.
+fn payload_buffer_at(
+    buffers: &[(u64, bytes::Bytes)],
+    position: usize,
+    offset: u64,
+) -> Option<&bytes::Bytes> {
+    let (actual_offset, bytes) = buffers.get(position)?;
+    (*actual_offset == offset).then_some(bytes)
+}
+
+/// Reads a projected column, using its position when the projection fixes it.
 fn load_column_chunk<'a>(
-    buffers: &'a HashMap<u64, bytes::Bytes>,
+    buffers: &'a [(u64, bytes::Bytes)],
     column: &Column,
+    position: Option<usize>,
     decoder: &'a mut codec::PayloadDecoder,
 ) -> Result<&'a [u8]> {
     let allowed = match column.role {
@@ -1166,9 +1320,11 @@ fn load_column_chunk<'a>(
     if !allowed {
         return Err(unsupported("samples column encoding"));
     }
-    let bytes = buffers
-        .get(&column.payload.offset)
-        .ok_or_else(|| invalid("missing prefetched sample column"))?;
+    let bytes = match position {
+        Some(position) => payload_buffer_at(buffers, position, column.payload.offset),
+        None => payload_buffer(buffers, column.payload.offset),
+    }
+    .ok_or_else(|| invalid("missing prefetched sample column"))?;
     column.payload.unpack_with_decoder(bytes, decoder)
 }
 /// Fixed per-column charge `arrow` reports beyond the column's own data.
@@ -1204,15 +1360,15 @@ pub(crate) fn scratches_built() -> usize {
 #[derive(Default)]
 struct ReadScratch {
     /// Stored ranges of the columns this block decodes.
-    ranges: Vec<std::ops::Range<u64>>,
-    /// [`Self::ranges`] after bounded gap coalescing.
-    merged: Vec<std::ops::Range<u64>>,
-    /// This block's payload slices, keyed by their stored offset.
-    buffers: HashMap<u64, bytes::Bytes>,
-    /// Projection indices in physical order.
-    sorted: Vec<usize>,
-    /// Projected arrays waiting for the batch's column order.
-    arrays: BTreeMap<usize, ArrayRef>,
+    ranges: Vec<Range<u64>>,
+    /// Ranges still missing from read-ahead.
+    io_ranges: Vec<Range<u64>>,
+    /// This block's payload slices, sorted by stored offset.
+    buffers: Vec<(u64, bytes::Bytes)>,
+    /// Physical column indices paired with their output position, sorted once per stream.
+    sorted: Vec<(usize, usize)>,
+    /// Projected arrays in the batch's output order, emptied by each successful decode.
+    arrays: Vec<Option<ArrayRef>>,
 }
 
 impl ReadScratch {
@@ -1224,16 +1380,13 @@ impl ReadScratch {
         Self::default()
     }
 
-    /// Empties every container and keeps the allocations for the next block.
+    /// Clears per-block payload slices and ranges, keeping the scratch allocations.
     ///
-    /// The payload slices are handed out before the batch is yielded, so they are dropped here
-    /// rather than carried across the yield.
+    /// Drop the payload slices before yielding the batch.
     fn release(&mut self) {
         self.ranges.clear();
-        self.merged.clear();
+        self.io_ranges.clear();
         self.buffers.clear();
-        self.sorted.clear();
-        self.arrays.clear();
     }
 }
 
@@ -1253,15 +1406,15 @@ enum DecodedBlock {
 enum PayloadFields {
     None,
     One { index: usize, float_put: bool },
-    Many(HashSet<u32>),
+    Many(Vec<u32>),
 }
 
 struct PayloadProjection<'a> {
     time: bool,
     sequence: bool,
     operation: bool,
-    fields: PayloadFields,
     manifest_fields: &'a [ValueColumn],
+    fields: PayloadFields,
 }
 
 impl<'a> PayloadProjection<'a> {
@@ -1269,8 +1422,8 @@ impl<'a> PayloadProjection<'a> {
         let time = projection.contains(&2);
         let sequence = projection.contains(&3);
         let operation = projection.contains(&4);
-        let mut selected = projection.iter().filter_map(|&column| {
-            let index = column.checked_sub(5)?;
+        let mut selected = projection.iter().filter_map(|&physical| {
+            let index = physical.checked_sub(5)?;
             manifest_fields.get(index).map(|field| (index, field))
         });
         let fields = match (selected.next(), selected.next()) {
@@ -1278,47 +1431,73 @@ impl<'a> PayloadProjection<'a> {
                 index,
                 float_put: time && sequence && operation && !field.is_histogram(),
             },
-            (Some((_, first)), Some((_, second))) => PayloadFields::Many(
-                [first.column_id, second.column_id]
-                    .into_iter()
-                    .chain(selected.map(|(_, field)| field.column_id))
-                    .collect(),
-            ),
+            (Some((_, first)), Some((_, second))) => {
+                let mut ids = vec![first.column_id, second.column_id];
+                ids.extend(selected.map(|(_, field)| field.column_id));
+                ids.sort_unstable();
+                PayloadFields::Many(ids)
+            }
             _ => PayloadFields::None,
         };
         Self {
             time,
             sequence,
             operation,
-            fields,
             manifest_fields,
+            fields,
         }
     }
+}
 
-    fn columns<'b>(
-        &'b self,
-        block: &'b Block,
-        needs_time: bool,
-    ) -> impl Iterator<Item = &'b Column> {
-        let (mandatory, fields) = block.columns.split_at(3);
-        let values = match &self.fields {
-            PayloadFields::None => &[],
-            PayloadFields::One { index, .. } => block
-                .field_column(*index, self.manifest_fields)
-                .map(std::slice::from_ref)
-                .unwrap_or_default(),
-            PayloadFields::Many(_) => fields,
-        };
-        let values = values.iter().filter(|column| match &self.fields {
-            PayloadFields::Many(ids) => ids.contains(&column.id),
-            _ => true,
-        });
+/// Appends the projected ranges and returns the payload portion of the block's read charge.
+fn plan_block_payload(
+    block: &Block,
+    projection: &PayloadProjection<'_>,
+    needs_time: bool,
+    ranges: &mut Vec<Range<u64>>,
+) -> Result<usize> {
+    let first_range = ranges.len();
+    let mut stored = 0u64;
+    let mut decoded = 0usize;
+    let mut coalesced = CoalescedReadSize::default();
+    let mut append = |column: &Column| -> Result<()> {
+        let range = column.payload.offset..column.payload.end()?;
+        coalesced.push(&range);
+        ranges.push(range);
+        stored += u64::from(column.payload.stored);
+        decoded += column.payload.decoded as usize;
+        Ok(())
+    };
+    // Leaf validation fixes the first three positions and preserves manifest field order.
+    let (mandatory, fields) = block.columns.split_at(3);
+    for (column, required) in
         mandatory
             .iter()
-            .zip([needs_time, self.sequence, self.operation])
-            .filter_map(|(column, required)| required.then_some(column))
-            .chain(values)
+            .zip([needs_time, projection.sequence, projection.operation])
+    {
+        if required {
+            append(column)?;
+        }
     }
+    match &projection.fields {
+        PayloadFields::None => {}
+        PayloadFields::One { index, .. } => {
+            if let Some(column) = block.field_column(*index, projection.manifest_fields) {
+                append(column)?;
+            }
+        }
+        PayloadFields::Many(ids) => {
+            for column in fields {
+                if ids.binary_search(&column.id).is_ok() {
+                    append(column)?;
+                }
+            }
+        }
+    }
+    Ok(2 * (coalesced.bytes - stored) as usize
+        + stored as usize
+        + decoded
+        + (ranges.len() - first_range) * 128)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1329,7 +1508,7 @@ async fn read_block(
     manifest: &Manifest,
     request: &SamplesReadRequest,
     allow_float_put: bool,
-    buffers_consumer: Option<&MemoryConsumer>,
+    buffers_reservation: Option<&MemoryReservation>,
     projection: &[usize],
     payload_projection: &PayloadProjection<'_>,
     schema: SchemaRef,
@@ -1338,36 +1517,20 @@ async fn read_block(
     decoder: &mut codec::PayloadDecoder,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Option<(DecodedBlock, Option<MemoryReservation>)>> {
-    let boundary = request.start.is_some_and(|start| start > block.min)
-        || request.end.is_some_and(|end| end <= block.max);
+    let clips_start = request.start.is_some_and(|start| start > block.min);
+    let clips_end = request.end.is_some_and(|end| end <= block.max);
+    let boundary = clips_start || clips_end;
+    // An overlapping block clipped on only one side has an endpoint in the query window.
+    // When both sides are clipped, the window could fall entirely between samples.
+    let timestamps_first = clips_start && clips_end;
     let needs_time = boundary || payload_projection.time;
-    let reservation = buffers_consumer
-        .zip(request.memory_pool.as_ref())
-        .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
+    let reservation = buffers_reservation.map(MemoryReservation::new_empty);
     // Stored buffers, decompression, typed values, selection, and Arrow output coexist.
     // Reserve before any payload I/O/allocation. The reservation survives the yield.
-    let mut columns = Vec::new();
-    let payload_bytes = if let Some(plan) = &prepared {
-        plan.payload_bytes
-    } else {
-        columns.extend(payload_projection.columns(block, needs_time));
-        scratch.ranges.clear();
-        let mut stored = 0;
-        let mut decoded = 0;
-        for column in &columns {
-            scratch
-                .ranges
-                .push(column.payload.offset..column.payload.end()?);
-            stored += column.payload.stored as usize;
-            decoded += column.payload.decoded as usize;
-        }
-        merge_read_ranges_into(&scratch.ranges, &mut scratch.merged);
-        let merged = scratch
-            .merged
-            .iter()
-            .map(|range| (range.end - range.start) as usize)
-            .sum();
-        payload_reservation_bytes(merged, stored, decoded, columns.len())
+    scratch.ranges.clear();
+    let payload_bytes = match &prepared {
+        Some(prepared) => prepared.payload_bytes,
+        None => plan_block_payload(block, payload_projection, needs_time, &mut scratch.ranges)?,
     };
     // The block's exact key is returned with the batch, once per block rather than once per
     // row, so it costs one key regardless of how many rows the block holds. Time pruning
@@ -1384,56 +1547,51 @@ async fn read_block(
         + projection.len() * (ARRAY_HEADER_BYTES + BUFFER_ALIGNMENT);
     if let Some(reservation) = &reservation {
         let mut result = reservation.try_grow(bytes);
-        if result.is_err() && !prefetched.buffers.is_empty() {
+        if result.is_err() && (!prefetched.buffers.is_empty() || !prefetched.plans.is_empty()) {
             release_read_ahead(prefetched, &mut scratch.buffers);
             if prepared.take().is_some() {
-                columns.extend(payload_projection.columns(block, needs_time));
+                plan_block_payload(block, payload_projection, needs_time, &mut scratch.ranges)?;
             }
             result = reservation.try_grow(bytes);
         }
         result.context(crate::error::ScanMemoryExhaustedSnafu)?;
     }
-    // The map keeps its allocation; the previous block's slices were already released.
+    // The previous block's slices were released. The selected columns are in offset order.
     scratch.buffers.clear();
-    if let Some(plan) = prepared {
-        for (offset, bytes) in &mut prefetched.buffers[plan.ranges] {
-            if let Some(bytes) = bytes.take() {
-                scratch.buffers.insert(*offset, bytes);
-            }
-        }
+    if let Some(prepared) = prepared {
+        prefetched.take_block(prepared.ranges, &mut scratch.buffers);
     } else {
-        for column in &columns {
-            if let Some(bytes) = prefetched.take(column.payload.offset) {
-                scratch.buffers.insert(column.payload.offset, bytes);
+        for range in &scratch.ranges {
+            if let Some(bytes) = prefetched.take(range.start) {
+                scratch.buffers.push((range.start, bytes));
             }
-        }
-        if boundary {
-            fetch_columns(
-                reader,
-                &[&block.columns[0]],
-                &mut scratch.buffers,
-                reservation.as_ref(),
-                metrics,
-            )
-            .await?;
-        } else {
-            fetch_columns(
-                reader,
-                &columns,
-                &mut scratch.buffers,
-                reservation.as_ref(),
-                metrics,
-            )
-            .await?;
         }
     }
-    let decode_started = Instant::now();
+    if scratch.buffers.len() < scratch.ranges.len() {
+        let initial_ranges = if timestamps_first {
+            // The first column of a validated block holds timestamps.
+            &scratch.ranges[..1]
+        } else {
+            &scratch.ranges
+        };
+        fetch_missing_columns(
+            reader,
+            initial_ranges,
+            &mut scratch.io_ranges,
+            &mut scratch.buffers,
+            reservation.as_ref(),
+            metrics,
+        )
+        .await?;
+    }
+    let mut decode_started = Instant::now();
     let rows = block.rows as usize;
     let mut selected = 0..rows;
     let mut times = None;
     if needs_time {
+        // When requested, timestamps are the first payload in both full and partial reads.
         let column = &block.columns[0];
-        let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
+        let payload = load_column_chunk(&scratch.buffers, column, Some(0), decoder)?;
         let values = if column.payload.encoding == 1 {
             SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
         } else {
@@ -1454,77 +1612,75 @@ async fn read_block(
             }
         }
         if selected.is_empty() {
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            metrics.dense_blocks.record_decode(decode_started.elapsed());
             return Ok(None);
         }
         times = Some(values);
     }
-    metrics.add_elapsed("columnar_decode", decode_started.elapsed());
-    if boundary {
-        decoder.release();
-        let remaining = columns
-            .into_iter()
-            .filter(|column| column.role != 1)
-            .collect::<Vec<_>>();
-        fetch_columns(
+    if timestamps_first && scratch.buffers.len() < scratch.ranges.len() {
+        // Split the timer only when the timestamp probe requires another payload fetch.
+        metrics.dense_blocks.record_decode(decode_started.elapsed());
+        decoder.release_output();
+        fetch_missing_columns(
             reader,
-            &remaining,
+            &scratch.ranges[1..],
+            &mut scratch.io_ranges,
             &mut scratch.buffers,
             reservation.as_ref(),
             metrics,
         )
         .await?;
+        decode_started = Instant::now();
     }
-    let decode_started = Instant::now();
     if allow_float_put
-        && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
         && times
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
         && block.columns[2].payload.encoding == 6
         && let PayloadFields::One {
-            index,
+            index: field_index,
             float_put: true,
-        } = &payload_projection.fields
-        && let Some(value) = block.field_column(*index, payload_projection.manifest_fields)
+        } = payload_projection.fields
+        && let Some(value) = block.field_column(field_index, &manifest.schema.fields)
         && value.nulls == 0
         && matches!(
             value.payload.encoding,
             FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
         )
     {
-        let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
+        let operation = load_column_chunk(&scratch.buffers, &block.columns[2], Some(2), decoder)?;
         require(
             operation.len() == 1 && operation[0] <= 1,
             "invalid constant sample operation",
         )?;
         if operation[0] == api::v1::OpType::Put as u8 {
-            let column = &block.columns[1];
-            let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+            let time = times.ok_or_else(|| invalid("missing decoded sample time"))?;
             let start = selected.start;
             let len = selected.len();
-            let sequence = if column.payload.encoding == 3 {
+            let sequence_column = &block.columns[1];
+            let sequence_bytes =
+                load_column_chunk(&scratch.buffers, sequence_column, Some(1), decoder)?;
+            let sequence = if sequence_column.payload.encoding == 3 {
                 PutSequence::Constant(u64::from_le_bytes(
-                    sequence
+                    sequence_bytes
                         .try_into()
                         .map_err(|_| invalid("invalid constant sample sequence"))?,
                 ))
             } else {
-                let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
+                let values =
+                    codec::decode_numbers(sequence_bytes, sequence_column.payload.encoding, rows)?;
                 PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
             };
-            let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
+            let payload = load_column_chunk(&scratch.buffers, value, Some(3), decoder)?;
             let values = decode_nonnull_float_column(
                 payload,
                 value.payload.encoding,
                 rows,
                 selected.clone(),
             )?;
-            let time = times
-                .ok_or_else(|| invalid("missing decoded sample time"))?
-                .slice(selected);
-            *metrics.counts.entry("float_put_blocks").or_default() += 1;
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            let time = time.slice(selected);
+            metrics.dense_blocks.float_put_blocks += 1;
+            metrics.dense_blocks.record_decode(decode_started.elapsed());
             return Ok(Some((
                 DecodedBlock::FloatPut(FloatPutBlock {
                     time,
@@ -1535,14 +1691,21 @@ async fn read_block(
             )));
         }
     }
-    scratch.arrays.clear();
-    // Visit columns in physical order, regardless of requested output order.
-    scratch.sorted.clear();
-    scratch.sorted.extend_from_slice(projection);
-    scratch.sorted.sort_unstable();
+    // The stream's projection is fixed. Prepare the order on the first Arrow block.
+    if scratch.sorted.is_empty() {
+        scratch.sorted.extend(
+            projection
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(output, physical)| (physical, output)),
+        );
+        scratch.sorted.sort_unstable();
+        scratch.arrays.resize_with(projection.len(), || None);
+    }
     // The exact key column is never projected: it is returned with the batch instead,
     // so a block of any row count carries one key in total.
-    for &index in scratch.sorted.iter() {
+    for &(index, output_index) in &scratch.sorted {
         let array: ArrayRef = if index == 0 {
             Arc::new(UInt32Array::from(vec![block.id.table_id; selected.len()]))
         } else if index == 1 {
@@ -1567,7 +1730,7 @@ async fn read_block(
                 3 => {
                     let column = &block.columns[1];
                     let values = codec::decode_numbers(
-                        load_column_chunk(&scratch.buffers, column, decoder)?,
+                        load_column_chunk(&scratch.buffers, column, None, decoder)?,
                         column.payload.encoding,
                         block.rows as usize,
                     )?;
@@ -1590,7 +1753,7 @@ async fn read_block(
                 4 => {
                     let column = &block.columns[2];
                     let values = codec::decode_operations(
-                        load_column_chunk(&scratch.buffers, column, decoder)?,
+                        load_column_chunk(&scratch.buffers, column, None, decoder)?,
                         column.payload.encoding,
                         block.rows as usize,
                     )?;
@@ -1606,18 +1769,11 @@ async fn read_block(
                         .ok_or_else(|| invalid("unknown sample field"))?;
                     let column = block.field_column(field_index, &manifest.schema.fields);
                     if field.is_histogram() {
-                        let data_type = schema
-                            .field(
-                                projection
-                                    .iter()
-                                    .position(|&p| p == index)
-                                    .ok_or_else(|| invalid("unprojected sample field"))?,
-                            )
-                            .data_type();
+                        let data_type = schema.field(output_index).data_type();
                         match column {
                             Some(column) => {
                                 let mut bytes =
-                                    load_column_chunk(&scratch.buffers, column, decoder)?;
+                                    load_column_chunk(&scratch.buffers, column, None, decoder)?;
                                 // Decoded histograms outgrow their chunk by far more than the
                                 // per-row terms reserved above, so their values are charged
                                 // from the chunk's own counts before they are built.
@@ -1630,8 +1786,12 @@ async fn read_block(
                                             .try_grow(decoded)
                                             .context(crate::error::ScanMemoryExhaustedSnafu)?;
                                         // The release replaced the slices `bytes` borrowed.
-                                        bytes =
-                                            load_column_chunk(&scratch.buffers, column, decoder)?;
+                                        bytes = load_column_chunk(
+                                            &scratch.buffers,
+                                            column,
+                                            None,
+                                            decoder,
+                                        )?;
                                     }
                                 }
                                 let array: ArrayRef = Arc::new(histogram::decode(
@@ -1659,7 +1819,7 @@ async fn read_block(
                         }
                     } else if let Some(column) = column {
                         decode_float_column(
-                            load_column_chunk(&scratch.buffers, column, decoder)?,
+                            load_column_chunk(&scratch.buffers, column, None, decoder)?,
                             column.payload.encoding,
                             block.rows as usize,
                             column.nulls,
@@ -1671,14 +1831,14 @@ async fn read_block(
                 }
             }
         };
-        scratch.arrays.insert(index, array);
+        scratch.arrays[output_index] = Some(array);
     }
-    let output = projection
-        .iter()
-        .map(|i| {
-            scratch
-                .arrays
-                .remove(i)
+    let output = scratch
+        .arrays
+        .iter_mut()
+        .map(|array| {
+            array
+                .take()
                 .ok_or_else(|| invalid("missing sample projected column"))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1688,35 +1848,38 @@ async fn read_block(
         &RecordBatchOptions::new().with_row_count(Some(selected.len())),
     )
     .context(NewRecordBatchSnafu)?;
-    metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+    metrics.dense_blocks.record_decode(decode_started.elapsed());
     Ok(Some((DecodedBlock::Arrow(batch), reservation)))
 }
 
 /// Fetch selected ranges with bounded gap coalescing and shared-buffer slices.
 /// The read window and scan reservation bound retained buffers;
 /// OpenDAL bounds concurrency to 8.
-async fn fetch_columns(
+async fn fetch_missing_columns(
     reader: &PartArea,
-    columns: &[&Column],
-    buffers: &mut HashMap<u64, bytes::Bytes>,
+    ranges: &[Range<u64>],
+    missing: &mut Vec<Range<u64>>,
+    buffers: &mut Vec<(u64, bytes::Bytes)>,
     reservation: Option<&MemoryReservation>,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<()> {
-    let columns: Vec<_> = columns
-        .iter()
-        .copied()
-        .filter(|c| !buffers.contains_key(&c.payload.offset))
-        .collect();
-    if columns.is_empty() {
+    missing.clear();
+    missing.extend(
+        ranges
+            .iter()
+            .filter(|range| payload_buffer(buffers, range.start).is_none())
+            .cloned(),
+    );
+    let Some(first) = missing.first() else {
         return Ok(());
-    }
-    let ranges = columns
-        .iter()
-        .map(|column| Ok(column.payload.offset..column.payload.end()?))
-        .collect::<Result<Vec<_>>>()?;
-    let fetched = fetch_ranges(reader, &ranges, reservation, metrics).await?;
-    for (column, bytes) in columns.iter().zip(fetched) {
-        buffers.insert(column.payload.offset, bytes);
+    };
+    // A boundary block normally appends columns after its separately fetched timestamps.
+    // Put the rare partial prefetch back in order if it carried any later column.
+    let needs_sort = buffers.last().is_some_and(|entry| entry.0 > first.start);
+    let fetched = fetch_ranges(reader, missing, reservation, metrics).await?;
+    buffers.extend(missing.iter().map(|range| range.start).zip(fetched));
+    if needs_sort {
+        buffers.sort_unstable_by_key(|entry| entry.0);
     }
     Ok(())
 }
@@ -1749,11 +1912,7 @@ async fn fetch_ranges(
                 .await?
                 .map(|(buffers, stats)| {
                     // Retain only the requested bytes under the caller's original reservation.
-                    let buffers = buffers
-                        .iter()
-                        .map(|b| bytes::Bytes::copy_from_slice(b))
-                        .collect();
-                    (buffers, stats)
+                    (detach_cached_ranges(buffers), stats)
                 })
         } else {
             None
@@ -1810,6 +1969,31 @@ async fn fetch_ranges(
     Ok(result)
 }
 
+/// Copies the requested slices out of the aligned page buffers before releasing their charge.
+fn detach_cached_ranges(mut buffers: Vec<bytes::Bytes>) -> Vec<bytes::Bytes> {
+    if buffers.len() <= 1 {
+        if let Some(buffer) = buffers.first_mut() {
+            *buffer = bytes::Bytes::copy_from_slice(buffer);
+        }
+        return buffers;
+    }
+
+    // The whole read already reserves the sum of the requested slice lengths. Pack them into
+    // one allocation and keep their original order and sizes in the returned vector.
+    let mut packed = bytes::BytesMut::with_capacity(buffers.iter().map(bytes::Bytes::len).sum());
+    for buffer in &buffers {
+        packed.extend_from_slice(buffer);
+    }
+    let packed = packed.freeze();
+    let mut offset = 0;
+    for buffer in &mut buffers {
+        let end = offset + buffer.len();
+        *buffer = packed.slice(offset..end);
+        offset = end;
+    }
+    buffers
+}
+
 const MAX_READ_GAP: u64 = 4 * 1024;
 const MAX_READ_BYTES: u64 = 256 * 1024;
 
@@ -1822,6 +2006,27 @@ fn can_merge_ranges(previous: &std::ops::Range<u64>, next: &std::ops::Range<u64>
             .end
             .checked_sub(previous.start)
             .is_some_and(|bytes| bytes <= MAX_READ_BYTES)
+}
+
+/// Size of a projected read after bounded coalescing, including gaps.
+#[derive(Clone, Default)]
+struct CoalescedReadSize {
+    last: Option<Range<u64>>,
+    bytes: u64,
+}
+
+impl CoalescedReadSize {
+    fn push(&mut self, range: &Range<u64>) {
+        if let Some(last) = self.last.as_mut()
+            && can_merge_ranges(last, range)
+        {
+            self.bytes += range.end - last.end;
+            last.end = range.end;
+        } else {
+            self.bytes += range.end - range.start;
+            self.last = Some(range.clone());
+        }
+    }
 }
 
 fn merge_read_ranges(ranges: &[std::ops::Range<u64>]) -> Vec<std::ops::Range<u64>> {
@@ -1844,45 +2049,17 @@ fn merge_read_ranges_into(ranges: &[std::ops::Range<u64>], merged: &mut Vec<std:
     }
 }
 
-#[derive(Clone, Default)]
-struct CoalescedReadSize {
-    last: Option<Range<u64>>,
-    bytes: usize,
-}
-
-impl CoalescedReadSize {
-    fn push(&mut self, range: Range<u64>) {
-        if let Some(previous) = self.last.as_mut()
-            && can_merge_ranges(previous, &range)
-        {
-            self.bytes += (range.end - previous.end) as usize;
-            previous.end = range.end;
-        } else {
-            self.bytes += (range.end - range.start) as usize;
-            self.last = Some(range);
-        }
-    }
-}
-
-fn payload_reservation_bytes(
-    merged: usize,
-    stored: usize,
-    decoded: usize,
-    columns: usize,
-) -> usize {
-    2 * (merged - stored) + stored + decoded + columns * 128
-}
-
 /// Drops the read-ahead window so a block that fits on its own can retry its reservation, and
 /// keeps the next blocks from attempting the same window again.
 ///
 /// A slice retains its whole shared fetch, whose charge leaves with the window, so the current
 /// block's slices are copied out first. The block's own reservation already covers them.
-fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u64, bytes::Bytes>) {
-    for (offset, bytes) in buffers.iter_mut() {
+fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut [(u64, bytes::Bytes)]) {
+    for (offset, bytes) in buffers {
+        // A consumed entry still marks a slice owned by this window.
         if prefetched
-            .buffers
-            .binary_search_by_key(offset, |entry| entry.0)
+            .ranges
+            .binary_search_by_key(offset, |range| range.start)
             .is_ok()
         {
             *bytes = bytes::Bytes::copy_from_slice(bytes);
@@ -1901,116 +2078,120 @@ struct PrefetchedBlock {
     payload_bytes: usize,
 }
 
-/// A bounded read-ahead window. Byte slices retain the shared fetched allocation,
-/// so its reservation lives until the whole window is replaced or cancelled.
+/// A bounded read-ahead window. Byte slices retain the shared fetched allocation;
+/// the reservation therefore lives until the whole window is replaced or cancelled.
 #[derive(Default)]
 struct PrefetchedBlocks {
     end: usize,
-    buffers: Vec<(u64, Option<bytes::Bytes>)>,
+    ranges: Vec<Range<u64>>,
+    buffers: Vec<bytes::Bytes>,
+    next: usize,
     plans: Vec<PrefetchedBlock>,
     next_plan: usize,
-    next_buffer: usize,
     _reservation: Option<MemoryReservation>,
 }
 
 impl PrefetchedBlocks {
     fn plan(&mut self, index: usize) -> Option<PrefetchedBlock> {
-        while self
-            .plans
-            .get(self.next_plan)
-            .is_some_and(|plan| plan.index < index)
-        {
-            self.next_plan += 1;
+        let upcoming = &self.plans[self.next_plan..];
+        if upcoming.first()?.index < index {
+            // Exact-key ownership can skip some of the candidate blocks.
+            self.next_plan += upcoming.partition_point(|plan| plan.index < index);
         }
         let plan = self.plans.get(self.next_plan)?;
-        if plan.index == index {
-            self.next_plan += 1;
-            Some(plan.clone())
-        } else {
-            None
+        if plan.index != index {
+            return None;
         }
+        self.next_plan += 1;
+        Some(plan.clone())
     }
 
+    fn take_block(&mut self, ranges: Range<usize>, output: &mut Vec<(u64, bytes::Bytes)>) {
+        self.next = ranges.end;
+        let offsets = self.ranges[ranges.clone()].iter().map(|range| range.start);
+        output.extend(offsets.zip(self.buffers[ranges].iter_mut().map(std::mem::take)));
+    }
+
+    /// Transfers the prefetched slice to its block. Each stored offset belongs to
+    /// one block, and the window keeps the charge until its last slice is released.
     fn take(&mut self, offset: u64) -> Option<bytes::Bytes> {
-        let next = self.next_buffer;
+        let next = self.next;
         let index = if self
-            .buffers
+            .ranges
             .get(next)
-            .is_some_and(|entry| entry.0 == offset)
+            .is_some_and(|range| range.start == offset)
         {
             next
         } else {
-            self.buffers
-                .binary_search_by_key(&offset, |entry| entry.0)
+            self.ranges
+                .binary_search_by_key(&offset, |range| range.start)
                 .ok()?
         };
-        self.next_buffer = index + 1;
-        self.buffers[index].1.take()
+        self.next = index + 1;
+        let bytes = &mut self.buffers[index];
+        (!bytes.is_empty()).then(|| std::mem::take(bytes))
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn prefetch_blocks(
     reader: &PartArea,
     blocks: &[Block],
-    start: usize,
+    selected: &[u16],
     payload_projection: &PayloadProjection<'_>,
     request: &SamplesReadRequest,
-    ids: Option<&[MetricSeriesId]>,
-    areas: Areas,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
+    let start = usize::from(selected[0]);
+    let limit = (start + MAX_BLOCKS).min(blocks.len());
     let mut ranges = Vec::new();
     let mut plans = Vec::new();
-    let mut size = CoalescedReadSize::default();
+    let mut coalesced = CoalescedReadSize::default();
 
-    let mut end = start;
-    for block in blocks.iter().skip(start).take(MAX_BLOCKS) {
-        if !matches(block.bounds(), request, ids) {
-            end += 1;
-            continue;
+    let mut end = limit;
+    for index in selected
+        .iter()
+        .copied()
+        .map(usize::from)
+        .take_while(|&index| index < limit)
+    {
+        let block = &blocks[index];
+        let clips_start = request.start.is_some_and(|t| t > block.min);
+        let clips_end = request.end.is_some_and(|t| t <= block.max);
+        // Read timestamps first where the query may fall between samples.
+        let needs_time = clips_start || clips_end || payload_projection.time;
+        let timestamps_first = clips_start && clips_end;
+        let prior_ranges = ranges.len();
+        let payload_bytes = if timestamps_first {
+            // Leave the other ranges for the reader until the timestamp probe finds rows.
+            let payload = &block.columns[0].payload;
+            ranges.push(payload.offset..payload.end()?);
+            None
+        } else {
+            Some(plan_block_payload(
+                block,
+                payload_projection,
+                needs_time,
+                &mut ranges,
+            )?)
+        };
+        let mut next_size = coalesced.clone();
+        for range in &ranges[prior_ranges..] {
+            next_size.push(range);
         }
-        let boundary = request.start.is_some_and(|t| t > block.min)
-            || request.end.is_some_and(|t| t <= block.max);
-        // A boundary block keeps the per-block plan for timestamp pruning.
-        let selected = payload_projection
-            .columns(block, boundary || payload_projection.time)
-            .filter(|column| !boundary || column.role == 1);
-        let mut next_size = size.clone();
-        let mut block_size = CoalescedReadSize::default();
-        let first = ranges.len();
-        let mut stored = 0;
-        let mut decoded = 0;
-        for column in selected {
-            column
-                .payload
-                .validate(areas.payload_start, areas.payload_end, false)?;
-            let range = column.payload.offset..column.payload.end()?;
-            next_size.push(range.clone());
-            block_size.push(range.clone());
-            ranges.push(range);
-            stored += column.payload.stored as usize;
-            decoded += column.payload.decoded as usize;
-        }
-        if next_size.bytes > MAX_READ_BYTES as usize {
-            ranges.truncate(first);
+        if next_size.bytes > MAX_READ_BYTES {
+            ranges.truncate(prior_ranges);
+            end = index;
             break;
         }
-        size = next_size;
-        if !boundary {
+        coalesced = next_size;
+        if let Some(payload_bytes) = payload_bytes {
             plans.push(PrefetchedBlock {
-                index: end,
-                ranges: first..ranges.len(),
-                payload_bytes: payload_reservation_bytes(
-                    block_size.bytes,
-                    stored,
-                    decoded,
-                    ranges.len() - first,
-                ),
+                index,
+                ranges: prior_ranges..ranges.len(),
+                payload_bytes,
             });
         }
-        end += 1;
     }
     // A single oversized block uses the existing per-block reservation and read path.
     let end = end.max(start + 1);
@@ -2019,10 +2200,11 @@ async fn prefetch_blocks(
         .as_ref()
         .map(|pool| MemoryConsumer::new("ColumnarSamplesPrefetch").register(pool));
     // Include aligned payload buffers in the optional read-ahead reservation.
+    let bytes = coalesced.bytes as usize;
     if let Some(reservation) = &reservation
         && reservation
             .try_grow(
-                2 * size.bytes
+                2 * bytes
                     + ranges.len() * 256
                     + plans.capacity() * std::mem::size_of::<PrefetchedBlock>(),
             )
@@ -2035,18 +2217,18 @@ async fn prefetch_blocks(
     }
     // The leaf validates nonempty payloads in offset order across its blocks.
     // Selecting projected columns retains that order.
-    let fetched = if ranges.is_empty() {
+    let buffers = if ranges.is_empty() {
         Vec::new()
     } else {
         fetch_ranges(reader, &ranges, reservation.as_ref(), metrics).await?
     };
-    let buffers = ranges
-        .into_iter()
-        .map(|range| range.start)
-        .zip(fetched.into_iter().map(Some))
-        .collect();
+    require(
+        ranges.len() == buffers.len(),
+        "sample read-ahead response count mismatch",
+    )?;
     Ok(PrefetchedBlocks {
         end,
+        ranges,
         buffers,
         plans,
         _reservation: reservation,
@@ -2059,54 +2241,267 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefetched_plans_cover_full_blocks_and_preserve_partial_reads() {
-        let mut prefetched = PrefetchedBlocks {
-            end: 11,
-            buffers: vec![
-                (1, Some(bytes::Bytes::from_static(b"partial"))),
-                (3, Some(bytes::Bytes::from_static(b"full"))),
-            ],
-            plans: vec![PrefetchedBlock {
-                index: 10,
-                ranges: 1..2,
-                payload_bytes: 23,
-            }],
-            ..Default::default()
-        };
-        assert!(prefetched.plan(8).is_none());
-        assert!(prefetched.plan(9).is_none());
-        assert_eq!(prefetched.take(1).unwrap(), b"partial".as_slice());
-        let plan = prefetched.plan(10).unwrap();
-        assert_eq!(plan.payload_bytes, 23);
-        let (_, bytes) = &mut prefetched.buffers[plan.ranges][0];
-        let mut current = HashMap::from([(3, bytes.take().unwrap())]);
-        assert!(prefetched.take(3).is_none());
-        release_read_ahead(&mut prefetched, &mut current);
-        assert_eq!(prefetched.end, 11);
-        assert!(prefetched.buffers.is_empty());
-        assert_eq!(current[&3], b"full".as_slice());
+    fn ordered_key_selection_falls_back_after_a_gap() {
+        let keys: BTreeSet<_> = [b"a", b"b", b"d"]
+            .into_iter()
+            .map(|bytes| {
+                ExactSeriesKey::from_ipc_directory(
+                    MetricSeriesId {
+                        table_id: 1,
+                        tsid: 7,
+                    },
+                    bytes::Bytes::from_static(bytes),
+                )
+            })
+            .collect();
+        let mut selection = GroupKeySelection::new(Some(&keys), true);
+
+        assert_eq!(selection.find(b"a"), keys.get(&b"a"[..]));
+        assert_eq!(selection.find(b"b"), keys.get(&b"b"[..]));
+        assert!(selection.ordered);
+        // The next selected key shares the same coarse ID but cannot own this key.
+        assert!(selection.find(b"c").is_none());
+        assert!(!selection.ordered);
+        assert_eq!(selection.find(b"d"), keys.get(&b"d"[..]));
+        assert_eq!(selection.find(b"a"), keys.get(&b"a"[..]));
     }
 
     #[test]
-    fn leaf_table_span_contains_only_requested_table_blocks() {
-        let blocks = [1, 1, 3, 3, 4].map(|table_id| Block {
-            id: MetricSeriesId { table_id, tsid: 0 },
+    fn current_key_frame_checks_exact_bytes_and_frame_boundaries() {
+        let id = MetricSeriesId {
+            table_id: 1,
+            tsid: 7,
+        };
+        let exact = ExactSeriesKey::from_ipc_directory(id, bytes::Bytes::from_static(b"xyz"));
+        let keys = BTreeSet::from([exact.clone()]);
+        let mut reader = GroupKeyReader {
+            selection: GroupKeySelection::new(Some(&keys), false),
+            cached: Some((1, bytes::Bytes::from_static(b"__xyz"))),
+            ..Default::default()
+        };
+        let base = 32;
+        let offset = base + super::super::key_pages::PAGE_BYTES as u64 + 2;
+        let key = metadata::KeyRef { offset, length: 3 };
+        let CachedKey::Hit(Some(selected)) = reader
+            .key_from_current_frame(base, key, None, None)
+            .unwrap()
+        else {
+            panic!("expected the exact selected key in the current frame");
+        };
+        assert!(selected.selected);
+        assert_eq!(selected.exact, exact);
+        assert!(matches!(
+            reader
+                .key_from_current_frame(base, key, Some(&exact), None)
+                .unwrap(),
+            CachedKey::Hit(None)
+        ));
+        for key in [
+            metadata::KeyRef { offset, length: 4 },
+            metadata::KeyRef { offset, length: 0 },
+            metadata::KeyRef {
+                offset: 0,
+                length: 3,
+            },
+            metadata::KeyRef {
+                offset: base,
+                length: 3,
+            },
+        ] {
+            assert!(matches!(
+                reader
+                    .key_from_current_frame(base, key, None, None)
+                    .unwrap(),
+                CachedKey::Miss
+            ));
+        }
+    }
+
+    #[test]
+    fn cached_ranges_preserve_slice_bounds_after_page_release() {
+        struct Page {
+            data: [u8; 10],
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl AsRef<[u8]> for Page {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+
+        impl Drop for Page {
+            fn drop(&mut self) {
+                self.released
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        for spans in [
+            vec![],
+            std::iter::once(2..5).collect(),
+            vec![1..4, 4..4, 3..9, 0..1],
+        ] {
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let page = bytes::Bytes::from_owner(Page {
+                data: *b"0123456789",
+                released: released.clone(),
+            });
+            let slices = spans.iter().map(|span| page.slice(span.clone())).collect();
+            drop(page);
+            let detached = detach_cached_ranges(slices);
+            assert!(released.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(detached.len(), spans.len());
+            for (buffer, span) in detached.into_iter().zip(spans) {
+                assert_eq!(buffer.as_ref(), &b"0123456789"[span]);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_leaf_positions_keep_the_complete_coarse_collision_run() {
+        let block = |table_id, tsid, min, max| Block {
+            id: MetricSeriesId { table_id, tsid },
             key: metadata::KeyRef {
                 offset: 0,
                 length: 1,
             },
-            min: 0,
-            max: 0,
+            min,
+            max,
             ordinal: 0,
             rows: 1,
             columns: vec![],
-        });
-        assert_eq!(leaf_table_span(&blocks, 0), 0..0);
-        assert_eq!(leaf_table_span(&blocks, 1), 0..2);
-        assert_eq!(leaf_table_span(&blocks, 2), 2..2);
-        assert_eq!(leaf_table_span(&blocks, 3), 2..4);
-        assert_eq!(leaf_table_span(&blocks, 4), 4..5);
-        assert_eq!(leaf_table_span(&blocks, 5), 5..5);
+        };
+        let blocks = [
+            block(1, 10, 0, 5),
+            block(1, 30, 0, 5),
+            block(1, 50, 0, 4),
+            block(1, 50, 5, 10),
+            block(1, 50, 11, 20),
+            block(1, 70, 0, 5),
+            block(2, 50, 5, 10),
+        ];
+        let ids = [
+            MetricSeriesId {
+                table_id: 1,
+                tsid: 42,
+            },
+            MetricSeriesId {
+                table_id: 1,
+                tsid: 50,
+            },
+            MetricSeriesId {
+                table_id: 2,
+                tsid: 50,
+            },
+        ];
+        let request = SamplesReadRequest {
+            table_id: Some(1),
+            start: Some(5),
+            end: Some(11),
+            ..Default::default()
+        };
+        let mut positions = [0; metadata::MAX_LEAF_BLOCKS];
+        assert_eq!(
+            select_leaf_blocks(&blocks, &request, Some(&ids), &mut positions),
+            [3],
+        );
+        assert_eq!(
+            select_leaf_blocks(&blocks, &request, None, &mut positions),
+            [0, 1, 3, 5],
+        );
+        let owner = SamplesReadRequest {
+            table_id: Some(2),
+            ..request.clone()
+        };
+        assert_eq!(
+            select_leaf_blocks(&blocks, &owner, None, &mut positions),
+            [6],
+        );
+        let request = SamplesReadRequest {
+            start: None,
+            end: None,
+            ..request
+        };
+        assert_eq!(
+            select_leaf_blocks(&blocks, &request, Some(&ids), &mut positions),
+            [2, 3, 4],
+        );
+        assert_eq!(
+            select_leaf_blocks(&blocks, &request, None, &mut positions),
+            [0, 1, 2, 3, 4, 5],
+        );
+    }
+
+    #[test]
+    fn prefetched_block_plan_preserves_sparse_and_partial_reads() {
+        let mut prefetched = PrefetchedBlocks {
+            ranges: vec![0..1, 2..3, 4..5, 6..7],
+            buffers: [b"a", b"b", b"c", b"d"]
+                .map(|bytes| bytes::Bytes::from_static(bytes))
+                .to_vec(),
+            plans: vec![
+                PrefetchedBlock {
+                    index: 10,
+                    ranges: 0..1,
+                    payload_bytes: 132,
+                },
+                PrefetchedBlock {
+                    index: 15,
+                    ranges: 2..4,
+                    payload_bytes: 266,
+                },
+                PrefetchedBlock {
+                    index: 17,
+                    ranges: 4..4,
+                    payload_bytes: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        // Exact-key filtering skipped block 10. Block 12 prefetched timestamps only.
+        assert!(prefetched.plan(12).is_none());
+        assert_eq!(prefetched.take(2).unwrap(), b"b".as_slice());
+
+        let plan = prefetched.plan(15).unwrap();
+        assert_eq!(plan.payload_bytes, 266);
+        let mut buffers = Vec::new();
+        prefetched.take_block(plan.ranges, &mut buffers);
+        assert_eq!(
+            buffers,
+            [
+                (4, bytes::Bytes::from_static(b"c")),
+                (6, bytes::Bytes::from_static(b"d"))
+            ],
+        );
+
+        let plan = prefetched.plan(17).unwrap();
+        assert_eq!(plan.payload_bytes, 0);
+        prefetched.take_block(plan.ranges, &mut buffers);
+        assert_eq!(buffers.len(), 2);
+        assert!(prefetched.plan(18).is_none());
+    }
+
+    #[test]
+    fn read_ahead_release_preserves_window_end() {
+        let allocation = bytes::Bytes::from(b"prefix sample suffix".to_vec());
+        let source = allocation.slice(7..13);
+        let mut prefetched = PrefetchedBlocks {
+            end: 160,
+            ranges: std::iter::once(0..6).collect(),
+            buffers: vec![source.clone()],
+            ..Default::default()
+        };
+        let bytes = prefetched.take(0).unwrap();
+        assert_eq!(bytes.as_ptr(), source.as_ptr());
+        assert!(prefetched.take(0).is_none());
+        let mut buffers = vec![(0, bytes)];
+        release_read_ahead(&mut prefetched, &mut buffers);
+        assert!(prefetched.ranges.is_empty());
+        assert!(prefetched.buffers.is_empty());
+        assert_eq!(prefetched.end, 160);
+        assert_eq!(buffers[0].1, b"sample".as_slice());
+        assert_ne!(buffers[0].1.as_ptr(), source.as_ptr());
     }
 
     #[test]
@@ -2156,12 +2551,59 @@ mod tests {
                     block.field_column(index, &fields).map(|column| column.id),
                     expected
                 );
-                let projection = PayloadProjection::new(&[index + 5], &fields);
-                let mut selected = projection.columns(&block, false);
-                assert_eq!(selected.next().map(|column| column.id), expected);
-                assert!(selected.next().is_none());
+                // A single selected field may be absent from a block. Time clipping can
+                // still require the time payload even when it was not projected.
+                let projection = PayloadProjection::new(&[5 + index, 3], &fields);
+                let mut ranges = std::iter::once(100..108).collect();
+                let charge = plan_block_payload(&block, &projection, true, &mut ranges).unwrap();
+                let mut expected_ranges = vec![100..108, 0..8, 8..16];
+                let mut expected_charge = 2 * (8 + 8 + 128);
+                if expected.is_some() {
+                    let offset = 24 + 16 * index as u64;
+                    expected_ranges.push(offset..offset + 8);
+                    expected_charge += 8 + 8 + 128 + 2 * (offset - 16) as usize;
+                }
+                assert_eq!(ranges, expected_ranges);
+                assert_eq!(charge, expected_charge);
             }
         }
+    }
+
+    #[test]
+    fn visited_sample_leaves_cannot_overlap() {
+        let block = |offset| Block {
+            id: MetricSeriesId {
+                table_id: 1,
+                tsid: 2,
+            },
+            key: metadata::KeyRef {
+                offset: 400,
+                length: 32,
+            },
+            min: 0,
+            max: 0,
+            ordinal: 0,
+            rows: 1,
+            columns: (1..=3)
+                .map(|role| Column {
+                    role,
+                    id: 0,
+                    payload: metadata::PayloadReference {
+                        offset: offset + u64::from(role - 1) * 8,
+                        stored: 8,
+                        decoded: 8,
+                        encoding: 1,
+                        compression: 0,
+                    },
+                    nulls: 0,
+                })
+                .collect(),
+        };
+        let first_end = leaf_payload_end(&[block(20), block(50)], 10).unwrap();
+        assert_eq!(first_end, 74);
+        assert_eq!(leaf_payload_end(&[block(74)], first_end).unwrap(), 98);
+        assert_eq!(leaf_payload_end(&[block(80)], first_end).unwrap(), 104);
+        assert!(leaf_payload_end(&[block(73)], first_end).is_err());
     }
 
     #[test]
@@ -2180,6 +2622,27 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_size_matches_read_ranges_at_each_boundary() {
+        let ranges = [
+            0..8,
+            10..64,
+            64 + MAX_READ_GAP..8192,
+            8192..MAX_READ_BYTES,
+            MAX_READ_BYTES..MAX_READ_BYTES + 1,
+            2 * MAX_READ_BYTES..2 * MAX_READ_BYTES + 250,
+        ];
+        let mut size = CoalescedReadSize::default();
+        for (index, range) in ranges.iter().enumerate() {
+            size.push(range);
+            let expected = merge_read_ranges(&ranges[..=index])
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum::<u64>();
+            assert_eq!(size.bytes, expected);
+        }
+    }
+
+    #[test]
     fn coalescing_reuses_the_caller_buffer() {
         let ranges = [0..4, 4..8, 100..104];
         // A buffer left full by a previous block must not leak into the next result.
@@ -2189,28 +2652,29 @@ mod tests {
     }
 
     #[test]
-    fn scratch_release_drops_contents_and_keeps_allocations() {
+    fn scratch_release_drops_payloads_and_keeps_projection() {
         let mut scratch = ReadScratch::default();
         scratch.ranges.push(0..4);
-        scratch.merged.push(0..8);
+        scratch.io_ranges.push(0..8);
         scratch
             .buffers
-            .insert(0, bytes::Bytes::from_static(b"payload"));
-        scratch.sorted.extend([1, 2, 5]);
-        scratch
-            .arrays
-            .insert(2, Arc::new(UInt32Array::from(vec![1])) as ArrayRef);
+            .push((0, bytes::Bytes::from_static(b"payload")));
+        let projection = [(1, 1), (2, 2), (5, 0)];
+        scratch.sorted.extend(projection);
+        scratch.arrays.resize_with(projection.len(), || None);
         let ranges = scratch.ranges.capacity();
-        let merged = scratch.merged.capacity();
+        let io_ranges = scratch.io_ranges.capacity();
         let buffers = scratch.buffers.capacity();
         let sorted = scratch.sorted.capacity();
 
         scratch.release();
 
         assert!(scratch.ranges.is_empty() && scratch.ranges.capacity() == ranges);
-        assert!(scratch.merged.is_empty() && scratch.merged.capacity() == merged);
+        assert!(scratch.io_ranges.is_empty() && scratch.io_ranges.capacity() == io_ranges);
         assert!(scratch.buffers.is_empty() && scratch.buffers.capacity() == buffers);
-        assert!(scratch.sorted.is_empty() && scratch.sorted.capacity() == sorted);
-        assert!(scratch.arrays.is_empty());
+        assert_eq!(scratch.sorted, projection);
+        assert_eq!(scratch.sorted.capacity(), sorted);
+        assert_eq!(scratch.arrays.len(), projection.len());
+        assert!(scratch.arrays.iter().all(Option::is_none));
     }
 }

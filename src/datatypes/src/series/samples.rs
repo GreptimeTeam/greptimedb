@@ -403,6 +403,27 @@ impl<'a> Iterator for SamplesIter<'a> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
+
+    fn nth(&mut self, mut n: usize) -> Option<Self::Item> {
+        if n == 0 {
+            return self.next();
+        }
+        if n >= self.remaining {
+            self.remaining = 0;
+            return None;
+        }
+        self.remaining -= n;
+        if let Some(chunks) = self.chunks {
+            // Skip descriptors without reading the values of skipped rows.
+            while n >= chunks[self.chunk_index].len() - self.local_index {
+                n -= chunks[self.chunk_index].len() - self.local_index;
+                self.chunk_index += 1;
+                self.local_index = 0;
+            }
+            self.local_index += n;
+        }
+        self.next()
+    }
 }
 impl ExactSizeIterator for SamplesIter<'_> {
     fn len(&self) -> usize {
@@ -567,6 +588,20 @@ impl Series {
         time: TimeAxis,
         fields: SeriesFields,
     ) -> Result<Self> {
+        Self::validate_parts(schema, &time, &fields)?;
+        Ok(Self {
+            metric,
+            time,
+            fields,
+        })
+    }
+
+    /// Checks this series against the expected field layout and time axis.
+    pub fn validate(&self, schema: &SeriesSchema) -> Result<()> {
+        Self::validate_parts(schema, &self.time, &self.fields)
+    }
+
+    fn validate_parts(schema: &SeriesSchema, time: &TimeAxis, fields: &SeriesFields) -> Result<()> {
         if fields.len() != schema.fields.len() {
             return invalid("series field count does not match schema");
         }
@@ -587,10 +622,6 @@ impl Series {
             }
             (None, None) => {}
         }
-        Ok(Self {
-            metric,
-            time,
-            fields,
-        })
+        Ok(())
     }
 }

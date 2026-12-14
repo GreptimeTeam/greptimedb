@@ -14,21 +14,27 @@
 
 //! Authoritative narthex inputs for scanner-wide series preparation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
 use std::sync::Arc;
 
-use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
+use api::v1::SemanticType;
+use datafusion::execution::memory_pool::MemoryConsumer;
+use datatypes::arrow::array::{ArrayBuilder, ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::value::Value;
 use futures::{TryStreamExt, stream::BoxStream};
-use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
+use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+use mito_codec::row_converter::{PrimaryKeyCodec, SparseOffsetsCache, SparsePrimaryKeyCodec};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
 
+use crate::cache::columnar::{
+    SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES, SampleDiscoveryCache, SampleDiscoveryLookup,
+};
 use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result};
 use crate::read::scan_region::StreamContext;
 use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
@@ -229,6 +235,14 @@ struct NarthexSamplesReader {
 }
 
 impl SamplesFormatReader for NarthexSamplesReader {
+    fn sample_discovery_cache<'a>(
+        &self,
+        table_id: Option<u32>,
+        predicates: &mut dyn Iterator<Item = Option<(u32, &'a str)>>,
+    ) -> Option<SampleDiscoveryCache> {
+        self.reader.sample_discovery_cache(table_id, predicates)
+    }
+
     fn supports_page_batches(&self) -> bool {
         self.reader.supports_page_batches()
     }
@@ -332,6 +346,27 @@ impl NarthexSeriesReader {
             pool,
         })
     }
+
+    fn discovery_cache(
+        &self,
+        request: &SeriesReadRequest,
+        key_filters: &[common_recordbatch::filter::SimpleFilterEvaluator],
+    ) -> Option<SampleDiscoveryCache> {
+        if request.ids.is_some() || key_filters.is_empty() {
+            return None;
+        }
+        // The reader filter compiles equality according to the stored primary key column.
+        let mut predicates = key_filters.iter().map(|filter| {
+            let column = self.metadata.column_by_name(filter.column_name())?;
+            if column.semantic_type != SemanticType::Tag {
+                return None;
+            }
+            self.metadata.primary_key_index(column.column_id)?;
+            Some((column.column_id, filter.literal_str()?))
+        });
+        self.samples
+            .sample_discovery_cache(request.table_id, &mut predicates)
+    }
 }
 
 impl FormatReader for NarthexSeriesReader {
@@ -349,7 +384,7 @@ impl FormatReader for NarthexSeriesReader {
             .iter()
             .filter(|filter| {
                 filter.is_eq()
-                    && matches!(filter.literal_value(), Some(Value::String(_)))
+                    && filter.literal_str().is_some()
                     && self
                         .metadata
                         .column_by_name(filter.column_name())
@@ -357,13 +392,29 @@ impl FormatReader for NarthexSeriesReader {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let codec = SparsePrimaryKeyCodec::schemaless();
-        let mut key_filter = (!key_filters.is_empty())
-            .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
-        let mut stream = self
-            .samples
-            .read_series_keys(request.table_id, Some(self.pool.clone()))?;
+        let cache = self.discovery_cache(&request, &key_filters);
+        let metadata = self.metadata.clone();
+        let samples = self.samples.clone();
+        let pool = self.pool.clone();
         Ok(Box::pin(async_stream::try_stream! {
+            let reservation = cache.as_ref().map(|_| MemoryConsumer::new("NarthexSampleDiscovery").register(&pool));
+            let (cached, mut capture) = if let Some((cache, reservation)) = cache.as_ref().zip(reservation.as_ref()) {
+                match cache.get(reservation).await {
+                    SampleDiscoveryLookup::Keys(keys) => (Some(keys), None),
+                    SampleDiscoveryLookup::Miss => (None, Some((Vec::new(), 0_usize))),
+                    SampleDiscoveryLookup::SkipCapture => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            let mut key_filter = (cached.is_none() && !key_filters.is_empty()).then(|| {
+                SparsePrimaryKeyCodec::schemaless().primary_key_filter(&metadata, Arc::new(key_filters))
+            });
+            let mut stream: BoxStream<'static, Result<ExactSeriesKey>> = if let Some(cached) = cached {
+                Box::pin(futures::stream::iter((0..cached.len()).map(move |i| Ok(cached[i].clone()))))
+            } else {
+                samples.read_series_keys(request.table_id, Some(pool))?
+            };
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
             let mut duplicates = 0;
@@ -371,15 +422,55 @@ impl FormatReader for NarthexSeriesReader {
                 if previous.as_ref() == Some(&key) { continue; }
                 previous = Some(key.clone());
                 if request.ids.as_ref().is_some_and(|ids| !ids.contains(&key.id())) { continue; }
-                if request.discovered_keys.as_ref().is_some_and(|keys| keys.binary_search(&key).is_ok()) {
+                let duplicate = already_discovered(&key, request.discovered_keys.as_deref());
+                if duplicate {
                     duplicates += 1;
-                    continue;
+                    if capture.is_none() { continue; }
                 }
-                if let Some(filter) = &mut key_filter
-                    && !filter.matches(key.bytes()).context(DecodeSnafu)?
-                {
-                    continue;
+                if let Some(filter) = &mut key_filter {
+                    match filter.matches(key.bytes()) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        // A scan normally skips this key. Preserve that behavior and drop
+                        // the incomplete cache entry.
+                        Err(_) if duplicate => {
+                            capture = None;
+                            crate::metrics::COLUMNAR_READ_COUNT
+                                .with_label_values(&["prepare_discovery_cache_key_decode"])
+                                .inc();
+                            if let Some(reservation) = &reservation { reservation.free(); }
+                            continue;
+                        }
+                        Err(error) => Err(error).context(DecodeSnafu)?,
+                    }
                 }
+                if let Some(((matches, bytes), reservation)) = capture.as_mut().zip(reservation.as_ref()) {
+                    let key_bytes = key.bytes().len() + size_of::<ExactSeriesKey>() + 4 * size_of::<usize>();
+                    // Charge the spare Vec slots and the eventual Arc slice while both exist.
+                    let scan_bytes = key_bytes + 2 * size_of::<ExactSeriesKey>();
+                    let too_large = bytes.saturating_add(key_bytes) > SAMPLE_DISCOVERY_MAX_CAPTURE_BYTES;
+                    let rejection = if too_large {
+                        Some("prepare_discovery_cache_capture_too_large")
+                    } else if reservation.try_grow(scan_bytes).is_err() {
+                        Some("prepare_discovery_cache_capture_reservation")
+                    } else {
+                        None
+                    };
+                    if let Some(rejection) = rejection {
+                        capture = None;
+                        reservation.free();
+                        crate::metrics::COLUMNAR_READ_COUNT
+                            .with_label_values(&[rejection])
+                            .inc();
+                        if too_large && let Some(cache) = &cache {
+                            cache.record_oversized().await;
+                        }
+                    } else {
+                        matches.push(key.detached());
+                        *bytes += key_bytes;
+                    }
+                }
+                if duplicate { continue; }
                 keys.push(key);
                 if keys.len() == 1024 {
                     yield series_batch(&schema, &tags, &keys, &request)?;
@@ -387,6 +478,9 @@ impl FormatReader for NarthexSeriesReader {
                 }
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
+            if let Some(((cache, (matches, bytes)), reservation)) = cache.zip(capture).zip(reservation.as_ref()) {
+                cache.insert(matches, bytes, reservation).await;
+            }
             if duplicates != 0 {
                 crate::metrics::COLUMNAR_READ_COUNT
                     .with_label_values(&["prepare_fallback_duplicate_keys"])
@@ -396,27 +490,42 @@ impl FormatReader for NarthexSeriesReader {
     }
 }
 
+fn already_discovered(key: &ExactSeriesKey, selected: Option<&[ExactSeriesKey]>) -> bool {
+    selected.is_some_and(|selected| {
+        selected
+            .binary_search(key)
+            .is_ok_and(|index| selected[index].id() == key.id())
+    })
+}
+
 fn series_batch(
     schema: &SchemaRef,
     tags: &[(u32, String)],
     keys: &[ExactSeriesKey],
     request: &SeriesReadRequest,
 ) -> Result<RecordBatch> {
-    let codec = SparsePrimaryKeyCodec::schemaless();
+    let positions: BTreeMap<_, _> = tags
+        .iter()
+        .enumerate()
+        .map(|(position, (id, _))| (*id, position))
+        .collect();
     let mut values: Vec<_> = tags
         .iter()
         .map(|_| StringBuilder::with_capacity(keys.len(), 0))
         .collect();
-    for key in keys {
-        let CompositeValues::Sparse(decoded) = codec.decode(key.bytes()).context(DecodeSnafu)?
-        else {
-            return Err(invalid("narthex series requires sparse keys"));
-        };
-        for ((id, _), column) in tags.iter().zip(&mut values) {
-            match decoded.get_or_null(*id) {
-                Value::String(value) => column.append_value(value.as_utf8()),
-                Value::Null => column.append_null(),
-                _ => return Err(invalid("narthex series requires string tags")),
+    let mut offsets = SparseOffsetsCache::new();
+    let mut value = Vec::new();
+    for (row, key) in keys.iter().enumerate() {
+        let mut view = SparsePrimaryKeyView::new(key.bytes(), &mut offsets).context(DecodeSnafu)?;
+        view.visit_labels(&mut value, |id, value| {
+            if let Some(&position) = positions.get(&id) {
+                values[position].append_option(value);
+            }
+        })
+        .context(DecodeSnafu)?;
+        for column in &mut values {
+            if column.len() == row {
+                column.append_null();
             }
         }
     }
@@ -540,6 +649,23 @@ mod tests {
     use crate::test_util::{
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
+
+    #[test]
+    fn fallback_excludes_only_previously_discovered_exact_keys() {
+        use crate::series_index::MetricSeriesId;
+
+        let key = |tsid, bytes: &'static [u8]| {
+            ExactSeriesKey::from_ipc_directory(
+                MetricSeriesId { table_id: 3, tsid },
+                bytes::Bytes::from_static(bytes),
+            )
+        };
+        let discovered = [key(7, b"a"), key(7, b"c"), key(9, b"d")];
+        assert!(already_discovered(&key(7, b"a"), Some(&discovered)));
+        assert!(!already_discovered(&key(7, b"b"), Some(&discovered)));
+        assert!(!already_discovered(&key(8, b"a"), Some(&discovered)));
+        assert!(!already_discovered(&key(7, b"a"), None));
+    }
 
     #[tokio::test]
     async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {

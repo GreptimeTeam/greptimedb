@@ -89,21 +89,31 @@ impl TreeNodeRewriter for PlanTreeExpressionSimplifier {
 /// A patch for substrait simply throw timezone away, so when decoding, if columns have different timezone then expected schema, use expected schema's timezone
 pub fn patch_batch_timezone(
     expected_schema: arrow_schema::SchemaRef,
-    mut columns: Vec<ArrayRef>,
+    columns: Vec<ArrayRef>,
 ) -> Result<arrow::record_batch::RecordBatch, ArrowError> {
-    for (expected_field, column) in expected_schema.fields().iter().zip(&mut columns) {
-        let expected_type = expected_field.data_type();
-        if let (
-            DataType::Timestamp(expected_unit, expected_tz),
-            DataType::Timestamp(actual_unit, actual_tz),
-        ) = (expected_type, column.data_type())
-            && expected_unit == actual_unit
-            && expected_tz != actual_tz
-        {
-            *column = arrow::compute::cast(column, expected_type)?;
-        }
-    }
-    arrow::record_batch::RecordBatch::try_new(expected_schema, columns)
+    let patched_columns: Vec<ArrayRef> = expected_schema
+        .fields()
+        .iter()
+        .zip(columns)
+        .map(|(expected_field, column)| {
+            let expected_type = expected_field.data_type();
+            let actual_type = column.data_type();
+
+            // Check if both are timestamp types with different timezones
+            match (expected_type, actual_type) {
+                (
+                    DataType::Timestamp(expected_unit, expected_tz),
+                    DataType::Timestamp(actual_unit, actual_tz),
+                ) if expected_unit == actual_unit && expected_tz != actual_tz => {
+                    // Cast the column to the expected timezone
+                    arrow::compute::cast(&column, expected_type)
+                }
+                _ => Ok(column),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    arrow::record_batch::RecordBatch::try_new(expected_schema.clone(), patched_columns)
 }
 
 fn rewrite_column(

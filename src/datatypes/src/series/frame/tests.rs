@@ -6594,3 +6594,41 @@ mod aggregate_state_histogram_states {
         (batch, decoder)
     }
 }
+
+#[test]
+fn explicit_raw_frames_share_repeated_label_names_without_reusing_changed_names() {
+    let schema = test_schema(&["value"]);
+    let mode = FrameLabelMode::Explicit;
+    let expected = [
+        metric(Some("a"), &[("host", "h0"), ("zone", "z0")]),
+        metric(Some("b"), &[("host", "h1"), ("zone", "z1")]),
+        metric(Some("c"), &[("host", "h2"), ("rack", "r2")]),
+    ];
+    let batches = expected
+        .iter()
+        .enumerate()
+        .flat_map(|(row, labels)| {
+            let chunk = RawSeriesChunk::try_new(
+                &schema,
+                Buffer::from(vec![row as u8]),
+                Some(labels.clone()),
+                RawTimestamps::try_new(vec![1].into()).unwrap(),
+                SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0]))),
+                true,
+            )
+            .unwrap();
+            pack_raw_series_chunk(&schema, mode, None, &chunk).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let frame = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let output = unpack_raw_series_frame(&schema, mode, None, &frame).unwrap();
+    assert_eq!(output.len(), expected.len());
+    for (chunk, labels) in output.iter().zip(&expected) {
+        assert_eq!(chunk.metric.as_ref(), Some(labels));
+    }
+    let first = output[0].metric.as_ref().unwrap();
+    let second = output[1].metric.as_ref().unwrap();
+    for (first, second) in first.tags().iter().zip(second.tags()) {
+        assert!(Arc::ptr_eq(&first.name, &second.name));
+    }
+}

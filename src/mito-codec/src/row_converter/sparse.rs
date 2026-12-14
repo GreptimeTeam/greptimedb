@@ -239,6 +239,8 @@ pub struct SparseOffsetsCache {
     overflow: HashMap<ColumnId, usize>,
     /// Next byte position in the pk to resume parsing from.
     cursor: usize,
+    /// Start of the last value whose end is still at the cursor.
+    last_value_offset: Option<usize>,
     /// True once the decoder has walked past the last tag column (or stopped
     /// on an unknown column id); no further offsets can be discovered.
     finished: bool,
@@ -256,6 +258,7 @@ impl SparseOffsetsCache {
             inline: Vec::new(),
             overflow: HashMap::new(),
             cursor: TAGS_START_OFFSET,
+            last_value_offset: None,
             finished: false,
         }
     }
@@ -264,6 +267,7 @@ impl SparseOffsetsCache {
         self.inline.clear();
         self.overflow.clear();
         self.cursor = TAGS_START_OFFSET;
+        self.last_value_offset = None;
         self.finished = false;
     }
 
@@ -606,11 +610,11 @@ impl SparsePrimaryKeyCodec {
             return None;
         }
 
-        let mut deserializer = Deserializer::new(pk);
-        deserializer.advance(cache.cursor);
+        cache.last_value_offset = None;
         let mut offset = cache.cursor;
-        while deserializer.has_remaining() {
-            let col = u32::deserialize(&mut deserializer).unwrap();
+        while offset < pk.len() {
+            let column = pk[offset..].first_chunk::<COLUMN_ID_ENCODE_SIZE>().unwrap();
+            let col = u32::from_be_bytes(*column);
             offset += COLUMN_ID_ENCODE_SIZE;
             let value_offset = offset;
             cache.insert(col, value_offset);
@@ -620,10 +624,20 @@ impl SparsePrimaryKeyCodec {
                 return None;
             };
 
-            let skip = field.skip_deserialize(pk, &mut deserializer).unwrap();
+            // Sparse tags use the string encoding. The general field decoder is
+            // needed only for the reserved numeric columns.
+            let skip = match col {
+                RESERVED_COLUMN_ID_TABLE_ID | RESERVED_COLUMN_ID_TSID => {
+                    let mut deserializer = Deserializer::new(pk);
+                    deserializer.advance(offset);
+                    field.skip_deserialize(pk, &mut deserializer).unwrap()
+                }
+                _ => crate::row_converter::encoded_string_len(&pk[offset..]).unwrap(),
+            };
             offset += skip;
             cache.cursor = offset;
             if col == column_id {
+                cache.last_value_offset = Some(value_offset);
                 return Some(value_offset);
             }
         }
@@ -653,6 +667,11 @@ impl SparsePrimaryKeyCodec {
         let Some(offset) = self.has_column(pk, cache, column_id) else {
             return Ok(None);
         };
+
+        // The lookup already measured the newly found value while advancing the cursor.
+        if cache.last_value_offset == Some(offset) {
+            return Ok(Some(&pk[offset..cache.cursor]));
+        }
 
         let Some(field) = self.get_field(column_id) else {
             return Ok(None);
@@ -1379,6 +1398,8 @@ mod tests {
             2,
             3,
             4,
+            5,
+            2,
             5,
         ] {
             let encoded_value = codec

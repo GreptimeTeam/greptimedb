@@ -115,6 +115,7 @@
 //! can reach, is the other point at which everything is released.
 
 use std::any::Any;
+use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Formatter};
@@ -129,7 +130,8 @@ use common_query::series_frame::{
     raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_evaluated_series,
     unpack_raw_series,
 };
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::PrimitiveArray;
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -158,7 +160,7 @@ use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
     checked_series_stream, series_execution_plan,
 };
-use crate::grid_series::{LabelSet, label_set, merge_same_labelset};
+use crate::grid_series::merge_same_labelset;
 use crate::native::execute::{field_segments, merge_workspace_bytes, operand_chunk_bytes};
 use crate::native::state::{StateChunk, state_bytes, state_row_of};
 use crate::source::{merge_raw_identity_charging, merge_raw_label_set_charging};
@@ -1243,8 +1245,8 @@ impl SharedExecution {
         // of it has to be held to.
         let declared_ordering = series_frame_ordering(input.schema().as_ref())?;
         let partitions = input.properties().partitioning.partition_count();
-        // Raw frames can be packed from the merged chunks. Aggregate-state frame
-        // output forwards the child's state batches directly.
+        // Evaluated frame output keeps the frame path so queued slices do not
+        // retain backing allocations charged only by their logical length.
         let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
             series_execution_plan(input.as_ref())
         } else {
@@ -2563,7 +2565,7 @@ enum OwnerKey {
     Raw(Vec<u8>),
     /// The Prometheus label set every stored series of one [`SeriesRouting::RawLabelSet`] owner
     /// shares.
-    RawLabelSet(LabelSet),
+    RawLabelSet(PrometheusLabels),
 }
 
 impl OwnerKey {
@@ -2572,12 +2574,50 @@ impl OwnerKey {
     }
 }
 
+/// Groups raw chunks by their nonempty Prometheus labels, sharing the chunk's label storage.
+#[derive(Clone, Debug)]
+struct PrometheusLabels(SeriesLabels);
+
+fn nonempty_labels(metric: &SeriesLabels) -> impl Iterator<Item = (&str, &str)> {
+    metric
+        .name()
+        .filter(|name| !name.is_empty())
+        .map(|name| ("__name__", name))
+        .into_iter()
+        .chain(
+            metric
+                .tags()
+                .iter()
+                .filter(|label| !label.value.is_empty())
+                .map(|label| (label.name.as_ref(), label.value.as_ref())),
+        )
+}
+
+impl PartialEq for PrometheusLabels {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for PrometheusLabels {}
+
+impl PartialOrd for PrometheusLabels {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PrometheusLabels {
+    fn cmp(&self, other: &Self) -> Ordering {
+        nonempty_labels(&self.0).cmp(nonempty_labels(&other.0))
+    }
+}
+
 fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<OwnerKey> {
     if by_label_set {
         let labels = chunk.metric.as_ref().ok_or_else(|| {
             DataFusionError::Execution("a label-routed raw chain carries no labels".into())
         })?;
-        return Ok(OwnerKey::RawLabelSet(label_set(labels)));
+        return Ok(OwnerKey::RawLabelSet(PrometheusLabels(labels.clone())));
     }
     Ok(OwnerKey::Raw(chunk.primary_key.as_slice().to_vec()))
 }
@@ -2588,18 +2628,10 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
 /// the same owner so a label disagreement can be rejected there, instead of being split across
 /// owners that would each look consistent on its own.
 fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
-    use datafusion::arrow::array::Array;
-
-    let metric_bytes = chunk.metric.as_ref().map_or(0, |metric| {
-        metric
-            .name()
-            .map_or(0, |name| name.len())
-            .saturating_add(metric.tags().iter().fold(0usize, |bytes, tag| {
-                bytes
-                    .saturating_add(tag.name.len())
-                    .saturating_add(tag.value.len())
-            }))
-    });
+    let metric_bytes = chunk
+        .metric
+        .as_ref()
+        .map_or(0, SeriesLabels::logical_byte_size);
     // A field is one or more dense segments - a merged chunk carries one per source piece - so this
     // walks them and measures each. Asking the field for a single dense view instead answered `None`
     // for a multi-segment field, which charged nothing for bytes the router then queued. A segment is
@@ -2608,23 +2640,13 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
     let mut fields_bytes = 0usize;
     for segment in field_segments(&chunk.fields) {
         let field_bytes = match segment.dense() {
-            Some(DenseSamplesRef::Float(values)) => values.to_data().get_slice_memory_size()?,
-            Some(DenseSamplesRef::Histogram(histograms)) => histograms
-                .indices()
-                .to_data()
-                .get_slice_memory_size()?
-                .saturating_add(histogram_table_slice_bytes(histograms.batch())?),
-            Some(DenseSamplesRef::Mixed(mixed)) => mixed
-                .floats()
-                .to_data()
-                .get_slice_memory_size()?
-                .saturating_add(
-                    mixed
-                        .histograms()
-                        .indices()
-                        .to_data()
-                        .get_slice_memory_size()?,
-                )
+            Some(DenseSamplesRef::Float(values)) => primitive_slice_bytes(values),
+            Some(DenseSamplesRef::Histogram(histograms)) => {
+                primitive_slice_bytes(histograms.indices())
+                    .saturating_add(histogram_table_slice_bytes(histograms.batch())?)
+            }
+            Some(DenseSamplesRef::Mixed(mixed)) => primitive_slice_bytes(mixed.floats())
+                .saturating_add(primitive_slice_bytes(mixed.histograms().indices()))
                 .saturating_add(histogram_table_slice_bytes(mixed.histograms().batch())?),
             // `segments` hands out dense segments only, so this is unreachable; a zero here is
             // what the whole-field view used to answer for a merged field.
@@ -2643,6 +2665,15 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
                 .saturating_mul(std::mem::size_of::<i64>()),
         )
         .saturating_add(fields_bytes))
+}
+
+/// Arrow's slice charge for a fixed-width primitive buffer and its optional validity bits.
+fn primitive_slice_bytes<T: ArrowPrimitiveType>(array: &PrimitiveArray<T>) -> usize {
+    use datafusion::arrow::array::Array;
+
+    let len = array.len();
+    len.saturating_mul(std::mem::size_of::<T::Native>())
+        .saturating_add(array.nulls().map_or(0, |_| len.div_ceil(8)))
 }
 
 struct PendingGroup {
@@ -2932,10 +2963,51 @@ impl RepartitionStream {
             .take()
     }
 
-    fn finish_group(&mut self, key: &OwnerKey) -> DataFusionResult<()> {
-        let Some(group) = self.groups.remove(key) else {
-            return Ok(());
+    fn finish_next_ready_group(&mut self) -> DataFusionResult<bool> {
+        let ready = |key: &OwnerKey, group: &PendingGroup| {
+            group_ready(
+                group,
+                &self.eof,
+                &self.last_key_from,
+                self.ordering,
+                self.identity_completion,
+                key,
+            )
         };
+        let (key, group) = if self.ordering == SeriesOrdering::KeyThenTime {
+            let Some(entry) = self
+                .groups
+                .first_entry()
+                .filter(|entry| ready(entry.key(), entry.get()))
+            else {
+                return Ok(false);
+            };
+            entry.remove_entry()
+        } else {
+            let after = self
+                .resume_after
+                .as_ref()
+                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+            let Some(key) = self
+                .groups
+                .range::<OwnerKey, _>((after, std::ops::Bound::Unbounded))
+                .find_map(|(key, group)| ready(key, group).then(|| key.clone()))
+            else {
+                return Ok(false);
+            };
+            let Some(group) = self.groups.remove(&key) else {
+                return Ok(false);
+            };
+            (key, group)
+        };
+        self.finish_group(&key, group)?;
+        if self.ordering != SeriesOrdering::KeyThenTime {
+            self.resume_after = Some(key);
+        }
+        Ok(true)
+    }
+
+    fn finish_group(&mut self, key: &OwnerKey, group: PendingGroup) -> DataFusionResult<()> {
         match key {
             OwnerKey::Raw(_) => return self.finish_raw_group(group),
             OwnerKey::RawLabelSet(_) => return self.finish_raw_label_set(group),
@@ -3116,61 +3188,15 @@ impl Stream for RepartitionStream {
                 return Poll::Ready(Some(Err(boxed(DataFusionError::from(&error)))));
             }
             if this.rescan {
-                let next = if this.ordering == SeriesOrdering::KeyThenTime {
-                    this.groups.first_key_value().and_then(|(key, group)| {
-                        group_ready(
-                            group,
-                            &this.eof,
-                            &this.last_key_from,
-                            this.ordering,
-                            this.identity_completion,
-                            key,
-                        )
-                        .then(|| key.clone())
-                    })
-                } else {
-                    match &this.resume_after {
-                        Some(after) => this
-                            .groups
-                            .range((
-                                std::ops::Bound::Excluded(after.clone()),
-                                std::ops::Bound::Unbounded,
-                            ))
-                            .find_map(|(key, group)| {
-                                group_ready(
-                                    group,
-                                    &this.eof,
-                                    &this.last_key_from,
-                                    this.ordering,
-                                    this.identity_completion,
-                                    key,
-                                )
-                                .then(|| key.clone())
-                            }),
-                        None => this.groups.iter().find_map(|(key, group)| {
-                            group_ready(
-                                group,
-                                &this.eof,
-                                &this.last_key_from,
-                                this.ordering,
-                                this.identity_completion,
-                                key,
-                            )
-                            .then(|| key.clone())
-                        }),
+                match this.finish_next_ready_group() {
+                    Ok(true) => {}
+                    Err(error) => {
+                        this.rescan = false;
+                        this.resume_after = None;
+                        this.lease.fail(Arc::new(error));
+                        continue;
                     }
-                };
-                match next {
-                    Some(key) => {
-                        this.resume_after = Some(key.clone());
-                        if let Err(error) = this.finish_group(&key) {
-                            this.rescan = false;
-                            this.resume_after = None;
-                            this.lease.fail(Arc::new(error));
-                            continue;
-                        }
-                    }
-                    None => {
+                    Ok(false) => {
                         // Every pending identity after the resume point was examined and none is
                         // ready; only a new chain or EOF can change that.
                         this.rescan = false;
@@ -3263,15 +3289,9 @@ impl Stream for RepartitionStream {
                                         )
                                 }
                                 OwnerKey::Raw(key) => key.capacity(),
-                                OwnerKey::RawLabelSet(labels) => labels
-                                    .capacity()
-                                    .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>())
-                                    .saturating_add(
-                                        labels
-                                            .iter()
-                                            .map(|(n, v)| n.len().saturating_add(v.len()))
-                                            .sum::<usize>(),
-                                    ),
+                                OwnerKey::RawLabelSet(labels) => nonempty_labels(&labels.0)
+                                    .map(|(name, value)| name.len().saturating_add(value.len()))
+                                    .sum::<usize>(),
                             };
                             let bytes = std::mem::size_of::<PendingGroup>()
                                 .saturating_add(std::mem::size_of::<OwnerKey>())
@@ -3332,10 +3352,7 @@ impl Stream for RepartitionStream {
                                 }
                             }
                         }
-                        // Key-then-time publishes through the ordered rescan above; any other
-                        // ordering publishes this identity as soon as it is ready. The identity
-                        // `finish_group` removes is copied out only when this group is the one being
-                        // published.
+                        // Key-then-time lets the ordered rescan publish the earliest identity.
                         if this.ordering == SeriesOrdering::KeyThenTime {
                             this.rescan = true;
                             this.resume_after = None;
@@ -3348,13 +3365,13 @@ impl Stream for RepartitionStream {
                             this.identity_completion,
                             entry.key(),
                         ) {
-                            Some(entry.key().clone())
+                            Some(entry.remove_entry())
                         } else {
                             None
                         }
                     };
-                    if let Some(key) = ready
-                        && let Err(error) = this.finish_group(&key)
+                    if let Some((key, group)) = ready
+                        && let Err(error) = this.finish_group(&key, group)
                     {
                         this.lease.fail(Arc::new(error));
                     }
@@ -3443,33 +3460,48 @@ impl Routing {
     }
 
     fn output_labels(&self, metric: &SeriesLabels) -> usize {
+        debug_assert!(
+            self.policy != SeriesRouting::RawPrimaryKey,
+            "RawPrimaryKey routing hashes stored keys, not labels",
+        );
+        if self.outputs == 1 {
+            return 0;
+        }
         let mut hasher = XxHash64::with_seed(self.seed);
         match &self.policy {
             SeriesRouting::CanonicalLabels | SeriesRouting::RawLabelSet => {
-                label_set(metric).hash(&mut hasher)
+                hash_labels(metric, &[], &mut hasher);
             }
             SeriesRouting::CanonicalLabelsExcept(excluded) => {
-                let mut labels = label_set(metric);
-                labels.retain(|(name, _)| !excluded.contains(name));
-                labels.hash(&mut hasher);
+                hash_labels(metric, excluded, &mut hasher);
             }
             SeriesRouting::Matching(policy) => {
                 crate::vector_match::group_key(metric, policy).hash(&mut hasher)
             }
-            SeriesRouting::RawPrimaryKey => {
-                debug_assert!(
-                    false,
-                    "RawPrimaryKey routing hashes stored keys, not labels"
-                );
-            }
+            SeriesRouting::RawPrimaryKey => {}
         }
         (hasher.finish() % self.outputs as u64) as usize
     }
 
     fn output_key(&self, key: &[u8]) -> usize {
+        if self.outputs == 1 {
+            return 0;
+        }
         let mut hasher = XxHash64::with_seed(self.seed);
         key.hash(&mut hasher);
         (hasher.finish() % self.outputs as u64) as usize
+    }
+}
+
+fn hash_labels(metric: &SeriesLabels, excluded: &[Arc<str>], hasher: &mut XxHash64) {
+    let labels = || {
+        nonempty_labels(metric)
+            .filter(|(name, _)| !excluded.iter().any(|label| label.as_ref() == *name))
+    };
+    // Preserve the hash of the label slice: prefix the ordered pairs with their count.
+    labels().count().hash(hasher);
+    for label in labels() {
+        label.hash(hasher);
     }
 }
 

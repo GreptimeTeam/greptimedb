@@ -956,12 +956,10 @@ async fn series_across_a_metadata_rollover_counts_its_key_copy() {
     );
 }
 
-/// A memory pool that remembers the highest reservation it ever held and how much each named
-/// consumer held, so a test can see that a scan charged for something while it was alive.
+/// A memory pool that records the live charge for each named consumer.
 #[derive(Debug)]
-struct WatchingPool {
+pub(super) struct WatchingPool {
     inner: datafusion::execution::memory_pool::GreedyMemoryPool,
-    high: std::sync::atomic::AtomicUsize,
     consumers: Mutex<std::collections::HashMap<String, usize>>,
 }
 
@@ -972,21 +970,15 @@ impl std::fmt::Display for WatchingPool {
 }
 
 impl WatchingPool {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             inner: datafusion::execution::memory_pool::GreedyMemoryPool::new(limit),
-            high: std::sync::atomic::AtomicUsize::new(0),
             consumers: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    /// The most bytes any scan using this pool ever had reserved at once.
-    fn high_water(&self) -> usize {
-        self.high.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Bytes currently reserved by one named consumer.
-    fn consumer(&self, name: &str) -> usize {
+    pub(super) fn consumer(&self, name: &str) -> usize {
         self.consumers
             .lock()
             .unwrap()
@@ -996,19 +988,13 @@ impl WatchingPool {
     }
 
     fn record(&self, name: &str, bytes: usize, grow: bool) {
-        {
-            let mut consumers = self.consumers.lock().unwrap();
-            let slot = consumers.entry(name.to_string()).or_default();
-            if grow {
-                *slot += bytes;
-            } else {
-                *slot = slot.saturating_sub(bytes);
-            }
+        let mut consumers = self.consumers.lock().unwrap();
+        let slot = consumers.entry(name.to_string()).or_default();
+        if grow {
+            *slot += bytes;
+        } else {
+            *slot = slot.saturating_sub(bytes);
         }
-        self.high.fetch_max(
-            datafusion::execution::memory_pool::MemoryPool::reserved(&self.inner),
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
 }
 
@@ -1087,7 +1073,7 @@ impl object_store::layers::mock::Read for PeekingRead {
             self.path.clone(),
             start,
             length,
-            self.pool.consumer("ColumnarSamplesKeys"),
+            self.pool.consumer("ColumnarSamplesKeyFrames"),
         ));
         self.inner.open(range).await
     }
@@ -1105,14 +1091,14 @@ impl object_store::layers::mock::Read for PeekingRead {
             self.path.clone(),
             start,
             length,
-            self.pool.consumer("ColumnarSamplesKeys"),
+            self.pool.consumer("ColumnarSamplesKeyFrames"),
         ));
         self.inner.read(range).await
     }
 }
 
 #[tokio::test]
-async fn key_frame_reads_reserve_fetch_and_retained_keys() {
+async fn key_frame_reads_reserve_fetch_and_current_key() {
     use crate::series_index::format::SamplesFormatReader;
     use crate::series_index::samples::reader;
     use datafusion::execution::memory_pool::MemoryPool;
@@ -1121,7 +1107,7 @@ async fn key_frame_reads_reserve_fetch_and_retained_keys() {
     let store = store();
     let meta = super::metadata();
     let format = ColumnarSamplesFormat::default();
-    // All keys share one compressed frame. The pool holds its decoded bytes and retained keys.
+    // All keys share one compressed frame. The pool holds its decoded bytes and the current key.
     let label = "x".repeat(1000);
     let rows = 20u64;
     let keys = (0..rows)
@@ -1138,9 +1124,7 @@ async fn key_frame_reads_reserve_fetch_and_retained_keys() {
     .await;
     let (_, trailer, _, _) = root_page(&store, &handle).await;
     let area = trailer.keys();
-    // What the reader charges for one retained key, plus room for one block's payload buffers.
-    let entry = std::mem::size_of::<ExactSeriesKey>() + 64;
-    let limit = rows as usize * (2 * key_len + entry) + 8 * 1024;
+    let limit = rows as usize * key_len + 8 * 1024;
     let pool = Arc::new(WatchingPool::new(limit));
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
@@ -1163,18 +1147,19 @@ async fn key_frame_reads_reserve_fetch_and_retained_keys() {
     let mut query = super::full_request();
     query.memory_pool = Some(pool.clone());
     reads.lock().unwrap().clear();
-    let batches = reader
-        .read(query)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        rows as usize,
-        batches.iter().map(|b| b.num_rows()).sum::<usize>()
-    );
-    // Every key-area read was paid for before it was issued: the key reservation already held at
-    // least the bytes the read fetches.
+    let mut stream = reader.read(query).unwrap();
+    let mut total_rows = 0;
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        total_rows += batch.num_rows();
+        assert!(pool.consumer("ColumnarSamplesKeyFrames") >= rows as usize * key_len);
+        let current = pool.consumer("ColumnarSamplesCurrentKey");
+        assert!(
+            (key_len..2 * key_len).contains(&current),
+            "expected a charge for one decoded key, observed {current} bytes"
+        );
+    }
+    assert_eq!(rows as usize, total_rows);
+    // The frame reservation covers the bytes of each key-area read before it is issued.
     let key_reads = reads
         .lock()
         .unwrap()
@@ -1192,20 +1177,13 @@ async fn key_frame_reads_reserve_fetch_and_retained_keys() {
     for (_, start, length, reserved) in &key_reads {
         assert!(
             *reserved >= *length as usize,
-            "a {length} byte key-area read at {start} was issued while the key reservation held \
+            "a {length} byte key-area read at {start} was issued while the frame reservation held \
              only {reserved} bytes"
         );
     }
-    // The pool has to hold every retained key, and the scan never asks for more than it has.
-    assert!(
-        pool.high_water() >= rows as usize * (key_len + entry),
-        "high water {} is below the {} bytes of retained keys",
-        pool.high_water(),
-        rows as usize * (key_len + entry)
-    );
     assert_eq!(0, pool.reserved());
 
-    // A pool that cannot pay for one key's peak must fail before any key-area read, including a one-key fallback.
+    // A pool that cannot pay for the current key must fail before any key-area read.
     let pool = Arc::new(WatchingPool::new(key_len));
     let mut query = super::full_request();
     query.memory_pool = Some(pool.clone());
@@ -1235,13 +1213,9 @@ async fn key_frame_reads_reserve_fetch_and_retained_keys() {
     assert_eq!(0, pool.reserved());
 }
 
-/// A series that spans two parts is recognised by the last loaded key of the first part.
-///
-/// That copy outlives every per-part reservation, so it has a consumer of its own: charged while
-/// the boundary key is alive and given back once the boundary is behind the scan. Copying it from
-/// a block's key would retain bytes no reservation pays for.
+/// A series that spans two parts reuses the charged current key from the first part.
 #[tokio::test]
-async fn boundary_key_is_charged_while_it_is_alive() {
+async fn current_key_stays_charged_across_parts() {
     use crate::series_index::format::SamplesFormatReader;
     use crate::series_index::samples::reader;
     use datafusion::execution::memory_pool::MemoryPool;
@@ -1271,34 +1245,26 @@ async fn boundary_key_is_charged_while_it_is_alive() {
     let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
     query.memory_pool = Some(pool.clone());
     let mut stream = reader.read(query).unwrap();
-    // The first part is not finished yet: nothing has been carried across a boundary.
     assert!(
         stream.try_next().await.unwrap().is_some(),
         "the first part holds one block"
     );
-    assert_eq!(
-        0,
-        pool.consumer("ColumnarSamplesBoundaryKey"),
-        "the boundary key must not be charged before the part ends"
-    );
+    let charged = pool.consumer("ColumnarSamplesCurrentKey");
+    assert!(charged >= key.len());
     // The second batch is only produced after the first part handed its last loaded key over.
     assert!(
         stream.try_next().await.unwrap().is_some(),
         "the series continues in the second part"
     );
+    let frame_bytes = pool.consumer("ColumnarSamplesKeyFrames");
     assert!(
-        pool.consumer("ColumnarSamplesKeys") < key.len(),
+        (1..key.len()).contains(&frame_bytes),
         "a continued multi-frame key should retain only the directory and final decoded frame in the group"
     );
-    let charged = pool.consumer("ColumnarSamplesBoundaryKey");
-    assert!(
-        charged >= key.len(),
-        "the boundary key's {charged} charged bytes do not cover its {} bytes",
-        key.len()
-    );
-    // Past the last part the boundary key is no longer needed, so its charge goes back.
+    assert_eq!(charged, pool.consumer("ColumnarSamplesCurrentKey"));
+    // Past the last part the current key's charge goes back.
     assert!(stream.try_next().await.unwrap().is_none());
-    assert_eq!(0, pool.consumer("ColumnarSamplesBoundaryKey"));
+    assert_eq!(0, pool.consumer("ColumnarSamplesCurrentKey"));
     drop(stream);
     assert_eq!(0, pool.reserved());
 }

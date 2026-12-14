@@ -61,16 +61,12 @@ lazy_static! {
         .with_label_values(&["parse_sql"]);
     pub static ref PARSE_PROMQL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["parse_promql"]);
-    pub(crate) static ref ANALYZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
-        .with_label_values(&["analyze_logicalplan"]);
     pub static ref OPTIMIZE_LOGICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_logicalplan"]);
     pub static ref OPTIMIZE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["optimize_physicalplan"]);
     pub static ref CREATE_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["create_physicalplan"]);
-    pub(crate) static ref BUILD_PHYSICAL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
-        .with_label_values(&["build_physicalplan"]);
     pub static ref EXEC_PLAN_ELAPSED: Histogram = QUERY_STAGE_ELAPSED
         .with_label_values(&["execute_plan"]);
     pub static ref MERGE_SCAN_POLL_ELAPSED: Histogram = QUERY_STAGE_ELAPSED

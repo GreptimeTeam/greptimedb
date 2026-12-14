@@ -631,48 +631,6 @@ fn reports_the_earliest_failing_point() {
     );
 }
 
-#[test]
-fn dense_grouped_arithmetic_keeps_sparse_grid_offsets_and_operand_order() {
-    let grid = budget_grid(8);
-    let schema = field_schema(1, &grid);
-    let labels = Labels::from([("job".to_string(), "api".to_string())]);
-    let left_values = [(0, 20.0_f64), (1, 30.0), (2, 40.0), (5, 50.0), (6, 60.0)];
-    let right_values = [(1, 4.0_f64), (2, 8.0), (3, 10.0), (4, 12.0), (5, 5.0)];
-    let to_points = |values: &[(usize, f64)]| {
-        values
-            .iter()
-            .map(|&(point, value)| (point, value.to_bits()))
-            .collect::<Points>()
-    };
-    let left = sparse_series(&schema, &labels, &to_points(&left_values)).unwrap();
-    let right = sparse_series(&schema, &labels, &to_points(&right_values)).unwrap();
-    let expected = to_points(&[(1, 7.5), (2, 5.0), (5, 10.0)]);
-    for cardinality in [
-        Cardinality::ManyToOne(vec![]),
-        Cardinality::OneToMany(vec![]),
-    ] {
-        let matching = BinaryMatching {
-            op: BinaryOp::Div,
-            return_bool: false,
-            labels: MatchingLabels::On(vec![Arc::from("job")]),
-            cardinality,
-            fill: FillValues::default(),
-        };
-        let got = binary_vectors(
-            &matching,
-            &schema,
-            std::slice::from_ref(&left),
-            &schema,
-            std::slice::from_ref(&right),
-        )
-        .unwrap();
-        let [result] = got.as_slice() else {
-            panic!("expected one series: {got:?}")
-        };
-        assert_eq!(points_of(result), expected);
-    }
-}
-
 /// Binary and set operations evaluated by the Prometheus v3.15.0 engine; see the header of
 /// `prometheus_cases.txt`.
 #[test]
@@ -3722,6 +3680,63 @@ fn the_one_field_merge_bills_the_rows_the_multi_field_merge_bills() {
         multi, single,
         "the one-field merge reserved {single} bytes, the multi-field merge {multi}"
     );
+}
+
+#[test]
+fn dense_single_field_merge_preserves_offset_and_float_bits() {
+    let schema = field_schema(1, &budget_grid(12));
+    let metric = metric_of(&Labels::from([(
+        "__name__".to_string(),
+        "dense".to_string(),
+    )]));
+    let values = [-0.0, f64::from_bits(0x7ff8_0000_0000_0010), 6.5];
+    let points = vec![4, 5, 6];
+    let expected = points
+        .iter()
+        .copied()
+        .zip(values.iter().map(|value| value.to_bits()))
+        .collect::<Points>();
+    let mut results = Results::default();
+    results.totals.rows = points.len();
+    results.totals.kept = points.len();
+    results.series.insert(
+        key_of(&metric),
+        ResultRows {
+            metric,
+            groups: vec![0; points.len()],
+            points,
+            values: values
+                .into_iter()
+                .map(|value| Some(GridSample::Float(value)))
+                .collect(),
+        },
+    );
+    let mut admitted = 0;
+    let mut reserve = |total| {
+        admitted = total;
+        Ok(())
+    };
+
+    let output = merge_single_field(vec![results], schema, &mut Budget::new(&mut reserve))
+        .expect("dense one-field merge");
+    let [series] = output.as_slice() else {
+        panic!("expected one result series");
+    };
+    assert_eq!(series.time.as_grid_range().unwrap().start(), 4);
+    // The Prometheus comparison helper normalizes NaN payloads.
+    let mut cursor = series.fields.as_slice()[0].cursor();
+    let actual = series
+        .time
+        .positions()
+        .map(|(position, row)| {
+            let SampleRef::Float(value) = cursor.at(row) else {
+                panic!("expected a dense float sample");
+            };
+            (position, value.to_bits())
+        })
+        .collect::<Points>();
+    assert_eq!(actual, expected);
+    assert!(admitted > 0);
 }
 
 #[test]

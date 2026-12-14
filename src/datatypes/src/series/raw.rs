@@ -44,7 +44,7 @@ pub struct RawTimestamps {
 impl RawTimestamps {
     /// Validates and wraps strictly increasing timestamps; an empty wrapper is valid.
     pub fn try_new(values: ScalarBuffer<i64>) -> Result<Self> {
-        if values.windows(2).any(|pair| pair[0] >= pair[1]) {
+        if has_unordered_timestamps(&values) {
             return invalid_series("raw timestamps must be strictly increasing");
         }
         Ok(Self { values })
@@ -84,6 +84,29 @@ impl RawTimestamps {
             values: self.values.slice(offset, len),
         })
     }
+}
+
+fn has_unordered_timestamps(values: &[i64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if values.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime feature detection verifies that AVX2 is supported.
+        return unsafe { has_unordered_timestamps_avx2(values) };
+    }
+    adjacent_timestamps_unordered(values)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn has_unordered_timestamps_avx2(values: &[i64]) -> bool {
+    adjacent_timestamps_unordered(values)
+}
+
+#[inline(always)]
+fn adjacent_timestamps_unordered(values: &[i64]) -> bool {
+    // A non-short-circuiting reduction lets the compiler vectorize adjacent comparisons.
+    values
+        .windows(2)
+        .fold(false, |unordered, pair| unordered | (pair[0] >= pair[1]))
 }
 
 impl AsRef<[i64]> for RawTimestamps {

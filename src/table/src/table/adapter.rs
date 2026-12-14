@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::stream::{StreamFactoryRef, StreamScanAdapter};
@@ -39,8 +39,6 @@ use crate::table::{TableRef, TableType};
 /// Adapt greptime's [TableRef] to DataFusion's [TableProvider].
 pub struct DfTableProviderAdapter {
     table: TableRef,
-    /// The DataFusion schema derived from the immutable table handle.
-    schema: OnceLock<DfSchemaRef>,
     scan_req: Arc<Mutex<ScanRequest>>,
 }
 
@@ -50,7 +48,6 @@ impl DfTableProviderAdapter {
             supports_pk_dictionary_encoding(&table.table_info().meta.engine);
         Self {
             table,
-            schema: OnceLock::new(),
             scan_req: Arc::new(Mutex::new(ScanRequest {
                 preserve_pk_dictionary_encoding,
                 ..Default::default()
@@ -73,7 +70,6 @@ impl DfTableProviderAdapter {
         })?;
         Ok(Self {
             table: self.table.clone(),
-            schema: self.schema.clone(),
             scan_req: Arc::new(Mutex::new(request.clone())),
         })
     }
@@ -134,17 +130,13 @@ impl std::fmt::Debug for DfTableProviderAdapter {
 #[async_trait::async_trait]
 impl TableProvider for DfTableProviderAdapter {
     fn schema(&self) -> DfSchemaRef {
-        self.schema
-            .get_or_init(|| {
-                let schema = self.table.schema_ref().arrow_schema();
-                let table_info = self.table.table_info();
-                if !supports_pk_dictionary_encoding(&table_info.meta.engine) {
-                    return schema.clone();
-                }
-                let primary_keys = &table_info.meta.primary_key_indices;
-                dictionary_encode_string_columns(schema, |index| primary_keys.contains(&index))
-            })
-            .clone()
+        let table_info = self.table.table_info();
+        let schema = self.table.schema().arrow_schema().clone();
+        if !supports_pk_dictionary_encoding(&table_info.meta.engine) {
+            return schema;
+        }
+        let primary_keys = &table_info.meta.primary_key_indices;
+        dictionary_encode_string_columns(&schema, |index| primary_keys.contains(&index))
     }
 
     fn table_type(&self) -> DfTableType {
@@ -262,44 +254,8 @@ fn is_scan_local(expr: &Expr, schema: &DfSchemaRef) -> bool {
 #[cfg(test)]
 mod tests {
     use datafusion_common::Column as DfColumn;
-    use datatypes::prelude::ConcreteDataType;
-    use datatypes::schema::{ColumnSchema, SchemaBuilder};
 
     use super::*;
-    use crate::metadata::FilterPushDownType;
-    use crate::table::Table;
-    use crate::table::numbers::NumbersTable;
-
-    #[test]
-    fn dictionary_schema_is_shared_with_an_independent_scan_request() {
-        let mut table_info =
-            NumbersTable::table_info(42, "metrics".to_string(), MITO_ENGINE.into());
-        Arc::make_mut(&mut table_info).meta.schema = Arc::new(
-            SchemaBuilder::try_from_columns(vec![
-                ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-                ColumnSchema::new("sample", ConcreteDataType::string_datatype(), true),
-            ])
-            .unwrap()
-            .build()
-            .unwrap(),
-        );
-        let table = Arc::new(Table::new(
-            table_info,
-            FilterPushDownType::Unsupported,
-            NumbersTable::table(42).data_source(),
-        ));
-        let adapter = DfTableProviderAdapter::new(table);
-        let schema = adapter.schema();
-        assert_eq!(
-            schema.field(0).data_type(),
-            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
-        );
-        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
-        assert!(Arc::ptr_eq(&schema, &adapter.schema()));
-        let independent = adapter.clone_for_scan().unwrap();
-        assert!(Arc::ptr_eq(&schema, &independent.schema()));
-        assert!(!Arc::ptr_eq(&adapter.scan_req, &independent.scan_req));
-    }
 
     #[test]
     fn test_is_scan_local_normal_column() {

@@ -59,6 +59,24 @@ fn float_fields(first: Vec<Option<f64>>, second: Option<Vec<Option<f64>>>) -> Se
 }
 
 #[test]
+fn checks_dense_timestamp_buffers_across_vector_and_tail_boundaries() {
+    for rows in [63, 64, 65, 127, 130] {
+        let mut ordered: Vec<i64> = (0..rows).map(|index| i64::from(index - 39)).collect();
+        ordered[0] = i64::MIN;
+        *ordered.last_mut().unwrap() = i64::MAX;
+        assert!(RawTimestamps::try_new(ordered.clone().into()).is_ok());
+        for index in [1, 31, 32, rows as usize - 1] {
+            let mut bad = ordered.clone();
+            bad[index] = bad[index - 1];
+            assert!(RawTimestamps::try_new(bad.clone().into()).is_err());
+            let mut backwards = ordered.clone();
+            backwards.swap(index - 1, index);
+            assert!(RawTimestamps::try_new(backwards.into()).is_err());
+        }
+    }
+}
+
+#[test]
 fn constructors_reject_invalid_chunk_boundaries_and_unordered_timestamps() {
     let schema = schema(&["value"]);
     let key = Buffer::from(vec![1_u8]);

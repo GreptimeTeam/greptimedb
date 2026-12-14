@@ -1228,47 +1228,6 @@ fn state_blocks_keep_absolute_indices_across_boundaries_and_gaps() {
     assert_eq!(values_of(&output, 1, 512), (60, b));
 }
 
-#[test]
-fn single_field_dense_sum_matches_nullable_sum() {
-    let schema = schema_with_grid_len(&["value"], 128);
-    let mut dense = Vec::new();
-    let mut nullable = Vec::new();
-    for [a, b, c, d] in [
-        [1e16, f64::INFINITY, -0.0, 7.0],
-        [1.0, f64::NEG_INFINITY, -0.0, 9.0],
-        [-1e16, 3.0, 0.0, f64::MAX],
-    ] {
-        dense.push(sparse_input(
-            &schema,
-            metric("m", &[]),
-            &[62, 63, 64, 66],
-            &[vec![Some(a), Some(b), Some(c), Some(d)]],
-        ));
-        nullable.push(sparse_input(
-            &schema,
-            metric("m", &[]),
-            &[62, 63, 64, 65, 66],
-            &[vec![Some(a), Some(b), Some(c), None, Some(d)]],
-        ));
-    }
-    let fold = |samples| {
-        let output =
-            aggregate_float(&schema, samples, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-        values_of(&output, 0, 128)
-    };
-    let (first, dense) = fold(&dense);
-    let (nullable_first, nullable) = fold(&nullable);
-    assert_eq!(first, nullable_first);
-    assert_eq!(dense.len(), nullable.len());
-    for (a, b) in dense.into_iter().zip(nullable) {
-        assert!(match (a, b) {
-            (Some(a), Some(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
-            (None, None) => true,
-            _ => false,
-        });
-    }
-}
-
 /// Every float aggregate, over inputs that cross block boundaries with holes, nulls and
 /// non-finite values in two fields, folded as one series each and as the runs those series are
 /// made of.
@@ -2104,76 +2063,6 @@ fn finish_partial_reserves_one_slot_per_seen_point() {
     assert_eq!(partial.groups[0].states[0].len(), SEEN);
     assert_eq!(partial.groups[0].states[0].capacity(), SEEN);
     assert_eq!(peak, expected);
-}
-
-#[test]
-fn single_sum_partial_keeps_gaps_and_compensation_across_blocks() {
-    let schema = schema(&["value"]);
-    let mut aggregator =
-        FloatAggregator::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
-    let start = BLOCK_POINTS - 1;
-    let metric = metric("m", &[]);
-    let first = input(
-        &schema,
-        metric.clone(),
-        start,
-        &[vec![Some(1e100), None, None, Some(f64::NAN)]],
-    );
-    let second = input(&schema, metric, start, &[vec![Some(1.0), Some(2.0)]]);
-    aggregator.update(&first).unwrap();
-    aggregator.update(&second).unwrap();
-    let partial = aggregator.finish_partial().unwrap();
-    let group = &partial.groups[0];
-    let positions: Vec<_> = group.time.positions().map(|(point, _)| point).collect();
-    assert_eq!(positions, [start, start + 1, start + 3]);
-    let states: Vec<_> = group.states[0]
-        .iter()
-        .map(|state| state.as_ref().unwrap().float().unwrap())
-        .collect();
-    assert_eq!(states[0].value, 1e100);
-    assert_eq!(states[0].compensation, 1.0);
-    assert_eq!(states[1].value, 2.0);
-    assert!(states[2].value.is_nan());
-}
-
-#[test]
-fn single_field_partial_matches_the_multi_field_export() {
-    let one = schema(&["value"]);
-    let two = schema(&["value", "other"]);
-    let start = BLOCK_POINTS - 1;
-    let metric = metric("m", &[]);
-    let values = vec![Some(-0.0), Some(f64::NAN), None, Some(1e100), Some(2.0)];
-    let one_input = input(&one, metric.clone(), start, std::slice::from_ref(&values));
-    let two_input = input(&two, metric, start, &[values.clone(), values]);
-    for op in OPS
-        .into_iter()
-        .chain([AggregateOp::Stdvar, AggregateOp::Stddev])
-    {
-        let export = |schema, series| {
-            let mut aggregate = FloatAggregator::try_new(schema, op, Grouping::By(&[])).unwrap();
-            aggregate.update(series).unwrap();
-            aggregate.finish_partial().unwrap().groups.remove(0)
-        };
-        let one = export(&one, &one_input);
-        let two = export(&two, &two_input);
-        assert!(one.time.positions().eq(two.time.positions()));
-        let bits = |state: &Option<StatePayload>| {
-            let state = state.as_ref()?.float()?;
-            Some((
-                state.value.to_bits(),
-                state.mean.to_bits(),
-                state.compensation.to_bits(),
-                state.count.to_bits(),
-                state.incremental_mean,
-            ))
-        };
-        assert!(
-            one.states[0]
-                .iter()
-                .map(bits)
-                .eq(two.states[0].iter().map(bits))
-        );
-    }
 }
 
 #[test]

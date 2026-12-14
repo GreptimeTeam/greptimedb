@@ -136,7 +136,12 @@ impl NativeChunk {
 pub(crate) fn raw_bytes(chunk: &RawSeriesChunk) -> usize {
     std::mem::size_of::<RawSeriesChunk>()
         .saturating_add(buffer_bytes(&chunk.primary_key))
-        .saturating_add(chunk.metric.as_ref().map_or(0, metric_bytes))
+        .saturating_add(
+            chunk
+                .metric
+                .as_ref()
+                .map_or(0, SeriesLabels::logical_owned_bytes),
+        )
         .saturating_add(buffer_bytes(chunk.time.as_buffer().inner()))
         .saturating_add(fields_bytes(&chunk.fields))
 }
@@ -540,17 +545,6 @@ impl Drop for NodeBuffer {
     }
 }
 
-/// The bytes a metric name holds: its name and each tag's name and value, one row per label.
-fn metric_bytes(metric: &SeriesLabels) -> usize {
-    metric.name().map_or(0, |name| name.len())
-        + std::mem::size_of_val(metric.tags())
-        + metric
-            .tags()
-            .iter()
-            .map(|tag| tag.name.len() + tag.value.len())
-            .sum::<usize>()
-}
-
 /// What a map node applies.
 struct MapRuntime {
     ops: Arc<[MapOp]>,
@@ -727,39 +721,34 @@ impl InstantRuntime {
         {
             return Err(series_changed());
         }
-        if !chunk.is_last {
-            self.held = self.held.saturating_add(raw_bytes(&chunk));
-            self.chunks.push(chunk);
+        let closing = chunk.is_last;
+        self.held = self.held.saturating_add(raw_bytes(&chunk));
+        self.chunks.push(chunk);
+        if !closing {
             return Ok(None);
         }
-        if self.chunks.is_empty() {
-            return self.select(std::slice::from_ref(&chunk)).map(Some);
-        }
-        let mut chunks = std::mem::take(&mut self.chunks);
-        chunks.push(chunk);
-        self.held = 0;
-        self.select(&chunks).map(Some)
+        self.gather().map(Some)
     }
 
-    /// The last sample at or before each grid point of the complete series, as one chunk.
-    fn select(&mut self, chunks: &[RawSeriesChunk]) -> Result<EvaluatedChunk> {
-        let Some(first) = chunks.first() else {
+    /// Selects the instants of the buffered series and frees the buffer.
+    fn gather(&mut self) -> Result<EvaluatedChunk> {
+        let chunk = self.select()?;
+        self.chunks.clear();
+        self.chunks.shrink_to_fit();
+        self.held = 0;
+        Ok(chunk)
+    }
+
+    /// The last sample at or before each grid point of the buffered series, as one chunk.
+    fn select(&mut self) -> Result<EvaluatedChunk> {
+        let Some(first) = self.chunks.first() else {
             return Err(DataFusionError::Execution(
                 "the instant selection holds no series to select".to_string(),
             ));
         };
         let metric = first.metric.clone().ok_or_else(no_labels)?;
-        let field_count = self.schema.fields.len();
-        let (owned_ticks, owned_fields);
-        let (ticks, fields) = if let [chunk] = chunks
-            && chunk.fields.len() == field_count
-        {
-            (&chunk.time, &chunk.fields)
-        } else {
-            owned_ticks = buffered_time(chunks)?;
-            owned_fields = buffered_fields(chunks, field_count)?;
-            (&owned_ticks, &owned_fields)
-        };
+        let ticks = buffered_time(&self.chunks)?;
+        let fields = buffered_fields(&self.chunks, self.schema.fields.len())?;
         // The selection compares window times, and `timestamp()` reports payloads; on a millisecond
         // input both are the stored ticks.
         let (mut payloads, mut windows) = (Vec::new(), Vec::new());
@@ -784,14 +773,13 @@ impl InstantRuntime {
         };
         // Matrix rows follow `SeriesNormalize`, which drops a row stale in any field; every other
         // selection follows `InstantManipulate`, which reads the marker from the first field only.
-        let first_field;
-        let staleness = if self.selection.value != InstantValue::MatrixRows
-            && let [first, _, ..] = fields.as_slice()
-        {
-            first_field = SeriesFields::one(first.clone());
-            &first_field
+        let staleness = if self.selection.value == InstantValue::MatrixRows {
+            fields.clone()
         } else {
             fields
+                .get(0)
+                .cloned()
+                .map_or_else(|| fields.clone(), SeriesFields::one)
         };
         let grid = Arc::clone(&self.selection.output_grid);
         let spec = grid.spec();
@@ -825,7 +813,7 @@ impl InstantRuntime {
             };
             let Some(index) = select_instant_at(
                 window_time,
-                staleness,
+                &staleness,
                 selection_at,
                 selection_lookback,
                 selection_offset,
@@ -846,7 +834,7 @@ impl InstantRuntime {
                     .timestamps()
                     .map_err(crate::grid_series::external)?
                     .to_vec();
-                return self.project(&metric, time, fields, &indices, &timestamps);
+                return self.project(&metric, time, &fields, &indices, &timestamps);
             }
             self.output.begin_series();
             let mut cursors: Vec<RowCursor<'_>> = fields.iter().map(Samples::cursor).collect();
@@ -876,7 +864,7 @@ impl InstantRuntime {
         }
         let (mut indices, mut timestamps) = select_instants(
             window_time,
-            staleness,
+            &staleness,
             spec.start_ms..=grid_end_ms(spec),
             spec.step_ms,
             self.selection.lookback_ms,
@@ -891,7 +879,7 @@ impl InstantRuntime {
                 .unzip();
         }
         if !self.selection.value.reports_samples() {
-            return self.project(&metric, time, fields, &indices, &timestamps);
+            return self.project(&metric, time, &fields, &indices, &timestamps);
         }
         if let [field] = fields.as_slice()
             && let Some(DenseSamplesRef::Float(values)) = field.dense()
@@ -1268,6 +1256,13 @@ impl RetainedInput {
         let mut bytes = 0usize;
         for boundary in self.boundaries() {
             let chunks = &self.series[boundary];
+            if complete_grid_chunk(chunks, width).is_some() {
+                bytes = bytes.checked_add(std::mem::size_of::<Series>())?;
+                if width > 1 {
+                    bytes = bytes.checked_add(width.checked_mul(samples)?)?;
+                }
+                continue;
+            }
             let mut runs = 0usize;
             let mut segments = 0usize;
             for chunk in chunks {
@@ -1308,6 +1303,20 @@ impl RetainedInput {
         let mut assembled = Vec::with_capacity(self.ends.len());
         for boundary in self.boundaries() {
             let chunks = &self.series[boundary];
+            if let Some((chunk, range)) = complete_grid_chunk(chunks, schema.fields.len()) {
+                let time = GridRange::try_new(grid.clone(), range.start(), range.len())
+                    .map_err(series_error)?;
+                assembled.push(
+                    Series::try_new(
+                        schema,
+                        chunk.metric.clone(),
+                        TimeAxis::Grid(time),
+                        chunk.fields.clone(),
+                    )
+                    .map_err(series_error)?,
+                );
+                continue;
+            }
             let metric = chunks
                 .first()
                 .map(|chunk| chunk.metric.clone())
@@ -1362,6 +1371,17 @@ impl RetainedInput {
         self.tables.shrink_to_fit();
         self.held = 0;
     }
+}
+
+/// Recognizes the case where assembling a complete series preserves its field representation.
+fn complete_grid_chunk(chunks: &[Series], width: usize) -> Option<(&Series, &GridRange)> {
+    let [chunk] = chunks else { return None };
+    let range = chunk
+        .time
+        .as_grid_range()
+        .filter(|range| !range.is_empty())?;
+    (chunk.fields.len() == width && chunk.fields.iter().all(|field| field.dense().is_some()))
+        .then_some((chunk, range))
 }
 
 /// A binary, set or `info` node: retains both operands until they end, then assembles their logical
@@ -2381,22 +2401,24 @@ const BUFFER_HEADER_BYTES: usize = 64;
 /// An upper bound of the bytes a [`GridSeriesBuilder`] allocates for a result of `fields` float
 /// fields whose positions are a subset of `rows` positions in `runs` runs.
 ///
-/// Keeping `kept` rows in `split` runs costs `2 * kept + 4` entries per growing column.
-/// An axis with several runs holds a growing span vector, its shared span array, and the
-/// cumulative row counts. Dropping a position splits at most one run, so
-/// `split <= min(kept, runs + rows - kept)`
+/// Keeping `kept` rows in `split` runs costs `2 * kept + 4` entries per growing column plus a span
+/// per run. Dropping a position splits at most one run, so `split <= min(kept, runs + rows - kept)`
 /// and the maximum is at one end of that range. Pass `runs = rows` when the result's positions are
 /// not a subset of the input's.
 fn built_workspace_bytes(rows: usize, runs: usize, fields: usize) -> Result<usize> {
     let cost = |kept: usize, split: usize| {
         let capacity = kept.checked_mul(2)?.checked_add(4)?;
+        let indices = capacity.checked_mul(std::mem::size_of::<usize>())?;
         let validity = kept.div_ceil(8).checked_mul(2)?.checked_add(64)?;
         let field = capacity
             .checked_mul(std::mem::size_of::<f64>())?
             .checked_add(validity)?;
         let spans = split
-            .checked_mul(3 * std::mem::size_of::<GridSpan>() + 2 * std::mem::size_of::<usize>())?;
-        fields.checked_mul(field)?.checked_add(spans)
+            .checked_mul(2 * std::mem::size_of::<GridSpan>() + 2 * std::mem::size_of::<usize>())?;
+        fields
+            .checked_mul(field)?
+            .checked_add(indices)?
+            .checked_add(spans)
     };
     let runs = runs.min(rows);
     let fragmented = rows.checked_add(runs).map(|total| total.div_ceil(2));

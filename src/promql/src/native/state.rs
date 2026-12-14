@@ -19,7 +19,7 @@
 //! ([`PartialAggregate`]) and frame state ([`StateSeries`]) keeps a field with no contribution
 //! absent rather than zero, so a later merge does not count it.
 
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::sync::Arc;
 
 use datafusion::arrow::array::Array;
@@ -171,19 +171,7 @@ pub(crate) fn state_row_bytes(row: &crate::aggregate::state::StateRow) -> usize 
                 .map(|field| slice_bytes(field))
                 .fold(0usize, usize::saturating_add),
         )
-        .saturating_add(
-            row.metric
-                .name()
-                .map_or(0, str::len)
-                .saturating_add(size_of_val(row.metric.tags()))
-                .saturating_add(
-                    row.metric
-                        .tags()
-                        .iter()
-                        .map(|tag| tag.name.len().saturating_add(tag.value.len()))
-                        .sum::<usize>(),
-                ),
-        )
+        .saturating_add(row.metric.logical_owned_bytes())
         .saturating_add(
             row.time
                 .runs()
@@ -215,19 +203,7 @@ pub(crate) fn state_bytes(chunk: &StateChunk) -> usize {
     };
     let series_bytes = series.iter().fold(0usize, |total, series| {
         let runs = series.time.runs().count();
-        let labels = series
-            .metric
-            .name()
-            .map_or(0, str::len)
-            .saturating_add(size_of_val(series.metric.tags()))
-            .saturating_add(
-                series
-                    .metric
-                    .tags()
-                    .iter()
-                    .map(|tag| tag.name.len().saturating_add(tag.value.len()))
-                    .sum::<usize>(),
-            );
+        let labels = series.metric.logical_owned_bytes();
         let fields = series
             .states
             .capacity()

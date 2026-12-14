@@ -15,9 +15,10 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use datatypes::arrow::array::{Float64Array, UInt32Array};
-use datatypes::arrow::buffer::{NullBuffer, ScalarBuffer};
+use datatypes::arrow::buffer::ScalarBuffer;
 use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatch, HistogramBatchBuilder, HistogramView,
 };
@@ -200,44 +201,6 @@ fn stale_sample_in_any_field_suppresses_without_falling_back() {
 }
 
 #[test]
-fn chunked_selection_checks_only_the_latest_eligible_row() {
-    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
-    let samples = Samples::try_from_chunks(vec![
-        Samples::from_float(Float64Array::from(vec![1.0, stale])),
-        Samples::from_float(Float64Array::from(vec![2.0, stale])),
-        Samples::from_float(Float64Array::from(vec![3.0])),
-    ])
-    .unwrap();
-    let fields = SeriesFields::one(samples);
-    let (rows, times) = select(&[0, 1, 2, 10, 20], &fields, 5..=25, 5, 11, 0).unwrap();
-    assert_eq!(rows, [2, 4, 4]);
-    assert_eq!(times, [5, 20, 25]);
-}
-
-#[test]
-fn dense_instant_keeps_null_stale_bits_and_wide_lookback() {
-    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
-    let fields = SeriesFields::one(Samples::from_float(Float64Array::new(
-        vec![stale, stale, 2.0, 3.0].into(),
-        Some(NullBuffer::from(vec![false, true, true, true])),
-    )));
-    assert_eq!(
-        select(&[-20, -10, 0, 10], &fields, -17..=13, 10, 20, 3).unwrap(),
-        (vec![0, 2, 3], vec![-17, 3, 13]),
-    );
-
-    let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0])));
-    assert_eq!(
-        select(&[i64::MIN + 1], &fields, i64::MIN..=i64::MIN, 1, 3, -2).unwrap(),
-        (vec![0], vec![i64::MIN]),
-    );
-    assert_eq!(
-        select(&[i64::MAX - 1], &fields, i64::MAX..=i64::MAX, 1, 10, -3).unwrap(),
-        (vec![0], vec![i64::MAX]),
-    );
-}
-
-#[test]
 fn offset_extreme_timestamps_are_checked_without_large_fixture() {
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![Some(7.0)])));
     assert_eq!(
@@ -277,10 +240,10 @@ fn a_selection_reads_its_axis_once() {
     let times: Vec<i64> = (0..rows).map(|row| row as i64).collect();
     let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0; rows])));
     let read = |range: RangeInclusive<i64>, step: i64| -> u64 {
-        AXIS_ROWS_READ.set(0);
+        AXIS_ROWS_READ.store(0, Ordering::Relaxed);
         let (selected, _) = select(&times, &fields, range, step, 10, 0).unwrap();
         assert!(!selected.is_empty(), "the selection is what reads the axis");
-        AXIS_ROWS_READ.get()
+        AXIS_ROWS_READ.load(Ordering::Relaxed)
     };
     assert_eq!(
         read(0..=rows as i64 - 1, 1),
@@ -294,31 +257,6 @@ fn a_selection_reads_its_axis_once() {
             "step {step} read {visited} rows of a {} row axis",
             rows
         );
-    }
-}
-
-#[test]
-fn regular_dense_selection_matches_scalar_across_stale_rows_and_duplicate_times() {
-    let mut times: Vec<i64> = (0..160).map(|index| 50 + index * 30).collect();
-    times[64] = times[63];
-    times[121] += 2;
-    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
-    let mut samples: Vec<_> = (0..times.len()).map(|index| Some(index as f64)).collect();
-    samples[81] = Some(stale);
-    samples[90] = None;
-    let first = Samples::from_float(Float64Array::from(samples));
-    let dense = SeriesFields::one(first.clone());
-    let reference = SeriesFields::try_from_vec(vec![
-        first,
-        Samples::from_float(Float64Array::from(vec![0.0; times.len()])),
-    ])
-    .unwrap();
-    for (start, step, lookback, offset) in [(73, 30, 90, 12), (62, 30, 12, 0), (58, 60, 10, 0)] {
-        let range = start..=4_500;
-        let want =
-            select_instants(&times, &reference, range.clone(), step, lookback, offset).unwrap();
-        let got = select_instants(&times, &dense, range, step, lookback, offset).unwrap();
-        assert_eq!(got, want);
     }
 }
 

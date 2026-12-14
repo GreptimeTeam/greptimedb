@@ -219,6 +219,16 @@ async fn test_partial_hits_overlaps_and_eof_preserve_order() {
     );
     assert_eq!((stats.cache_hit, stats.cache_miss), (2, 1));
     assert_eq!((stats.cached_bytes, stats.cached_fragments), (4, 2));
+
+    let (warm, stats) = cache
+        .fetch(1, 10, &[6..10, 1..3, 10..10, 3..5], &reader)
+        .await
+        .unwrap();
+    assert_eq!(warm[..3], second);
+    assert_eq!(warm[3], Bytes::from_static(&[3, 4]));
+    assert_eq!((stats.cache_hit, stats.cache_miss), (3, 0));
+    assert_eq!((stats.cached_bytes, stats.cached_fragments), (8, 5));
+    assert_eq!(stats.loaded_bytes, 0);
     assert_eq!(observation.loaded.load(Ordering::Relaxed), 3);
     assert_eq!(
         cache

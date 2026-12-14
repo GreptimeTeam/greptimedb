@@ -28,6 +28,7 @@ use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
 use store_api::storage::consts::ReservedColumnId;
 
+use crate::cache::columnar::SampleDiscoveryCache;
 use crate::error::{InvalidRecordBatchSnafu, Result};
 use crate::series_index::MetricSeriesId;
 use crate::series_index::identity::ExactSeriesKey;
@@ -319,6 +320,15 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
 
+    /// Resolves a metadata cache entry when this reader pins an immutable sample file.
+    fn sample_discovery_cache<'a>(
+        &self,
+        _table_id: Option<u32>,
+        _predicates: &mut dyn Iterator<Item = Option<(u32, &'a str)>>,
+    ) -> Option<SampleDiscoveryCache> {
+        None
+    }
+
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
         &self,
@@ -338,6 +348,7 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     }
 
     /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
+    /// When the request selects exact keys, a typed Put block carries a key from that selection.
     fn read_for_merge(
         &self,
         request: SamplesReadRequest,
