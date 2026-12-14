@@ -95,6 +95,8 @@ mod tail_replay_test;
 mod truncate_test;
 #[cfg(test)]
 mod wal_replay_test;
+#[cfg(test)]
+mod write_pipeline_test;
 
 #[cfg(test)]
 mod copy_region_from_test;

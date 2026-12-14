@@ -28,6 +28,8 @@ pub const TYPE_LABEL: &str = "type";
 const CACHE_EVICTION_CAUSE: &str = "cause";
 /// Reason to flush.
 pub const FLUSH_REASON: &str = "reason";
+/// Reason to wait for writes in flight.
+const DRAIN_REASON: &str = "reason";
 /// File type label.
 pub const FILE_TYPE_LABEL: &str = "file_type";
 /// Region worker id label.
@@ -118,6 +120,21 @@ lazy_static! {
             &[STAGE_LABEL],
             // 0.01 ~ 1000
             exponential_buckets(0.01, 10.0, 6).unwrap(),
+        )
+        .unwrap();
+    /// Number of writes whose WAL append is in flight in each worker.
+    pub static ref WRITE_INFLIGHT_BATCHES: IntGaugeVec = register_int_gauge_vec!(
+            "greptime_mito_write_inflight_batches",
+            "mito writes whose WAL append is in flight in each worker",
+            &[WORKER_LABEL]
+        ).unwrap();
+    /// Elapsed time a worker waits for its writes in flight, by the reason it waits.
+    pub static ref WRITE_DRAIN_ELAPSED: HistogramVec = register_histogram_vec!(
+            "greptime_mito_write_drain_elapsed",
+            "mito elapsed time waiting for writes in flight",
+            &[DRAIN_REASON],
+            // 0.001 ~ 100
+            exponential_buckets(0.001, 10.0, 6).unwrap(),
         )
         .unwrap();
     /// Counter of rows to write.

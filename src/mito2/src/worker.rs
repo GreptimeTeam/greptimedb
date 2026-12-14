@@ -37,6 +37,8 @@ mod handle_write;
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
 pub(crate) use handle_drop::remove_region_dir_once;
+#[cfg(test)]
+pub(crate) use handle_write::test_hooks as write_test_hooks;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -75,7 +77,7 @@ use crate::lease::{GrantedLeases, NodeLease};
 use crate::manifest::action::RegionEdit;
 use crate::memtable::bulk::CompactDispatcher;
 use crate::memtable::{MemtableBuilderProvider, MemtableId};
-use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_STALLING};
+use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_INFLIGHT_BATCHES, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
 use crate::region::{
     CatchupRegions, CatchupRegionsRef, MitoRegion, MitoRegionRef, OpeningRegions,
@@ -102,6 +104,7 @@ use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_manifest::RegionEditQueues;
+use crate::worker::handle_write::{DrainReason, InFlightWrites};
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -826,6 +829,9 @@ impl<S: LogStore> WorkerStarter<S> {
             opening_regions: opening_regions.clone(),
             sender: sender.clone(),
             receiver,
+            inflight_writes: InFlightWrites::new(
+                WRITE_INFLIGHT_BATCHES.with_label_values(&[&id_string]),
+            ),
             wal_flush_receiver: self.wal.subscribe_flush_candidates(),
             wal: self.wal,
             object_store_manager: self.object_store_manager.clone(),
@@ -1277,6 +1283,8 @@ struct RegionWorkerLoop<S> {
     sender: Sender<WorkerRequestWithTime>,
     /// Request receiver.
     receiver: Receiver<WorkerRequestWithTime>,
+    /// Writes whose WAL append is in flight.
+    inflight_writes: InFlightWrites,
     /// WAL of the engine.
     wal: Wal<S>,
     /// Shared WAL pressure candidates, independently of memory-pressure wakeups.
@@ -1477,12 +1485,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     }
                     // Notifications reset the loop's sleep, so they must also
                     // check periodic work even when the candidate list is empty.
-                    self.handle_periodical_tasks();
+                    self.handle_periodical_tasks().await;
+                    continue;
+                }
+                result = self.inflight_writes.wait_front() => {
+                    self.apply_front_write(result).await;
                     continue;
                 }
                 _ = &mut sleep => {
                     // Timeout. Checks periodical tasks.
-                    self.handle_periodical_tasks();
+                    self.handle_periodical_tasks().await;
                     continue;
                 }
             }
@@ -1538,9 +1550,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .await;
             self.sweep_deferred_lease_work().await;
 
-            self.handle_periodical_tasks();
+            self.handle_periodical_tasks().await;
         }
 
+        self.drain_writes(DrainReason::Stop).await;
         self.clean().await;
 
         info!("Exit region worker thread {}", self.id);
@@ -1581,6 +1594,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         general_requests: &mut Vec<WorkerRequest>,
         bulk_requests: &mut Vec<SenderBulkRequest>,
     ) {
+        // Any request other than a write may change a region's state.
+        if !general_requests.is_empty() || !ddl_requests.is_empty() {
+            self.drain_writes(DrainReason::Request).await;
+        }
         for worker_req in general_requests.drain(..) {
             match worker_req {
                 WorkerRequest::Write(_) | WorkerRequest::BatchWrite(_) | WorkerRequest::Ddl(_) => {
@@ -1679,8 +1696,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // Handles all write requests first. So we can alter regions without
         // considering existing write requests.
-        self.handle_write_requests(write_requests, bulk_requests, true)
-            .await;
+        if ddl_requests.is_empty() {
+            self.pipeline_write_requests(write_requests, bulk_requests)
+                .await;
+        } else {
+            self.handle_write_requests(write_requests, bulk_requests, true)
+                .await;
+        }
 
         for ddl in ddl_requests.drain(..) {
             let region_id = ddl.region_id;
@@ -1778,7 +1800,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 
     /// Handle periodical tasks such as region auto flush.
-    fn handle_periodical_tasks(&mut self) {
+    async fn handle_periodical_tasks(&mut self) {
         let interval = CHECK_REGION_INTERVAL.as_millis() as i64;
         if self
             .time_provider
@@ -1787,6 +1809,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         {
             return;
         }
+        // A reload and the update of a region's latest topic entry id when its memtables are
+        // empty read the region's last entry id, which must cover every write in flight.
+        self.drain_writes(DrainReason::Periodical).await;
 
         self.last_periodical_check_millis = self.time_provider.current_time_millis();
 
@@ -1973,7 +1998,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if let Some(region) = self.regions.get_region(region_id) {
             if downgrade {
                 // Fence writes here: writes the worker handles later see
-                // Downgrading, and earlier ones have finished. This only
+                // Downgrading, and earlier ones have finished, as the worker
+                // drained its writes in flight before this request. This only
                 // changes a writable or staging leader, but always fences
                 // promotions issued before.
                 region.manifest_ctx.begin_downgrade(region_id);

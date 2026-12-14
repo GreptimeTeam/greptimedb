@@ -43,8 +43,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         {
             return;
         }
-        // The worker writes a region inline and a Follower takes no writes, so every
-        // acknowledged write has an entry id at or below the one read below.
+        // The worker drained its writes in flight before it got here and a Follower takes no
+        // writes, so every acknowledged write has an entry id at or below the one read below.
+        debug_assert!(self.inflight_writes.is_empty());
         if !region.is_follower() {
             warn!(
                 "Region {region_id} waits for a reload but is {:?}, not reloading it",

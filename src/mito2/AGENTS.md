@@ -47,6 +47,12 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
+its WAL append completes, then writes the memtables in submission order and answers the waiters.
+Every region state change the worker makes drains the writes in flight first (`drain_writes`). A
+memtable freeze is the only change that may happen while a write is in flight, so a write applies
+to the region's current mutable memtable.
+
 When reconstructing primary key bytes, follow the writer's ordering. Mito encodes
 raw tags in declared primary key order. Metric-engine sparse keys encode table ID
 and TSID first, then non-null labels in label-name order.
