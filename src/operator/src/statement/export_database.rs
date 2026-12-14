@@ -22,7 +22,7 @@ use common_datasource::file_format::Format;
 use common_datasource::object_store::build_backend_for_write;
 use common_datasource::packed_writer::{PackedTableWriter, PackedWriter};
 use common_meta::key::table_route::TableRouteValue;
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use session::context::QueryContextRef;
@@ -42,7 +42,7 @@ use crate::statement::database_copy::{
 };
 use crate::statement::export_logical_tables::writers::{ExportWriteBudget, retain_error};
 use crate::statement::export_logical_tables::{LogicalTableExport, LogicalTableExportLimits};
-use crate::statement::export_timing::format_export_summary;
+use crate::statement::export_timing::{format_export_summary, idle_parallelism_warning};
 
 /// A validated request-scoped selection, not a metadata snapshot or an ACL token.
 pub struct PreparedDatabaseExport {
@@ -210,6 +210,11 @@ impl StatementExecutor {
         output_files.sort();
         let req = &plan.request;
         let parallelism = parse_parallelism_from_option_map(&req.with);
+        if let Some(warning) =
+            idle_parallelism_warning(&req.location, &req.with, parallelism, plan.jobs.len())
+        {
+            warn!("{warning}");
+        }
         let budget = ExportWriteBudget::new(parallelism);
         let packed = if is_packed_export(&req.with) {
             let store = build_backend_for_write(
@@ -325,7 +330,7 @@ impl StatementExecutor {
         };
         info!(
             "{}",
-            format_export_summary(&req.location, &jobs, wall, pack_finish)
+            format_export_summary(&req.location, &jobs, parallelism, wall, pack_finish)
         );
         Ok(DatabaseExportSummary {
             rows: jobs.iter().map(|job| job.rows).sum(),

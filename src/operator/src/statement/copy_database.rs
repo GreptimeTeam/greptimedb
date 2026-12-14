@@ -22,7 +22,7 @@ use common_datasource::lister::{Lister, Source};
 use common_datasource::object_store::{
     LocalFileAccess, RemoteStorageAccess, build_backend, build_backend_for_write,
 };
-use common_telemetry::{debug, error, info, tracing};
+use common_telemetry::{debug, error, info, tracing, warn};
 use futures::future::try_join_all;
 use object_store::Entry;
 use session::context::QueryContextRef;
@@ -38,7 +38,7 @@ use crate::statement::database_copy::{
     database_import_source, parse_parallelism_from_option_map, prepare_database_export_files,
     validate_database_directory, validate_database_export_layout,
 };
-use crate::statement::export_timing::format_export_summary;
+use crate::statement::export_timing::{format_export_summary, idle_parallelism_warning};
 
 pub(crate) const COPY_DATABASE_TIME_START_KEY: &str = "start_time";
 pub(crate) const COPY_DATABASE_TIME_END_KEY: &str = "end_time";
@@ -72,6 +72,11 @@ impl StatementExecutor {
             req.catalog_name, req.schema_name, req.location, req.time_range, parallelism
         );
         let num_tables = tables.len();
+        if let Some(warning) =
+            idle_parallelism_warning(&req.location, &req.with, parallelism, num_tables)
+        {
+            warn!("{warning}");
+        }
 
         let suffix = Format::try_from(&req.with)
             .context(error::ParseFileFormatSnafu)?
@@ -134,7 +139,7 @@ impl StatementExecutor {
         let jobs = try_join_all(tasks).await?;
         info!(
             "{}",
-            format_export_summary(&req.location, &jobs, started.elapsed(), None)
+            format_export_summary(&req.location, &jobs, parallelism, started.elapsed(), None)
         );
         let exported_rows = jobs.iter().map(|job| job.rows).sum();
         Ok(Output::new_with_affected_rows(exported_rows))

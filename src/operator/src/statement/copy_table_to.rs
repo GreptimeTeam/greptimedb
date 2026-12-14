@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt64Array, make_array};
 use arrow::datatypes::DataType;
@@ -40,6 +41,7 @@ use datafusion_common::TableReference as DfTableReference;
 use datafusion_expr::LogicalPlanBuilder;
 use futures::StreamExt;
 use object_store::ObjectStore;
+use object_store::layers::WrittenBytesLayer;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
@@ -218,6 +220,7 @@ impl StatementExecutor {
             connection,
             managed,
             packed,
+            timer.written_bytes(),
         )
         .await?;
         Ok(timer.finish(req.table_name.clone(), rows))
@@ -239,6 +242,7 @@ impl StatementExecutor {
             connection,
             None,
             None,
+            &Arc::default(),
         )
         .await
     }
@@ -253,6 +257,7 @@ impl StatementExecutor {
         connection: &HashMap<String, String>,
         managed: Option<(&ExportWriteBudget, &CancellationToken)>,
         packed: Option<PackedTableWriter>,
+        written: &Arc<AtomicU64>,
     ) -> Result<usize> {
         let output = if managed.is_none() {
             output
@@ -270,7 +275,7 @@ impl StatementExecutor {
         if let (Some((budget, token)), Some(packed)) = (managed, packed) {
             return stream_to_managed_parquet_with_packed(
                 stream,
-                ManagedParquetDestination::Packed(packed),
+                ManagedParquetDestination::Packed(packed.with_written_bytes(written.clone())),
                 budget,
                 token,
             )
@@ -290,11 +295,14 @@ impl StatementExecutor {
             .with_context(|| error::UnexpectedSnafu {
                 violated: format!("Expected filename, path: {location}"),
             })?;
+        let store = backend
+            .object_store
+            .layer(WrittenBytesLayer::new(written.clone()));
         if let Some((budget, token)) = managed {
             stream_to_managed_parquet_with_packed(
                 stream,
                 ManagedParquetDestination::Object {
-                    store: backend.object_store,
+                    store,
                     path: filename,
                 },
                 budget,
@@ -302,7 +310,7 @@ impl StatementExecutor {
             )
             .await
         } else {
-            Self::stream_to_file(stream, format, backend.object_store, &filename).await
+            Self::stream_to_file(stream, format, store, &filename).await
         }
     }
 }
@@ -564,6 +572,7 @@ mod tests {
             &connection,
             Some((&budget, &token)),
             None,
+            &Arc::default(),
         )
         .await;
         assert!(matches!(
@@ -578,6 +587,7 @@ mod tests {
             let shared = PackedWriter::new(store.clone()).unwrap();
             let packed = PackedTableWriter::new(shared, "audit".into(), id, true);
             let token = CancellationToken::new();
+            let written = Arc::new(AtomicU64::new(0));
             let result = StatementExecutor::copy_to_file_managed(
                 &access,
                 &RemoteStorageAccess::unrestricted(),
@@ -587,6 +597,7 @@ mod tests {
                 &connection,
                 Some((&budget, &token)),
                 Some(packed),
+                &written,
             )
             .await;
             let path = format!("table-{id}.parquet");
@@ -606,10 +617,12 @@ mod tests {
                 assert!(!store.exists(&path).await.unwrap());
             } else {
                 assert_eq!(result.unwrap(), 3);
-                let reader = ParquetRecordBatchReaderBuilder::try_new(
-                    store.read(&path).await.unwrap().to_bytes(),
-                )
-                .unwrap();
+                let bytes = store.read(&path).await.unwrap().to_bytes();
+                assert_eq!(
+                    written.load(std::sync::atomic::Ordering::Relaxed),
+                    bytes.len() as u64
+                );
+                let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
                 assert_eq!(reader.metadata().file_metadata().num_rows(), 3);
             }
         }
@@ -838,6 +851,55 @@ mod tests {
             }
             assert_eq!(outputs[0], outputs[1]);
             assert_eq!(budget.available(), (1, 64 * 1024 * 1024));
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_counts_bytes_written_to_each_format() {
+        let directory = common_test_util::temp_dir::create_temp_dir("copy_written_bytes");
+        let access = LocalFileAccess::sandboxed(directory.path()).unwrap();
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "value",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let batch = RecordBatch::new(
+            schema.clone(),
+            vec![Arc::new(datatypes::vectors::Int32Vector::from_vec(vec![1, 2, 3])) as _],
+        )
+        .unwrap();
+        for (file, format, compression) in [
+            ("t.csv.gz", "csv", "gzip"),
+            ("t.json", "json", ""),
+            ("t.parquet", "parquet", ""),
+        ] {
+            let options = HashMap::from([
+                ("format".to_string(), format.to_string()),
+                ("compression_type".to_string(), compression.to_string()),
+            ]);
+            let path = directory.path().join(file);
+            let written = Arc::new(AtomicU64::new(0));
+            let rows = StatementExecutor::copy_to_file_managed(
+                &access,
+                &RemoteStorageAccess::unrestricted(),
+                &Format::try_from(&options).unwrap(),
+                Output::new_with_record_batches(
+                    RecordBatches::try_new(schema.clone(), vec![batch.clone()]).unwrap(),
+                ),
+                url::Url::from_file_path(&path).unwrap().as_str(),
+                &HashMap::new(),
+                None,
+                None,
+                &written,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows, 3);
+            assert_eq!(
+                written.load(std::sync::atomic::Ordering::Relaxed),
+                std::fs::metadata(&path).unwrap().len(),
+                "{file}"
+            );
         }
     }
 }

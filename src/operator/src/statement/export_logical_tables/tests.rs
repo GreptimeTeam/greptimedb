@@ -321,12 +321,14 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
         .build_operator();
     let connection = HashMap::new();
     let access = LocalFileAccess::Disabled;
+    let written = Arc::new(AtomicU64::new(0));
     let result = LogicalExportDestination::new(
         location.as_str(),
         &connection,
         &access,
         &RemoteStorageAccess::unrestricted(),
         None,
+        &written,
     )
     .await;
     assert!(matches!(
@@ -344,6 +346,7 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
         &access,
         &RemoteStorageAccess::unrestricted(),
         Some(packed.clone()),
+        &written,
     )
     .await
     .unwrap();
@@ -366,6 +369,11 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
     index
         .validate_membership(["cpu.v1", "empty", "requests"])
         .unwrap();
+    // Every stream the unit handed to the pack is counted once.
+    assert_eq!(
+        written.load(std::sync::atomic::Ordering::Relaxed),
+        index.tables.iter().map(|table| table.length).sum::<u64>()
+    );
 }
 
 #[tokio::test]
@@ -678,7 +686,9 @@ async fn supported_metric_types_parquet_roundtrip() {
                     &unit,
                     stream(vec![input.clone()]),
                     match &writer {
-                        Some(writer) => LogicalExportDestination::Packed(writer.clone()),
+                        Some(writer) => {
+                            LogicalExportDestination::Packed(writer.clone(), Arc::default())
+                        }
                         None => LogicalExportDestination::Object(store.clone()),
                     },
                     export_limits(),
@@ -865,7 +875,7 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
             &unit,
             stream(vec![input]),
             match &packed {
-                Some(packed) => LogicalExportDestination::Packed(packed.clone()),
+                Some(packed) => LogicalExportDestination::Packed(packed.clone(), Arc::default()),
                 None => LogicalExportDestination::Object(store.clone()),
             },
             limits,

@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-job timing for the `COPY DATABASE ... TO` logs.
+//! Per-job timing and written bytes for the `COPY DATABASE ... TO` logs.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -22,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use common_base::readable_size::ReadableSize;
 use common_recordbatch::adapter::RecordBatchMetrics;
 use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
 use datatypes::schema::SchemaRef;
@@ -36,6 +38,8 @@ pub(crate) struct ExportJobStats {
     /// The table name, or `<physical> (<n> logical tables)` for a Metric group.
     pub(crate) name: String,
     pub(crate) rows: usize,
+    /// Bytes the job's writers accepted for its output files or pack streams.
+    pub(crate) bytes: u64,
     /// From the job start to its writer closing.
     pub(crate) elapsed: Duration,
     /// From the job start to the first non-empty batch.
@@ -55,8 +59,12 @@ impl fmt::Display for ExportJobStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: rows={}, elapsed={:.3?}, first_batch=",
-            self.name, self.rows, self.elapsed
+            "{}: rows={}, bytes={}, elapsed={:.3?}, throughput={}/s, first_batch=",
+            self.name,
+            self.rows,
+            ReadableSize(self.bytes),
+            self.elapsed,
+            throughput(self.bytes, self.elapsed)
         )?;
         match self.first_batch {
             Some(first_batch) => write!(f, "{first_batch:.3?}")?,
@@ -74,6 +82,7 @@ impl fmt::Display for ExportJobStats {
 /// Times one export job from its start until its writer closes.
 pub(crate) struct ExportJobTimer {
     scan: Arc<ScanTiming>,
+    written: Arc<AtomicU64>,
 }
 
 struct ScanTiming {
@@ -98,7 +107,13 @@ impl ExportJobTimer {
                 wait_nanos: AtomicU64::new(0),
                 first_batch: OnceLock::new(),
             }),
+            written: Arc::default(),
         }
+    }
+
+    /// The counter the job's writers add their written bytes to.
+    pub(crate) fn written_bytes(&self) -> &Arc<AtomicU64> {
+        &self.written
     }
 
     /// Awaits the query that opens the scan and counts its time as scan wait.
@@ -123,6 +138,7 @@ impl ExportJobTimer {
         ExportJobStats {
             name,
             rows,
+            bytes: self.written.load(Ordering::Relaxed),
             elapsed: self.scan.started.elapsed(),
             first_batch: self.scan.first_batch.get().copied(),
             scan_wait: Duration::from_nanos(self.scan.wait_nanos.load(Ordering::Relaxed)),
@@ -130,19 +146,46 @@ impl ExportJobTimer {
     }
 }
 
-/// Formats the one-line summary of an export request.
+/// Returns a warning when an explicit `parallelism` option exceeds the number of jobs.
+pub(crate) fn idle_parallelism_warning(
+    location: &str,
+    options: &HashMap<String, String>,
+    parallelism: usize,
+    jobs: usize,
+) -> Option<String> {
+    (options.contains_key("parallelism") && parallelism > jobs).then(|| {
+        format!(
+            "Export to {location}: parallelism={parallelism} exceeds jobs={jobs}, so {} job slots stay idle",
+            parallelism - jobs
+        )
+    })
+}
+
+/// Formats the one-line summary of an export request. `sum_*` values add up
+/// every job, so they can exceed `wall` when jobs run concurrently.
 pub(crate) fn format_export_summary(
     location: &str,
     jobs: &[ExportJobStats],
+    parallelism: usize,
     wall: Duration,
     pack_finish: Option<Duration>,
 ) -> String {
     let rows = jobs.iter().map(|job| job.rows).sum::<usize>();
+    let bytes = jobs.iter().map(|job| job.bytes).sum::<u64>();
+    let elapsed = jobs.iter().map(|job| job.elapsed).sum::<Duration>();
     let scan_wait = jobs.iter().map(|job| job.scan_wait).sum::<Duration>();
     let write = jobs.iter().map(ExportJobStats::write).sum::<Duration>();
+    let busy_workers = if wall.is_zero() {
+        0.0
+    } else {
+        elapsed.as_secs_f64() / wall.as_secs_f64()
+    };
     let mut summary = format!(
-        "Export to {location} finished: jobs={}, rows={rows}, wall={wall:.3?}, sum_scan_wait={scan_wait:.3?}, sum_write={write:.3?}",
-        jobs.len()
+        "Export to {location} finished: jobs={}, parallelism={parallelism}, rows={rows}, bytes={}, wall={wall:.3?}, throughput={}/s, sum_elapsed={elapsed:.3?}, avg_busy_workers={busy_workers:.2}, utilization={:.1}%, sum_scan_wait={scan_wait:.3?}, sum_write={write:.3?}",
+        jobs.len(),
+        ReadableSize(bytes),
+        throughput(bytes, wall),
+        busy_workers * 100.0 / parallelism as f64
     );
     if let Some(pack_finish) = pack_finish {
         summary.push_str(&format!(", pack_finish={pack_finish:.3?}"));
@@ -158,6 +201,13 @@ pub(crate) fn format_export_summary(
     }
     summary.push(']');
     summary
+}
+
+fn throughput(bytes: u64, over: Duration) -> ReadableSize {
+    if over.is_zero() {
+        return ReadableSize(0);
+    }
+    ReadableSize((bytes as f64 / over.as_secs_f64()) as u64)
 }
 
 /// Measures from the consumer's first poll for a batch until the batch is ready,
@@ -231,6 +281,7 @@ mod tests {
         ExportJobStats {
             name: name.to_string(),
             rows,
+            bytes: rows as u64 * 1024 * 1024,
             elapsed: Duration::from_secs(elapsed),
             first_batch: None,
             scan_wait: Duration::from_secs(scan_wait),
@@ -287,11 +338,13 @@ mod tests {
         let summary = format_export_summary(
             "s3://bucket/dir/",
             &jobs,
-            Duration::from_secs(90),
+            4,
+            Duration::from_secs(80),
             Some(Duration::from_secs(2)),
         );
+        // 280s of job time over 80s is 3.5 busy workers out of 4.
         assert!(summary.starts_with(
-            "Export to s3://bucket/dir/ finished: jobs=7, rows=28, wall=90.000s, sum_scan_wait=28.000s, sum_write=252.000s, pack_finish=2.000s, slowest=["
+            "Export to s3://bucket/dir/ finished: jobs=7, parallelism=4, rows=28, bytes=28.0MiB, wall=80.000s, throughput=358.4KiB/s, sum_elapsed=280.000s, avg_busy_workers=3.50, utilization=87.5%, sum_scan_wait=28.000s, sum_write=252.000s, pack_finish=2.000s, slowest=["
         ));
         let slowest = summary.split_once("slowest=[").unwrap().1;
         let names = slowest
@@ -300,10 +353,32 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, ["t7", "t6", "t5", "t4", "t3"]);
         assert!(slowest.starts_with(
-            "t7: rows=7, elapsed=70.000s, first_batch=none, scan_wait=7.000s, write=63.000s"
+            "t7: rows=7, bytes=7.0MiB, elapsed=70.000s, throughput=102.4KiB/s, first_batch=none, scan_wait=7.000s, write=63.000s"
         ));
 
-        let summary = format_export_summary("dir/", &jobs[..1], Duration::from_secs(1), None);
+        let summary = format_export_summary("dir/", &jobs[..1], 8, Duration::from_secs(10), None);
         assert!(!summary.contains("pack_finish"));
+        // One 10s job cannot keep more than one of eight workers busy.
+        assert!(summary.contains("avg_busy_workers=1.00, utilization=12.5%"));
+
+        let summary = format_export_summary("dir/", &[], 1, Duration::ZERO, None);
+        assert!(summary.contains(
+            "throughput=0B/s, sum_elapsed=0.000ns, avg_busy_workers=0.00, utilization=0.0%"
+        ));
+    }
+
+    #[test]
+    fn warns_only_when_requested_parallelism_exceeds_jobs() {
+        let requested = HashMap::from([("parallelism".to_string(), "8".to_string())]);
+        assert_eq!(
+            idle_parallelism_warning("dir/", &requested, 8, 1).as_deref(),
+            Some("Export to dir/: parallelism=8 exceeds jobs=1, so 7 job slots stay idle")
+        );
+        assert_eq!(idle_parallelism_warning("dir/", &requested, 8, 8), None);
+        // The CPU-count default is not a request.
+        assert_eq!(
+            idle_parallelism_warning("dir/", &HashMap::new(), 8, 1),
+            None
+        );
     }
 }
