@@ -3614,6 +3614,13 @@ fn single_sample_folds_merge_into_the_complete_answer() {
             ];
             let answer = aggregate_answer(&schema, &input, op);
             let complete = answered_histogram(&answer, 0, 0);
+            if (left_sum, right_sum) == (-0.0, -0.0) {
+                assert_eq!(
+                    complete.sum.to_bits(),
+                    0.0f64.to_bits(),
+                    "{op:?}: two -0.0 sums add to +0.0"
+                );
+            }
             let (left, right) = (
                 histogram(sample(0, left_sum)),
                 histogram(sample(1, right_sum)),
@@ -3631,12 +3638,7 @@ fn single_sample_folds_merge_into_the_complete_answer() {
             let merged = final_histogram_answer(op, &[left, right])
                 .unwrap()
                 .expect("an answer");
-            for (path, answer) in [("one sample, then a state", pushed), ("two states", merged)] {
-                assert_eq!(
-                    answer.sum.to_bits(),
-                    complete.sum.to_bits(),
-                    "{op:?} {left_sum} + {right_sum}, {path}"
-                );
+            for answer in [pushed, merged] {
                 assert_histogram_bits(&answered_row(&answer).view(0).unwrap(), &complete);
             }
         }
@@ -3680,6 +3682,110 @@ fn a_second_histogram_is_admitted_with_the_compensation_its_add_allocates() {
         assert!(
             peak >= retained,
             "{op:?}: admitted at most {peak} bytes, then retained {retained}"
+        );
+    }
+}
+
+/// One histogram over 65,537 custom bounds: its bounds dominate its bytes, and Arrow doubles a list
+/// buffer as it appends, so a batch built from it takes about twice the bounds' bytes.
+fn wide_custom_histogram() -> GridSample {
+    let bounds: Vec<f64> = (0..65_537).map(f64::from).collect();
+    histogram_sample(
+        CUSTOM_BUCKETS,
+        &[(0, 1.0)],
+        &bounds,
+        1.0,
+        1.0,
+        CounterResetHint::Unknown,
+    )
+}
+
+/// The export of a fold that holds one wide histogram and no compensation admits the payload it
+/// builds: the export builds a compensation with the value's layout, and both batches double their
+/// buffers.
+#[test]
+fn a_single_histogram_is_admitted_for_the_payload_it_exports() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let series = histogram_series(&schema, "a", vec![(0, wide_custom_histogram())]);
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        aggregator.update(&series).unwrap();
+        let mut peak = 0;
+        let partial = aggregator
+            .finish_partial_budgeted(|bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let payload = only_payload(&partial).heap_bytes();
+        assert!(
+            payload <= peak,
+            "{op:?}: admitted at most {peak} bytes, then exported {payload}"
+        );
+    }
+}
+
+/// The finish of a group that holds one wide histogram and no compensation admits what it holds at
+/// once: the state, the answer in its row, and the series built from it, whose buffers doubled as
+/// they grew. Covered for the fold's finish and for the merge's, whose state read the exported
+/// compensation as none.
+#[test]
+fn a_single_histogram_is_admitted_for_the_answer_it_finishes() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let GridSample::Histogram(sample) = wide_custom_histogram() else {
+        unreachable!("a histogram sample")
+    };
+    let cases = [
+        (AggregateOp::Sum, AggregateStateKind::HistogramSum),
+        (AggregateOp::Avg, AggregateStateKind::HistogramAvg),
+    ];
+    for (op, kind) in cases {
+        let answer = finished_histogram(op, &HistogramAccumulator::from_sample(&sample))
+            .unwrap()
+            .expect("an answer")
+            .heap_bytes();
+        let input = [histogram_series(
+            &schema,
+            "a",
+            vec![(0, wide_custom_histogram())],
+        )];
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        aggregator.update(&input[0]).unwrap();
+        let state = aggregator.state_bytes();
+        let mut peak = 0;
+        let output = aggregator
+            .finish_budgeted(|bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let held = state + answer + crate::grid_series::series_bytes(&output[0]);
+        assert!(
+            held <= peak,
+            "{op:?} fold: admitted at most {peak} bytes, then held {held}"
+        );
+
+        let partial = partial_state(op, &schema, &input);
+        let row = histogram_state_row(
+            kind,
+            &schema,
+            partial.groups[0].metric.clone(),
+            &[Some(only_payload(&partial))],
+        );
+        let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+        merger.merge_row(&row, |_| Ok(())).unwrap();
+        let state = merger.state_bytes();
+        let mut peak = 0;
+        let output = merger
+            .finish_budgeted(|bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let held = state + answer + crate::grid_series::series_bytes(&output[0]);
+        assert!(
+            held <= peak,
+            "{op:?} merge: admitted at most {peak} bytes, then held {held}"
         );
     }
 }
