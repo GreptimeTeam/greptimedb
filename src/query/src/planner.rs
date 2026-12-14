@@ -2022,16 +2022,12 @@ mod tests {
         .query_engine()
     }
 
-    /// Plans `query` at the single evaluation point 300s and returns the logical plan together
-    /// with the physical plan a frontend dispatch would build from it.
-    async fn plan_route_snapshot(
+    /// The logical plan of `query` at the single evaluation point 300s.
+    async fn plan_route_logical(
         engine: &QueryEngineRef,
         query_ctx: &QueryContextRef,
         query: &str,
-    ) -> (
-        LogicalPlan,
-        Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-    ) {
+    ) -> LogicalPlan {
         let stmt = QueryLanguageParser::parse_promql(
             &PromQuery {
                 query: query.to_string(),
@@ -2044,14 +2040,30 @@ mod tests {
             query_ctx,
         )
         .unwrap();
-        let plan = engine
+        engine
             .planner()
             .plan(&stmt, query_ctx.clone())
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// [`plan_route_logical`], plus the physical plan a frontend dispatch would build from it, or
+    /// the error that dispatch reported instead.
+    async fn try_plan_route_snapshot(
+        engine: &QueryEngineRef,
+        query_ctx: &QueryContextRef,
+        query: &str,
+    ) -> std::result::Result<
+        (
+            LogicalPlan,
+            Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        ),
+        datafusion::error::DataFusionError,
+    > {
+        let plan = plan_route_logical(engine, query_ctx, query).await;
         let context = engine.engine_context(query_ctx.clone()).unwrap();
-        let physical = context.state().create_physical_plan(&plan).await.unwrap();
-        (plan, physical)
+        let physical = context.state().create_physical_plan(&plan).await?;
+        Ok((plan, physical))
     }
 
     /// The regions each merge scan in `physical` dispatches its region plan to.
@@ -2073,7 +2085,9 @@ mod tests {
     /// series by time: a sample at 60s and one at 240s land one per region, so a window the region
     /// plan evaluates answers nothing while one that stays above the merge sees both. The metadata
     /// decides which - the first two topologies declare no partition column, the third declares the
-    /// time index - while the routes of the last two are the same.
+    /// time index - while the routes of the last two are the same. Where the metadata hides the
+    /// split, the outer topk reads a frame the regions compute themselves, so physical planning
+    /// refuses that statement instead of merging one region's share of a series.
     #[tokio::test]
     async fn test_native_promql_rate_route_snapshot_over_split_routes() {
         use common_time::Timestamp;
@@ -2104,23 +2118,35 @@ mod tests {
                 "unpartitioned metadata over one region",
                 &one_region,
                 1,
-                [true, true, false],
+                [Some(true), Some(true), Some(false)],
             ),
             (
                 "unpartitioned metadata over two regions cut by time",
                 &split_regions,
                 2,
-                [true, true, false],
+                [Some(true), Some(true), None],
             ),
             (
                 "metadata partitioned by time over two regions cut by time",
                 &declared_split,
                 2,
-                [true, true, true],
+                [Some(true), Some(true), Some(true)],
             ),
         ] {
-            for (query, raw) in queries.into_iter().zip(raw_frames) {
-                let (plan, physical_plan) = plan_route_snapshot(engine, &query_ctx, query).await;
+            for (query, frame) in queries.into_iter().zip(raw_frames) {
+                let Some(raw) = frame else {
+                    let error = try_plan_route_snapshot(engine, &query_ctx, query)
+                        .await
+                        .expect_err("a frame the regions compute cannot merge a split series");
+                    assert!(
+                        error.to_string().contains("may split a series"),
+                        "{topology}: {query}: unexpected refusal: {error}"
+                    );
+                    continue;
+                };
+                let (plan, physical_plan) = try_plan_route_snapshot(engine, &query_ctx, query)
+                    .await
+                    .unwrap();
                 let display = plan.display_indent().to_string();
                 let physical = datafusion::physical_plan::displayable(physical_plan.as_ref())
                     .indent(true)
@@ -2144,8 +2170,8 @@ mod tests {
         }
 
         for query in queries {
-            let (flat, _) = plan_route_snapshot(&one_region, &query_ctx, query).await;
-            let (cut, _) = plan_route_snapshot(&split_regions, &query_ctx, query).await;
+            let flat = plan_route_logical(&one_region, &query_ctx, query).await;
+            let cut = plan_route_logical(&split_regions, &query_ctx, query).await;
             assert_eq!(
                 flat.display_indent().to_string(),
                 cut.display_indent().to_string(),
