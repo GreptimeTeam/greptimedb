@@ -29,13 +29,13 @@
 //! neither run is the other's oracle.
 //!
 //! The native run plans two trees, and both are checked in the plans the engines really executed.
-//! Both halves of the split live in the frontend one: the Partial `FusedSeriesExec` reads the
-//! regions' raw frames through a `SeriesRepartitionExec` that routes whole series by their stored key
-//! out to the four partitions the execution was asked for - or, for a per-series segment the
-//! analyzer accepts instead, the region's `SeriesScanExec` itself, which is already that wide - and
-//! the Final `FusedSeriesExec` above it reads that state through a second `SeriesRepartitionExec`
-//! that gathers each group's contributions where they are folded. The raw `SeriesScanExec` behind the
-//! producer's merge is in the separately captured region physical plan. The fused node publishes the
+//! A splittable aggregate runs its Partial `FusedSeriesExec` in the region tree, beside the
+//! region's `SeriesScanExec`, which is already as wide as the four partitions the execution was
+//! asked for; the Final `FusedSeriesExec` in the frontend tree reads that state through the
+//! `MergeScanExec`, routed by a `SeriesRepartitionExec` that gathers each group's contributions
+//! where they are folded, or directly when one owner folds everything. A producer the analyzer keeps
+//! above the regions instead reads the regions' raw frames through a `SeriesRepartitionExec` that
+//! routes whole series by their stored key, and its Final reads it in the same frontend tree. The fused node publishes the
 //! values it folded from them; the metric is read after the result stream was drained, the only point
 //! at which it is complete. Both trees are checked independently through [`PhysicalPlanWrapper`],
 //! which both query engines install, so what is checked is the plan that ran rather than a re-plan
@@ -252,10 +252,10 @@ impl PhysicalPlanWrapper for NativePlanObserver {
     }
 }
 
-/// The native nodes one query's captured plans hold: Partial producers and Final merges. Both halves
-/// of a split aggregate are planned in the frontend tree above the region boundary, so a Final reads
-/// the Partial producer itself through its own state router; [`assert_finalize_routes_partial_state`]
-/// matches the two by identity, and the producer's typed state-frame schema is checked separately.
+/// The native nodes one query's captured plans hold, from the frontend and the region trees: Partial
+/// producers and Final merges. [`assert_finalize_routes_partial_state`] matches a Final to a
+/// producer in its own tree by identity, and to a producer on the regions by the state-frame schema
+/// the merge scan delivers.
 #[derive(Default)]
 struct NativeCapture {
     fused: Vec<Arc<dyn ExecutionPlan>>,
@@ -1629,16 +1629,16 @@ fn through_cooperative(node: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan>
     }
 }
 
-/// Asserts the frontend Final folds the Partial producer's state through its own state router.
+/// Asserts the frontend Final folds the Partial producer's state.
 ///
 /// A split aggregate exports one `Partial` state per group per owner, and the `Final` half finishes
 /// every group's contributions where they meet, so the Final's physical planning routes its state
 /// input: to a single owner when it folds one group or one histogram's bounds
-/// (`histogram_quantile` over a `le`-only grouping), and out to the session's width otherwise. Both
-/// halves of the split are planned in the frontend, and the region boundary is planned under the
-/// producer, so the Final's router reads the captured Partial producer itself - not a region merge
-/// scan - and the producer keeps the width its raw-frame router gave it. The router re-declares the
-/// Partial state frame and routes canonical labels, never raw keys.
+/// (`histogram_quantile` over a `le`-only grouping), and out to the session's width otherwise. The
+/// router re-declares the Partial state frame and routes canonical labels, never raw keys. It reads
+/// the producer itself when both halves are in the frontend tree, and the region `MergeScanExec`
+/// when the producer runs on the regions; a single-partition merge scan already has one owner and
+/// needs no router.
 /// Whether `node` reads the series scan itself: its only input is the region-local scan or the
 /// raw-frame router that widens it to the owner width.
 ///
