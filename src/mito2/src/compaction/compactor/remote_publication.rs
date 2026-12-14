@@ -132,11 +132,14 @@ impl RemotePublication {
         self.validate_result(region, &output)?;
         let ctx = &region.manifest_ctx;
         let hook = region.plugins.get::<RegionHookRef>();
+        let cancellation = self.0.task.cancel_token();
         let claim_at_write = hook.is_none();
         if let Some(hook) = hook {
             {
-                let manager = ctx.manifest_manager.read().await;
-                let manifest = ctx.remote_compaction_manifest(&manager)?;
+                let manager = ctx
+                    .read_manifest_for_remote_compaction(&cancellation)
+                    .await?;
+                let manifest = manager.manifest();
                 self.validate_current(region, &manifest, &output.files_to_add)?;
                 self.claim(region.region_id)?;
             }
@@ -153,8 +156,9 @@ impl RemotePublication {
 
         // An older executor may not echo newer FileMeta fields. Only its input
         // identities are evidence of completion; the edit uses the DN's snapshot.
+        let edit = output.into_region_edit();
         let (edit, version) = ctx
-            .update_manifest_for_remote_compaction(output.into_region_edit(), |manifest, edit| {
+            .update_manifest_for_remote_compaction(edit, &cancellation, |manifest, edit| {
                 self.validate_current(region, manifest, &edit.files_to_add)?;
                 // Index builds can republish an input since the pick. Record the
                 // entries this unit actually removes, not the pick-time metadata.
