@@ -155,12 +155,11 @@ fn write_operators(
             );
         } else if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
             let _ = writeln!(s, "projection={:?}", projection.expr());
-        } else if node.is::<CooperativeExec>() {
-            let _ = writeln!(s, "coop");
-        } else if crate::optimizer::slice_agg_cache::is_round_robin_repartition(&node) {
-            // RoundRobinBatch only redistributes rows across partitions without
-            // changing them; omit it so cached slices are shared across adaptive
-            // scan partition counts.
+        } else if node.is::<CooperativeExec>()
+            || crate::optimizer::slice_agg_cache::is_round_robin_repartition(&node)
+        {
+            // An adaptive scan can replace CooperativeExec with RoundRobinBatch.
+            // Neither changes the rows in a slice, so neither contributes to the key.
         } else if node.is::<RegionScanExec>() {
             break;
         } else {
