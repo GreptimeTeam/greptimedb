@@ -59,6 +59,7 @@ use promql_parser::parser::{
 use query::parser::{
     DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
 };
+use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -606,6 +607,24 @@ async fn do_instant_query(
     query_ctx: QueryContextRef,
 ) -> PrometheusJsonResponse {
     let (metric_name, result_type) = retrieve_metric_name_and_result_type(prom_query.expr());
+    if let Some((timestamp, value)) = string_literal_sample(&prom_query) {
+        // A planned query is checked and hooked by the executor, so the literal answer, which
+        // reads the parsed expression instead, asks for the same checks itself.
+        try_call_return_response!(
+            handler
+                .check_query_permission_parsed(std::slice::from_ref(&prom_query), &query_ctx)
+                .await
+        );
+        try_call_return_response!(
+            handler
+                .pre_execute_unplanned(&prom_query, query_ctx.clone())
+                .await
+        );
+        return PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+            result_type: ValueType::String.to_string(),
+            result: PromQueryResult::String(Some((timestamp, value.to_string()))),
+        }));
+    }
     // Create the collector here so one strong reference spans planning, execution and the response;
     // the planner and executor find it by query id through the registry.
     let collector = query_ctx.remote_query_id().map(promql_annotation_collector);
@@ -689,11 +708,20 @@ pub async fn range_query(
         );
     }
     let promql_expr = prom_query.expr();
-    // Prometheus rejects a range-vector expression in a range query even when start == end,
-    // which the planner cannot tell apart from an instant query.
-    if promql_expr.value_type() == ValueType::Matrix {
-        let err = query::promql::error::RangeVectorInRangeQuerySnafu.build();
-        return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
+    // Prometheus rejects a range-vector or string expression in a range query even when
+    // start == end, which the planner cannot tell apart from an instant query.
+    match promql_expr.value_type() {
+        ValueType::Matrix => {
+            let err = query::promql::error::RangeVectorInRangeQuerySnafu.build();
+            return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
+        }
+        ValueType::String => {
+            return PrometheusJsonResponse::error(
+                StatusCode::InvalidArguments,
+                "invalid expression type \"string\" for range query, must be Scalar or instant Vector",
+            );
+        }
+        _ => {}
     }
 
     let metric_name_discovery =
@@ -1469,6 +1497,25 @@ pub(crate) fn retrieve_metric_name_and_result_type(
         promql_expr_to_metric_name(promql_expr),
         promql_expr.value_type(),
     )
+}
+
+/// The `(timestamp, value)` a bare string literal evaluates to.
+fn string_literal_sample(prom_query: &ParsedPromQuery) -> Option<(f64, &str)> {
+    let QueryStatement::Promql(eval_stmt, _) = prom_query.statement() else {
+        return None;
+    };
+    let PromqlExpr::StringLiteral(literal) = unparenthesized(&eval_stmt.expr) else {
+        return None;
+    };
+    let millis = signed_millis_since_epoch(eval_stmt.start).ok()?;
+    Some((millis as f64 / 1000.0, literal.val.as_str()))
+}
+
+fn unparenthesized(mut expr: &PromqlExpr) -> &PromqlExpr {
+    while let PromqlExpr::Paren(paren) = expr {
+        expr = paren.expr.as_ref();
+    }
+    expr
 }
 
 fn current_schema_metric_targets(
@@ -3240,6 +3287,146 @@ mod tests {
             Some(
                 "invalid expression type \"range vector\" for range query, must be Scalar or instant Vector"
             )
+        );
+        assert!(handler.queries.lock().unwrap().is_empty());
+    }
+
+    fn string_query_handler(deny_operation: bool) -> Arc<TestPrometheusHandler> {
+        Arc::new(TestPrometheusHandler {
+            catalog_manager: MemoryCatalogManager::new(),
+            deny_operation,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn run_instant_string_query(
+        handler: &Arc<TestPrometheusHandler>,
+        query: &str,
+        time: &str,
+    ) -> PrometheusJsonResponse {
+        instant_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(InstantQuery {
+                query: Some(query.to_string()),
+                time: Some(time.to_string()),
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            Form(InstantQuery::default()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn instant_query_answers_string_literals() {
+        for (query, expected) in [
+            (r#""Foo""#, "Foo"),
+            (r#"("Foo")"#, "Foo"),
+            (r#"" Foo ""#, " Foo "),
+            (r#""""#, ""),
+            (r#"("")"#, ""),
+            (r#""a\nb\\c""#, "a\nb\\c"),
+        ] {
+            let handler = string_query_handler(false);
+            let response = run_instant_string_query(&handler, query, "3000").await;
+
+            assert_eq!(
+                serde_json::to_value(&response).unwrap(),
+                serde_json::json!({
+                    "status": "success",
+                    "data": {"resultType": "string", "result": [3000.0, expected]},
+                }),
+                "{query}"
+            );
+            assert!(handler.queries.lock().unwrap().is_empty(), "{query}");
+        }
+
+        let handler = string_query_handler(false);
+        let response = run_instant_string_query(&handler, r#""Foo""#, "3000.500").await;
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::json!({
+                "status": "success",
+                "data": {"resultType": "string", "result": [3000.5, "Foo"]},
+            })
+        );
+
+        for (time, expected) in [
+            ("1969-12-31T23:59:59.9995Z", -0.001),
+            ("1970-01-01T00:00:00.0009Z", 0.0),
+        ] {
+            let handler = string_query_handler(false);
+            let response = run_instant_string_query(&handler, r#""Foo""#, time).await;
+            assert_eq!(
+                serde_json::to_value(&response).unwrap(),
+                serde_json::json!({
+                    "status": "success",
+                    "data": {"resultType": "string", "result": [expected, "Foo"]},
+                }),
+                "{time}"
+            );
+            assert!(handler.queries.lock().unwrap().is_empty(), "{time}");
+        }
+    }
+
+    #[tokio::test]
+    async fn instant_query_checks_permission_for_string_literals() {
+        use axum::response::IntoResponse;
+
+        let handler = string_query_handler(true);
+        let response = run_instant_string_query(&handler, r#""Foo""#, "3000").await;
+
+        assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+        assert_eq!(
+            axum::http::StatusCode::FORBIDDEN,
+            response.into_response().status()
+        );
+        assert!(handler.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn range_query_rejects_string_expressions_with_equal_endpoints() {
+        use axum::response::IntoResponse;
+
+        let handler = string_query_handler(false);
+        let response = range_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(RangeQuery {
+                query: Some(r#""Foo""#.to_string()),
+                start: Some("3000".to_string()),
+                end: Some("3000".to_string()),
+                step: Some("1".to_string()),
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            Form(RangeQuery::default()),
+        )
+        .await;
+
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        assert_eq!(
+            response.error.as_deref(),
+            Some(
+                "invalid expression type \"string\" for range query, must be Scalar or instant Vector"
+            )
+        );
+        assert_eq!(
+            axum::http::StatusCode::BAD_REQUEST,
+            response.into_response().status()
         );
         assert!(handler.queries.lock().unwrap().is_empty());
     }
