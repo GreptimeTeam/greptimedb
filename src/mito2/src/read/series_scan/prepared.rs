@@ -81,6 +81,16 @@ fn invalid(reason: impl Into<String>) -> Error {
     .build()
 }
 
+/// Resolves column names to their first position in one pass: `Schema::index_of`
+/// rescans the fields for every name, which is quadratic over a wide schema.
+fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
+    let mut positions = HashMap::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        positions.entry(field.name().as_str()).or_insert(index);
+    }
+    positions
+}
+
 /// Errors are shared too: a failed execution must not restart discovery in another partition.
 #[derive(Default)]
 pub(crate) struct Preparation {
@@ -417,10 +427,14 @@ impl ColumnarPreparedSource {
             tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.discovered_keys = discovered_keys;
+            let positions = column_positions(&schema);
             let projection = request
                 .projection
                 .iter()
-                .map(|name| schema.index_of(name).map_err(|e| invalid(e.to_string())))
+                .map(|name| match positions.get(name.as_str()) {
+                    Some(index) => Ok(*index),
+                    None => schema.index_of(name).map_err(|e| invalid(e.to_string())),
+                })
                 .collect::<Result<Vec<_>>>()?;
             let projected_schema = Arc::new(
                 schema
@@ -585,12 +599,16 @@ impl ColumnarPreparedSource {
                     .as_any()
                     .downcast_ref::<UInt64Array>()
                     .ok_or_else(|| invalid("invalid TSID column"))?;
+                let batch_schema = batch.schema();
+                let positions = column_positions(&batch_schema);
                 let tag_arrays = tags
                     .iter()
                     .map(|(id, name)| {
+                        let index = positions
+                            .get(name.as_str())
+                            .ok_or_else(|| invalid("missing series tag column"))?;
                         let strings = batch
-                            .column_by_name(name)
-                            .ok_or_else(|| invalid("missing series tag column"))?
+                            .column(*index)
                             .as_any()
                             .downcast_ref::<StringArray>()
                             .ok_or_else(|| invalid("invalid series tag array"))?;
