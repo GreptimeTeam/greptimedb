@@ -159,7 +159,7 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
   semantics. Local bulk samples use the admission sequence only for unpreserved
-  files whose every part declares `all_sequences_zero` (missing is not proof).
+  files whose every part declares `use_file_sequence` (missing is not proof).
   Physical COPY clears source sequences and must reject samples that rely on a
   read-time override; repartition still assigns admission sequences.
   The region worker owns COPY locks; task guards hold them through publication and

@@ -248,7 +248,7 @@ pub(crate) struct SamplesWriter {
     leaf_bytes: usize,
     descriptor_bytes: usize,
     position: u64,
-    part_sequences_zero: bool,
+    part_use_file_sequence: bool,
     groups: Vec<metadata::Group>,
     group_rows: u64,
     group_blocks: u64,
@@ -361,7 +361,7 @@ impl SamplesWriter {
             leaf_bytes: 12,
             descriptor_bytes: 0,
             position: 0,
-            part_sequences_zero: true,
+            part_use_file_sequence: true,
             groups: Vec::new(),
             group_rows: 0,
             group_blocks: 0,
@@ -481,7 +481,7 @@ impl SamplesWriter {
                 .write(&mut self.outputs, &page.directory)
                 .await?;
             encoder.recycle_key_area(page.key_area);
-            self.part_sequences_zero = self.part_sequences_zero
+            self.part_use_file_sequence = self.part_use_file_sequence
                 && sequences.values()[offset..offset + rows]
                     .iter()
                     .all(|&seq| seq == 0);
@@ -725,8 +725,8 @@ impl SamplesWriter {
                 .await?;
             self.position = metadata::HEADER_SIZE;
         }
-        self.part_sequences_zero =
-            self.part_sequences_zero && self.scratch.sequences.iter().all(|&seq| seq == 0);
+        self.part_use_file_sequence =
+            self.part_use_file_sequence && self.scratch.sequences.iter().all(|&seq| seq == 0);
         for column in &mut block.columns {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
@@ -854,7 +854,7 @@ impl SamplesWriter {
             file_id: self.manifest.file_id,
             schema: &self.manifest.schema,
             part: Part::from_groups(part_id, &groups)?,
-            all_sequences_zero: std::mem::replace(&mut self.part_sequences_zero, true),
+            use_file_sequence: std::mem::replace(&mut self.part_use_file_sequence, true),
         };
         let descriptor = serde_json::to_vec(&descriptor).context(SerdeJsonSnafu)?;
         require(

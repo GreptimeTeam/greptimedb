@@ -59,7 +59,7 @@ use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSam
 use crate::sst::location;
 
 pub(crate) struct SamplesDescriptor {
-    all_sequences_zero: bool,
+    use_file_sequence: bool,
     inventory: NarthexSamplesMeta,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     manifest: Arc<Manifest>,
@@ -198,7 +198,7 @@ impl NarthexBulkPart {
 type PartReaders = Arc<Vec<OnceCell<ObjectReader>>>;
 
 pub(crate) struct SamplesReader {
-    all_sequences_zero: bool,
+    use_file_sequence: bool,
     tail_groups: Arc<Vec<metadata::PartTailIndex>>,
     store: ObjectStore,
     manifest: Arc<Manifest>,
@@ -213,7 +213,7 @@ impl SamplesReader {
     /// normally only an upper bound; replace its rows only for proven all-zero placeholders.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
-        if file.region_id != target || (!file.preserve_row_sequence && self.all_sequences_zero) {
+        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
             file.sequence.map(|seq| seq.get())
         } else {
             None
@@ -295,7 +295,7 @@ impl SamplesReader {
             handle,
             parts,
             prefix,
-            all_sequences_zero: descriptor.all_sequences_zero,
+            use_file_sequence: descriptor.use_file_sequence,
             tail_groups: descriptor.tail_groups.clone(),
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
@@ -321,7 +321,7 @@ impl SamplesReader {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
         let mut manifest: Option<Manifest> = None;
-        let mut all_sequences_zero = true;
+        let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
         let mut metrics = ColumnarReadMetrics::default();
@@ -372,7 +372,7 @@ impl SamplesReader {
                 descriptor.file_id == file.file_id,
                 "sample tail descriptor identity mismatch",
             )?;
-            all_sequences_zero &= descriptor.all_sequences_zero;
+            use_file_sequence &= descriptor.use_file_sequence;
             let part = descriptor.part;
             require(
                 part.part_id == part_id && part.min_timestamp <= part.max_timestamp,
@@ -406,7 +406,7 @@ impl SamplesReader {
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
             SamplesDescriptor {
-                all_sequences_zero,
+                use_file_sequence,
                 inventory: samples.clone(),
                 schema: manifest.schema(),
                 manifest: Arc::new(manifest),

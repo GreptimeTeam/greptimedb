@@ -333,7 +333,7 @@ fn encode_tail(manifest: &Manifest, part: u32, groups: &[Group]) -> Vec<u8> {
         file_id: manifest.file_id,
         schema: &manifest.schema,
         part: manifest.files[part as usize].clone(),
-        all_sequences_zero: false,
+        use_file_sequence: false,
     };
     metadata::encode_part_tail(groups, &serde_json::to_vec(&descriptor).unwrap())
 }
@@ -2566,7 +2566,7 @@ async fn legacy_narthex_sample_tail_does_not_claim_zero_sequences() {
     let (_, descriptor) = metadata::decode_part_tail(&bytes[start..]).unwrap();
     let mut actual: serde_json::Value = serde_json::from_slice(descriptor).unwrap();
     assert_eq!(
-        actual.as_object_mut().unwrap().remove("all_sequences_zero"),
+        actual.as_object_mut().unwrap().remove("use_file_sequence"),
         Some(serde_json::json!(true))
     );
     let mut legacy: serde_json::Value = serde_json::from_str(include_str!(
@@ -2575,6 +2575,10 @@ async fn legacy_narthex_sample_tail_does_not_claim_zero_sequences() {
     .unwrap();
     legacy["file_id"] = serde_json::json!(file.meta_ref().file_id);
     assert_eq!(actual, legacy);
+    // Tails from the earlier bulk writer used the physical rather than semantic name.
+    actual["all_sequences_zero"] = serde_json::json!(true);
+    let previous: PartDescriptor<SamplesSchema> = serde_json::from_value(actual).unwrap();
+    assert!(previous.use_file_sequence);
     // Open the same zero-valued data with a legacy tail. No proof means no local override.
     bytes.truncate(start);
     bytes.extend(metadata::encode_part_tail(
