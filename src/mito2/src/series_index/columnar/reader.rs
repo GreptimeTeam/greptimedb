@@ -58,23 +58,27 @@ impl ColumnarReader {
         metadata: &store_api::metadata::RegionMetadata,
     ) -> Result<()> {
         let mut fields = self.schema.fields().to_vec();
-        for column in metadata.primary_key_columns().skip(2) {
-            if self
+        {
+            let present: HashSet<&str> = self
                 .schema
-                .field_with_name(&column.column_schema.name)
-                .is_ok()
-            {
-                continue;
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect();
+            for column in metadata.primary_key_columns().skip(2) {
+                if present.contains(column.column_schema.name.as_str()) {
+                    continue;
+                }
+                require(
+                    column.column_schema.is_nullable()
+                        && column.column_schema.default_constraint().is_none(),
+                    "missing series tag must be nullable without a default",
+                )?;
+                fields.push(Arc::new(crate::sst::with_field_id(
+                    Field::new(&column.column_schema.name, DataType::Utf8, true),
+                    column.column_id,
+                )));
             }
-            require(
-                column.column_schema.is_nullable()
-                    && column.column_schema.default_constraint().is_none(),
-                "missing series tag must be nullable without a default",
-            )?;
-            fields.push(Arc::new(crate::sst::with_field_id(
-                Field::new(&column.column_schema.name, DataType::Utf8, true),
-                column.column_id,
-            )));
         }
         self.schema = Arc::new(Schema::new(fields));
         crate::series_index::format::validate_series_schema(&self.schema, metadata)
