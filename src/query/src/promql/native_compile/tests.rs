@@ -5144,3 +5144,29 @@ fn zero_grid_controls_answer_as_they_did_before() {
         "the named outer points lost their samples"
     );
 }
+
+/// A subquery nested in a window that names no point has no point of its own either: an `@` anchor
+/// cannot hand it one, so a body whose label sets collide stays unevaluated and the answer is
+/// nothing. Where the enclosing window does name a point, the same body still reports its
+/// duplicate.
+#[test]
+fn zero_grid_nested_subquery_of_an_empty_window_names_no_point() {
+    let query =
+        format!("sum_over_time(sum_over_time(({LITERAL_BODY})[2m:5m] @ 600)[1m:5m] offset 20s)");
+    let empty = try_execute_compiled_at(&query, 720)
+        .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
+    assert!(
+        answered(&empty).is_empty(),
+        "`{query}` answered at an empty window"
+    );
+
+    let error = try_execute_compiled_at(&query, 620)
+        .err()
+        .unwrap_or_else(|| panic!("`{query}` answered instead of reporting its duplicate"));
+    assert!(
+        error
+            .to_string()
+            .contains("found duplicate series for the match group"),
+        "`{query}` reported {error}"
+    );
+}

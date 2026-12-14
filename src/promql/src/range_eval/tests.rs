@@ -5031,3 +5031,49 @@ fn rate_over_gauge_histograms_records_the_flavor_warning() {
         "rate over gauge histograms recorded no flavor warning: {warnings:?}"
     );
 }
+
+/// A parent grid of no points names no instant for a subquery to fold, so no child point is
+/// created out of it: without an anchor the windows end before the parent's (absent) first point,
+/// and with an `@` anchor the one window a subquery reads still belongs to a parent that has none.
+#[test]
+fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
+    let empty = GridSpec::try_new(900_000, 5_000, 0).expect("a zero-length parent grid");
+    let plain = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 20_000,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let anchored = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 0,
+        anchor_ms: Some(600_000),
+        modifier: None,
+    };
+    assert_eq!(
+        subquery_grid(empty, plain, 300_000).unwrap(),
+        None,
+        "a window of an empty parent grid produced a child point"
+    );
+    assert_eq!(
+        subquery_grid(empty, anchored, 300_000).unwrap(),
+        None,
+        "an `@` anchor produced a child point out of an empty parent grid"
+    );
+
+    // The control: the same step over a parent holding one point does name a point.
+    let parent = GridSpec::try_new(900_000, 5_000, 1).expect("a one-point parent grid");
+    let plain_on_point = RangeWindow {
+        range_ms: 60_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let child = subquery_grid(parent, plain_on_point, 300_000)
+        .unwrap()
+        .expect("a parent holding a point names a child point");
+    assert_eq!(
+        (child.start_ms, child.step_ms, child.len),
+        (900_000, 300_000, 1)
+    );
+}

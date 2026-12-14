@@ -2130,8 +2130,16 @@ fn bind_selector(
     Ok((source_index, schema))
 }
 
+/// The first and last timestamp of `grid`, in milliseconds.
+///
+/// A grid of no points has no last point: both endpoints are its start, which names no instant of
+/// its own and is read as a scan bound only where [`SelectorRequirement::reads_nothing`] already
+/// says no sample reaches the selector.
 fn grid_endpoints(grid: &EvalGrid) -> Result<(i64, i64)> {
     let spec = grid.spec();
+    if spec.len == 0 {
+        return Ok((spec.start_ms, spec.start_ms));
+    }
     let end = i128::from(spec.start_ms) + i128::from(spec.len - 1) * i128::from(spec.step_ms);
     let end = i64::try_from(end)
         .map_err(|_| DataFusionError::Internal("evaluation grid endpoint overflows".into()))?;
