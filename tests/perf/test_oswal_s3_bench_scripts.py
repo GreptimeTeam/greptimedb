@@ -821,7 +821,7 @@ FAKE_DOCKER = r"""#!/usr/bin/env bash
 printf '%s\n' "docker $*" >> "$FAKE_LOG"
 case "$1" in
     run)
-        for arg in "$@"; do [[ "$arg" != -d ]] || { echo $(($(cat "$FAKE_LOG.runs" 2>/dev/null || echo 0) + 1)) > "$FAKE_LOG.runs"; rm -f "${FAKE_KILL_FLAG:-/nonexistent}"; echo "keys=${GREPTIMEDB_STANDALONE__STORAGE__ACCESS_KEY_ID:+set}${GREPTIMEDB_STANDALONE__STORAGE__SECRET_ACCESS_KEY:+set}" >> "$FAKE_LOG"; echo fakecid; exit 0; }; done
+        for arg in "$@"; do [[ "$arg" != -d ]] || { echo $(($(cat "$FAKE_LOG.runs" 2>/dev/null || echo 0) + 1)) > "$FAKE_LOG.runs"; rm -f "${FAKE_KILL_FLAG:-/nonexistent}" "$FAKE_LOG.stopped"; echo "keys=${GREPTIMEDB_STANDALONE__STORAGE__ACCESS_KEY_ID:+set}${GREPTIMEDB_STANDALONE__STORAGE__SECRET_ACCESS_KEY:+set}" >> "$FAKE_LOG"; echo fakecid; exit 0; }; done
         for arg in "$@"; do
             case "$arg" in type=bind,src=*,dst=/results) results=${arg#type=bind,src=}; results=${results%,dst=/results} ;; esac
         done
@@ -830,15 +830,21 @@ case "$1" in
         echo "{\"count_before\": 0, \"count_after\": $FAKE_ROWS, \"load_seconds\": 2, \"rows_per_second\": 3000, \"table\": \"agent_observations\"}" \
             > "$results/greptimedb-1/load-result.json" ;;
     kill) touch "${FAKE_KILL_FLAG:-/dev/null}" ;;
+    stop) touch "$FAKE_LOG.stopped" ;;
     rm) [[ -z "${FAKE_LOAD_AFTER:-}" ]] || echo "$FAKE_LOAD_AFTER" > "$OSWAL_LOADAVG" ;;
     inspect) echo true ;;
     exec) [[ "$*" == *cpu.stat* ]] && echo 'usage_usec 5000000' || echo 'version: 1.4.0-test' ;;
     logs) echo 'server log'
         # The rows a server replayed are its start number, so each log can be told apart.
         [[ -z "${FAKE_REPLAY:-}" ]] || echo "INFO Replay WAL for region: 4398046511104(1024, 0), provider: ObjectStore(x), rows recovered: $(cat "$FAKE_LOG.runs"), replay from entry id: 1048577, last entry id: 2097153, total timeseries replayed: 1, elapsed: 1.5s"
-        # With FAKE_REPLAYED the loaded table, 1024, replays that many rows and another table two.
-        [[ -z "${FAKE_REPLAYED:-}" ]] || printf 'INFO Replay WAL for region: %s, provider: ObjectStore(x), rows recovered: %s, replay from entry id: 1, last entry id: 2, total timeseries replayed: 1, elapsed: 1.5s\n' \
-            '4398046511104(1024, 0)' "$FAKE_REPLAYED" '4402341478400(1025, 0)' 2 ;;
+        # With FAKE_REPLAYED a stopped server's log shows each region of table FAKE_REPLAYED_TABLE, 1024
+        # by default, replaying the listed rows, and the next table replaying two.
+        replayed() { echo "INFO Replay WAL for region: $((($1 << 32) | $2))($1, $2), provider: ObjectStore(x), rows recovered: $3, replay from entry id: 1, last entry id: 2, total timeseries replayed: 1, elapsed: 1.5s"; }
+        [[ -z "${FAKE_REPLAYED:-}" || ! -e "$FAKE_LOG.stopped" ]] || {
+            table=${FAKE_REPLAYED_TABLE:-1024} region=0
+            for rows in ${FAKE_REPLAYED//,/ }; do replayed "$table" $((region++)) "$rows"; done
+            replayed $((table + 1)) 0 2
+        } ;;
 esac
 """
 FAKE_CURL = r"""#!/usr/bin/env bash
@@ -856,7 +862,7 @@ print(json.dumps({"output": [{"records": {"rows": [[f"p{i}", i, int(n), 1] for i
         "$FAKE_REGION_ROWS"; exit 0; }
 done
 for arg in "$@"; do
-    [[ "$arg" != *information_schema.tables* ]] || { echo '{"output": [{"records": {"rows": [[1024]]}}]}'; exit 0; }
+    [[ "$arg" != *information_schema.tables* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_TABLE_ID:-1024}]]}}]}"; exit 0; }
     [[ "$arg" != */v1/sql* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_COUNT:-6000}]]}}]}"; exit 0; }
     [[ "$arg" != */metrics ]] || {
         [[ "$FAKE_METRICS_RC" == 0 ]] || exit "$FAKE_METRICS_RC"
@@ -889,7 +895,8 @@ done
 """
 
 
-CELL_SWITCHES = ("FAKE_FLUSHES", "FAKE_FLUSH_REASON", "FAKE_UNWRITABLE", "FAKE_UNRELATED", "FAKE_REPLAYED")
+CELL_SWITCHES = ("FAKE_FLUSHES", "FAKE_FLUSH_REASON", "FAKE_UNWRITABLE", "FAKE_UNRELATED", "FAKE_REPLAY", "FAKE_REPLAYED",
+                 "FAKE_REPLAYED_TABLE", "FAKE_TABLE_ID")
 
 
 class CellLifecycleTest(unittest.TestCase):  # the run script against fake docker and curl
@@ -1073,10 +1080,10 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         os.environ.update({"OSWAL_SQL_URL": f"http://127.0.0.1:{server.server_port}/v1/sql",
                            "FAKE_KILL_FLAG": str(flag), "FAKE_FOUND": str(found), "FAKE_BATCH_ROWS": "1000",
                            "OSWAL_SAMPLE_SECONDS": "0.2", "FAKE_SAMPLE_RC": str(sample_rc),
-                           "FAKE_FULL_METRICS": full_metrics} | (env or {}))
+                           "FAKE_FULL_METRICS": full_metrics})
         try:
             return self.run_cells(root, load_rc=0, metrics_rc=metrics_rc, groups=groups,
-                                  count=(env or {}).get("FAKE_COUNT", 6000))
+                                  count=(env or {}).get("FAKE_COUNT", 6000), env=env)
         finally:
             os.environ.clear()
             os.environ.update(old)
@@ -1257,6 +1264,16 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             recorded = json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["restart_count"]), (13, 6000))
 
+    def test_a_restart_that_logs_no_replay_of_the_loaded_table_fails_the_cell(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Only tables 1024 and 1025 replayed, and the loaded table is 1100.
+            cells, _, _, _ = self.run_cells(root, load_rc=0, restart=True, configs="D",
+                                            env={"FAKE_REPLAYED": "6000", "FAKE_TABLE_ID": "1100"})
+            self.assertNotEqual(cells.returncode, 0)
+            self.assertIn("1-8-D: the restart replayed 0 loaded rows from the WAL", cells.stderr)
+            self.assertEqual(json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())["exit_code"], 13)
+
     def test_a_restart_cell_fails_without_killing_when_a_flush_was_requested_before_the_kill(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1286,9 +1303,12 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             root = Path(directory)
             cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D", env={"FAKE_UNWRITABLE": "1"})
             self.assertNotEqual(cells.returncode, 0)
-            recorded = json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())
+            cell = root / "results" / "cells" / "1-8-D"
+            recorded = json.loads((cell / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["metrics_scraped"]), (4, False))
             self.assertNotIn("docker kill", log)
+            # The summary reads what is left in place of the copy as no metrics.
+            self.assertEqual(summary.load_cell(cell)["exit_code"], 4)
 
     def test_a_scrape_with_no_kept_family_succeeds_with_an_empty_copy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1303,10 +1323,12 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             groups = json.dumps([{"name": "multi", "configs": "D", "partitions": 8, "restart": True}])
-            # A flush counter present at zero lets the cell go on to the kill.
+            # A flush counter present at zero lets the cell go on to the kill; the eight regions of the
+            # loaded table, 1100, replay 750 rows each.
             cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups,
                                               env={"FAKE_REGION_ROWS": ",".join(["750"] * 8), "FAKE_FLUSHES": "0",
-                                                   "FAKE_REPLAYED": "6000"})
+                                                   "FAKE_REPLAYED": ",".join(["750"] * 8),
+                                                   "FAKE_REPLAYED_TABLE": "1100", "FAKE_TABLE_ID": "1100"})
             self.assertEqual(cells.returncode, 0, cells.stdout + cells.stderr)
             self.assertIn("PARTITION ON COLUMNS (`event_time`)", urllib.parse.unquote_plus(log))
             self.assertIn(" /work/oswal-s3-bench-load.sh", log)

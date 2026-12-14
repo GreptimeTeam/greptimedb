@@ -189,12 +189,15 @@ restart() {
     done
     restart_query_seconds=$(elapsed "$started") restart_count=$count
     [[ "$count" == "$(jq .rows <<< "$spec")" ]] || { echo "$id: $count rows after restart" >&2; exit 5; }
-    # Rows a flush committed before the kill come back from SSTs, so the table's regions must have
-    # replayed every loaded row from the WAL.
     table_id=$(sql "SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '$table'" \
         | jq -er '.output[0].records.rows[0][0]')
-    replayed=$(docker logs "$cid" 2>&1 | grep -oE "Replay WAL for region: [0-9]+\\($table_id, [0-9]+\\).*rows recovered: [0-9]+" \
-        | awk '{n += $NF} END {print n + 0}')
+    scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }
+    # The log is complete once the server has stopped.
+    stop_server
+    # Rows a flush committed before the kill come back from SSTs, so the table's regions must have
+    # replayed every loaded row from the WAL.
+    replayed=$({ grep -oE "Replay WAL for region: [0-9]+\\($table_id, [0-9]+\\).*rows recovered: [0-9]+" \
+        "$dir/server-restart.log" || (($? == 1)); } | awk '{n += $NF} END {print n + 0}')
     ((replayed >= $(jq .rows <<< "$spec"))) || { echo "$id: the restart replayed $replayed loaded rows from the WAL" >&2; exit 13; }
     # The restart was measured, but on fewer objects than the cell asked for.
     awk -v n="${indexed_before_kill:-0}" -v min="$(jq -r '.min_objects // 0' <<< "$spec")" 'BEGIN {exit !(n >= min)}' \

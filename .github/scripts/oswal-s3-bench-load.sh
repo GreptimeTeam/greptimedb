@@ -4,7 +4,6 @@
 # FLUSH_TABLE=false also drops the loader's --flush-table, the explicit flush after the load.
 set -euo pipefail
 
-# The mount points of the cell; a test points them elsewhere.
 results=${OSWAL_LOAD_RESULTS:-/results} corpus=${OSWAL_LOAD_CORPUS:-/work/corpus}
 mkdir "$results/$RESULT_NAME"
 mkdir -p "$results/corpus"
