@@ -42,6 +42,8 @@ use crate::request::{
 use crate::series_index::is_sparse_metric_metadata;
 
 use crate::sst::file::FileHandle;
+use crate::sst::index::IndexBuildType;
+use crate::sst::index::registry::IndexRegistryRef;
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
 
@@ -144,6 +146,7 @@ pub(crate) fn spawn_series_index_tasks(
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
+    registry: IndexRegistryRef,
     interval: Duration,
     time_provider: TimeProviderRef,
 ) -> JoinHandle<()> {
@@ -156,6 +159,7 @@ pub(crate) fn spawn_series_index_tasks(
             failed_merge: HashMap::new(),
             state,
             receiver,
+            registry,
             interval,
             time_provider,
         }
@@ -174,6 +178,7 @@ struct SeriesIndexTask {
     worker_id: u32,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
+    registry: IndexRegistryRef,
     interval: Duration,
     time_provider: TimeProviderRef,
 }
@@ -312,8 +317,9 @@ impl SeriesIndexTask {
         };
         let metadata = version.metadata.clone();
         let truncated = version.truncated_entry_id;
+        let index_options = version.options.index_options.clone();
         drop(version);
-        let new_index = narthex::write_series(
+        let mut new_index = narthex::write_series(
             &region.access_layer,
             self.write_cache.as_ref(),
             metadata.clone(),
@@ -326,6 +332,21 @@ impl SeriesIndexTask {
                 .with_label_values(&["merge", "write"])
                 .inc();
         })?;
+        new_index.num_rows = inputs.iter().map(|input| input.meta_ref().num_rows).sum();
+        let plan =
+            self.registry
+                .plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
+        if !plan.is_empty() {
+            narthex::merge_series_sidecars(
+                &region.access_layer,
+                metadata.clone(),
+                index_options,
+                plan,
+                &inputs,
+                &mut new_index,
+            )
+            .await?;
+        }
         let edit = RegionEdit {
             series_indexes_to_add: vec![new_index],
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),

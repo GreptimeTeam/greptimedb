@@ -2950,6 +2950,7 @@ impl PlannedIndex for RebuildSketchProvider {
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let mut imported_rows = 0;
         for input in context.inputs.iter() {
             // Initial compaction may read flush files that have no sketches yet.
             if !input.meta_ref().indexes.iter().any(|column| {
@@ -2974,6 +2975,22 @@ impl PlannedIndex for RebuildSketchProvider {
                     .iter()
                     .any(|blob| blob.blob_type == "test.sketch")
             );
+            if matches!(
+                input.meta_ref().format,
+                crate::sst::file::FileFormat::NarthexSeriesIndex(_)
+            ) {
+                use common_base::range_read::RangeReader;
+                assert!(context.can_merge_inputs);
+                let blob = reader.blob("test.sketch").await.unwrap();
+                let data = blob
+                    .reader()
+                    .await
+                    .unwrap()
+                    .read(0..std::mem::size_of::<usize>() as u64)
+                    .await
+                    .unwrap();
+                imported_rows += usize::from_le_bytes(data.as_ref().try_into().unwrap());
+            }
             self.readable_inputs
                 .lock()
                 .unwrap()
@@ -2981,7 +2998,7 @@ impl PlannedIndex for RebuildSketchProvider {
         }
         self.creates.fetch_add(1, Ordering::Relaxed);
         Ok(Some(Box::new(RebuildSketchCreator {
-            rows: 0,
+            rows: imported_rows,
             manual_finished: self.manual_build.then(|| self.manual_finished.clone()),
         })))
     }
@@ -3371,6 +3388,50 @@ async fn test_narthex_sample_compaction_preserves_series_sketches() {
             assert_sketch_rows(&region.access_layer, index.index_id(), 2).await;
         }
     }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_series_merge_imports_all_four_sketches() {
+    use crate::test_util::sparse_metric_put;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    let mut env = TestEnv::new().await;
+    let (request, plugins) = narthex_sketch_setup();
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for ts in 0..4 {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+        flush_region(&engine, id, None).await;
+    }
+    let index = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let version = region.version();
+            if let Some(index) = version
+                .ssts
+                .series_indexes()
+                .values()
+                .find(|index| index.meta_ref().num_rows == 4)
+            {
+                assert_eq!(version.ssts.series_indexes().len(), 1);
+                break index.index_id();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_sketch_rows(&region.access_layer, index, 4).await;
     engine.stop().await.unwrap();
 }
 

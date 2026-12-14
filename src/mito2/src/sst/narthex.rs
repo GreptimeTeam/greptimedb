@@ -185,6 +185,50 @@ pub(crate) async fn build_part_indexes(
     Ok(indexer.finish().await)
 }
 
+/// Imports persisted extension sketches from the complete set of series merge inputs.
+pub(crate) async fn merge_series_sidecars(
+    layer: &AccessLayer,
+    metadata: store_api::metadata::RegionMetadataRef,
+    index_options: crate::region::options::IndexOptions,
+    plan: crate::sst::index::registry::IndexBuildPlan,
+    sources: &[FileHandle],
+    output: &mut FileMeta,
+) -> Result<()> {
+    let scope =
+        crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    if sources.iter().any(|source| {
+        source.meta_ref().partition_expr != scope || !source.meta_ref().exists_index()
+    }) {
+        return Ok(());
+    }
+    let inputs = IndexBuildInputs {
+        plan: Arc::new(plan),
+        inputs: Arc::from(sources),
+        input_puffin_manager: layer.build_puffin_manager(),
+        can_merge_inputs: true,
+        memory_limit: None,
+        output_rows: None,
+    };
+    let params = EncodedSstIndexBuildParams {
+        metadata,
+        index_options,
+        inverted_index_config: Default::default(),
+        fulltext_index_config: Default::default(),
+        bloom_filter_index_config: Default::default(),
+    };
+    let mut indexer = build_sample_indexer(
+        layer,
+        params,
+        inputs,
+        output.file_id(),
+        IndexBuildType::Compact,
+    )
+    .await;
+    indexer.finish().await.apply_to(output)?;
+    output.partition_expr = scope;
+    Ok(())
+}
+
 /// Reuses the narthex codec and the caller's merged, sequence-normalized source.
 pub(crate) async fn write_samples(
     layer: &AccessLayer,
