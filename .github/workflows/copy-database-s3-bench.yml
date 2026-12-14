@@ -1,0 +1,359 @@
+name: Copy Database S3 Benchmark
+on:
+  push:
+    branches:
+      - bench/copy-database-s3-bench
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: 'Smoke run: ubuntu-latest and MinIO fixture with a tiny dataset (validates scripts only; timings are not AWS results)'
+        type: boolean
+        default: false
+      topology:
+        description: 'Cluster topology: distributed (etcd + metasrv + N datanodes + frontend) or standalone'
+        type: choice
+        default: distributed
+        options:
+          - distributed
+          - standalone
+      datanodes:
+        description: 'Number of datanode containers in distributed topology (1..8)'
+        type: number
+        default: 2
+      greptimedb_tag:
+        description: 'Docker Hub greptime/greptimedb tag; nightly resolves the newest v*-nightly-* tag'
+        type: string
+        default: v1.4.0-beta.1
+      greptimedb_image:
+        description: 'Full image reference with tag or digest; overrides greptimedb_tag when set'
+        type: string
+        default: ''
+      images:
+        description: 'JSON list of 2..4 {"label","image"} objects for A/B comparison on the same EC2 instance and dataset'
+        type: string
+        default: ''
+      instance_type:
+        description: 'EC2 instance type in the bucket region (d-series provides local NVMe for WAL and etcd)'
+        type: string
+        default: c6id.4xlarge
+      logical_tables:
+        description: 'Number of Metric logical tables on greptime_physical_table (16..20000)'
+        type: number
+        default: 1600
+      tag_pool:
+        description: 'Union tag column pool width on greptime_physical_table (16..1000)'
+        type: number
+        default: 300
+      tags_per_table:
+        description: 'Number of tag columns per Metric logical table (2..64)'
+        type: number
+        default: 10
+      rows_per_table:
+        description: 'Rows per Metric logical table across the 1-hour window (10..500000)'
+        type: number
+        default: 10000
+      partitions:
+        description: 'Region count of greptime_physical_table (1..64; 16 exposes regions > query_parallelism)'
+        type: number
+        default: 16
+      partition_by:
+        description: 'Partition key for greptime_physical_table when partitions > 1'
+        type: choice
+        default: table_id
+        options:
+          - table_id
+          - ts
+          - none
+      ordinary_tables:
+        description: 'Number of large ordinary Mito tables in database `ordinary` (0..16)'
+        type: number
+        default: 2
+      ordinary_rows_per_table:
+        description: 'Rows per ordinary Mito table (0..50000000)'
+        type: number
+        default: 2000000
+      cases:
+        description: 'Comma-separated cases: explain_physical,packed_p1,packed_p4,packed_p4_c4,metric_plain_p4,per_table_p4,ordinary_p1,ordinary_p4'
+        type: string
+        default: 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4'
+      rounds:
+        description: 'Benchmark rounds per image (1..5; reverses image order on alternating rounds)'
+        type: number
+        default: 1
+      extra_env:
+        description: 'Extra environment variables for GreptimeDB containers (JSON object or K=V lines)'
+        type: string
+        default: ''
+      query_parallelism:
+        description: 'GreptimeDB [query] parallelism on frontend and datanodes (1..64)'
+        type: number
+        default: 4
+      memory_pool_size:
+        description: 'GreptimeDB [query] memory_pool_size (e.g. 4GiB)'
+        type: string
+        default: 4GiB
+      benchmark_timeout_minutes:
+        description: 'Benchmark job timeout in minutes (10..360)'
+        type: number
+        default: 180
+      janitor_ttl_hours:
+        description: 'EC2 janitor TTL in hours (1..168; must cover timeout + 2h)'
+        type: number
+        default: 6
+
+permissions:
+  contents: read
+
+env:
+  SMOKE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.smoke) || 'true' }}
+  TOPOLOGY: ${{ inputs.topology || 'distributed' }}
+  DATANODES: ${{ inputs.datanodes || '2' }}
+  GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag || 'v1.4.0-beta.1' }}
+  GREPTIMEDB_IMAGE_INPUT: ${{ inputs.greptimedb_image || '' }}
+  BENCH_IMAGES: ${{ inputs.images || '' }}
+  REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type || 'c6id.4xlarge' }}
+  LOGICAL_TABLES: ${{ inputs.logical_tables || '1600' }}
+  TAG_POOL: ${{ inputs.tag_pool || '300' }}
+  TAGS_PER_TABLE: ${{ inputs.tags_per_table || '10' }}
+  ROWS_PER_TABLE: ${{ inputs.rows_per_table || '10000' }}
+  PARTITIONS: ${{ inputs.partitions || '16' }}
+  PARTITION_BY: ${{ inputs.partition_by || 'table_id' }}
+  ORDINARY_TABLES: ${{ inputs.ordinary_tables || '2' }}
+  ORDINARY_ROWS_PER_TABLE: ${{ inputs.ordinary_rows_per_table || '2000000' }}
+  CASES: ${{ inputs.cases || 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4' }}
+  ROUNDS: ${{ inputs.rounds || '1' }}
+  EXTRA_ENV: ${{ inputs.extra_env || '' }}
+  QUERY_PARALLELISM: ${{ inputs.query_parallelism || '4' }}
+  MEMORY_POOL_SIZE: ${{ inputs.memory_pool_size || '4GiB' }}
+  BENCHMARK_TIMEOUT_MINUTES: ${{ inputs.benchmark_timeout_minutes || '180' }}
+  JANITOR_TTL_HOURS: ${{ inputs.janitor_ttl_hours || '6' }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      smoke: ${{ steps.plan.outputs.smoke }}
+      timeout_minutes: ${{ steps.plan.outputs.timeout_minutes }}
+      ttl_hours: ${{ steps.plan.outputs.ttl_hours }}
+      instance_type: ${{ steps.runner.outputs.instance_type }}
+      greptimedb_images: ${{ steps.images.outputs.greptimedb_images }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Test benchmark scripts
+      run: |
+        python3 greptimedb/.github/scripts/tests/test_copy_database_s3_bench.py
+        python3 greptimedb/tests/perf/test_ci_runner_scripts.py
+    - name: Validate plan, budgets and resolve images
+      id: plan
+      run: |
+        python3 greptimedb/.github/scripts/copy-database-s3-bench.py plan \
+          --smoke "$SMOKE" \
+          --topology "$TOPOLOGY" \
+          --datanodes "$DATANODES" \
+          --logical-tables "$LOGICAL_TABLES" \
+          --tag-pool "$TAG_POOL" \
+          --tags-per-table "$TAGS_PER_TABLE" \
+          --rows-per-table "$ROWS_PER_TABLE" \
+          --partitions "$PARTITIONS" \
+          --partition-by "$PARTITION_BY" \
+          --ordinary-tables "$ORDINARY_TABLES" \
+          --ordinary-rows-per-table "$ORDINARY_ROWS_PER_TABLE" \
+          --cases "$CASES" \
+          --rounds "$ROUNDS" \
+          --images "$BENCH_IMAGES" \
+          --extra-env "$EXTRA_ENV" \
+          --query-parallelism "$QUERY_PARALLELISM" \
+          --memory-pool-size "$MEMORY_POOL_SIZE" \
+          --timeout-minutes "$BENCHMARK_TIMEOUT_MINUTES" \
+          --ttl-hours "$JANITOR_TTL_HOURS"
+        python3 greptimedb/.github/scripts/copy-database-s3-bench.py image \
+          --tag "$GREPTIMEDB_TAG" \
+          --image "$GREPTIMEDB_IMAGE_INPUT" \
+          --images "$BENCH_IMAGES"
+    - name: Pin every GreptimeDB image to a sha256 digest
+      id: images
+      env:
+        REQUESTED_IMAGES: ${{ steps.plan.outputs.requested_images }}
+      run: python3 greptimedb/.github/scripts/copy-database-s3-bench-run.py check-images "$REQUESTED_IMAGES"
+    - name: Resolve CI runner
+      id: runner
+      run: python3 greptimedb/.github/scripts/ci-runner-config.py --provider AWS --instance-type "$REQUESTED_INSTANCE_TYPE"
+    - name: Check bucket and runner regions
+      if: ${{ steps.plan.outputs.smoke != 'true' }}
+      env:
+        BUCKET_REGION: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
+        RUNNER_REGION: ${{ vars.EC2_RUNNER_REGION }}
+      run: python3 greptimedb/.github/scripts/copy-database-s3-bench.py regions --bucket "$BUCKET_REGION" --runner "$RUNNER_REGION"
+
+  provision:
+    needs: validate
+    if: ${{ needs.validate.outputs.smoke != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      label: ${{ steps.aws.outputs.label }}
+      instance_id: ${{ steps.aws.outputs.instance_id }}
+      runner_name: ${{ steps.aws.outputs.runner_name }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ vars.EC2_RUNNER_REGION }}
+    - uses: astral-sh/setup-uv@v6
+    - name: Create ephemeral EC2 runner
+      id: aws
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_EC2_IMAGE_ID: ${{ vars.BENCHMARK_EC2_IMAGE_ID || 'auto' }}
+        AWS_EC2_INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
+        AWS_EC2_SUBNET_ID: ${{ vars.EC2_RUNNER_SUBNET_ID }}
+        AWS_EC2_SECURITY_GROUP_ID: ${{ vars.EC2_RUNNER_SECURITY_GROUP_ID }}
+        AWS_EC2_SYSTEM_DISK_GIB: '80'
+        AWS_EC2_TTL_HOURS: ${{ needs.validate.outputs.ttl_hours }}
+        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-provision.py
+
+  benchmark:
+    needs:
+    - validate
+    - provision
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.validate.outputs.smoke == 'true' || needs.provision.result == 'success') }}
+    runs-on: ${{ needs.validate.outputs.smoke == 'true' && 'ubuntu-latest' || needs.provision.outputs.label }}
+    timeout-minutes: ${{ fromJSON(needs.validate.outputs.timeout_minutes) }}
+    env:
+      SMOKE: ${{ needs.validate.outputs.smoke }}
+      INSTANCE_TYPE: ${{ needs.validate.outputs.smoke == 'true' && 'ubuntu-latest' || needs.validate.outputs.instance_type }}
+      GREPTIMEDB_IMAGES: ${{ needs.validate.outputs.greptimedb_images }}
+      RUN_PREFIX: copy-database-bench/${{ github.run_id }}-${{ github.run_attempt }}
+      OWNER: copy-db-${{ github.run_id }}-${{ github.run_attempt }}
+      RESULTS: ${{ github.workspace }}/copy-database-results
+      DISK_ROOT: /mnt/copy-database-disk
+      S3_BUCKET: ${{ needs.validate.outputs.smoke == 'true' && 'greptime' || vars.AWS_CI_TEST_BUCKET }}
+      S3_REGION: ${{ needs.validate.outputs.smoke == 'true' && 'us-west-2' || vars.AWS_CI_TEST_BUCKET_REGION }}
+      S3_ENDPOINT: ${{ needs.validate.outputs.smoke == 'true' && 'http://127.0.0.1:9000' || '' }}
+      S3_CONTAINER_ENDPOINT: ${{ needs.validate.outputs.smoke == 'true' && 'http://host.docker.internal:9000' || '' }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Set up benchmark dependencies
+      uses: ./greptimedb/.github/actions/setup-linux-runner
+      with:
+        tools: curl jq python3 rsync
+        expected-architecture: x86_64
+    - uses: astral-sh/setup-uv@v6
+    - name: Start MinIO fixture
+      if: ${{ needs.validate.outputs.smoke == 'true' }}
+      run: |
+        bash greptimedb/.github/scripts/pull-benchmark-image.sh greptime/minio:2024
+        docker compose -f greptimedb/tests-integration/fixtures/docker-compose.yml up -d --wait minio
+    - name: Write plan and run manifest
+      run: |
+        python3 greptimedb/.github/scripts/copy-database-s3-bench.py plan \
+          --smoke "$SMOKE" \
+          --topology "$TOPOLOGY" \
+          --datanodes "$DATANODES" \
+          --logical-tables "$LOGICAL_TABLES" \
+          --tag-pool "$TAG_POOL" \
+          --tags-per-table "$TAGS_PER_TABLE" \
+          --rows-per-table "$ROWS_PER_TABLE" \
+          --partitions "$PARTITIONS" \
+          --partition-by "$PARTITION_BY" \
+          --ordinary-tables "$ORDINARY_TABLES" \
+          --ordinary-rows-per-table "$ORDINARY_ROWS_PER_TABLE" \
+          --cases "$CASES" \
+          --rounds "$ROUNDS" \
+          --images "$BENCH_IMAGES" \
+          --extra-env "$EXTRA_ENV" \
+          --query-parallelism "$QUERY_PARALLELISM" \
+          --memory-pool-size "$MEMORY_POOL_SIZE" \
+          --output "$RESULTS/plan.json"
+        python3 greptimedb/.github/scripts/copy-database-s3-bench.py manifest \
+          --results "$RESULTS" \
+          --images "$GREPTIMEDB_IMAGES" \
+          --instance-type "$INSTANCE_TYPE" \
+          --region "$S3_REGION" \
+          --prefix "$RUN_PREFIX"
+    - name: Probe the S3 bucket
+      env:
+        AWS_ACCESS_KEY_ID: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/copy-database-s3-bench.py probe --bucket "$S3_BUCKET" --region "$S3_REGION" --endpoint "$S3_ENDPOINT" --prefix "$RUN_PREFIX"
+    - name: Prepare local NVMe disk for WAL and etcd
+      run: python3 greptimedb/.github/scripts/copy-database-s3-bench-run.py disk --root "$DISK_ROOT" --smoke "$SMOKE"
+    - name: Run dataset load and COPY DATABASE benchmark cells
+      env:
+        AWS_ACCESS_KEY_ID: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
+      run: python3 greptimedb/.github/scripts/copy-database-s3-bench-run.py run
+    - name: Render summary report
+      if: always()
+      run: python3 greptimedb/.github/scripts/copy-database-s3-bench.py summary --root "$RESULTS" --output "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+    - name: Delete this run's S3 prefix
+      if: always()
+      env:
+        AWS_ACCESS_KEY_ID: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
+      run: uv run greptimedb/.github/scripts/copy-database-s3-bench.py cleanup --bucket "$S3_BUCKET" --region "$S3_REGION" --endpoint "$S3_ENDPOINT" --prefix "$RUN_PREFIX"
+    - name: Scan results for leaked credentials
+      id: scrub
+      if: always()
+      env:
+        AWS_ACCESS_KEY_ID: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_ci_user' || secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ needs.validate.outputs.smoke == 'true' && 'superpower_password' || secrets.AWS_SECRET_ACCESS_KEY }}
+      run: python3 greptimedb/.github/scripts/copy-database-s3-bench.py scrub --root "$RESULTS"
+    - name: Upload benchmark results
+      if: ${{ always() && steps.scrub.outcome == 'success' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: copy-database-s3-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ env.RESULTS }}
+        if-no-files-found: warn
+        retention-days: 14
+
+  teardown:
+    needs:
+    - validate
+    - provision
+    - benchmark
+    if: ${{ always() && needs.validate.outputs.smoke != 'true' && (needs.provision.outputs.instance_id != '' || needs.provision.result != 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ vars.EC2_RUNNER_REGION }}
+    - uses: astral-sh/setup-uv@v6
+    - name: Terminate ephemeral EC2 runner
+      if: always()
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_EC2_INSTANCE_ID: ${{ needs.provision.outputs.instance_id }}
+        AWS_EC2_RUNNER_NAME: ${{ needs.provision.outputs.runner_name }}
+        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-teardown.py
+    - name: Ensure owned S3 prefix is cleaned up
+      if: always()
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        RUN_PREFIX: copy-database-bench/${{ github.run_id }}-${{ github.run_attempt }}
+      run: uv run greptimedb/.github/scripts/copy-database-s3-bench.py cleanup --bucket "${{ vars.AWS_CI_TEST_BUCKET }}" --region "${{ vars.AWS_CI_TEST_BUCKET_REGION }}" --prefix "$RUN_PREFIX"
