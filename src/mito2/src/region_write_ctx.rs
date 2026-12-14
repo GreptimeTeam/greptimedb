@@ -252,13 +252,6 @@ impl RegionWriteCtx {
         self.version = current.version;
     }
 
-    /// Returns true if the context took no write request.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.wal_notifiers.is_empty()
-            && self.bulk_notifiers.is_empty()
-            && self.memtable_mutations.is_empty()
-    }
-
     pub(crate) fn version(&self) -> &VersionRef {
         &self.version
     }

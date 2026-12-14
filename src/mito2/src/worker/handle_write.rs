@@ -197,11 +197,23 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .start_timer();
             self.prepare_region_write_ctx(write_requests, bulk_requests)
         };
-        region_ctxs.retain(|_, region_ctx| !region_ctx.is_empty());
+        // A context whose region took no request has nothing to write.
+        region_ctxs.retain(|region_id, _| region_bytes.contains_key(region_id));
         if region_ctxs.is_empty() {
             return;
         }
 
+        let staging_bytes = region_bytes
+            .iter()
+            .filter(|(region_id, _)| {
+                self.regions
+                    .get_region(**region_id)
+                    .is_some_and(|region| region.is_staging())
+            })
+            .map(|(_, bytes)| bytes)
+            .sum();
+        // The rows count from now on, as the submission may wait.
+        let charge = self.inflight_writes.charge(&region_bytes, staging_bytes);
         let submitted_at = Instant::now();
         let ticket = match submit_wal(&self.wal, &mut region_ctxs).await {
             // Failed to submit to the WAL, all waiters are notified with the error.
@@ -212,22 +224,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             Submitted::NoWal => None,
             Submitted::Ticket(ticket) => Some(ticket),
         };
-        let staging_bytes = region_bytes
-            .iter()
-            .filter(|(region_id, _)| {
-                self.regions
-                    .get_region(**region_id)
-                    .is_some_and(|region| region.is_staging())
-            })
-            .map(|(_, bytes)| bytes)
-            .sum();
-        self.inflight_writes.push_back(
-            region_ctxs,
-            ticket,
-            submitted_at,
-            region_bytes,
-            staging_bytes,
-        );
+        self.inflight_writes
+            .push_back(region_ctxs, ticket, submitted_at, region_bytes, charge);
     }
 
     /// Writes the memtables of a write whose append completed with `result`, then answers its
@@ -1005,17 +1003,9 @@ impl InFlightWrites {
         std::mem::take(&mut self.retry_stalled)
     }
 
-    fn push_back(
-        &mut self,
-        region_ctxs: HashMap<RegionId, RegionWriteCtx>,
-        ticket: Option<WalTicket>,
-        submitted_at: Instant,
-        region_bytes: HashMap<RegionId, usize>,
-        staging_bytes: usize,
-    ) {
-        for (region_id, bytes) in &region_bytes {
-            *self.region_bytes.entry(*region_id).or_default() += bytes;
-        }
+    /// Counts a batch of `region_bytes`, of which `staging_bytes` are of staging regions, toward
+    /// the engine and staging limits until the returned charge is dropped.
+    fn charge(&self, region_bytes: &HashMap<RegionId, usize>, staging_bytes: usize) -> Charge {
         let bytes = region_bytes.values().sum();
         self.engine_bytes.fetch_add(bytes, Ordering::Relaxed);
         let staging = (staging_bytes > 0).then(|| {
@@ -1023,18 +1013,32 @@ impl InFlightWrites {
             (self.staging_regions.clone(), staging_bytes)
         });
         self.batches.inc();
+        Charge {
+            bytes,
+            engine_bytes: self.engine_bytes.clone(),
+            staging,
+            batches: self.batches.clone(),
+        }
+    }
+
+    fn push_back(
+        &mut self,
+        region_ctxs: HashMap<RegionId, RegionWriteCtx>,
+        ticket: Option<WalTicket>,
+        submitted_at: Instant,
+        region_bytes: HashMap<RegionId, usize>,
+        charge: Charge,
+    ) {
+        for (region_id, bytes) in &region_bytes {
+            *self.region_bytes.entry(*region_id).or_default() += bytes;
+        }
         self.queue.push_back(InFlightWrite {
             region_ctxs,
             ticket,
             submitted_at,
             region_bytes,
             worker_id: self.worker_id,
-            _charge: Charge {
-                bytes,
-                engine_bytes: self.engine_bytes.clone(),
-                staging,
-                batches: self.batches.clone(),
-            },
+            _charge: charge,
         });
     }
 
@@ -1780,8 +1784,8 @@ mod tests {
         check_wal_failure(region_ctxs, rx, version_control).await;
     }
 
-    /// Dropping writes in flight, as a stopped worker does, fails their waiters and releases
-    /// what they count.
+    /// Writes in flight count until they are taken and dropped. Dropping them unapplied, as a
+    /// stopped worker does, fails their waiters.
     #[test]
     fn test_dropped_inflight_writes_fail_waiters_and_release_charges() {
         let engine_bytes = Arc::new(AtomicUsize::new(0));
@@ -1794,17 +1798,27 @@ mod tests {
             batches.clone(),
         );
         let region_id = RegionId::new(1, 1);
-        let (ctx, mut rx) = new_region_ctx(region_id, false);
-        writes.push_back(
-            HashMap::from([(region_id, ctx)]),
-            None,
-            Instant::now(),
-            HashMap::from([(region_id, 100)]),
-            100,
-        );
-        assert_eq!(100, engine_bytes.load(Ordering::Relaxed));
-        assert_eq!(100, staging_regions.pending_bytes());
+        let mut receivers = Vec::new();
+        for bytes in [100, 50] {
+            let (ctx, rx) = new_region_ctx(region_id, false);
+            let region_bytes = HashMap::from([(region_id, bytes)]);
+            let charge = writes.charge(&region_bytes, bytes);
+            let region_ctxs = HashMap::from([(region_id, ctx)]);
+            writes.push_back(region_ctxs, None, Instant::now(), region_bytes, charge);
+            receivers.push(rx);
+        }
+        assert_eq!(150, writes.region_bytes(region_id));
+        assert_eq!(150, engine_bytes.load(Ordering::Relaxed));
+        assert_eq!(150, staging_regions.pending_bytes());
+        assert_eq!(2, batches.get());
+
+        // The applied front write no longer counts.
+        drop(writes.pop_front().unwrap());
+        assert_eq!(50, writes.region_bytes(region_id));
+        assert_eq!(50, engine_bytes.load(Ordering::Relaxed));
+        assert_eq!(50, staging_regions.pending_bytes());
         assert_eq!(1, batches.get());
+        let mut rx = receivers.pop().unwrap();
         assert!(rx.try_recv().is_err());
 
         drop(writes);

@@ -123,7 +123,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.maybe_flush_worker();
 
         // Handle stalled requests.
-        self.handle_stalled_requests().await;
+        self.pipeline_stalled_requests().await;
     }
 
     /// Checks whether the engine reaches flush threshold. If so, finds regions in this
@@ -660,7 +660,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Maybe flush worker again.
         self.maybe_flush_worker();
         // Handle stalled requests.
-        self.handle_stalled_requests().await;
+        self.pipeline_stalled_requests().await;
         // Schedules compaction.
         self.schedule_compaction(&region).await;
 
