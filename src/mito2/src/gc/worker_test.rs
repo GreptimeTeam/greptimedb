@@ -706,7 +706,10 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
             cross_region_refs: HashMap::new(),
         };
         if mismatch {
-            file_ref_manifest.manifest_version.remove(&region_id);
+            let version = region.manifest_ctx.manifest_version().await;
+            file_ref_manifest
+                .manifest_version
+                .insert(region_id, version + 1);
         }
         let regions = BTreeMap::from([(region_id, Some(region.clone()))]);
         let gc_worker =
@@ -756,7 +759,7 @@ async fn test_full_listing_gc_skips_region(#[case] cause: &str) {
     );
     assert!(
         !report.need_retry_regions.contains(&region_id),
-        "entry checks must not send a region through repartition retry"
+        "only a missing manifest version sends a region through repartition retry"
     );
     assert!(
         GC_ERRORS_TOTAL.with_label_values(&[error_label]).get() > errors,
