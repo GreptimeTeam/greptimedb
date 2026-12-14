@@ -997,7 +997,7 @@ mod tests {
         let literals = |literal: fn(&str) -> ScalarValue| {
             members
                 .iter()
-                .map(|member| literal(*member))
+                .map(|member| literal(member))
                 .collect::<Vec<_>>()
         };
         assert_in_list_matches_per_literal(
