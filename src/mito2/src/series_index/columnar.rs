@@ -28,6 +28,7 @@ pub(crate) mod writer;
 
 use std::sync::Arc;
 
+use common_time::timestamp::TimeUnit;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,7 @@ use store_api::storage::FileId;
 use crate::error::{InvalidMetaSnafu, Result};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// Packing and compression choices are internal and do not change the wire version.
 #[derive(Debug, Clone)]
@@ -102,6 +103,8 @@ pub(crate) struct Part {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Descriptor {
+    /// Unit of the per-series time bounds.
+    pub(crate) time_unit: TimeUnit,
     pub(crate) parts: Vec<Part>,
 }
 
@@ -111,6 +114,7 @@ pub(crate) struct Catalog {
     pub(crate) tags: Vec<Tag>,
     pub(crate) files: Vec<Part>,
     pub(crate) final_trailer: Trailer,
+    pub(crate) time_unit: TimeUnit,
 }
 
 impl Catalog {

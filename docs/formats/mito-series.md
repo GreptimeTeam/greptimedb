@@ -49,6 +49,7 @@ their ordinals. The descriptor has the following fields.
 
 ```json
 {
+  "time_unit": "Millisecond",
   "parts": [{
     "num_series": 1,
     "first": {"table_id": 1, "tsid": 1},
@@ -57,7 +58,9 @@ their ordinals. The descriptor has the following fields.
 }
 ```
 
-Part summaries hold inclusive coarse series bounds for pruning. Adjacent parts
+`time_unit` is one of `Second`, `Millisecond`, `Microsecond`, or `Nanosecond`,
+the unit of every per-series time bound in the artifact. Part summaries hold
+inclusive coarse series bounds for pruning. Adjacent parts
 may share a bound when distinct exact keys have the same TSID. The empty summary
 uses zero bounds. The part count must match the region inventory, and readers
 check the bounds against each accessed part's trailer. The per-part series count
@@ -86,7 +89,7 @@ section can be empty when the schema has no labels.
 │ Header                              16 bytes │
 ├──────────────────────────────────────────────┤
 │ Independently encoded/compressed columns     │
-│   Block 0: TSIDs, counts, tags               │
+│   Block 0: TSIDs, counts, time bounds, tags  │
 │   Block 1: ...                               │
 ├──────────────────────────────────────────────┤ ← payload_end
 │ Leaf pages (one is the root at depth 1)       │
@@ -109,7 +112,7 @@ order are not wire contracts. Reject trailing bytes in decoded structures.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 8 | ASCII `GTSERIES` |
-| File version | 4 | 1 |
+| File version | 4 | 2 |
 | Reserved | 4 | Zero |
 
 ### Column payloads
@@ -121,6 +124,8 @@ An artifact indexes series in one certified Narthex window. Each record contains
 | `__table_id` | UInt32 | One constant in each block descriptor |
 | `__tsid` | UInt64 | Independently encoded column chunk |
 | `__series_row_count` | UInt64 | Independently encoded column chunk |
+| Minimum timestamp | Int64 | Independently encoded column chunk |
+| Maximum timestamp | Int64 | Independently encoded column chunk |
 | Tag columns | Nullable UTF-8 | Independent dictionary/code chunks |
 
 Group records from one table into a block, using a writer row limit that defaults
@@ -145,9 +150,15 @@ The row count records input rows aggregated for each identifier. Tags are consta
 for that identifier under the uniqueness assumption. The count is not necessarily
 the query-visible row count after deduplication or snapshot filtering.
 
-No per-series or per-block timestamps or timestamp unit are stored. Time coverage
-is recorded in the region manifest. Tags named `job` and `instance` are
-ordinary tag columns, not dedicated identifier components.
+The minimum and maximum timestamps are inclusive bounds of the input rows
+aggregated for the identifier, stored as the u64 bit pattern of the i64 value.
+A series may have no sample at some instants between its bounds. The
+descriptor's `time_unit` names their unit, which is the writer's time index
+unit; inputs in another unit are rounded outward. Readers round a scan range
+outward into this unit before comparing. The region manifest records file time
+coverage. These two columns are not part of the logical schema readers expose.
+Tags named `job` and `instance` are ordinary tag columns, not dedicated
+identifier components.
 
 #### Integer encoding 1
 
@@ -360,13 +371,14 @@ Each column descriptor contains `payload <24-byte reference>`,
 fields; kind 1 adds minimum and maximum non-null strings, in that order. Only
 tag columns use kind 1. String bounds use UTF-8 byte lexicographic order.
 
-TSID and row count are mandatory positional columns. Each label descriptor
+TSID, row count, minimum timestamp, and maximum timestamp are mandatory
+positional columns, in that order. Each label descriptor
 starts with a u8 reference tag before its payload reference. Tag 0 is followed
 by a u32 dictionary ordinal. Tag 1 is reserved for a future inline UTF-8 name
 encoded as a u64 length and bytes. Current readers reject unsupported reference
 tags. Label ordinals increase within each block.
 
-TSID and row count are non-null columns. An all-null tag column can
+The four positional columns are non-null. An all-null tag column can
 be omitted; its logical values are all null
 and its inferred null count equals the number of series. A present tag chunk
 may omit its string bounds to fit the metadata page. Readers skip
@@ -382,7 +394,7 @@ Dictionary names and physical IDs must be unique.
 | Part ordinal | 4 | Zero-based ordinal |
 | Index depth | 4 | 0 for empty, 1 for leaf, 2 for internal root |
 | Flags | 4 | Zero |
-| File version | 4 | 1 |
+| File version | 4 | 2 |
 | File length | 8 | Entire part |
 | `payload_end` | 8 | End of the column area |
 | Mapping size | 8 | Zero on nonfinal parts |

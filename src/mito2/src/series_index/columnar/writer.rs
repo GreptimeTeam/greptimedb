@@ -25,6 +25,9 @@ use store_api::storage::FileId;
 
 use crate::cache::file_cache::FileType;
 use crate::error::Result;
+use common_time::Timestamp;
+use common_time::timestamp::TimeUnit;
+
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integers};
 use crate::series_index::columnar::metadata::{
@@ -35,7 +38,9 @@ use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::identity::decode_series_identity;
 use crate::series_index::writer::{tag_columns, validate_metadata};
-use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
+use crate::series_index::{
+    MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
+};
 use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta};
 
 /// Maximum owned row bytes per block; a single larger row is flushed on its own.
@@ -46,11 +51,15 @@ struct Row {
     /// The exact series identity; `id` is only its prefix.
     key: ExactSeriesKey,
     count: u64,
+    min: i64,
+    max: i64,
     tags: Vec<Option<String>>,
 }
 
 pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
+    /// Unit of the stored per-series time bounds.
+    time_unit: TimeUnit,
     prefix: String,
     generation: FileId,
     parts: Vec<Part>,
@@ -97,6 +106,7 @@ impl ColumnarWriter {
         )?;
         let tags = tag_columns(&metadata);
         Ok(Self {
+            time_unit: metadata.time_index_type().unit(),
             options,
             prefix,
             generation: file_id,
@@ -157,13 +167,29 @@ impl ColumnarWriter {
     /// series may share a `tsid`, and both keep their own row and labels. Rows carry
     /// their tags and are ordered by exact key, so the format can represent the pair
     /// without inventing a second identity.
-    pub(crate) async fn append_key(&mut self, key: &[u8], count: u64) -> Result<()> {
+    /// `min` and `max` bound the input rows of `key`. They are rounded outward to the writer's
+    /// time unit; a bound that overflows it becomes unbounded.
+    pub(crate) async fn append_key(
+        &mut self,
+        key: &[u8],
+        count: u64,
+        min: Timestamp,
+        max: Timestamp,
+    ) -> Result<()> {
+        let min = min
+            .convert_to(self.time_unit)
+            .map_or(i64::MIN, |t| t.value());
+        let max = max
+            .convert_to_ceil(self.time_unit)
+            .map_or(i64::MAX, |t| t.value());
         if self.current.is_some() && key == self.last_key.as_slice() {
             if let Some(row) = self.current.as_mut() {
                 row.count = row
                     .count
                     .checked_add(count)
                     .ok_or_else(|| invalid("series row count overflow"))?;
+                row.min = row.min.min(min);
+                row.max = row.max.max(max);
             }
             return Ok(());
         }
@@ -183,6 +209,8 @@ impl ColumnarWriter {
         self.current = Some(Row {
             key: exact,
             count,
+            min,
+            max,
             tags,
         });
         self.last_key.clear();
@@ -195,10 +223,14 @@ impl ColumnarWriter {
         let pk = batch.column(crate::sst::parquet::flat_format::primary_key_column_index(
             batch.num_columns(),
         ));
+        let (ts, unit) = timestamp_values(batch.column(
+            crate::sst::parquet::flat_format::time_index_column_index(batch.num_columns()),
+        ))?;
         if let Some(keys) = pk.as_any().downcast_ref::<BinaryArray>() {
             require(keys.null_count() == 0, "null series primary key")?;
-            for key in keys.iter().flatten() {
-                self.append_key(key, 1).await?;
+            for (row, key) in keys.iter().flatten().enumerate() {
+                let t = Timestamp::new(ts.value(row), unit);
+                self.append_key(key, 1, t, t).await?;
             }
         } else if let Some(keys) = pk.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() {
             require(keys.null_count() == 0, "null series primary key")?;
@@ -207,12 +239,14 @@ impl ColumnarWriter {
                 .as_any()
                 .downcast_ref::<BinaryArray>()
                 .ok_or_else(|| invalid("series dictionary values must be binary"))?;
-            for key in keys.keys().values() {
+            for (row, key) in keys.keys().values().iter().enumerate() {
                 require(
                     (*key as usize) < values.len() && !values.is_null(*key as usize),
                     "invalid series dictionary primary key",
                 )?;
-                self.append_key(values.value(*key as usize), 1).await?;
+                let t = Timestamp::new(ts.value(row), unit);
+                self.append_key(values.value(*key as usize), 1, t, t)
+                    .await?;
             }
         } else {
             return Err(invalid(
@@ -356,7 +390,13 @@ impl ColumnarWriter {
         }
         let metadata_start = self.position;
         if final_part {
-            catalog::write_descriptor(&mut self.outputs, &mut self.position, &self.parts).await?;
+            catalog::write_descriptor(
+                &mut self.outputs,
+                &mut self.position,
+                self.time_unit,
+                &self.parts,
+            )
+            .await?;
         }
         let file_length = self
             .position
@@ -438,6 +478,15 @@ impl FormatWriter for ColumnarWriter {
     }
 }
 
+/// Returns the values and unit of a timestamp column.
+pub(crate) fn timestamp_values(
+    column: &datatypes::arrow::array::ArrayRef,
+) -> Result<(datatypes::arrow::array::Int64Array, TimeUnit)> {
+    let (values, unit) = datatypes::timestamp::timestamp_array_to_primitive(column)
+        .ok_or_else(|| invalid("series input time index is not a timestamp"))?;
+    Ok((values, TimeUnit::from(&unit)))
+}
+
 fn encode_block(
     rows: Vec<Row>,
     tags: &[(u32, std::sync::Arc<str>)],
@@ -467,6 +516,8 @@ fn encode_block(
             rows.iter().map(|r| r.key.id().tsid).collect::<Vec<_>>(),
         ),
         (ROW_COUNT_COLUMN, rows.iter().map(|r| r.count).collect()),
+        (MIN_TS_COLUMN, rows.iter().map(|r| r.min as u64).collect()),
+        (MAX_TS_COLUMN, rows.iter().map(|r| r.max as u64).collect()),
     ] {
         let (payload, bytes) = pack(
             &encode_integers(&values),
@@ -528,7 +579,7 @@ fn encode_block(
         .map(|(min, max)| 2 * size_of::<u64>() + min.len() + max.len())
         .sum();
     if 12 + block.encoded_size_without_bounds() + bounds_size <= metadata::PAGE_LIMIT {
-        for (column, (min, max)) in block.columns.iter_mut().skip(2).zip(tag_bounds) {
+        for (column, (min, max)) in block.columns.iter_mut().skip(4).zip(tag_bounds) {
             column.bounds = Some((min.to_owned(), max.to_owned()));
         }
     }

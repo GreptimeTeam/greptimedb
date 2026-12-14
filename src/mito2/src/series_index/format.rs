@@ -57,6 +57,9 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.
     pub(crate) filter_exprs: std::sync::Arc<[datafusion::logical_expr::Expr]>,
+    /// Scan range `[start, end)`. Readers with per-series time bounds skip series that
+    /// have no sample in it; others ignore it.
+    pub(crate) time_range: Option<common_time::range::TimestampRange>,
 }
 
 pub(crate) trait FormatReader: Send + Sync {

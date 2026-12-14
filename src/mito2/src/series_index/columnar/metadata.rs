@@ -24,7 +24,9 @@ use crate::series_index::columnar::codec::{
     self, Compression, Cursor, put_string, put_u32, put_u64,
 };
 use crate::series_index::columnar::{Tag, VERSION, invalid, require, unsupported};
-use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
+use crate::series_index::{
+    MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
+};
 
 pub(crate) const MAGIC: &[u8; 8] = b"GTSERIES";
 pub(crate) const HEADER_SIZE: u64 = 16;
@@ -33,7 +35,7 @@ pub(crate) const TRAILER_SIZE: u64 = 128;
 const PAYLOAD_BYTES: usize = 24;
 const PAGE_REFERENCE_BYTES: usize = 24 + PAYLOAD_BYTES;
 const COLUMN_MIN_BYTES: usize = PAYLOAD_BYTES + 8;
-const BLOCK_MIN_BYTES: usize = 28 + 2 * COLUMN_MIN_BYTES;
+const BLOCK_MIN_BYTES: usize = 28 + 4 * COLUMN_MIN_BYTES;
 pub(crate) const PAGE_TARGET: usize = 65536;
 pub(crate) const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PAGE_STORED_LIMIT: usize = PAGE_LIMIT + PAGE_TARGET;
@@ -199,7 +201,7 @@ impl Block {
     }
     /// Fixed bytes in a block descriptor, excluding the optional string pairs.
     pub(crate) fn encoded_size_without_bounds(&self) -> usize {
-        BLOCK_MIN_BYTES + (self.columns.len() - 2) * (COLUMN_MIN_BYTES + 5)
+        BLOCK_MIN_BYTES + (self.columns.len() - 4) * (COLUMN_MIN_BYTES + 5)
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
@@ -243,7 +245,7 @@ impl Block {
             "invalid series block bounds/count",
         )?;
         require(
-            count >= 2 && count - 2 <= tags.len() && count <= c.remaining() / COLUMN_MIN_BYTES,
+            count >= 4 && count - 4 <= tags.len() && count <= c.remaining() / COLUMN_MIN_BYTES,
             "invalid series column count",
         )?;
         let mut columns = Vec::with_capacity(count);
@@ -252,6 +254,8 @@ impl Block {
             let (name, ordinal) = match index {
                 0 => (TSID_COLUMN.into(), None),
                 1 => (ROW_COUNT_COLUMN.into(), None),
+                2 => (MIN_TS_COLUMN.into(), None),
+                3 => (MAX_TS_COLUMN.into(), None),
                 _ => {
                     if c.u8()? != 0 {
                         return Err(unsupported("series column reference tag"));
@@ -302,7 +306,7 @@ impl Block {
             });
         }
         require(
-            columns.iter().take(2).all(|column| {
+            columns.iter().take(4).all(|column| {
                 column.payload.encoding != codec::INTEGER || rows <= column.payload.decoded
             }),
             "series row count exceeds integer payload lengths",

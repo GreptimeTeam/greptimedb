@@ -401,6 +401,7 @@ impl ColumnarPreparedSource {
         let mut retained_rows = 0_usize;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
+                              index_range: Option<FileTimeRange>,
                               discovered_keys: Option<Arc<[ExactSeriesKey]>>|
          -> Result<_> {
             let started = Instant::now();
@@ -418,6 +419,13 @@ impl ColumnarPreparedSource {
             tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.discovered_keys = discovered_keys;
+            // Series bounds lie inside the index's time range, so an index the scan range
+            // covers cannot prune anything and its bounds are not read.
+            request.time_range = index_range.and_then(|(first, last)| {
+                input
+                    .time_range
+                    .filter(|range| !(range.contains(&first) && range.contains(&last)))
+            });
             let projection = request
                 .projection
                 .iter()
@@ -483,6 +491,7 @@ impl ColumnarPreparedSource {
                 None => (
                     prepare_reader(
                         reader.as_ref(),
+                        index_range,
                         discovered_keys
                             .as_ref()
                             .filter(|_| index_range.is_none())
@@ -503,9 +512,9 @@ impl ColumnarPreparedSource {
             };
             preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
             if index_range.is_some()
-                && let Some((next, Some(_))) = series.readers.front()
+                && let Some((next, next_range @ Some(_))) = series.readers.front()
             {
-                let (prepared, task) = match prepare_reader(next.as_ref(), None) {
+                let (prepared, task) = match prepare_reader(next.as_ref(), *next_range, None) {
                     Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
                         // The worker reads the next index's first batch while this index is
                         // consumed. It retains only one prefetched batch.

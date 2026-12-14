@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use common_time::Timestamp;
 use datatypes::arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -39,7 +40,9 @@ use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageRef
 use crate::series_index::columnar::{Catalog, catalog, invalid, require, unsupported};
 use crate::series_index::format::{FormatReader, SeriesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
-use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
+use crate::series_index::{
+    MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN,
+};
 use crate::sst::file::{FileFormat, FileHandle};
 use crate::sst::location;
 
@@ -237,8 +240,15 @@ impl ColumnarReader {
             tags,
             files: descriptor.parts,
             final_trailer: trailer,
+            time_unit: descriptor.time_unit,
         };
-        let mut names = HashSet::from([TABLE_ID_COLUMN, TSID_COLUMN, ROW_COUNT_COLUMN]);
+        let mut names = HashSet::from([
+            TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            ROW_COUNT_COLUMN,
+            MIN_TS_COLUMN,
+            MAX_TS_COLUMN,
+        ]);
         let mut ids = HashSet::new();
         for tag in &manifest.tags {
             use store_api::storage::consts::ReservedColumnId;
@@ -311,6 +321,20 @@ impl FormatReader for ColumnarReader {
                 .project(&projection)
                 .map_err(|e| invalid(format!("series projection: {e}")))?,
         );
+        // Rounding the scan bounds outward into the file unit can only keep more series.
+        let unit = self.manifest.time_unit;
+        let time_range = request.time_range.map(|range| {
+            (
+                range
+                    .start()
+                    .and_then(|t| t.convert_to(unit))
+                    .map(|t| t.value()),
+                range
+                    .end()
+                    .and_then(|t| t.convert_to_ceil(unit))
+                    .map(|t| t.value()),
+            )
+        });
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(request.clone());
         Ok(Box::pin(async_stream::try_stream! {
@@ -324,7 +348,7 @@ impl FormatReader for ColumnarReader {
                     }
                     *metrics.counts.entry("series_blocks_read").or_default() += 1;
                     *metrics.counts.entry("series_rows_examined").or_default() += u64::from(block.rows);
-                    if let Some(mut output) = read_block(&area, block, &request, projected.clone(), &mut metrics).await? {
+                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), &mut metrics).await? {
                         loop {
                             let started = Instant::now();
                             let batch = output.next_batch()?;
@@ -342,9 +366,12 @@ impl FormatReader for ColumnarReader {
 
 impl ColumnarReader {
     /// Stream every exact sparse key and its stored row count in file order.
-    pub(crate) fn read_full_keys(&self) -> BoxStream<'static, Result<(ExactSeriesKey, u64)>> {
+    pub(crate) fn read_full_keys(
+        &self,
+    ) -> BoxStream<'static, Result<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
         let mut pages = self.leaf_pages(Default::default());
         let manifest = self.manifest.clone();
+        let unit = manifest.time_unit;
         Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             let codec = SparsePrimaryKeyCodec::schemaless();
@@ -354,6 +381,8 @@ impl ColumnarReader {
                 for block in page.blocks()? {
                     let tsids = read_integers(&area, block, TSID_COLUMN, &mut metrics).await?;
                     let counts = read_integers(&area, block, ROW_COUNT_COLUMN, &mut metrics).await?;
+                    let mins = read_integers(&area, block, MIN_TS_COLUMN, &mut metrics).await?;
+                    let maxs = read_integers(&area, block, MAX_TS_COLUMN, &mut metrics).await?;
                     // Block metadata lists only physically present tag chunks.
                     let mut tags = Vec::new();
                     for column in &block.columns {
@@ -368,6 +397,8 @@ impl ColumnarReader {
                     }
                     tags.sort_unstable_by_key(|(name, _, _)| *name);
                     for (row, (tsid, count)) in tsids.into_iter().zip(counts).enumerate() {
+                        let min = Timestamp::new(mins[row] as i64, unit);
+                        let max = Timestamp::new(maxs[row] as i64, unit);
                         encoded.clear();
                         codec.encode_internal(block.table_id, tsid, &mut encoded)
                             .map_err(|error| invalid(error.to_string()))?;
@@ -377,7 +408,7 @@ impl ColumnarReader {
                         });
                         codec.encode_to_vec(labels, &mut encoded)
                             .map_err(|error| invalid(error.to_string()))?;
-                        yield (ExactSeriesKey::from_sparse_key(&encoded, &mut offsets)?, count);
+                        yield (ExactSeriesKey::from_sparse_key(&encoded, &mut offsets)?, count, min, max);
                     }
                 }
             }
@@ -678,7 +709,7 @@ fn decode_column_bytes(
     last: u64,
     bytes: &[u8],
 ) -> Result<Decoded> {
-    let integer = column.name.as_ref() == TSID_COLUMN || column.name.as_ref() == ROW_COUNT_COLUMN;
+    let integer = column.ordinal.is_none();
     let expected = if integer {
         codec::INTEGER
     } else {
@@ -702,7 +733,7 @@ fn decode_column_bytes(
                     && values.windows(2).all(|v| v[0] <= v[1]),
                 "invalid series TSID ordering/bounds",
             )?;
-        } else {
+        } else if column.name.as_ref() == ROW_COUNT_COLUMN {
             require(values.iter().all(|&v| v > 0), "zero series row count")?;
         }
         Ok(Decoded::Integers(values))
@@ -870,7 +901,10 @@ async fn cached_block_projection(
     // own cache entry. This fixed set is independent of the caller's filters.
     let columns = || {
         block.columns.iter().filter(|column| {
-            column.name.as_ref() != ROW_COUNT_COLUMN && column.name.as_ref() != TABLE_ID_COLUMN
+            column.name.as_ref() != ROW_COUNT_COLUMN
+                && column.name.as_ref() != TABLE_ID_COLUMN
+                && column.name.as_ref() != MIN_TS_COLUMN
+                && column.name.as_ref() != MAX_TS_COLUMN
         })
     };
     let Some(first) = columns().next() else {
@@ -921,6 +955,7 @@ async fn read_block(
     area: &PartArea,
     block: &Block,
     request: &SeriesReadRequest,
+    time_range: Option<(Option<i64>, Option<i64>)>,
     schema: SchemaRef,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Option<ProjectedBlock>> {
@@ -983,6 +1018,22 @@ async fn read_block(
             }
             cache.put_prefilter_result(key, Arc::new(mask.finish()));
         }
+    }
+    // Applied after the predicate mask cache so cached masks stay range-independent.
+    if let Some((start, end)) = time_range
+        && !selected.is_empty()
+    {
+        let min = get_query_column(area, block, MIN_TS_COLUMN, metrics).await?;
+        let max = get_query_column(area, block, MAX_TS_COLUMN, metrics).await?;
+        let (Decoded::Integers(min), Decoded::Integers(max)) = (min.as_ref(), max.as_ref()) else {
+            return Err(invalid("missing series time bound columns"));
+        };
+        let before = selected.len();
+        selected.retain(|&i| {
+            start.is_none_or(|s| max[i] as i64 >= s) && end.is_none_or(|e| (min[i] as i64) < e)
+        });
+        *metrics.counts.entry("series_time_pruned").or_default() +=
+            (before - selected.len()) as u64;
     }
     if selected.is_empty() {
         return Ok(None);

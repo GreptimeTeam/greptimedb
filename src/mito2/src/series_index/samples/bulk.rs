@@ -131,12 +131,12 @@ impl NarthexBulkPart {
         &self.0.keys[start..start + block.key.length as usize]
     }
 
-    /// Streams encoded keys and row counts without decoding the samples payload.
-    pub(crate) fn series_keys(&self) -> impl Iterator<Item = (Bytes, u64)> + '_ {
+    /// Streams encoded keys, row counts, and time bounds without decoding the samples payload.
+    pub(crate) fn series_keys(&self) -> impl Iterator<Item = (Bytes, u64, i64, i64)> + '_ {
         self.0
             .blocks
             .iter()
-            .map(|(_, block)| (self.key(block), u64::from(block.rows)))
+            .map(|(_, block)| (self.key(block), u64::from(block.rows), block.min, block.max))
     }
 
     pub(crate) fn primary_keys(&self) -> crate::memtable::BoxedPrimaryKeyIterator {

@@ -1,4 +1,5 @@
 {
+  "time_unit": "Millisecond",
   "parts": [{
     "num_series": 1,
     "first": {"table_id": 1, "tsid": 1},
