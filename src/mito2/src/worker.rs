@@ -1503,6 +1503,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
                 result = self.inflight_writes.wait_front() => {
                     self.apply_front_write(result).await;
+                    // Completions reset the loop's sleep too.
+                    self.handle_periodical_tasks().await;
                     continue;
                 }
                 _ = &mut sleep => {
@@ -1609,11 +1611,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) {
         // Any request other than a write may change a region's state.
         if !general_requests.is_empty() || !ddl_requests.is_empty() {
-            // Once the worker stops running, its stop request is among them.
-            let reason = if self.running.load(Ordering::Relaxed) {
-                DrainReason::Request
-            } else {
+            let reason = if general_requests
+                .iter()
+                .any(|req| matches!(req, WorkerRequest::Stop))
+            {
                 DrainReason::Stop
+            } else {
+                DrainReason::Request
             };
             self.drain_writes(reason).await;
         }
@@ -1828,8 +1832,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         {
             return;
         }
-        // A reload and the update of a region's latest topic entry id when its memtables are
-        // empty read the region's last entry id, which must cover every write in flight.
+        // A reload reads the region's last entry id, and a region whose memtables are empty
+        // raises its topic's latest entry id to the WAL's latest entry. Both must see every
+        // write whose append has completed.
         self.drain_writes(DrainReason::Periodical).await;
 
         self.last_periodical_check_millis = self.time_provider.current_time_millis();

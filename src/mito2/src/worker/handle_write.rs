@@ -88,7 +88,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         debug!(
-            "Worker {} waits for {} writes in flight, reason: {}",
+            "Worker {} waits for {} write batches in flight, reason: {}",
             self.id,
             self.inflight_writes.queue.len(),
             reason.as_str()
@@ -107,7 +107,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn apply_front_write(&mut self, result: Option<Result<AppendBatchResponse>>) {
         // Safety: the caller waited for the front write.
         let write = self.inflight_writes.pop_front().unwrap();
-        self.apply_write(write, result).await;
+        self.apply_and_release(write, result).await;
         self.apply_ready_writes().await;
     }
 
@@ -122,8 +122,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 },
             };
             let write = self.inflight_writes.pop_front().unwrap();
-            self.apply_write(write, result).await;
+            self.apply_and_release(write, result).await;
         }
+    }
+
+    /// Applies a write taken from the queue, then stops counting its size, as the worker holds
+    /// its data until the memtables take it.
+    async fn apply_and_release(
+        &mut self,
+        write: InFlightWrite,
+        result: Option<Result<AppendBatchResponse>>,
+    ) {
+        let bytes = write.bytes;
+        self.apply_write(write, result).await;
+        self.inflight_writes.release(bytes);
     }
 
     /// Prepares the write requests and submits their WAL entries. The writes wait in flight
@@ -193,6 +205,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .start_timer();
             self.prepare_region_write_ctx(write_requests, bulk_requests)
         };
+        region_ctxs.retain(|_, region_ctx| !region_ctx.is_empty());
         if region_ctxs.is_empty() {
             return;
         }
@@ -281,8 +294,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .inc_by(delete_rows as u64);
     }
 
-    /// Handles stalled write requests whose regions no longer need to stall, and answers them
-    /// before it returns.
+    /// Handles stalled write requests whose regions no longer need to stall. It answers the
+    /// requests it does not stall or defer again before it returns.
     pub(crate) async fn handle_stalled_requests(&mut self) {
         self.submit_stalled_requests().await;
         self.drain_writes(DrainReason::Synchronous).await;
@@ -920,11 +933,15 @@ impl InFlightWrites {
         self.queue.push_back(write);
     }
 
+    /// Takes the front write. Its size counts until [InFlightWrites::release].
     fn pop_front(&mut self) -> Option<InFlightWrite> {
         let write = self.queue.pop_front()?;
-        self.engine_bytes.fetch_sub(write.bytes, Ordering::Relaxed);
         self.batches.dec();
         Some(write)
+    }
+
+    fn release(&self, bytes: usize) {
+        self.engine_bytes.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     /// Waits for the append of the front write, and stays pending while the queue is empty.
@@ -1116,8 +1133,8 @@ pub(crate) mod test_hooks {
 
     static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
 
-    /// Pauses the worker after the next round of writes in its main loop that submits a write
-    /// of `region`. Returns a receiver that resolves to the number of batches in flight once the
+    /// Pauses the worker at the end of the next round of writes in its main loop that has a
+    /// write request of `region`, whether or not the worker submitted it. Returns a receiver that resolves to the number of batches in flight once the
     /// worker pauses, and a sender that resumes it.
     pub(crate) fn pause_after_round(
         region: &MitoRegionRef,
