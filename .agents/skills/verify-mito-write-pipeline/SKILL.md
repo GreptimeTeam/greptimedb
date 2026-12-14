@@ -8,8 +8,9 @@ description: Model-check the Mito region worker's write path in TLA+, covering W
 Region migration relies on one promise of the region worker: after the worker takes a region
 out of the writable role, it applies no more writes, and the `last_entry_id` it reports covers
 every acknowledged write. Today's loop keeps it by awaiting each WAL append inside its round. A
-worker that submits an append and returns to its loop keeps it only if every worker-run state
-change first drains the in-flight writes. Tests reach only the interleavings someone wrote;
+worker that submits an append and returns to its loop needs the downgrade to drain the in-flight
+writes first. Separately, the code's rule is that every worker-run state change drains; the model
+checks that rule as its own transition contract. Tests reach only the interleavings someone wrote;
 `WritePipeline.tla` lets TLC try every interleaving within small bounds.
 
 ## Run
@@ -31,14 +32,15 @@ keeps TLC's output, traces included, under `runs/` in that cache and prints the 
 
 | Property | Holds when | Harm if broken |
 | --- | --- | --- |
-| `NoApplyAfterWorkerLeave` | No write is applied after the worker fenced writes: a graceful change to DowngradingLeader or Follower, a close, or a drop. | The new leader misses a write the old leader applied after its downgrade. |
+| `NoApplyAfterWorkerLeave` | No write is applied after the worker fenced writes: a graceful change to DowngradingLeader or Follower, a close, or a drop. | A write applied after the fence makes migration miss it only when the report or the recovery boundary misses it too (`ReportCoversAcked`, `AckedRecoverable`). |
 | `ReportCoversAcked` | The downgrade's reported `last_entry_id` is at least every acknowledged entry id. | `remote_wal_catchup` only requires replay to reach at least `max(expected_last_entry_id, acknowledged_entry_id)` (`region/catchup.rs`) and may still recover a later entry from the durable WAL. `hand_over` bounds the source tail by the report, so on that path a later acknowledged write that no published SST covers is omitted and lost. |
 | `ApplyOrderIsWalOrder` | Memtable apply order equals WAL order. | The published `last_entry_id` moves backward. |
 | `AckedIsDurableAndApplied` | An acknowledged write was durably appended and applied to a memtable before it was acknowledged. | A crash loses an acknowledged write, or a client cannot read its own write. |
 | `AckedVisible` | While the region is served (not closed or dropped), an acknowledged write is in an SST, the mutable memtable, or the frozen memtable under flush. | Acknowledged rows vanish from reads after a flush until restart. |
 | `AckedRecoverable` | An acknowledged write is in an SST, or durable in the WAL above `obsoleteUpTo`, unless the region was dropped; it survives a close. | A crash after a flush loses acknowledged writes. |
-| `StateChangesDrained` | No worker-run state change (`Downgrade`, `Close`, `Drop`, `FlushDone`, `OtherChange`) runs while a write is in flight. | The shared drain rule is broken; the other properties show the harm where it lands. |
+| `StateChangesDrained` | No worker-run state change (`Downgrade`, `Close`, `Drop`, `FlushDone`, `OtherChange`) runs while a write is in flight. | The drain contract is broken. It is checked on its own: some handlers, such as the flush result, break no data property without their drain. |
 | `EveryWriteAnswered` (liveness) | Every write submitted to the WAL (`Submit`) is eventually answered, with success or failure. | A write hangs forever, and a drain never ends. |
+| `AlterWaitsForEmptyMemtables` | No alter is enabled while a flush is active or the mutable memtable holds rows. | The model takes an alter the code would flush and queue first (`execute_alter_request`). |
 | `NoApplyAfterAnyLeave` (contrast) | As `NoApplyAfterWorkerLeave`, but also after a role change made outside the worker. | Not a promise. It fails today too, which pins down that outside role changes keep today's guarantee and no more. |
 
 ## What the model assumes
@@ -91,9 +93,7 @@ precondition, and its comment gives the code's reason. "The drain" is `Drained`:
 state change, including a flush result, waits until no write is in flight. At the sync commit the
 serial loop gives it for free (`WorkerFree` with `Serial`); a pipelined worker waits for its queue
 at the top of `handle_requests` and before other worker-run state changes. `SkipDrainOf` removes
-it from one handler while the others still drain; `Freeze` never drains. With only the
-flush-result drain removed, the data properties and liveness still hold; it stays because every
-worker-run state change drains.
+it from one handler while the others still drain. A freeze never drains by itself.
 
 | Action | Kind | Code | Atomicity |
 | --- | --- | --- | --- |
@@ -108,7 +108,7 @@ worker-run state change drains.
 | `Drop` | worker | `handle_drop_request` → `drop_region` (`worker/handle_drop.rs`) | Terminal role `Dropped`. |
 | `OtherChange` | worker | `Alter` → `execute_alter_request` (`worker/handle_alter.rs`), `Truncate` → `handle_truncate_request` (`worker/handle_truncate.rs`), `EditRequest` → `handle_incoming_region_edit` (`worker/handle_manifest.rs`); no data effect | Each stands for the whole change; writes arriving meanwhile stall or fail before the WAL and are taken after it. |
 | `ExternalDemote` | env | `MitoEngine::set_region_role`, `set_region_role_with_lease` (`engine.rs`) | Not drained and not a worker fence. |
-| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `freeze_mutable`, `into_flush_job` snapshots `last_entry_id` | Every trigger first schedules through `schedule_flush`. A pending task that `on_flush_success` resumes calls `schedule_flush_task` directly and rechecks only for empty memtables, not `schedule_flush`'s other checks or the trigger's role check. |
+| `Freeze` | worker | `FlushScheduler::schedule_flush_task` (`flush.rs`): `freeze_mutable`, `into_flush_job` snapshots `last_entry_id` | Every trigger first schedules through `schedule_flush`. A downgrading leader freezes through a Flush DDL, after the request drain, or when a background selection's `is_writable` check races an outside demotion (`flush_periodically` and the other selectors in `worker/handle_flush.rs`; `MitoEngine::set_region_role`), since neither scheduling function rechecks the role; the model admits the undrained case, which covers both. A pending task that `on_flush_success` resumes calls `schedule_flush_task` directly and rechecks only for empty memtables, not `schedule_flush`'s other checks or the trigger's role check. |
 | `FlushWrite` | env | `flush_memtables` → `write_ssts` (`flush.rs`) | The SST holds what the frozen memtable held at this step. |
 | `FlushPublish` | env | rest of `flush_memtables`: `update_manifest` (`region.rs`), whose state check accepts a writable or downgrading leader | Linearization point of the flush; a later outside demotion counts as after it. |
 | `FlushDone` | worker | `handle_flush_finished` (`worker/handle_flush.rs`): `apply_published_edit`, `wal.obsolete` up to `cap_wal_release` (`manifest/action.rs`) | Delivered after an outside demotion; returns early once the region is gone. |
@@ -145,7 +145,9 @@ Each cfg's first line holds its expectation and its constants line says what it 
 `Pipeline` for the pipelined candidate. `ExternalDemote` is in every spec; the `External`
 configs keep their baseline's constants and check only `NoApplyAfterAnyLeave` over the same
 transitions. Every other config is a broken variant built on `Pipeline` constants; while the code
-is at the sync commit, rebuild a variant on `Trunk` constants to check today's code.
+is at the sync commit, rebuild a variant on `Trunk` constants to check today's code. `AlterGuard`
+overrides the definition `AlterNeedsEmptyMemtables` with `FALSE` and must fail
+`AlterWaitsForEmptyMemtables`, which `Trunk` and `Pipeline` check.
 
 ## Sync commit
 

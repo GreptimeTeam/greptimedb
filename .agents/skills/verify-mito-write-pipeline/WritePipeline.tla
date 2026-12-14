@@ -162,6 +162,9 @@ Close == role \notin Gone /\ Remove("Close", "Closed")
 \* set_dropping); during a flush, try_cancel_and_add_ddl queues the drop behind it instead.
 Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop", "Dropped")
 
+\* The alter waits for empty memtables; AlterGuard.cfg sets this to FALSE as a broken variant.
+AlterNeedsEmptyMemtables == TRUE
+
 \* When a writable leader takes each handler; otherwise the code rejects or queues it. An edit
 \* runs during a flush unless DDLs or compaction block edits (scheduler_blocks_region_edits); a
 \* truncate waits for the flush (try_cancel_and_add_ddl); an alter with rows in any memtable,
@@ -169,7 +172,7 @@ Drop == role = "Writable" /\ flushMem = -1 /\ Remove("Drop", "Dropped")
 OtherReady(h) ==
   /\ role = "Writable"
   /\ h \in {"Alter", "Truncate"} => flushMem = -1
-  /\ h = "Alter" => ~\E i \in Ids : applyMem[i] = mem
+  /\ (h = "Alter" /\ AlterNeedsEmptyMemtables) => ~\E i \in Ids : applyMem[i] = mem
 
 \* Worker: another state change that shares the drain.
 OtherChangeBy(h) ==
@@ -187,15 +190,17 @@ ExternalDemote ==
   /\ UNCHANGED <<writeVars, flushVars, workerFenced, reportDue, reported, applyAfterWorkerLeave,
                  applyAfterAnyLeave, undrainedChange>>
 
-\* Worker: start a flush of a writable or downgrading leader whose mutable memtable holds rows,
-\* in schedule_flush_task. Background triggers need a writable region and do not drain. A
-\* downgrading leader freezes only through a Flush DDL, a request, so after the request drain. A
-\* staging region with rows is refused. schedule_flush returns on empty memtables and merges into
-\* an active flush. Freeze it and snapshot last_entry_id.
+\* Worker: freeze the mutable memtable of a writable or downgrading leader that holds rows, and
+\* snapshot last_entry_id (schedule_flush_task). A freeze never drains by itself. A downgrading
+\* leader freezes through a Flush DDL, after the request drain (worker.rs), or when a background
+\* selection's is_writable check (handle_flush.rs flush_periodically and the other selectors)
+\* races a demotion made outside the worker (MitoEngine::set_region_role), since neither
+\* schedule_flush nor schedule_flush_task rechecks the role. Admitting the undrained case covers
+\* both. A staging region with rows is refused; schedule_flush returns on empty memtables and
+\* merges into an active flush.
 Freeze ==
   /\ WorkerFree
   /\ role \in {"Writable", "Downgrading"}
-  /\ role = "Downgrading" => fifo = <<>>
   /\ flushMem = -1
   /\ \E i \in Ids : applyMem[i] = mem
   /\ mem < MaxMem
