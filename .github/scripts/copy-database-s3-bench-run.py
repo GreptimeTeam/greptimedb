@@ -772,13 +772,6 @@ class BenchmarkRunner:
             ),
             METRIC_DB,
         )
-        repart_start = time.monotonic()
-        if ds["partitions"] > 1 and ds["partition_by"] == "table_id":
-            client.sql(
-                build_table_id_hash_partition_sql(METRIC_DB, PHYSICAL_TABLE, ds["partitions"]),
-                METRIC_DB,
-            )
-        repart_seconds = time.monotonic() - repart_start
 
         logical_tags = [
             metric_table_tags(i, ds["logical_tables"], ds["tag_pool"], ds["tags_per_table"])
@@ -788,6 +781,16 @@ class BenchmarkRunner:
             end = min(ds["logical_tables"], base + 128)
             batch_sql = ";".join(build_logical_metric_ddl(i, logical_tags[i]) for i in range(base, end))
             client.sql(batch_sql, METRIC_DB, batch_ddl=True)
+
+        # Logical-table creation expands the physical table's TableInfo with __table_id / __tsid,
+        # so repartitioning by __table_id must happen after creating the logical tables and before writes.
+        repart_start = time.monotonic()
+        if ds["partitions"] > 1 and ds["partition_by"] == "table_id":
+            client.sql(
+                build_table_id_hash_partition_sql(METRIC_DB, PHYSICAL_TABLE, ds["partitions"]),
+                METRIC_DB,
+            )
+        repart_seconds = time.monotonic() - repart_start
 
         if ds["ordinary_tables"] > 0:
             client.sql(f"CREATE DATABASE IF NOT EXISTS {ORDINARY_DB}")
