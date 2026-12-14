@@ -5195,3 +5195,38 @@ fn zero_grid_nested_anchored_window_of_an_empty_parent_reads_no_point() {
         }
     }
 }
+
+/// The last millisecond a statement can name leaves the outer `[1m:5m]` window without an aligned
+/// instant, so no window of its child grid is read: the statement answers nothing even though the
+/// nested `@ 0 offset 1ms` fold offset is past `i64`. The same grid, once it names a point, keeps
+/// refusing that offset.
+#[test]
+fn zero_grid_window_at_the_last_instant_skips_an_unrepresentable_fold_offset() {
+    let max_ms = i64::MAX as u64;
+    let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 0 offset 1ms)[1m:5m])";
+    let stmt = EvalStmt {
+        expr: promql_parser::parser::parse(query).unwrap(),
+        start: UNIX_EPOCH + Duration::from_millis(max_ms),
+        end: UNIX_EPOCH + Duration::from_millis(max_ms),
+        interval: Duration::from_secs(5),
+        lookback_delta: Duration::from_secs(5),
+    };
+    let compiled = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    assert!(
+        promql::native::plan::native_tree_supported(&compiled.tree),
+        "`{query}` was not admitted although its grid names no point"
+    );
+    let out = try_execute_compiled_statement(&stmt, Vec::new())
+        .unwrap_or_else(|error| panic!("`{query}` failed at the last instant: {error}"));
+    assert!(
+        rows(&out).is_empty(),
+        "`{query}` answered {:?} at the last instant",
+        rows(&out)
+    );
+}

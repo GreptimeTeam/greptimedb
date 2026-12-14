@@ -711,7 +711,13 @@ impl RangeEvaluator {
         if let Some(modifier) = window.modifier {
             check_modifier(input, modifier, function)?;
         }
-        let fold_offset = fold_offset(grid.spec(), window)?;
+        // A grid of no points runs no kernel, so the offset a kernel would apply to a sample is
+        // never needed: the placeholder only satisfies the kernel's signature.
+        let fold_offset = if grid.spec().len == 0 {
+            0
+        } else {
+            fold_offset(grid.spec(), window)?
+        };
         let step_invariant = !matches!(function, RangeFunction::PredictLinear(_));
         // A modified window corrects counters over the samples it holds rather than through the
         // reset index, and has no batch form.
@@ -760,7 +766,14 @@ impl RangeEvaluator {
             (Some(_), true) => Replay::Once,
             (Some(_), false) => Replay::EveryPoint,
         };
-        window.offset_ms = fold_offset(grid.spec(), window)?;
+        // A grid of no points reads no window, so its fold offset is never applied to a sample: a
+        // window whose anchor and offset do not fit `i64` still names no instant, and the offset
+        // recorded here is not one a real point is read through.
+        window.offset_ms = if grid.spec().len == 0 {
+            0
+        } else {
+            fold_offset(grid.spec(), window)?
+        };
         let output_schema = Arc::new(SeriesSchema {
             fields: input.fields.clone(),
             eval_grid: Some(grid.clone()),
