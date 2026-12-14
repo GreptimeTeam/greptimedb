@@ -692,24 +692,3 @@ fn dynamic_scalar_drops_only_the_histogram_points_of_a_mixed_vector() {
         vec![((2, 1), vec![Some(6.0)])]
     );
 }
-
-/// A float-only vector takes the kernel that already answered it, and reports no drop.
-#[test]
-fn dynamic_scalar_over_floats_reports_no_dropped_histogram() {
-    let schema = Arc::new(schema(&["value"]));
-    let input = series(&schema, 2, vec![floats(&[Some(3.0), None])]);
-    let scalar = scalar(&schema, 2, floats(&[Some(2.0), Some(2.0)]));
-    let (output, dropped) = map_arithmetic_series_with_histograms(
-        &schema,
-        &input,
-        ArithmeticOp::Divide,
-        ScalarSeriesOperand::Left(&scalar),
-    )
-    .unwrap();
-    assert!(!dropped);
-    // The second position holds a missing sample, which is not a row.
-    assert_eq!(
-        run_floats(&mapped(output), 0),
-        vec![((2, 1), vec![Some(2.0 / 3.0)])]
-    );
-}

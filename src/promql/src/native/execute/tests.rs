@@ -46,8 +46,8 @@ use super::{
     BinaryRuntime, InputId, InputSlot, InstantRuntime, NativeChunk, NativeExecutionState,
     NativeExecutor, NodeState, PairKernel, Reader, RetainedInput, RuntimeNode, RuntimeOp, Side,
     SourceFacts, TreeBuilder, buffered_fields, buffered_time, evaluated_bytes, grid_chunk_bytes,
-    grid_end_ms, grid_position, map_chunk, map_workspace_bytes, raw_bytes, vector_series_with_k,
-    vector_workspace_bytes,
+    grid_end_ms, grid_position, largest_histogram_row_bytes, map_chunk, map_workspace_bytes,
+    mapped_workspace_bytes, raw_bytes, vector_series_with_k, vector_workspace_bytes,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::extension_plan::FieldKind;
@@ -1730,6 +1730,54 @@ fn a_dynamic_scalar_reserves_the_histograms_its_kernel_copies() {
         peak >= held + answer_payload,
         "the root reserved {peak} bytes, less than the {held} its chunk and the {answer_payload} \
          the histograms it builds take"
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A literal scalar maps the chunk's histogram payload into the output its mapped workspace already
+/// bills, so only the one row it materializes at a time is charged beside it: a budget holding the
+/// chunk, that workspace and one row admits the answer whole.
+#[test]
+fn a_literal_scalar_reserves_one_histogram_row_beside_its_mapped_output() {
+    const ROWS: u64 = 256;
+    let grid = grid(0, 1_000, ROWS);
+    let schema = evaluated_schema(Arc::clone(&grid));
+    let tree = NativeTree::try_new(scalar_binary(
+        evaluated_input(Arc::clone(&grid)),
+        scalar(3.0, Arc::clone(&grid)),
+        binary_matching(BinaryOp::Mul),
+    ))
+    .unwrap();
+    let table = histogram_table(ROWS as usize, 64);
+    let input = evaluated_histogram_chunk_of(
+        &schema,
+        metric(),
+        0,
+        (0..ROWS).map(|row| Some(row as u32)).collect(),
+        &table,
+        true,
+    );
+    let held = evaluated_bytes(&input);
+    let mapped = mapped_workspace_bytes(&input.series).unwrap();
+    let row = largest_histogram_row_bytes(&input.series);
+
+    let pool = bounded_pool(held + mapped + row);
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    let metrics = metrics_of(&execution);
+    let input_id = execution.state().input_ids(0).next().unwrap();
+    execution.push_evaluated(input_id, input).unwrap();
+    let chunks = execution.finish().unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(
+        histogram_counts(&chunks[0]),
+        vec![3.0 * 64.0; ROWS as usize],
+        "every row of the chunk is scaled"
+    );
+    let peak = gauge(&metrics, "native.p0.root.peak_reserved_bytes");
+    assert!(
+        peak >= held + mapped + row,
+        "the root reserved {peak} bytes, less than the {held} its chunk, the {mapped} its mapped \
+         output and the {row} the histogram it writes take"
     );
     assert_eq!(pool.reserved(), 0);
 }
