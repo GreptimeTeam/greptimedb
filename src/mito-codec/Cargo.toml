@@ -25,6 +25,7 @@ paste.workspace = true
 serde.workspace = true
 snafu.workspace = true
 store-api.workspace = true
+twox-hash.workspace = true
 
 [dev-dependencies]
 common-query.workspace = true

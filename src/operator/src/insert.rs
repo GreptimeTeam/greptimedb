@@ -15,7 +15,7 @@
 pub(crate) mod exemplar;
 mod otlp;
 
-pub use exemplar::{Exemplar, ExemplarBatch, is_reserved_exemplar_tag};
+pub use exemplar::{Exemplar, ExemplarBatch, TsidHash, is_reserved_exemplar_tag};
 pub use otlp::MetricInsertPreflight;
 
 use std::collections::{BTreeMap, BTreeSet};
