@@ -189,7 +189,7 @@ impl RemotePublication {
 
     fn validate_result(&self, region: &CompactionRegion, output: &MergeOutput) -> Result<()> {
         let region_id = region.region_id;
-        // Legacy merge_ssts can return Ok with only successful removals (or no
+        // An older executor may still return Ok with only successful removals (or no
         // removals). An empty *addition* list is legitimate even for a complete
         // merge. It is the distinct, complete input set that proves completion.
         let mut removed: HashSet<_> = output

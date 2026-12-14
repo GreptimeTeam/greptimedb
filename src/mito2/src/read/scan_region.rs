@@ -109,11 +109,15 @@ use crate::sst::primary_key::PrimaryKeyRangeMapper;
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
 
 /// Emergency switch for serving partial results when a referenced SST is missing.
+///
+/// The query and compaction readers share it: compaction reads a missing input as an empty
+/// range and then removes it from the manifest, so enabling the switch also accepts losing that
+/// input's rows.
 static QUERY_IGNORE_FILE_NOT_FOUND: LazyLock<bool> = LazyLock::new(|| {
     match std::env::var(QUERY_IGNORE_FILE_NOT_FOUND_ENV).as_deref() {
         Ok("true") => {
             warn!(
-                "Queries may return partial results because {QUERY_IGNORE_FILE_NOT_FOUND_ENV} is enabled"
+                "Queries may return partial results and compaction may drop missing rows because {QUERY_IGNORE_FILE_NOT_FOUND_ENV} is enabled"
             );
             true
         }
@@ -124,6 +128,14 @@ static QUERY_IGNORE_FILE_NOT_FOUND: LazyLock<bool> = LazyLock::new(|| {
         }
     }
 });
+
+/// Returns whether a read may skip a referenced SST that is gone.
+///
+/// Compaction consults the same switch as the query path. Skipping there is lossy, because the
+/// edit it publishes removes the skipped input from the manifest.
+pub(crate) fn ignore_file_not_found() -> bool {
+    *QUERY_IGNORE_FILE_NOT_FOUND
+}
 
 /// A scanner scans a region and returns a [SendableRecordBatchStream].
 pub(crate) enum Scanner {
