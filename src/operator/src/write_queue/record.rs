@@ -445,9 +445,13 @@ pub(crate) struct Record {
     /// from the admission instant and the retry budget, so admission restarts
     /// it together with the window.
     deadline: Instant,
-    /// The record's whole exclusive-charge estimate; taken by
-    /// [`Record::take_exclusive_estimate`] at settlement. It never carries
-    /// shared guards; [`Record::new`] moved those to the request ownership.
+    /// The record's whole exclusive-charge estimate, kept for the settlement
+    /// owner to consume. It never carries shared guards: [`Record::new`] moved
+    /// those to the request ownership, where they stay until
+    /// [`Record::retain_request`] transfers them. The estimate is a valuation,
+    /// not a guard; [`Record::take_exclusive_estimate`] may remove it at any
+    /// point, and a record dropped with the estimate still attached only
+    /// discards that valuation. Nothing here enforces a settlement instant.
     charge: Option<RecordCharge>,
     /// Assigned at admission; `None` before.
     entry_id: Option<EntryId>,
@@ -847,12 +851,14 @@ impl Record {
 
     /// Removes the record's exclusive-charge estimate from the record.
     ///
-    /// The returned estimate never carries shared guards: [`Record::new`]
-    /// moved those to the request ownership, and they move only with
-    /// [`Self::retain_request`]. Taking the estimate at any point cannot
-    /// separate a shared allocation from the guard that covers it, and it does
-    /// not change the billing of the guard supplied to
-    /// [`Self::retain_request`].
+    /// The estimate is a valuation, not a guard: the guard that bills the
+    /// exclusive bytes is the one admission supplies to
+    /// [`Self::retain_request`], and it follows the request ownership.
+    /// Removing the estimate therefore releases no memory and does not change
+    /// that billing. The call may happen at any point; calling it is not what
+    /// settles the record. The returned estimate never carries shared guards:
+    /// [`Record::new`] moved those to the request ownership, and they move
+    /// only with [`Self::retain_request`].
     pub(crate) fn take_exclusive_estimate(&mut self) -> Option<RecordCharge> {
         self.charge.take()
     }
@@ -1460,6 +1466,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_record_new_accepts_untracked_spans_without_owner() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        // An untracked attribution may cover a different number of rows: no
+        // owner consumes the count, and the row-count comparison is skipped.
+        init.attribution = WriteAttribution::new(2, None);
+
+        let record = Record::new(init).unwrap();
+
+        assert!(!record.attribution().is_tracked());
+        assert_eq!(record.attribution().row_count(), 2);
+    }
+
+    #[test]
+    fn test_record_new_accepts_overflowing_untracked_attribution() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = insert_request_with_rows(&[region_id], &[3]);
+        // Untracked row totals are never aggregated for progress, so an
+        // overflow cannot reject the record; record() accepts it as well.
+        let mut attribution = WriteAttribution::new(usize::MAX, None);
+        attribution.extend(WriteAttribution::new(1, None));
+        init.attribution = attribution;
+
+        let record = Record::new(init).unwrap();
+
+        assert!(!record.attribution().is_tracked());
+        assert!(record.attribution().try_row_count().is_err());
+    }
+
+    #[test]
     fn test_record_new_accepts_tracked_bulk_insert() {
         // Bulk insert rows live in the Arrow IPC payload, so a tracked bulk
         // attribution counts payload rows while `write_row_count` returns zero.
@@ -1481,8 +1519,10 @@ pub(crate) mod tests {
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
         let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
         init.request = insert_request_with_rows(&[region_id], &[3]);
-        let mut attribution = tracked_attribution(usize::MAX);
-        attribution.extend(tracked_attribution(1));
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&first)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
         init.attribution = attribution;
 
         // The attribution's spans overflow `usize`, so no request could be
@@ -1491,6 +1531,9 @@ pub(crate) mod tests {
             Record::new(init).unwrap_err(),
             RecordInitError::AttributionRowCountOverflow
         );
+        // Construction never records progress.
+        assert_eq!(first.written(), 0);
+        assert_eq!(second.written(), 0);
     }
 
     #[test]
