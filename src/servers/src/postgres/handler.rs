@@ -28,7 +28,7 @@ use datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{Schema, SchemaRef};
 use futures::{Sink, SinkExt, Stream, StreamExt, future, stream};
-use operator::statement::admin_output_schema;
+use operator::statement::{admin_output_schema, ddl_procedure_id_schema};
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{
@@ -842,6 +842,11 @@ fn describe_fields(
                 // Unresolvable; execution will surface the error.
                 None => Ok(vec![]),
             }
+        }
+        // `TRUNCATE` and repartitioning `ALTER TABLE` with `wait = false`
+        // return the procedure ID as one row.
+        SqlPlan::Statement(stmt, _) if let Some(schema) = ddl_procedure_id_schema(stmt) => {
+            schema_to_pg(&schema, format, None).map_err(convert_err)
         }
         // Describe from the declared cursor's schema.
         SqlPlan::Statement(Statement::FetchCursor(fetch), _) => {
