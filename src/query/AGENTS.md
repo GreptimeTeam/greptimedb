@@ -29,8 +29,11 @@ side effects live in `operator`.
   together (`dist_plan/dyn_filter_bridge.rs`).
 - `CountWildcardToTimeIndexRule` (`optimizer/count_wildcard.rs`) keeps `count(1)`
   only for an aggregate over filters, projections, and aliases of one scan;
-  elsewhere it counts the time index. `COUNT(DISTINCT *)` reaches the rule as
-  `COUNT(DISTINCT 1)`.
+  elsewhere it counts the time index. `COUNT(DISTINCT *)` counts distinct time
+  index values: `CountDistinctWildcardPlanner` plans it with
+  `CountDistinctWildcard` (common-query), and `plan_sql` resolves that before
+  returning, since substrait encoding (`CREATE VIEW`) keeps only the function
+  name. A user-written `COUNT(DISTINCT 1)` stays literal.
 - `MergeScanProjection` pushes empty projections to the datanodes, so
   `MergeScanExec` must rebuild every remote batch with its row count, the only
   content of a batch without columns.

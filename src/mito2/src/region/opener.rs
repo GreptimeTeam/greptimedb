@@ -1168,9 +1168,6 @@ impl RegionLoadCacheTask {
                     WRITE_CACHE_INFLIGHT_DOWNLOAD.inc();
                     let mut downloaded = false;
                     for (key, path, size) in &inventory {
-                        if !file_cache.can_retain(*key, *size) {
-                            continue;
-                        }
                         match file_cache
                             .download_if_absent(*key, path, layer.object_store(), *size)
                             .await
@@ -1275,20 +1272,18 @@ impl RegionLoadCacheTask {
 
         let mut remaining = files_to_download.into_iter();
         while let Some((index_key, file_size, _max_timestamp, path, _pin)) = remaining.next() {
-            let current_size = file_cache.puffin_cache_size();
-            let capacity = file_cache.puffin_cache_capacity();
             let region_state = region.state();
             if !can_load_cache(region_state) {
                 info!(
-                    "Stopping index cache by state: {:?}, region: {}, current_size: {}, capacity: {}",
-                    region_state, region_id, current_size, capacity
+                    "Stopping index cache preload by state: {:?}, region: {}",
+                    region_state, region_id
                 );
                 CACHE_FILL_PENDING_FILES.sub((remaining.len() + 1) as i64);
                 break;
             }
 
             // Checks if adding this file would exceed capacity
-            if file_size > capacity.saturating_sub(current_size) {
+            if !file_cache.can_preload(index_key, file_size) {
                 files_skipped_for_capacity += 1;
                 CACHE_FILL_PENDING_FILES.dec();
                 continue;
@@ -1298,23 +1293,23 @@ impl RegionLoadCacheTask {
                 .download(index_key, &path, object_store, file_size)
                 .await
             {
-                Ok(_) => {
+                Ok(true) => {
                     debug!(
                         "Downloaded index file to write cache, region: {}, file_id: {}",
                         region_id, index_key.file_id
                     );
                     files_downloaded += 1;
                     CACHE_FILL_DOWNLOADED_FILES.inc_by(1);
-                    CACHE_FILL_PENDING_FILES.dec();
                 }
+                Ok(false) => files_skipped_for_capacity += 1,
                 Err(e) => {
                     warn!(
                         e; "Failed to download index file to write cache, region: {}, file_id: {}",
                         region_id, index_key.file_id
                     );
-                    CACHE_FILL_PENDING_FILES.dec();
                 }
             }
+            CACHE_FILL_PENDING_FILES.dec();
         }
 
         info!(
@@ -1945,6 +1940,7 @@ mod tests {
     #[rstest::rstest]
     #[case::known_size(7, true)]
     #[case::unknown_size(0, false)]
+    #[case::exceeds_budget(1024 * 1024, false)]
     #[tokio::test]
     async fn test_preload_column_only_index(
         #[case] index_file_size: u64,
