@@ -60,9 +60,3 @@ before dispatch. Their database-scoped `QueryContext` admission prevents a secon
 row debit while `do_request` still records WCU for the actual writes.
 Async table-batcher outputs carry storage completions in `OutputMeta`; keep
 them when combining submissions so callers can distinguish admission from success.
-
-### Write queue tests
-
-- Keep module-local tests alongside their implementations in `ledger.rs`,
-  `state.rs`, and `settlement.rs`.
-- Keep tests close to the ownership layer they exercise.

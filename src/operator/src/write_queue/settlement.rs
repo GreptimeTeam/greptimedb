@@ -20,10 +20,6 @@
 /// the [`write_queue`](crate::write_queue) module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "the derived settlement must be published or recorded"]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum FinalSettlement {
     /// A replay attempt was confirmed applied by the server.
     Applied,
@@ -52,10 +48,6 @@ pub(crate) enum FinalSettlement {
 /// first-round evidence; see the [`write_queue`](crate::write_queue) module
 /// documentation for the full evidence rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct SettlementEvidence {
     /// A replay attempt was confirmed applied by the server.
     pub(crate) applied: bool,
@@ -74,10 +66,6 @@ impl FinalSettlement {
     /// order and the proof conditions for a replay-not-sent result are
     /// described in the [`write_queue`](crate::write_queue) module
     /// documentation.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "write-queue consumer lands in a later PR")
-    )]
     pub(crate) fn from_evidence(evidence: SettlementEvidence) -> Self {
         if evidence.applied {
             Self::Applied

@@ -19,10 +19,6 @@ use parking_lot::Mutex;
 
 /// Why a reservation was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum RejectReason {
     /// The record-slot budget cannot accommodate one additional record.
     FullRecords,
@@ -59,10 +55,6 @@ pub(crate) enum RejectReason {
 /// either counter, so a rejected reservation leaves both counters unchanged.
 /// Reservations are taken in full or not at all within one critical section.
 #[derive(Clone)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct MemoryBudget {
     max_bytes: u64,
     max_records: u64,
@@ -85,10 +77,6 @@ pub(crate) struct MemoryBudget {
 /// paths, so a release that exceeds the retained amount can only follow an
 /// already broken invariant.
 #[must_use = "dropping this guard immediately releases its charge"]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct ChargeGuard {
     budget: Arc<Mutex<BudgetState>>,
     charge: Charge,
@@ -112,10 +100,6 @@ impl fmt::Debug for ChargeGuard {
 /// dropped.
 #[derive(Debug)]
 #[must_use = "dropping this value immediately releases all reservations"]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct ReservedComponents {
     /// The byte charge for the retained request.
     pub(crate) request: ChargeGuard,
@@ -129,29 +113,17 @@ pub(crate) struct ReservedComponents {
 }
 
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 struct BudgetState {
     retained_bytes: u64,
     retained_records: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 enum Charge {
     Bytes(u64),
     RecordSlot,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl MemoryBudget {
     /// Creates a budget with the given retained-byte and record-slot limits.
     pub(crate) fn new(max_bytes: u64, max_records: u64) -> Self {
@@ -526,9 +498,25 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_budget_clone_shares_accounting_state() {
+        let budget = MemoryBudget::new(10, 0);
+        let clone = budget.clone();
+
+        // A reservation taken through the clone is visible on the original.
+        let guard = clone.reserve(5).unwrap();
+        assert_eq!(budget.retained_bytes(), 5);
+
+        // Releasing the guard through the clone is visible on the original.
+        drop(guard);
+        assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
+    }
+
+    #[test]
     fn test_charge_guard_debug_does_not_lock_budget() {
         let budget = MemoryBudget::new(10, 1);
         let guard = budget.reserve(5).unwrap();
+        let components = budget.reserve_components(1, 1, 1).unwrap();
 
         // The formatter's write callback runs caller code. It must observe an
         // unlocked budget for the whole formatting pass, otherwise dropping
@@ -566,8 +554,35 @@ mod tests {
         assert!(!probe.output.contains("retained_records"));
         assert!(!probe.output.contains("BudgetState"));
 
+        // `ReservedComponents` derives `Debug`, which formats each inner
+        // `ChargeGuard` through its manual `Debug`; the whole pass must also
+        // leave the budget lock available.
+        let mut components_probe = LockProbe {
+            budget: &budget,
+            write_calls: 0,
+            lock_was_available: true,
+            output: String::new(),
+        };
+        std::fmt::write(&mut components_probe, format_args!("{components:?}")).unwrap();
+
+        assert!(components_probe.write_calls > 0);
+        assert!(components_probe.lock_was_available);
+
+        assert!(components_probe.output.contains("ReservedComponents"));
+        assert!(components_probe.output.contains("request"));
+        assert!(components_probe.output.contains("record"));
+        assert!(components_probe.output.contains("completion"));
+        assert!(components_probe.output.contains("record_slot"));
+        assert!(components_probe.output.contains("Bytes(1)"));
+        assert!(components_probe.output.contains("RecordSlot"));
+        assert!(!components_probe.output.contains("BudgetState"));
+        assert!(!components_probe.output.contains("retained_bytes"));
+        assert!(!components_probe.output.contains("retained_records"));
+
         drop(guard);
+        drop(components);
         assert_eq!(budget.retained_bytes(), 0);
+        assert_eq!(budget.retained_records(), 0);
     }
 
     #[test]

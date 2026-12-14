@@ -15,10 +15,6 @@
 /// Lifecycle of the process-local queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum QueueState {
     /// New records may be admitted.
     Open,
@@ -30,10 +26,6 @@ pub(crate) enum QueueState {
 
 /// An invalid queue lifecycle transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum QueueStateError {
     /// The requested transition is not part of the queue lifecycle.
     InvalidTransition { from: QueueState, to: QueueState },
@@ -47,10 +39,6 @@ impl QueueState {
     /// inspect queue contents. Before taking `Draining -> Closed` the caller
     /// must itself ensure that every admitted record has been drained.
     /// Closing early is a caller error, not a transition error.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "write-queue consumer lands in a later PR")
-    )]
     pub(crate) fn transition(self, next: Self) -> Result<Self, QueueStateError> {
         let allowed = matches!(
             (self, next),
@@ -74,31 +62,34 @@ mod tests {
 
     #[test]
     fn test_queue_state_transition_matrix() {
-        // All nine from/to pairs, including the self-transitions and the
-        // edges back to `Open`, so a change to the predicate cannot quietly
-        // allow one of them. A legal transition must return the target state;
-        // an illegal one must return the error carrying that exact from/to
-        // pair.
-        let states = [QueueState::Open, QueueState::Draining, QueueState::Closed];
+        use QueueState::{Closed, Draining, Open};
 
-        for from in states {
-            for to in states {
-                let allowed = matches!(
-                    (from, to),
-                    (QueueState::Open, QueueState::Draining)
-                        | (QueueState::Draining, QueueState::Closed)
+        // Hard-coded expectation matrix over all nine from/to pairs, including
+        // the self-transitions and the edges back to `Open`. A legal
+        // transition must return the target state; an illegal one must return
+        // the error carrying that exact from/to pair.
+        let cases = [
+            (Open, Open, false),
+            (Open, Draining, true),
+            (Open, Closed, false),
+            (Draining, Open, false),
+            (Draining, Draining, false),
+            (Draining, Closed, true),
+            (Closed, Open, false),
+            (Closed, Draining, false),
+            (Closed, Closed, false),
+        ];
+
+        for (from, to, allowed) in cases {
+            let result = from.transition(to);
+            if allowed {
+                assert_eq!(result, Ok(to), "{from:?} -> {to:?}");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(QueueStateError::InvalidTransition { from, to }),
+                    "{from:?} -> {to:?}"
                 );
-
-                let result = from.transition(to);
-                if allowed {
-                    assert_eq!(result, Ok(to), "{from:?} -> {to:?}");
-                } else {
-                    assert_eq!(
-                        result,
-                        Err(QueueStateError::InvalidTransition { from, to }),
-                        "{from:?} -> {to:?}"
-                    );
-                }
             }
         }
     }
