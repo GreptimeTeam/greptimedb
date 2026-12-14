@@ -70,7 +70,7 @@ pub struct JoinScanBoundsOptions {
     pub enabled: bool,
     /// Shared planning deadline budget across all batches in one query.
     pub timeout: Duration,
-    /// Shared metadata work-unit cap across all `(peer, scan)` batches in one query.
+    /// Shared soft metadata work allowance across all `(peer, scan)` batches in one query.
     pub max_work_units: usize,
     /// Maximum concurrent peer RPCs in flight for one query.
     pub max_concurrent_peers: usize,
@@ -232,12 +232,13 @@ impl JoinScanBoundsQueryScope {
         allocated
     }
 
-    /// Refunds unused work units back to the shared query budget.
-    pub(crate) fn refund_unused(&self, unused: usize) {
-        if unused > 0 {
-            self.remaining_work_units
-                .fetch_add(unused, Ordering::SeqCst);
-        }
+    /// Accounts for reported work, including ranges counted after reading memtable stats.
+    fn settle_scan_budget(&self, reserved: usize, consumed: usize) {
+        let _ = self.remaining_work_units.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |remaining| Some(remaining.saturating_add(reserved).saturating_sub(consumed)),
+        );
     }
 }
 
@@ -328,9 +329,9 @@ pub(crate) fn build_join_scan_bounds_query_scope(
 
     let target_partitions = session_state.config().target_partitions();
     let can_repartition = target_partitions > 1 && config.optimizer.repartition_joins;
-    if (can_repartition && !config.optimizer.prefer_hash_join)
-        || (!can_repartition && !config.optimizer.join_reordering)
-    {
+    // Only a repartitioned hash join can use the row bounds. Avoid planning
+    // RPCs when join selection cannot produce one or reordering is disabled.
+    if !can_repartition || !config.optimizer.prefer_hash_join || !config.optimizer.join_reordering {
         return None;
     }
 
@@ -415,13 +416,7 @@ fn visit_logical_plan_with_subqueries(
 }
 
 fn is_candidate_hash_join(join_type: JoinType, has_equijoin_keys: bool, null_aware: bool) -> bool {
-    if !has_equijoin_keys || null_aware {
-        return false;
-    }
-    matches!(
-        join_type,
-        JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
-    ) || join_type.supports_swap()
+    has_equijoin_keys && !null_aware && join_type.supports_swap()
 }
 
 /// Locates a single [`MergeScanLogicalPlan`] occurrence under local Frontend unary wrappers
@@ -907,7 +902,7 @@ pub fn merge_all_or_nothing_region_bounds(
     if selected_regions.is_empty() {
         return Some(RegionScanBounds {
             max_rows: 0,
-            max_storage_bytes: 0,
+            scan_cost_bytes: 0,
         });
     }
 
@@ -937,11 +932,11 @@ pub fn merge_all_or_nothing_region_bounds(
     for region_id in selected_regions {
         let b = resolved.get(region_id)?;
         sum_rows = sum_rows.checked_add(b.max_rows)?;
-        sum_bytes = sum_bytes.checked_add(b.max_storage_bytes)?;
+        sum_bytes = sum_bytes.checked_add(b.scan_cost_bytes)?;
     }
     Some(RegionScanBounds {
         max_rows: sum_rows,
-        max_storage_bytes: sum_bytes,
+        scan_cost_bytes: sum_bytes,
     })
 }
 
@@ -1019,7 +1014,7 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
     if selected_regions.is_empty() {
         return Some(RegionScanBounds {
             max_rows: 0,
-            max_storage_bytes: 0,
+            scan_cost_bytes: 0,
         });
     }
 
@@ -1038,7 +1033,7 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
     let batches_vec: Vec<(Peer, Vec<RegionId>)> = peer_batches.into_values().collect();
     let batch_counts: Vec<usize> = batches_vec.iter().map(|(_, ids)| ids.len()).collect();
     let Some(batch_allocs) = slice_work_units_proportionally(scan_budget, &batch_counts) else {
-        scope.refund_unused(scan_budget);
+        scope.settle_scan_budget(scan_budget, 0);
         return None;
     };
 
@@ -1086,18 +1081,22 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
 
     let responses: Vec<Option<BatchScanBoundsResponse>> = join_all(futures).await;
     let mut total_consumed = 0usize;
+    let mut exceeded = false;
     for (resp, alloc) in responses.iter().zip(batch_allocs) {
         let used = match resp {
-            Some(r) => r.consumed_work_units.min(alloc),
+            Some(r) => {
+                exceeded |= r.consumed_work_units > alloc;
+                r.consumed_work_units
+            }
             // If a peer timed out or failed without reporting consumed units, conservatively
             // consider its allocated slice spent rather than over-refunding.
             None => alloc,
         };
         total_consumed = total_consumed.saturating_add(used);
     }
-    scope.refund_unused(scan_budget.saturating_sub(total_consumed));
+    scope.settle_scan_budget(scan_budget, total_consumed);
 
-    if Instant::now() >= deadline {
+    if exceeded || Instant::now() >= deadline {
         return None;
     }
 
@@ -1329,6 +1328,16 @@ mod tests {
         assert!(scope.contains(MergeScanOccurrenceKey::ProducerId(
             RemoteDynFilterProducerId::new(2)
         )));
+
+        for (parallelism, reorder, repartition) in
+            [(1, true, true), (4, false, true), (4, true, false)]
+        {
+            let mut cfg = SessionConfig::new().with_target_partitions(parallelism);
+            cfg.options_mut().optimizer.join_reordering = reorder;
+            cfg.options_mut().optimizer.repartition_joins = repartition;
+            let state = SessionStateBuilder::new().with_config(cfg).build();
+            assert!(build_join_scan_bounds_query_scope(&self_join, &state).is_none());
+        }
 
         // 2. Option disabled -> None (0 RPCs).
         let mut disabled_cfg = SessionConfig::new().with_target_partitions(4);
@@ -1579,21 +1588,21 @@ mod tests {
                     r0,
                     Some(RegionScanBounds {
                         max_rows: 100,
-                        max_storage_bytes: 1_000,
+                        scan_cost_bytes: 1_000,
                     }),
                 ),
                 (
                     r1,
                     Some(RegionScanBounds {
                         max_rows: 200,
-                        max_storage_bytes: 2_000,
+                        scan_cost_bytes: 2_000,
                     }),
                 ),
                 (
                     r2,
                     Some(RegionScanBounds {
                         max_rows: 50,
-                        max_storage_bytes: 500,
+                        scan_cost_bytes: 500,
                     }),
                 ),
             ]),
@@ -1620,7 +1629,7 @@ mod tests {
             bounds_a,
             RegionScanBounds {
                 max_rows: 350,
-                max_storage_bytes: 3_500,
+                scan_cost_bytes: 3_500,
             }
         );
         assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
@@ -1644,7 +1653,7 @@ mod tests {
             bounds_b,
             RegionScanBounds {
                 max_rows: 100,
-                max_storage_bytes: 1_000,
+                scan_cost_bytes: 1_000,
             }
         );
         assert_eq!(handler.calls.load(Ordering::SeqCst), 3);
@@ -1661,6 +1670,31 @@ mod tests {
         assert_eq!(recorded[1].1.region_ids, vec![r2]);
         assert_eq!(recorded[2].1.filters.as_ref(), &[col("ts").lt(ts_ms(10))]);
         drop(recorded);
+
+        // A single range inspection can cross its reservation. Debit the
+        // overage against later scans and never return partial bounds.
+        let small = JoinScanBoundsQueryScope::new_for_test(
+            Instant::now() + Duration::from_secs(2),
+            2,
+            1,
+            [key_a, key_b],
+        );
+        assert!(
+            resolve_occurrence_scan_bounds(
+                &small,
+                key_a,
+                &scan_a,
+                &info,
+                200,
+                &route,
+                &[r0],
+                &query_ctx,
+                &handler_ref,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(small.remaining_work_units(), 0);
 
         // Pre-upgrade datanode returning `Status::unimplemented` (mapped to unknown_for_regions) degrades cleanly to None.
         let unimpl_handler: RegionQueryHandlerRef = Arc::new(CountingBoundsHandler {

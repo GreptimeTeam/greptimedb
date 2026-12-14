@@ -80,7 +80,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.4.0-alpha.0"
+version = "1.4.0-beta.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -172,7 +172,7 @@ fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "728743d05b882df1514e21c3b8659d4059ac5301" }
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "5272d03d7a429773576a3f8508f885bf9926e773" }
 hdfs-native = "0.14.6"
 hex = "0.4"
 hostname = "0.4.0"
@@ -244,6 +244,7 @@ rcgen = "0.13.2"
 ref-cast = "1"
 regex = "1.12"
 regex-automata = "0.4"
+regex-syntax = "0.8"
 reqwest = { version = "0.13", default-features = false, features = [
     "form",
     "json",

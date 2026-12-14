@@ -1621,12 +1621,12 @@ mod tests {
         let engine = datanode.region_server.mito_engine().unwrap();
         engine.renew_node_lease(Instant::now() + WAIT);
         // Observe the real close flag without starting network heartbeats.
-        let heartbeat_running = datanode
+        let (heartbeat_running, _shutdown_rx) = datanode
             .heartbeat_task
             .as_ref()
             .unwrap()
-            .running_flag_for_test();
-        heartbeat_running.store(true, Ordering::Release);
+            .try_mark_running()
+            .unwrap();
         let provider = Provider::object_store_provider(
             REGION,
             config.node_prefix(0, FIXED_DIRECTORY_GENERATION),

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Memory-resident conservative scan upper bounds (`max_rows`, `max_storage_bytes`)
+//! Memory-resident row bound and scan cost (`max_rows`, `scan_cost_bytes`)
 //! over non-disjoint SSTs/row groups and time-intersecting memtables.
 //!
 //! Evaluates predicates directly against the pinned [`Version`] manifest view and
@@ -49,7 +49,7 @@ use crate::sst::parquet::format::scalar_leaf_index;
 use crate::sst::parquet::metadata::{primary_key_leaf_index, time_index_leaf_and_unit};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
-/// Computes conservative memory-resident upper bounds directly against a pinned [`Version`]
+/// Computes a row bound and scan cost directly against a pinned [`Version`]
 /// without opening a scanner or performing any I/O.
 pub(crate) async fn scan_version_bounds(
     version: &Version,
@@ -82,13 +82,13 @@ pub(crate) async fn scan_version_bounds(
     let mut total_bytes: u64 = 0;
 
     for memtable in version.memtables.list_memtables() {
-        if !budget.consume(1) {
+        if !budget.check_deadline() || !budget.consume(1) {
             return budget.outcome(None);
         }
-        let Ok((stats, range_units)) = memtable.bounded_stats(budget.remaining_units()) else {
-            return budget.outcome(None);
-        };
-        if range_units > 0 && !budget.consume(range_units) {
+        // stats() may visit more parts than it reports as ranges. Charge the
+        // reported work even if we have to discard its result or prune this table.
+        let stats = memtable.stats();
+        if !budget.charge_ranges(stats.num_ranges) || !budget.check_deadline() {
             return budget.outcome(None);
         }
         if stats.num_rows == 0 {
@@ -147,16 +147,16 @@ pub(crate) async fn scan_version_bounds(
         return budget.outcome(None);
     };
 
-    let (Some(max_rows), Some(max_storage_bytes)) = (
+    let (Some(max_rows), Some(scan_cost_bytes)) = (
         total_rows.checked_add(sst_bounds.max_rows),
-        total_bytes.checked_add(sst_bounds.max_storage_bytes),
+        total_bytes.checked_add(sst_bounds.scan_cost_bytes),
     ) else {
         return budget.outcome(None);
     };
 
     budget.outcome(Some(RegionScanBounds {
         max_rows,
-        max_storage_bytes,
+        scan_cost_bytes,
     }))
 }
 
@@ -205,8 +205,15 @@ impl BudgetTracker {
         self.deadline.is_none_or(|d| Instant::now() < d)
     }
 
-    fn remaining_units(&self) -> Option<usize> {
-        self.remaining_units
+    fn charge_ranges(&mut self, ranges: usize) -> bool {
+        self.consumed_units = self.consumed_units.saturating_add(ranges);
+        if let Some(rem) = &mut self.remaining_units {
+            let Some(next) = rem.checked_sub(ranges) else {
+                return false;
+            };
+            *rem = next;
+        }
+        true
     }
 
     fn consume(&mut self, units: usize) -> bool {
@@ -229,7 +236,7 @@ impl BudgetTracker {
 
     fn outcome(&self, bounds: Option<RegionScanBounds>) -> RegionScanBoundsOutcome {
         RegionScanBoundsOutcome {
-            bounds,
+            bounds: bounds.filter(|_| self.check_deadline()),
             consumed_work_units: self.consumed_units,
         }
     }
@@ -717,6 +724,6 @@ async fn bound_sst_files<'a>(
 
     Some(RegionScanBounds {
         max_rows: total_rows,
-        max_storage_bytes: total_bytes,
+        scan_cost_bytes: total_bytes,
     })
 }

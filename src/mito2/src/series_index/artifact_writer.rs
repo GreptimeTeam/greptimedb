@@ -18,6 +18,7 @@ use bytes::Bytes;
 use object_store::{ObjectStore, Writer};
 use snafu::{IntoError, ResultExt};
 
+use crate::cache::file_cache::FileType;
 use crate::cache::write_cache::{NarthexUpload, WriteCache};
 use crate::error::{JoinSnafu, OpenDalSnafu, Result};
 use crate::series_index::columnar::{invalid, require};
@@ -93,7 +94,7 @@ impl Outputs {
             .context(OpenDalSnafu)?;
         Ok(())
     }
-    pub(super) async fn close(&mut self) -> Result<()> {
+    pub(super) async fn close(&mut self, kind: FileType) -> Result<()> {
         let file = self
             .active
             .as_mut()
@@ -107,7 +108,7 @@ impl Outputs {
         file.writer = None;
         if let Some(upload) = &mut self.upload {
             let path = file.path.strip_prefix(WriteCache::NARTHEX_STAGE).unwrap();
-            upload.upload_closed(path).await?;
+            upload.upload_closed(path, kind).await?;
         }
         self.active = None;
         Ok(())
@@ -193,8 +194,10 @@ mod tests {
             object_store::services::Fs::default().root(root.path().to_str().unwrap()),
         )
         .unwrap();
-        let dir =
-            crate::sst::location::narthex_file_dir("region/", store_api::storage::FileId::random());
+        let dir = crate::sst::location::narthex_series_index_dir(
+            "region/",
+            store_api::storage::FileId::random(),
+        );
         let mut outputs = Outputs {
             store: store.clone(),
             active: None,
@@ -202,9 +205,9 @@ mod tests {
             committed: false,
             upload: None,
         };
-        outputs.open(format!("{dir}part-0.samples")).await.unwrap();
+        outputs.open(format!("{dir}part-0.series")).await.unwrap();
         outputs.write(vec![1, 2, 3]).await.unwrap();
-        outputs.close().await.unwrap();
+        outputs.close(FileType::Series(0)).await.unwrap();
         assert!(root.path().join(&dir).is_dir());
         outputs.cleanup().await.unwrap();
         assert!(!root.path().join(&dir).exists());

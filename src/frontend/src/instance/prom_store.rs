@@ -562,6 +562,15 @@ impl PromStoreProtocolHandler for Instance {
         interceptor_ref.pre_write(request, ctx.clone())?;
         self.check_row_insert_permission(request, &ctx, PermissionReq::Action(PROM_STORE_WRITE))
             .context(AuthSnafu)?;
+        // After the interceptor, which may redirect the context's schema.
+        let physical_table = ctx
+            .extension(PHYSICAL_TABLE_PARAM)
+            .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+        self.inserter
+            .ensure_narthex_metric_targets(request, &ctx, physical_table)
+            .await
+            .map_err(BoxedError::new)
+            .context(error::ExecuteGrpcQuerySnafu)?;
         Ok(())
     }
 
