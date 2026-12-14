@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -556,20 +555,6 @@ impl AdmittedRecord {
     }
 }
 
-impl fmt::Display for AdmissionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Closed => f.write_str("the admission boundary is closed"),
-            Self::EntryIdExhausted => f.write_str("the admission entry-id space is exhausted"),
-            Self::Draining => f.write_str("the queue is draining"),
-            Self::InvalidRecord => f.write_str("the record is not valid for admission"),
-            Self::Unmeasurable => f.write_str("the record charge is not measurable"),
-            Self::ForeignCharge => f.write_str("a shared charge belongs to a different budget"),
-            Self::Budget(reason) => write!(f, "the budget rejected the reservation: {reason:?}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier};
@@ -695,16 +680,6 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_record_display_is_generic() {
-        // The same variant also covers a request that was already transferred
-        // to a retained-request handle, so the message must not imply that
-        // only a table-identity mismatch can produce it.
-        let message = AdmissionError::InvalidRecord.to_string();
-        assert_eq!(message, "the record is not valid for admission");
-        assert!(!message.contains("table identity"));
-    }
-
-    #[test]
     fn test_admission_rejects_table_identity_mismatch_without_charging() {
         let (budget, admission) = admission(u64::MAX, 4);
         let record = record_with(
@@ -797,11 +772,9 @@ mod tests {
         // The successor of the last id does not exist, so this admission can
         // never assign another id; the call is rejected without reserving
         // anything.
-        let error = admission.admit(record(10)).err().unwrap();
-        assert_eq!(error, AdmissionError::EntryIdExhausted);
         assert_eq!(
-            error.to_string(),
-            "the admission entry-id space is exhausted"
+            admission.admit(record(10)).err().unwrap(),
+            AdmissionError::EntryIdExhausted
         );
         assert_eq!(budget.retained_records(), 1);
         assert_eq!(budget.retained_bytes(), admitted_bytes(10));

@@ -270,6 +270,57 @@ fn test_admission_rejects_already_retained_request_and_rolls_back_reservation() 
 }
 
 #[test]
+fn test_admission_rejection_releases_the_consumed_records_last_shared_charge() {
+    const SHARED_BYTES: u64 = 50;
+    const EXCLUSIVE_BYTES: u64 = 10;
+
+    // The failed reservation fits an empty budget, so the rejection comes from
+    // the shared charge still retained while the record is offered, not from
+    // the reservation being too large.
+    let budget = MemoryBudget::new(SHARED_BYTES + admitted_bytes(EXCLUSIVE_BYTES) - 1, 4);
+    let admission = Admission::new(budget.clone());
+
+    let shared = Arc::new(budget.reserve(SHARED_BYTES).unwrap());
+    let shared_weak = Arc::downgrade(&shared);
+    let offered = record_with(
+        RecordCharge::Estimated {
+            exclusive_bytes: EXCLUSIVE_BYTES,
+            shared: vec![Arc::clone(&shared)],
+        },
+        |_| {},
+    );
+    // The record's request ownership is now the only owner of the shared
+    // charge.
+    drop(shared);
+    assert_eq!(budget.retained_bytes(), SHARED_BYTES);
+    assert_eq!(budget.retained_records(), 0);
+
+    assert_eq!(
+        admission.admit(offered).err().unwrap(),
+        AdmissionError::Budget(RejectReason::FullBytes)
+    );
+
+    // Rejection consumed and dropped the record, and its clone was the last
+    // owner of the shared charge, so the earlier reservation is released along
+    // with everything this call would have reserved. The contract is "no new
+    // charge survives", not "the budget is unchanged".
+    assert!(shared_weak.upgrade().is_none());
+    assert_eq!(budget.retained_bytes(), 0);
+    assert_eq!(budget.retained_records(), 0);
+
+    // The failed call did not consume an entry id: the next accepted record is
+    // still the first of this admission.
+    let admitted = admission.admit(record(EXCLUSIVE_BYTES)).unwrap();
+    assert_eq!(admitted.record().entry_id(), Some(0));
+    assert_eq!(budget.retained_bytes(), admitted_bytes(EXCLUSIVE_BYTES));
+    assert_eq!(budget.retained_records(), 1);
+
+    drop(admitted);
+    assert_eq!(budget.retained_bytes(), 0);
+    assert_eq!(budget.retained_records(), 0);
+}
+
+#[test]
 fn test_zero_retry_budget_closes_window_at_admission() {
     let budget = MemoryBudget::new(u64::MAX, 4);
     let admission = Admission::new(budget.clone());
