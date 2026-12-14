@@ -52,6 +52,12 @@ lazy_static! {
         "table operator notification timestamps dropped because the pending timestamp limit was exceeded"
     )
     .unwrap();
+    pub static ref EXEMPLAR_DROPPED_ROW_COUNT: IntCounterVec = register_int_counter_vec!(
+        "greptime_table_operator_exemplar_dropped_rows",
+        "table operator exemplars dropped because their source or destination tags cannot be resolved",
+        &["reason"]
+    )
+    .unwrap();
     pub static ref DIST_DELETE_ROW_COUNT: IntCounterVec = register_int_counter_vec!(
         "greptime_table_operator_delete_rows",
         "table operator delete rows",

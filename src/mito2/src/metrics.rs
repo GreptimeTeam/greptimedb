@@ -379,6 +379,13 @@ lazy_static! {
         &[TYPE_LABEL, STAGE_LABEL], exponential_buckets(0.0001, 10.0, 6).unwrap()
     ).unwrap();
 
+    /// Bytes scans read ahead of their readers, by whether a reader used them.
+    pub static ref READ_AHEAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_read_ahead_bytes_total",
+        "Bytes read ahead of scan readers: read (fetched), and used (handed to the reader of their row group)",
+        &["kind"]
+    )
+    .unwrap();
     /// Cache hit counter.
     pub static ref CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_cache_hit",

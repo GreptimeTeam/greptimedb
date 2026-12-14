@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod columnar_value;
+pub mod count_distinct_wildcard;
 pub mod error;
 pub mod logical_plan;
 pub mod native_histogram;
