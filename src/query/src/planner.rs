@@ -1501,6 +1501,20 @@ mod tests {
                 table: EmptyTable::from_table_info(&split_info),
             })
             .unwrap();
+        // Unpartitioned; a test changes its routes between logical and physical planning.
+        let mut rerouted_info = split_info.clone();
+        rerouted_info.ident.table_id = 1029;
+        rerouted_info.name = "rerouted_metric".to_string();
+        rerouted_info.meta.partition_key_indices = vec![];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: rerouted_info.name.clone(),
+                table_id: rerouted_info.ident.table_id,
+                table: EmptyTable::from_table_info(&rerouted_info),
+            })
+            .unwrap();
         // Partitioned by a tag in its metadata; `create_routed_promql_test_engine` routes it by time.
         let mut ts_routed_info = split_info.clone();
         ts_routed_info.ident.table_id = 1028;
@@ -1553,10 +1567,14 @@ mod tests {
             })
             .unwrap();
 
+        let region_query_handler = partition_rule_manager.as_ref().map(|_| {
+            Arc::new(crate::region_query::tests::PlanningOnlyRegionQueryHandler)
+                as crate::region_query::RegionQueryHandlerRef
+        });
         QueryEngineFactory::try_new_with_plugins(
             catalog_manager,
             partition_rule_manager,
-            None,
+            region_query_handler,
             None,
             None,
             None,
@@ -1568,16 +1586,37 @@ mod tests {
         .query_engine()
     }
 
+    fn test_region_route(
+        table_id: u32,
+        number: u32,
+        expression: Option<partition::expr::PartitionExpr>,
+    ) -> common_meta::rpc::router::RegionRoute {
+        common_meta::rpc::router::RegionRoute {
+            region: common_meta::rpc::router::Region {
+                id: store_api::storage::RegionId::new(table_id, number),
+                partition_expr: expression
+                    .map(|expression| expression.as_json_str().unwrap())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     async fn create_routed_promql_test_engine(
         query_options: crate::options::QueryOptions,
-    ) -> QueryEngineRef {
+    ) -> (
+        QueryEngineRef,
+        Arc<common_meta::kv_backend::memory::MemoryKvBackend<common_meta::error::Error>>,
+        common_meta::cache::TableRouteCacheRef,
+    ) {
         use common_meta::key::TableMetadataManager;
         use common_meta::key::table_route::TableRouteValue;
         use common_meta::kv_backend::memory::MemoryKvBackend;
-        use common_meta::rpc::router::{Region, RegionRoute};
         use datatypes::value::Value;
-        use partition::expr::{PartitionExpr, col};
-        use store_api::storage::RegionId;
+        use partition::expr::col;
+
+        let route = test_region_route;
 
         let backend = Arc::new(MemoryKvBackend::default());
         let table_route_cache = Arc::new(common_meta::cache::new_table_route_cache(
@@ -1592,7 +1631,7 @@ mod tests {
         ));
         let partition_rule_manager = Arc::new(partition::manager::PartitionRuleManager::new(
             backend.clone(),
-            table_route_cache,
+            table_route_cache.clone(),
             partition_info_cache,
         ));
         let engine = create_promql_test_engine_with_partitions(
@@ -1602,17 +1641,7 @@ mod tests {
             Some(partition_rule_manager),
         );
 
-        let route = |table_id: u32, number: u32, expression: Option<PartitionExpr>| RegionRoute {
-            region: Region {
-                id: RegionId::new(table_id, number),
-                partition_expr: expression
-                    .map(|expression| expression.as_json_str().unwrap())
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let metadata = TableMetadataManager::new(backend);
+        let metadata = TableMetadataManager::new(backend.clone());
         for (name, table_route) in [
             ("phy", TableRouteValue::physical(vec![route(999, 1, None)])),
             (
@@ -1622,6 +1651,10 @@ mod tests {
             (
                 "hist_metric",
                 TableRouteValue::physical(vec![route(1027, 1, None)]),
+            ),
+            (
+                "rerouted_metric",
+                TableRouteValue::physical(vec![route(1029, 1, None)]),
             ),
             (
                 "ts_routed_metric",
@@ -1647,7 +1680,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        engine
+        (engine, backend, table_route_cache)
     }
 
     async fn parse_sql_to_plan(sql: &str) -> LogicalPlan {
@@ -1934,7 +1967,7 @@ mod tests {
                 ..Default::default()
             };
             let engine = if with_dist_planner {
-                create_routed_promql_test_engine(query_options).await
+                create_routed_promql_test_engine(query_options).await.0
             } else {
                 create_promql_test_engine_with(query_options, false)
             };
@@ -2008,6 +2041,77 @@ mod tests {
             .plan(&stmt, query_ctx.clone())
             .await
             .unwrap()
+    }
+
+    /// A regional `Partial` is placed on the routes logical planning read; if physical planning
+    /// reads routes that split a series, planning fails instead of aggregating each fragment.
+    #[tokio::test]
+    async fn test_native_regional_partial_fails_on_routes_changed_before_physical_planning() {
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let stmt = QueryLanguageParser::parse_promql(
+            &PromQuery {
+                query: "sum(rerouted_metric)".to_string(),
+                start: "300".to_string(),
+                end: "300".to_string(),
+                step: "1s".to_string(),
+                lookback: "300s".to_string(),
+                alias: None,
+            },
+            &query_ctx,
+        )
+        .unwrap();
+        let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
+        assert!(
+            !plan
+                .display_indent()
+                .to_string()
+                .contains("RawSeriesSource"),
+            "{}",
+            plan.display_indent()
+        );
+        let state = engine.engine_state().session_state();
+        state.create_physical_plan(&plan).await.unwrap();
+
+        let split_by_time = TableRouteValue::physical(vec![
+            test_region_route(1029, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
+            test_region_route(1029, 2, Some(col("timestamp").gt_eq(Value::Int64(150_000)))),
+        ]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1029).to_bytes())
+                    .with_value(split_by_time.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+
+        let error = state.create_physical_plan(&plan).await.unwrap_err();
+        assert!(
+            error.to_string().contains("changed during planning"),
+            "{error}"
+        );
     }
 
     /// A query context that asks for the native route and states what a nameless selector may
