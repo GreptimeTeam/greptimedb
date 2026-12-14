@@ -206,17 +206,7 @@ impl<S> RegionWorkerLoop<S> {
             );
             return;
         }
-        let Some(state) = &self.series_index_task_state else {
-            sender.send(
-                InvalidRequestSnafu {
-                    region_id,
-                    reason: "series index is disabled; enable experimental_enable_series_index",
-                }
-                .fail(),
-            );
-            return;
-        };
-        let receiver = match state.try_reconcile(region) {
+        let receiver = match self.series_index_task_state.try_reconcile(region) {
             Ok(receiver) => receiver,
             Err(error) => {
                 sender.send(Err(error));

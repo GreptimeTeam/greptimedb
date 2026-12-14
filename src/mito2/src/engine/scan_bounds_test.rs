@@ -242,15 +242,15 @@ async fn test_rfc_11016_cold_and_hot_dense_matrix_and_memtable_non_append() {
             );
             assert_eq!(
                 cold_out.bounds,
-                expected_cold.map(|(max_rows, max_storage_bytes)| RegionScanBounds {
+                expected_cold.map(|(max_rows, scan_cost_bytes)| RegionScanBounds {
                     max_rows,
-                    max_storage_bytes,
+                    scan_cost_bytes,
                 }),
                 "cold mismatch for {:?}",
                 req.filters
             );
 
-            // Hot cache: restore decoded footer and verify row-group pruning & byte bound <= cold.
+            // Hot cache: restore decoded footer and verify row-group pruning & scan cost <= cold.
             engine
                 .cache_manager()
                 .put_parquet_meta_data(file_id, parquet_meta, Some(region_meta))
@@ -268,16 +268,16 @@ async fn test_rfc_11016_cold_and_hot_dense_matrix_and_memtable_non_append() {
             assert_eq!(parquet_reads.load(Ordering::Relaxed), 0);
             assert_eq!(
                 hot_out.bounds,
-                expected_hot.map(|(max_rows, max_storage_bytes)| RegionScanBounds {
+                expected_hot.map(|(max_rows, scan_cost_bytes)| RegionScanBounds {
                     max_rows,
-                    max_storage_bytes,
+                    scan_cost_bytes,
                 }),
                 "hot mismatch for {:?}",
                 req.filters
             );
             if let (Some(c), Some(h)) = (cold_out.bounds, hot_out.bounds) {
                 assert!(h.max_rows <= c.max_rows);
-                assert!(h.max_storage_bytes <= c.max_storage_bytes);
+                assert!(h.scan_cost_bytes <= c.scan_cost_bytes);
             }
         }
     };
@@ -323,7 +323,7 @@ async fn test_rfc_11016_cold_and_hot_dense_matrix_and_memtable_non_append() {
             without_ext.bounds,
             Some(RegionScanBounds {
                 max_rows: 0,
-                max_storage_bytes: 0,
+                scan_cost_bytes: 0,
             })
         );
         let with_ext = scan_version_bounds(
@@ -612,7 +612,7 @@ async fn test_rfc_11016_sparse_fieldless_legacy_and_stale_manifest_rows() {
             cold_sparse.bounds,
             Some(RegionScanBounds {
                 max_rows: 300,
-                max_storage_bytes: b_sparse,
+                scan_cost_bytes: b_sparse,
             })
         );
 
@@ -629,7 +629,7 @@ async fn test_rfc_11016_sparse_fieldless_legacy_and_stale_manifest_rows() {
             hot_sparse.bounds,
             Some(RegionScanBounds {
                 max_rows: 0,
-                max_storage_bytes: 0,
+                scan_cost_bytes: 0,
             })
         );
     }
@@ -694,7 +694,7 @@ async fn test_rfc_11016_sparse_fieldless_legacy_and_stale_manifest_rows() {
                 .bounds,
             Some(RegionScanBounds {
                 max_rows: 0,
-                max_storage_bytes: 0,
+                scan_cost_bytes: 0,
             })
         );
         assert_eq!(parquet_reads.load(Ordering::Relaxed), 0);
@@ -757,7 +757,7 @@ async fn test_rfc_11016_sparse_fieldless_legacy_and_stale_manifest_rows() {
                 .bounds,
             Some(RegionScanBounds {
                 max_rows: 0,
-                max_storage_bytes: 0,
+                scan_cost_bytes: 0,
             })
         );
     }
@@ -1050,7 +1050,7 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
         .await
         .unwrap();
 
-    // Append 4 distinct BulkParts and verify bounded_stats rejects insufficient work-unit budget.
+    // Append four separate parts outside the query window.
     let arrow_schema = Arc::new(Schema::new(vec![
         Field::new("tag_0", ArrowDataType::Utf8, true),
         Field::new("field_0", ArrowDataType::Float64, true),
@@ -1095,14 +1095,14 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
             .unwrap();
     }
 
-    // Budget `3` (< 1 memtable + 4 parts) aborts inside bounded_stats after charging 1 unit.
+    // Inspecting the memtable exceeds the one-unit allowance. Charge all four ranges and skip the SST.
     assert_eq!(
         engine
             .scan_bounds(
                 region_id,
                 &RegionScanBoundsRequest {
                     filters: vec![col("ts").gt_eq(ts_ms(0)).and(col("ts").lt(ts_ms(10)))],
-                    max_work_units: Some(3),
+                    max_work_units: Some(1),
                     ..Default::default()
                 },
             )
@@ -1110,7 +1110,7 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
             .unwrap(),
         RegionScanBoundsOutcome {
             bounds: None,
-            consumed_work_units: 1,
+            consumed_work_units: 5,
         }
     );
 
@@ -1130,7 +1130,7 @@ async fn test_scan_bounds_column_binding_validation_and_multipart_bulk_budget() 
         RegionScanBoundsOutcome {
             bounds: Some(RegionScanBounds {
                 max_rows: 10,
-                max_storage_bytes: file.file_size,
+                scan_cost_bytes: file.file_size,
             }),
             consumed_work_units: 10,
         }

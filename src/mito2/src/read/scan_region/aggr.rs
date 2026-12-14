@@ -1678,4 +1678,101 @@ mod tests {
             None
         );
     }
+
+    #[tokio::test]
+    async fn test_aggr_filters_utf8_dictionary_and_cast_normalization() {
+        use api::v1::SemanticType;
+        use datafusion_expr::expr::{Cast, TryCast};
+        use datatypes::arrow::datatypes::DataType as ArrowDataType;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let x = |start, end, rows| keyed_file(start, end, rows, ("x", 1), ("x", 9));
+        let dict_lit = |key_type: ArrowDataType, val: Option<&str>| {
+            lit(ScalarValue::Dictionary(
+                Box::new(key_type),
+                Box::new(ScalarValue::Utf8(val.map(str::to_string))),
+            ))
+        };
+        let utf8_cast = |inner: Expr| Expr::Cast(Cast::new(Box::new(inner), ArrowDataType::Utf8));
+        let utf8_try_cast =
+            |inner: Expr| Expr::TryCast(TryCast::new(Box::new(inner), ArrowDataType::Utf8));
+
+        for (filters, expected) in [
+            // Dictionary(UInt32, Utf8) literal in both operand positions.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::UInt32, Some("x")))],
+                Some(5),
+            ),
+            (
+                vec![dict_lit(ArrowDataType::UInt32, Some("x")).eq(col("k0"))],
+                Some(5),
+            ),
+            // Single-layer lossless Cast / TryCast to Utf8 in both operand positions.
+            (vec![utf8_cast(col("k0")).eq(lit("x"))], Some(5)),
+            (vec![lit("x").eq(utf8_cast(col("k0")))], Some(5)),
+            (vec![utf8_try_cast(col("k0")).eq(lit("x"))], Some(5)),
+            (
+                vec![utf8_cast(col("k0")).eq(dict_lit(ArrowDataType::UInt32, Some("x")))],
+                Some(5),
+            ),
+            // Dictionary-wrapped NULL must be rejected.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::UInt32, None))],
+                None,
+            ),
+            // Non-UInt32 dictionary key type must be rejected.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::Int32, Some("x")))],
+                None,
+            ),
+            // Nested Cast and non-Utf8 target Cast must be rejected.
+            (vec![utf8_cast(utf8_cast(col("k0"))).eq(lit("x"))], None),
+            (
+                vec![
+                    Expr::Cast(Cast::new(Box::new(col("k0")), ArrowDataType::Int64)).eq(lit(1i64)),
+                ],
+                None,
+            ),
+        ] {
+            let files = vec![x(0, 10, 3), x(20, 30, 2)];
+            let input = input(files, &filters).await;
+            let request = ScanRequest {
+                filters,
+                metadata_aggr_hint: true,
+                ..Default::default()
+            };
+            assert_eq!(exact_count(&input, &request), expected, "{request:?}");
+        }
+
+        // Non-Utf8 dense primary key columns must reject Utf8 casts and dictionary literals.
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 789));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("i0", ConcreteDataType::int64_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let int_metadata = builder.build().unwrap();
+        assert!(AggrFilters::new(&int_metadata, &[col("i0").eq(lit(42i64))]).is_some());
+        assert!(AggrFilters::new(&int_metadata, &[utf8_cast(col("i0")).eq(lit("42"))]).is_none());
+        assert!(
+            AggrFilters::new(
+                &int_metadata,
+                &[col("i0").eq(dict_lit(ArrowDataType::UInt32, Some("42")))]
+            )
+            .is_none()
+        );
+    }
 }

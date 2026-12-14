@@ -14,15 +14,16 @@
 
 use std::collections::HashSet;
 
+use api::v1::ArrowIpc;
 use api::v1::flow::{DirtyWindowRequest, DirtyWindowRequests};
 use api::v1::region::{
     BulkInsertRequest, RegionRequest, RegionRequestHeader, bulk_insert_request, region_request,
 };
-use api::v1::{ArrowIpc, PartitionExprVersion};
 use arrow::compute;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use common_base::AffectedRows;
+use common_error::ext::BoxedError;
 use common_grpc::FlightData;
 use common_grpc::flight::{FlightEncoder, FlightMessage};
 use common_telemetry::error;
@@ -165,12 +166,7 @@ impl Inserter {
         .await
         .context(error::WriteRejectedSnafu)?;
 
-        let body_size = raw_flight_data.data_body.len();
-        // TODO(yingwen): Fill record batch impure default values. Note that we should override `raw_flight_data` if we have to fill defaults.
-        // notify flownode to update dirty timestamps if flow is configured.
-        self.maybe_update_flow_dirty_window(table_info.clone(), record_batch.clone());
-
-        metrics::BULK_REQUEST_MESSAGE_SIZE.observe(body_size as f64);
+        metrics::BULK_REQUEST_MESSAGE_SIZE.observe(raw_flight_data.data_body.len() as f64);
         metrics::BULK_REQUEST_ROWS
             .with_label_values(&["raw"])
             .observe(record_batch.num_rows() as f64);
@@ -178,17 +174,33 @@ impl Inserter {
         let partition_timer = metrics::HANDLE_BULK_INSERT_ELAPSED
             .with_label_values(&["partition"])
             .start_timer();
-        let (partition_rule, partition_versions) = self
-            .partition_manager
-            .find_table_partition_rule(&table_info)
+        let partitioner = TablePartitioner::try_new(&self.partition_manager, &table_info)
             .await
             .context(error::InvalidPartitionSnafu)?;
-
-        // find partitions for each row in the record batch
-        let region_masks = partition_rule
-            .split_record_batch(&record_batch)
-            .context(error::SplitInsertSnafu)?;
+        // The filled column is sent along, so the datanode stores the value the row was
+        // routed by instead of filling the default itself.
+        // TODO(yingwen): Fill impure defaults of the other columns here as well.
+        let (record_batch, raw_flight_data, schema_bytes) =
+            match partitioner.fill_bulk_partition_columns(&record_batch, &table_info)? {
+                Some(batch) => {
+                    let (schema, data_header, data_body) =
+                        common_grpc::flight::record_batch_to_ipc(batch.clone())
+                            .map_err(BoxedError::new)
+                            .context(error::ExternalSnafu)?;
+                    let flight_data = FlightData {
+                        data_header,
+                        data_body,
+                        ..Default::default()
+                    };
+                    (batch, flight_data, schema)
+                }
+                None => (record_batch, raw_flight_data, schema_bytes),
+            };
+        let region_masks = partitioner.bulk_insert_masks(&record_batch)?;
         partition_timer.observe_duration();
+
+        // notify flownode to update dirty timestamps if flow is configured.
+        self.maybe_update_flow_dirty_window(table_info.clone(), record_batch.clone());
 
         // fast path: only one region.
         if region_masks.len() == 1 {
@@ -199,10 +211,6 @@ impl Inserter {
             // SAFETY: region masks length checked
             let (region_number, _) = region_masks.into_iter().next().unwrap();
             let region_id = RegionId::new(table_id, region_number);
-            let partition_expr_version = partition_versions
-                .get(&region_number)
-                .copied()
-                .unwrap_or_default();
             let request = RegionRequest {
                 header: Some(RegionRequestHeader {
                     tracing_context: TracingContext::from_current_span().to_w3c(),
@@ -211,8 +219,7 @@ impl Inserter {
                 body: Some(region_request::Body::BulkInsert(BulkInsertRequest {
                     skip_wal,
                     region_id: region_id.as_u64(),
-                    partition_expr_version: partition_expr_version
-                        .map(|value| PartitionExprVersion { value }),
+                    partition_expr_version: partitioner.version(region_number),
                     aligned_schema_version: None,
                     body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
                         schema: schema_bytes.clone(),
@@ -267,10 +274,7 @@ impl Inserter {
             if mask.select_none() {
                 continue;
             }
-            let partition_expr_version = partition_versions
-                .get(&region_id.region_number())
-                .copied()
-                .unwrap_or_default();
+            let partition_expr_version = partitioner.version(region_number);
             let peer = peers
                 .remove(&region_id)
                 .context(partition::error::FindLeaderSnafu {
@@ -333,8 +337,7 @@ impl Inserter {
                         body: Some(region_request::Body::BulkInsert(BulkInsertRequest {
                             skip_wal,
                             region_id: region_id.as_u64(),
-                            partition_expr_version: partition_expr_version
-                                .map(|value| PartitionExprVersion { value }),
+                            partition_expr_version,
                             aligned_schema_version: None,
                             body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
                                 schema: schema_bytes,

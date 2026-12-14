@@ -122,8 +122,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .values()
                 .map(|meta| meta.as_ref().clone())
                 .collect::<Vec<_>>();
+            let series_indexes_to_add = staging_manifest
+                .series_indexes
+                .values()
+                .map(|meta| meta.as_ref().clone())
+                .collect();
             let edit = RegionEdit {
                 files_to_add,
+                series_indexes_to_add,
                 files_to_remove: vec![],
                 timestamp_ms: Some(Utc::now().timestamp_millis()),
                 compaction_time_window: None,

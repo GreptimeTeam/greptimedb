@@ -49,6 +49,7 @@ use crate::metadata::RegionMetadataRef;
 use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
+use crate::sketch::SketchReader;
 use crate::storage::{ColumnId, FileId, RegionId, ScanRequest, SequenceNumber};
 
 /// The settable region role state.
@@ -348,6 +349,10 @@ pub struct ScannerProperties {
     /// read view. Unknown unless an engine has proved all visibility conditions.
     exact_num_rows: Option<usize>,
 
+    /// Whether an accepted dynamic filter masks base exact row statistics until
+    /// `reset_state` clears dynamic filters.
+    has_dyn_filters: bool,
+
     /// Whether to yield an empty batch to distinguish partition ranges.
     pub distinguish_partition_range: bool,
 
@@ -389,14 +394,24 @@ impl ScannerProperties {
         self
     }
 
-    /// Returns the prepared exact count after all static scan predicates.
+    /// Returns the prepared exact count after all static scan predicates, unless
+    /// masked by an active dynamic filter.
     pub fn exact_num_rows(&self) -> Option<usize> {
-        self.exact_num_rows
+        if self.has_dyn_filters {
+            None
+        } else {
+            self.exact_num_rows
+        }
     }
 
-    /// Invalidates prepared statistics when the scan gains a dynamic predicate.
-    pub fn clear_exact_num_rows(&mut self) {
-        self.exact_num_rows = None;
+    /// Masks exact row statistics while at least one accepted dynamic filter is active.
+    pub fn mask_for_dyn_filters(&mut self) {
+        self.has_dyn_filters = true;
+    }
+
+    /// Clears the dynamic-filter statistics mask when resetting execution state.
+    pub fn clear_dyn_filters_mask(&mut self) {
+        self.has_dyn_filters = false;
     }
 
     /// Creates a new [`ScannerProperties`] with the given partitioning.
@@ -407,6 +422,7 @@ impl ScannerProperties {
             total_rows,
             total_rows_is_exact: false,
             exact_num_rows: None,
+            has_dyn_filters: false,
             distinguish_partition_range: false,
             target_partitions: 0,
             logical_region: false,
@@ -449,9 +465,10 @@ impl ScannerProperties {
         self.total_rows
     }
 
-    /// Returns whether the source row count is exact before query predicates.
+    /// Returns whether the source row count is exact before query predicates,
+    /// unless masked by an active dynamic filter.
     pub fn total_rows_is_exact(&self) -> bool {
-        self.total_rows_is_exact
+        !self.has_dyn_filters && self.total_rows_is_exact
     }
 
     /// Returns whether the scanner reads one logical metric region, including a
@@ -694,9 +711,21 @@ pub trait PreparedSeriesSource: Send + Sync {
 }
 
 /// Opaque identity of the rows a scan reads in a time range. See
-/// [RegionScanner::time_range_fingerprint].
+/// [RegionScanner::time_range_fingerprints].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TimeRangeFingerprint(Vec<u8>);
+
+/// What a scanner can tell about the rows it reads in a time range. See
+/// [RegionScanner::time_range_fingerprints].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeRangeRows {
+    /// The scanner cannot vouch for the rows.
+    Unknown,
+    /// The scanner reads no rows.
+    Empty,
+    /// The identity of the rows the scanner reads.
+    Fingerprint(TimeRangeFingerprint),
+}
 
 impl TimeRangeFingerprint {
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -841,26 +870,27 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// Check if there is any predicate exclude region partition exprs that may be executed in this scanner.
     fn has_predicate_without_region(&self) -> bool;
 
-    /// Returns the identity of the rows this scanner reads in `[start, end)` of the time
-    /// index, or `None` if it cannot vouch for them.
+    /// Returns what this scanner reads in each `[start, end)` of the time index in
+    /// `ranges`, which must be sorted and disjoint.
     ///
     /// Two scanners built from the same request return equal fingerprints for a range
-    /// only if they read the same rows in it. The fingerprint describes the data the
-    /// scanner was built on, not the region's current state, so states computed by this
-    /// scan always match the fingerprint it reports. A scanner therefore returns `None` for
-    /// a range that its memtable reads can add rows to, including rows written while it
-    /// runs, and for every range once [RegionScanner::prepare] has replaced its ranges
-    /// with anything other than a regrouping of the ranges it was built with.
+    /// only if they read the same rows in it. A fingerprint describes the data the scanner
+    /// was built on, not the region's current state, so states computed by this scan
+    /// always match the fingerprint it reports. A scanner therefore returns
+    /// [TimeRangeRows::Unknown] for a range that its memtable reads can add rows to,
+    /// including rows written while it runs, and for every range once
+    /// [RegionScanner::prepare] has replaced its ranges with anything other than a
+    /// regrouping of the ranges it was built with. [TimeRangeRows::Empty] holds under the
+    /// same conditions.
     ///
-    /// The fingerprint does not cover dynamic filters added after the scanner is built,
-    /// which can prune what it reads. Callers that reuse states computed from the rows
-    /// must not do so for a scanner with dynamic filters.
-    fn time_range_fingerprint(
+    /// The result does not cover dynamic filters added after the scanner is built, which
+    /// can prune what it reads. Callers that reuse states computed from the rows must not
+    /// do so for a scanner with dynamic filters.
+    fn time_range_fingerprints(
         &self,
-        _start: common_time::Timestamp,
-        _end: common_time::Timestamp,
-    ) -> Option<TimeRangeFingerprint> {
-        None
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<TimeRangeRows> {
+        vec![TimeRangeRows::Unknown; ranges.len()]
     }
 
     /// Add the given dynamic filter expressions to the predicate of the scanner.
@@ -941,9 +971,9 @@ pub struct RegionStatistic {
     /// The total bytes written of the region since region opened.
     pub written_bytes: u64,
     /// Total ingested Parquet bytes since the region opened.
-    /// Currently counts only committed flush output.
+    /// Counts committed flush output and newly ingested region-local Parquet files.
     ///
-    /// Excludes index files, compaction and imported SSTs.
+    /// Excludes index files, compaction output, and generic file attachments such as repartition.
     /// Resets when the region instance is recreated; manifest replay does not increment it.
     /// Accepts the legacy `flushed_parquet_bytes` key; upgrade metasrv before datanodes.
     #[serde(default, alias = "flushed_parquet_bytes")]
@@ -1173,6 +1203,47 @@ mod tests {
             assert_eq!(properties.exact_num_rows(), exact.then_some(10));
             assert_eq!(properties.total_rows_is_exact(), exact);
         }
+    }
+
+    #[test]
+    fn test_scanner_properties_dyn_filter_mask_and_range_subset() {
+        let range = PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(1),
+            num_rows: 5,
+            identifier: 0,
+        };
+        let later = PartitionRange {
+            start: range.end,
+            end: Timestamp::new_millisecond(2),
+            identifier: 1,
+            ..range
+        };
+
+        let mut properties = ScannerProperties::new(vec![vec![range, later]], true, 10)
+            .with_exact_num_rows(Some(10))
+            .with_total_rows_is_exact(true);
+        assert_eq!(properties.exact_num_rows(), Some(10));
+        assert!(properties.total_rows_is_exact());
+
+        // Dynamic-filter masking hides both exact row paths without erasing base state.
+        properties.mask_for_dyn_filters();
+        assert_eq!(properties.exact_num_rows(), None);
+        assert!(!properties.total_rows_is_exact());
+
+        // Reordering whole-scan ranges while masked keeps base counts restorable.
+        properties.prepare(PrepareRequest::default().with_ranges(vec![vec![later], vec![range]]));
+        assert_eq!(properties.exact_num_rows(), None);
+        properties.clear_dyn_filters_mask();
+        assert_eq!(properties.exact_num_rows(), Some(10));
+        assert!(properties.total_rows_is_exact());
+
+        // Subsetting ranges while masked permanently invalidates base exactness across reset.
+        properties.mask_for_dyn_filters();
+        properties.prepare(PrepareRequest::default().with_ranges(vec![vec![later]]));
+        properties.clear_dyn_filters_mask();
+        assert_eq!(properties.exact_num_rows(), None);
+        assert!(!properties.total_rows_is_exact());
     }
 
     #[tokio::test]
@@ -1607,25 +1678,25 @@ pub struct ExpectedScanColumn {
     pub is_nullable: bool,
 }
 
-/// Conservative upper bounds over non-disjoint sources in a region's current read view.
+/// Row bound and scan cost for the sources inspected at planning time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionScanBounds {
     /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
     pub max_rows: u64,
-    /// Upper bound on compressed storage bytes across non-disjoint SSTs and time-intersecting memtables.
-    pub max_storage_bytes: u64,
+    /// Compressed SST bytes plus estimated memtable allocation, used only for costing.
+    pub scan_cost_bytes: u64,
 }
 
-/// Outcome of a bounded memory-only scan-bound inspection on one region.
+/// Outcome of a memory-only metadata inspection on one region.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegionScanBoundsOutcome {
-    /// Conservative upper bounds when all covered sources are bounded within the budget.
+    /// An estimate is available only when every selected source was accounted for.
     pub bounds: Option<RegionScanBounds>,
-    /// Metadata work units consumed by this inspection.
+    /// Accounted work, including any memtable inspection that exceeded its allowance.
     pub consumed_work_units: usize,
 }
 
-/// Memory-only request for conservative scan upper bounds on one region.
+/// Memory-only request for a row bound and a scan cost on one region.
 #[derive(Debug, Clone, Default)]
 pub struct RegionScanBoundsRequest {
     /// Referenced columns validated against the region's current metadata.
@@ -1634,30 +1705,19 @@ pub struct RegionScanBoundsRequest {
     pub filters: Vec<datafusion_expr::Expr>,
     /// Optional monotonic planning deadline; returns `bounds = None` if exceeded.
     pub deadline: Option<Instant>,
-    /// Optional cap on metadata work units (memtables, SSTs, and resident footer row groups).
+    /// Soft allowance for metadata visits, including memtable ranges and cached row groups.
     pub max_work_units: Option<usize>,
 }
 
 #[async_trait]
 pub trait RegionEngine: Send + Sync {
+    /// Returns the optional sketch reader without taking a snapshot or performing I/O.
+    fn sketch_reader(&self) -> Option<&dyn SketchReader> {
+        None
+    }
+
     /// Name of this engine
     fn name(&self) -> &str;
-
-    /// Captures a local view of an open region and its persisted indexes.
-    /// Engines may return [`StatusCode::Unsupported`] for region types they cannot
-    /// snapshot. MetricEngine accepts only registered physical regions.
-    fn index_snapshot(
-        &self,
-        region_id: RegionId,
-    ) -> Result<Box<dyn crate::index_snapshot::RegionIndexSnapshot>, BoxedError> {
-        Err(BoxedError::new(PlainError::new(
-            format!(
-                "Engine {} does not support index snapshots for {region_id}",
-                self.name()
-            ),
-            StatusCode::Unsupported,
-        )))
-    }
 
     /// Handles batch open region requests.
     async fn handle_batch_open_requests(
@@ -1756,6 +1816,7 @@ pub trait RegionEngine: Send + Sync {
             affected_rows,
             extensions,
             metadata: Vec::new(),
+            sketch: None,
         })
     }
 
@@ -1779,8 +1840,7 @@ pub trait RegionEngine: Send + Sync {
         request: ScanRequest,
     ) -> Result<RegionScannerRef, BoxedError>;
 
-    /// Computes conservative upper bounds on physical rows and compressed storage
-    /// bytes for a static scan against resident in-memory metadata without
+    /// Estimates the physical row bound and scan cost from resident metadata without
     /// performing compact-footer decodes, disk reads, or object-store I/O.
     ///
     /// Returns `bounds = None` in [`RegionScanBoundsOutcome`] when the engine does
@@ -1805,6 +1865,12 @@ pub trait RegionEngine: Send + Sync {
     /// Retrieves region's statistic.
     fn region_statistic(&self, region_id: RegionId) -> Option<RegionStatistic>;
 
+    /// Returns statistics for a heartbeat. Engines may use sampled storage usage while
+    /// reporting current control fields. By default this collects regular region statistics.
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        self.region_statistic(region_id)
+    }
+
     /// Stops the engine
     async fn stop(&self) -> Result<(), BoxedError>;
 
@@ -1817,8 +1883,8 @@ pub trait RegionEngine: Send + Sync {
 
     /// Sets [RegionRole] for a region from a lease the metasrv grants until `deadline`, in reply
     /// to a heartbeat sent at `sent_at`. Returns false if the engine ignores a Leader lease because
-    /// the region was downgraded or (re)opened after `sent_at`, a catchup runs on it, or it waits
-    /// for a reload.
+    /// the region was downgraded, (re)opened or began entering staging after `sent_at`, a catchup
+    /// runs on it, or it waits for a reload.
     ///
     /// The region must not acknowledge a write whose WAL append completes at or after the
     /// deadline of its latest Leader or StagingLeader lease. Leases of other roles do not extend
@@ -1887,6 +1953,13 @@ pub trait RegionEngine: Send + Sync {
         region_id: RegionId,
         region_role_state: SettableRegionRoleState,
     ) -> Result<SetRegionRoleStateResponse, BoxedError>;
+
+    /// Saves the metadata the engine backfilled when it opened the region, once a Leader lease
+    /// made the region a writable leader. Unlike [Self::set_region_role_state_gracefully], it
+    /// never changes the role: it skips a region that is no longer a writable leader.
+    async fn persist_backfilled_metadata(&self, _region_id: RegionId) -> Result<(), BoxedError> {
+        Ok(())
+    }
 
     /// Indicates region role.
     ///

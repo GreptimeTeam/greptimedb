@@ -165,6 +165,14 @@ impl RecordingRegionService {
                 .rows
                 .as_ref()
                 .map_or(1, |rows| rows.rows.len()),
+            Some(Body::BulkInsert(BulkInsertRequest {
+                body: Some(bulk_insert_request::Body::ArrowIpc(ipc)),
+                ..
+            })) => FlightDecoder::try_from_schema_bytes(&ipc.schema)
+                .unwrap()
+                .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+                .unwrap()
+                .num_rows(),
             _ => 1,
         };
         self.requests.lock().unwrap().push(request);
@@ -456,6 +464,90 @@ async fn test_direct_partial_progress_with_and_without_retries() {
         );
         assert_eq!(progress.written(), 1);
         assert_eq!(server.attempt_counts()[&RegionId::new(1, 2).as_u64()], 1);
+    }
+}
+
+#[tokio::test]
+async fn test_bulk_progress_records_acknowledged_rows() {
+    for (max_retries, region_2_failures) in [(0, 0), (1, 0), (1, 1)] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        server.fail_region(2, vec![RetryHint::Retryable; region_2_failures]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let writes = dispatcher
+            .prepare(vec![
+                build_partitioned_request(WriteKind::BulkInsert, 1, None, &[101, 102]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, None, &[11, 12, 13]),
+            ])
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            progress.written(),
+            3,
+            "max_retries={max_retries}, region_2_failures={region_2_failures}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_bulk_progress_survives_route_refresh() {
+    // A stale partition expr version makes the refreshed partitioner rebuild the payload
+    // and filter its attribution by the partition mask; the current version keeps both.
+    for stale in [false, true] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
+        let backend = test_util::prepare_mocked_backend().await;
+        test_util::create_partition_rule_manager(backend.clone()).await;
+        update_table_leader(&backend, &server.peer).await;
+        let (partition_manager, table_info_cache, registry, catalog_manager) =
+            create_routing_caches(backend);
+        let table_info = table_info_cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = partition_manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let clients = Arc::new(NodeClients::new(ChannelConfig::default()));
+        let dispatcher = WriteDispatcher::new(clients, partition_manager).with_retry(
+            build_retry_options(1),
+            catalog_manager,
+            registry,
+        );
+        // The stale payload splits across regions 3 and 2 when rebuilt.
+        let (version, values) = if stale {
+            (Some(0), &[5, 11, 12])
+        } else {
+            (versions[&2], &[11, 12, 13])
+        };
+        let writes = dispatcher
+            .prepare(vec![
+                build_partitioned_request(WriteKind::BulkInsert, 1, versions[&1], &[101, 102]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, version, values),
+            ])
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(progress.written(), 3, "stale={stale}");
+        assert_eq!(
+            server
+                .attempt_counts()
+                .get(&RegionId::new(1, 3).as_u64())
+                .copied(),
+            stale.then_some(1),
+        );
     }
 }
 

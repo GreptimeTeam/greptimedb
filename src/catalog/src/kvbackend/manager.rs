@@ -18,8 +18,8 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use async_stream::try_stream;
 use common_catalog::consts::{
-    DEFAULT_CATALOG_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, DEFAULT_SCHEMA_NAME,
-    INFORMATION_SCHEMA_NAME, PG_CATALOG_NAME,
+    DASHBOARD_TABLE_NAME, DEFAULT_CATALOG_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, DEFAULT_SCHEMA_NAME,
+    INFORMATION_SCHEMA_NAME, PG_CATALOG_NAME, PIPELINE_TABLE_NAME,
 };
 use common_error::ext::BoxedError;
 use common_meta::cache::{
@@ -63,6 +63,9 @@ use crate::system_schema::SystemSchemaProvider;
 use crate::system_schema::numbers_table_provider::NumbersTableProvider;
 use crate::system_schema::pg_catalog::PGCatalogProvider;
 use crate::system_schema::semantic_graph::{EntityGraphProviderRef, SemanticGraphTableProvider};
+use crate::system_schema::stored_table::{StoredTableReader, restrict_stored_table};
+use crate::system_schema::visibility::MetadataResource;
+use crate::system_schema::visibility::MetadataVisibilityProviderRef;
 
 /// Access all existing catalog, schema and tables.
 ///
@@ -79,6 +82,11 @@ pub struct KvBackendCatalogManager {
     /// stays shared across `Clone`s of the manager (a plain `OnceLock` would
     /// fork on clone).
     pub(super) entity_graph_provider: Arc<OnceLock<EntityGraphProviderRef>>,
+    /// Narrows `information_schema` metadata rows to what the querying user
+    /// may read. Injected by the frontend once the permission checker exists;
+    /// `None` keeps the unfiltered enumeration (OSS default checker).
+    pub(super) metadata_visibility_provider: Arc<OnceLock<MetadataVisibilityProviderRef>>,
+    pub(super) stored_table_reader: Arc<OnceLock<Arc<dyn StoredTableReader>>>,
     /// Manages partition rules.
     pub(super) partition_manager: PartitionRuleManagerRef,
     /// Manages table metadata.
@@ -141,6 +149,63 @@ impl KvBackendCatalogManager {
     /// call is a no-op (the first binding wins).
     pub fn set_entity_graph_provider(&self, provider: EntityGraphProviderRef) {
         let _ = self.entity_graph_provider.set(provider);
+    }
+
+    /// Returns the metadata-visibility provider, or `None` when none has been
+    /// injected. System tables then enumerate the whole catalog.
+    pub fn metadata_visibility_provider(&self) -> Option<MetadataVisibilityProviderRef> {
+        self.metadata_visibility_provider.get().cloned()
+    }
+
+    /// Injects the metadata-visibility provider once. A second call is a no-op
+    /// (the first binding wins), mirroring [`Self::set_entity_graph_provider`].
+    pub fn set_metadata_visibility_provider(&self, provider: MetadataVisibilityProviderRef) {
+        let _ = self.metadata_visibility_provider.set(provider);
+    }
+
+    pub fn set_stored_table_reader(&self, reader: Arc<dyn StoredTableReader>) {
+        let _ = self.stored_table_reader.set(reader);
+    }
+
+    /// The management delete path already authorized the dashboard by name and needs
+    /// its original storage keys, even when the caller has no read grant.
+    pub async fn dashboard_storage_table(&self, catalog: &str) -> Result<Option<TableRef>> {
+        self.cached_table(catalog, DEFAULT_PRIVATE_SCHEMA_NAME, DASHBOARD_TABLE_NAME)
+            .await
+    }
+
+    async fn cached_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableRef>> {
+        let cache: TableCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
+            name: "table_cache",
+        })?;
+        cache
+            .get_by_ref(&TableName::new(catalog, schema, table))
+            .await
+            .context(GetTableCacheSnafu)
+    }
+
+    /// A physical table under `greptime_private` that stores catalog-scoped
+    /// resources is narrowed to the rows the caller may read, keyed by the
+    /// resource name in each row.
+    fn apply_row_visibility(&self, table: TableRef) -> TableRef {
+        let info = table.table_info();
+        if info.schema_name != DEFAULT_PRIVATE_SCHEMA_NAME {
+            return table;
+        }
+        let kind = match info.name.as_str() {
+            DASHBOARD_TABLE_NAME => MetadataResource::Dashboard,
+            PIPELINE_TABLE_NAME => MetadataResource::Pipeline,
+            _ => return table,
+        };
+        let Some(policy) = self.metadata_visibility_provider() else {
+            return table;
+        };
+        restrict_stored_table(table, kind, policy, self.stored_table_reader.get().cloned())
     }
 
     pub fn partition_manager(&self) -> PartitionRuleManagerRef {
@@ -402,20 +467,10 @@ impl CatalogManager for KvBackendCatalogManager {
             return Ok(Some(table));
         }
 
-        let table_cache: TableCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
-            name: "table_cache",
-        })?;
-
-        let table = table_cache
-            .get_by_ref(&TableName {
-                catalog_name: catalog_name.to_string(),
-                schema_name: schema_name.to_string(),
-                table_name: table_name.to_string(),
-            })
-            .await
-            .context(GetTableCacheSnafu)?;
-
-        if let Some(table) = table {
+        if let Some(table) = self
+            .cached_table(catalog_name, schema_name, table_name)
+            .await?
+        {
             let table_route_cache: TableRouteCacheRef =
                 self.cache_registry.get().context(CacheNotFoundSnafu {
                     name: "table_route_cache",
@@ -430,7 +485,7 @@ impl CatalogManager for KvBackendCatalogManager {
                 table,
             )
             .await
-            .map(Some);
+            .map(|table| Some(self.apply_row_visibility(table)));
         }
 
         if channel == Channel::Postgres {
@@ -561,7 +616,7 @@ impl CatalogManager for KvBackendCatalogManager {
         let tables = table_info_values
             .into_values()
             .filter(|t| t.table_info.catalog_name == catalog && t.table_info.schema_name == schema)
-            .map(build_table)
+            .map(|value| self.apply_row_visibility(build_table(value)))
             .collect::<Vec<_>>();
 
         Ok(tables)
@@ -584,7 +639,7 @@ impl CatalogManager for KvBackendCatalogManager {
             let mut batches = std::pin::pin!(batches);
             while let Some(batch) = batches.try_next().await? {
                 for table in batch {
-                    yield table;
+                    yield self.apply_row_visibility(table);
                 }
             }
         }
@@ -645,7 +700,8 @@ impl KvBackendCatalogManager {
             let mut batches = self.user_table_ids(catalog, schema).ready_chunks(BATCH_SIZE);
             while let Some(batch) = batches.next().await {
                 let ids = batch.into_iter().collect::<Result<Vec<_>>>()?;
-                yield Either::Right(Self::load_tables(ids, &infos, &routes).await?);
+                let tables = Self::load_tables(ids, &infos, &routes).await?;
+                yield Either::Right(tables.map(|table| self.apply_row_visibility(table)));
             }
         }
     }
@@ -754,7 +810,11 @@ impl SystemCatalog {
                         .with_extra_table_factories(self.extra_information_table_factories.clone());
                     Arc::new(provider)
                 });
-            information_schema_provider.table(table_name)
+            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`)
+            // are built per resolution with the query context, so their scans
+            // can filter rows by the caller's grants. The rest are shared.
+            information_schema_provider
+                .table_for_query(table_name, query_ctx.cloned().map(Arc::new))
         } else if schema == PG_CATALOG_NAME && channel == Channel::Postgres {
             if catalog == DEFAULT_CATALOG_NAME {
                 self.pg_catalog_provider.table(table_name)
@@ -980,6 +1040,91 @@ mod tests {
                 (Some("user_schema"), Some("'ttl'='9s'\n'region'='east'\n")),
             ]
         );
+    }
+
+    struct CurrentSchemaVisibility;
+
+    impl crate::system_schema::visibility::MetadataVisibilityProvider for CurrentSchemaVisibility {
+        fn is_visible(
+            &self,
+            ctx: &QueryContext,
+            object: crate::system_schema::visibility::MetadataObject<'_>,
+        ) -> std::result::Result<bool, BoxedError> {
+            use crate::system_schema::visibility::MetadataObject;
+            Ok(
+                matches!(object, MetadataObject::Schema { schema, .. } if schema == ctx.current_schema()),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_schemata_scan_uses_execution_context() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use datatypes::arrow_array::string_array_value_at_index;
+        use table::table::adapter::DfTableProviderAdapter;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let manager = batch_lookup_manager(backend, Arc::new(registry));
+        for schema in ["visible", "hidden"] {
+            manager
+                .table_metadata_manager
+                .schema_manager()
+                .create(SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema), None, true)
+                .await
+                .unwrap();
+        }
+        manager.set_metadata_visibility_provider(Arc::new(CurrentSchemaVisibility));
+
+        let planning_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "hidden");
+        let schemata = manager
+            .table(
+                DEFAULT_CATALOG_NAME,
+                INFORMATION_SCHEMA_NAME,
+                "schemata",
+                Some(&planning_ctx),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let table = Arc::new(DfTableProviderAdapter::new(schemata));
+
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            "visible",
+        )));
+        let batches = SessionContext::new_with_config(config)
+            .read_table(table.clone())
+            .unwrap()
+            .select_columns(&[
+                "schema_name",
+                "catalog_name",
+                "options",
+                "sql_path",
+                "default_collation_name",
+                "default_character_set_name",
+            ])
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let schemas = batches
+            .iter()
+            .flat_map(|batch| {
+                let names = batch.column_by_name("schema_name").unwrap();
+                (0..batch.num_rows()).map(|row| string_array_value_at_index(names, row).unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(schemas, ["visible"]);
+
+        let error = SessionContext::new()
+            .read_table(table)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("information_schema"), "{error}");
     }
 
     #[tokio::test]

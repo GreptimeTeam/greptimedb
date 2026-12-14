@@ -59,6 +59,15 @@ SELECT id FROM csv_filter_declared ORDER BY host ASC NULLS FIRST, ts ASC NULLS F
 | 4  |
 +----+
 
+-- The folded filter leaves `count(1)` with a scan that reads no column.
+SELECT count(*) FROM csv_filter_declared WHERE true;
+
++----------+
+| count(*) |
++----------+
+| 4        |
++----------+
+
 CREATE EXTERNAL TABLE csv_filter_inferred
 WITH (location = 'external_table_filter/rows.csv', format = 'csv');
 
@@ -106,6 +115,14 @@ SELECT id FROM parquet_filter_declared WHERE host = 'a' ORDER BY host, ts LIMIT 
 +----+
 | 4  |
 +----+
+
+SELECT count(*) FROM parquet_filter_declared WHERE true;
+
++----------+
+| count(*) |
++----------+
+| 4        |
++----------+
 
 DROP TABLE parquet_filter_declared;
 

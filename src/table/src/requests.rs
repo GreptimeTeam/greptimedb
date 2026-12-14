@@ -304,6 +304,8 @@ pub const COMMENT_KEY: &str = "comment";
 pub const AUTO_CREATE_TABLE_KEY: &str = "auto_create_table";
 pub const SKIP_WAL_KEY: &str = store_api::mito_engine_options::SKIP_WAL_KEY;
 pub const TRACE_TABLE_PARTITIONS_HINT_KEY: &str = "trace_table_partitions";
+
+/// Ordered, comma-separated candidate columns for partitioning an unpartitioned table.
 pub const REPARTITION_COLUMN_HINT_KEY: &str = "repartition.column.hint";
 
 /// Table-level partition count hint consumed by the auto-repartition planner.
@@ -664,7 +666,7 @@ pub enum AnnotationValidationError {
     InvalidPartitionNumHint {
         value: String,
     },
-    NotSingleColumn,
+    InvalidColumnList,
     PartitionMetadataConflict,
     TimeIndexConflict,
 }
@@ -686,9 +688,9 @@ impl fmt::Display for AnnotationValidationError {
                 f,
                 "{REPARTITION_PARTITION_NUM_HINT_KEY} expects a positive integer within u32 range, got `{value}`"
             ),
-            Self::NotSingleColumn => write!(
+            Self::InvalidColumnList => write!(
                 f,
-                "{REPARTITION_COLUMN_HINT_KEY} expects exactly one column name"
+                "{REPARTITION_COLUMN_HINT_KEY} expects distinct, non-empty column names"
             ),
             Self::PartitionMetadataConflict => write!(
                 f,
@@ -755,22 +757,26 @@ pub(crate) fn validate_and_normalize_annotation(
             Ok(value.to_string())
         }
         AnnotationFamily::RepartitionHint => {
-            let column_name = value.trim();
-            if column_name.is_empty() || column_name.contains(',') {
-                return Err(AnnotationValidationError::NotSingleColumn);
+            let columns: Vec<_> = value.split(',').map(str::trim).collect();
+            let mut seen = HashSet::new();
+            if columns.iter().any(|&c| c.is_empty() || !seen.insert(c)) {
+                return Err(AnnotationValidationError::InvalidColumnList);
             }
             if !cx.partition_key_indices.is_empty() {
                 return Err(AnnotationValidationError::PartitionMetadataConflict);
             }
-            let column_index = cx.schema.column_index_by_name(column_name).ok_or_else(|| {
-                AnnotationValidationError::ColumnNotFound {
-                    column: column_name.to_string(),
+            for &column_name in &columns {
+                let column_index =
+                    cx.schema.column_index_by_name(column_name).ok_or_else(|| {
+                        AnnotationValidationError::ColumnNotFound {
+                            column: column_name.to_string(),
+                        }
+                    })?;
+                if cx.schema.timestamp_index() == Some(column_index) {
+                    return Err(AnnotationValidationError::TimeIndexConflict);
                 }
-            })?;
-            if cx.schema.timestamp_index() == Some(column_index) {
-                return Err(AnnotationValidationError::TimeIndexConflict);
             }
-            Ok(column_name.to_string())
+            Ok(columns.join(","))
         }
     }
 }
