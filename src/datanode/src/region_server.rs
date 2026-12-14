@@ -2748,7 +2748,7 @@ mod tests {
                 end: Timestamp::new_millisecond(1),
             },
             items: vec![ColumnSketchQuery {
-                column: "v".into(),
+                column_name: "v".into(),
                 op: SketchQuery::DistinctCount,
             }],
             sampling: None,

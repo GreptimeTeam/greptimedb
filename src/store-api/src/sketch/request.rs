@@ -84,7 +84,9 @@ pub struct SketchSamplingOptions {
 /// One operation on a column resolved against the selected region's schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSketchQuery {
-    pub column: String,
+    /// Name of the column to read in the region schema.
+    pub column_name: String,
+    /// Operation to evaluate on this column.
     pub op: SketchQuery,
 }
 
@@ -113,10 +115,12 @@ impl SketchRequest {
             return Err(invalid("sketch sample file limit must be positive"));
         }
         if self.items.is_empty() {
-            return Err(invalid("sketch request must select at least one item"));
+            return Err(invalid(
+                "sketch request must contain at least one column query",
+            ));
         }
         for item in &self.items {
-            if item.column.is_empty() {
+            if item.column_name.is_empty() {
                 return Err(invalid("missing sketch column name"));
             }
             if let Some(reason) = item.op.invalid_reason() {
@@ -294,7 +298,7 @@ impl TryFrom<pb::SketchRequest> for SketchRequest {
                 .into_iter()
                 .map(|item| {
                     Ok(ColumnSketchQuery {
-                        column: item.column,
+                        column_name: item.column,
                         op: item
                             .op
                             .ok_or_else(|| invalid("missing sketch operation"))?
@@ -324,7 +328,7 @@ impl SketchRequest {
                 .into_iter()
                 .map(|item| {
                     Ok(pb::ColumnSketchQuery {
-                        column: item.column,
+                        column: item.column_name,
                         op: Some(item.op.try_into()?),
                     })
                 })
@@ -347,7 +351,7 @@ mod tests {
                 end: Timestamp::new_microsecond(1002),
             },
             items: vec![ColumnSketchQuery {
-                column: "value".to_string(),
+                column_name: "value".to_string(),
                 op: SketchQuery::DistinctCount,
             }],
             sampling: None,
@@ -371,7 +375,7 @@ mod tests {
         let valid = request();
         assert!(valid.validate().is_ok());
         let mut empty_column = valid.clone();
-        empty_column.items[0].column.clear();
+        empty_column.items[0].column_name.clear();
         let mut empty_items = valid.clone();
         empty_items.items.clear();
         let mut empty_range = valid.clone();
@@ -497,11 +501,11 @@ mod tests {
             },
             items: vec![
                 ColumnSketchQuery {
-                    column: "__table_id".to_string(),
+                    column_name: "__table_id".to_string(),
                     op: SketchQuery::DistinctCount,
                 },
                 ColumnSketchQuery {
-                    column: "value".to_string(),
+                    column_name: "value".to_string(),
                     op: SketchQuery::Quantile {
                         fraction: 0.95,
                         population: RankPopulation::AllRowsNullsFirst,
@@ -509,13 +513,13 @@ mod tests {
                     },
                 },
                 ColumnSketchQuery {
-                    column: "__table_id".to_string(),
+                    column_name: "__table_id".to_string(),
                     op: SketchQuery::Frequency {
                         value: Value::UInt32(42),
                     },
                 },
                 ColumnSketchQuery {
-                    column: "__table_id".to_string(),
+                    column_name: "__table_id".to_string(),
                     op: SketchQuery::DistinctCount,
                 },
             ],

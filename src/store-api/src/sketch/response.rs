@@ -36,7 +36,7 @@ pub struct SketchSamplingInfo {
     pub max_file_rows: u64,
 }
 
-/// Coverage of one whole time bucket and one query across the selected physical files.
+/// Coverage of one whole time bucket for a column and sketch algorithm across selected files.
 /// Whole means contained in the requested range, not that every file has statistics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SketchBucket {
@@ -73,7 +73,7 @@ pub struct SketchGap {
     pub file_id: FileId,
     /// Absent for an SST without an index generation.
     pub index_version: Option<IndexVersion>,
-    /// Why this file cannot contribute to the requested operation.
+    /// Why this file cannot contribute to the group's sketch.
     pub reason: SketchGapReason,
 }
 
@@ -159,7 +159,9 @@ pub struct SketchCoverage {
 /// Column identity and coverage shared by operations on the same physical sketch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SketchResultGroup {
+    /// Column name in the region schema.
     pub column_name: String,
+    /// Physical column ID in the region schema.
     pub column_id: ColumnId,
     /// Nonempty buckets wholly inside the requested range; `missing_files` may be nonzero.
     /// On incomplete coverage these diagnostics need not include later files.
@@ -173,7 +175,7 @@ pub struct SketchResultGroup {
 /// Estimate for one requested operation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSketchResult {
-    /// Index into [`SketchResponse::groups`].
+    /// Index into this response's [`SketchResponse::groups`] for the query's column and algorithm.
     pub group_index: u32,
     pub query: SketchQuery,
     /// Absent when no usable estimate exists.
@@ -183,6 +185,7 @@ pub struct ColumnSketchResult {
 /// SST-only response. Memtables and logical deduplication are not included.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SketchResponse {
+    /// Coverage shared by results for the same column and algorithm. Different algorithms use separate groups.
     pub groups: Vec<SketchResultGroup>,
     /// One result per requested item, in the original order, including duplicates.
     pub results: Vec<ColumnSketchResult>,
@@ -687,6 +690,32 @@ mod tests {
         });
         expected.results.push(expected.results[0].clone());
         let wire = pb::SketchResponse::try_from(expected.clone()).unwrap();
+        assert_eq!(SketchResponse::try_from(wire).unwrap(), expected);
+    }
+
+    #[test]
+    fn two_quantiles_share_one_coverage_group() {
+        let mut expected = response();
+        expected.results = [(0.5, 10), (0.9, 40)]
+            .into_iter()
+            .map(|(fraction, value)| ColumnSketchResult {
+                group_index: 0,
+                query: SketchQuery::Quantile {
+                    fraction,
+                    population: RankPopulation::NonNull,
+                    with_rank_bounds: false,
+                },
+                value: Some(SketchValue::Quantile {
+                    value: Value::UInt32(value),
+                    rank_bounds: None,
+                    next_value: None,
+                }),
+            })
+            .collect();
+        let wire = pb::SketchResponse::try_from(expected.clone()).unwrap();
+        assert_eq!(wire.groups.len(), 1);
+        assert_eq!(wire.results.len(), 2);
+        assert!(wire.results.iter().all(|result| result.group_index == 0));
         assert_eq!(SketchResponse::try_from(wire).unwrap(), expected);
     }
 

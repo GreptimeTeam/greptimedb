@@ -482,7 +482,7 @@ mod test {
                 end: Timestamp::new_millisecond(1),
             },
             items: vec![ColumnSketchQuery {
-                column: DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into(),
+                column_name: DATA_SCHEMA_TABLE_ID_COLUMN_NAME.into(),
                 op: SketchQuery::DistinctCount,
             }],
             sampling: None,
