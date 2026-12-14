@@ -46,7 +46,7 @@ use datafusion::physical_plan::{
     apply_expression_roots,
 };
 use datafusion_common::stats::Precision;
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
 use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
@@ -56,7 +56,8 @@ use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
 use meter_macros::read_meter;
-use promql::extension_plan::RawSeriesSource;
+use promql::extension_plan::{FusedSeries, RawSeriesSource};
+use promql::native::plan::NativeType;
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -87,6 +88,20 @@ use crate::region_query::{RegionQueryHandlerRef, RegionReadLimiter};
 
 fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<QueryEngineState>> {
     context.session_config().get_extension()
+}
+
+pub(crate) fn exports_native_state(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| {
+        Ok(matches!(node, LogicalPlan::Extension(extension)
+        if extension
+            .node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .is_some_and(|fused| matches!(
+                fused.tree().root().output,
+                NativeType::AggregateState(_)
+            ))))
+    })
 }
 
 /// Returns a deterministic upper bound on rows emitted by the remote plan for
@@ -740,7 +755,18 @@ impl MergeScanExec {
     }
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
+    ///
+    /// Refuses a region plan that exports native aggregate state over such regions: the native
+    /// planner places that `Partial` on a route proof taken at logical planning, and if the routes
+    /// changed since, nothing above the regions can regroup a series split across them.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
+        if !disjoint && exports_native_state(&self.plan)? {
+            return Err(crate::error::RoutesChangedDuringPlanningSnafu {
+                table: self.table.to_string(),
+            }
+            .build()
+            .into());
+        }
         if !disjoint
             && matches!(&self.plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<RawSeriesSource>())

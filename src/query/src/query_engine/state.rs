@@ -114,6 +114,7 @@ pub struct QueryEngineState {
     /// with a different memory pool. See [`QueryEngineState::runtime_env_with_memory_pool`].
     runtime_env: Arc<RuntimeEnv>,
     catalog_manager: CatalogManagerRef,
+    partition_rule_manager: Option<PartitionRuleManagerRef>,
     dyn_filter_registry_manager: Arc<DynFilterRegistryManager>,
     function_state: Arc<FunctionState>,
     scalar_functions: Arc<RwLock<HashMap<String, ScalarFunctionFactory>>>,
@@ -367,6 +368,7 @@ impl QueryEngineState {
             df_context,
             runtime_env,
             catalog_manager: catalog_list,
+            partition_rule_manager,
             dyn_filter_registry_manager: Arc::new(DynFilterRegistryManager::default()),
             function_state: Arc::new(FunctionState {
                 plugins: plugins.clone(),
@@ -633,6 +635,10 @@ impl QueryEngineState {
 
     pub fn catalog_manager(&self) -> &CatalogManagerRef {
         &self.catalog_manager
+    }
+
+    pub(crate) fn partition_rule_manager(&self) -> Option<&PartitionRuleManagerRef> {
+        self.partition_rule_manager.as_ref()
     }
 
     pub fn dyn_filter_registry_manager(&self) -> Arc<DynFilterRegistryManager> {
