@@ -41,7 +41,8 @@ use store_api::storage::{ColumnId, RegionId, RegionNumber, TableId};
 use table::metadata::TableInfo;
 
 use crate::error::{self, Result, SplitDeleteSnafu, SplitInsertSnafu};
-use crate::write_dispatcher::{EntryNotification, WriteAttribution, write_row_count};
+use crate::write_dispatcher::EntryNotification;
+use crate::write_request::{WriteAttribution, write_row_count};
 
 /// Marker follow-up of one write entry; `None` when the entry needs no notification.
 type EntryNotificationRef = Option<Arc<dyn EntryNotification>>;

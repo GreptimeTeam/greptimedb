@@ -1,0 +1,323 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared write request primitives used by request partitioning,
+//! dispatch, and write-queue layers.
+
+mod attribution;
+
+use api::v1::region::{
+    BulkInsertRequest, RegionRequest, bulk_insert_request, region_request::Body,
+};
+use common_meta::error::{Result, UnexpectedSnafu};
+use datatypes::arrow::ipc;
+use store_api::storage::RegionId;
+
+pub use self::attribution::WriteAttribution;
+
+/// Counts rows in row-based insert and delete requests, and Arrow IPC bulk inserts.
+///
+/// Each row-based entry contributes the number of rows it carries, and entries
+/// without row data are skipped. Non-write requests return zero.
+pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
+    match &request.body {
+        Some(Body::Inserts(inserts)) => inserts
+            .requests
+            .iter()
+            .filter_map(|request| request.rows.as_ref())
+            .map(|rows| rows.rows.len())
+            .sum(),
+        Some(Body::Deletes(deletes)) => deletes
+            .requests
+            .iter()
+            .filter_map(|request| request.rows.as_ref())
+            .map(|rows| rows.rows.len())
+            .sum(),
+        // The record-batch header length is the payload's row count, so the payload is not
+        // decoded. Headers come from `record_batch_to_ipc`; storage cannot write a batch whose
+        // header does not parse, so the 0 fallback never meets a successful acknowledgement.
+        Some(Body::BulkInsert(BulkInsertRequest {
+            body: Some(bulk_insert_request::Body::ArrowIpc(data)),
+            ..
+        })) => ipc::root_as_message(&data.data_header)
+            .ok()
+            .and_then(|message| message.header_as_record_batch())
+            .map_or(0, |batch| batch.length() as usize),
+        _ => 0,
+    }
+}
+
+/// Returns the region ID of a single-region write request.
+///
+/// Supports single-entry insert and delete batches and bulk inserts. Insert and
+/// delete batches with zero or multiple entries, and non-write requests, return
+/// an error.
+pub(crate) fn write_region_id(request: &RegionRequest) -> Result<RegionId> {
+    let region_id = match &request.body {
+        Some(Body::Inserts(inserts)) => match inserts.requests.as_slice() {
+            [request] => Some(request.region_id),
+            _ => None,
+        },
+        Some(Body::Deletes(deletes)) => match deletes.requests.as_slice() {
+            [request] => Some(request.region_id),
+            _ => None,
+        },
+        Some(Body::BulkInsert(bulk)) => Some(bulk.region_id),
+        _ => None,
+    };
+    region_id.map(RegionId::from_u64).ok_or_else(|| {
+        UnexpectedSnafu {
+            err_msg: "Expected a single-region write request",
+        }
+        .build()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use api::v1::region::region_request::Body;
+    use api::v1::region::{
+        BulkInsertRequest, DeleteRequest, DeleteRequests, FlushRequest, InsertRequest,
+        InsertRequests,
+    };
+    use api::v1::{Row, Rows};
+    use common_meta::error::Error;
+
+    use super::*;
+
+    const TABLE_ID: u32 = 1024;
+
+    fn region(number: u32) -> RegionId {
+        RegionId::new(TABLE_ID, number)
+    }
+
+    fn insert_request(regions: &[RegionId]) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::Inserts(InsertRequests {
+                requests: regions
+                    .iter()
+                    .map(|region_id| InsertRequest {
+                        region_id: region_id.as_u64(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })),
+        }
+    }
+
+    fn delete_request(regions: &[RegionId]) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::Deletes(DeleteRequests {
+                requests: regions
+                    .iter()
+                    .map(|region_id| DeleteRequest {
+                        region_id: region_id.as_u64(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })),
+        }
+    }
+
+    fn bulk_request(region_id: RegionId) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::BulkInsert(BulkInsertRequest {
+                region_id: region_id.as_u64(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn rows_with_count(count: usize) -> Rows {
+        Rows {
+            rows: (0..count).map(|_| Row::default()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn insert_request_with_rows(row_counts: &[usize]) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::Inserts(InsertRequests {
+                requests: row_counts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, count)| InsertRequest {
+                        region_id: region(index as u32 + 1).as_u64(),
+                        rows: Some(rows_with_count(*count)),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })),
+        }
+    }
+
+    fn delete_request_with_rows(row_counts: &[usize]) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::Deletes(DeleteRequests {
+                requests: row_counts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, count)| DeleteRequest {
+                        region_id: region(index as u32 + 1).as_u64(),
+                        rows: Some(rows_with_count(*count)),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })),
+        }
+    }
+
+    fn assert_write_region_id_error(request: &RegionRequest) {
+        let error = write_region_id(request).unwrap_err();
+        assert!(matches!(&error, Error::Unexpected { .. }));
+        assert_eq!(
+            error.to_string(),
+            "Unexpected: Expected a single-region write request"
+        );
+    }
+
+    #[test]
+    fn test_write_region_id_extracts_insert_target() {
+        assert_eq!(
+            write_region_id(&insert_request(&[region(3)])).unwrap(),
+            region(3)
+        );
+    }
+
+    #[test]
+    fn test_write_region_id_extracts_delete_target() {
+        assert_eq!(
+            write_region_id(&delete_request(&[region(4)])).unwrap(),
+            region(4)
+        );
+    }
+
+    #[test]
+    fn test_write_region_id_extracts_bulk_insert_target() {
+        assert_eq!(
+            write_region_id(&bulk_request(region(5))).unwrap(),
+            region(5)
+        );
+    }
+
+    #[test]
+    fn test_write_region_id_rejects_empty_batches() {
+        for request in [insert_request(&[]), delete_request(&[])] {
+            assert_write_region_id_error(&request);
+        }
+    }
+
+    #[test]
+    fn test_write_region_id_rejects_multiple_entries() {
+        for request in [
+            insert_request(&[region(1), region(2)]),
+            delete_request(&[region(1), region(2)]),
+            insert_request(&[region(1), region(1)]),
+            delete_request(&[region(1), region(1)]),
+        ] {
+            assert_write_region_id_error(&request);
+        }
+    }
+
+    #[test]
+    fn test_write_region_id_rejects_non_write_requests() {
+        let flush_request = RegionRequest {
+            header: None,
+            body: Some(Body::Flush(FlushRequest {
+                region_id: region(1).as_u64(),
+            })),
+        };
+        assert_write_region_id_error(&flush_request);
+
+        let empty_request = RegionRequest {
+            header: None,
+            body: None,
+        };
+        assert_write_region_id_error(&empty_request);
+    }
+
+    #[test]
+    fn test_write_row_count_sums_all_insert_entries() {
+        assert_eq!(write_row_count(&insert_request_with_rows(&[2, 3])), 5);
+    }
+
+    #[test]
+    fn test_write_row_count_sums_all_delete_entries() {
+        assert_eq!(write_row_count(&delete_request_with_rows(&[4, 1])), 5);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_insert_without_rows() {
+        assert_eq!(write_row_count(&insert_request(&[region(1), region(2)])), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_delete_without_rows() {
+        assert_eq!(write_row_count(&delete_request(&[region(1), region(2)])), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_empty_rows() {
+        assert_eq!(write_row_count(&insert_request_with_rows(&[0])), 0);
+        assert_eq!(write_row_count(&delete_request_with_rows(&[0])), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_empty_batches() {
+        assert_eq!(write_row_count(&insert_request(&[])), 0);
+        assert_eq!(write_row_count(&delete_request(&[])), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_bulk_insert() {
+        assert_eq!(write_row_count(&bulk_request(region(1))), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_skips_entries_without_rows() {
+        let mut insert = insert_request_with_rows(&[2, 3]);
+        if let Some(Body::Inserts(inserts)) = &mut insert.body {
+            inserts.requests[1].rows = None;
+        }
+        assert_eq!(write_row_count(&insert), 2);
+
+        let mut delete = delete_request_with_rows(&[4, 1]);
+        if let Some(Body::Deletes(deletes)) = &mut delete.body {
+            deletes.requests[1].rows = None;
+        }
+        assert_eq!(write_row_count(&delete), 4);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_non_write_requests() {
+        let request = RegionRequest {
+            header: None,
+            body: Some(Body::Flush(FlushRequest {
+                region_id: region(1).as_u64(),
+            })),
+        };
+        assert_eq!(write_row_count(&request), 0);
+
+        let empty_request = RegionRequest {
+            header: None,
+            body: None,
+        };
+        assert_eq!(write_row_count(&empty_request), 0);
+    }
+}

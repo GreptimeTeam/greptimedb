@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod attribution;
 mod options;
 mod progress;
 #[cfg(test)]
@@ -22,10 +21,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
 use api::region::RegionResponse;
-use api::v1::region::{
-    BulkInsertRequest, DeleteRequests, InsertRequests, RegionRequest, bulk_insert_request,
-    region_request::Body,
-};
+use api::v1::region::{DeleteRequests, InsertRequests, RegionRequest, region_request::Body};
 use backon::{BackoffBuilder, ExponentialBuilder};
 use catalog::CatalogManagerRef;
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
@@ -37,7 +33,6 @@ use common_meta::instruction::CacheIdent;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::{Peer, PeerRef};
 use common_meta::rpc::router;
-use datatypes::arrow::ipc;
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::future;
 use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
@@ -50,11 +45,12 @@ use table::metadata::TableInfo;
 use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
-pub use self::attribution::WriteAttribution;
 pub use self::options::WriteRetryOptions;
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
 use crate::req_convert::TablePartitioner;
+pub use crate::write_request::WriteAttribution;
+use crate::write_request::{write_region_id, write_row_count};
 
 /// Best-effort markers a follow-up (a Flow dirty-window notification) needs for
 /// one write entry.
@@ -1007,34 +1003,6 @@ fn acknowledged(response: RegionResponse, attribution: &WriteAttribution) -> Wri
     }
 }
 
-pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
-    match &request.body {
-        Some(Body::Inserts(inserts)) => inserts
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
-        Some(Body::Deletes(deletes)) => deletes
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
-        // The record-batch header length is the payload's row count, so the payload is not
-        // decoded. Headers come from `record_batch_to_ipc`; storage cannot write a batch whose
-        // header does not parse, so the 0 fallback never meets a successful acknowledgement.
-        Some(Body::BulkInsert(BulkInsertRequest {
-            body: Some(bulk_insert_request::Body::ArrowIpc(data)),
-            ..
-        })) => ipc::root_as_message(&data.data_header)
-            .ok()
-            .and_then(|message| message.header_as_record_batch())
-            .map_or(0, |batch| batch.length() as usize),
-        _ => 0,
-    }
-}
-
 fn direct_attribution(
     request: &RegionRequest,
     progress: Option<Arc<WriteProgress>>,
@@ -1153,25 +1121,4 @@ fn split_request(request: RegionRequest) -> Vec<RegionRequest> {
             body: Some(body),
         })
         .collect()
-}
-
-fn write_region_id(request: &RegionRequest) -> Result<RegionId> {
-    let region_id = match &request.body {
-        Some(Body::Inserts(inserts)) => match inserts.requests.as_slice() {
-            [request] => Some(request.region_id),
-            _ => None,
-        },
-        Some(Body::Deletes(deletes)) => match deletes.requests.as_slice() {
-            [request] => Some(request.region_id),
-            _ => None,
-        },
-        Some(Body::BulkInsert(bulk)) => Some(bulk.region_id),
-        _ => None,
-    };
-    region_id.map(RegionId::from_u64).ok_or_else(|| {
-        UnexpectedSnafu {
-            err_msg: "Expected a single-region write request",
-        }
-        .build()
-    })
 }

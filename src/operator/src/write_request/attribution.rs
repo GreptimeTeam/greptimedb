@@ -26,20 +26,26 @@ pub struct WriteAttribution {
 }
 
 impl WriteAttribution {
+    /// Creates an attribution with one ownership span for `rows` rows and optional
+    /// [`WriteProgress`].
     pub fn new(rows: usize, progress: Option<Arc<WriteProgress>>) -> Self {
         Self {
             spans: vec![(rows, progress)],
         }
     }
 
+    /// Appends the ownership spans from `other` after the existing spans.
     pub fn extend(&mut self, other: Self) {
         self.spans.extend(other.spans);
     }
 
+    /// Returns the total number of rows across all ownership spans, including
+    /// untracked spans.
     pub fn row_count(&self) -> usize {
         self.spans.iter().map(|(rows, _)| rows).sum()
     }
 
+    /// Returns `true` if any ownership span has an associated [`WriteProgress`].
     pub fn is_tracked(&self) -> bool {
         self.spans.iter().any(|(_, progress)| progress.is_some())
     }
@@ -137,6 +143,51 @@ mod tests {
         assert!(owners.for_rows(5).is_err());
         assert!(
             owners
+                .filter(&RegionMask::new(BooleanArray::from(vec![true]), 1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_for_rows_preserves_single_owner() {
+        let owner = Arc::new(WriteProgress::default());
+        let attribution = WriteAttribution::new(5, Some(owner.clone()));
+
+        let rebuilt = attribution.for_rows(3).unwrap();
+
+        assert_eq!(rebuilt.row_count(), 3);
+        assert!(rebuilt.is_tracked());
+        assert_eq!(attribution.row_count(), 5);
+
+        rebuilt.record(3).unwrap();
+        assert_eq!(owner.written(), 3);
+    }
+
+    #[test]
+    fn test_untracked_record_accepts_any_row_count() {
+        let attribution = WriteAttribution::new(5, None);
+
+        assert!(attribution.record(0).is_ok());
+        assert!(attribution.record(3).is_ok());
+        assert!(attribution.record(5).is_ok());
+        assert!(attribution.record(usize::MAX).is_ok());
+    }
+
+    #[test]
+    fn test_filter_returns_empty_for_untracked_attribution() {
+        let attribution = WriteAttribution::new(3, None);
+
+        let filtered = attribution
+            .filter(&RegionMask::new(
+                BooleanArray::from(vec![true, false, true]),
+                2,
+            ))
+            .unwrap();
+
+        assert!(!filtered.is_tracked());
+        assert_eq!(filtered.row_count(), 0);
+        assert!(
+            attribution
                 .filter(&RegionMask::new(BooleanArray::from(vec![true]), 1))
                 .is_err()
         );
