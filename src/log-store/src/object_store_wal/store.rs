@@ -645,17 +645,19 @@ impl ObjectStoreLogStore {
     }
 
     /// Checks `entries` and sends them to the actor, which admits appends in
-    /// the order they are sent, and returns a ticket for the answer.
-    async fn send_append(&self, entries: Vec<Entry>) -> Result<AppendTicket<Error>> {
+    /// the order they are sent, and returns the receiver of the answer; a
+    /// batch without entries is not sent and has none.
+    async fn send_append(
+        &self,
+        entries: Vec<Entry>,
+    ) -> Result<Option<oneshot::Receiver<Result<AppendBatchResponse>>>> {
         ensure!(
             !self.stopped.load(Ordering::Acquire),
             ObjectStoreWalStoppedSnafu
         );
         self.check_terminal()?;
         if entries.is_empty() {
-            return Ok(Box::pin(std::future::ready(Ok(
-                AppendBatchResponse::default(),
-            ))));
+            return Ok(None);
         }
         for entry in &entries {
             let region_id = self.region_of(entry.provider())?;
@@ -682,9 +684,7 @@ impl ObjectStoreLogStore {
             .await
             .ok()
             .context(ObjectStoreWalStoppedSnafu)?;
-        Ok(Box::pin(async move {
-            receiver.await.ok().context(ObjectStoreWalStoppedSnafu)?
-        }))
+        Ok(Some(receiver))
     }
 
     /// Releases the region: its watermark moves up to the release in memory
@@ -1034,17 +1034,17 @@ impl LogStore for ObjectStoreLogStore {
     }
 
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse> {
-        self.send_append(entries).await?.await
+        append_outcome(self.send_append(entries).await?).await
     }
 
     /// In the `durable` mode the ticket succeeds once the object holding the
     /// entries is durable and indexed. In the `enqueued` mode the batch is
     /// appended first and the ticket is complete.
     async fn submit_batch(&self, entries: Vec<Entry>) -> Result<AppendTicket<Error>> {
-        let ticket = self.send_append(entries).await?;
+        let receiver = self.send_append(entries).await?;
         match self.ack_mode {
-            AckMode::Durable => Ok(ticket),
-            AckMode::Enqueued => Ok(Box::pin(std::future::ready(ticket.await))),
+            AckMode::Durable => Ok(Box::pin(append_outcome(receiver))),
+            AckMode::Enqueued => Ok(Box::pin(std::future::ready(append_outcome(receiver).await))),
         }
     }
 
@@ -1427,6 +1427,17 @@ impl LogStore for ObjectStoreLogStore {
     }
 }
 
+/// Waits for the answer `receiver` brings; a batch without a receiver had no
+/// entries.
+async fn append_outcome(
+    receiver: Option<oneshot::Receiver<Result<AppendBatchResponse>>>,
+) -> Result<AppendBatchResponse> {
+    match receiver {
+        Some(receiver) => receiver.await.ok().context(ObjectStoreWalStoppedSnafu)?,
+        None => Ok(AppendBatchResponse::default()),
+    }
+}
+
 /// Answers an append and keeps when it was requested, which times its
 /// acknowledgement.
 struct AppendResponse {
@@ -1443,11 +1454,12 @@ impl AppendResponse {
     }
 
     /// Acknowledges a `durable` append, whose entries are durable and
-    /// indexed, and times the acknowledgement.
+    /// indexed, and times the acknowledgement if the caller still waits.
     fn acknowledge(self, response: AppendBatchResponse) {
-        METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS
-            .observe(self.requested_at.elapsed().as_secs_f64());
-        let _ = self.sender.send(Ok(response));
+        let elapsed = self.requested_at.elapsed();
+        if self.sender.send(Ok(response)).is_ok() {
+            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.observe(elapsed.as_secs_f64());
+        }
     }
 }
 
@@ -8047,10 +8059,10 @@ mod tests {
 
         // The retry succeeds in object 3. The actor times its acknowledgement
         // when it answers, before the ticket is polled.
-        let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
         let third = submit(&store, region_id, "a3").await;
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(3, object_seq);
+        let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
         release.send(true).unwrap();
         timeout(WAIT, store.wait_durable(&provider(region_id), id(3, 1)))
             .await
@@ -8061,6 +8073,22 @@ mod tests {
         assert!(METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count() > acknowledged);
         let third = timeout(WAIT, third).await.unwrap().unwrap();
         assert_eq!(HashMap::from([(region_id, id(3, 1))]), third.last_entry_ids);
+
+        // An acknowledgement nobody waits for is not timed.
+        drop(submit(&store, region_id, "a4").await);
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        assert_eq!(4, object_seq);
+        let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
+        release.send(true).unwrap();
+        timeout(WAIT, store.wait_durable(&provider(region_id), id(4, 1)))
+            .await
+            .unwrap()
+            .unwrap();
+        inspect_actor(&store, |_| ()).await;
+        assert_eq!(
+            acknowledged,
+            METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count()
+        );
         store.stop().await.unwrap();
     }
 
@@ -9773,12 +9801,25 @@ mod tests {
             ..enqueued(manual())
         };
         let (store, io, mut parked, stalled, release) = stall_second_append(config).await;
+        // A submission queued behind the stalled append gets the refusal of
+        // the stop in a completed ticket.
+        let submitted = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let entries = vec![entry(&store, region(1), "a3")];
+                let ticket = store.submit_batch(entries).await.expect("submit");
+                ticket.now_or_never()
+            })
+        };
+        wait_until(|| store.append_tx.capacity() == APPEND_BUFFER - 1).await;
 
         let stop = {
             let store = store.clone();
             tokio::spawn(async move { store.stop().await })
         };
         assert_stopped(&timeout(WAIT, stalled).await.unwrap().unwrap().unwrap_err());
+        let ticket = timeout(WAIT, submitted).await.unwrap().unwrap();
+        assert_stopped(&ticket.expect("the ticket is complete").unwrap_err());
         release.send(true).unwrap();
         timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
         assert_eq!(vec![0, 1], object_seqs(io.as_ref()).await);

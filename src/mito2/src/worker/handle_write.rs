@@ -911,13 +911,14 @@ mod tests {
         }
     }
 
-    /// A log store whose entry building, appends, submits and tickets tests
-    /// can make fail.
+    /// A log store that fails to build entries for `failing_region` and fails the
+    /// whole batch when `fail_append` is true.
     #[derive(Debug, Default)]
     struct MockLogStore {
         failing_region: Option<RegionId>,
         fail_append: bool,
         refuse_submit: bool,
+        /// The next submission returns a ticket that waits on this receiver.
         pending_ticket:
             std::sync::Mutex<Option<oneshot::Receiver<LogStoreResult<AppendBatchResponse>>>>,
     }
