@@ -40,6 +40,7 @@ use common_meta::ddl::create_flow::{FlowType, effective_eval_schedule_from_flow_
 use common_meta::key::flow::flow_info::FlowInfoValue;
 use common_query::Output;
 use common_query::prelude::greptime_timestamp;
+use common_query::rendered_ident_for_name;
 use common_recordbatch::RecordBatches;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_time::Timestamp;
@@ -57,7 +58,7 @@ use regex::Regex;
 use session::context::{Channel, QueryContextRef};
 pub use show_create_table::create_table_stmt;
 use snafu::{OptionExt, ResultExt, ensure};
-use sql::ast::{Ident, visit_expressions_mut};
+use sql::ast::visit_expressions_mut;
 use sql::parser::ParserContext;
 use sql::statements::OptionMap;
 use sql::statements::create::{CreateDatabase, CreateFlow, CreateView, Partitions, SqlOrTql};
@@ -71,6 +72,7 @@ use store_api::metric_engine_consts::{is_metric_engine, is_metric_engine_interna
 use table::TableRef;
 use table::metadata::TableInfoRef;
 use table::requests::{FILE_TABLE_LOCATION_KEY, FILE_TABLE_PATTERN_KEY};
+use table::table::adapter::DfTableProviderAdapter;
 
 use crate::QueryEngineRef;
 use crate::error::{self, Result, UnsupportedVariableSnafu};
@@ -321,7 +323,13 @@ async fn query_from_information_schema_dataframe(
             ),
         })?;
 
-    let dataframe = query_engine.read_table(table)?;
+    let session = SessionContext::new_with_state(
+        query_engine
+            .engine_context(query_ctx.clone())?
+            .state()
+            .clone(),
+    );
+    let dataframe = session.read_table(Arc::new(DfTableProviderAdapter::new(table)))?;
 
     // Apply filters
     let dataframe = filters.into_iter().try_fold(dataframe, |df, expr| {
@@ -376,13 +384,7 @@ async fn query_from_information_schema_dataframe(
             // Cast the results into VIEW for `where` clause,
             // which is evaluated against the column names displayed by the SHOW statement.
             let view = dataframe.into_view();
-            let dataframe = SessionContext::new_with_state(
-                query_engine
-                    .engine_context(query_ctx.clone())?
-                    .state()
-                    .clone(),
-            )
-            .read_table(view)?;
+            let dataframe = session.read_table(view)?;
 
             let planner = query_engine.planner();
             let planner = planner
@@ -903,6 +905,13 @@ pub fn show_query_option(
             .get::<crate::options::NativePromqlExtension>()
             .is_some_and(|options| options.requested)
             .to_string(),
+        "query.experimental_slice_agg_cache" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::options::SliceAggCacheExtension>()
+            .is_some_and(|options| options.enabled)
+            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -1030,9 +1039,16 @@ pub async fn show_search_path(_query_ctx: QueryContextRef) -> Result<Output> {
     Ok(Output::new_with_record_batches(records))
 }
 
-pub fn show_create_database(database_name: &str, options: OptionMap) -> Result<Output> {
+pub fn show_create_database(
+    database_name: &str,
+    options: OptionMap,
+    query_ctx: &QueryContextRef,
+) -> Result<Output> {
     let stmt = CreateDatabase {
-        name: ObjectName::from(vec![Ident::new(database_name)]),
+        name: ObjectName::from(vec![rendered_ident_for_name(
+            query_ctx.quote_style(),
+            database_name,
+        )]),
         if_not_exists: true,
         options,
     };
@@ -1319,11 +1335,7 @@ pub async fn show_triggers_dataframe(
     .await
 }
 
-pub fn show_create_flow(
-    flow_name: ObjectName,
-    flow_val: FlowInfoValue,
-    query_ctx: QueryContextRef,
-) -> Result<Output> {
+pub fn show_create_flow(flow_val: FlowInfoValue, query_ctx: QueryContextRef) -> Result<Output> {
     let mut parser_ctx =
         ParserContext::new(query_ctx.sql_dialect(), flow_val.raw_sql()).context(error::SqlSnafu)?;
 
@@ -1343,11 +1355,16 @@ pub fn show_create_flow(
         Some(flow_val.comment().clone())
     };
 
+    let quote_style = query_ctx.quote_style();
+    let sink_table_name = flow_val.sink_table_name();
     let stmt = CreateFlow {
-        flow_name,
+        flow_name: ObjectName::from(vec![rendered_ident_for_name(
+            quote_style,
+            flow_val.flow_name(),
+        )]),
         sink_table_name: ObjectName::from(vec![
-            Ident::new(&flow_val.sink_table_name().schema_name),
-            Ident::new(&flow_val.sink_table_name().table_name),
+            rendered_ident_for_name(quote_style, sink_table_name.schema_name.as_str()),
+            rendered_ident_for_name(quote_style, sink_table_name.table_name.as_str()),
         ]),
         // notice we don't want `OR REPLACE` and `IF NOT EXISTS` in same sql since it's unclear what to do
         // so we set `or_replace` to false.
@@ -1681,8 +1698,10 @@ pub async fn show_processlist_dataframe(
 
 #[cfg(test)]
 mod test {
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
 
+    use common_meta::key::flow::flow_info::{FlowInfoValue, FlowStatus};
     use common_query::{Output, OutputData};
     use common_recordbatch::{RecordBatch, RecordBatches};
     use common_time::Timezone;
@@ -1693,9 +1712,14 @@ mod test {
     use datatypes::vectors::{StringVector, TimestampMillisecondVector, UInt32Vector, VectorRef};
     use session::context::QueryContextBuilder;
     use snafu::ResultExt;
-    use sql::ast::{Ident, ObjectName};
+    use sql::ast::{Ident, ObjectName, ObjectNamePart};
+    use sql::dialect::GreptimeDbDialect;
+    use sql::parser::{ParseOptions, ParserContext};
+    use sql::statements::OptionMap;
     use sql::statements::show::ShowVariables;
+    use sql::statements::statement::Statement;
     use table::TableRef;
+    use table::table_name::TableName;
     use table::test_util::MemTable;
 
     use super::{describe_column_type_name, show_query_option, show_variable};
@@ -1703,7 +1727,7 @@ mod test {
     use crate::error::Result;
     use crate::sql::{
         DESCRIBE_TABLE_OUTPUT_SCHEMA, NO_STR, SEMANTIC_TYPE_FIELD, SEMANTIC_TYPE_TIME_INDEX,
-        YES_STR, describe_table,
+        YES_STR, describe_table, show_create_database, show_create_flow,
     };
     use crate::{QueryEngine, QueryEngineFactory};
 
@@ -1807,6 +1831,124 @@ mod test {
         assert!(exec_show_variable("SYSTEM TIME ZONE", "Asia/Shanghai").is_err());
     }
 
+    #[test]
+    fn test_show_create_database_renders_database_name() {
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        let ddl = |name: &str| {
+            let output = show_create_database(name, OptionMap::default(), &query_ctx).unwrap();
+            exec_show_create_column(output, 1)
+        };
+
+        for (name, rendered) in [
+            ("mydb", "CREATE DATABASE IF NOT EXISTS mydb"),
+            ("Sales.EU", r#"CREATE DATABASE IF NOT EXISTS "Sales.EU""#),
+        ] {
+            let ddl = ddl(name);
+            assert_eq!(ddl, rendered, "name: {name}");
+
+            let Statement::CreateDatabase(create) = parse_statement(&ddl) else {
+                panic!("expected CREATE DATABASE for {name}");
+            };
+            assert_eq!(object_name_parts(&create.name), [name]);
+        }
+    }
+
+    #[test]
+    fn test_show_create_flow_renders_a_replayable_flow_name() {
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        let flow_val = flow_info_value("my_flow", "public", "out_num_cnt");
+        let output = show_create_flow(flow_val, query_ctx).unwrap();
+        let ddl = exec_show_create_column(output, 1);
+
+        assert!(
+            ddl.starts_with("CREATE FLOW IF NOT EXISTS my_flow"),
+            "got: {ddl}"
+        );
+        let Statement::CreateFlow(create) = parse_statement(&ddl) else {
+            panic!("expected CREATE FLOW, got: {ddl}");
+        };
+        assert_eq!(object_name_parts(&create.flow_name), ["my_flow"]);
+    }
+
+    #[test]
+    fn test_show_create_flow_renders_sink_table_name() {
+        let query_ctx = Arc::new(QueryContextBuilder::default().build());
+        let ddl = |table: &str| {
+            let flow_val = flow_info_value("my_flow", "public", table);
+            let output = show_create_flow(flow_val, query_ctx.clone()).unwrap();
+            exec_show_create_column(output, 1)
+        };
+
+        for (table, rendered_sink) in [
+            ("out_num_cnt", "SINK TO public.out_num_cnt"),
+            ("Roll.Up", r#"SINK TO public."Roll.Up""#),
+        ] {
+            let ddl = ddl(table);
+            assert!(ddl.contains(rendered_sink), "table: {table}, got: {ddl}");
+
+            let Statement::CreateFlow(create) = parse_statement(&ddl) else {
+                panic!("expected CREATE FLOW for {table}");
+            };
+            assert_eq!(object_name_parts(&create.flow_name), ["my_flow"]);
+            assert_eq!(
+                object_name_parts(&create.sink_table_name),
+                ["public", table]
+            );
+        }
+    }
+
+    fn exec_show_create_column(output: Output, column: usize) -> String {
+        let OutputData::RecordBatches(record) = output.data else {
+            unreachable!("SHOW CREATE answers record batches")
+        };
+        let record = record.take().first().cloned().unwrap();
+        record
+            .iter_column_as_string(column)
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn parse_statement(sql: &str) -> Statement {
+        ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+            .unwrap()
+            .remove(0)
+    }
+
+    fn object_name_parts(name: &ObjectName) -> Vec<String> {
+        name.0
+            .iter()
+            .map(|part| match part {
+                ObjectNamePart::Identifier(ident) => ident.value.clone(),
+                _ => panic!("expected identifier, got: {part}"),
+            })
+            .collect()
+    }
+
+    fn flow_info_value(flow_name: &str, sink_schema: &str, sink_table: &str) -> FlowInfoValue {
+        let created_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        FlowInfoValue {
+            source_table_ids: vec![],
+            all_source_table_names: vec![],
+            unresolved_source_table_names: vec![],
+            sink_table_name: TableName::new("greptime", sink_schema, sink_table),
+            flownode_ids: BTreeMap::new(),
+            catalog_name: "greptime".to_string(),
+            query_context: None,
+            flow_name: flow_name.to_string(),
+            raw_sql: "SELECT max(c1) FROM public.src".to_string(),
+            expire_after: None,
+            eval_interval_secs: None,
+            comment: String::new(),
+            options: HashMap::new(),
+            status: FlowStatus::Active,
+            created_time,
+            updated_time: created_time,
+            eval_schedule: None,
+            allow_sink_create: true,
+        }
+    }
+
     const NATIVE_PROMQL: &str = "query.experimental_native_promql";
 
     /// `SHOW query.experimental_native_promql` reports the requested value: the request, over the
@@ -1880,6 +2022,41 @@ mod test {
         );
     }
 
+    /// `SHOW query.experimental_slice_agg_cache` reports the session value over the engine
+    /// default.
+    #[test]
+    fn test_show_experimental_slice_agg_cache() {
+        const SLICE_AGG_CACHE: &str = "query.experimental_slice_agg_cache";
+        for default in [false, true] {
+            let engine = QueryEngineFactory::new(
+                catalog::memory::MemoryCatalogManager::with_default_setup(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                crate::options::QueryOptions {
+                    experimental_slice_agg_cache: default,
+                    ..Default::default()
+                },
+            )
+            .query_engine();
+            let query_ctx = Arc::new(QueryContextBuilder::default().build());
+            assert_eq!(
+                default.to_string(),
+                exec_show_option(engine.as_ref(), query_ctx.clone(), SLICE_AGG_CACHE)
+            );
+            query_ctx
+                .configuration_parameter()
+                .set_query_option(SLICE_AGG_CACHE, &(!default).to_string())
+                .unwrap();
+            assert_eq!(
+                (!default).to_string(),
+                exec_show_option(engine.as_ref(), query_ctx, SLICE_AGG_CACHE)
+            );
+        }
+    }
+
     /// A query engine that only states the native route option.
     fn native_promql_engine(experimental_native_promql: bool) -> crate::QueryEngineRef {
         QueryEngineFactory::new(
@@ -1902,15 +2079,21 @@ mod test {
         engine: &dyn QueryEngine,
         query_ctx: Arc<session::context::QueryContext>,
     ) -> String {
+        exec_show_option(engine, query_ctx, NATIVE_PROMQL)
+    }
+
+    /// Runs `SHOW <option>` for a supported query option and returns the value it reports.
+    fn exec_show_option(
+        engine: &dyn QueryEngine,
+        query_ctx: Arc<session::context::QueryContext>,
+        option: &str,
+    ) -> String {
         let stmt = ShowVariables {
-            variable: ObjectName::from(vec![
-                Ident::new("query"),
-                Ident::new("experimental_native_promql"),
-            ]),
+            variable: ObjectName::from(option.split('.').map(Ident::new).collect::<Vec<_>>()),
         };
         let output = show_query_option(stmt, query_ctx, engine)
             .unwrap()
-            .expect("the native route option is a supported query option");
+            .unwrap_or_else(|| panic!("{option} is a supported query option"));
         let OutputData::RecordBatches(record) = output.data else {
             unreachable!("SHOW answers record batches")
         };

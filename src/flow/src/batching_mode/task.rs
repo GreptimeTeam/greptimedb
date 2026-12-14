@@ -2174,10 +2174,10 @@ impl BatchingTask {
         let low_bound = self
             .config
             .expire_after
-            .map(|e| since_the_epoch.as_secs() - e as u64)
-            .unwrap_or(u64::MIN);
+            .map(|e| (since_the_epoch.as_secs() as i64).saturating_sub(e))
+            .unwrap_or(0);
 
-        let low_bound = Timestamp::new_second(low_bound as i64);
+        let low_bound = Timestamp::new_second(low_bound);
 
         let expire_time_window_bound = self
             .config
@@ -2314,7 +2314,7 @@ impl BatchingTask {
                 .unwrap_or(self.config.batch_opts.experimental_max_filter_num_per_query);
             let expr = state.gen_scoped_filter_exprs(
                 &col_name,
-                Some(expire_lower_bound),
+                self.config.expire_after.map(|_| expire_lower_bound),
                 window_size,
                 window_cnt,
                 self.config.flow_id,

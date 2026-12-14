@@ -195,6 +195,13 @@ impl Stream for FileToScanRegionStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(file_record_batch))) => {
                 let num_rows = file_record_batch.num_rows();
+                // A scan that reads no column, such as `count(1)`, still needs the row count.
+                if self.scan_schema.num_columns() == 0 {
+                    return Poll::Ready(Some(RecordBatch::new_with_count(
+                        self.scan_schema.clone(),
+                        num_rows,
+                    )));
+                }
                 let mut columns = Vec::with_capacity(self.scan_schema.num_columns());
 
                 for (idx, column_schema) in self.scan_schema.column_schemas().iter().enumerate() {

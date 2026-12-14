@@ -17,6 +17,69 @@
 
 use std::collections::HashMap;
 
+/// Table option controlling the event-time bucket of sketch indexes.
+pub const SKETCH_TIME_WINDOW: &str = "index.sketch.time_window";
+
+/// Event-time bucket shared by the sketch indexes of one physical table.
+#[cfg(feature = "enterprise")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SketchWindow(i64);
+
+#[cfg(feature = "enterprise")]
+impl SketchWindow {
+    pub const KEY: &'static str = SKETCH_TIME_WINDOW;
+
+    /// Reads the configured window from table options or the region time index metadata.
+    pub fn from_options(options: &HashMap<String, String>) -> Result<Self, String> {
+        options
+            .get(Self::KEY)
+            .map(|s| s.parse())
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Width in whole milliseconds, as used by the persisted sketch directory.
+    pub fn milliseconds(self) -> i64 {
+        self.0
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl std::fmt::Display for SketchWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}ms", self.0)
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl Default for SketchWindow {
+    fn default() -> Self {
+        Self(300_000)
+    }
+}
+
+#[cfg(feature = "enterprise")]
+impl std::str::FromStr for SketchWindow {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let duration =
+            humantime::parse_duration(value).map_err(|err| format!("{}: {err}", Self::KEY))?;
+        let millis = i64::try_from(duration.as_millis())
+            .ok()
+            .filter(|ms| *ms > 0);
+        if let Some(ms) = millis
+            && duration.subsec_nanos().is_multiple_of(1_000_000)
+        {
+            return Ok(Self(ms));
+        }
+        Err(format!(
+            "{} must be a positive duration representable in whole milliseconds",
+            Self::KEY
+        ))
+    }
+}
+
 /// Option key for all WAL options.
 pub use common_wal::options::WAL_OPTIONS_KEY;
 /// Option key for append mode.
@@ -175,6 +238,8 @@ pub fn is_mito_engine_option_key(key: &str) -> bool {
             AUTO_FLUSH_INTERVAL_KEY,
             COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
             "storage",
+            #[cfg(feature = "enterprise")]
+            SketchWindow::KEY,
             "index.inverted_index.ignore_column_ids",
             "index.inverted_index.segment_row_count",
             WAL_OPTIONS_KEY,
@@ -205,6 +270,8 @@ mod tests {
 
     #[test]
     fn test_is_mito_engine_option_key() {
+        #[cfg(feature = "enterprise")]
+        assert!(is_mito_engine_option_key(SketchWindow::KEY));
         assert!(is_mito_engine_option_key("ttl"));
         assert!(is_mito_engine_option_key("write_buffer_size"));
         assert!(is_mito_engine_option_key("auto_flush_interval"));

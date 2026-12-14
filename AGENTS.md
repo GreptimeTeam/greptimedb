@@ -161,6 +161,12 @@ install it as described in [`.agents/README.md`](.agents/README.md).
    onto each target branch and opens a backport PR automatically; on conflicts
    it aborts and files an issue for a manual backport.
 
+## Release notes
+
+Generate every release note, and every rewrite of a published one, with the
+`greptimedb-release-note` skill from the latest `main`, not a personal skill of
+the same purpose and not by hand.
+
 ## More
 
 - Agent skills and resources: [`.agents/`](.agents/) (see [`.agents/README.md`](.agents/README.md))

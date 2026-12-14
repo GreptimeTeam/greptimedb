@@ -35,6 +35,7 @@ use table::table_name::TableName;
 
 use crate::error::{self, Result};
 use crate::metrics::{METRIC_META_REGION_MIGRATION_DATANODES, METRIC_META_REGION_MIGRATION_FAIL};
+use crate::procedure::ensure_procedure_manager_ready;
 use crate::procedure::region_migration::utils::{
     self, RegionMigrationAnalysis, RegionMigrationTaskBatch, analyze_region_migration_task,
 };
@@ -441,6 +442,7 @@ impl RegionMigrationManager {
         &self,
         task: RegionMigrationTaskBatch,
     ) -> Result<SubmitRegionMigrationTaskResult> {
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         let procedure_context = ProcedureContext {
             actor: None,
             event_context: Some(PersistentEventContext::new(
@@ -757,6 +759,7 @@ impl RegionMigrationManager {
         procedure_context: ProcedureContext,
         mut task: RegionMigrationProcedureTask,
     ) -> Result<Option<ProcedureId>> {
+        ensure_procedure_manager_ready(&self.procedure_manager)?;
         if let Some(event_context) = procedure_context.event_context.as_ref() {
             task.trigger_reason =
                 RegionMigrationTriggerReason::from_trigger_reason(event_context.reason);
@@ -802,17 +805,21 @@ mod test {
 
     use common_meta::key::table_route::LogicalTableRouteValue;
     use common_meta::key::test_utils::new_test_table_info;
+    use common_meta::lock_key::RegionLock;
     use common_meta::rpc::router::Region;
     use common_meta::state_store::KvStateStore;
-    use common_procedure::ProcedureManager;
     use common_procedure::local::{LocalManager, ManagerConfig, PauseAware};
+    use common_procedure::store::ProcedureMessage;
+    use common_procedure::store::state_store::StateStore;
     use common_procedure::test_util::InMemoryPoisonStore;
+    use common_procedure::{LockKey, Procedure, ProcedureManager};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::procedure::region_migration::test_util::{
         TestRegionFollowerMigrationProcedureFactory, TestingEnv, new_persistent_context,
     };
+    use crate::procedure::test_util::{RecoveryGate, hold_lock};
 
     #[tokio::test]
     async fn test_build_mixed_role_batches() {
@@ -989,14 +996,12 @@ mod test {
                 Duration::from_secs(30),
                 RegionMigrationTriggerReason::Manual,
             );
-            let result = manager
-                .submit_procedure(ProcedureContext::default(), task.clone())
-                .await;
-            if installed {
-                assert_matches!(result, Err(error::Error::SubmitProcedure { .. }));
-            } else {
-                assert!(result.unwrap().is_none());
-            }
+            assert_matches!(
+                manager
+                    .submit_procedure(ProcedureContext::default(), task.clone())
+                    .await,
+                Err(error::Error::RetryLater { .. })
+            );
             assert!(!manager.tracker().contains(region_id));
             env.procedure_manager().start().await.unwrap();
             let id = manager
@@ -1106,12 +1111,10 @@ mod test {
         env.create_physical_table_metadata(new_test_table_info(1024), region_routes)
             .await;
 
-        // A stopped manager must reject submission and release all migration guards.
-        // Starting it then allows the same regions to be submitted successfully.
-        for started in [false, true] {
-            if started {
-                procedure_manager.start().await.unwrap();
-            }
+        // A manager stopped during submission must reject it and release all migration guards.
+        // Restarting it then allows the same regions to be submitted successfully.
+        procedure_manager.start().await.unwrap();
+        for stopped in [true, false] {
             let submission = async {
                 if batch {
                     let result = manager
@@ -1157,21 +1160,15 @@ mod test {
             for region_id in &region_ids {
                 assert!(manager.tracker.contains(*region_id));
             }
+            if stopped {
+                procedure_manager.stop().await.unwrap();
+            }
 
             gate.release.notify_one();
             let result = tokio::time::timeout(Duration::from_secs(5), &mut submission)
                 .await
                 .expect("Submission should return after registration");
-            if started {
-                let procedure_id = result.unwrap().unwrap();
-                assert!(
-                    procedure_manager
-                        .procedure_state(procedure_id)
-                        .await
-                        .unwrap()
-                        .is_some()
-                );
-            } else {
+            if stopped {
                 assert_matches!(
                     result.unwrap_err(),
                     error::Error::SubmitProcedure {
@@ -1182,8 +1179,121 @@ mod test {
                 for region_id in &region_ids {
                     assert!(!manager.tracker.contains(*region_id));
                 }
+                procedure_manager.start().await.unwrap();
+            } else {
+                let procedure_id = result.unwrap().unwrap();
+                assert!(
+                    procedure_manager
+                        .procedure_state(procedure_id)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
             }
         }
+        procedure_manager.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_submission_rejected_until_recovery() {
+        let env = TestingEnv::new();
+        let region_id = RegionId::new(1024, 1);
+        let recovered = RegionMigrationProcedure::new(
+            new_persistent_context(1, 2, region_id),
+            env.context_factory(),
+            vec![],
+        );
+        let message = ProcedureMessage {
+            type_name: RegionMigrationProcedure::TYPE_NAME.to_string(),
+            data: recovered.dump().unwrap(),
+            parent_id: None,
+            subprocedure_recovery: Default::default(),
+            step: 0,
+            error: None,
+            context: Default::default(),
+        };
+        let gate = Arc::new(RecoveryGate::new(env.kv_backend()));
+        gate.put(
+            &format!("procedure/{}/0000000000.step", ProcedureId::random()),
+            serde_json::to_vec(&message).unwrap(),
+        )
+        .await
+        .unwrap();
+        let procedure_manager: ProcedureManagerRef = Arc::new(LocalManager::new(
+            ManagerConfig::default(),
+            gate.clone(),
+            Arc::new(InMemoryPoisonStore::default()),
+            None,
+            None,
+        ));
+        let manager = RegionMigrationManager::new(procedure_manager.clone(), env.context_factory());
+        manager.try_start().unwrap();
+        let start = tokio::spawn({
+            let procedure_manager = procedure_manager.clone();
+            async move { procedure_manager.start().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        assert!(!procedure_manager.is_ready());
+
+        // Recovered procedures reclaim their regions in the tracker, so no new
+        // submission may take a region before recovery completes. `RetryLater` for
+        // an occupied region shows readiness is checked before the tracker, and for
+        // equal peers that it is checked before validation.
+        let task = RegionMigrationProcedureTask::new(
+            region_id,
+            Peer::empty(1),
+            Peer::empty(2),
+            Duration::from_secs(10),
+            RegionMigrationTriggerReason::Manual,
+        );
+        let mut invalid = task.clone();
+        invalid.to_peer = invalid.from_peer.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let occupied = manager.tracker.insert_running_procedure(&task).unwrap();
+            assert_matches!(
+                manager
+                    .submit_procedure(ProcedureContext::default(), task.clone())
+                    .await,
+                Err(error::Error::RetryLater { .. })
+            );
+            drop(occupied);
+            assert_matches!(
+                manager
+                    .submit_procedure(ProcedureContext::default(), invalid.clone())
+                    .await,
+                Err(error::Error::RetryLater { .. })
+            );
+            assert_matches!(
+                manager.submit_region_migration_task(invalid.into()).await,
+                Err(error::Error::RetryLater { .. })
+            );
+        })
+        .await
+        .expect("submissions during recovery should be rejected without waiting");
+        assert!(!manager.tracker.contains(region_id));
+
+        // Hold execution so the recovered procedure keeps the guard its loader reclaimed.
+        let release = hold_lock(
+            &procedure_manager,
+            LockKey::new([RegionLock::Write(region_id).into()]),
+        )
+        .await;
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(manager.tracker.contains(region_id));
+        assert_matches!(
+            manager
+                .submit_procedure(ProcedureContext::default(), task)
+                .await,
+            Err(error::Error::MigrationRunning { .. })
+        );
+        release.notify_one();
         procedure_manager.stop().await.unwrap();
     }
 
@@ -1295,6 +1405,7 @@ mod test {
     #[tokio::test]
     async fn test_insert_running_procedure() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1328,6 +1439,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_invalid_task() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1354,6 +1466,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_table_not_found() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1380,6 +1493,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_region_route_not_found() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1416,6 +1530,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_incorrect_from_peer() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1456,6 +1571,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_region_follower_on_to_peer() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1499,6 +1615,7 @@ mod test {
     async fn test_submit_procedure_has_migrated() {
         common_telemetry::init_default_ut_logging();
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1559,6 +1676,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_with_multiple_regions_invalid_task() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let task = RegionMigrationTaskBatch {
@@ -1580,6 +1698,7 @@ mod test {
     async fn test_submit_procedure_with_multiple_regions_no_region_to_migrate() {
         common_telemetry::init_default_ut_logging();
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1612,6 +1731,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_with_multiple_regions_leader_peer_changed() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);
@@ -1645,6 +1765,7 @@ mod test {
     #[tokio::test]
     async fn test_submit_procedure_with_multiple_regions_peer_conflict() {
         let env = TestingEnv::new();
+        env.procedure_manager().start().await.unwrap();
         let context_factory = env.context_factory();
         let manager = RegionMigrationManager::new(env.procedure_manager().clone(), context_factory);
         let region_id = RegionId::new(1024, 1);

@@ -31,7 +31,7 @@ use clap::Parser;
 use client::client_manager::NodeClients;
 use common_base::Plugins;
 use common_base::secrets::SecretString;
-use common_config::{Configurable, DEFAULT_DATA_HOME};
+use common_config::DEFAULT_DATA_HOME;
 use common_error::ext::BoxedError;
 use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
 use common_query::prelude::set_default_prefix;
@@ -57,6 +57,7 @@ use servers::tls::{TlsMode, TlsOption, merge_tls_option};
 use snafu::{OptionExt, ResultExt};
 use tracing_appender::non_blocking::WorkerGuard;
 
+use crate::config::load_server_options;
 use crate::error::{self, OtherSnafu, Result};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
@@ -245,11 +246,11 @@ pub struct StartCommand {
 
 impl StartCommand {
     fn load_options(&self, global_options: &GlobalOptions) -> Result<FrontendOptions> {
-        let mut opts = FrontendOptions::load_layered_options(
+        let mut opts = load_server_options(
             self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(error::LoadLayeredConfigSnafu)?;
+            &self.env_prefix,
+            global_options.strict,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
 
@@ -389,7 +390,7 @@ impl StartCommand {
 
         common_runtime::init_global_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
@@ -881,6 +882,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
+                strict: false,
             })
             .unwrap()
             .component;

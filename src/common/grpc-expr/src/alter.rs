@@ -29,7 +29,7 @@ use datatypes::json::{JsonSettings, JsonTypeHint};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, FulltextOptions, Schema, SkippingIndexOptions};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::region_request::{SetRegionOption, UnsetRegionOption};
+use store_api::region_request::{SetRegionOption, SketchIndexOptions, UnsetRegionOption};
 use table::metadata::{TableId, TableMeta};
 use table::requests::{
     AddColumnRequest, AlterKind, AlterTableRequest, AnnotationFamily, ModifyColumnTypeRequest,
@@ -145,6 +145,12 @@ fn set_index_option_from_proto(set_index: api::v1::SetIndex) -> Result<SetIndexO
             )
             .context(InvalidIndexOptionSnafu)?,
         },
+        options @ (api::v1::set_index::Options::Hll(_)
+        | api::v1::set_index::Options::Kll(_)
+        | api::v1::set_index::Options::Mg(_)) => SetIndexOption::try_from(api::v1::SetIndex {
+            options: Some(options),
+        })
+        .context(error::InvalidSketchIndexRequestSnafu)?,
         api::v1::set_index::Options::Inverted(i) => SetIndexOption::Inverted {
             column_name: i.column_name,
         },
@@ -169,6 +175,14 @@ fn unset_index_option_from_proto(unset_index: api::v1::UnsetIndex) -> Result<Uns
         api::v1::unset_index::Options::Fulltext(f) => UnsetIndexOption::Fulltext {
             column_name: f.column_name,
         },
+        options @ (api::v1::unset_index::Options::Hll(_)
+        | api::v1::unset_index::Options::Kll(_)
+        | api::v1::unset_index::Options::Mg(_)) => {
+            UnsetIndexOption::try_from(api::v1::UnsetIndex {
+                options: Some(options),
+            })
+            .context(error::InvalidSketchIndexRequestSnafu)?
+        }
         api::v1::unset_index::Options::Inverted(i) => UnsetIndexOption::Inverted {
             column_name: i.column_name,
         },
@@ -204,6 +218,8 @@ pub fn alter_expr_to_request(
                             column: &column_def.name,
                         },
                     )?;
+                    SketchIndexOptions::validate_added_column(&schema)
+                        .context(error::InvalidSketchIndexRequestSnafu)?;
                     Ok(AddColumnRequest {
                         column_schema: schema,
                         is_key: column_def.semantic_type == SemanticType::Tag as i32,

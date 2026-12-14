@@ -541,19 +541,21 @@ async fn execute_repartition_table(ctx: FuzzContext, input: FuzzInput) -> Result
     Ok(())
 }
 
+/// Probability that a repartition attempts a merge instead of a split when the table's partition
+/// definition has more than two expressions.
+const MERGE_PROBABILITY: f64 = 0.25;
+
 fn repartition_operation<R: Rng + 'static>(
     table_ctx: &TableContextRef,
     rng: &mut R,
 ) -> Result<RepartitionExpr> {
-    let split = rng.random_bool(0.5);
-    // If partition expression count is less than 2, we split it intorst.
-    if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || split {
+    if table_ctx.partition.as_ref().unwrap().exprs.len() <= 2 || !rng.random_bool(MERGE_PROBABILITY)
+    {
         let expr = SplitPartitionExprGeneratorBuilder::default()
             .table_ctx(table_ctx.clone())
             .build()
             .unwrap()
             .generate(rng)?;
-
         Ok(RepartitionExpr::Split(expr))
     } else {
         let expr = MergePartitionExprGeneratorBuilder::default()
@@ -561,7 +563,6 @@ fn repartition_operation<R: Rng + 'static>(
             .build()
             .unwrap()
             .generate(rng)?;
-
         Ok(RepartitionExpr::Merge(expr))
     }
 }
