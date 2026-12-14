@@ -435,15 +435,15 @@ impl GcScheduler {
         let now = Instant::now();
         for &region_id in region_ids {
             if force_full_listing.contains(&region_id) {
-                // A forced pass has not listed anything yet, so it must not advance the
-                // full-listing clock here; `update_full_listing_time` does that once the
-                // pass is processed. `last_gc_time` still moves so the cooldown applies.
                 gc_tracker
                     .entry(region_id)
-                    .and_modify(|info| info.last_gc_time = now)
+                    .and_modify(|info| {
+                        info.last_full_listing_time = Some(now);
+                        info.last_gc_time = now;
+                    })
                     .or_insert_with(|| RegionGcInfo {
                         last_gc_time: now,
-                        last_full_listing_time: None,
+                        last_full_listing_time: Some(now),
                     });
                 result.insert(region_id, true);
                 continue;
@@ -522,11 +522,7 @@ mod tests {
     use super::*;
     use crate::gc::mock::{TestEnv, new_empty_report_with};
 
-    async fn process_regions(
-        env: &TestEnv,
-        regions: &[RegionId],
-        force_full_listing: HashSet<RegionId>,
-    ) -> GcReport {
+    async fn process_regions(env: &TestEnv, regions: &[RegionId]) -> GcReport {
         env.scheduler
             .process_datanode_gc(
                 Peer::new(1, ""),
@@ -534,7 +530,7 @@ mod tests {
                     .iter()
                     .map(|&region| (region.table_id(), dropped_candidate(region)))
                     .collect(),
-                force_full_listing,
+                HashSet::new(),
                 HashMap::new(),
                 ProcedureContext::default(),
             )
@@ -564,7 +560,7 @@ mod tests {
             },
         );
 
-        let report = process_regions(&env, &[region], HashSet::new()).await;
+        let report = process_regions(&env, &[region]).await;
         assert!(!report.processed_regions.contains(&region));
         assert!(!report.need_retry_regions.contains(&region));
         let tracker = env.scheduler.region_gc_tracker.lock().await;
@@ -576,26 +572,28 @@ mod tests {
     /// full-listing timer; fast listings never touch it.
     #[tokio::test]
     async fn test_gc_full_listing_timer_only_advances_when_fully_listed() {
-        let env = TestEnv::new();
+        let mut env = TestEnv::new();
+        env.scheduler.config.full_file_listing_interval = Duration::from_secs(3600);
         let full = RegionId::new(1, 1);
         let retry = RegionId::new(1, 2);
         let fast = RegionId::new(1, 3);
-        let old = Instant::now();
+        // Past the interval, so both regions are listed fully without forcing.
+        let due = Instant::now() - Duration::from_secs(7200);
         let recent = Instant::now();
         {
             let mut tracker = env.scheduler.region_gc_tracker.lock().await;
             tracker.insert(
                 full,
                 RegionGcInfo {
-                    last_gc_time: old,
-                    last_full_listing_time: Some(old),
+                    last_gc_time: due,
+                    last_full_listing_time: Some(due),
                 },
             );
             tracker.insert(
                 retry,
                 RegionGcInfo {
-                    last_gc_time: old,
-                    last_full_listing_time: Some(old),
+                    last_gc_time: due,
+                    last_full_listing_time: Some(due),
                 },
             );
             // Full listed recently, so it is fast listed this round.
@@ -621,14 +619,25 @@ mod tests {
             reports.insert(fast, new_empty_report_with([fast]));
         }
 
-        let report =
-            process_regions(&env, &[full, retry, fast], HashSet::from([full, retry])).await;
+        let report = process_regions(&env, &[full, retry, fast]).await;
         assert_eq!(report.processed_regions, HashSet::from([full, retry, fast]));
         assert_eq!(report.need_retry_regions, HashSet::from([retry]));
+        // One fast batch and one full batch.
         assert_eq!(*env.ctx.gc_regions_calls.lock().unwrap(), 2);
-        let tracker = env.scheduler.region_gc_tracker.lock().await;
-        assert!(tracker[&full].last_full_listing_time.unwrap() > old);
-        assert_eq!(tracker[&retry].last_full_listing_time, Some(old));
-        assert_eq!(tracker[&fast].last_full_listing_time, Some(recent));
+        {
+            let tracker = env.scheduler.region_gc_tracker.lock().await;
+            assert!(tracker[&full].last_full_listing_time.unwrap() > due);
+            assert_eq!(tracker[&retry].last_full_listing_time, Some(due));
+            assert_eq!(tracker[&fast].last_full_listing_time, Some(recent));
+        }
+
+        // The next ordinary round repeats the full listing only where it did not complete.
+        let next_full_listing = env
+            .scheduler
+            .batch_should_use_full_listing(&[full, retry, fast], &HashSet::new())
+            .await;
+        assert!(!next_full_listing[&full]);
+        assert!(next_full_listing[&retry]);
+        assert!(!next_full_listing[&fast]);
     }
 }
