@@ -963,7 +963,12 @@ pub async fn test_region_migration_with_live_writes(
         .pop_first()
         .unwrap();
     let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
-    let to_peer_id = from_peer_id % 3 + 1;
+    let to_peer_id = *cluster
+        .datanode_instances
+        .keys()
+        .filter(|id| **id != from_peer_id)
+        .min()
+        .unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
