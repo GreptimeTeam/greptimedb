@@ -245,7 +245,14 @@ fn make_test_app_with_write_failure(
             BatchingProtocol::HttpSql,
         ])
         .with_sql_handler(instance.clone())
-        .with_prom_handler(instance, None, true, PromValidationMode::Unchecked, None)
+        .with_prom_handler(
+            instance,
+            None,
+            true,
+            false,
+            PromValidationMode::Unchecked,
+            None,
+        )
         .build();
     server.build(server.make_app()).unwrap()
 }
@@ -871,6 +878,7 @@ async fn test_prom_batching_depends_on_protocol_and_metric_engine() {
                     instance,
                     None,
                     with_metric_engine,
+                    false,
                     PromValidationMode::Unchecked,
                     None,
                 )

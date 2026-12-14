@@ -633,7 +633,10 @@ impl CompactionScheduler {
 
         if status.is_compacting() {
             match trigger {
-                CompactionTrigger::Automatic => status.mark_automatic_trigger(),
+                CompactionTrigger::Automatic => {
+                    status.mark_automatic_trigger();
+                    self.schedule_l0_refill(region_id, manifest_ctx, schema_metadata_manager);
+                }
                 CompactionTrigger::Manual if status.is_manual_compaction() => {
                     waiter.send(ManualCompactionAlreadyRunningSnafu { region_id }.fail());
                     info!(

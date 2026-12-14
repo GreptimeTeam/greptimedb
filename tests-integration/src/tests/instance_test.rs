@@ -49,10 +49,6 @@ use crate::tests::test_util::{
 };
 
 /// One point per minute from 20 to 65 minutes past the epoch, in milliseconds.
-///
-/// The window starts on a chunk bound because chunk bounds are canonical: a chunk
-/// is twenty steps, so its bounds are multiples of twenty minutes and a window
-/// that does not start on one holds no whole chunk.
 fn cache_ts_ms() -> Vec<i64> {
     (20..=65).map(|minute| minute * 60_000).collect()
 }
@@ -139,12 +135,11 @@ fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
     PromRangeQuery::new(query, "1200", "3900", "60", "60")
 }
 
-/// A repeated range is served from memory, except the part inside the tail: the
-/// 20..39 minute points are one whole chunk, 40..43 the partial chunk that is never
-/// keyed as a whole one, and 44..65 the tail.
+/// A repeated range is served from memory, except the part inside the tail: the 20..43
+/// minute points are one stored span, and 44..65 are the tail.
 ///
 /// A row written after the fill separates the two paths: the tail re-reads storage
-/// and reports it, the cached chunk keeps answering what it read.
+/// and reports it, the stored span keeps answering what it read until it reaches the ttl.
 #[tokio::test]
 async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     let instance =
@@ -165,17 +160,17 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     assert_eq!(
         1,
         cache.entry_count(),
-        "the request filled the one whole chunk before the tail"
+        "the request filled the one span before the tail"
     );
 
-    // The same range again: the whole chunk is served from memory, and the spans
-    // outside it (the 40..43 minute edge and the 44..65 minute tail) are executed.
+    // The same range again: the stored span is served from memory and the 44..65 minute
+    // tail is executed.
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
-    assert_eq!(1, cache.hit_count(), "the repeat hit the one chunk");
+    assert_eq!(1, cache.hit_count(), "the repeat hit the one span");
     assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
 
-    // Two rows move: one inside the cached chunk, one inside the tail.
+    // Two rows move: one inside the stored span, one inside the tail.
     write_cache_point(&frontend, "cache_hit", 30, 2.5).await;
     write_cache_point(&frontend, "cache_hit", 44, 2.5).await;
     assert!(
@@ -189,13 +184,9 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     assert_eq!(
         cache_answer(1.0, &[(44, 2.5)]),
         after_write,
-        "the tail re-read storage, the cached chunk answered what it read"
+        "the tail re-read storage, the stored span answered what it read"
     );
-    assert_eq!(
-        2,
-        cache.hit_count(),
-        "the second repeat hit the chunk again"
-    );
+    assert_eq!(2, cache.hit_count(), "the second repeat hit the span again");
     assert_eq!(1, cache.entry_count(), "the tail filled nothing");
 }
 
@@ -214,24 +205,24 @@ async fn test_rollup_cache_reset_and_nocache() {
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_reset)");
 
-    // Two whole chunks cover 20..59 minutes, and the 60th minute starts a third
-    // one the request does not fill, so 60..65 are read directly.
-    let chunks = 2;
+    // Every point is older than the wall-clock tail, so one span covers the whole range
+    // and the cold request fills it.
+    let spans = 1;
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
-    assert_eq!(chunks, cache.entry_count(), "and fills both chunks");
+    assert_eq!(spans, cache.entry_count(), "and fills the span it read");
 
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
-        "the repeat is served from both chunks"
+        "the repeat is served from the span"
     );
-    assert_eq!(chunks, cache.entry_count(), "a hit stores nothing new");
+    assert_eq!(spans, cache.entry_count(), "a hit stores nothing new");
 
-    // Move a row of the cached chunk, so a request that reads storage can be told
+    // Move a row of the stored span, so a request that reads storage can be told
     // apart from one that answers from memory.
     write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
 
@@ -244,11 +235,11 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the request after the reset reports what storage holds now"
     );
     assert_eq!(
-        chunks,
+        spans,
         cache.hit_count(),
         "that request served nothing from memory"
     );
-    assert_eq!(chunks, cache.entry_count(), "and filled the chunks again");
+    assert_eq!(spans, cache.entry_count(), "and filled the span again");
 
     write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
     let bypassed =
@@ -258,8 +249,8 @@ async fn test_rollup_cache_reset_and_nocache() {
         bypassed,
         "nocache=1 reads storage instead of the entry"
     );
-    assert_eq!(chunks, cache.hit_count(), "nocache=1 hit neither chunk");
-    assert_eq!(chunks, cache.entry_count(), "and left both chunks in place");
+    assert_eq!(spans, cache.hit_count(), "nocache=1 hit no span");
+    assert_eq!(spans, cache.entry_count(), "and left the span in place");
 
     let served = promql_range_points(&app, &query).await;
     assert_eq!(
@@ -268,9 +259,9 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the entry outlived the bypassing request"
     );
     assert_eq!(
-        2 * chunks,
+        2 * spans,
         cache.hit_count(),
-        "the request after it hit both chunks"
+        "the request after it hit the span again"
     );
 }
 
@@ -4320,6 +4311,7 @@ async fn test_histogram_ingestion_storage_lifecycle(#[case] metric_engine: bool)
                     frontend.clone(),
                     None,
                     false,
+                    false,
                     PromValidationMode::Strict,
                     None,
                 )
@@ -4482,13 +4474,14 @@ async fn test_exemplar_preserves_physical_table_routing(#[case] batching: bool) 
     use tower::ServiceExt;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
 
     let instance = GreptimeDbStandaloneBuilder::new("exemplar_physical_routing")
         .build()
         .await;
     let frontend = instance.fe_instance();
-    let server = build_test_prom_server(frontend.clone(), batching, None).build();
+    let server =
+        build_test_prom_server_with_exemplars(frontend.clone(), batching, true, None).build();
     let app = server.build(server.make_app()).unwrap();
     for version in [1, 2] {
         let request = WriteRequest {
@@ -4651,13 +4644,14 @@ async fn test_exemplar_unpinned_batches(#[case] kind: &str, #[values(false, true
     use tower::ServiceExt;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
 
     let instance = GreptimeDbStandaloneBuilder::new("exemplar_unpinned_batches")
         .build()
         .await;
     let frontend = instance.fe_instance();
-    let server = build_test_prom_server(frontend.clone(), batching, None).build();
+    let server =
+        build_test_prom_server_with_exemplars(frontend.clone(), batching, true, None).build();
     let app = server.build(server.make_app()).unwrap();
     let mut request = v2::Request {
         symbols: vec![String::new()],
@@ -4891,17 +4885,13 @@ async fn test_exemplar_source_identity_policy() {
         "CREATE TABLE ordinary_source (ts TIMESTAMP TIME INDEX, val DOUBLE)",
     )
     .await;
+    // Exemplars of an unresolvable source are dropped instead of failing the write.
     for name in ["missing_source", "ordinary_source"] {
-        let error = frontend
+        let output = frontend
             .write_exemplars_prepared(request(name), QueryContext::arc())
             .await
-            .unwrap_err();
-        assert!(
-            error
-                .output_msg()
-                .contains("existing logical metric-engine table"),
-            "{error:?}"
-        );
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(0)));
     }
     assert!(
         frontend
@@ -5472,12 +5462,11 @@ async fn test_exemplar_source_tag_reconciliation() {
     let mut ctx = QueryContext::arc().fork();
     ctx.set_extension(AUTO_CREATE_TABLE_KEY, "false");
     let blocked = ExemplarBatch::try_new(vec![exemplar("first", "blocked", "present")]).unwrap();
-    assert!(
-        frontend
-            .write_exemplars_prepared(blocked, Arc::new(ctx))
-            .await
-            .is_err()
-    );
+    let output = frontend
+        .write_exemplars_prepared(blocked, Arc::new(ctx))
+        .await
+        .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(0)));
     assert!(ExemplarBatch::try_new(vec![exemplar("first", "__table_id", "present")]).is_err());
     let after = get_table(frontend, "first").await.table_info();
     assert_eq!(source, after);
@@ -5596,7 +5585,7 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
 
     use crate::cluster::GreptimeDbClusterBuilder;
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
     use crate::tests::test_util::{MockInstanceBuilder, RebuildableMockInstance, TestContext};
 
     let name = format!("exemplar_lifecycle_{distributed}_{batching}_{precreated}");
@@ -5615,11 +5604,14 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
             GreptimeDbClusterBuilder::new(&name)
                 .await
                 .with_datanodes(3)
+                .with_otlp_store_exemplars(true)
                 .with_table_batcher(table_batcher),
         )
     } else {
         MockInstanceBuilder::Standalone(
-            GreptimeDbStandaloneBuilder::new(&name).with_table_batcher(table_batcher),
+            GreptimeDbStandaloneBuilder::new(&name)
+                .with_otlp_store_exemplars(true)
+                .with_table_batcher(table_batcher),
         )
     };
     let mut context = TestContext::new(builder).await;
@@ -5642,13 +5634,14 @@ async fn exemplar_protocol_storage_lifecycle(distributed: bool, batching: bool, 
     }
     let router = |frontend: Arc<Instance>| {
         let builder = if batching {
-            build_test_prom_server(frontend.clone(), true, None)
+            build_test_prom_server_with_exemplars(frontend.clone(), true, true, None)
         } else {
             HttpServerBuilder::new(HttpOptions::default())
                 .with_prometheus_handler(frontend.clone())
                 .with_prom_handler(
                     frontend.clone(),
                     None,
+                    true,
                     true,
                     PromValidationMode::Strict,
                     None,
@@ -6262,12 +6255,11 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
         .await;
     let frontend = disabled.fe_instance();
     create_exemplar_source(frontend, "public", "concurrent").await;
-    assert!(
-        frontend
-            .write_exemplars_prepared(request("tag".into(), 0), QueryContext::arc())
-            .await
-            .is_err()
-    );
+    let output = frontend
+        .write_exemplars_prepared(request("tag".into(), 0), QueryContext::arc())
+        .await
+        .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(0)));
     assert!(
         frontend
             .catalog_manager()
@@ -6293,15 +6285,11 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
             )
             .await;
         }
-        let error = frontend
+        let output = frontend
             .write_exemplars_prepared(request("host".into(), 0), QueryContext::arc())
             .await
-            .unwrap_err();
-        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
-        assert!(
-            error.output_msg().contains("is missing tag host"),
-            "{error}"
-        );
+            .unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(0)));
     }
 }
 
@@ -6499,7 +6487,7 @@ async fn test_exemplar_typed_interceptor_hook() {
     use tower::ServiceExt;
 
     use crate::standalone::GreptimeDbStandaloneBuilder;
-    use crate::test_util::build_test_prom_server;
+    use crate::test_util::build_test_prom_server_with_exemplars;
 
     struct TypedInterceptor {
         pre_write_exemplar_calls: AtomicUsize,
@@ -6543,7 +6531,7 @@ async fn test_exemplar_typed_interceptor_hook() {
         .build()
         .await;
     let frontend = instance.fe_instance();
-    let server = build_test_prom_server(frontend.clone(), false, None).build();
+    let server = build_test_prom_server_with_exemplars(frontend.clone(), false, true, None).build();
     let app = server.build(server.make_app()).unwrap();
 
     let send = |deny_value: &str| {

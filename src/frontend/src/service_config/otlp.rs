@@ -36,6 +36,8 @@ pub struct OtlpOptions {
     /// services reach the semantic graph. Off by default: it creates and
     /// writes a table the user did not send.
     pub experimental_enable_resource_info: bool,
+    /// Whether to persist exemplars attached to OTLP metric data points.
+    pub store_exemplars: bool,
 }
 
 impl Default for OtlpOptions {
@@ -45,6 +47,7 @@ impl Default for OtlpOptions {
             trace_ingest_chunk_size: DEFAULT_TRACE_INGEST_CHUNK_SIZE,
             trace_aux_cache_size: default_trace_aux_cache_size(get_total_memory_readable()),
             experimental_enable_resource_info: false,
+            store_exemplars: false,
         }
     }
 }
@@ -84,14 +87,22 @@ mod tests {
             default_trace_aux_cache_size(get_total_memory_readable())
         );
         assert!(!default.experimental_enable_resource_info);
+        assert!(!default.store_exemplars);
 
         let options: OtlpOptions = toml::from_str("enable = false").unwrap();
         assert!(!options.enable);
+        assert!(!options.store_exemplars);
         assert_eq!(options.trace_aux_cache_size, default.trace_aux_cache_size);
         assert_eq!(
             options.trace_ingest_chunk_size,
             DEFAULT_TRACE_INGEST_CHUNK_SIZE
         );
+
+        let options: OtlpOptions = toml::from_str("store_exemplars = true").unwrap();
+        assert!(options.enable);
+        assert!(options.store_exemplars);
+        let serialized = toml::to_string(&options).unwrap();
+        assert_eq!(toml::from_str::<OtlpOptions>(&serialized).unwrap(), options);
 
         let options: OtlpOptions = toml::from_str("trace_ingest_chunk_size = 0").unwrap();
         assert!(options.enable);

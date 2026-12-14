@@ -37,6 +37,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Column '{column}' type mismatch: expected {expected}, got {actual}"))]
+    SchemaTypeMismatch {
+        column: String,
+        expected: String,
+        actual: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Data types error"))]
     DataTypes {
         #[snafu(implicit)]
@@ -196,6 +205,8 @@ impl ErrorExt for Error {
             Error::NewDfRecordBatch { .. }
             | Error::EmptyStream { .. }
             | Error::SchemaNotMatch { .. } => StatusCode::InvalidArguments,
+
+            Error::SchemaTypeMismatch { .. } => StatusCode::SchemaTypeMismatch,
 
             Error::DataTypes { .. }
             | Error::CreateRecordBatches { .. }

@@ -57,7 +57,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
     MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
-    TimeRangeFingerprint,
+    TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
     ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
@@ -74,7 +74,7 @@ use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
+    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -275,6 +275,9 @@ pub(crate) struct ScanRegion {
     exact_selection: Option<(Vec<FileHandle>, Option<SequenceRange>)>,
     /// Counters that should receive query-load metrics.
     query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Whether scanned batches keep the time index and internal columns even if the
+    /// query doesn't need them.
+    keep_fixed_columns: bool,
     #[cfg(feature = "enterprise")]
     extension_range_provider: Option<BoxedExtensionRangeProvider>,
 }
@@ -302,6 +305,7 @@ impl ScanRegion {
             filter_deleted: true,
             exact_selection: None,
             query_stat_counters: None,
+            keep_fixed_columns: false,
             #[cfg(feature = "enterprise")]
             extension_range_provider: None,
         }
@@ -366,6 +370,12 @@ impl ScanRegion {
         self.filter_deleted = filter_deleted;
     }
 
+    /// Keeps the time index and internal columns in scanned batches, for callers that
+    /// read raw batches.
+    pub(crate) fn keep_fixed_columns(&mut self) {
+        self.keep_fixed_columns = true;
+    }
+
     pub(crate) fn with_exact_selection(
         mut self,
         exact_selection: (Vec<FileHandle>, Option<SequenceRange>),
@@ -426,7 +436,17 @@ impl ScanRegion {
     /// Unordered scan.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn unordered_scan(self) -> Result<UnorderedScan> {
-        let input = self.scan_input().await?;
+        let keep_fixed_columns = self.keep_fixed_columns;
+        let mut input = self.scan_input().await?;
+        // The projection mapper only reads the projected columns; nothing else in an
+        // unordered scan reads the fixed columns under these conditions.
+        input.skip_fixed_columns = !keep_fixed_columns
+            && input.series_row_selector.is_none()
+            && input.sequence_range.is_none()
+            && !input
+                .read_cols
+                .column_ids_iter()
+                .any(|id| id == input.region_metadata().time_index_column().column_id);
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
         READ_SST_COUNT.observe(input.num_files() as f64);
@@ -657,13 +677,17 @@ impl ScanRegion {
         };
         let mut input = input.build();
         input.row_preserving_request = request_preserves_rows(&self.request);
+        if input.allows_exact_row_count() && input.files.is_empty() && input.memtables.is_empty() {
+            input.metadata_aggr_stats = Some(MetadataAggrStats::exact_rows(0));
+        }
         if self.experimental_metadata_aggr
             && let Some(hint) = self.request.metadata_aggr_hint.as_ref()
             && !hint.is_empty()
             && !(hint.required_columns.is_empty()
-                && input.append_mode
-                && input.predicate_group().predicate_without_region().is_none()
-                && input.source_row_counts_are_exact())
+                && (input.metadata_aggr_stats.is_some()
+                    || (input.append_mode
+                        && input.predicate_group().predicate_without_region().is_none()
+                        && input.source_row_counts_are_exact())))
         {
             // Reuse the scan's manifest time pruning, even for manifests from
             // older offline tools.
@@ -1041,6 +1065,9 @@ pub struct ScanInput {
     pub(crate) sequence_range: Option<SequenceRange>,
     /// Whether this scan is for compaction.
     pub(crate) compaction: bool,
+    /// Whether SST batches may leave out the time index and internal columns. See
+    /// [ParquetReaderBuilder::skip_fixed_columns](crate::sst::parquet::reader::ParquetReaderBuilder::skip_fixed_columns).
+    pub(crate) skip_fixed_columns: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
     /// Values below 2 decode inputs on the merging task.
     pub(crate) compaction_read_parallelism: usize,
@@ -1117,6 +1144,7 @@ impl ScanInput {
             snapshot_sequence: self.snapshot_sequence,
             sequence_range: self.sequence_range,
             compaction: self.compaction,
+            skip_fixed_columns: self.skip_fixed_columns,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
@@ -1166,6 +1194,7 @@ impl ScanInput {
                 snapshot_sequence: None,
                 sequence_range: None,
                 compaction: false,
+                skip_fixed_columns: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
@@ -1723,12 +1752,6 @@ impl ScanInput {
     ) -> Result<FileRangeBuilder> {
         let may_build_selective_row_selection = predicate.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
-        let decode_pk_values = !self.compaction
-            && self
-                .mapper
-                .read_columns()
-                .column_ids_iter()
-                .any(|column_id| self.mapper.metadata().primary_key.contains(&column_id));
         let reader = self
             .access_layer
             .read_sst(file.clone())
@@ -1751,7 +1774,9 @@ impl ScanInput {
             .compaction(self.compaction)
             .pre_filter_mode(pre_filter_mode)
             .postpone_time_index_filter(postpone_time_index_filter)
-            .decode_primary_key_values(decode_pk_values)
+            .skip_fixed_columns(
+                (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
+            )
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -1783,6 +1808,12 @@ impl ScanInput {
                 file_range_ctx.read_format(),
                 self.compaction,
             )?;
+            ensure!(
+                compat.is_none() || file_range_ctx.read_format().has_fixed_columns(),
+                UnexpectedSnafu {
+                    reason: "schema compatibility needs the fixed columns the reader skipped",
+                }
+            );
             file_range_ctx.set_compat_batch(compat);
         }
         Ok(FileRangeBuilder::new(Arc::new(file_range_ctx), selection))
@@ -1933,6 +1964,10 @@ impl ScanInput {
                     // Historical SSTs can be shared and still need partition filtering.
                     && (self.region_partition_expr.is_none()
                         || self.should_skip_region_partition(file))
+            })
+            && self.memtables.iter().all(|memtable| {
+                memtable.has_fixed_rows()
+                    && (self.region_partition_expr.is_none() || memtable.matches_region_partition())
             })
     }
 
@@ -2282,23 +2317,29 @@ pub struct StreamContext {
 }
 
 impl StreamContext {
-    /// See [RegionScanner::time_range_fingerprint].
+    /// See [RegionScanner::time_range_fingerprints].
     ///
     /// A memtable read yields no rows outside the time range of the scan range that holds
     /// it, even rows written while the scan runs: bulk memtables read the parts captured
     /// when the scan was built, and other memtables are cut to that time range. The time
     /// range can be wider than the memtable, as a sequential scan merges overlapping
     /// memtable and file ranges. So every range with a memtable source makes its whole
-    /// time range unfingerprintable, and no other range gets rows from memtables.
-    pub(crate) fn time_range_fingerprint(
+    /// time range unfingerprintable, and no other range gets rows from memtables. A time
+    /// range that no such range and no file overlaps has no rows.
+    ///
+    /// Each file and memtable range is matched to the time ranges it overlaps by binary
+    /// search, so the cost grows with the sources and their overlaps, not with the number
+    /// of time ranges times the number of sources.
+    pub(crate) fn time_range_fingerprints(
         &self,
-        start: Timestamp,
-        end: Timestamp,
-    ) -> Option<TimeRangeFingerprint> {
+        ranges: &[(Timestamp, Timestamp)],
+    ) -> Vec<TimeRangeRows> {
+        debug_assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0));
+        let unknown = || vec![TimeRangeRows::Unknown; ranges.len()];
         let input = &self.input;
         #[cfg(feature = "enterprise")]
         if !input.extension_ranges.is_empty() {
-            return None;
+            return unknown();
         }
         // A snapshot bound hides rows of files that keep their source sequences, and two
         // scans of the same files can bind different bounds. A series row selector picks
@@ -2310,62 +2351,83 @@ impl StreamContext {
             || !input.filter_deleted
             || input.series_row_selector.is_some()
         {
-            return None;
+            return unknown();
         }
-        let overlaps = |(min, max): (Timestamp, Timestamp)| min < end && max >= start;
-        let reads_memtable = |range: &RangeMeta| {
-            range
+        // The time ranges overlapping the inclusive `[min, max]`.
+        let overlapping = |(min, max): (Timestamp, Timestamp)| {
+            ranges.partition_point(|(_, end)| *end <= min)
+                ..ranges.partition_point(|(start, _)| *start <= max)
+        };
+
+        let mut reads_memtable = vec![false; ranges.len()];
+        for range in &self.ranges {
+            if range
                 .row_group_indices
                 .iter()
                 .any(|index| self.is_mem_range_index(*index))
-        };
-        if self
-            .ranges
-            .iter()
-            .any(|range| reads_memtable(range) && overlaps(range.time_range))
-        {
-            return None;
+            {
+                for i in overlapping(range.time_range) {
+                    reads_memtable[i] = true;
+                }
+            }
+        }
+        let mut files = vec![Vec::new(); ranges.len()];
+        for file in &input.files {
+            let meta = file.meta_ref();
+            let key = (
+                file.file_id().file_id(),
+                file.region_id().as_u64(),
+                meta.index_version,
+                meta.sequence.map_or(0, |s| s.get()),
+                meta.preserve_row_sequence,
+            );
+            for i in overlapping(file.time_range()) {
+                if !reads_memtable[i] {
+                    files[i].push(key);
+                }
+            }
         }
 
         let metadata = input.region_metadata();
-        let mut files: Vec<_> = input
-            .files
-            .iter()
-            .filter(|file| overlaps(file.time_range()))
-            .map(|file| {
-                let meta = file.meta_ref();
-                (
-                    file.file_id().file_id(),
-                    file.region_id().as_u64(),
-                    meta.index_version,
-                    meta.sequence.map_or(0, |s| s.get()),
-                    meta.preserve_row_sequence,
-                )
-            })
-            .collect();
-        files.sort_unstable();
-
-        let mut bytes = Vec::with_capacity(32 + files.len() * 41);
-        bytes.extend_from_slice(&metadata.region_id.as_u64().to_le_bytes());
-        bytes.extend_from_slice(&metadata.schema_version.to_le_bytes());
-        bytes.extend_from_slice(&metadata.partition_expr_version.to_le_bytes());
+        let mut header = Vec::with_capacity(32);
+        header.extend_from_slice(&metadata.region_id.as_u64().to_le_bytes());
+        header.extend_from_slice(&metadata.schema_version.to_le_bytes());
+        header.extend_from_slice(&metadata.partition_expr_version.to_le_bytes());
         // The version decides most comparisons; the expression itself makes equality exact.
         let partition_expr = metadata.partition_expr.as_deref().unwrap_or_default();
-        bytes.extend_from_slice(&(partition_expr.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(partition_expr.as_bytes());
-        bytes.push(input.append_mode as u8);
-        bytes.push(match input.merge_mode {
+        header.extend_from_slice(&(partition_expr.len() as u64).to_le_bytes());
+        header.extend_from_slice(partition_expr.as_bytes());
+        header.push(input.append_mode as u8);
+        header.push(match input.merge_mode {
             MergeMode::LastRow => 0,
             MergeMode::LastNonNull => 1,
         });
-        for (file_id, source_region, index_version, sequence, preserve_row_sequence) in files {
-            bytes.extend_from_slice(file_id.as_bytes());
-            bytes.extend_from_slice(&source_region.to_le_bytes());
-            bytes.extend_from_slice(&index_version.to_le_bytes());
-            bytes.extend_from_slice(&sequence.to_le_bytes());
-            bytes.push(preserve_row_sequence as u8);
-        }
-        Some(TimeRangeFingerprint::new(bytes))
+
+        reads_memtable
+            .into_iter()
+            .zip(files)
+            .map(|(reads_memtable, mut files)| {
+                if reads_memtable {
+                    return TimeRangeRows::Unknown;
+                }
+                if files.is_empty() {
+                    return TimeRangeRows::Empty;
+                }
+                files.sort_unstable();
+                let mut bytes = Vec::with_capacity(header.len() + files.len() * 41);
+                bytes.extend_from_slice(&header);
+                for (file_id, source_region, index_version, sequence, preserve_row_sequence) in
+                    files
+                {
+                    bytes.extend_from_slice(file_id.as_bytes());
+                    bytes.extend_from_slice(&source_region.to_le_bytes());
+                    bytes.extend_from_slice(&index_version.to_le_bytes());
+                    bytes.extend_from_slice(&sequence.to_le_bytes());
+                    bytes.push(preserve_row_sequence as u8);
+                }
+                TimeRangeRows::Fingerprint(TimeRangeFingerprint::new(bytes))
+            })
+            .collect()
     }
 
     /// Creates a new [StreamContext] for [SeqScan].

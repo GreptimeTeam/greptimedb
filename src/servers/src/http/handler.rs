@@ -34,7 +34,7 @@ use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, RecordBatches, u
 use common_telemetry::tracing;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{FutureExt, StreamExt};
-use query::parser::{DEFAULT_LOOKBACK_STRING, PromQuery};
+use query::parser::{PromQuery, lookback_or_default};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use session::context::{Channel, QueryContext, QueryContextRef};
@@ -907,9 +907,7 @@ impl From<PromqlQuery> for PromQuery {
             start: query.start,
             end: query.end,
             step: query.step,
-            lookback: query
-                .lookback
-                .unwrap_or_else(|| DEFAULT_LOOKBACK_STRING.to_string()),
+            lookback: lookback_or_default(query.lookback),
             // TODO(dennis): support alias from http params or parse from query.query
             alias: None,
         }

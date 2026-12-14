@@ -112,6 +112,12 @@ pub enum Error {
         error: MetadataError,
     },
 
+    #[snafu(display("Invalid sketch index request: {error}"))]
+    InvalidSketchIndexRequest {
+        #[snafu(source)]
+        error: MetadataError,
+    },
+
     #[snafu(display("Invalid unset table option request"))]
     InvalidUnsetTableOptionRequest {
         #[snafu(source)]
@@ -202,6 +208,7 @@ impl ErrorExt for Error {
                 StatusCode::InvalidArguments
             }
             Error::InvalidSetTableOptionRequest { .. }
+            | Error::InvalidSketchIndexRequest { .. }
             | Error::InvalidUnsetTableOptionRequest { .. }
             | Error::InvalidTableOptionRequest { .. }
             | Error::InvalidSetFulltextOptionRequest { .. }
