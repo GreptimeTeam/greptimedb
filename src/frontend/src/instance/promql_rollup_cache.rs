@@ -388,8 +388,8 @@ pub(crate) enum RangeOutcome {
 /// span answers from the request's first cacheable point, and the read covers everything
 /// from the first point it does not to the end of the request, tail included. A request the
 /// resident span does not reach at its first point has no cover at all, so its one read is
-/// the whole region — and that read is what the next request of the same shape is served
-/// from.
+/// the whole region. That read is what the next request of the same shape is served from,
+/// unless it ends before a gap to the resident span: the entry keeps the newer side.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -1270,6 +1270,40 @@ mod tests {
         let rows = merged(run(&ForbiddenExecutor, &cache, &wider).await.unwrap());
         assert_eq!(points_in(span(HEAD_MS, 60)), points(&rows));
         assert_eq!(2, cache.hit_count(), "both fills of the entry were served");
+    }
+
+    #[tokio::test]
+    async fn a_request_before_a_gap_does_not_evict_the_live_span() {
+        let cache = cache();
+        let executor = RecordingExecutor::default();
+        let at_step = |index: i64| HEAD_MS + index * STEP_MS;
+        // One viewer slides a live window while another views an older window the live span
+        // does not reach, on the same dashboard panel.
+        let live = |slide: i64| stmt_from("cpu", at_step(100 + slide), 60, STEP_MS);
+        let older = stmt_from("cpu", HEAD_MS, 20, STEP_MS);
+
+        merged(run(&executor, &cache, &live(0)).await.unwrap());
+        for slide in 1..=2 {
+            let rows = merged(run(&executor, &cache, &older).await.unwrap());
+            assert_eq!((0..20).map(at_step).collect::<Vec<_>>(), points(&rows));
+            let rows = merged(run(&executor, &cache, &live(slide)).await.unwrap());
+            assert_eq!(
+                (100 + slide..160 + slide).map(at_step).collect::<Vec<_>>(),
+                points(&rows)
+            );
+        }
+
+        assert_eq!(
+            vec![
+                (at_step(100), at_step(159)),
+                (HEAD_MS, at_step(19)),
+                (at_step(160), at_step(160)),
+                (HEAD_MS, at_step(19)),
+                (at_step(161), at_step(161)),
+            ],
+            executor.windows(),
+            "every live slide reads only its new point; the older window is read whole each time"
+        );
     }
 
     #[tokio::test]
