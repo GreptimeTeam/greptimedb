@@ -1918,7 +1918,7 @@ fn subquery_window(
         grid: child_grid,
     }) = subquery_child_grid(context.stmt, &context.grid, subquery)?
     else {
-        return empty_subquery_window(context, name, function, subquery);
+        return empty_subquery_window(context, function, subquery);
     };
     let inner = compile_expr(
         &Context {
@@ -1959,40 +1959,35 @@ fn subquery_window(
 
 /// Binds `function` over a `subquery` whose grid names no evaluation point.
 ///
-/// No sample can fall in any of its windows, so the fold answers nothing: the body is compiled on
-/// the enclosing grid for its fields only, every selector under it binds a read of nothing, and the
-/// window over that empty input is the call's answer on the enclosing grid. An expression that
-/// publishes samples without reading any has no grid to publish them on, so it keeps its refusal
-/// rather than answering a sample the subquery cannot have.
+/// The subquery names no evaluation instant, so it selects no sample: every window of the fold is
+/// empty and the fold answers nothing, whatever its body computes. The body is compiled on its own
+/// fields for that reason - a selector under it binds a read of nothing, and a node that would
+/// publish samples without reading any publishes only at [`unreadable_input_grid`], which no window
+/// reads. Keeping the body's own grid off the windows, rather than the body's shapes out of the
+/// compiler, leaves the fold's answer to the kernel: `absent_over_time` still answers at each point
+/// its presence fold finds no sample at, and a set operation over the empty input still answers
+/// its other operand.
 fn empty_subquery_window(
     context: &Context,
-    name: &str,
     function: RangeFunction,
     subquery: &SubqueryExpr,
 ) -> Result<NativeNode> {
     let SubqueryExpr { expr, .. } = subquery;
     let (window, _step_ms) = subquery_window_and_step(context.stmt, subquery)?;
+    let input_grid = unreadable_input_grid(&context.grid, &window)?;
     let inner = compile_expr(
         &Context {
             stmt: context.stmt,
             bindings: context.bindings,
             inputs: context.inputs,
             ordering: context.ordering,
-            grid: Arc::clone(&context.grid),
+            grid: Arc::clone(&input_grid),
             reads_nothing: true,
             value_field: Arc::clone(&context.value_field),
             source_kind: context.source_kind,
         },
         expr,
     )?;
-    if publishes_without_reading(&inner) {
-        return Err(not_implemented(&format!(
-            "a call to `{name}` over the subquery `{subquery}`, which names no evaluation point in \
-             its anchored interval or the statement's range and whose expression `{expr}` publishes \
-             samples without reading any, where such a subquery is read for the samples its \
-             selectors would have selected"
-        )));
-    }
 
     let inner_schema = inner
         .output
@@ -2009,7 +2004,7 @@ fn empty_subquery_window(
             op: BoundWindow {
                 function,
                 window,
-                input_grid: Some(Arc::clone(&context.grid)),
+                input_grid: Some(input_grid),
                 output_grid: Arc::clone(&context.grid),
             },
         },
@@ -2017,24 +2012,35 @@ fn empty_subquery_window(
     })
 }
 
-/// Whether `node` publishes a sample without reading one from an input.
+/// The one-point grid the body of a subquery whose grid names no evaluation point is evaluated on.
 ///
-/// Its selectors read nothing under a grid that names no evaluation point, so only the nodes that
-/// answer on the grid alone can publish there: `vector(<scalar>)` and `absent`, which answers a
-/// sample for an empty vector.
-fn publishes_without_reading(node: &NativeNode) -> bool {
-    match &node.expr {
-        NativeExpr::VectorOf { .. } => true,
-        NativeExpr::Vector {
-            op: BoundVectorOp::Absent { .. },
-            ..
-        } => true,
-        _ => node
-            .expr
-            .children()
-            .into_iter()
-            .any(publishes_without_reading),
-    }
+/// The fold shifts its input by the fold offset and reads `(end - range, end]` at the window ending
+/// `end`, the earliest of which ends at `outer.start_ms - fold_offset`. The point returned here ends
+/// the range before it, so no window of the fold reads it: a sample published there is dropped, and
+/// the fold answers nothing.
+fn unreadable_input_grid(outer: &EvalGrid, window: &RangeWindow) -> Result<Arc<EvalGrid>> {
+    let outer = outer.spec();
+    let fold_offset = match window.anchor_ms {
+        Some(anchor) => anchor
+            .checked_sub(window.offset_ms)
+            .and_then(|end| outer.start_ms.checked_sub(end)),
+        None => Some(window.offset_ms),
+    };
+    let point = fold_offset
+        .and_then(|fold_offset| outer.start_ms.checked_add(fold_offset))
+        .and_then(|earliest_end| earliest_end.checked_sub(window.range_ms))
+        .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "the subquery's window from {}ms over {}ms is out of range",
+                outer.start_ms, window.range_ms
+            ))
+        })?;
+    let spec = GridSpec::try_new(point, 1, 1).map_err(|error| {
+        DataFusionError::Plan(format!("the subquery's grid is invalid: {error}"))
+    })?;
+    EvalGrid::try_deferred(spec)
+        .map(Arc::new)
+        .map_err(|error| DataFusionError::Plan(format!("the subquery's grid is invalid: {error}")))
 }
 
 /// Compiles a bare selector into an instant selection: the last sample within the lookback at each

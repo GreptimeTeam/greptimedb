@@ -2483,17 +2483,53 @@ fn samples_at_every_grid_point() -> (Vec<i64>, Vec<Option<f64>>) {
 /// Compiles `query`, runs it over one raw series pushed as `chunks`, and returns every chunk the
 /// root handed over.
 fn execute_compiled(query: &str, chunks: Vec<RawSeriesChunk>) -> Vec<EvaluatedChunk> {
-    let tree = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
-        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    execute_compiled_statement(
+        query,
+        Duration::ZERO,
+        Duration::from_secs(100),
+        Duration::from_secs(5),
+        chunks,
+    )
+}
+
+/// [`execute_compiled`] at one instant `at` seconds after the epoch.
+fn execute_compiled_at(query: &str, at: u64, chunks: Vec<RawSeriesChunk>) -> Vec<EvaluatedChunk> {
+    let at = Duration::from_secs(at);
+    execute_compiled_statement(query, at, at, Duration::from_secs(5), chunks)
+}
+
+/// Compiles `query`, runs it over `UNIX_EPOCH + start..=UNIX_EPOCH + end` in 5s steps over one raw
+/// series pushed as `chunks`, and returns every chunk the root handed over.
+fn execute_compiled_statement(
+    query: &str,
+    start: Duration,
+    end: Duration,
+    step: Duration,
+    chunks: Vec<RawSeriesChunk>,
+) -> Vec<EvaluatedChunk> {
+    let mut stmt = eval_stmt_between(query, start, end);
+    stmt.interval = step;
+    let tree = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"))
+    .tree;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let mut execution = NativeExecutor::new(
         NativeExecutionState::try_new(&tree, pool, None)
             .unwrap_or_else(|error| panic!("`{query}` was not executable: {error}")),
     );
-    for chunk in chunks {
-        execution
-            .push_raw(InputId::new(0), chunk)
-            .unwrap_or_else(|error| panic!("`{query}` refused its input: {error}"));
+    // A tree whose selectors all sit under a subquery that names no evaluation point still declares
+    // them as inputs; one that names none at all has nothing to push into.
+    if !tree.root().inputs().is_empty() {
+        for chunk in chunks {
+            execution
+                .push_raw(InputId::new(0), chunk)
+                .unwrap_or_else(|error| panic!("`{query}` refused its input: {error}"));
+        }
     }
     let mut out = Vec::new();
     while let Some(chunk) = execution
@@ -2508,6 +2544,15 @@ fn execute_compiled(query: &str, chunks: Vec<RawSeriesChunk>) -> Vec<EvaluatedCh
             .unwrap_or_else(|error| panic!("`{query}` failed while closing: {error}")),
     );
     out
+}
+
+/// The `(timestamp, value)` rows `chunks` hold on a grid starting at `start_ms` with `step_ms`
+/// steps, in arrival order; empty positions are skipped.
+fn grid_rows(chunks: &[EvaluatedChunk], start_ms: i64, step_ms: i64) -> Vec<(i64, f64)> {
+    rows(chunks)
+        .into_iter()
+        .map(|(position, value)| (start_ms + position as i64 * step_ms, value))
+        .collect()
 }
 
 /// The `(grid position, value)` rows `chunks` hold, in arrival order; empty positions are skipped.
@@ -2970,21 +3015,192 @@ fn a_subquery_grid_follows_its_range_step_and_offset() {
     }
 }
 
+/// A subquery whose grid names no evaluation point selects no sample, so every window of its fold
+/// is empty. The body keeps its own fields and is evaluated on one point no window reads, which is
+/// what leaves the fold's answer to the kernel: `absent_over_time` still answers 1, and a set
+/// operation over the empty input still answers its other operand.
 #[test]
-fn a_subquery_with_an_empty_child_grid_is_refused() {
-    let error = compile(
+fn empty_subquery_grid_evaluates_its_body_before_every_window() {
+    let compiled = compile_selectors(
         &eval_stmt("rate(x[1ms:1m] @ 0.001)"),
-        raw_schema(),
+        &|_| Ok(raw_schema()),
         SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
     )
-    .expect_err("an empty subquery child grid compiled");
-    assert!(
-        matches!(error, DataFusionError::NotImplemented(_)),
-        "an empty child grid is an unsupported subquery shape: {error}"
+    .expect("a subquery that names no evaluation point compiles");
+    let (body, op) = root_window(&compiled.tree);
+    // The anchored fold reads `(-2ms, -1ms]`, so the body's one point is `-2ms`.
+    assert_eq!(
+        child_grid(op),
+        (-2, 1, 1),
+        "the body is not evaluated before the fold's earliest window"
     );
+    let spec = op.output_grid.spec();
+    assert_eq!(
+        (spec.start_ms, spec.step_ms, spec.len),
+        (0, 5_000, 21),
+        "the answer does not leave the statement on its own grid"
+    );
+    assert_eq!(
+        evaluated(body).eval_grid.as_ref().unwrap().spec().start_ms,
+        -2,
+        "the body was evaluated on a grid the fold reads"
+    );
+    assert_eq!(compiled.inputs.len(), 1);
     assert!(
-        error.to_string().contains("names no evaluation point"),
-        "the refusal did not identify the empty child grid: {error}"
+        compiled
+            .inputs
+            .iter()
+            .all(|input| input.requirement.reads_nothing),
+        "a selector of the body still reads the table"
+    );
+}
+
+/// The answer of the fold is the kernel's, not a refusal and not an early return: every range
+/// function answers nothing where the subquery names no evaluation point, `absent_over_time`
+/// answers 1 because its presence fold is empty, and `or` answers the operand that has samples.
+#[test]
+fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
+    let schema = raw_schema();
+    let chunks = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[("job", "api")]),
+            &[10_000],
+            &[3.0],
+        )]
+    };
+    for function in [
+        "avg_over_time",
+        "count_over_time",
+        "last_over_time",
+        "max_over_time",
+        "min_over_time",
+        "present_over_time",
+        "stddev_over_time",
+        "sum_over_time",
+    ] {
+        let query = format!("{function}(a[1s:20s])");
+        let points = answered(&execute_compiled_at(&query, 10, chunks()));
+        assert!(
+            points.is_empty(),
+            "`{query}` answered {points:?} although its subquery names no evaluation point"
+        );
+    }
+
+    assert_eq!(
+        answered(&execute_compiled_at(
+            "absent_over_time(a[1s:20s])",
+            10,
+            chunks()
+        )),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "absent_over_time answers 1, without the labels a subquery does not name"
+    );
+    assert_eq!(
+        answered(&execute_compiled_at(
+            "sum_over_time(a[1s:20s]) or vector(1)",
+            10,
+            chunks()
+        )),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "`or` answers vector(1) where the fold answers nothing"
+    );
+}
+
+/// A body that publishes samples without reading any publishes only on the grid the fold does not
+/// read: no shape is refused, and none answers a sample the subquery cannot have.
+#[test]
+fn empty_subquery_grid_publishes_nothing_for_a_body_that_reads_nothing() {
+    for query in [
+        "sum_over_time(vector(1)[1s:20s])",
+        "sum_over_time(absent(a)[1s:20s])",
+        "sum_over_time((vector(1) or a)[1s:20s])",
+        "sum_over_time(vector(scalar(a))[1s:20s])",
+        "sum_over_time(sum_over_time(a[1s:20s])[1s:20s])",
+    ] {
+        let schema = raw_schema();
+        let chunks = vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[("job", "api")]),
+            &[10_000],
+            &[3.0],
+        )];
+        let points = answered(&execute_compiled_at(query, 10, chunks));
+        assert!(
+            points.is_empty(),
+            "`{query}` answered {points:?} although its subquery names no evaluation point"
+        );
+    }
+    assert_eq!(
+        answered(&execute_compiled_at(
+            "absent_over_time(vector(1)[1s:20s])",
+            10,
+            Vec::new()
+        )),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "the presence fold over a body that publishes nothing is empty"
+    );
+}
+
+/// A statement-wide child grid can still leave an outer point without any window sample. Those
+/// points answer nothing, and every consumer falls back there alone - the points whose window holds
+/// a child grid point keep their sample.
+#[test]
+fn empty_subquery_grid_mixed_outer_points_fall_back_at_the_empty_ones() {
+    let schema = raw_schema();
+    // One sample per second; the subquery steps every 20s over a 5s range, so only the points 0s
+    // and 60s of the outer 15s grid hold a child point.
+    let chunks = || {
+        vec![agg_raw_chunk(
+            &schema,
+            b"a",
+            agg_metric("a", &[]),
+            &(0..=60_i64)
+                .map(|second| second * 1_000)
+                .collect::<Vec<_>>(),
+            &(0..=60)
+                .map(|second| (second + 1) as f64)
+                .collect::<Vec<_>>(),
+        )]
+    };
+    assert_eq!(
+        grid_rows(
+            &execute_compiled_statement(
+                "sum_over_time(a[5s:20s])",
+                Duration::ZERO,
+                Duration::from_secs(60),
+                Duration::from_secs(15),
+                chunks()
+            ),
+            0,
+            15_000
+        ),
+        vec![(0, 1.0), (60_000, 61.0)],
+        "the empty outer points answered a sample"
+    );
+    assert_eq!(
+        grid_rows(
+            &execute_compiled_statement(
+                "sum_over_time(a[5s:20s]) or vector(1)",
+                Duration::ZERO,
+                Duration::from_secs(60),
+                Duration::from_secs(15),
+                chunks()
+            ),
+            0,
+            15_000
+        ),
+        vec![
+            (0, 1.0),
+            (15_000, 1.0),
+            (30_000, 1.0),
+            (45_000, 1.0),
+            (60_000, 61.0)
+        ],
+        "`or` did not fall back at the empty outer points alone"
     );
 }
 
@@ -3866,6 +4082,15 @@ fn aggregate_results(output: &[EvaluatedChunk]) -> Vec<AggSeries> {
     results
 }
 
+/// [`aggregate_results`] without the chunks that only close a series: a series that decides no
+/// position still hands over one chunk, and that chunk answers no sample.
+fn answered(chunks: &[EvaluatedChunk]) -> Vec<AggSeries> {
+    aggregate_results(chunks)
+        .into_iter()
+        .filter(|(_, _, points)| !points.is_empty())
+        .collect()
+}
+
 /// Pushes `chunks` into the tree's only input, ends it, and collects what the root reports. The
 /// aggregate at the root must not answer before the input ends.
 fn run_aggregate_tree(tree: &NativeTree, chunks: Vec<RawSeriesChunk>) -> Vec<AggSeries> {
@@ -4266,6 +4491,7 @@ fn selector_requirement(
         at_ms,
         grid_start_ms,
         grid_end_ms,
+        reads_nothing: false,
         timing,
     }
 }
