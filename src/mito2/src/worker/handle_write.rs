@@ -712,12 +712,13 @@ impl<S> RegionWorkerLoop<S> {
 
 /// What submitting the WAL entries of a write batch returned.
 enum Submitted {
-    /// The log store did not admit the batch. All contexts are consumed and
-    /// their waiters are notified with the error.
+    /// The log store refused the batch at submission. All contexts are
+    /// consumed and their waiters are notified with the error.
     Failed,
     /// No context has a WAL entry, so nothing was submitted.
     NoWal,
-    /// The log store admitted the batch; the ticket completes with its outcome.
+    /// The log store issued a ticket, which completes with the outcome of the
+    /// append, possibly a refusal.
     Ticket(WalTicket),
 }
 
@@ -1027,7 +1028,7 @@ mod tests {
     ) -> WalTicket {
         match submit_wal(wal, region_ctxs).await {
             Submitted::Ticket(ticket) => ticket,
-            Submitted::Failed => panic!("the batch is not admitted"),
+            Submitted::Failed => panic!("the batch is refused"),
             Submitted::NoWal => panic!("the batch has no WAL entry"),
         }
     }
@@ -1109,7 +1110,7 @@ mod tests {
                 assert!(!complete_wal(ticket.await, &mut contexts));
                 assert!(contexts.is_empty());
             }
-            Submitted::Failed => panic!("the batch is not admitted"),
+            Submitted::Failed => panic!("the batch is refused"),
         }
         if skip_wal {
             let ctx = contexts.get_mut(&region_id).unwrap();
@@ -1332,7 +1333,7 @@ mod tests {
         let mut ticket = submit_ticket(&wal, &mut region_ctxs)
             .now_or_never()
             .unwrap();
-        // The admitted batch keeps its waiters until the ticket completes.
+        // The submitted batch keeps its waiters until the ticket completes.
         assert!((&mut ticket).now_or_never().is_none());
         assert!(rx.try_recv().is_err());
         assert_eq!(1, region_ctxs.len());

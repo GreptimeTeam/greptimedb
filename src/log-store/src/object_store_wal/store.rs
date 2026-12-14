@@ -7925,8 +7925,19 @@ mod tests {
         }
     }
 
-    fn is_pending(ticket: &mut AppendTicket<Error>) -> bool {
-        ticket.now_or_never().is_none()
+    /// Polls each pending ticket with a waker that records its position, so
+    /// a test can check the order in which the tickets complete.
+    fn record_wakes(tickets: [&mut AppendTicket<Error>; 2]) -> Arc<Mutex<Vec<usize>>> {
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        for (index, ticket) in (1..).zip(tickets) {
+            let waker = futures::task::waker(Arc::new(WakeRecorder {
+                index,
+                woken: woken.clone(),
+            }));
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(ticket.as_mut().poll(&mut context).is_pending());
+        }
+        woken
     }
 
     #[tokio::test]
@@ -7937,21 +7948,16 @@ mod tests {
         store.hold_creates();
         let mut first = submit(&store, region_id, "a1").await;
         let mut second = submit(&store, region_id, "a2").await;
-        store.wait_for_admitted_appends(2).await.unwrap();
+        timeout(WAIT, store.wait_for_admitted_appends(2))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(inspect_actor(&store, |actor| actor.flush_open_batch()).await);
         timeout(WAIT, store.wait_for_parked_creates(1))
             .await
             .unwrap()
             .unwrap();
-        let woken = Arc::new(Mutex::new(Vec::new()));
-        for (index, ticket) in [(1, &mut first), (2, &mut second)] {
-            let waker = futures::task::waker(Arc::new(WakeRecorder {
-                index,
-                woken: woken.clone(),
-            }));
-            let mut context = std::task::Context::from_waker(&waker);
-            assert!(ticket.as_mut().poll(&mut context).is_pending());
-        }
+        let woken = record_wakes([&mut first, &mut second]);
         let empty = store
             .submit_batch(Vec::new())
             .now_or_never()
@@ -7997,12 +8003,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(is_pending(&mut first));
-        assert!(is_pending(&mut second));
+        let woken = record_wakes([&mut first, &mut second]);
 
         releases.remove(&1).unwrap().send(true).unwrap();
+        wait_until(|| woken.lock().unwrap().len() == 2).await;
+        assert_eq!(vec![1, 2], *woken.lock().unwrap());
+        let first = timeout(WAIT, first).await.unwrap().unwrap();
         let second = timeout(WAIT, second).await.unwrap().unwrap();
-        let first = first.now_or_never().unwrap().unwrap();
         assert_eq!(HashMap::from([(region_id, id(1, 1))]), first.last_entry_ids);
         assert_eq!(
             HashMap::from([(region_id, id(2, 1))]),
@@ -8032,17 +8039,18 @@ mod tests {
 
         releases.remove(&2).unwrap().send(true).unwrap();
 
+        // The retry succeeds in object 3. Its ticket is dropped unpolled, and
+        // the actor still times the acknowledgement when it answers.
         let acknowledged = METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count();
-        let third = submit(&store, region_id, "a3").await;
+        drop(submit(&store, region_id, "a3").await);
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(3, object_seq);
         release.send(true).unwrap();
-        // The acknowledgement is timed when the actor answers, before the
-        // ticket is polled.
-        wait_until(|| METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count() > acknowledged)
-            .await;
-        let third = timeout(WAIT, third).await.unwrap().unwrap();
-        assert_eq!(HashMap::from([(region_id, id(3, 1))]), third.last_entry_ids);
+        timeout(WAIT, store.wait_durable(&provider(region_id), id(3, 1)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS.get_sample_count() > acknowledged);
         store.stop().await.unwrap();
     }
 
@@ -8073,7 +8081,10 @@ mod tests {
         let mut tickets = Vec::new();
         for index in 1..MAX_SEALED_BATCHES {
             tickets.push(submit(&store, region_id, &format!("a{index}")).await);
-            store.wait_for_admitted_appends(index).await.unwrap();
+            timeout(WAIT, store.wait_for_admitted_appends(index))
+                .await
+                .unwrap()
+                .unwrap();
         }
         tickets.push(submit(&store, region_id, "held").await);
         timeout(WAIT, async {

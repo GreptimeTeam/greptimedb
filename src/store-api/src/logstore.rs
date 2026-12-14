@@ -74,14 +74,15 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// while the value is the id of the last successfully written entry of the region.
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse, Self::Error>;
 
-    /// Admits a batch of entries and returns a ticket for the outcome of its
-    /// append, so that the caller can submit more batches before it awaits
-    /// the ticket.
+    /// Submits a batch of entries and returns a ticket, a handle to the
+    /// outcome of its append, so that the caller can submit more batches
+    /// before it awaits the ticket.
     ///
     /// A ticket completes with what [`Self::append_batch`] would return for
-    /// the batch. An error returned here means the batch was not admitted.
+    /// the batch, which may be a refusal. An error returned here means the
+    /// batch was refused before a ticket was issued.
     ///
-    /// The batches of one caller are admitted in call order. The ticket of a
+    /// The batches of one caller are taken in call order. The ticket of a
     /// batch with entries succeeds only after every earlier ticket of the
     /// caller has completed, while it may fail before earlier ones complete.
     /// A batch without entries completes at once, even while earlier tickets

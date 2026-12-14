@@ -658,8 +658,8 @@ mod tests {
         let ticket = writer.submit_to_wal().await.unwrap();
         let response = ticket.now_or_never().unwrap().unwrap();
         assert_eq!(HashMap::from([(a, 1), (b, 2)]), response.last_entry_ids);
-        // An append that fails, here on a gap in the entry ids, is admitted and
-        // completes its ticket with the error.
+        // An append that fails, here on a gap in the entry ids, completes its
+        // ticket with the error.
         writer
             .add_entry(a, 3, &entry, &Provider::raft_engine_provider(a.as_u64()))
             .unwrap();
