@@ -24,14 +24,14 @@ use datatypes::arrow::compute::{cast, max, min};
 use datatypes::arrow::datatypes::{DataType, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{StreamExt, TryStreamExt};
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use store_api::metadata::RegionMetadata;
 use store_api::storage::{FileId, SequenceNumber};
 
 use crate::access_layer::{AccessLayer, SstWriteRequest};
 use crate::access_layer::{OperationType, SstInfoArray};
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
-use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
+use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, InvalidRequestSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::columnar::reader::ColumnarReader;
@@ -192,7 +192,6 @@ pub(crate) async fn write_samples(
                 layer,
                 cache,
                 request.metadata.clone(),
-                Default::default(),
                 OperationType::Flush,
                 guard.as_deref(),
             )
@@ -300,6 +299,87 @@ pub(crate) async fn write_samples(
     Ok((smallvec::smallvec![info], index))
 }
 
+/// Writes a nonempty window of flat batches sorted by encoded primary key and timestamp.
+/// `time_range` is the inclusive timestamp range of the input rows.
+///
+/// Returns the sample file and its companion series index for
+/// [`MitoEngine::ingest_samples_with_series_index`](crate::engine::MitoEngine::ingest_samples_with_series_index).
+/// On a publication retry, reuse both descriptors from the original write.
+pub async fn write_ingest_window(
+    store: &object_store::ObjectStore,
+    region_dir: &str,
+    metadata: store_api::metadata::RegionMetadataRef,
+    file_id: FileId,
+    time_range: FileTimeRange,
+    batches: &[RecordBatch],
+) -> Result<(FileMeta, FileMeta)> {
+    let region_id = metadata.region_id;
+    ensure!(
+        batches.iter().any(|batch| batch.num_rows() > 0),
+        InvalidRequestSnafu {
+            region_id,
+            reason: "Narthex ingest window has no rows",
+        }
+    );
+    let prefix = location::narthex_samples_dir(region_dir, file_id);
+    let mut writer = Box::new(crate::series_index::samples::writer::SamplesWriter::new(
+        ColumnarSamplesFormat::default(),
+        metadata.clone(),
+        store.clone(),
+        &prefix,
+        file_id,
+    )?);
+    let mut index =
+        SeriesSstWriter::from_store(store.clone(), region_dir, metadata, FileId::random())?;
+    let mut previous_key = Vec::new();
+    let mut num_rows = 0;
+    let mut num_series = 0;
+    let result: Result<()> = async {
+        for batch in batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            num_series += count_series(sample_primary_keys(batch)?, &mut previous_key)?;
+            num_rows += batch.num_rows() as u64;
+            index.writer.write(batch).await?;
+            writer.write(batch).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = index.writer.abort().await;
+        return Err(abort_narthex_write(writer, error).await);
+    }
+    let (file_size, parts) = match writer.finish().await {
+        Ok(result) => result,
+        Err(error) => return Err(abort_narthex_write(index.writer, error).await),
+    };
+    let mut series_index = match index.finish(time_range).await {
+        Ok(file) => file,
+        Err(error) => {
+            if let Err(cleanup) = store.delete_with(&prefix).recursive(true).await {
+                common_telemetry::warn!(cleanup; "Cleaning unpublished Narthex samples {prefix}");
+            }
+            return Err(error);
+        }
+    };
+    series_index.num_rows = num_rows;
+    Ok((
+        FileMeta {
+            region_id,
+            file_id,
+            time_range,
+            file_size,
+            num_rows,
+            num_series,
+            format: FileFormat::NarthexSamples(Box::new(parts)),
+            ..Default::default()
+        },
+        series_index,
+    ))
+}
+
 /// Open an index and adapt its tags to the region's current schema.
 pub(crate) async fn open_series(
     layer: &AccessLayer,
@@ -328,7 +408,6 @@ impl SeriesSstWriter {
         layer: &AccessLayer,
         cache: Option<&WriteCacheRef>,
         metadata: store_api::metadata::RegionMetadataRef,
-        time_range: FileTimeRange,
         op_type: OperationType,
         guard: Option<&dyn SstWriteGuard>,
     ) -> Result<Self> {
@@ -343,23 +422,13 @@ impl SeriesSstWriter {
                 .await?;
         }
         let region_dir = layer.build_region_dir(region_id);
-        let file = FileMeta {
-            region_id,
-            file_id: id,
-            time_range,
-            ..Default::default()
-        };
-        let mut writer = ColumnarSeriesFormat::default().narthex_writer(
-            metadata,
-            cache.map_or_else(
-                || layer.object_store().clone(),
-                |cache| cache.file_cache().local_store(),
-            ),
-            id,
-            &region_dir,
-        )?;
+        let store = cache.map_or_else(
+            || layer.object_store().clone(),
+            |cache| cache.file_cache().local_store(),
+        );
+        let mut index = Self::from_store(store, &region_dir, metadata, id)?;
         if let Some(cache) = cache {
-            writer.set_upload(NarthexUpload::new(
+            index.writer.set_upload(NarthexUpload::new(
                 cache,
                 layer.object_store(),
                 location::narthex_series_index_dir(&region_dir, id),
@@ -368,6 +437,22 @@ impl SeriesSstWriter {
                 None,
             ));
         }
+        Ok(index)
+    }
+
+    fn from_store(
+        store: object_store::ObjectStore,
+        region_dir: &str,
+        metadata: store_api::metadata::RegionMetadataRef,
+        file_id: FileId,
+    ) -> Result<Self> {
+        let file = FileMeta {
+            region_id: metadata.region_id,
+            file_id,
+            ..Default::default()
+        };
+        let writer =
+            ColumnarSeriesFormat::default().narthex_writer(metadata, store, file_id, region_dir)?;
         Ok(Self { file, writer })
     }
 
@@ -389,15 +474,8 @@ pub(crate) async fn write_bulk_series(
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
 ) -> Result<FileMeta> {
-    let mut index = SeriesSstWriter::new(
-        layer,
-        cache,
-        metadata,
-        time_range,
-        OperationType::Flush,
-        Some(guard),
-    )
-    .await?;
+    let mut index =
+        SeriesSstWriter::new(layer, cache, metadata, OperationType::Flush, Some(guard)).await?;
     for (key, count) in part.series_keys() {
         if let Err(error) = index.writer.append_key(&key, count).await {
             return Err(abort_narthex_write(index.writer, error).await);
@@ -427,15 +505,8 @@ pub(crate) async fn write_series(
         .map(FileHandle::time_range)
         .reduce(|left, right| (left.0.min(right.0), left.1.max(right.1)))
         .ok_or_else(|| invalid("empty narthex index source set"))?;
-    let mut index = SeriesSstWriter::new(
-        layer,
-        cache,
-        metadata.clone(),
-        time_range,
-        OperationType::Compact,
-        None,
-    )
-    .await?;
+    let mut index =
+        SeriesSstWriter::new(layer, cache, metadata.clone(), OperationType::Compact, None).await?;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
         let mut streams = Vec::with_capacity(sources.len());

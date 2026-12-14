@@ -352,15 +352,22 @@ impl RegionManifestBuilder {
         builder
     }
 
-    fn removed_file(&self, file: &FileMeta) -> RemovedFile {
-        let existing = self.files.get(&file.file_id);
-        if existing.is_some_and(|meta| !matches!(meta.format, file::FileFormat::Parquet)) {
-            return RemovedFile::Narthex(file.file_id);
-        }
-        let index_version = existing
-            .and_then(|meta| meta.index_version())
-            .or_else(|| file.index_version());
-        RemovedFile::File(file.file_id, index_version)
+    fn removed_files(&self, file: &FileMeta) -> impl Iterator<Item = RemovedFile> + use<> {
+        let existing = self
+            .files
+            .get(&file.file_id)
+            .map(|m| m.as_ref())
+            .unwrap_or(file);
+        let version = existing.index_version().or_else(|| file.index_version());
+        let (data, sidecar) = if matches!(existing.format, file::FileFormat::Parquet) {
+            (RemovedFile::File(file.file_id, version), None)
+        } else {
+            (
+                RemovedFile::Narthex(file.file_id),
+                version.map(|v| RemovedFile::Index(file.file_id, v)),
+            )
+        };
+        std::iter::once(data).chain(sidecar)
     }
 
     /// Reuses entries from a snapshot already canonicalized by the same owner.
@@ -453,7 +460,7 @@ impl RegionManifestBuilder {
         removed_files.extend(
             edit.files_to_remove
                 .iter()
-                .map(|file| self.removed_file(file)),
+                .flat_map(|file| self.removed_files(file)),
         );
         let at = edit
             .timestamp_ms
@@ -501,13 +508,7 @@ impl RegionManifestBuilder {
                     self.files
                         .values()
                         .chain(self.series_indexes.values())
-                        .map(|f| {
-                            if matches!(f.format, file::FileFormat::Parquet) {
-                                RemovedFile::File(f.file_id, f.index_version())
-                            } else {
-                                RemovedFile::Narthex(f.file_id)
-                            }
-                        })
+                        .flat_map(|file| self.removed_files(file))
                         .collect(),
                     truncate
                         .timestamp_ms
@@ -525,7 +526,7 @@ impl RegionManifestBuilder {
                 self.removed_files.add_removed_files(
                     files_to_remove
                         .iter()
-                        .map(|file| self.removed_file(file))
+                        .flat_map(|file| self.removed_files(file))
                         .collect(),
                     truncate
                         .timestamp_ms

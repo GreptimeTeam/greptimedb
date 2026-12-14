@@ -2296,10 +2296,14 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     use crate::sst::parquet::SstInfo;
     use object_store::layers::mock::{Error, ErrorKind, MockLayerBuilder, Result, oio};
 
-    struct FailingDeleter(Arc<std::sync::atomic::AtomicUsize>);
+    struct FailingDeleter(Arc<Mutex<Vec<String>>>);
     impl oio::Delete for FailingDeleter {
-        async fn delete(&mut self, _: &str, _: object_store::layers::mock::OpDelete) -> Result<()> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async fn delete(
+            &mut self,
+            path: &str,
+            _: object_store::layers::mock::OpDelete,
+        ) -> Result<()> {
+            self.0.lock().unwrap().push(path.to_string());
             Err(Error::new(
                 ErrorKind::Unexpected,
                 "cleanup deletion failure",
@@ -2311,7 +2315,7 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     }
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail_delete = fail.clone();
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = Arc::new(Mutex::new(Vec::new()));
     let delete_attempts = attempts.clone();
     let layer = MockLayerBuilder::default()
         .deleter_factory(Arc::new(move |inner| {
@@ -2350,8 +2354,18 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     fail.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(tracker.cleanup_for_test().await.is_err());
     assert_eq!(0, tracker.num_tracked_files());
+    let paths = std::mem::take(&mut *attempts.lock().unwrap());
+    assert_eq!(paths.len(), 4);
+    assert_eq!(paths.iter().filter(|p| p.ends_with(".puffin")).count(), 2);
+    assert_eq!(
+        paths
+            .iter()
+            .filter(|p| crate::sst::location::is_narthex_file_dir(p))
+            .count(),
+        2
+    );
     tracker.cleanup_for_test().await.unwrap();
-    assert_eq!(2, attempts.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(attempts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2465,7 +2479,67 @@ async fn test_ingest_ssts_write_statistics() {
 }
 
 #[tokio::test]
-async fn test_ingest_ssts_excludes_narthex_bytes() {
+async fn test_retry_narthex_ingest_after_series_index_removal() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(crate::test_util::sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let mut edit: RegionEdit =
+        serde_json::from_value(fixture["actions"][0]["Edit"].clone()).unwrap();
+    let mut samples = edit.files_to_add.remove(0);
+    let mut index = edit.series_indexes_to_add.remove(0);
+    samples.region_id = region_id;
+    index.region_id = region_id;
+    let region = engine.get_region(region_id).unwrap();
+    engine
+        .ingest_samples_with_series_index(region_id, samples.clone(), index.clone(), 0)
+        .await
+        .unwrap();
+    let sample_bytes = samples.file_size;
+    let ingested_bytes = || {
+        engine
+            .get_region_statistic(region_id)
+            .unwrap()
+            .ingested_parquet_bytes
+    };
+    assert_eq!(ingested_bytes(), sample_bytes);
+    let published = region.manifest_ctx.manifest().await;
+    assert!(published.files.contains_key(&samples.file_id));
+    assert!(published.series_indexes.contains_key(&index.file_id));
+
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                series_indexes_to_remove: vec![index.file_id()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before_retry = region.manifest_ctx.manifest().await;
+    engine
+        .ingest_samples_with_series_index(region_id, samples, index, 0)
+        .await
+        .unwrap();
+    let after_retry = region.manifest_ctx.manifest().await;
+    assert_eq!(before_retry.manifest_version, after_retry.manifest_version);
+    assert!(after_retry.series_indexes.is_empty());
+    assert_eq!(ingested_bytes(), sample_bytes);
+}
+
+#[tokio::test]
+async fn test_ingest_ssts_counts_narthex_sample_bytes() {
     use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
     use crate::test_util::sparse_metric_create_request;
 
@@ -2503,7 +2577,7 @@ async fn test_ingest_ssts_excludes_narthex_bytes() {
         region_file_sequence(&engine.get_region(region_id).unwrap(), file_id)
     );
     assert_eq!(
-        0,
+        10,
         engine
             .get_region_statistic(region_id)
             .unwrap()
