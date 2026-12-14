@@ -363,7 +363,7 @@ class TestRunnerHelpers(unittest.TestCase):
         ord_batch = runner.format_ordinary_line_batch(0, 0, 3, 100, 1_700_000_000_000, 1_700_003_600_000)
         ord_lines = ord_batch.splitlines()
         self.assertEqual(len(ord_lines), 3)
-        self.assertTrue(all(line.startswith("o00,host=") and "status_code=" in line for line in ord_lines))
+        self.assertTrue(all(line.startswith("o00,az=") and "status_code=" in line for line in ord_lines))
 
     def test_s3_cleanup_refuses_foreign_keys(self):
         fake_paginator = mock.MagicMock()

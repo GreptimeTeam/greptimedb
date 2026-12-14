@@ -176,14 +176,14 @@ def build_ordinary_table_ddl(
     return (
         f"CREATE TABLE {ORDINARY_DB}.o{index:02d} (\n"
         "  greptime_timestamp TIMESTAMP(9) TIME INDEX,\n"
-        "  service STRING,\n"
+        "  svc STRING,\n"
         "  host STRING,\n"
-        "  region STRING,\n"
-        "  level STRING,\n"
+        "  az STRING,\n"
+        "  lvl STRING,\n"
         "  status_code BIGINT,\n"
         "  latency_ms DOUBLE,\n"
-        "  message STRING,\n"
-        "  PRIMARY KEY (service, host, region, level)\n"
+        "  msg STRING,\n"
+        "  PRIMARY KEY (svc, host, az, lvl)\n"
         f")\n{part_clause}ENGINE=mito"
     )
 
@@ -249,8 +249,8 @@ def format_ordinary_line_batch(
         latency = 1.5 + (row_idx % 500) * 0.37
         msg = f"request-id-{table_index:02d}-{row_idx:09d}-handled-by-{svc}"
         lines.append(
-            f'{measurement},host={host},level={level},region={region},service={svc} '
-            f'latency_ms={latency:.2f},message="{msg}",status_code={code}i {ts}'
+            f'{measurement},az={region},host={host},lvl={level},svc={svc} '
+            f'latency_ms={latency:.2f},msg="{msg}",status_code={code}i {ts}'
         )
     return "\n".join(lines)
 
