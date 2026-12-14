@@ -1811,7 +1811,7 @@ pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
 /// The inner grid of a subquery read by `window` from the outer grid `outer`: the multiples of
 /// `step_ms` after `start - F - range` up to the last window end, where `F` is the fold offset
 /// of `window`; with `@`, the only window end is `start - F`. `None` when no multiple falls in
-/// the windows.
+/// the windows, and `None` for an outer grid of no points, whose windows name no instant at all.
 pub fn subquery_grid(
     outer: GridSpec,
     window: RangeWindow,
@@ -1821,6 +1821,9 @@ pub fn subquery_grid(
         return Err(DataFusionError::Plan(format!(
             "subquery step must be positive, got {step_ms} ms"
         )));
+    }
+    if outer.len == 0 {
+        return Ok(None);
     }
     let fold_offset = i128::from(fold_offset(outer, window)?);
     let step = i128::from(step_ms);
