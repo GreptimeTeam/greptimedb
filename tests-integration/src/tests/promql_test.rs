@@ -21496,3 +21496,72 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
         }
     }
 }
+
+/// A map above a subquery window is planned where the dist analyzer keeps it, so the statement reads
+/// the frames the regions publish instead of binding their bare scans.
+///
+/// `subquery_m` holds one sample every 15s whose value grows by one, so `rate` over 5m is 1/15 at
+/// 600s, `max_over_time` over the subquery's 1m grid keeps it, `ceil` rounds it to 1 and `abs` leaves
+/// it. The series carries no labels, so the instant answers one row. A second table pins the same
+/// answer per host: the placement is about the map the statement writes above the window, not about
+/// the labels it carries.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_subquery_frame_placement_answers_a_plain_metric() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_subquery_frame_placement",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let samples = (0..=40)
+        .map(|index| format!("({}, {index})", index * 15_000))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hosts = ["h0", "h1"]
+        .iter()
+        .flat_map(|host| {
+            (0..=40).map(move |index| format!("('{host}', {}, {index})", index * 15_000))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE subquery_m (ts TIMESTAMP TIME INDEX, val DOUBLE); \
+             INSERT INTO subquery_m VALUES {samples}; \
+             CREATE TABLE subquery_m_hosts (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
+             PRIMARY KEY(host)); \
+             INSERT INTO subquery_m_hosts VALUES {hosts}"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+
+    let query = "abs(ceil(max_over_time(rate(subquery_m[5m])[5m:1m])))";
+    let sql = format!("TQL EVAL (600, 600, '1s') {query}");
+    observer.clear();
+    let rows = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+    assert_eq!(vec![(600_000, String::new(), 1.0)], rows, "{sql}");
+    assert!(
+        observer.fused().is_some(),
+        "`{query}` runs on the native route"
+    );
+    let legacy = native_rows(native_tql_output(&instance, &sql, false).await, None).await;
+    assert_eq!(rows, legacy, "{sql}");
+
+    let hosts_query = "abs(ceil(max_over_time(rate(subquery_m_hosts[5m])[5m:1m])))";
+    let hosts_sql = format!("TQL EVAL (600, 600, '1s') {hosts_query}");
+    observer.clear();
+    let hosts_rows = native_result_rows(native_tql_output(&instance, &hosts_sql, true).await).await;
+    assert_eq!(
+        vec![
+            (600_000, "h0".to_string(), 1.0),
+            (600_000, "h1".to_string(), 1.0)
+        ],
+        hosts_rows,
+        "{hosts_sql}"
+    );
+    let hosts_legacy =
+        native_result_rows(native_tql_output(&instance, &hosts_sql, false).await).await;
+    assert_eq!(hosts_rows, hosts_legacy, "{hosts_sql}");
+}
