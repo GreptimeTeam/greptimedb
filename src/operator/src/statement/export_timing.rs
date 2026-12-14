@@ -1,0 +1,309 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-job timing for the `COPY DATABASE ... TO` logs.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use common_recordbatch::adapter::RecordBatchMetrics;
+use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream, SendableRecordBatchStream};
+use datatypes::schema::SchemaRef;
+use futures::Stream;
+use tokio::time::Instant;
+
+/// Number of slowest jobs named in the request summary.
+const SLOWEST_JOBS: usize = 5;
+
+/// What one table or Metric physical-group export observed.
+pub(crate) struct ExportJobStats {
+    /// The table name, or `<physical> (<n> logical tables)` for a Metric group.
+    pub(crate) name: String,
+    pub(crate) rows: usize,
+    /// From the job start to its writer closing.
+    pub(crate) elapsed: Duration,
+    /// From the job start to the first non-empty batch.
+    pub(crate) first_batch: Option<Duration>,
+    /// Time spent opening the query plus time the writer waited on the scan stream.
+    pub(crate) scan_wait: Duration,
+}
+
+impl ExportJobStats {
+    /// Time not spent waiting on the scan.
+    pub(crate) fn write(&self) -> Duration {
+        self.elapsed.saturating_sub(self.scan_wait)
+    }
+}
+
+impl fmt::Display for ExportJobStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: rows={}, elapsed={:.3?}, first_batch=",
+            self.name, self.rows, self.elapsed
+        )?;
+        match self.first_batch {
+            Some(first_batch) => write!(f, "{first_batch:.3?}")?,
+            None => write!(f, "none")?,
+        }
+        write!(
+            f,
+            ", scan_wait={:.3?}, write={:.3?}",
+            self.scan_wait,
+            self.write()
+        )
+    }
+}
+
+/// Times one export job from its start until its writer closes.
+pub(crate) struct ExportJobTimer {
+    scan: Arc<ScanTiming>,
+}
+
+struct ScanTiming {
+    started: Instant,
+    wait_nanos: AtomicU64,
+    first_batch: OnceLock<Duration>,
+}
+
+impl ScanTiming {
+    fn add_wait(&self, wait: Duration) {
+        let nanos = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        self.wait_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+}
+
+impl ExportJobTimer {
+    /// Starts timing a job.
+    pub(crate) fn start() -> Self {
+        Self {
+            scan: Arc::new(ScanTiming {
+                started: Instant::now(),
+                wait_nanos: AtomicU64::new(0),
+                first_batch: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Awaits the query that opens the scan and counts its time as scan wait.
+    pub(crate) async fn scan<T>(&self, open: impl Future<Output = T>) -> T {
+        let started = Instant::now();
+        let output = open.await;
+        self.scan.add_wait(started.elapsed());
+        output
+    }
+
+    /// Wraps the scan stream so the time its consumer waits for each batch counts as scan wait.
+    pub(crate) fn wrap(&self, stream: SendableRecordBatchStream) -> SendableRecordBatchStream {
+        Box::pin(TimedStream {
+            inner: stream,
+            scan: self.scan.clone(),
+            waiting_since: None,
+        })
+    }
+
+    /// Returns the job's stats as of now.
+    pub(crate) fn finish(&self, name: String, rows: usize) -> ExportJobStats {
+        ExportJobStats {
+            name,
+            rows,
+            elapsed: self.scan.started.elapsed(),
+            first_batch: self.scan.first_batch.get().copied(),
+            scan_wait: Duration::from_nanos(self.scan.wait_nanos.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Formats the one-line summary of an export request.
+pub(crate) fn format_export_summary(
+    location: &str,
+    jobs: &[ExportJobStats],
+    wall: Duration,
+    pack_finish: Option<Duration>,
+) -> String {
+    let rows = jobs.iter().map(|job| job.rows).sum::<usize>();
+    let scan_wait = jobs.iter().map(|job| job.scan_wait).sum::<Duration>();
+    let write = jobs.iter().map(ExportJobStats::write).sum::<Duration>();
+    let mut summary = format!(
+        "Export to {location} finished: jobs={}, rows={rows}, wall={wall:.3?}, sum_scan_wait={scan_wait:.3?}, sum_write={write:.3?}",
+        jobs.len()
+    );
+    if let Some(pack_finish) = pack_finish {
+        summary.push_str(&format!(", pack_finish={pack_finish:.3?}"));
+    }
+    let mut slowest = jobs.iter().collect::<Vec<_>>();
+    slowest.sort_by_key(|job| std::cmp::Reverse(job.elapsed));
+    summary.push_str(", slowest=[");
+    for (i, job) in slowest.into_iter().take(SLOWEST_JOBS).enumerate() {
+        if i > 0 {
+            summary.push_str("; ");
+        }
+        summary.push_str(&job.to_string());
+    }
+    summary.push(']');
+    summary
+}
+
+/// Measures from the consumer's first poll for a batch until the batch is ready,
+/// so a pending scan counts as wait, not only the time spent inside `poll_next`.
+struct TimedStream {
+    inner: SendableRecordBatchStream,
+    scan: Arc<ScanTiming>,
+    waiting_since: Option<Instant>,
+}
+
+impl RecordBatchStream for TimedStream {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn output_ordering(&self) -> Option<&[OrderOption]> {
+        self.inner.output_ordering()
+    }
+
+    fn metrics(&self) -> Option<RecordBatchMetrics> {
+        self.inner.metrics()
+    }
+}
+
+impl Stream for TimedStream {
+    type Item = common_recordbatch::error::Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let waiting_since = *self.waiting_since.get_or_insert_with(Instant::now);
+        let poll = self.inner.as_mut().poll_next(cx);
+        if let Poll::Ready(item) = &poll {
+            self.waiting_since = None;
+            self.scan.add_wait(waiting_since.elapsed());
+            if let Some(Ok(batch)) = item
+                && batch.num_rows() > 0
+            {
+                let _ = self.scan.first_batch.set(self.scan.started.elapsed());
+            }
+        }
+        poll
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_recordbatch::RecordBatchStreamWrapper;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::vectors::Int32Vector;
+    use futures::StreamExt;
+
+    use super::*;
+
+    fn batch(schema: &SchemaRef, rows: usize) -> RecordBatch {
+        RecordBatch::new(
+            schema.clone(),
+            vec![Arc::new(Int32Vector::from_vec(vec![1; rows])) as _],
+        )
+        .unwrap()
+    }
+
+    fn job(name: &str, rows: usize, elapsed: u64, scan_wait: u64) -> ExportJobStats {
+        ExportJobStats {
+            name: name.to_string(),
+            rows,
+            elapsed: Duration::from_secs(elapsed),
+            first_batch: None,
+            scan_wait: Duration::from_secs(scan_wait),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_stream_counts_scan_wait_and_first_batch() {
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "value",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let delayed = futures::stream::iter([(1, 0), (2, 3), (4, 2)]).then({
+            let schema = schema.clone();
+            move |(delay, rows)| {
+                let schema = schema.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    Ok::<_, common_recordbatch::error::Error>(batch(&schema, rows))
+                }
+            }
+        });
+        let stream = Box::pin(RecordBatchStreamWrapper::new(
+            schema.clone(),
+            delayed.boxed(),
+        ));
+
+        let timer = ExportJobTimer::start();
+        timer.scan(tokio::time::sleep(Duration::from_secs(5))).await;
+        let mut stream = timer.wrap(stream);
+        assert_eq!(stream.schema(), schema);
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.unwrap().num_rows();
+            // Time the writer spends between polls is write side, not scan wait.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+
+        let stats = timer.finish("t".to_string(), rows);
+        assert_eq!(stats.rows, 5);
+        // Open 5s, then the empty batch after 1s and the first rows 2s after that write.
+        assert_eq!(stats.first_batch, Some(Duration::from_secs(5 + 1 + 10 + 2)));
+        assert_eq!(stats.scan_wait, Duration::from_secs(5 + 1 + 2 + 4));
+        assert_eq!(stats.elapsed, Duration::from_secs(5 + 1 + 2 + 4 + 3 * 10));
+        assert_eq!(stats.write(), Duration::from_secs(3 * 10));
+    }
+
+    #[test]
+    fn summary_totals_and_slowest_order() {
+        let jobs = (1..=7)
+            .map(|i| job(&format!("t{i}"), i, i as u64 * 10, i as u64))
+            .collect::<Vec<_>>();
+        let summary = format_export_summary(
+            "s3://bucket/dir/",
+            &jobs,
+            Duration::from_secs(90),
+            Some(Duration::from_secs(2)),
+        );
+        assert!(summary.starts_with(
+            "Export to s3://bucket/dir/ finished: jobs=7, rows=28, wall=90.000s, sum_scan_wait=28.000s, sum_write=252.000s, pack_finish=2.000s, slowest=["
+        ));
+        let slowest = summary.split_once("slowest=[").unwrap().1;
+        let names = slowest
+            .split("; ")
+            .map(|entry| entry.split_once(':').unwrap().0)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["t7", "t6", "t5", "t4", "t3"]);
+        assert!(slowest.starts_with(
+            "t7: rows=7, elapsed=70.000s, first_batch=none, scan_wait=7.000s, write=63.000s"
+        ));
+
+        let summary = format_export_summary("dir/", &jobs[..1], Duration::from_secs(1), None);
+        assert!(!summary.contains("pack_finish"));
+    }
+}

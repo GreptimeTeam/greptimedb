@@ -22,6 +22,7 @@ use common_datasource::file_format::Format;
 use common_datasource::object_store::build_backend_for_write;
 use common_datasource::packed_writer::{PackedTableWriter, PackedWriter};
 use common_meta::key::table_route::TableRouteValue;
+use common_telemetry::info;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use session::context::QueryContextRef;
@@ -30,6 +31,7 @@ use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_
 use table::TableRef;
 use table::metadata::TableType;
 use table::requests::{CopyDatabaseRequest, CopyDirection, CopyTableRequest};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, InvalidDatabaseExportSnafu, Result};
@@ -40,6 +42,7 @@ use crate::statement::database_copy::{
 };
 use crate::statement::export_logical_tables::writers::{ExportWriteBudget, retain_error};
 use crate::statement::export_logical_tables::{LogicalTableExport, LogicalTableExportLimits};
+use crate::statement::export_timing::format_export_summary;
 
 /// A validated request-scoped selection, not a metadata snapshot or an ACL token.
 pub struct PreparedDatabaseExport {
@@ -225,26 +228,32 @@ impl StatementExecutor {
         } else {
             None
         };
-        let rows = run_database_export_jobs(plan.jobs, parallelism, cancellation, |job, token| {
+        let started = Instant::now();
+        let jobs = run_database_export_jobs(plan.jobs, parallelism, cancellation, |job, token| {
             let ctx = ctx.clone();
             let budget = budget.clone();
             let packed = packed.clone();
             async move {
                 match job {
-                    DatabaseExportJob::Metric(unit) => self
-                        .export_logical_tables_managed(
-                            &unit,
-                            &req.location,
-                            &req.connection,
-                            req.time_range.as_ref(),
-                            LogicalTableExportLimits::default(),
-                            &token,
-                            ctx,
-                            budget,
-                            packed,
-                        )
-                        .await
-                        .map(|summary| summary.rows),
+                    DatabaseExportJob::Metric(unit) => {
+                        let (_, stats) = self
+                            .export_logical_tables_managed(
+                                &unit,
+                                &req.location,
+                                &req.connection,
+                                req.time_range.as_ref(),
+                                LogicalTableExportLimits::default(),
+                                &token,
+                                ctx,
+                                budget,
+                                packed,
+                            )
+                            .await?;
+                        info!(
+                            "Export job finished: {stats} (Metric group: write includes demux, conversion and write-budget waits)"
+                        );
+                        Ok(stats)
+                    }
                     DatabaseExportJob::Ordinary { table, output } => {
                         let info = table.table_info();
                         let copy = CopyTableRequest {
@@ -267,68 +276,75 @@ impl StatementExecutor {
                         let destination = packed.map(|shared| {
                             PackedTableWriter::new(shared, info.name.clone(), info.table_id(), true)
                         });
-                        self.copy_captured_table_to_managed(
-                            table,
-                            copy,
-                            ctx,
-                            Some((&budget, &token)),
-                            destination,
-                        )
-                        .await
+                        let stats = self
+                            .copy_captured_table_to_managed(
+                                table,
+                                copy,
+                                ctx,
+                                Some((&budget, &token)),
+                                destination,
+                            )
+                            .await?;
+                        info!("Export job finished: {stats}");
+                        Ok(stats)
                     }
                 }
             }
         })
         .await;
-        if let Some(packed) = packed {
+        let wall = started.elapsed();
+        let (jobs, output_files, pack_finish) = if let Some(packed) = packed {
             let mut packed = packed.lock().await;
-            let result = match rows {
-                Ok(rows) => packed
-                    .finish(cancellation)
-                    .await
-                    .context(error::WriteStreamToFileSnafu {
-                        path: &req.location,
-                    })
-                    .and_then(|files| {
-                        Ok(DatabaseExportSummary {
-                            rows,
-                            output_files: files
-                                .into_iter()
-                                .map(|file| {
-                                    DatabaseExportFile::new(&req.location, &file, "")
-                                        .map(|f| f.location)
-                                })
-                                .collect::<Result<_>>()?,
+            let result =
+                async {
+                    let jobs = jobs?;
+                    let started = Instant::now();
+                    let files = packed.finish(cancellation).await.context(
+                        error::WriteStreamToFileSnafu {
+                            path: &req.location,
+                        },
+                    )?;
+                    let pack_finish = started.elapsed();
+                    let output_files = files
+                        .into_iter()
+                        .map(|file| {
+                            DatabaseExportFile::new(&req.location, &file, "").map(|f| f.location)
                         })
-                    }),
-                Err(error) => Err(error),
-            };
+                        .collect::<Result<_>>()?;
+                    Ok((jobs, output_files, Some(pack_finish)))
+                }
+                .await;
             if result.is_err()
                 && let Err(error) = packed.abort().await
             {
                 common_telemetry::warn!(error; "Failed to abort Metric pack");
             }
-            result
+            result?
         } else {
-            Ok(DatabaseExportSummary {
-                rows: rows?,
-                output_files,
-            })
-        }
+            (jobs?, output_files, None)
+        };
+        info!(
+            "{}",
+            format_export_summary(&req.location, &jobs, wall, pack_finish)
+        );
+        Ok(DatabaseExportSummary {
+            rows: jobs.iter().map(|job| job.rows).sum(),
+            output_files,
+        })
     }
 }
 
-async fn run_database_export_jobs<J, F: Future<Output = Result<usize>>>(
+async fn run_database_export_jobs<J, T, F: Future<Output = Result<T>>>(
     jobs: impl IntoIterator<Item = J>,
     parallelism: usize,
     cancellation: &CancellationToken,
     mut run: impl FnMut(J, CancellationToken) -> F,
-) -> Result<usize> {
+) -> Result<Vec<T>> {
     let token = CancellationToken::new();
     let mut jobs = jobs.into_iter();
     let mut active = FuturesUnordered::new();
     let mut first_error = None;
-    let mut rows = 0;
+    let mut finished = Vec::new();
     loop {
         while first_error.is_none()
             && !cancellation.is_cancelled()
@@ -355,7 +371,7 @@ async fn run_database_export_jobs<J, F: Future<Output = Result<usize>>>(
             result = active.next() => result,
         };
         match result {
-            Some(Ok(count)) => rows += count,
+            Some(Ok(output)) => finished.push(output),
             Some(Err(err)) => {
                 if !cancellation.is_cancelled() || first_error.is_none() {
                     retain_error(&mut first_error, err);
@@ -367,7 +383,7 @@ async fn run_database_export_jobs<J, F: Future<Output = Result<usize>>>(
     }
     match first_error {
         Some(err) => Err(err),
-        None => Ok(rows),
+        None => Ok(finished),
     }
 }
 
@@ -420,7 +436,7 @@ mod tests {
                             InvalidDatabaseExportSnafu {
                                 reason: "drain error",
                             }
-                            .fail()
+                            .fail::<()>()
                         }
                     })
                     .await
@@ -454,7 +470,7 @@ mod tests {
     async fn cancellation_before_admission_and_successful_refill() {
         let token = CancellationToken::new();
         token.cancel();
-        let result = run_database_export_jobs(0..4, 2, &token, |_, _| async {
+        let result: Result<Vec<()>> = run_database_export_jobs(0..4, 2, &token, |_, _| async {
             panic!("cancelled job admitted")
         })
         .await;
@@ -469,7 +485,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(result, 21);
+        assert_eq!(result.into_iter().sum::<usize>(), 21);
         assert_eq!(started.load(Ordering::SeqCst), 7);
     }
 }

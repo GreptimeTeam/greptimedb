@@ -30,6 +30,7 @@ use snafu::ResultExt;
 use table::TableRef;
 use table::requests::{CopyDatabaseRequest, CopyDirection, CopyTableRequest};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use crate::error;
 use crate::statement::StatementExecutor;
@@ -37,6 +38,7 @@ use crate::statement::database_copy::{
     database_import_source, parse_parallelism_from_option_map, prepare_database_export_files,
     validate_database_directory, validate_database_export_layout,
 };
+use crate::statement::export_timing::format_export_summary;
 
 pub(crate) const COPY_DATABASE_TIME_START_KEY: &str = "start_time";
 pub(crate) const COPY_DATABASE_TIME_END_KEY: &str = "end_time";
@@ -92,6 +94,7 @@ impl StatementExecutor {
 
         let mut tasks = Vec::with_capacity(num_tables);
         let semaphore = Arc::new(Semaphore::new(parallelism));
+        let started = Instant::now();
 
         for (i, (table, output)) in tables.into_iter().zip(outputs).enumerate() {
             let table_name = table.table_info().name.clone();
@@ -120,13 +123,20 @@ impl StatementExecutor {
                     "Copy table({}/{}): {} to {}",
                     table_no, num_tables, full_table_name, table_file
                 );
-                self.copy_captured_table_to(table, copy_table_req, moved_ctx)
-                    .await
+                let stats = self
+                    .copy_captured_table_to(table, copy_table_req, moved_ctx)
+                    .await?;
+                info!("Export job finished: {stats}");
+                Ok::<_, error::Error>(stats)
             });
         }
 
-        let results = try_join_all(tasks).await?;
-        let exported_rows = results.into_iter().sum();
+        let jobs = try_join_all(tasks).await?;
+        info!(
+            "{}",
+            format_export_summary(&req.location, &jobs, started.elapsed(), None)
+        );
+        let exported_rows = jobs.iter().map(|job| job.rows).sum();
         Ok(Output::new_with_affected_rows(exported_rows))
     }
 
