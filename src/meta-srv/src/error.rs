@@ -1093,6 +1093,7 @@ impl ErrorExt for Error {
             | Error::DeserializePartitionExpr { source, .. } => source.status_code(),
 
             Error::Unsupported { .. } => StatusCode::Unsupported,
+            Error::ProcedureNotFound { .. } => StatusCode::ResourceNotFound,
 
             Error::MissingRequiredParameter { .. }
             | Error::MissingRequestHeader { .. }
@@ -1104,7 +1105,6 @@ impl ErrorExt for Error {
             | Error::UnsupportedSelectorType { .. }
             | Error::InvalidArguments { .. }
             | Error::ManualGcRejectedByMaintenanceMode { .. }
-            | Error::ProcedureNotFound { .. }
             | Error::TooManyPartitions { .. }
             | Error::TomlFormat { .. }
             | Error::HandlerNotFound { .. }

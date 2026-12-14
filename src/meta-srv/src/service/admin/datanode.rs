@@ -150,6 +150,8 @@ mod tests {
     use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request, StatusCode};
+    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
+    use common_error::status_code::StatusCode as ErrorCode;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -574,25 +576,44 @@ mod tests {
         })
         .await
         .unwrap();
-        for (uri, expected) in [
+        for (uri, expected_status, code, message) in [
             (
                 "/admin/procedure/status?procedure_id=bad",
                 StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidArguments,
+                "invalid procedure id: bad",
             ),
             (
                 "/admin/procedure/status?procedure_id=00000000-0000-0000-0000-000000000001",
-                StatusCode::BAD_REQUEST,
+                StatusCode::NOT_FOUND,
+                ErrorCode::ResourceNotFound,
+                "Procedure not found: 00000000-0000-0000-0000-000000000001",
             ),
         ] {
-            let (status, body) = request(app.clone(), Method::GET, uri, Value::Null).await;
-            assert_eq!(expected, status);
-            if uri.ends_with("=bad") {
-                assert!(
-                    body["error"]
-                        .as_str()
-                        .unwrap()
-                        .contains("invalid procedure id: bad")
+            for accept in ["application/json", "text/plain"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(uri)
+                            .header("accept", accept)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(expected_status, response.status());
+                assert_eq!(
+                    response.headers()[GREPTIME_DB_HEADER_ERROR_CODE],
+                    (code as u32).to_string()
                 );
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                if accept == "text/plain" {
+                    assert!(std::str::from_utf8(&bytes).unwrap().contains(message));
+                } else {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(code as u32, body["code"]);
+                    assert!(body["error"].as_str().unwrap().contains(message));
+                }
             }
         }
         for (method, uri, body, expected) in [
@@ -617,6 +638,12 @@ mod tests {
             (
                 Method::GET,
                 "/admin/datanode/scheduling/status",
+                Value::Null,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::GET,
+                "/admin/procedure/status",
                 Value::Null,
                 StatusCode::BAD_REQUEST,
             ),

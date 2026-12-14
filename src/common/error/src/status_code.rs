@@ -51,6 +51,8 @@ pub enum StatusCode {
     SchemaTypeMismatch = 1011,
     /// The requested node is not the leader; retry against the current leader.
     NotLeader = 1012,
+    /// No resource was found for the supplied identifier.
+    ResourceNotFound = 1013,
     // ====== End of common status code ================
 
     // ====== Begin of SQL related status code =========
@@ -161,6 +163,7 @@ impl StatusCode {
             | StatusCode::Unsupported
             | StatusCode::InvalidArguments
             | StatusCode::SchemaTypeMismatch
+            | StatusCode::ResourceNotFound
             | StatusCode::InvalidSyntax
             | StatusCode::TableAlreadyExists
             | StatusCode::TableNotFound
@@ -333,7 +336,8 @@ pub fn status_to_tonic_code(status_code: StatusCode) -> Code {
         | StatusCode::DatabaseAlreadyExists
         | StatusCode::TriggerAlreadyExists
         | StatusCode::FlowAlreadyExists => Code::AlreadyExists,
-        StatusCode::TableNotFound
+        StatusCode::ResourceNotFound
+        | StatusCode::TableNotFound
         | StatusCode::RegionNotFound
         | StatusCode::TableColumnNotFound
         | StatusCode::DatabaseNotFound
