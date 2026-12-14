@@ -130,6 +130,23 @@ pub enum RegionRoleState {
 }
 
 impl RegionRoleState {
+    /// Returns whether local compaction can publish a manifest edit.
+    fn can_publish_compaction(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(
+                RegionLeaderState::Writable
+                    | RegionLeaderState::Editing
+                    | RegionLeaderState::Downgrading
+            )
+        )
+    }
+
+    /// Remote publication revalidates the captured schema and inputs under the manifest lock.
+    fn can_publish_remote_compaction(self) -> bool {
+        self.can_publish_compaction() || self == Self::Leader(RegionLeaderState::Altering)
+    }
+
     /// Returns whether a region in this state can replay pending tails: a leader that is
     /// Writable, Altering or Editing. A region with pending tails cannot enter staging; a
     /// downgrading one is leaving.
@@ -2273,7 +2290,11 @@ impl ManifestContext {
     ) -> Result<Arc<RegionManifest>> {
         let manifest = manager.manifest();
         let region_id = manifest.metadata.region_id;
-        Self::check_compaction_state(self.state.load(), region_id)?;
+        let state = self.state.load();
+        ensure!(
+            state.can_publish_remote_compaction(),
+            UpdateManifestSnafu { region_id, state }
+        );
         ensure!(
             !manager.is_stopped() && !self.is_stopped(),
             RegionStoppedSnafu { region_id }
@@ -2285,14 +2306,7 @@ impl ManifestContext {
 
     fn check_compaction_state(state: RegionRoleState, region_id: RegionId) -> Result<()> {
         ensure!(
-            matches!(
-                state,
-                RegionRoleState::Leader(
-                    RegionLeaderState::Writable
-                        | RegionLeaderState::Editing
-                        | RegionLeaderState::Downgrading
-                )
-            ),
+            state.can_publish_compaction(),
             UpdateManifestSnafu { region_id, state }
         );
         Ok(())

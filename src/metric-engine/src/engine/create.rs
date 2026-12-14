@@ -50,7 +50,6 @@ use crate::error::{
     MultipleFieldColumnSnafu, NoFieldColumnSnafu, ParseRegionIdSnafu, PhysicalRegionNotFoundSnafu,
     Result, SerializeColumnMetadataSnafu, UnexpectedRequestSnafu,
 };
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils::{
     self, append_manifest_info, encode_manifest_info_to_extensions, to_data_region_id,
     to_metadata_region_id,
@@ -186,7 +185,6 @@ impl MetricEngineInner {
         info!(
             "Created physical metric region {region_id}, primary key encoding={primary_key_encoding}, physical_region_options={physical_region_options:?}"
         );
-        PHYSICAL_REGION_COUNT.inc();
 
         // remember this table
         self.state.write().unwrap().add_physical_region(

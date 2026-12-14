@@ -571,9 +571,9 @@ impl PlanRewriter {
             return Ok(true);
         }
 
-        let commutativity = Categorizer::check_plan(plan, self.partition_cols.as_ref())?;
         if self.expand_on_next_part_cond_trans_commutative {
-            match &commutativity {
+            let comm = Categorizer::check_plan(plan, self.partition_cols.clone())?;
+            match comm {
                 Commutativity::PartialCommutative => {
                     // a small difference is that for partial commutative, we still need to
                     // push down it(so `Limit` can be pushed down)
@@ -597,7 +597,7 @@ impl PlanRewriter {
             }
         }
 
-        match commutativity {
+        match Categorizer::check_plan(plan, self.partition_cols.clone())? {
             Commutativity::Commutative => {
                 // PATCH: we should reconsider SORT's commutativity instead of doing this trick.
                 // explain: for a fully commutative SeriesDivide, its child Sort plan only serves it. I.e., that

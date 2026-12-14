@@ -166,8 +166,7 @@ pub struct QueryOptions {
     /// - `fair`: Fair divides memory available after unspillable reservations
     ///   evenly among spillable reservations and may trigger earlier spills.
     pub experimental_memory_pool_policy: QueryMemoryPoolPolicy,
-    /// Enables the experimental native PromQL execution path for compatible queries. This
-    /// path currently applies only to standalone queries using in-process region transport.
+    /// Enables the experimental native PromQL execution path for compatible queries.
     ///
     /// This is the engine-wide default. A session `SET query.experimental_native_promql = true`
     /// or a per-request `query.experimental_native_promql` option overrides it, in that order, so

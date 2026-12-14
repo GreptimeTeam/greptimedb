@@ -659,6 +659,7 @@ fn mysql_error_kind(status_code: &StatusCode) -> ErrorKind {
         | StatusCode::PlanQuery
         | StatusCode::EngineExecuteQuery
         | StatusCode::RegionNotReady
+        | StatusCode::NotLeader
         | StatusCode::RegionBusy
         | StatusCode::TableUnavailable
         | StatusCode::StorageUnavailable
@@ -878,5 +879,13 @@ mod tests {
         staged_times[0].to_mysql_bin(&mut bin, &col).unwrap();
         assert_eq!(&[0u8], bin.as_slice());
         assert_eq!(Value::Time(false, 0, 0, 0, 0, 0), decode_bin_time(&bin));
+    }
+
+    #[test]
+    fn test_not_leader_maps_to_internal_error() {
+        assert_eq!(
+            ErrorKind::ER_INTERNAL_ERROR,
+            mysql_error_kind(&StatusCode::NotLeader)
+        );
     }
 }

@@ -35,14 +35,13 @@ use std::time::Instant;
 
 use api::region::RegionResponse;
 use async_trait::async_trait;
-use common_error::ext::{BoxedError, ErrorExt, PlainError};
+use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
 use mito2::engine::MitoEngine;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
-use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::logstore::EntryId;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
@@ -139,21 +138,6 @@ pub struct MetricEngine {
 
 #[async_trait]
 impl RegionEngine for MetricEngine {
-    fn index_snapshot(
-        &self,
-        region_id: RegionId,
-    ) -> Result<Box<dyn RegionIndexSnapshot>, BoxedError> {
-        if !self.inner.is_physical_region(region_id) {
-            return Err(BoxedError::new(PlainError::new(
-                format!("Index snapshots require a physical metric region: {region_id}"),
-                StatusCode::Unsupported,
-            )));
-        }
-        self.inner
-            .mito
-            .index_snapshot(utils::to_data_region_id(region_id))
-    }
-
     /// Name of this engine
     fn name(&self) -> &str {
         METRIC_ENGINE_NAME
@@ -198,6 +182,7 @@ impl RegionEngine for MetricEngine {
                     affected_rows: rows,
                     extensions: extension_return_value,
                     metadata: Vec::new(),
+                    sketch: None,
                 })
             }
             BatchRegionDdlRequest::Alter(requests) => {
@@ -212,6 +197,7 @@ impl RegionEngine for MetricEngine {
                     affected_rows: rows,
                     extensions: extension_return_value,
                     metadata: Vec::new(),
+                    sketch: None,
                 })
             }
             BatchRegionDdlRequest::Drop(requests) => {
@@ -354,6 +340,7 @@ impl RegionEngine for MetricEngine {
             affected_rows: rows,
             extensions: extension_return_value,
             metadata: Vec::new(),
+            sketch: None,
         })
     }
 
@@ -606,6 +593,10 @@ impl RegionEngine for MetricEngine {
                 || mito.has_skip_wal_writes(utils::to_data_region_id(region_id)))
     }
 
+    fn sketch_reader(&self) -> Option<&dyn store_api::sketch::SketchReader> {
+        self.inner.mito.sketch_reader().map(|_| self as _)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -666,6 +657,15 @@ impl MetricEngine {
         self.inner.mito.clone()
     }
 
+    /// Returns whether this region is registered as a logical metric region.
+    pub fn is_logical_region(&self, region_id: RegionId) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap()
+            .is_logical_region_exist(region_id)
+    }
+
     /// Writes all physical-region groups and retains each group's outcome.
     pub async fn put_regions_batch(
         &self,
@@ -724,6 +724,7 @@ impl MetricEngine {
             affected_rows,
             extensions,
             metadata: Vec::new(),
+            sketch: None,
         })
     }
 }
@@ -827,24 +828,11 @@ mod test {
 
     use super::*;
     use crate::maybe_skip_kafka_log_store_integration_test;
+    use crate::metrics::{LOGICAL_REGION_COUNT, PHYSICAL_REGION_COUNT};
     use crate::test_util::{
-        TestEnv, build_rows, create_logical_region_request, row_schema_with_tags,
+        TestEnv, build_rows, create_logical_region_request, open_default_physical_region_request,
+        row_schema_with_tags,
     };
-
-    #[tokio::test]
-    async fn test_index_snapshot_forwarding() {
-        let env = TestEnv::new().await;
-        env.init_metric_region().await;
-        let physical = env.default_physical_region_id();
-        let snapshot = env.metric().index_snapshot(physical).unwrap();
-        assert_eq!(
-            snapshot.metadata().region_id,
-            utils::to_data_region_id(physical)
-        );
-
-        let result = env.metric().index_snapshot(env.default_logical_region_id());
-        assert_eq!(result.err().unwrap().status_code(), StatusCode::Unsupported);
-    }
 
     #[tokio::test]
     async fn test_build_series_index_forwarding() {
@@ -1468,19 +1456,7 @@ mod test {
         env.init_metric_region().await;
         let engine = env.metric();
         let physical_region_id = env.default_physical_region_id();
-        let open = || {
-            RegionRequest::Open(RegionOpenRequest {
-                engine: METRIC_ENGINE_NAME.to_string(),
-                table_dir: TestEnv::default_table_dir(),
-                path_type: PathType::Bare,
-                options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
-                    .into_iter()
-                    .collect(),
-                skip_wal_replay: false,
-                checkpoint: None,
-                requirements: Default::default(),
-            })
-        };
+        let open = || RegionRequest::Open(open_default_physical_region_request());
         let close = || RegionRequest::Close(RegionCloseRequest::default());
         // Fills the metadata cache, which outlives the close.
         engine
@@ -1920,5 +1896,115 @@ mod test {
                 .get(&logical_region_id1)
                 .is_none()
         );
+    }
+
+    /// Returns the physical and logical region counts.
+    ///
+    /// The gauges are process-global. Nextest runs each test in its own process, so no other test
+    /// moves them while a test runs.
+    fn region_counts() -> (i64, i64) {
+        (PHYSICAL_REGION_COUNT.get(), LOGICAL_REGION_COUNT.get())
+    }
+
+    async fn batch_open_physical_region(engine: &MetricEngine, physical_region_id: RegionId) {
+        let responses = engine
+            .handle_batch_open_requests(
+                1,
+                vec![(physical_region_id, open_default_physical_region_request())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(responses.len(), 1);
+        let (region_id, response) = responses.into_iter().next().unwrap();
+        assert_eq!(region_id, physical_region_id);
+        response.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_region_count_gauges_after_batch_open_and_drop() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        let (physical, logical) = region_counts();
+        env.init_metric_region().await;
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical + 1);
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical);
+
+        batch_open_physical_region(&engine, physical_region_id).await;
+        assert_eq!(PHYSICAL_REGION_COUNT.get(), physical + 1);
+        // Opening an opened region again must not count it twice.
+        let opened = region_counts();
+        batch_open_physical_region(&engine, physical_region_id).await;
+        assert_eq!(region_counts(), opened);
+
+        engine
+            .set_region_role(physical_region_id, RegionRole::Leader)
+            .unwrap();
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: true,
+                    partial_drop: false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(region_counts(), (physical, logical));
+    }
+
+    #[tokio::test]
+    async fn test_logical_region_count_after_create_close_reopen_and_drop() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let physical_region_id = env.default_physical_region_id();
+        let (physical, logical) = region_counts();
+        env.init_metric_region().await;
+        let dropped_logical_region_id = RegionId::new(4, 2);
+        env.create_logical_region(physical_region_id, dropped_logical_region_id)
+            .await;
+        assert_eq!(region_counts(), (physical + 1, logical + 2));
+
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(region_counts(), (physical, logical));
+
+        engine
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Open(open_default_physical_region_request()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(region_counts(), (physical + 1, logical + 2));
+
+        engine
+            .set_region_role(physical_region_id, RegionRole::Leader)
+            .unwrap();
+        engine
+            .handle_request(
+                dropped_logical_region_id,
+                RegionRequest::Drop(RegionDropRequest {
+                    fast_path: false,
+                    force: false,
+                    partial_drop: false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(region_counts(), (physical + 1, logical + 1));
     }
 }

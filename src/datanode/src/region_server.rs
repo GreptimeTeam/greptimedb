@@ -767,6 +767,7 @@ impl RegionServer {
             affected_rows,
             extensions,
             metadata: Vec::new(),
+            sketch: None,
         })
     }
 
@@ -970,6 +971,44 @@ impl RegionServer {
             Some(RegionEngineWithStatus::Ready(engine)) => Some(engine.clone()),
             _ => None,
         }
+    }
+
+    async fn handle_sketch_request(
+        &self,
+        request: api::v1::region::SketchRequest,
+    ) -> Result<RegionResponse> {
+        let region_id = RegionId::from_u64(request.region_id);
+        let request = store_api::sketch::SketchRequest::try_from(request)
+            .context(HandleRegionRequestSnafu { region_id })?;
+        let engine = self
+            .find_engine(region_id)?
+            .context(RegionNotFoundSnafu { region_id })?;
+        // A stale route must not supply estimates from an unconfirmed leader.
+        match engine.is_confirmed_leader(region_id) {
+            Some(true) => {}
+            None if engine
+                .as_any()
+                .downcast_ref::<MetricEngine>()
+                .is_some_and(|metric| metric.is_logical_region(region_id)) =>
+            {
+                return error::SketchReaderUnavailableSnafu { region_id }.fail();
+            }
+            _ => return RegionNotReadySnafu { region_id }.fail(),
+        }
+        let reader = engine
+            .sketch_reader()
+            .context(error::SketchReaderUnavailableSnafu { region_id })?;
+        let response = reader
+            .query(region_id, request)
+            .await
+            .context(HandleRegionRequestSnafu { region_id })?;
+        let mut result = RegionResponse::new(0);
+        result.sketch = Some(
+            response
+                .try_into()
+                .context(HandleRegionRequestSnafu { region_id })?,
+        );
+        Ok(result)
     }
 
     async fn handle_sync_region_request(&self, request: &SyncRequest) -> Result<RegionResponse> {
@@ -1231,19 +1270,20 @@ impl RegionServer {
         }
         let failed_requests_cnt = crate::metrics::REGION_SERVER_REQUEST_FAILURE_COUNT
             .with_label_values(&[request.as_ref()]);
-        let response = match &request {
+        let response = match request {
+            region_request::Body::SketchQuery(request) => self.handle_sketch_request(request).await,
             region_request::Body::Creates(_)
             | region_request::Body::Drops(_)
             | region_request::Body::Alters(_) => self.handle_batch_ddl_requests(request).await,
             region_request::Body::Sync(sync_request) => {
-                self.handle_sync_region_request(sync_request).await
+                self.handle_sync_region_request(&sync_request).await
             }
             region_request::Body::ListMetadata(list_metadata_request) => {
-                self.handle_list_metadata_request(list_metadata_request)
+                self.handle_list_metadata_request(&list_metadata_request)
                     .await
             }
             region_request::Body::RemoteDynFilter(remote_dyn_filter_request) => {
-                self.handle_remote_dyn_filter_request(remote_dyn_filter_request)
+                self.handle_remote_dyn_filter_request(&remote_dyn_filter_request)
                     .await
             }
             _ => self.handle_requests_in_serial(request).await,
@@ -1261,6 +1301,7 @@ impl RegionServer {
             affected_rows: response.affected_rows as _,
             extensions: response.extensions,
             metadata: response.metadata,
+            sketch: response.sketch,
             failures: Vec::new(),
         })
     }
@@ -1415,6 +1456,7 @@ fn encode_batch_write_response(result: BatchRegionResponse<error::Error>) -> Reg
             }),
         }),
         metadata: Vec::new(),
+        sketch: None,
         affected_rows: result.affected_rows as _,
         extensions: result.extensions,
         failures: result
@@ -2049,6 +2091,7 @@ impl RegionServerInner {
                     affected_rows: result.affected_rows,
                     extensions: result.extensions,
                     metadata: Vec::new(),
+                    sketch: None,
                 })
             }
             Err(err) => {
@@ -2157,6 +2200,7 @@ impl RegionServerInner {
                     affected_rows: result.affected_rows,
                     extensions: result.extensions,
                     metadata: Vec::new(),
+                    sketch: None,
                 })
             }
             Err(err) => {
@@ -2689,6 +2733,65 @@ mod tests {
         RecordBatches::try_new(schema, vec![batch])
             .unwrap()
             .as_stream()
+    }
+
+    #[tokio::test]
+    async fn test_sketch_request_checks_region_leadership_and_capability() {
+        use common_time::Timestamp;
+        use store_api::sketch::{SketchQuery, SketchRequest, SketchTimeRange};
+
+        let server = mock_region_server();
+        let region_id = RegionId::new(1, 1);
+        let request = SketchRequest {
+            time_range: SketchTimeRange {
+                start: Timestamp::new_millisecond(0),
+                end: Timestamp::new_millisecond(1),
+            },
+            columns: vec!["v".into()],
+            queries: vec![SketchQuery::DistinctCount],
+            sampling: None,
+        }
+        .into_proto(region_id)
+        .unwrap();
+        assert!(matches!(
+            server.handle_sketch_request(request.clone()).await,
+            Err(error::Error::RegionNotFound { .. })
+        ));
+        let mut env = TestEnv::with_prefix("logical-region-sketch").await;
+        let (metric_server, _, inserts) = metric_batch_test_regions(&mut env).await;
+        let logical_request = api::v1::region::SketchRequest {
+            region_id: inserts[0].region_id,
+            ..request.clone()
+        };
+        let error = metric_server
+            .handle_sketch_request(logical_request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::Unsupported);
+        assert_eq!(
+            error.retry_hint(),
+            common_error::ext::RetryHint::NonRetryable
+        );
+
+        for confirmed in [false, true] {
+            let (engine, _receiver) =
+                MockRegionEngine::with_custom_apply_fn("no-sketch", |engine| {
+                    engine.mock_confirmed_leader = Some(confirmed);
+                });
+            server.register_test_region(region_id, engine);
+            let error = server
+                .handle_sketch_request(request.clone())
+                .await
+                .unwrap_err();
+            if confirmed {
+                assert!(matches!(
+                    error,
+                    error::Error::SketchReaderUnavailable { .. }
+                ));
+            } else {
+                assert!(matches!(error, error::Error::RegionNotReady { .. }));
+            }
+        }
     }
 
     #[tokio::test]
