@@ -246,9 +246,10 @@ impl ObjectStoreIo {
     /// Lists from `object_seq`, including that object if it exists.
     pub(crate) async fn list_from(&self, object_seq: u64) -> Result<Vec<ListedObject>> {
         let mut listing = self.store.list_with(&self.object_prefix);
-        let start_after = object_seq.checked_sub(1).map(|seq| self.object_path(seq));
-        if let Some(path) = &start_after {
-            listing = listing.start_after(path);
+        if let Some(previous) = object_seq.checked_sub(1)
+            && self.store.info().capability().list_with_start_after()
+        {
+            listing = listing.start_after(&self.object_path(previous));
         }
         let entries = listing.await.with_context(|_| WalObjectStoreSnafu {
             operation: "list",
@@ -491,6 +492,7 @@ mod tests {
     use common_error::ext::{ErrorExt, RetryHint};
     use common_test_util::temp_dir::create_temp_dir;
     use futures::poll;
+    use object_store::layers::CapabilityOverrideLayer;
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
     use object_store::secure_fs::SecureFsRoot;
     use object_store::services::Memory;
@@ -531,6 +533,20 @@ mod tests {
                 (io.object_prefix.clone(), None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_from_without_start_after() {
+        let store = memory_store().layer(CapabilityOverrideLayer::new(|capability| {
+            capability.with_list_with_start_after(false)
+        }));
+        let io = ObjectStoreIo::new(store, "wal/datanodes/1/epochs/0").unwrap();
+        for seq in [1, 5, 9] {
+            io.put_if_absent(seq, Bytes::from_static(b"wal"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(object_seqs(io.list_from(5).await.unwrap()), vec![5, 9]);
     }
 
     /// A reader whose every read fails with a temporary error.

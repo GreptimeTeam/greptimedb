@@ -30,7 +30,7 @@ use common_telemetry::tracing::Instrument as _;
 use common_telemetry::{debug, error, info, warn};
 use common_time::Timestamp;
 use itertools::Itertools;
-use object_store::{Entry, ErrorKind, Lister};
+use object_store::{Entry, ErrorKind, Lister, ObjectStore};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt as _, ensure};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, RegionId};
@@ -949,31 +949,27 @@ impl LocalGcWorker {
     /// Create partitioned listers for concurrent file listing based on concurrency level.
     /// Returns a vector of (lister, end_boundary) pairs for parallel processing.
     async fn partition_region_files(
-        &self,
-        region_id: RegionId,
+        store: &ObjectStore,
+        region_dir: &str,
         concurrency: usize,
     ) -> Result<Vec<(Lister, Option<String>)>> {
-        let region_dir = self.access_layer.build_region_dir(region_id);
+        if concurrency <= 1 || !store.info().capability().list_with_start_after() {
+            return Ok(vec![(
+                store.lister(region_dir).await.context(OpenDalSnafu)?,
+                None,
+            )]);
+        }
 
         let partitions = gen_partition_from_concurrency(concurrency);
-        let bounds = vec![None]
-            .into_iter()
-            .chain(partitions.iter().map(|p| Some(p.clone())))
-            .chain(vec![None])
-            .collect::<Vec<_>>();
-
-        let mut listers = vec![];
-        for part in bounds.windows(2) {
-            let start = part[0].clone();
-            let end = part[1].clone();
-            let mut lister = self.access_layer.object_store().lister_with(&region_dir);
-            if let Some(s) = start {
-                lister = lister.start_after(&s);
-            }
-
-            let lister = lister.await.context(OpenDalSnafu)?;
-            listers.push((lister, end));
+        let mut listers = Vec::with_capacity(partitions.len() + 1);
+        let mut lister = store.lister_with(region_dir);
+        for end in partitions {
+            // OpenDAL's cursor is an operator-relative key, not a file name.
+            let start = format!("{}{end}", region_dir.trim_start_matches('/'));
+            listers.push((lister.await.context(OpenDalSnafu)?, Some(end)));
+            lister = store.lister_with(region_dir).start_after(&start);
         }
+        listers.push((lister.await.context(OpenDalSnafu)?, None));
 
         Ok(listers)
     }
@@ -998,17 +994,20 @@ impl LocalGcWorker {
             .max(1)
             .min(self.opt.max_concurrent_lister_per_gc_job);
 
-        let listers = self
-            .partition_region_files(region_id, concurrency)
-            .await
-            .inspect_err(|_| {
-                GC_ERRORS_TOTAL.with_label_values(&["list_failed"]).inc();
-            })?;
+        let region_dir = self.access_layer.build_region_dir(region_id);
+        let listers = Self::partition_region_files(
+            self.access_layer.object_store(),
+            &region_dir,
+            concurrency,
+        )
+        .await
+        .inspect_err(|_| {
+            GC_ERRORS_TOTAL.with_label_values(&["list_failed"]).inc();
+        })?;
         let lister_cnt = listers.len();
 
         // Concurrently list Parquet files and samples directories at the region root.
-        let mut all_entries = self
-            .list_region_files_concurrent(listers)
+        let mut all_entries = Self::list_region_files_concurrent(listers)
             .await
             .inspect_err(|_| {
                 GC_ERRORS_TOTAL.with_label_values(&["list_failed"]).inc();
@@ -1110,7 +1109,6 @@ impl LocalGcWorker {
     /// Concurrently list all files in the region directory using the provided listers.
     /// Returns a vector of all file entries found across all partitions.
     async fn list_region_files_concurrent(
-        &self,
         listers: Vec<(Lister, Option<String>)>,
     ) -> Result<Vec<Entry>> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
@@ -1517,6 +1515,41 @@ fn gen_partition_from_concurrency(concurrency: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_gc_lists_each_partition_file_once(#[values(false, true)] supports_cursor: bool) {
+        use object_store::layers::CapabilityOverrideLayer;
+        use object_store::services::Memory;
+
+        let store =
+            ObjectStore::new(Memory::default())
+                .unwrap()
+                .layer(CapabilityOverrideLayer::new(move |capability| {
+                    capability.with_list_with_start_after(supports_cursor)
+                }));
+        let dir = "/data/region/";
+        let names = [
+            "0.parquet",
+            "4.parquet",
+            "8.parquet",
+            "c.parquet",
+            "f.parquet",
+        ];
+        for name in names {
+            store.write(&format!("{dir}{name}"), "sst").await.unwrap();
+        }
+        let listers = LocalGcWorker::partition_region_files(&store, dir, 4)
+            .await
+            .unwrap();
+        assert_eq!(listers.len(), if supports_cursor { 4 } else { 1 });
+        let entries = LocalGcWorker::list_region_files_concurrent(listers)
+            .await
+            .unwrap();
+        let mut listed: Vec<_> = entries.iter().map(|entry| entry.name()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, names);
+    }
 
     #[test]
     fn test_gen_partition_from_concurrency() {
