@@ -2953,9 +2953,10 @@ fn subquery_series_match_references() {
         let fields = rng.random_range(1..=3);
         let (outer, window) = random_window(&mut rng);
         let step = rng.random_range(1..4_000);
-        let Some(inner) = subquery_grid(outer.spec(), window, step).unwrap() else {
+        let inner = subquery_grid(outer.spec(), window, step).unwrap();
+        if inner.len == 0 {
             continue;
-        };
+        }
         let inner = Arc::new(EvalGrid::try_new(inner).unwrap());
         let schema = Arc::new(SeriesSchema {
             fields: raw_schema(fields).fields,
@@ -3008,16 +3009,16 @@ fn subquery_grid_covers_every_step_multiple_in_the_windows() {
             .step_by(step as usize)
             .filter(|point| *point > lower && point.rem_euclid(step) == 0)
             .collect();
-        let actual = subquery_grid(spec, window, step)
-            .unwrap()
-            .map(|grid| {
-                EvalGrid::try_new(grid)
-                    .unwrap()
-                    .timestamps()
-                    .unwrap()
-                    .to_vec()
-            })
-            .unwrap_or_default();
+        let derived = subquery_grid(spec, window, step).unwrap();
+        let actual = if derived.len == 0 {
+            Vec::new()
+        } else {
+            EvalGrid::try_new(derived)
+                .unwrap()
+                .timestamps()
+                .unwrap()
+                .to_vec()
+        };
         assert_eq!(actual, expected, "seed {seed}");
     }
 }
@@ -4917,16 +4918,18 @@ fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
         anchor_ms: Some(600_000),
         modifier: None,
     };
-    assert_eq!(
-        subquery_grid(empty, plain, 300_000).unwrap(),
-        None,
-        "a window of an empty parent grid produced a child point"
-    );
-    assert_eq!(
-        subquery_grid(empty, anchored, 300_000).unwrap(),
-        None,
-        "an `@` anchor produced a child point out of an empty parent grid"
-    );
+    for (window, boundary_ms, what) in [
+        (plain, 900_000, "a window of an empty parent grid"),
+        (anchored, 600_000, "an `@` anchor"),
+    ] {
+        let derived = subquery_grid(empty, window, 300_000).unwrap();
+        assert_eq!(derived.len, 0, "{what} produced a child point");
+        assert_eq!(
+            (derived.start_ms, derived.step_ms),
+            (boundary_ms, 300_000),
+            "{what} moved the empty child grid off the boundary the windows would resume at"
+        );
+    }
 
     // The control: the same step over a parent holding one point does name a point.
     let parent = GridSpec::try_new(900_000, 5_000, 1).expect("a one-point parent grid");
@@ -4936,11 +4939,78 @@ fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
         anchor_ms: None,
         modifier: None,
     };
-    let child = subquery_grid(parent, plain_on_point, 300_000)
-        .unwrap()
-        .expect("a parent holding a point names a child point");
+    let child = subquery_grid(parent, plain_on_point, 300_000).unwrap();
     assert_eq!(
         (child.start_ms, child.step_ms, child.len),
         (900_000, 300_000, 1)
+    );
+}
+
+/// A grid of no points has no window to replay: an anchored window evaluates no point, and the
+/// series still closes with one chunk that holds no row. Nothing indexes the absent point, and no
+/// sample is judged against a window that cannot exist -- a histogram is not refused by a modifier
+/// whose window is never opened.
+#[test]
+fn an_anchored_window_over_a_grid_of_no_points_closes_without_a_row() {
+    let schema = raw_schema(1);
+    for anchored_at_every_point in [true, false] {
+        let window = RangeWindow {
+            range_ms: 2_000,
+            offset_ms: 0,
+            anchor_ms: Some(61_000),
+            modifier: None,
+        };
+        let mut evaluator = RangeEvaluator::with_kernel(
+            &schema,
+            grid(61_000, 1_000, 0),
+            window,
+            Box::new(probe),
+            anchored_at_every_point,
+            true,
+        )
+        .unwrap();
+        let pieces = [
+            chunk(&[(59_000, vec![Some(1.0)])], 1, 0, false),
+            chunk(&[(61_000, vec![Some(2.0)])], 1, 0, true),
+        ];
+        let chunks = collect_chunks(&mut evaluator, &pieces);
+        assert_eq!(
+            chunks.len(),
+            1,
+            "anchored at every point: {anchored_at_every_point}: the series did not close once"
+        );
+        assert!(chunks[0].is_last, "the closing chunk lost its finality");
+        assert_eq!(
+            chunks[0].series.time.len(),
+            0,
+            "a grid of no points published a row"
+        );
+    }
+
+    // A smoothed window judges a histogram against the windows it reads; a grid of no points
+    // reads none, so the modifier never refuses one.
+    let window = RangeWindow {
+        range_ms: 2_000,
+        offset_ms: 0,
+        anchor_ms: Some(61_000),
+        modifier: Some(RangeModifier::Smoothed { lookback_ms: 3_000 }),
+    };
+    let mut evaluator = RangeEvaluator::try_new(
+        &schema,
+        grid(61_000, 1_000, 0),
+        window,
+        RangeFunction::Delta,
+    )
+    .unwrap();
+    let mut closing = histogram_chunk(&schema, 1, 61_000);
+    closing.is_last = true;
+    let pieces = [histogram_chunk(&schema, 1, 59_000), closing];
+    let chunks = collect_chunks(&mut evaluator, &pieces);
+    assert_eq!(chunks.len(), 1, "the smoothed series did not close once");
+    assert!(chunks[0].is_last, "the closing chunk lost its finality");
+    assert_eq!(
+        chunks[0].series.time.len(),
+        0,
+        "a smoothed window over no points published a row"
     );
 }

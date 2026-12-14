@@ -15053,3 +15053,29 @@ fn an_instant_selection_over_a_grid_of_no_points_closes_without_a_row() {
     let out = run(&mut execution);
     assert_eq!(decided(&out), vec![(0, Some(3.0))]);
 }
+
+/// The earliest millisecond a grid can start at is still a start: a grid of no points there selects
+/// nothing, whatever a source hands the selection, and the series closes with one chunk that holds
+/// no row. The absent last point is not a bound to derive a candidate span from.
+#[test]
+fn an_instant_selection_over_an_empty_grid_at_the_first_millisecond_closes_without_a_row() {
+    let empty = grid(i64::MIN, 300_000, 0);
+    let schema = raw_schema();
+    let tree = NativeTree::try_new(instant(input(), 300_000, 0, Arc::clone(&empty))).unwrap();
+    let mut execution = executor(&tree, pool());
+    execution
+        .push_raw(
+            InputId::new(0),
+            raw_chunk(&schema, &[i64::MIN], &[3.0], true),
+        )
+        .unwrap();
+    let out = run(&mut execution);
+    assert_eq!(out.len(), 1, "the series has to close exactly once");
+    assert!(out[0].is_last, "the closing chunk lost its finality");
+    assert_eq!(
+        out[0].series.time.len(),
+        0,
+        "a grid of no points published a row"
+    );
+    assert_eq!(decided(&out), Vec::new());
+}

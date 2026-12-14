@@ -4896,17 +4896,14 @@ fn an_aggregate_binds_the_kind_its_direct_input_answers_with() {
 const LITERAL_BODY: &str =
     r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
 
-/// [`execute_compiled_at`] without the panics, so a test can read the error a run reports, and with
-/// the source chunks it pushes into the tree's only input.
-fn try_execute_compiled_at(
-    query: &str,
-    at: u64,
+/// [`execute_compiled_statement`] without the panics, so a test can read the error a run reports,
+/// and with the source chunks it pushes into the tree's only input.
+fn try_execute_compiled_statement(
+    stmt: &EvalStmt,
     chunks: Vec<RawSeriesChunk>,
 ) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
-    let at = Duration::from_secs(at);
-    let stmt = eval_stmt_between(query, at, at);
     let tree = compile_selectors(
-        &stmt,
+        stmt,
         &|_| Ok(raw_schema()),
         SeriesOrdering::KeyThenTime,
         Some(FieldKind::Float),
@@ -4923,6 +4920,16 @@ fn try_execute_compiled_at(
     }
     out.extend(execution.finish()?);
     Ok(out)
+}
+
+/// [`try_execute_compiled_statement`] at one instant `at` seconds after the epoch.
+fn try_execute_compiled_at(
+    query: &str,
+    at: u64,
+    chunks: Vec<RawSeriesChunk>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
+    let at = Duration::from_secs(at);
+    try_execute_compiled_statement(&eval_stmt_between(query, at, at), chunks)
 }
 
 /// A subquery whose window `(640s, 700s]` holds no 5m boundary names no evaluation point, so the
@@ -5070,5 +5077,63 @@ fn zero_grid_empty_selector_window_answers_nothing_with_or_without_a_chunk() {
         answered(&absent),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "absent_over_time did not answer 1 from its empty presence fold"
+    );
+}
+
+/// A subquery nested in a window that names no point has no point of its own either, even when its
+/// own window is `@`-anchored: an anchor cannot give a fold an instant its parent never names, so a
+/// literal body stays unevaluated and the answer is nothing. Where the parent does name the
+/// anchored instant, the same nested fold answers its body.
+#[test]
+fn zero_grid_anchored_subquery_of_an_empty_window_names_no_point() {
+    let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 600)[1m:5m] offset 20s)";
+    let empty = try_execute_compiled_at(query, 720, Vec::new())
+        .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
+    assert!(
+        answered(&empty).is_empty(),
+        "`{query}` answered {empty:?} at an empty window"
+    );
+    assert_eq!(empty.len(), 1, "`{query}` did not close its series once");
+    assert!(empty[0].is_last, "`{query}` lost the closing chunk");
+
+    // At 620s the enclosing window names the 5m boundary at 600s, so the anchored fold reads its
+    // literal there.
+    assert_eq!(
+        answered(
+            &try_execute_compiled_at(query, 620, Vec::new())
+                .unwrap_or_else(|error| panic!("`{query}` failed at a named point: {error}"))
+        ),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "`{query}` lost the sample its named point reads"
+    );
+}
+
+/// The last millisecond a statement can name is still an instant: its subquery window `(max - 1m,
+/// max]` holds no multiple of the 5m step, so the fold answers nothing, and the step boundary past
+/// `i64` that the window does not reach is not an instant to fail on.
+#[test]
+fn zero_grid_statement_at_the_last_instant_answers_nothing() {
+    let max_ms = i64::MAX as u64;
+    let stmt = EvalStmt {
+        expr: promql_parser::parser::parse("sum_over_time(vector(1)[1m:5m])").unwrap(),
+        start: UNIX_EPOCH + Duration::from_millis(max_ms),
+        end: UNIX_EPOCH + Duration::from_millis(max_ms),
+        interval: Duration::from_secs(5),
+        lookback_delta: Duration::from_secs(5),
+    };
+    let out = try_execute_compiled_statement(&stmt, Vec::new())
+        .unwrap_or_else(|error| panic!("the last instant failed to answer: {error}"));
+    assert!(
+        answered(&out).is_empty(),
+        "the last instant answered {out:?}"
+    );
+
+    // The control: the same window one 5m step earlier does hold its boundary.
+    let named = try_execute_compiled_at("sum_over_time(vector(1)[1m:5m])", 300, Vec::new())
+        .unwrap_or_else(|error| panic!("a window holding a boundary failed: {error}"));
+    assert_eq!(
+        answered(&named),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "a window holding a boundary lost its point"
     );
 }

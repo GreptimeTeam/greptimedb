@@ -1877,28 +1877,31 @@ fn subquery_window_and_step(
 
 /// Derives the [`SubqueryGrid`] of `subquery`, whose outer statement is evaluated on `outer`.
 ///
-/// The child grid has one point per `step` over the interval the subquery's window reads. `None`
-/// when that interval contains no step boundary. Errors on a zero step or an out-of-range duration.
+/// The child grid has one point per `step` over the interval the subquery's window reads, and no
+/// point at all when that interval holds no step boundary: its own [`GridSpec::len`] is the one
+/// description of the empty case, so every caller reads it there instead of inventing a point or a
+/// second empty grid. Errors on a zero step or an out-of-range duration.
 pub(crate) fn subquery_child_grid(
     stmt: &EvalStmt,
     outer: &EvalGrid,
     subquery: &SubqueryExpr,
-) -> Result<Option<SubqueryGrid>> {
+) -> Result<SubqueryGrid> {
     let (window, step_ms) = subquery_window_and_step(stmt, subquery)?;
-    let Some(spec) = subquery_grid(outer.spec(), window, step_ms)? else {
-        return Ok(None);
-    };
+    let spec = subquery_grid(outer.spec(), window, step_ms)?;
     // Keep subquery grids deferred: selector binding needs only their spec endpoints, not a
     // materialized timestamp vector proportional to the range.
     let grid = Arc::new(EvalGrid::try_deferred(spec).map_err(grid_error)?);
-    Ok(Some(SubqueryGrid { window, grid }))
+    Ok(SubqueryGrid { window, grid })
 }
 
 /// Binds `function` over `subquery`, whose inner expression is compiled on the subquery's child
 /// grid. The window's `input_grid` is that child grid; its output grid is the enclosing one.
 ///
-/// A subquery whose grid names no evaluation point feeds the window an empty input; see
-/// [`empty_subquery_window`].
+/// A child grid that names no evaluation point makes the body read nothing: every window of the
+/// fold is empty, so no sample reaches a selector in it, while the body keeps its own fields and
+/// shapes. That is what leaves the fold's answer to the kernel -- `absent_over_time` still answers
+/// at each point its presence fold finds no sample at, and a set operation over the empty input
+/// still answers its other operand -- and it is never a point invented to stand in for one.
 fn subquery_window(
     context: &Context,
     name: &str,
@@ -1913,13 +1916,11 @@ fn subquery_window(
             expr.value_type()
         )));
     }
-    let Some(SubqueryGrid {
+    let SubqueryGrid {
         window,
         grid: child_grid,
-    }) = subquery_child_grid(context.stmt, &context.grid, subquery)?
-    else {
-        return empty_subquery_window(context, function, subquery);
-    };
+    } = subquery_child_grid(context.stmt, &context.grid, subquery)?;
+    let reads_nothing = context.reads_nothing || child_grid.spec().len == 0;
     let inner = compile_expr(
         &Context {
             stmt: context.stmt,
@@ -1927,7 +1928,7 @@ fn subquery_window(
             inputs: context.inputs,
             ordering: context.ordering,
             grid: Arc::clone(&child_grid),
-            reads_nothing: context.reads_nothing,
+            reads_nothing,
             value_field: Arc::clone(&context.value_field),
             source_kind: context.source_kind,
         },
@@ -1955,96 +1956,6 @@ fn subquery_window(
         },
         output,
     })
-}
-
-/// Binds `function` over a `subquery` whose grid names no evaluation point.
-///
-/// The subquery names no evaluation instant, so it selects no sample: every window of the fold is
-/// empty and the fold answers nothing, whatever its body computes. The body is compiled on its own
-/// fields over [`empty_input_grid`], which names no point either, so a body that publishes samples
-/// without reading any publishes none. Keeping the body's own grid off the windows, rather than the
-/// body's shapes out of the compiler, leaves the fold's answer to the kernel: `absent_over_time`
-/// still answers at each point its presence fold finds no sample at, and a set operation over the
-/// empty input still answers its other operand.
-fn empty_subquery_window(
-    context: &Context,
-    function: RangeFunction,
-    subquery: &SubqueryExpr,
-) -> Result<NativeNode> {
-    let SubqueryExpr { expr, .. } = subquery;
-    let (window, step_ms) = subquery_window_and_step(context.stmt, subquery)?;
-    let input_grid = empty_input_grid(&context.grid, &window, step_ms)?;
-    let inner = compile_expr(
-        &Context {
-            stmt: context.stmt,
-            bindings: context.bindings,
-            inputs: context.inputs,
-            ordering: context.ordering,
-            grid: Arc::clone(&input_grid),
-            reads_nothing: true,
-            value_field: Arc::clone(&context.value_field),
-            source_kind: context.source_kind,
-        },
-        expr,
-    )?;
-
-    let inner_schema = inner
-        .output
-        .samples()
-        .ok_or_else(|| DataFusionError::Internal("subquery body did not produce samples".into()))?;
-    let output = NativeType::Samples(Arc::new(SeriesSchema {
-        fields: Arc::clone(&inner_schema.fields),
-        eval_grid: Some(Arc::clone(&context.grid)),
-    }));
-
-    Ok(NativeNode {
-        expr: NativeExpr::Window {
-            input: Box::new(inner),
-            op: BoundWindow {
-                function,
-                window,
-                input_grid: Some(input_grid),
-                output_grid: Arc::clone(&context.grid),
-            },
-        },
-        output,
-    })
-}
-
-/// The empty grid the body of a subquery whose grid names no evaluation point is evaluated on.
-///
-/// It starts at the first multiple of the subquery's own step after its earliest window opens --
-/// the boundary [`promql::range_eval::subquery_grid`] would have started a non-empty grid at -- and
-/// names no point. The fold shifts its input by the fold offset, so it reads `(end - range, end]` at
-/// the window whose end is `end` in the shifted timeline, that is `(end - fold - range, end - fold]`
-/// in the sample's own; the earliest of those windows ends at `outer.start_ms - fold_offset`.
-fn empty_input_grid(outer: &EvalGrid, window: &RangeWindow, step_ms: i64) -> Result<Arc<EvalGrid>> {
-    let outer = outer.spec();
-    let fold_offset = match window.anchor_ms {
-        Some(anchor) => anchor
-            .checked_sub(window.offset_ms)
-            .and_then(|end| outer.start_ms.checked_sub(end)),
-        None => Some(window.offset_ms),
-    };
-    let start = fold_offset
-        .map(|fold_offset| {
-            let open =
-                i128::from(outer.start_ms) - i128::from(fold_offset) - i128::from(window.range_ms);
-            (open.div_euclid(i128::from(step_ms)) + 1) * i128::from(step_ms)
-        })
-        .and_then(|start| i64::try_from(start).ok())
-        .ok_or_else(|| {
-            DataFusionError::Plan(format!(
-                "the subquery's window from {}ms over {}ms is out of range",
-                outer.start_ms, window.range_ms
-            ))
-        })?;
-    let spec = GridSpec::try_new(start, step_ms, 0).map_err(|error| {
-        DataFusionError::Plan(format!("the subquery's grid is invalid: {error}"))
-    })?;
-    EvalGrid::try_deferred(spec)
-        .map(Arc::new)
-        .map_err(|error| DataFusionError::Plan(format!("the subquery's grid is invalid: {error}")))
 }
 
 /// Compiles a bare selector into an instant selection: the last sample within the lookback at each
