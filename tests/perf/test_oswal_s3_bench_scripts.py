@@ -1039,6 +1039,22 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             for name in ("metrics.prom", "metrics-restart.prom", "server.log", "server-restart.log"):
                 self.assertTrue((cell / name).exists(), name)
 
+    def test_a_failed_scrape_before_the_idle_window_stops_the_server_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            groups = json.dumps([{"name": "idle", "configs": "D", "idle_seconds": 1}])
+            # grep cannot write the filtered copy of the first scrape; a second one would succeed.
+            grep = ('#!/usr/bin/env bash\n[[ "$*" != *metrics.all* || -e "$FAKE_LOG.grep" ]] || '
+                    '{ touch "$FAKE_LOG.grep"; exit 2; }\nexec /usr/bin/grep "$@"\n')
+            cells, _, log, _ = self.run_cells(root, load_rc=0, groups=groups, bins={"grep": grep})
+            self.assertNotEqual(cells.returncode, 0)
+            cell = root / "results" / "cells" / "idle-1-8-D"
+            self.assertEqual(json.loads((cell / "cell.json").read_text())["exit_code"], 4)
+            self.assertEqual(log.count("http://127.0.0.1:4000/metrics"), 1)
+            self.assertIn("docker stop -t 120 fakecid", log)
+            self.assertTrue((cell / "server.log").exists())
+            self.assertFalse((cell / "metrics-idle.prom").exists())
+
     def test_an_idle_window_scrapes_before_and_after_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1317,7 +1333,6 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertEqual((recorded["exit_code"], recorded["metrics_scraped"]), (4, False))
             self.assertFalse((cell / "metrics.prom").exists())
             self.assertNotIn("docker kill", log)
-            # The server is scraped once, then stopped and its log kept.
             self.assertEqual(log.count("http://127.0.0.1:4000/metrics"), 1)
             self.assertIn("docker stop -t 120 fakecid", log)
             self.assertTrue((cell / "server.log").exists())

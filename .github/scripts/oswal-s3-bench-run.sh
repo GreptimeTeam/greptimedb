@@ -466,7 +466,7 @@ cell() {
     fi
     # An idle window: what the server sends with no writes, between two scrapes.
     if jq -e '.idle_seconds > 0' <<< "$spec" >/dev/null; then
-        phase=-idle; scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }; phase=
+        phase=-idle; scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server; exit 4; }; phase=
         sleep "$(jq -r .idle_seconds <<< "$spec")"
     fi
     if jq -e '.restart' <<< "$spec" >/dev/null; then restart; fi
