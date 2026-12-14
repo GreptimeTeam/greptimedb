@@ -191,7 +191,7 @@ restart() {
     [[ "$count" == "$(jq .rows <<< "$spec")" ]] || { echo "$id: $count rows after restart" >&2; exit 5; }
     table_id=$(sql "SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '$table'" \
         | jq -er '.output[0].records.rows[0][0]')
-    scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }
+    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server; exit 4; }
     # The log is complete once the server has stopped.
     stop_server
     # Rows a flush committed before the kill come back from SSTs, so the table's regions must have

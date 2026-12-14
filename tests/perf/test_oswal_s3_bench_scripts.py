@@ -862,10 +862,15 @@ print(json.dumps({"output": [{"records": {"rows": [[f"p{i}", i, int(n), 1] for i
         "$FAKE_REGION_ROWS"; exit 0; }
 done
 for arg in "$@"; do
-    [[ "$arg" != *information_schema.tables* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_TABLE_ID:-1024}]]}}]}"; exit 0; }
+    # Only the lookup of the loaded table answers its ID; any other lookup answers another table first.
+    [[ "$arg" != *"information_schema.tables WHERE table_schema = 'public' AND table_name = 'agent_observations'"* ]] \
+        || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_TABLE_ID:-1024}]]}}]}"; exit 0; }
+    [[ "$arg" != *information_schema.tables* ]] || { echo '{"output": [{"records": {"rows": [[1], [1024]]}}]}'; exit 0; }
     [[ "$arg" != */v1/sql* ]] || { echo "{\"output\": [{\"records\": {\"rows\": [[${FAKE_COUNT:-6000}]]}}]}"; exit 0; }
     [[ "$arg" != */metrics ]] || {
         [[ "$FAKE_METRICS_RC" == 0 ]] || exit "$FAKE_METRICS_RC"
+        # FAKE_RESTART_METRICS_RC fails every scrape of a server after the first.
+        [[ -z "${FAKE_RESTART_METRICS_RC:-}" || $(cat "$FAKE_LOG.runs") == 1 ]] || exit "$FAKE_RESTART_METRICS_RC"
         # FAKE_UNWRITABLE leaves no room for the filtered copy; FAKE_UNRELATED answers with no kept family.
         [[ -z "${FAKE_UNWRITABLE:-}" ]] || for cell in "$RESULTS"/cells/*/; do mkdir -p "$cell/metrics.prom"; done
         [[ -z "${FAKE_UNRELATED:-}" ]] || { echo 'other_total 2'; exit 0; }
@@ -896,7 +901,7 @@ done
 
 
 CELL_SWITCHES = ("FAKE_FLUSHES", "FAKE_FLUSH_REASON", "FAKE_UNWRITABLE", "FAKE_UNRELATED", "FAKE_REPLAY", "FAKE_REPLAYED",
-                 "FAKE_REPLAYED_TABLE", "FAKE_TABLE_ID")
+                 "FAKE_REPLAYED_TABLE", "FAKE_TABLE_ID", "FAKE_FULL_METRICS", "FAKE_RESTART_METRICS_RC")
 
 
 class CellLifecycleTest(unittest.TestCase):  # the run script against fake docker and curl
@@ -1079,11 +1084,11 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         old = os.environ.copy()
         os.environ.update({"OSWAL_SQL_URL": f"http://127.0.0.1:{server.server_port}/v1/sql",
                            "FAKE_KILL_FLAG": str(flag), "FAKE_FOUND": str(found), "FAKE_BATCH_ROWS": "1000",
-                           "OSWAL_SAMPLE_SECONDS": "0.2", "FAKE_SAMPLE_RC": str(sample_rc),
-                           "FAKE_FULL_METRICS": full_metrics})
+                           "OSWAL_SAMPLE_SECONDS": "0.2", "FAKE_SAMPLE_RC": str(sample_rc)})
         try:
             return self.run_cells(root, load_rc=0, metrics_rc=metrics_rc, groups=groups,
-                                  count=(env or {}).get("FAKE_COUNT", 6000), env=env)
+                                  count=(env or {}).get("FAKE_COUNT", 6000),
+                                  env={"FAKE_FULL_METRICS": full_metrics} | (env or {}))
         finally:
             os.environ.clear()
             os.environ.update(old)
@@ -1263,6 +1268,21 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
             self.assertIn("1-8-D: the restart replayed 5998 loaded rows from the WAL", cells.stderr)
             recorded = json.loads((root / "results" / "cells" / "1-8-D" / "cell.json").read_text())
             self.assertEqual((recorded["exit_code"], recorded["restart_count"]), (13, 6000))
+
+    def test_a_failed_scrape_of_the_restarted_server_stops_it_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cells, _, log, _ = self.run_cells(root, load_rc=0, restart=True, configs="D",
+                                              env={"FAKE_REPLAYED": "6000", "FAKE_RESTART_METRICS_RC": "7"})
+            self.assertNotEqual(cells.returncode, 0)
+            cell = root / "results" / "cells" / "1-8-D"
+            recorded = json.loads((cell / "cell.json").read_text())
+            self.assertEqual((recorded["exit_code"], recorded["restart_scraped"]), (4, False))
+            # One scrape of each server, and the restarted one is stopped and its log kept.
+            self.assertEqual(log.count("http://127.0.0.1:4000/metrics"), 2)
+            self.assertEqual(log.count("docker stop -t 120 fakecid"), 1)
+            self.assertFalse((cell / "metrics-restart.prom").exists())
+            self.assertTrue((cell / "server-restart.log").exists())
 
     def test_a_restart_that_logs_no_replay_of_the_loaded_table_fails_the_cell(self):
         with tempfile.TemporaryDirectory() as directory:
