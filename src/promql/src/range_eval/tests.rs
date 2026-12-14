@@ -5179,3 +5179,41 @@ fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
         assert_eq!((derived.start_ms, derived.step_ms), (start, 300_000));
     }
 }
+
+/// A grid of no points reads no window, so its fold offset is never applied to a sample: a window
+/// whose anchor and offset do not fit `i64` still builds an evaluator that answers nothing and
+/// closes once. A grid that does name a point keeps refusing that window.
+#[test]
+fn an_empty_grid_replays_no_window_without_a_representable_fold_offset() {
+    let schema = raw_schema(1);
+    let window = RangeWindow {
+        range_ms: 2_000,
+        offset_ms: 1,
+        anchor_ms: Some(0),
+        modifier: None,
+    };
+    let empty = grid(i64::MAX, 300_000, 0);
+    assert!(
+        super::fold_offset(empty.spec(), window).is_err(),
+        "the fixture does not overflow the fold offset"
+    );
+    let mut evaluator = RangeEvaluator::try_new(&schema, empty, window, RangeFunction::SumOverTime)
+        .unwrap_or_else(|error| panic!("an empty grid failed on its fold offset: {error}"));
+    let chunks = collect_chunks(
+        &mut evaluator,
+        &[chunk(&[(i64::MAX, vec![Some(1.0)])], 1, 0, true)],
+    );
+    assert_eq!(chunks.len(), 1, "the series did not close once");
+    assert!(chunks[0].is_last, "the closing chunk lost its finality");
+    assert_eq!(
+        chunks[0].series.time.len(),
+        0,
+        "a grid of no points published a row"
+    );
+
+    let one = grid(i64::MAX, 300_000, 1);
+    assert!(
+        RangeEvaluator::try_new(&schema, one, window, RangeFunction::SumOverTime).is_err(),
+        "a grid that names a point admitted an unrepresentable fold offset"
+    );
+}
