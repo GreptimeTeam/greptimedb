@@ -917,7 +917,7 @@ class CellLifecycleTest(unittest.TestCase):  # the run script against fake docke
         disk = "/dev/nvme1n1"
         formatted = [f"umount {disk}", f"mkfs.ext4 -q -F {disk}", f"mount -o noatime {disk} {{wal}}"]
         for smoke, expected in (("true", []), ("false", formatted)):
-            with tempfile.TemporaryDirectory() as directory:
+            with self.subTest(smoke=smoke), tempfile.TemporaryDirectory() as directory:
                 wal = f"{directory}/wal"
                 bins = {"lsblk": f"""echo "$*" >> "$RESULTS/lsblk.log"
 printf '%s\\n' '/dev/nvme0n1 Amazon Elastic Block Store' '{disk} Amazon EC2 NVMe Instance Storage'""",
