@@ -5051,16 +5051,18 @@ fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
         anchor_ms: Some(600_000),
         modifier: None,
     };
-    for (window, boundary_ms, what) in [
-        (plain, 900_000, "a window of an empty parent grid"),
-        (anchored, 600_000, "an `@` anchor"),
+    // An empty parent derives no boundary at all: the child grid carries the parent's start and
+    // names no point, with or without an anchor.
+    for (window, what) in [
+        (plain, "a window of an empty parent grid"),
+        (anchored, "an `@` anchor"),
     ] {
         let derived = subquery_grid(empty, window, 300_000).unwrap();
         assert_eq!(derived.len, 0, "{what} produced a child point");
         assert_eq!(
             (derived.start_ms, derived.step_ms),
-            (boundary_ms, 300_000),
-            "{what} moved the empty child grid off the boundary the windows would resume at"
+            (900_000, 300_000),
+            "{what} moved the empty child grid off the parent's start"
         );
     }
 
@@ -5146,4 +5148,34 @@ fn an_anchored_window_over_a_grid_of_no_points_closes_without_a_row() {
         0,
         "a smoothed window over no points published a row"
     );
+}
+
+/// An empty parent grid names no instant, so it has no fold offset to derive a child point from:
+/// an anchor and an offset whose difference does not fit `i64` describe a window nobody reads, and
+/// the child grid stays empty instead of failing the statement.
+#[test]
+fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
+    let extreme_anchor = 9_223_372_036_854_775;
+    for (start, anchor) in [
+        // The parent starts before the anchor end is reachable downwards.
+        (i64::MIN + 1, extreme_anchor),
+        // The anchor is far below the parent, so `start - (anchor - offset)` is past `i64::MAX`.
+        (extreme_anchor, i64::MIN + 1),
+    ] {
+        let outer = GridSpec::try_new(start, 300_000, 0).expect("a zero-length parent grid");
+        let window = RangeWindow {
+            range_ms: 60_000,
+            offset_ms: -1,
+            anchor_ms: Some(anchor),
+            modifier: None,
+        };
+        assert!(
+            super::fold_offset(outer, window).is_err(),
+            "the fixture does not overflow the fold offset"
+        );
+        let derived = subquery_grid(outer, window, 300_000)
+            .unwrap_or_else(|error| panic!("an empty parent failed on its fold offset: {error}"));
+        assert_eq!(derived.len, 0, "an empty parent produced a child point");
+        assert_eq!((derived.start_ms, derived.step_ms), (start, 300_000));
+    }
 }

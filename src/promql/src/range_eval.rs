@@ -1911,6 +1911,13 @@ pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Resu
             "subquery step must be positive, got {step_ms} ms"
         )));
     }
+    // An empty parent names no instant, so no window of its is read and its fold offset is never
+    // needed: an anchor and an offset that do not fit `i64` describe a window nobody reads, and
+    // failing on it would refuse a statement whose answer is nothing.
+    if outer.len == 0 {
+        return GridSpec::try_new(outer.start_ms, step_ms, 0)
+            .map_err(|error| DataFusionError::External(Box::new(error)));
+    }
     let fold_offset = i128::from(fold_offset(outer, window)?);
     let step = i128::from(step_ms);
     let start = i128::from(outer.start_ms);
@@ -1920,7 +1927,7 @@ pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Resu
     };
     let first = ((start - fold_offset - i128::from(window.range_ms)).div_euclid(step) + 1) * step;
     let last = last_eval - fold_offset;
-    let (start_ms, len) = if outer.len == 0 || first > last {
+    let (start_ms, len) = if first > last {
         // No point is read, so a boundary past `i64` is not an error: it only says where the
         // windows would resume, and the parent's start says that when the boundary cannot.
         (i64::try_from(first).unwrap_or(outer.start_ms), 0)

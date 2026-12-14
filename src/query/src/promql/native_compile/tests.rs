@@ -5185,3 +5185,61 @@ fn zero_grid_statement_at_the_last_instant_answers_nothing() {
         "a window holding a boundary lost its point"
     );
 }
+
+/// `@ 9223372036854.775 offset -1ms` ends the window `[1m:5m]` at 9223372036854776 ms, whose 5m
+/// multiple 9223372036800000 lies inside `(9223372036794776, 9223372036854776]`: the window does
+/// name that instant, so the nested `@ 600` fold runs there and answers its literal. The next
+/// multiple is 9223372037100000, past the window end.
+#[test]
+fn zero_grid_anchored_window_keeps_the_multiple_it_holds_past_the_step() {
+    let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 600)[1m:5m] @ 9223372036854.775 offset -1ms)";
+    let stmt = eval_stmt_between(query, Duration::ZERO, Duration::ZERO);
+    let compiled = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    let (_, op) = root_window(&compiled.tree);
+    assert_eq!(
+        child_grid(op),
+        (9_223_372_036_800_000, 300_000, 1),
+        "`{query}` bound the wrong child grid"
+    );
+    for at in [0, 100, 9_223_372_036_854] {
+        let out = try_execute_compiled_at(query, at, Vec::new())
+            .unwrap_or_else(|error| panic!("`{query}` failed at {at}s: {error}"));
+        assert_eq!(
+            rows(&out),
+            vec![(0, 1.0)],
+            "`{query}` lost the sample its one named instant reads, at {at}s"
+        );
+    }
+}
+
+/// With the window ending at 9223372036860000 ms, `(9223372036800000, 9223372036860000]` holds no
+/// 5m multiple: the fold names no instant, so the nested `@ 600` fold must not run - a body whose
+/// `on()` matching duplicates would fail the statement - and the answer is no sample.
+#[test]
+fn zero_grid_nested_anchored_window_of_an_empty_parent_reads_no_point() {
+    for body in [
+        "vector(1)".to_string(),
+        format!(
+            "vector(1) - on() (vector(2) or label_replace(vector(3), \"k\", \"b\", \"src\", \".*\"))"
+        ),
+    ] {
+        let query =
+            format!("sum_over_time(sum_over_time(({body})[2m:5m] @ 600)[1m:5m] @ 9223372036860)");
+        for at in [0, 100, 9_223_372_036_854] {
+            let out = try_execute_compiled_at(&query, at, Vec::new()).unwrap_or_else(|error| {
+                panic!("`{query}` ran its nested window and reported {error} at {at}s")
+            });
+            assert!(
+                rows(&out).is_empty(),
+                "`{query}` answered {:?} at {at}s",
+                rows(&out)
+            );
+        }
+    }
+}
