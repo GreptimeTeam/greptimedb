@@ -1433,7 +1433,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // The rows of an applied write moved from in flight to the memtables, so its regions
             // may no longer need to stall. If the engine's write buffer stalls now, the flush it
             // needs retries them once it finishes.
-            if self.inflight_writes.take_retry_stalled() {
+            while self.inflight_writes.take_retry_stalled() {
                 self.maybe_flush_worker();
                 if !self.write_buffer_manager.should_stall() {
                     self.pipeline_stalled_requests().await;
@@ -1845,10 +1845,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         {
             return;
         }
-        // A reload reads the region's last entry id, and a region whose memtables are empty
-        // raises its topic's latest entry id to the WAL's latest entry. Both must see every
-        // write whose append has completed.
-        self.drain_writes(DrainReason::Periodical).await;
+        // A reload reads the region's last entry id, which must cover every acknowledged write.
+        let mut reloads = self.regions.list_regions();
+        reloads.retain(|region| region.manifest_ctx.is_reload_pending());
+        if !reloads.is_empty() {
+            self.drain_writes(DrainReason::Periodical).await;
+        }
 
         self.last_periodical_check_millis = self.time_provider.current_time_millis();
 
@@ -1858,7 +1860,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             error!(e; "Failed to flush regions periodically");
         }
         // Retries the reloads that failed, and starts those no notification started.
-        for region in self.regions.list_regions() {
+        for region in reloads {
             self.maybe_reload_region(region.region_id);
         }
     }

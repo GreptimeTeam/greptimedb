@@ -242,11 +242,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         {
             self.inflight_writes.retry_stalled = true;
         }
-        if let Some(result) = result {
-            observe_write_wal(write.submitted_at);
-            if !complete_wal(result, &mut write.region_ctxs) {
-                return;
-            }
+        observe_write_wal(write.submitted_at);
+        if let Some(result) = result
+            && !complete_wal(result, &mut write.region_ctxs)
+        {
+            return;
         }
         self.listener.on_write_wal_end().await;
         self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
@@ -974,6 +974,11 @@ impl InFlightWrites {
 
     fn engine_bytes(&self) -> usize {
         self.engine_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns whether `region_id` has writes in flight.
+    pub(crate) fn has_region(&self, region_id: RegionId) -> bool {
+        self.region_bytes.contains_key(&region_id)
     }
 
     /// Returns the estimated size of the writes of `region_id` in flight.

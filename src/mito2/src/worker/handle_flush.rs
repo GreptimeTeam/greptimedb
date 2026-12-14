@@ -670,7 +670,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Updates the latest entry id since flush of the region.
     /// **This is only used for remote WAL pruning.**
     pub(crate) fn update_topic_latest_entry_id(&mut self, region: &MitoRegionRef) {
-        if region.provider.is_remote_wal() && region.version().memtables.is_empty() {
+        // The WAL's latest entry may be a write in flight.
+        if region.provider.is_remote_wal()
+            && region.version().memtables.is_empty()
+            && !self.inflight_writes.has_region(region.region_id)
+        {
             let latest_offset = self
                 .wal
                 .store()

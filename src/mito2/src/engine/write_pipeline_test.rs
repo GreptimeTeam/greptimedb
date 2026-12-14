@@ -62,7 +62,6 @@ use crate::time_provider::mock::MockTimeProvider;
 use crate::worker::CHECK_REGION_INTERVAL;
 use crate::worker::write_test_hooks as test_hooks;
 
-/// How long a test waits for something that must happen.
 const WAIT: Duration = Duration::from_secs(10);
 
 /// Creates an engine with one worker on a durable object store WAL.
@@ -330,7 +329,6 @@ async fn test_skip_wal_write_behind_inflight_write() {
     };
     log_store.hold_creates();
     let mut writes = Vec::new();
-    // Each write's round ends with `inflight` batches in flight.
     for (inflight, rows, skip_wal) in [
         (1, build_rows(0, 3), false),
         (2, build_rows_for_key("a", 0, 1, 1), true),
@@ -893,6 +891,21 @@ async fn test_topic_latest_entry_id_waits_for_inflight_write() {
         topic_latest_entry_id < last_entry_id(&region),
         "the topic's latest entry id {topic_latest_entry_id} passes an unflushed write"
     );
+
+    // The next check runs with an append held, and the worker goes on submitting.
+    log_store.hold_creates();
+    time_provider.set_elapsed(2 * CHECK_REGION_INTERVAL.as_millis() as i64);
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let held = put_range(&engine, region_id, &schema, 3, 4);
+    assert_eq!(1, wait_paused(paused).await);
+    let (paused, resume_next) = test_hooks::pause_after_round(&region);
+    resume.send(()).unwrap();
+    let next = put_range(&engine, region_id, &schema, 4, 5);
+    assert_eq!(2, wait_paused(paused).await);
+    resume_next.send(()).unwrap();
+    log_store.release_creates();
+    assert_eq!(1, held.await.unwrap().unwrap());
+    assert_eq!(1, next.await.unwrap().unwrap());
 }
 
 /// A finished flush retries the writes its region stalled and waits for them before it ends, as a
