@@ -8177,22 +8177,32 @@ mod tests {
         assert_eq!(MAX_IN_FLIGHT_CREATES + 1, acknowledged);
     }
 
-    /// The upload queue gauges: creates in flight, sealed batches and
-    /// unpersisted bytes.
-    fn queue_gauges() -> [i64; 3] {
-        [
-            METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT.get(),
-            METRIC_OBJECT_STORE_WAL_SEALED_BATCHES.get(),
-            METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES.get(),
-        ]
+    /// Values of the upload queue gauges.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Queue {
+        creates_in_flight: i64,
+        sealed_batches: i64,
+        unpersisted_bytes: i64,
     }
 
-    fn queue_since(base: [i64; 3]) -> [i64; 3] {
+    fn queue_gauges() -> Queue {
+        Queue {
+            creates_in_flight: METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT.get(),
+            sealed_batches: METRIC_OBJECT_STORE_WAL_SEALED_BATCHES.get(),
+            unpersisted_bytes: METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES.get(),
+        }
+    }
+
+    fn queue_since(base: Queue) -> Queue {
         let current = queue_gauges();
-        [0, 1, 2].map(|index| current[index] - base[index])
+        Queue {
+            creates_in_flight: current.creates_in_flight - base.creates_in_flight,
+            sealed_batches: current.sealed_batches - base.sealed_batches,
+            unpersisted_bytes: current.unpersisted_bytes - base.unpersisted_bytes,
+        }
     }
 
-    async fn wait_for_queue(base: [i64; 3], expected: [i64; 3]) {
+    async fn wait_for_queue(base: Queue, expected: Queue) {
         wait_until(|| queue_since(base) == expected).await;
     }
 
@@ -8369,7 +8379,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let slots = MAX_IN_FLIGHT_CREATES as i64;
-        wait_for_queue(base, [slots, slots + 1, 0]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: slots,
+                sealed_batches: slots + 1,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
         tokio::time::sleep(HOLD).await;
         store.release_creates();
         for append in appends {
@@ -8413,7 +8431,15 @@ mod tests {
         // The `durable` mode has no unpersisted backlog.
         let appends = spawn_appends(&store, region_id, MAX_IN_FLIGHT_CREATES + 2).await;
         let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
-        wait_for_queue(base, [slots, slots + 2, 0]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: slots,
+                sealed_batches: slots + 2,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
 
         // Object 2 is durable, which frees its slot for the next batch, but it
         // is not indexed ahead of object 1.
@@ -8422,7 +8448,15 @@ mod tests {
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(first, object_seq);
         releases.insert(object_seq, release);
-        wait_for_queue(base, [slots, slots + 2, 0]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: slots,
+                sealed_batches: slots + 2,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
 
         // Every object but object 1 becomes durable, the last batch taking a
         // freed slot. Only object 1 holds a slot, and every batch still waits
@@ -8434,13 +8468,29 @@ mod tests {
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(first + 1, object_seq);
         release.send(true).unwrap();
-        wait_for_queue(base, [1, slots + 2, 0]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: 1,
+                sealed_batches: slots + 2,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
 
         oldest.send(true).unwrap();
         for append in appends {
             timeout(WAIT, append).await.unwrap().unwrap().unwrap();
         }
-        wait_for_queue(base, [0, 0, 0]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: 0,
+                sealed_batches: 0,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
         store.stop().await.unwrap();
     }
 
@@ -8456,7 +8506,15 @@ mod tests {
         let first = entry(&store, region_id, "a1");
         let first_bytes = first.estimated_size() as i64;
         store.append_batch(vec![first]).await.unwrap();
-        wait_for_queue(base, [0, 0, first_bytes]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: 0,
+                sealed_batches: 0,
+                unpersisted_bytes: first_bytes,
+            },
+        )
+        .await;
 
         // The create of its sealed batch fails and is repeated after a delay,
         // holding its slot meanwhile, while the next entry waits in the open
@@ -8478,11 +8536,26 @@ mod tests {
         store.allow_creates();
         timeout(WAIT, seal).await.unwrap().unwrap().unwrap();
         let sealed_bytes = store.io.get(1).await.unwrap().len() as i64;
-        assert_eq!([1, 1, sealed_bytes + second_bytes], backlog);
+        assert_eq!(
+            Queue {
+                creates_in_flight: 1,
+                sealed_batches: 1,
+                unpersisted_bytes: sealed_bytes + second_bytes
+            },
+            backlog
+        );
 
         // Once both are persisted the backlog is empty.
         store.seal_open_batch().await.unwrap();
-        wait_for_queue(base, [0, 0, 0]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: 0,
+                sealed_batches: 0,
+                unpersisted_bytes: 0,
+            },
+        )
+        .await;
         store.stop().await.unwrap();
     }
 
@@ -8498,7 +8571,15 @@ mod tests {
         append(&other, region(1), "other").await.unwrap();
         let other_release = next_parked_operation(&mut other_parked).await.1;
         let other_backlog = unpersisted_bytes(&other).await;
-        wait_for_queue(initial, [1, 1, other_backlog]).await;
+        wait_for_queue(
+            initial,
+            Queue {
+                creates_in_flight: 1,
+                sealed_batches: 1,
+                unpersisted_bytes: other_backlog,
+            },
+        )
+        .await;
 
         // Two batches are sealed, each with its create parked.
         let base = queue_gauges();
@@ -8508,7 +8589,15 @@ mod tests {
         let _releases = parked_operations(&mut parked, 2).await;
         let backlog = unpersisted_bytes(&store).await;
         assert!(backlog > 0);
-        wait_for_queue(base, [2, 2, backlog]).await;
+        wait_for_queue(
+            base,
+            Queue {
+                creates_in_flight: 2,
+                sealed_batches: 2,
+                unpersisted_bytes: backlog,
+            },
+        )
+        .await;
 
         // Its actor exits with the creates still parked and gives the
         // contribution back.
