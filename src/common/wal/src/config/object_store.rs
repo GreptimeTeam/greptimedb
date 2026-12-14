@@ -257,32 +257,32 @@ mod tests {
                     flush_interval: Duration::from_millis(9),
                     ..Default::default()
                 },
-                "flush_interval",
+                r#"flush_interval = "9ms": must be at least 10ms"#,
             ),
             (
                 ObjectStoreWalConfig {
                     max_batch_bytes: ReadableSize(0),
                     ..Default::default()
                 },
-                "max_batch_bytes",
+                r#"max_batch_bytes = "0B": must be greater than 0"#,
             ),
             (
                 ObjectStoreWalConfig {
                     max_unpersisted_bytes: ReadableSize(0),
                     ..Default::default()
                 },
-                "max_unpersisted_bytes",
+                r#"max_unpersisted_bytes = "0B": must be greater than 0"#,
             ),
             (
                 ObjectStoreWalConfig {
                     max_unpersisted_age: Duration::ZERO,
                     ..Default::default()
                 },
-                "max_unpersisted_age",
+                r#"max_unpersisted_age = "0ns": must be greater than 0"#,
             ),
         ];
-        for (config, field) in cases {
-            assert_eq!(field, config.validate().unwrap_err().field);
+        for (config, expected) in cases {
+            assert_eq!(expected, config.validate().unwrap_err().to_string());
         }
     }
 
