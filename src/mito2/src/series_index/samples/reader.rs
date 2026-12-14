@@ -210,7 +210,7 @@ pub(crate) struct SamplesReader {
 }
 impl SamplesReader {
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
-    /// normally only an upper bound; replace its rows only for proven all-zero placeholders.
+    /// normally only an upper bound; substitute it only when the producer opted in.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
         if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {

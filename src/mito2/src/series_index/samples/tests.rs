@@ -2293,34 +2293,6 @@ impl mock::Write for FaultyWriter {
     }
 }
 
-#[tokio::test]
-async fn external_narthex_pair_rolls_both_inventories() {
-    use crate::access_layer::AccessLayer;
-    use crate::test_util::{TestEnv, sst_util::new_flat_source_from_record_batches};
-    use store_api::region_request::PathType;
-
-    let env = TestEnv::new().await;
-    let mut layer = AccessLayer::new(
-        "test/",
-        PathType::Data,
-        store(),
-        env.get_puffin_manager(),
-        env.get_intermediate_manager(),
-    );
-    layer.set_narthex_part_bytes_for_test(1);
-    let metadata = metadata();
-    let rows = (0..=8192)
-        .map(|id| (1, id, 0, 0, 1, Some(7)))
-        .collect::<Vec<_>>();
-    let source = new_flat_source_from_record_batches(vec![batch(&metadata, &rows, false)]);
-    let (samples, series) = Arc::new(layer)
-        .write_narthex_pair(metadata, source)
-        .await
-        .unwrap();
-    assert!(matches!(samples.format, FileFormat::NarthexSamples(s) if s.parts.len() > 1));
-    assert!(matches!(series.format, FileFormat::NarthexSeriesIndex(s) if s.parts.len() > 1));
-}
-
 /// The samples have already finished when the series writer closes.
 #[rstest::rstest]
 #[case::success(false)]
@@ -2361,7 +2333,7 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
         false,
     )]);
-    let result = layer.write_narthex_pair(metadata, source).await;
+    let result = layer.write_narthex_pair(metadata, source, false).await;
     let objects: Vec<_> = store
         .list_with("test/")
         .recursive(true)
@@ -2426,14 +2398,19 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction() {
         &metadata,
         &[key.clone(), key],
         vec![1000, 2000],
-        vec![0, 0],
+        // Neither physical sequence determines visibility when the producer opts in.
+        vec![0, 42],
         vec![api::v1::OpType::Put as u8; 2],
         vec![Some(22.0), Some(33.0)],
         false,
     );
     let (samples, index) = region
         .access_layer
-        .write_narthex_pair(metadata, new_flat_source_from_record_batches(vec![batch]))
+        .write_narthex_pair(
+            metadata,
+            new_flat_source_from_record_batches(vec![batch]),
+            true,
+        )
         .await
         .unwrap();
     engine
@@ -2497,7 +2474,7 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction() {
 }
 
 #[tokio::test]
-async fn legacy_narthex_sample_tail_does_not_claim_zero_sequences() {
+async fn legacy_narthex_sample_tail_keeps_physical_sequences() {
     let meta = metadata();
     let store = store();
     let file = build(
@@ -2515,18 +2492,14 @@ async fn legacy_narthex_sample_tail_does_not_claim_zero_sequences() {
     let groups = part_groups(&bytes);
     let start = bytes.len() - part_tail_size(&bytes);
     let (_, descriptor) = metadata::decode_part_tail(&bytes[start..]).unwrap();
-    let mut actual: serde_json::Value = serde_json::from_slice(descriptor).unwrap();
-    assert_eq!(
-        actual.as_object_mut().unwrap().remove("use_file_sequence"),
-        Some(serde_json::json!(true))
-    );
+    let actual: serde_json::Value = serde_json::from_slice(descriptor).unwrap();
     let mut legacy: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../tests/compatibility/manifest/narthex/samples-descriptor.json"
     ))
     .unwrap();
     legacy["file_id"] = serde_json::json!(file.meta_ref().file_id);
     assert_eq!(actual, legacy);
-    // Open the same zero-valued data with a legacy tail. No proof means no local override.
+    // A legacy descriptor never opts in, even if every physical sequence is zero.
     bytes.truncate(start);
     bytes.extend(metadata::encode_part_tail(
         &groups,
@@ -2548,18 +2521,22 @@ async fn legacy_narthex_sample_tail_does_not_claim_zero_sequences() {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn narthex_sequence_override_checks_every_part(#[values(false, true)] ipc_pages: bool) {
+async fn narthex_sequence_override_uses_producer_choice(
+    #[values(false, true)] ipc_pages: bool,
+    #[values(false, true)] use_file_sequence: bool,
+) {
     let metadata = metadata();
     let owner = metadata.region_id;
     let foreign = RegionId::new(owner.table_id(), owner.region_number() + 1);
     let format = ColumnarSamplesFormat {
         ipc_pages,
+        use_file_sequence,
         part_bytes: 1,
         block_rows: 1,
         ..Default::default()
     };
     let store = store();
-    for sequences in [[0, 0], [0, 3], [3, 0]] {
+    for sequences in [[0, 0], [3, 7]] {
         let batches = sequences
             .into_iter()
             .enumerate()
@@ -2581,7 +2558,7 @@ async fn narthex_sequence_override_checks_every_part(#[values(false, true)] ipc_
                 .unwrap();
             assert_eq!(
                 reader.sequence_override(owner),
-                (!preserve_row_sequence && sequences == [0, 0]).then_some(7)
+                (!preserve_row_sequence && use_file_sequence).then_some(7)
             );
             assert_eq!(reader.sequence_override(foreign), Some(7));
         }

@@ -129,6 +129,8 @@ const PRIMARY_KEY: &str = store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnarSamplesFormat {
     pub(crate) ipc_pages: bool,
+    /// The producer requests the file's admission sequence for every row.
+    pub(crate) use_file_sequence: bool,
     pub(crate) block_rows: usize,
     pub(crate) part_bytes: u64,
     pub(crate) metadata_bytes: usize,
@@ -139,6 +141,7 @@ impl Default for ColumnarSamplesFormat {
     fn default() -> Self {
         Self {
             ipc_pages: false,
+            use_file_sequence: false,
             block_rows: MAX_ROWS,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 4 * 1024 * 1024,
@@ -282,8 +285,7 @@ struct PartDescriptor<S> {
     #[serde(flatten)]
     schema: S,
     part: Part,
-    /// All sequences in this part are zero placeholders. A local reader uses the file
-    /// sequence only when every part agrees and row sequences aren't preserved.
+    /// The producer repeats this file-wide choice in every part.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     use_file_sequence: bool,
 }

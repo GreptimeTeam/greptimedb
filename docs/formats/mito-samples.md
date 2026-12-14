@@ -66,15 +66,14 @@ directory endpoints. Inclusive timestamp bounds permit pruning without scanning
 the directory. The directory carries row and block or run counts.
 
 Both layouts also support an optional top-level JSON boolean `use_file_sequence`.
-The writer emits `true` only when every physical `__sequence` in **this part** is
-zero. `false` or an absent field (including legacy descriptors) provides no
-such evidence. The required fields above are unchanged.
+The producer chooses once per file whether the destination's admission sequence
+applies to every row. The writer repeats this choice in every part, independent
+of physical `__sequence` values. The default is `false`, encoded by omitting the
+field as in legacy descriptors.
 
-An external bulk producer writes zeros before the destination assigns an
-admission sequence. For a locally owned file, readers substitute the file's
-admission sequence only when it is present, `preserve_row_sequence` is false,
-and **every part** declares `use_file_sequence: true`. A zero batch, page, or
-selected subset is not sufficient. Foreign files still use the destination's
+For a locally owned file, readers substitute the file's admission sequence only
+when it is present, `preserve_row_sequence` is false, and **every part** declares
+`use_file_sequence: true`. Foreign files still use the destination's
 admission sequence when present, regardless of the flag. Substitution precedes
 snapshot filtering and merging, including compaction.
 

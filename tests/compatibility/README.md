@@ -115,9 +115,9 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
-`legacy_narthex_sample_tail_does_not_claim_zero_sequences` opens a zero-valued
-sample SST with the frozen legacy descriptor: without `use_file_sequence`, the
-reader keeps its physical sequences. Only parts proven all-zero add this field.
+`legacy_narthex_sample_tail_keeps_physical_sequences` opens a sample SST with the
+frozen legacy descriptor. Without an explicit `use_file_sequence` opt-in, local
+reads retain the physical sequences even when they are all zero.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).

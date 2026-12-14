@@ -156,8 +156,9 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Encoded Narthex bulk parts already contain the final samples manifest and part
   objects. Their file ID is embedded in the manifest. A direct flush retry reuses that ID,
   so cleanup for a rejected upload must finish before the retry.
-- Local Narthex bulk samples use the admission sequence only if row sequences
-  aren't preserved and every part declares `use_file_sequence: true`.
+- Narthex producers choose `use_file_sequence` once per file, not from row values.
+  Local reads use the admission sequence only if every part opts in and row
+  sequences aren't preserved.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
   semantics. Physical COPY follows Parquet's

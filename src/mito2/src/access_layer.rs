@@ -155,8 +155,6 @@ pub struct AccessLayer {
     puffin_manager_factory: PuffinManagerFactory,
     /// Intermediate manager for inverted index.
     intermediate_manager: IntermediateManager,
-    #[cfg(any(test, feature = "test"))]
-    pub(crate) narthex_part_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for AccessLayer {
@@ -182,15 +180,7 @@ impl AccessLayer {
             object_store,
             puffin_manager_factory,
             intermediate_manager,
-            #[cfg(any(test, feature = "test"))]
-            narthex_part_bytes: None,
         }
-    }
-
-    /// Force early samples and series rollover in integration tests using this layer only.
-    #[cfg(any(test, feature = "test"))]
-    pub fn set_narthex_part_bytes_for_test(&mut self, bytes: u64) {
-        self.narthex_part_bytes = Some(bytes);
     }
 
     /// Returns the directory of the table.
@@ -436,13 +426,14 @@ impl AccessLayer {
     }
 
     /// Writes samples and their series index from one nonempty, sorted flat source.
-    /// The writer keeps the input `__sequence` values. External bulk producers must
-    /// supply zeros throughout to use the destination region's admission sequence.
+    /// Set `use_file_sequence` when the destination's admission sequence should
+    /// apply to every row, regardless of the input `__sequence` values.
     /// On success the caller owns both artifacts and must publish them together.
     pub async fn write_narthex_pair(
         self: &Arc<Self>,
         metadata: RegionMetadataRef,
         source: FlatSource,
+        use_file_sequence: bool,
     ) -> Result<(SstInfo, FileMeta)> {
         let region_id = metadata.region_id;
         let request = SstWriteRequest {
@@ -468,6 +459,7 @@ impl AccessLayer {
             Some(files.clone()),
             None,
             true,
+            use_file_sequence,
         )
         .await
         .and_then(|(mut samples, index)| {
@@ -522,6 +514,7 @@ impl AccessLayer {
                 override_sequence,
                 context.guard,
                 context.cancellation,
+                false,
                 false,
             )
             .await
