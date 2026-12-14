@@ -1974,3 +1974,34 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
             .is_some_and(|size| size <= super::catalog::IO_CHUNK)
     }));
 }
+
+#[test]
+fn cached_codes_check_the_whole_label_and_expire_at_block_boundaries() {
+    use mito_codec::row_converter::SparseOffsetsCache;
+    use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+
+    let meta = metadata();
+    let mut builder = codec::DictionaryBuilder::default();
+    let mut scratch = Vec::new();
+    let mut offsets = SparseOffsetsCache::new();
+    // Equal encoded ends select the same cache slot, even with different middles.
+    let a = "shared-prefix-a-shared-suffix";
+    let b = "shared-prefix-b-shared-suffix";
+    for labels in [[a, b, a, a, b], [b, a, b, b, a]] {
+        for (row, label) in labels.iter().enumerate() {
+            let key = new_sparse_primary_key(&[label], &meta, 1, row as u64);
+            SparsePrimaryKeyView::new(&key, &mut offsets)
+                .unwrap()
+                .visit_labels(|_, value| builder.append_label(row, value, &mut scratch))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        builder.encode(labels.len(), &mut bytes).unwrap();
+        let dictionary = codec::decode_dictionary(&bytes, labels.len()).unwrap();
+        assert_eq!(dictionary.codes, [1, 2, 1, 1, 2]);
+        for (label, code) in labels.iter().zip(dictionary.codes) {
+            assert_eq!(dictionary.values[code as usize].as_deref(), Some(*label));
+        }
+        builder.clear();
+    }
+}
