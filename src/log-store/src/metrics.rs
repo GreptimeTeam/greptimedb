@@ -99,7 +99,6 @@ macro_rules! object_store_wal_metrics {
             $($(#[$attr])* pub static ref $name: $ty = $init;)*
         }
 
-        /// The number of object store WAL metrics.
         #[cfg(test)]
         pub(crate) const OBJECT_STORE_WAL_METRIC_COUNT: usize = [$(stringify!($name)),*].len();
 

@@ -8277,18 +8277,44 @@ mod tests {
         failing.fail_next_list.store(true, Ordering::Relaxed);
         open_io(failing, &manual()).await.unwrap_err();
         let abandoned = prometheus::gather();
-        // Under nextest each test runs in its own process, so no other test
-        // registered them first.
-        let exported: Vec<_> = abandoned
+        // The published names, which dashboards query. Under nextest each test
+        // runs in its own process, so no other test registered them first.
+        let expected = BTreeSet::from([
+            "greptime_logstore_object_store_wal_skipped_segments_total",
+            "greptime_logstore_object_store_wal_missing_history_accepted_total",
+            "greptime_logstore_object_store_wal_deleted_objects_total",
+            "greptime_logstore_object_store_wal_failed_deletes_total",
+            "greptime_logstore_object_store_wal_release_records_total",
+            "greptime_logstore_object_store_wal_seal_to_durable_seconds",
+            "greptime_logstore_object_store_wal_create_seconds",
+            "greptime_logstore_object_store_wal_creates_in_flight",
+            "greptime_logstore_object_store_wal_sealed_batches",
+            "greptime_logstore_object_store_wal_unpersisted_bytes",
+            "greptime_logstore_object_store_wal_append_ack_seconds",
+            "greptime_logstore_object_store_wal_object_bytes",
+            "greptime_logstore_object_store_wal_object_entries",
+            "greptime_logstore_object_store_wal_created_objects_total",
+            "greptime_logstore_object_store_wal_indexed_objects",
+            "greptime_logstore_object_store_wal_indexed_bytes",
+            "greptime_logstore_object_store_wal_recovery_seconds",
+            "greptime_logstore_object_store_wal_recovered_objects_total",
+            "greptime_logstore_object_store_wal_read_seconds",
+            "greptime_logstore_object_store_wal_create_conflicts_total",
+            "greptime_logstore_object_store_wal_create_failures_total",
+            "greptime_logstore_object_store_wal_poisoned_total",
+            "greptime_logstore_object_store_wal_stalled_appends_total",
+            "greptime_logstore_object_store_wal_stalled_append_seconds",
+            "greptime_logstore_object_store_wal_io_permission_unavailable",
+            "greptime_logstore_object_store_wal_failing",
+            "greptime_logstore_object_store_wal_rejected_appends_total",
+        ]);
+        assert_eq!(OBJECT_STORE_WAL_METRIC_COUNT, expected.len());
+        let exported: BTreeSet<_> = abandoned
             .iter()
             .map(|family| family.name())
             .filter(|name| name.starts_with("greptime_logstore_object_store_wal_"))
             .collect();
-        assert_eq!(
-            OBJECT_STORE_WAL_METRIC_COUNT,
-            exported.len(),
-            "exported: {exported:?}"
-        );
+        assert_eq!(expected, exported);
 
         let store = open(memory_store(), &manual()).await;
         // The actor of a manual store handles nothing before the scrape, and
@@ -8421,15 +8447,12 @@ mod tests {
         // The `durable` mode has no unpersisted backlog.
         let appends = spawn_appends(&store, region_id, MAX_IN_FLIGHT_CREATES + 2).await;
         let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
-        wait_for_queue(
-            base,
-            QueueGaugeValues {
-                creates_in_flight: slots,
-                sealed_batches: slots + 2,
-                unpersisted_bytes: 0,
-            },
-        )
-        .await;
+        let full = QueueGaugeValues {
+            creates_in_flight: slots,
+            sealed_batches: slots + 2,
+            unpersisted_bytes: 0,
+        };
+        wait_for_queue(base, full).await;
 
         // Object 2 is durable, which frees its slot for the next batch, but it
         // is not indexed ahead of object 1.
@@ -8438,15 +8461,7 @@ mod tests {
         let (object_seq, release) = next_parked_operation(&mut parked).await;
         assert_eq!(first, object_seq);
         releases.insert(object_seq, release);
-        wait_for_queue(
-            base,
-            QueueGaugeValues {
-                creates_in_flight: slots,
-                sealed_batches: slots + 2,
-                unpersisted_bytes: 0,
-            },
-        )
-        .await;
+        wait_for_queue(base, full).await;
 
         // Every object but object 1 becomes durable, the last batch taking a
         // freed slot. Only object 1 holds a slot, and every batch still waits
