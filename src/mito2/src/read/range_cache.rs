@@ -238,27 +238,28 @@ impl RangeScanCacheKey {
     }
 }
 
+/// Returns whether the range result cache may serve partition ranges of this scan.
+pub(crate) fn may_cache_range_results(stream_ctx: &StreamContext) -> bool {
+    stream_ctx.input.cache_strategy.has_range_result_cache()
+        && stream_ctx.input.scan_fingerprint().is_some()
+        // Dyn filters can change at runtime, so we can't cache when they're present.
+        && !stream_ctx
+            .input
+            .predicate_group()
+            .predicate_without_region()
+            .is_some_and(|p| !p.dyn_filters().is_empty())
+}
+
 /// Builds a cache key for the given partition range if it is eligible for caching.
 pub(crate) fn build_range_cache_key(
     stream_ctx: &StreamContext,
     part_range: &PartitionRange,
     partition_pruner: Option<&PartitionPruner>,
 ) -> Option<RangeScanCacheKey> {
-    if !stream_ctx.input.cache_strategy.has_range_result_cache() {
+    if !may_cache_range_results(stream_ctx) {
         return None;
     }
-
     let fingerprint = stream_ctx.input.scan_fingerprint()?;
-
-    // Dyn filters can change at runtime, so we can't cache when they're present.
-    let has_dyn_filters = stream_ctx
-        .input
-        .predicate_group()
-        .predicate_without_region()
-        .is_some_and(|p| !p.dyn_filters().is_empty());
-    if has_dyn_filters {
-        return None;
-    }
 
     let range_meta = &stream_ctx.ranges[part_range.identifier];
     let mut files = Vec::with_capacity(range_meta.row_group_indices.len());

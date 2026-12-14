@@ -607,6 +607,7 @@ impl AccessLayer {
         region: RegionId,
         artifact: &NarthexBulkPart,
         cache_manager: &CacheManagerRef,
+        preserve_existing: bool,
     ) -> Result<()> {
         let prefix = crate::sst::location::narthex_samples_dir(
             &self.build_region_dir(region),
@@ -618,6 +619,7 @@ impl AccessLayer {
                 &prefix,
                 region,
                 cache_manager.write_cache().map(Arc::as_ref),
+                preserve_existing,
             )
             .await
     }
@@ -635,6 +637,7 @@ impl AccessLayer {
         cache_manager: &CacheManagerRef,
         write_buffer_size: ReadableSize,
         index_build_params: Option<EncodedSstIndexBuildParams>,
+        preserve_existing: bool,
         metrics: &mut Metrics,
     ) -> Result<()> {
         let region_file_id = RegionFileId::new(region_id, sst_info.file_id);
@@ -655,6 +658,7 @@ impl AccessLayer {
                     upload_request,
                     write_buffer_size,
                     index_build_params,
+                    preserve_existing,
                     metrics,
                 )
                 .await
@@ -1075,6 +1079,7 @@ mod tests {
                 &cache_manager,
                 ReadableSize(chunk_size as u64),
                 None,
+                false,
                 &mut Metrics::new(WriteType::Flush),
             )
             .await

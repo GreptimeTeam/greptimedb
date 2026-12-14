@@ -17,7 +17,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
@@ -35,6 +35,9 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::access_layer::TempFileCleaner;
+use crate::cache::cache_size::{
+    disk_cache_bytes_per_unit, disk_cache_metric_bytes, disk_cache_weight,
+};
 use crate::cache::{
     CachedSstMeta, FILE_TYPE, INDEX_TYPE, SstMetaPreparation, decode_sst_meta, prepare_sst_meta,
 };
@@ -77,18 +80,50 @@ struct FileCacheInner {
     /// Local store to cache files.
     local_store: ObjectStore,
     /// Index to track cached Parquet files.
-    parquet_index: Cache<IndexKey, IndexValue>,
+    parquet_index: FileCacheIndex,
     /// Index to track cached Puffin files.
-    puffin_index: Cache<IndexKey, IndexValue>,
+    puffin_index: FileCacheIndex,
+}
+
+#[derive(Debug)]
+struct FileCacheIndex {
+    cache: Cache<IndexKey, IndexValue>,
+    bytes_per_unit: u64,
+}
+
+impl FileCacheIndex {
+    fn can_fit(&self, size: u64, used_weight: u64) -> bool {
+        let capacity = self.cache.policy().max_capacity().unwrap_or(0);
+        capacity != 0
+            && u64::from(disk_cache_weight(size, self.bytes_per_unit))
+                <= capacity.saturating_sub(used_weight)
+    }
+
+    /// Accounts for the file before inserting, since Moka may evict during insertion.
+    async fn insert(&self, key: IndexKey, value: IndexValue, store: &ObjectStore) {
+        CACHE_BYTES
+            .with_label_values(&[key.file_type.metric_label()])
+            .add(disk_cache_metric_bytes(value.file_size));
+        // Moka skips insertion and notification when its capacity is zero.
+        if self.cache.policy().max_capacity() == Some(0) {
+            delete_cached_file(store, key, value).await;
+        } else {
+            self.cache.insert(key, value).await;
+        }
+    }
 }
 
 impl FileCacheInner {
     /// Returns the appropriate memory index for the given file type.
-    fn memory_index(&self, file_type: FileType) -> &Cache<IndexKey, IndexValue> {
+    fn index(&self, file_type: FileType) -> &FileCacheIndex {
         match file_type {
             FileType::Parquet | FileType::Samples(_) => &self.parquet_index,
             FileType::Puffin(_) | FileType::Series(_) => &self.puffin_index,
         }
+    }
+
+    fn memory_index(&self, file_type: FileType) -> &Cache<IndexKey, IndexValue> {
+        &self.index(file_type).cache
     }
 
     /// Returns the cache file path for the key.
@@ -96,84 +131,66 @@ impl FileCacheInner {
         cache_file_path(FILE_DIR, key)
     }
 
-    /// Puts a file into the cache index.
-    ///
-    /// The `WriteCache` should ensure the file is in the correct path.
+    /// Registers a file already written to its final cache path.
     async fn put(&self, key: IndexKey, value: IndexValue) {
-        CACHE_BYTES
-            .with_label_values(&[key.file_type.metric_label()])
-            .add(value.file_size.into());
-        let index = self.memory_index(key.file_type);
-        index.insert(key, value).await;
-
-        // Since files are large items, we run the pending tasks immediately.
-        index.run_pending_tasks().await;
+        let index = self.index(key.file_type);
+        index.insert(key, value, &self.local_store).await;
+        index.cache.run_pending_tasks().await;
     }
 
     /// Recovers the index from local store.
-    async fn recover(&self) -> Result<()> {
+    async fn recover(&self, modified_before: Option<SystemTime>) -> Result<()> {
         let now = Instant::now();
         let mut lister = self
             .local_store
             .lister_with(FILE_DIR)
             .await
             .context(OpenDalSnafu)?;
-        // Use i64 for total_size to reduce the risk of overflow.
-        // It is possible that the total size of the cache is larger than i32::MAX.
-        let (mut total_size, mut total_keys) = (0i64, 0);
-        let (mut parquet_size, mut puffin_size) = (0i64, 0i64);
+        let (mut total_size, mut total_keys) = (0u128, 0);
         while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
-            let meta = entry.metadata();
-            if !meta.is_file() {
+            if !entry.metadata().is_file() {
                 continue;
             }
             let Some(key) = parse_index_key(entry.name()) else {
                 continue;
             };
 
-            let meta = self
-                .local_store
-                .stat(entry.path())
-                .await
-                .context(OpenDalSnafu)?;
-            let file_size = meta.content_length() as u32;
-            let index = self.memory_index(key.file_type);
-            index.insert(key, IndexValue { file_size }).await;
-            let size = i64::from(file_size);
-            total_size += size;
-            total_keys += 1;
-
-            // Track sizes separately for each file type
-            match key.file_type {
-                FileType::Parquet | FileType::Samples(_) => parquet_size += size,
-                FileType::Puffin(_) | FileType::Series(_) => puffin_size += size,
+            let index = self.index(key.file_type);
+            if index.cache.contains_key(&key) {
+                continue;
             }
+            let metadata = match self.local_store.stat(entry.path()).await {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).context(OpenDalSnafu),
+            };
+            if let Some(cutoff) = modified_before
+                && !metadata
+                    .last_modified()
+                    .is_some_and(|modified| SystemTime::from(modified) < cutoff)
+            {
+                continue;
+            }
+            let file_size = metadata.content_length();
+            index
+                .insert(key, IndexValue { file_size }, &self.local_store)
+                .await;
+            total_size += u128::from(file_size);
+            total_keys += 1;
         }
-        // The metrics is a signed int gauge so we can updates it finally.
-        CACHE_BYTES
-            .with_label_values(&[FILE_TYPE])
-            .add(parquet_size);
-        CACHE_BYTES
-            .with_label_values(&[INDEX_TYPE])
-            .add(puffin_size);
 
-        // Run all pending tasks of the moka cache so that the cache size is updated
-        // and the eviction policy is applied.
-        self.parquet_index.run_pending_tasks().await;
-        self.puffin_index.run_pending_tasks().await;
-
-        let parquet_weight = self.parquet_index.weighted_size();
-        let parquet_count = self.parquet_index.entry_count();
-        let puffin_weight = self.puffin_index.weighted_size();
-        let puffin_count = self.puffin_index.entry_count();
+        let parquet_index = &self.parquet_index.cache;
+        let puffin_index = &self.puffin_index.cache;
+        parquet_index.run_pending_tasks().await;
+        puffin_index.run_pending_tasks().await;
         info!(
             "Recovered file cache, num_keys: {}, num_bytes: {}, parquet(count: {}, weight: {}), puffin(count: {}, weight: {}), cost: {:?}",
             total_keys,
             total_size,
-            parquet_count,
-            parquet_weight,
-            puffin_count,
-            puffin_weight,
+            parquet_index.entry_count(),
+            parquet_index.weighted_size(),
+            puffin_index.entry_count(),
+            puffin_index.weighted_size(),
             now.elapsed()
         );
         Ok(())
@@ -243,13 +260,13 @@ impl FileCacheInner {
         );
 
         let index_value = IndexValue {
-            file_size: bytes_written as _,
+            file_size: bytes_written,
         };
         self.put(index_key, index_value).await;
         Ok(())
     }
 
-    /// Downloads a file from remote store to local cache.
+    /// Downloads a file from remote store to local cache if it fits the selected cache.
     async fn download(
         &self,
         index_key: IndexKey,
@@ -257,7 +274,11 @@ impl FileCacheInner {
         remote_store: &ObjectStore,
         file_size: u64,
         concurrency: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        if !self.index(index_key.file_type).can_fit(file_size, 0) {
+            return Ok(false);
+        }
+
         if let Err(e) = self
             .download_without_cleaning(index_key, remote_path, remote_store, file_size, concurrency)
             .await
@@ -270,7 +291,7 @@ impl FileCacheInner {
             return Err(e);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Checks if the key is in the file cache.
@@ -285,8 +306,6 @@ impl FileCacheInner {
 pub(crate) struct FileCache {
     /// Inner cache state shared with background worker.
     inner: Arc<FileCacheInner>,
-    /// Capacity of the puffin (index) cache in bytes.
-    puffin_capacity: u64,
     /// Channel for background download tasks. None if background worker is disabled.
     download_task_tx: Option<Sender<DownloadTask>>,
 }
@@ -297,7 +316,8 @@ impl FileCache {
     /// Splits the configured total capacity between parquet and puffin caches
     /// without exceeding the requested overall budget.
     fn split_cache_capacities(total_capacity: u64, index_percent: u8) -> (u64, u64) {
-        let desired_puffin_capacity = total_capacity * u64::from(index_percent) / 100;
+        let desired_puffin_capacity =
+            (u128::from(total_capacity) * u128::from(index_percent) / 100) as u64;
         let min_cache_capacity = MIN_CACHE_CAPACITY.min(total_capacity / 2);
         let puffin_capacity =
             desired_puffin_capacity.clamp(min_cache_capacity, total_capacity - min_cache_capacity);
@@ -330,8 +350,8 @@ impl FileCache {
             ReadableSize(puffin_capacity)
         );
 
-        let parquet_index = Self::build_cache(local_store.clone(), parquet_capacity, ttl, "file");
-        let puffin_index = Self::build_cache(local_store.clone(), puffin_capacity, ttl, "index");
+        let parquet_index = Self::build_cache(local_store.clone(), parquet_capacity, ttl);
+        let puffin_index = Self::build_cache(local_store.clone(), puffin_capacity, ttl);
 
         // Create inner cache shared with background worker
         let inner = Arc::new(FileCacheInner {
@@ -351,7 +371,6 @@ impl FileCache {
 
         FileCache {
             inner,
-            puffin_capacity,
             download_task_tx,
         }
     }
@@ -393,35 +412,23 @@ impl FileCache {
         local_store: ObjectStore,
         capacity: u64,
         ttl: Option<Duration>,
-        label: &'static str,
-    ) -> Cache<IndexKey, IndexValue> {
-        let cache_store = local_store;
+    ) -> FileCacheIndex {
+        let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
         let mut builder = Cache::builder()
             .eviction_policy(EvictionPolicy::lru())
-            .weigher(|_key, value: &IndexValue| -> u32 {
-                // We only measure space on local store.
-                value.file_size
+            .weigher(move |_: &IndexKey, value: &IndexValue| {
+                disk_cache_weight(value.file_size, bytes_per_unit)
             })
-            .max_capacity(capacity)
+            .max_capacity(capacity / bytes_per_unit)
             .async_eviction_listener(move |key, value, cause| {
-                let store = cache_store.clone();
-                // Stores files under FILE_DIR.
-                let file_path = cache_file_path(FILE_DIR, *key);
+                let store = local_store.clone();
                 async move {
-                    if let RemovalCause::Replaced = cause {
-                        // The cache is replaced by another file (maybe download again). We don't remove the same
-                        // file but updates the metrics as the file is already replaced by users.
-                        CACHE_BYTES.with_label_values(&[label]).sub(value.file_size.into());
-                        return;
-                    }
-
-                    match store.delete(&file_path).await {
-                        Ok(()) => {
-                            CACHE_BYTES.with_label_values(&[label]).sub(value.file_size.into());
-                        }
-                        Err(e) => {
-                            warn!(e; "Failed to delete cached file {} for region {}", file_path, key.region_id);
-                        }
+                    if cause == RemovalCause::Replaced {
+                        CACHE_BYTES
+                            .with_label_values(&[key.file_type.metric_label()])
+                            .sub(disk_cache_metric_bytes(value.file_size));
+                    } else {
+                        delete_cached_file(&store, *key, value).await;
                     }
                 }
                 .boxed()
@@ -429,7 +436,10 @@ impl FileCache {
         if let Some(ttl) = ttl {
             builder = builder.time_to_idle(ttl);
         }
-        builder.build()
+        FileCacheIndex {
+            cache: builder.build(),
+            bytes_per_unit,
+        }
     }
 
     /// Puts a file into the cache index.
@@ -560,9 +570,12 @@ impl FileCache {
         sync: bool,
         task_receiver: Option<UnboundedReceiver<RegionLoadCacheTask>>,
     ) {
+        // Capture the cutoff before serving writes. Leave room for filesystems
+        // that round modification timestamps down (FAT has two-second resolution).
+        let modified_before = (!sync).then(|| SystemTime::now() - Duration::from_secs(2));
         let moved_self = self.clone();
         let handle = tokio::spawn(async move {
-            if let Err(err) = moved_self.inner.recover().await {
+            if let Err(err) = moved_self.inner.recover(modified_before).await {
                 error!(err; "Failed to recover file cache.")
             }
 
@@ -603,11 +616,11 @@ impl FileCache {
         page_index_policy: PageIndexPolicy,
     ) -> Option<ParquetMetaData> {
         // Check if file cache contains the key
-        if let Some(index_value) = self.inner.parquet_index.get(&key).await {
+        if let Some(index_value) = self.inner.parquet_index.cache.get(&key).await {
             // Load metadata from file cache
             let local_store = self.local_store();
             let file_path = self.inner.cache_file_path(key);
-            let file_size = index_value.file_size as u64;
+            let file_size = index_value.file_size;
             let mut metadata_loader = MetadataLoader::new(local_store, &file_path, file_size);
             metadata_loader.with_page_index_policy(page_index_policy);
 
@@ -626,7 +639,7 @@ impl FileCache {
                         );
                     }
                     // We removes the file from the index.
-                    self.inner.parquet_index.remove(&key).await;
+                    self.inner.parquet_index.cache.remove(&key).await;
                     CACHE_MISS
                         .with_label_values(&[key.file_type.metric_label()])
                         .inc();
@@ -710,29 +723,20 @@ impl FileCache {
         self.inner.contains_key(key)
     }
 
-    pub(crate) fn can_retain(&self, key: IndexKey, size: u64) -> bool {
-        size <= self
-            .inner
-            .memory_index(key.file_type)
-            .policy()
-            .max_capacity()
-            .unwrap_or(0)
+    /// Checks whether the file fits on its own in the selected cache.
+    fn can_retain(&self, key: IndexKey, size: u64) -> bool {
+        self.inner.index(key.file_type).can_fit(size, 0)
     }
 
-    /// Returns the capacity of the puffin (index) cache in bytes.
-    pub(crate) fn puffin_cache_capacity(&self) -> u64 {
-        self.puffin_capacity
-    }
-
-    /// Returns the current weighted size (used bytes) of the puffin (index) cache.
-    pub(crate) fn puffin_cache_size(&self) -> u64 {
-        self.inner.puffin_index.weighted_size()
+    /// Checks whether a preload fits without evicting an existing entry.
+    pub(crate) fn can_preload(&self, key: IndexKey, size: u64) -> bool {
+        let index = self.inner.index(key.file_type);
+        index.can_fit(size, index.cache.weighted_size())
     }
 
     /// Downloads the target file into write cache only when it is not cached.
     ///
-    /// Returns `Ok(true)` if this call performs a download, or `Ok(false)` if the
-    /// file is already present in write cache and download is skipped.
+    /// Returns whether the download ran. Cached and oversized files are skipped.
     pub(crate) async fn download_if_absent(
         &self,
         index_key: IndexKey,
@@ -749,19 +753,18 @@ impl FileCache {
         }
 
         self.download(index_key, remote_path, remote_store, file_size)
-            .await?;
-        Ok(true)
+            .await
     }
 
     /// Downloads a file in `remote_path` from the remote object store to the local cache
-    /// (specified by `index_key`).
+    /// (specified by `index_key`). Returns false if the file exceeds the cache budget.
     pub(crate) async fn download(
         &self,
         index_key: IndexKey,
         remote_path: &str,
         remote_store: &ObjectStore,
         file_size: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.inner
             .download(index_key, remote_path, remote_store, file_size, 8) // Foreground uses concurrency=8
             .await
@@ -929,7 +932,22 @@ impl FileType {
 #[derive(Debug, Clone)]
 pub(crate) struct IndexValue {
     /// Size of the file in bytes.
-    pub(crate) file_size: u32,
+    pub(crate) file_size: u64,
+}
+
+/// Removes an evicted file and accounts for its bytes when deletion succeeds.
+async fn delete_cached_file(store: &ObjectStore, key: IndexKey, value: IndexValue) {
+    let file_path = cache_file_path(FILE_DIR, key);
+    match store.delete(&file_path).await {
+        Ok(()) => {
+            CACHE_BYTES
+                .with_label_values(&[key.file_type.metric_label()])
+                .sub(disk_cache_metric_bytes(value.file_size));
+        }
+        Err(error) => {
+            warn!(error; "Failed to delete cached file {} for region {}", file_path, key.region_id);
+        }
+    }
 }
 
 /// Generates the path to the cached file.
@@ -1000,7 +1018,7 @@ mod tests {
         let exist = cache.reader(key).await;
         assert!(exist.is_some());
         tokio::time::sleep(Duration::from_millis(15)).await;
-        cache.inner.parquet_index.run_pending_tasks().await;
+        cache.inner.parquet_index.cache.run_pending_tasks().await;
         let non = cache.reader(key).await;
         assert!(non.is_none());
     }
@@ -1044,19 +1062,19 @@ mod tests {
         assert_eq!("hello", String::from_utf8(buf).unwrap());
 
         // Get weighted size.
-        cache.inner.parquet_index.run_pending_tasks().await;
-        assert_eq!(5, cache.inner.parquet_index.weighted_size());
+        cache.inner.parquet_index.cache.run_pending_tasks().await;
+        assert_eq!(5, cache.inner.parquet_index.cache.weighted_size());
 
         // Remove the file.
         cache.remove(key).await;
         assert!(cache.reader(key).await.is_none());
 
         // Ensure all pending tasks of the moka cache is done before assertion.
-        cache.inner.parquet_index.run_pending_tasks().await;
+        cache.inner.parquet_index.cache.run_pending_tasks().await;
 
         // The file also not exists.
         assert!(!local_store.exists(&file_path).await.unwrap());
-        assert_eq!(0, cache.inner.parquet_index.weighted_size());
+        assert_eq!(0, cache.inner.parquet_index.cache.weighted_size());
     }
 
     #[tokio::test]
@@ -1095,7 +1113,110 @@ mod tests {
         // Reader is none.
         assert!(cache.reader(key).await.is_none());
         // Key is removed.
-        assert!(!cache.inner.parquet_index.contains_key(&key));
+        assert!(!cache.inner.parquet_index.cache.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn test_file_cache_recovery_cutoff() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let region = RegionId::new(2000, 0);
+        let old = IndexKey::new(region, FileId::random(), FileType::Parquet);
+        let at_cutoff = IndexKey::new(region, FileId::random(), FileType::Parquet);
+        let new = IndexKey::new(region, FileId::random(), FileType::Parquet);
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (key, modified) in [
+            (old, cutoff - Duration::from_secs(10)),
+            (at_cutoff, cutoff),
+            (new, cutoff + Duration::from_secs(10)),
+        ] {
+            let path = cache.cache_file_path(key);
+            store.write(&path, b"data".as_slice()).await.unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(path))
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+
+        cache.inner.recover(Some(cutoff)).await.unwrap();
+        assert!(cache.contains_key(&old));
+        for key in [at_cutoff, new] {
+            assert!(!cache.contains_key(&key));
+            assert!(store.exists(&cache.cache_file_path(key)).await.unwrap());
+        }
+
+        cache.recover(true, None).await;
+        assert!(cache.contains_key(&at_cutoff));
+        assert!(cache.contains_key(&new));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_file_cache_recovers_large_parts_with_separate_budgets() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(
+            store.clone(),
+            ReadableSize::mb(12800),
+            None,
+            Some(40),
+            false,
+        );
+        let region = RegionId::new(2000, 0);
+        let file_id = FileId::random();
+        let valid_size = ReadableSize::gb(4).as_bytes();
+        let oversized = ReadableSize::gb(8).as_bytes();
+
+        for file_type in [FileType::Series(0), FileType::Samples(0)] {
+            let key = IndexKey::new(region, file_id, file_type);
+            let path = dir.path().join(cache.cache_file_path(key));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(valid_size)
+                .unwrap();
+        }
+        let rejected = IndexKey::new(region, file_id, FileType::Series(1));
+        let rejected_path = cache.cache_file_path(rejected);
+        std::fs::File::create(dir.path().join(&rejected_path))
+            .unwrap()
+            .set_len(oversized)
+            .unwrap();
+
+        cache.recover(true, None).await;
+
+        for file_type in [FileType::Series(0), FileType::Samples(0)] {
+            let key = IndexKey::new(region, file_id, file_type);
+            assert_eq!(cache.get(key).await.unwrap().file_size, valid_size);
+        }
+        assert!(cache.get(rejected).await.is_none());
+        assert!(!store.exists(&rejected_path).await.unwrap());
+
+        // Series uses a smaller budget than Samples even with both buckets holding 4 GiB.
+        let series = IndexKey::new(region, file_id, FileType::Series(2));
+        let samples = IndexKey::new(region, file_id, FileType::Samples(2));
+        let remaining_probe = ReadableSize::mb(1536).as_bytes();
+        assert!(!cache.can_preload(series, remaining_probe));
+        assert!(cache.can_preload(samples, remaining_probe));
+    }
+
+    #[tokio::test]
+    async fn test_oversized_refill_skips_remote_io() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let cache = FileCache::new(store.clone(), ReadableSize::gb(10), None, Some(50), false);
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Series(0));
+
+        assert!(
+            !cache
+                .download(key, "missing", &store, ReadableSize::gb(8).as_bytes())
+                .await
+                .unwrap()
+        );
+        assert!(cache.get(key).await.is_none());
+        assert!(!store.exists(&cache.cache_file_path(key)).await.unwrap());
     }
 
     #[tokio::test]
@@ -1126,7 +1247,7 @@ mod tests {
                 .put(
                     IndexKey::new(region_id, *file_id, file_type),
                     IndexValue {
-                        file_size: bytes.len() as u32,
+                        file_size: bytes.len() as u64,
                     },
                 )
                 .await;
@@ -1160,10 +1281,10 @@ mod tests {
         assert!(cache.contains_key(&native));
 
         // Check size.
-        cache.inner.parquet_index.run_pending_tasks().await;
+        cache.inner.parquet_index.cache.run_pending_tasks().await;
         assert_eq!(
             total_size,
-            cache.inner.parquet_index.weighted_size() as usize
+            cache.inner.parquet_index.cache.weighted_size() as usize
         );
 
         for (i, file_id) in file_ids.iter().enumerate() {

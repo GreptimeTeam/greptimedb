@@ -54,7 +54,6 @@ use crate::selector::load_based::LoadBasedSelector;
 use crate::selector::round_robin::RoundRobinSelector;
 use crate::selector::weight_compute::RegionNumsBasedWeightCompute;
 use crate::selector::{Selector, SelectorType};
-use crate::service::admin;
 use crate::service::admin::builtin_admin_router;
 use crate::utils::etcd::create_etcd_client_with_tls;
 use crate::{Result, error};
@@ -144,7 +143,7 @@ impl MetasrvInstance {
 
         self.signal_sender = Some(tx);
 
-        // Start gRPC server with admin services for backward compatibility
+        // Start the gRPC server.
         let mut router = router(self.metasrv.clone());
         if let Some(configurator) = self
             .metasrv
@@ -262,8 +261,6 @@ macro_rules! add_compressed_service {
 
 pub fn router(metasrv: Arc<Metasrv>) -> Router {
     let mut router = tonic::transport::Server::builder()
-        // for admin services
-        .accept_http1(true)
         // For quick network failures detection.
         .http2_keepalive_interval(Some(metasrv.options().grpc.http2_keep_alive_interval))
         .http2_keepalive_timeout(Some(metasrv.options().grpc.http2_keep_alive_timeout));
@@ -285,9 +282,7 @@ pub fn router(metasrv: Arc<Metasrv>) -> Router {
         ProcedureServiceServer::from_arc(metasrv.clone()),
         grpc_config
     );
-    let router =
-        add_compressed_service!(router, ConfigServer::from_arc(metasrv.clone()), grpc_config);
-    router.add_service(admin::make_admin_service(metasrv))
+    add_compressed_service!(router, ConfigServer::from_arc(metasrv.clone()), grpc_config)
 }
 
 pub async fn metasrv_builder(
