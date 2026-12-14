@@ -1867,7 +1867,13 @@ impl TreeNodeRewriter for ColumnMatcherRewriter {
     }
 }
 
-/// Find out the `Filter` Node corresponding to innermost(deepest) `WHERE` and add a new filter expr to it
+/// Append `extra_filter` to the first `Filter` reached by the bottom-up (`f_up`) rewrite, or wrap
+/// the first `TableScan` reached in a new `Filter`.
+///
+/// `f_up` visits children before their parent, so a `TableScan` is reached before any `Filter`
+/// above it: for a plain `Filter(WHERE, TableScan)` the added predicate is therefore stacked as a
+/// new `Filter` above the scan rather than merged into the user's `WHERE`. Only the first match is
+/// rewritten.
 #[derive(Debug)]
 pub struct AddFilterRewriter {
     extra_filter: Expr,
