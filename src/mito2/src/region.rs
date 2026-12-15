@@ -23,7 +23,7 @@ pub(crate) mod version;
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -400,6 +400,8 @@ pub(crate) struct RegionStats {
     pub(crate) query_cpu_time: Arc<AtomicU64>,
     /// The total scanned bytes of the region.
     pub(crate) query_scanned_bytes: Arc<AtomicU64>,
+    /// Estimated size of the region's writes in flight. Only the region's worker writes it.
+    pub(crate) inflight_write_bytes: AtomicUsize,
 }
 
 impl RegionStats {
@@ -409,7 +411,12 @@ impl RegionStats {
             ingested_parquet_bytes: AtomicU64::new(0),
             query_cpu_time: Arc::new(AtomicU64::new(0)),
             query_scanned_bytes: Arc::new(AtomicU64::new(0)),
+            inflight_write_bytes: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn inflight_write_bytes(&self) -> usize {
+        self.inflight_write_bytes.load(Ordering::Acquire)
     }
 
     pub(crate) fn query_stat_counters(&self) -> RegionQueryStatCounters {

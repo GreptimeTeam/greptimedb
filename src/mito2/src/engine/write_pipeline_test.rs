@@ -27,9 +27,11 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema as DtColumnSchema;
 use log_store::ObjectStoreLogStore;
 use log_store::noop::log_store::NoopLogStore;
-use store_api::logstore::LogStore;
+use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::metadata::ColumnMetadata;
-use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
+use store_api::region_engine::{
+    RegionEngine, RegionRole, SetRegionRoleStateResponse, SettableRegionRoleState,
+};
 use store_api::region_request::{
     AddColumn, AddColumnLocation, AffectedRows, AlterKind, RegionAlterRequest, RegionCloseRequest,
     RegionFlushRequest, RegionPutRequest, RegionRequest,
@@ -59,8 +61,8 @@ use crate::test_util::{
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
-use crate::worker::CHECK_REGION_INTERVAL;
 use crate::worker::write_test_hooks as test_hooks;
+use crate::worker::{CHECK_REGION_INTERVAL, MockLogStore};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -1020,26 +1022,84 @@ async fn test_stalled_write_goes_on_when_applied_writes_stall_engine() {
     assert_eq!(501, count_rows(&engine, region_id).await);
 }
 
-/// The writes in flight of staging regions count toward the memtables staging regions may hold.
+/// Applying the write of one region during the retry of another lets the stalled write of the
+/// former go on too, without another request.
+#[tokio::test]
+async fn test_stalled_write_goes_on_when_a_retry_applies_its_region() {
+    let mut env = TestEnv::with_prefix("pipeline-retry-in-retry").await;
+    let rows = rows_with_large_first_row();
+    let config = MitoConfig {
+        num_workers: 1,
+        default_region_write_buffer_size: ReadableSize(estimated_size(rows.clone())),
+        ..Default::default()
+    };
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env
+        .create_engine_with_log_store(config, log_store.clone())
+        .await;
+    let regions = [RegionId::new(1, 1), RegionId::new(1, 2)];
+    let (_, schema) = create_region(&engine, regions[0]).await;
+    create_region(&engine, regions[1]).await;
+    let (mut tickets, mut writes) = (Vec::new(), Vec::new());
+    for region_id in regions {
+        // The region stalls behind a write whose ticket is pending.
+        let (ticket, pending) = oneshot::channel();
+        *log_store.pending_ticket.lock().unwrap() = Some(pending);
+        writes.push(put(
+            &engine,
+            region_id,
+            rows_of(&schema, rows.clone()),
+            false,
+        ));
+        wait_until(|| log_store.pending_ticket.lock().unwrap().is_none()).await;
+        let last_entry_ids = [(region_id, 1)].into_iter().collect();
+        tickets.push((ticket, AppendBatchResponse { last_entry_ids }));
+    }
+    for (i, region_id) in regions.into_iter().enumerate() {
+        writes.push(put_range(&engine, region_id, &schema, 100, 101));
+        wait_until(|| engine.stalling_count(region_id) == i as i64 + 1).await;
+    }
+
+    // The retry of the first region's stalled write completes the ticket of the second region.
+    *log_store.completed_by_submit.lock().unwrap() = tickets.pop();
+    let (ticket, response) = tickets.pop().unwrap();
+    ticket.send(Ok(response)).unwrap();
+    for write in writes {
+        tokio::time::timeout(WAIT, write)
+            .await
+            .expect("the stalled write never went on")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The writes in flight of a region count toward the memtables staging regions may hold until
+/// the region leaves staging.
 #[tokio::test]
 async fn test_inflight_writes_count_toward_staging_limit() {
     let mut env = TestEnv::with_prefix("pipeline-staging-limit").await;
     let size = estimated_size(build_rows(0, 50));
     let config = MitoConfig {
+        num_workers: 2,
         // Staging regions may hold half of the flush limit, a quarter of this.
         global_write_buffer_size: ReadableSize(size * 2),
         global_write_buffer_reject_size: ReadableSize::gb(1),
         ..Default::default()
     };
-    let (engine, log_store) = new_engine(&mut env, config).await;
-    let region_id = RegionId::new(1, 1);
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(config, &wal_config())
+        .await;
+    // `other` runs on the other worker.
+    let (region_id, other) = (RegionId::new(1, 1), RegionId::new(1, 2));
     let (_, schema) = create_region(&engine, region_id).await;
+    create_region(&engine, other).await;
     enter_staging(&engine, region_id).await;
+    enter_staging(&engine, other).await;
 
     log_store.hold_creates();
     let held = put_range(&engine, region_id, &schema, 0, 50);
     wait_parked(&log_store, 1).await;
-    let error = tokio::time::timeout(WAIT, put_range(&engine, region_id, &schema, 50, 51))
+    let error = tokio::time::timeout(WAIT, put_range(&engine, other, &schema, 0, 1))
         .await
         .expect("the staging region admitted the write")
         .unwrap()
@@ -1050,8 +1110,15 @@ async fn test_inflight_writes_count_toward_staging_limit() {
         "{error:?}"
     );
 
+    engine
+        .set_region_role(region_id, RegionRole::Leader)
+        .unwrap();
+    let admitted = put_range(&engine, other, &schema, 0, 1);
+    wait_parked(&log_store, 2).await;
+
     log_store.release_creates();
     assert_eq!(50, held.await.unwrap().unwrap());
+    assert_eq!(1, admitted.await.unwrap().unwrap());
 }
 
 /// Records the committed sequence of a region when the work it deferred until its Leader lease

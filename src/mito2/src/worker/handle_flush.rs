@@ -15,7 +15,7 @@
 //! Handling flush related requests.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 use common_base::readable_size::ReadableSize;
@@ -47,34 +47,20 @@ pub(crate) struct RegionWriteBufferPressure {
 #[derive(Debug, Default)]
 pub(crate) struct StagingRegions {
     regions: Mutex<HashMap<RegionId, Weak<MitoRegion>>>,
-    /// Estimated size of the writes of staging regions that are in flight.
-    pending_bytes: AtomicUsize,
 }
 
 pub(crate) type StagingRegionsRef = Arc<StagingRegions>;
 
 impl StagingRegions {
-    pub(crate) fn add_pending(&self, bytes: usize) {
-        self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    pub(crate) fn release_pending(&self, bytes: usize) {
-        self.pending_bytes.fetch_sub(bytes, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_bytes(&self) -> usize {
-        self.pending_bytes.load(Ordering::Relaxed)
-    }
-
     /// Records `region` and returns the memtable usage of the regions still in staging and the
     /// size of their writes in flight.
     fn record_and_memtable_usage(&self, region: &MitoRegionRef) -> usize {
         let mut regions = self.regions.lock().unwrap();
         regions.insert(region.region_id, Arc::downgrade(region));
-        let mut usage = self.pending_bytes.load(Ordering::Relaxed);
+        let mut usage = 0;
         regions.retain(|_, region| match region.upgrade() {
             Some(region) if region.in_staging_session() => {
+                usage += region.region_stats.inflight_write_bytes();
                 usage += region_memtable_usage(&region.version());
                 true
             }
@@ -243,7 +229,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let status = region_write_buffer_status(
                 &region.version(),
                 self.config.default_region_write_buffer_size,
-                self.inflight_writes.region_bytes(region_id),
+                region.region_stats.inflight_write_bytes(),
                 self.stalled_requests.estimated_size(&region_id),
             );
 
@@ -673,7 +659,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // The WAL's latest entry may be a write in flight.
         if region.provider.is_remote_wal()
             && region.version().memtables.is_empty()
-            && !self.inflight_writes.has_region(region.region_id)
+            && region.region_stats.inflight_write_bytes() == 0
         {
             let latest_offset = self
                 .wal

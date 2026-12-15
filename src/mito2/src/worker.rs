@@ -38,7 +38,7 @@ mod handle_write;
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
 pub(crate) use handle_drop::remove_region_dir_once;
 #[cfg(test)]
-pub(crate) use handle_write::test_hooks as write_test_hooks;
+pub(crate) use handle_write::{test_hooks as write_test_hooks, tests::MockLogStore};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -838,7 +838,6 @@ impl<S: LogStore> WorkerStarter<S> {
             inflight_writes: InFlightWrites::new(
                 self.id,
                 self.inflight_write_bytes,
-                self.staging_regions.clone(),
                 WRITE_INFLIGHT_BATCHES.with_label_values(&[&id_string]),
             ),
             wal_flush_receiver: self.wal.subscribe_flush_candidates(),
