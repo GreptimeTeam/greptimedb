@@ -136,8 +136,8 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
 ///
 /// A gathering root is [`InputLocality::SinglePartition`] and a subquery window answers per series
 /// on a grid of its own. Placing either gathers its scan, so cutting a per-series prefix out of it
-/// keeps that scan where it is read; [`cut_as_segment`] decides which prefixes those are. A node a
-/// region can only read a fragment of is placed for the same reason.
+/// keeps that scan where it is read; [`cut_as_segment`] decides which prefixes those are. A
+/// partition-local node that cannot run inside a region is placed for the same reason.
 ///
 /// A match is not one of them: [`InputLocality::MatchingLocal`] says the router below brings the two
 /// sides of each pairing together, so the node above the match runs in the match's own segment
@@ -848,8 +848,6 @@ pub fn segment_tree(
             .iter()
             .map(|&index| current_source_ids.get(index).copied().flatten())
             .collect::<Vec<_>>();
-        // A cut that is a boundary of its own is segmented recursively, so its own boundaries
-        // become stages below this one.
         let segmented_cut = |cut: &NativeNode| -> Option<(LogicalPlan, Vec<String>)> {
             let cut_tree = NativeTree::try_new(cut.clone()).ok()?;
             let plan = segment_tree(

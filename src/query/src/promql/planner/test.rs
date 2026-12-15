@@ -19965,7 +19965,7 @@ async fn native_subquery_frame_placement_publishes_on_the_subquery_grid() {
                     plan.display_indent()
                 );
             }
-            // The statement evaluates every 5 s, so a stage on another step is one the cut out.
+            // The statement evaluates every 5 s, so a stage on another step is one the cut placed.
             assert_eq!(
                 5_000,
                 stages[0].binding().grid.spec().step_ms,
