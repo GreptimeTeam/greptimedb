@@ -15,6 +15,7 @@
 //! Streaming destinations for one schema chunk of independent Parquet streams.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use object_store::{ObjectStore, Writer};
@@ -332,6 +333,7 @@ pub struct PackedTableWriter {
     buffer: Vec<u8>,
     ordinary: bool,
     standalone: Option<Upload>,
+    written: Arc<AtomicU64>,
 }
 
 impl PackedTableWriter {
@@ -348,7 +350,14 @@ impl PackedTableWriter {
             },
             ordinary,
             standalone: None,
+            written: Arc::default(),
         }
+    }
+
+    /// Adds the bytes this stream hands to the pack, buffered or uploaded, to `written`.
+    pub fn with_written_bytes(mut self, written: Arc<AtomicU64>) -> Self {
+        self.written = written;
+        self
     }
 
     /// Parquet stream name, used as the object name when standalone and as an error label when packed.
@@ -357,6 +366,7 @@ impl PackedTableWriter {
     }
 
     pub(crate) async fn write(&mut self, bytes: Bytes) -> Result<()> {
+        let len = bytes.len() as u64;
         if self.standalone.is_none()
             && (self.ordinary || self.buffer.len().saturating_add(bytes.len()) > WRITE_BYTES)
         {
@@ -370,11 +380,12 @@ impl PackedTableWriter {
                     .write(std::mem::take(&mut self.buffer).into())
                     .await?;
             }
-            upload.write(bytes).await
+            upload.write(bytes).await?;
         } else {
             self.buffer.extend_from_slice(&bytes);
-            Ok(())
         }
+        self.written.fetch_add(len, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(crate) async fn finish(
