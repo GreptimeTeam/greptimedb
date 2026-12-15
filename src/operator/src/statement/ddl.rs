@@ -1210,6 +1210,13 @@ impl StatementExecutor {
                 return InvalidViewStmtSnafu {}.fail();
             }
         };
+        ensure!(
+            !query::plan::contains_bound_table_scan(&logical_plan)
+                .context(BuildDfLogicalPlanSnafu)?,
+            NotSupportedSnafu {
+                feat: "catalog-bound table functions in CREATE VIEW"
+            }
+        );
         // Save the definition for `show create view`.
         let definition = create_view.to_string();
 

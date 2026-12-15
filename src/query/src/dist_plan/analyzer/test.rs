@@ -80,6 +80,36 @@ fn analyzer() -> DistPlannerAnalyzer {
 }
 
 #[test]
+fn test_catalog_table_function_distribution() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::datasource::provider_as_source;
+
+    // Same table type, schema and display name: only the bound instance runs locally.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    let ordinary: Arc<dyn TableProvider> =
+        Arc::new(StreamingTable::try_new(schema, vec![]).unwrap());
+    let bound: Arc<dyn TableProvider> =
+        Arc::new(crate::query_engine::BoundTableProvider(ordinary.clone()));
+    for (provider, distributed) in [(bound, false), (ordinary, true)] {
+        let scan = LogicalPlanBuilder::scan("probe()", provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [
+            analyzer().try_push_down(scan.clone()).unwrap(),
+            analyzer().use_fallback(scan).unwrap(),
+        ] {
+            assert_eq!(count_merge_scans(&plan), usize::from(distributed), "{plan}");
+        }
+    }
+}
+
+#[test]
 fn ordinary_encodable_plan_reports_encodability() {
     let table = TestTable::table_with_name(0, "t".to_string());
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(

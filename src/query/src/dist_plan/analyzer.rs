@@ -1187,8 +1187,7 @@ impl TreeNodeRewriter for PlanRewriter {
             return Ok(Transformed::no(node));
         }
 
-        // only expand when the leaf is table scan
-        if node.inputs().is_empty() && !matches!(node, LogicalPlan::TableScan(_)) {
+        if node.inputs().is_empty() && !is_distributable_scan(&node) {
             self.set_expanded();
             self.pop_stack();
             return Ok(Transformed::no(node));
@@ -1235,4 +1234,8 @@ impl TreeNodeRewriter for PlanRewriter {
         self.pop_stack();
         Ok(Transformed::no(node))
     }
+}
+
+fn is_distributable_scan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::TableScan(scan) if !crate::plan::is_bound_table_scan(scan))
 }

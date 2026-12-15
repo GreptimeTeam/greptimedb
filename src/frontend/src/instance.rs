@@ -8265,6 +8265,99 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_catalog_table_function_view_rejected_before_persistence() -> TestResult<()> {
+        use datafusion::catalog::TableProvider;
+        use datafusion::common::{Result as DfResult, ScalarValue};
+        use datafusion::datasource::empty::EmptyTable;
+        use query::query_engine::{TableFunctionBinder, TableFunctionBinderRef};
+
+        struct ViewProbe;
+
+        #[async_trait::async_trait]
+        impl TableFunctionBinder for ViewProbe {
+            fn supports(&self, name: &str) -> bool {
+                name == "view_probe"
+            }
+
+            async fn bind(
+                &self,
+                _: &str,
+                _: Vec<(Option<String>, ScalarValue)>,
+                _: QueryContextRef,
+                _: i64,
+            ) -> DfResult<Arc<dyn TableProvider>> {
+                let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+                Ok(Arc::new(EmptyTable::new(Arc::new(schema))))
+            }
+        }
+
+        sql::util::register_table_literal_functions(&["view_probe"]);
+        let plugins = Plugins::new();
+        plugins.insert::<TableFunctionBinderRef>(Arc::new(ViewProbe));
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        let sql = "CREATE VIEW bad_view AS SELECT (SELECT max(v) FROM view_probe('target')) AS v";
+        let err = instance
+            .do_query_inner(sql, ctx.clone())
+            .await
+            .remove(0)
+            .unwrap_err();
+        assert_eq!(StatusCode::Unsupported, err.status_code(), "{err:?}");
+        assert!(
+            err.output_msg()
+                .contains("catalog-bound table functions in CREATE VIEW")
+        );
+        assert!(
+            !instance
+                .catalog_manager()
+                .table_exists("greptime", "public", "bad_view", Some(&ctx))
+                .await
+                .unwrap()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_select_permission() -> TestResult<()> {
+        sql::util::register_table_literal_functions(&["physical_probe"]);
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_physical_table(1024, "physical_probe")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+            None,
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        // The user may read target, not the physical table named like the function.
+        instance
+            .check_sql_permission(
+                &parse_one_sql("SELECT * FROM physical_probe('target')"),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        for sql in [
+            "EXPLAIN SELECT * FROM physical_probe('public.physical_probe')",
+            "SELECT * FROM physical_probe('target'), physical_probe",
+            "SELECT * FROM physical_probe(concat('tar', 'get'))",
+        ] {
+            let err = instance
+                .check_sql_permission(&parse_one_sql(sql), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{sql}");
+        }
+        Ok(())
+    }
+
     /// TQL discovers metrics as the Prometheus handler does: bounded by the tables the statement's
     /// own request may read, and that scope reaches planning. A table the statement names is still
     /// checked by name.

@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::ops::ControlFlow;
+use std::sync::{LazyLock, RwLock};
 
 use promql_parser::label::{METRIC_NAME, MatchOp};
 use promql_parser::parser::{
@@ -24,13 +25,15 @@ use promql_parser::util::{ExprVisitor, walk_expr};
 use serde::Serialize;
 use snafu::ensure;
 use sqlparser::ast::{
-    Array, Expr, Ident, ObjectName, ObjectNamePart, SqlOption, Value, ValueWithSpan,
-    Visit as AstVisit, Visitor,
+    Array, Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, ObjectNamePart, SqlOption,
+    TableFactor, TableFunctionArgs, Value, ValueWithSpan, Visit as AstVisit, Visitor,
 };
 use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{ObjectNamePartExt, normalize_ident};
+use crate::dialect::GreptimeDbDialect;
 use crate::error::{InvalidExprAsOptionValueSnafu, InvalidSqlSnafu, Result};
+use crate::parser::ParserContext;
 use crate::parsers::with_tql_parser::CteContent;
 use crate::statements::alter::AlterTableOperation;
 use crate::statements::comment::CommentObject;
@@ -273,14 +276,8 @@ pub fn extract_tql_exprs_from_statement(stmt: &Statement) -> Option<Vec<PromExpr
 fn extract_tables_from_statement(stmt: &Statement, names: &mut HashSet<ObjectName>) -> bool {
     match stmt {
         Statement::Tql(tql) => extract_tables_from_tql(tql, names),
-        Statement::Insert(insert) => {
-            collect_relations(&insert.inner, names);
-            true
-        }
-        Statement::Delete(delete) => {
-            collect_relations(&delete.inner, names);
-            true
-        }
+        Statement::Insert(insert) => collect_relations(&insert.inner, names),
+        Statement::Delete(delete) => collect_relations(&delete.inner, names),
         Statement::Query(query) => extract_tables_from_query_ast(query, names),
         Statement::CreateTable(create) => {
             names.insert(create.name.clone());
@@ -417,8 +414,18 @@ fn extract_tables_from_statement(stmt: &Statement, names: &mut HashSet<ObjectNam
 }
 
 fn extract_tables_from_query_ast(query: &Query, names: &mut HashSet<ObjectName>) -> bool {
-    extract_tables_from_sql_query(&query.inner, names);
-    extract_tables_from_hybrid_cte_query(query, names)
+    let mut collector = RelationCollector::new(names);
+    if let Some(hybrid) = &query.hybrid_cte {
+        // These aliases shadow relation names, never catalog names inside string literals.
+        collector.ctes_in_scope.extend(
+            hybrid
+                .cte_tables
+                .iter()
+                .map(|cte| normalize_ident(&cte.name)),
+        );
+    }
+    let complete = query.inner.visit(&mut collector).is_continue() && collector.complete;
+    extract_tables_from_hybrid_cte_query(query, names) && complete
 }
 
 fn extract_tables_from_sql_or_tql(query: &SqlOrTql, names: &mut HashSet<ObjectName>) -> bool {
@@ -427,8 +434,9 @@ fn extract_tables_from_sql_or_tql(query: &SqlOrTql, names: &mut HashSet<ObjectNa
     complete
 }
 
-fn collect_relations(ast: &impl AstVisit, names: &mut HashSet<ObjectName>) {
-    let _ = ast.visit(&mut RelationCollector::new(names));
+fn collect_relations(ast: &impl AstVisit, names: &mut HashSet<ObjectName>) -> bool {
+    let mut collector = RelationCollector::new(names);
+    ast.visit(&mut collector).is_continue() && collector.complete
 }
 
 fn metadata_table_name(table: &str, database: Option<&str>) -> ObjectName {
@@ -442,10 +450,7 @@ fn extract_tables_from_query_inner(query: &SqlOrTql) -> (HashSet<ObjectName>, bo
     let mut names = HashSet::new();
 
     let complete = match query {
-        SqlOrTql::Sql(query, _) => {
-            extract_tables_from_sql_query(&query.inner, &mut names);
-            extract_tables_from_hybrid_cte_query(query, &mut names)
-        }
+        SqlOrTql::Sql(query, _) => extract_tables_from_query_ast(query, &mut names),
         SqlOrTql::Tql(tql, _) => extract_tables_from_tql(tql, &mut names),
     };
 
@@ -461,43 +466,16 @@ fn extract_tables_from_hybrid_cte_query(
     };
 
     let mut complete = true;
-    let cte_names: HashSet<String> = hybrid_cte
-        .cte_tables
-        .iter()
-        .map(|cte| normalize_ident(&cte.name))
-        .collect();
-    remove_cte_names(sql_names, &cte_names);
-
     for cte in &hybrid_cte.cte_tables {
-        let mut cte_query_names = HashSet::new();
         match &cte.content {
             CteContent::Sql(cte_query) => {
-                extract_tables_from_sql_query(cte_query, &mut cte_query_names)
+                complete &= collect_relations(cte_query, sql_names);
             }
-            CteContent::Tql(tql) => complete &= extract_tables_from_tql(tql, &mut cte_query_names),
+            CteContent::Tql(tql) => complete &= extract_tables_from_tql(tql, sql_names),
         }
-        sql_names.extend(cte_query_names);
     }
 
     complete
-}
-
-fn remove_cte_names(names: &mut HashSet<ObjectName>, cte_names: &HashSet<String>) {
-    if cte_names.is_empty() {
-        return;
-    }
-
-    names.retain(|name| {
-        if name.0.len() != 1 {
-            return true;
-        }
-        let Some(ident) = name.0[0].as_ident() else {
-            return true;
-        };
-
-        let canonical = normalize_ident(ident);
-        !cte_names.contains(&canonical)
-    });
 }
 
 fn extract_tables_from_tql(tql: &Tql, names: &mut HashSet<ObjectName>) -> bool {
@@ -668,10 +646,54 @@ struct QueryScope {
     add_to_parent_after: Option<String>,
 }
 
+static TABLE_LITERAL_FUNCTIONS: LazyLock<RwLock<HashSet<&'static str>>> =
+    LazyLock::new(Default::default);
+
+/// Registers table functions whose first positional argument names a catalog table.
+/// The function binder must enforce the same literal contract and authorize the
+/// resolved metadata; this registration also exposes the target to statement ACLs.
+pub fn register_table_literal_functions(names: &'static [&'static str]) {
+    TABLE_LITERAL_FUNCTIONS
+        .write()
+        .unwrap()
+        .extend(names.iter().copied());
+}
+
+/// Matches an unqualified call registered for both catalog binding and permission checks.
+pub fn table_literal_function(factor: &TableFactor) -> Option<(&'static str, &TableFunctionArgs)> {
+    let TableFactor::Table {
+        name,
+        args: Some(args),
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    let registry = LazyLock::get(&TABLE_LITERAL_FUNCTIONS)?.read().unwrap();
+    let name = registry.get(normalize_ident(part.as_ident()?).as_str())?;
+    Some((*name, args))
+}
+
+/// Parses the catalog target named by the first positional string literal.
+pub fn table_literal_target(args: &TableFunctionArgs) -> Option<ObjectName> {
+    match args.args.first()? {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(table),
+            ..
+        }))) => ParserContext::parse_table_name_fully(table, &GreptimeDbDialect {}).ok(),
+        _ => None,
+    }
+}
+
 struct RelationCollector<'a> {
     names: &'a mut HashSet<ObjectName>,
     ctes_in_scope: Vec<String>,
     query_scopes: Vec<QueryScope>,
+    skip_function_name: bool,
+    complete: bool,
     #[cfg(test)]
     query_visits: usize,
 }
@@ -682,6 +704,8 @@ impl<'a> RelationCollector<'a> {
             names,
             ctes_in_scope: Vec::new(),
             query_scopes: Vec::new(),
+            skip_function_name: false,
+            complete: true,
             #[cfg(test)]
             query_visits: 0,
         }
@@ -747,7 +771,24 @@ impl Visitor for RelationCollector<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        if let Some((_, args)) = table_literal_function(factor) {
+            // The visitor visits the function's own name next, before its arguments.
+            // Skip that one occurrence, never a real table of the same name in a join.
+            self.skip_function_name = true;
+            if let Some(table) = table_literal_target(args) {
+                self.names.insert(table);
+            } else {
+                self.complete = false;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        if std::mem::take(&mut self.skip_function_name) {
+            return ControlFlow::Continue(());
+        }
         let is_cte = matches!(
             relation.0.as_slice(),
             [part]
@@ -780,7 +821,7 @@ pub fn collect_relations_from_ast(ast: &impl AstVisit) -> HashSet<ObjectName> {
 }
 
 fn extract_tables_from_sql_query(query: &sqlparser::ast::Query, names: &mut HashSet<ObjectName>) {
-    let _ = query.visit(&mut RelationCollector::new(names));
+    collect_relations(query, names);
 }
 
 #[cfg(test)]
@@ -952,6 +993,65 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
             assert_eq!(
                 expected_complete.then(|| expected_tables.clone()),
                 direct_tables
+            );
+        }
+    }
+
+    #[test]
+    fn test_catalog_table_function_permission_targets() {
+        register_table_literal_functions(&["catalog_probe"]);
+        for (sql, expected) in [
+            (
+                "SELECT * FROM CATALOG_PROBE('public.granted')",
+                Some(vec!["public.granted"]),
+            ),
+            (
+                "EXPLAIN SELECT * FROM catalog_probe('denied')",
+                Some(vec!["denied"]),
+            ),
+            (
+                "SELECT * FROM other_probe('public.granted')",
+                Some(vec!["other_probe"]),
+            ),
+            (
+                "SELECT * FROM catalog_probe('granted') a JOIN catalog_probe b ON a.id = b.id",
+                Some(vec!["catalog_probe", "granted"]),
+            ),
+            (
+                "WITH alias AS (SELECT 1) SELECT * FROM catalog_probe('alias')",
+                Some(vec!["alias"]),
+            ),
+            (
+                "WITH alias AS (TQL EVAL (0, 10, '5s') cpu) SELECT * FROM catalog_probe('alias')",
+                Some(vec!["alias", "cpu"]),
+            ),
+            ("SELECT * FROM catalog_probe(concat('grant', 'ed'))", None),
+            (
+                "SELECT * FROM catalog_probe((SELECT table_name FROM granted))",
+                None,
+            ),
+            ("SELECT * FROM catalog_probe('a.b trailing')", None),
+            ("SELECT * FROM granted, catalog_probe(42)", None),
+        ] {
+            let stmt = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            let targets = extract_tables_from_statement_checked(&stmt).map(|names| {
+                names
+                    .map(|name| format_raw_object_name(&name))
+                    .sorted()
+                    .collect_vec()
+            });
+            assert_eq!(
+                expected,
+                targets
+                    .as_ref()
+                    .map(|list| list.iter().map(String::as_str).collect_vec()),
+                "{sql}"
             );
         }
     }

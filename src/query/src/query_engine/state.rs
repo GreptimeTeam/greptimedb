@@ -671,6 +671,10 @@ impl QueryEngineState {
         self.function_state.procedure_service_handler.as_ref()
     }
 
+    pub(crate) fn table_function_binder(&self) -> Option<super::TableFunctionBinderRef> {
+        self.plugins.get()
+    }
+
     pub(crate) fn disallow_cross_catalog_query(&self) -> bool {
         self.plugins
             .map::<QueryOptions, _, _>(|x| x.disallow_cross_catalog_query)
