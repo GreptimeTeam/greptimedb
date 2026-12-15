@@ -54,6 +54,7 @@ use common_telemetry::{info, warn};
 use common_time::timezone::set_default_timezone;
 use common_version::{short_version, verbose_version};
 use common_wal::config::DatanodeWalConfig;
+#[cfg(feature = "object-store-wal")]
 use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
 use datanode::config::{DatanodeOptions, StorageConfig};
 use datanode::datanode::{Datanode, DatanodeBuilder};
@@ -100,7 +101,15 @@ pub async fn build_standalone_wal_provider(
     node_id: Option<DatanodeId>,
     kv_backend: KvBackendRef,
 ) -> Result<WalProvider> {
+    #[cfg(not(feature = "object-store-wal"))]
+    let _ = node_id;
     match wal {
+        #[cfg(not(feature = "object-store-wal"))]
+        DatanodeWalConfig::ObjectStore(_) => error::IllegalConfigSnafu {
+            msg: "Object store WAL requires the 'object-store-wal' Cargo feature",
+        }
+        .fail(),
+        #[cfg(feature = "object-store-wal")]
         DatanodeWalConfig::ObjectStore(config) => Ok(WalProvider::ObjectStore {
             prefix: config.node_prefix(node_id.unwrap_or(0), FIXED_DIRECTORY_GENERATION),
         }),
@@ -1110,15 +1119,18 @@ mod tests {
     use clap::{CommandFactory, Parser};
     use common_base::readable_size::ReadableSize;
     use common_config::{Configurable, ENV_VAR_SEP};
+    #[cfg(feature = "object-store-wal")]
     use common_meta::ddl::allocator::wal_options::WalOptionsAllocator;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_options::plugin_options::StandaloneFlag;
     use common_test_util::temp_dir::{create_named_temp_file, create_temp_dir};
     use common_wal::config::object_store::ObjectStoreWalConfig;
+    #[cfg(feature = "object-store-wal")]
     use common_wal::options::{ObjectStoreWalOptions, WalOptions};
     use object_store::config::{FileConfig, GcsConfig};
     use servers::grpc::GrpcOptions;
     use servers::server::ServerHandlers;
+    #[cfg(feature = "object-store-wal")]
     use store_api::logstore::LogStore;
 
     use super::*;
@@ -1173,6 +1185,7 @@ mod tests {
         common_telemetry::init_default_ut_logging();
         let data_home = create_temp_dir("standalone-stop");
         let mut opts = StandaloneComponents {
+            #[cfg(feature = "object-store-wal")]
             wal: DatanodeWalConfig::ObjectStore(ObjectStoreWalConfig::default()),
             ..Default::default()
         };
@@ -1183,6 +1196,7 @@ mod tests {
         let (mut instance, _) = StartCommand::build_with(opts, vec![], creator)
             .await
             .unwrap();
+        #[cfg(feature = "object-store-wal")]
         let log_store = instance.datanode.object_store_log_store().unwrap();
         // The datanode fails to stop its servers after the leader services failed.
         let mut services = ServerHandlers::default();
@@ -1196,6 +1210,7 @@ mod tests {
             matches!(&err, error::Error::IllegalConfig { msg, .. } if msg == "leader services failed to stop"),
             "unexpected error: {err:?}"
         );
+        #[cfg(feature = "object-store-wal")]
         assert!(matches!(
             log_store.append_batch(vec![]).await,
             Err(log_store::error::Error::ObjectStoreWalStopped { .. })
@@ -1215,29 +1230,44 @@ mod tests {
             prefix: "cluster-a/wal".to_string(),
             ..Default::default()
         };
-        // The regions persist the node prefix the datanode runs its store under.
-        let node_prefix = config.node_prefix(0, FIXED_DIRECTORY_GENERATION);
-        assert_eq!(node_prefix, "cluster-a/wal/datanodes/0/epochs/0");
-        let provider = build_standalone_wal_provider(
-            &DatanodeWalConfig::ObjectStore(config),
-            Some(0),
-            kv_backend.clone(),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            &provider,
-            WalProvider::ObjectStore { prefix } if *prefix == node_prefix
-        ));
-        let regions = vec![0, 1];
-        let wal_options = provider.allocate(&regions, false).await.unwrap();
-        for region in regions {
-            assert_eq!(
-                wal_options[&region],
-                WalOptions::ObjectStore(ObjectStoreWalOptions::new(node_prefix.clone()))
+        #[cfg(not(feature = "object-store-wal"))]
+        {
+            let err = build_standalone_wal_provider(
+                &DatanodeWalConfig::ObjectStore(config),
+                Some(0),
+                kv_backend.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, error::Error::IllegalConfig { msg, .. } if msg.contains("object-store-wal"))
             );
         }
-
+        #[cfg(feature = "object-store-wal")]
+        {
+            // The regions persist the node prefix the datanode runs its store under.
+            let node_prefix = config.node_prefix(0, FIXED_DIRECTORY_GENERATION);
+            assert_eq!(node_prefix, "cluster-a/wal/datanodes/0/epochs/0");
+            let provider = build_standalone_wal_provider(
+                &DatanodeWalConfig::ObjectStore(config),
+                Some(0),
+                kv_backend.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                &provider,
+                WalProvider::ObjectStore { prefix } if *prefix == node_prefix
+            ));
+            let regions = vec![0, 1];
+            let wal_options = provider.allocate(&regions, false).await.unwrap();
+            for region in regions {
+                assert_eq!(
+                    wal_options[&region],
+                    WalOptions::ObjectStore(ObjectStoreWalOptions::new(node_prefix.clone()))
+                );
+            }
+        }
         let provider =
             build_standalone_wal_provider(&DatanodeWalConfig::default(), Some(0), kv_backend)
                 .await

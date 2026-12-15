@@ -965,7 +965,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "enterprise")]
+    #[cfg(all(feature = "enterprise", feature = "object-store-wal"))]
     #[tokio::test]
     async fn test_object_store_wal_requires_enablement() {
         use common_wal::config::MetasrvWalConfig;

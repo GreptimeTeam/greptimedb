@@ -175,6 +175,13 @@ make                          # build greptime binary
 cargo run -- standalone start # start in standalone mode
 ```
 
+The default build includes Kafka WAL and object store WAL. For local development
+with the default Raft Engine WAL, you can omit both backends and other optional
+features with `cargo build -p cmd --bin greptime --no-default-features`.
+Add `--features kafka-wal` or `--features object-store-wal` to include one of
+them. If your build already uses `--no-default-features`, add `--features all-wal`
+to keep both. The WAL features do not change which object stores can hold SSTs.
+
 **Common dev commands:**
 ```bash
 make fmt            # format Rust code

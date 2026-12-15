@@ -17,10 +17,12 @@ pub mod error;
 pub mod kafka;
 pub mod metrics;
 pub mod noop;
+#[cfg(feature = "object-store-wal")]
 pub mod object_store_wal;
 pub mod raft_engine;
 pub mod test_util;
 
+#[cfg(feature = "object-store-wal")]
 pub use object_store_wal::ObjectStoreLogStore;
 
 /// Whether the configured log store is the Kafka implementation.
