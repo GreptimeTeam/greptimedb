@@ -186,6 +186,7 @@ struct PackState {
 pub struct PackedWriter {
     store: ObjectStore,
     limits: UploadLimits,
+    /// When both locks are needed, [`Self::pack`] is always acquired before [`Self::index`].
     pack: Mutex<PackState>,
     index: Mutex<PackIndex>,
 }
@@ -426,8 +427,6 @@ fn check_cancelled(token: Option<&CancellationToken>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use arrow::array::{ArrayRef, Int64Array, StringArray};
@@ -731,24 +730,19 @@ mod tests {
         {
             let directory = common_test_util::temp_dir::create_temp_dir("packed-open-concurrency");
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-            let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
-            let release = Arc::new(Barrier::new(2));
-            let paused = Arc::new(AtomicBool::new(false));
-            let factory: MockWriterFactory = Arc::new({
-                let started_tx = started_tx.clone();
-                let release = release.clone();
-                let paused = paused.clone();
-                move |path, _, writer| {
-                    if path.trim_start_matches('/') == paused_path
-                        && !paused.swap(true, Ordering::SeqCst)
-                    {
-                        if let Some(tx) = started_tx.lock().unwrap().take() {
-                            let _ = tx.send(());
-                        }
-                        release.wait();
-                    }
-                    writer
+            let started_tx = std::sync::Mutex::new(Some(started_tx));
+            let factory: MockWriterFactory = Arc::new(move |path, _, writer| {
+                if path.trim_start_matches('/') != paused_path {
+                    return writer;
                 }
+                let started = started_tx.lock().unwrap().take();
+                if let Some(tx) = started {
+                    // Dropping the sender also releases the writer if the test panics.
+                    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                    let _ = tx.send(release_tx);
+                    let _ = release_rx.recv();
+                }
+                writer
             });
             let store = object_store::secure_fs::SecureFsRoot::open(directory.path())
                 .unwrap()
@@ -770,7 +764,7 @@ mod tests {
                     writer.finish(1, None).await.unwrap();
                 }
             });
-            started_rx.await.unwrap();
+            let release = started_rx.await.unwrap();
 
             tokio::time::timeout(Duration::from_secs(5), async {
                 let mut second = PackedTableWriter::new(shared.clone(), "second".into(), 2, true);
@@ -788,9 +782,7 @@ mod tests {
             .expect("independent table writers blocked on paused Upload::open");
 
             assert!(!first.is_finished());
-            tokio::task::spawn_blocking(move || release.wait())
-                .await
-                .unwrap();
+            release.send(()).unwrap();
             first.await.unwrap();
 
             shared.finish(&CancellationToken::new()).await.unwrap();
