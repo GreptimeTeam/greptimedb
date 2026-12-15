@@ -7423,9 +7423,7 @@ async fn distributed_native_promql_data_free_parameter_window_answers_globally()
             (shape.fused, shape.regions_per_scan.clone()),
             "the per-series fold is the statement's one native node over both regions: {expression}: \
              {}",
-            datafusion::physical_plan::displayable(plan.as_ref())
-                .indent(true)
-                .to_string()
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
         );
         assert_eq!(
             folded,
@@ -7466,9 +7464,7 @@ async fn distributed_native_promql_data_free_parameter_window_answers_globally()
             (fused, regions),
             (shape.fused, shape.regions_per_scan.clone()),
             "the ranking gathers every region's fold: {expression}: {}",
-            datafusion::physical_plan::displayable(plan.as_ref())
-                .indent(true)
-                .to_string()
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
         );
         assert_eq!(
             ranked,
@@ -7507,9 +7503,7 @@ async fn distributed_native_promql_data_free_parameter_window_answers_globally()
     assert!(
         shape.fused >= 1 && shape.routers >= 1,
         "the fold reads whole series above the fragment router: {fragmented}: {}",
-        datafusion::physical_plan::displayable(plan.as_ref())
-            .indent(true)
-            .to_string()
+        datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
     );
     assert_eq!(
         expected,
