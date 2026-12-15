@@ -638,22 +638,16 @@ fn group_key_from(labels: &[(Arc<str>, Arc<str>)], grouping: &Grouping) -> Group
 fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
     #[cfg(test)]
     calls::record_label_list();
-    let tags = metric.tags();
-    let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
-    tags[..at]
+    let mut labels: Vec<_> = metric
+        .tags()
         .iter()
         .map(|tag| (tag.name.clone(), tag.value.clone()))
-        .chain(
-            metric
-                .name()
-                .map(|name| (Arc::from("__name__"), Arc::from(name))),
-        )
-        .chain(
-            tags[at..]
-                .iter()
-                .map(|tag| (tag.name.clone(), tag.value.clone())),
-        )
-        .collect()
+        .collect();
+    if let Some(name) = metric.name() {
+        labels.push((Arc::from("__name__"), Arc::from(name)));
+    }
+    labels.sort();
+    labels
 }
 
 /// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first. Reads both
