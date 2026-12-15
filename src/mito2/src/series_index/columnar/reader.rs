@@ -349,6 +349,11 @@ impl FormatReader for ColumnarReader {
 
 impl ColumnarReader {
     /// Stream every exact sparse key and its stored row count in file order.
+    ///
+    /// A merge consumes every chunk of every part, and a part's chunks are physically
+    /// contiguous in `PartArea::bounds`, so this reads whole windows of that area instead
+    /// of one range per chunk: per-chunk reads cost one round trip each, a window costs one
+    /// per window.
     pub(crate) fn read_full_keys(&self) -> BoxStream<'static, Result<(ExactSeriesKey, u64)>> {
         let mut pages = self.leaf_pages(Default::default());
         let manifest = self.manifest.clone();
@@ -357,22 +362,45 @@ impl ColumnarReader {
             let codec = SparsePrimaryKeyCodec::schemaless();
             let mut offsets = SparseOffsetsCache::new();
             let mut encoded = Vec::new();
+            // The area arrives with the stream, so the window is created on the first page
+            // and replaced when the traversal moves to the next part.
+            let mut window: Option<PayloadWindow> = None;
             while let Some((area, page)) = pages.try_next().await? {
+                let window = window.get_or_insert_with(|| PayloadWindow::new(area.clone()));
+                if window.part_id() != area.part_id() {
+                    *window = PayloadWindow::new(area.clone());
+                }
                 for block in page.blocks()? {
-                    let tsids = read_integers(&area, block, TSID_COLUMN, &mut metrics).await?;
-                    let counts = read_integers(&area, block, ROW_COUNT_COLUMN, &mut metrics).await?;
+                    let mut tsids = None;
+                    let mut counts = None;
                     // Block metadata lists only physically present tag chunks.
                     let mut tags = Vec::new();
+                    // One forward pass in descriptor order: chunk offsets increase, so the
+                    // window cursor never has to move backwards.
                     for column in &block.columns {
-                        if let Some(ordinal) = column.ordinal {
-                            let id = manifest.tags[ordinal as usize].column_id;
-                            let decoded = load_column_chunk(&area, column, block, &mut metrics).await?;
-                            let Decoded::Strings(dictionary) = decoded else {
-                                Err(invalid("expected a series tag dictionary"))?
-                            };
-                            tags.push((column.name.as_ref(), id, dictionary));
+                        match column.name.as_ref() {
+                            TSID_COLUMN => {
+                                tsids = Some(window.integers(column, block, &mut metrics).await?)
+                            }
+                            ROW_COUNT_COLUMN => {
+                                counts = Some(window.integers(column, block, &mut metrics).await?)
+                            }
+                            _ => {
+                                let Some(ordinal) = column.ordinal else { continue };
+                                let id = manifest.tags[ordinal as usize].column_id;
+                                let decoded = window.decode(column, block, &mut metrics).await?;
+                                let Decoded::Strings(dictionary) = decoded else {
+                                    Err(invalid("expected a series tag dictionary"))?
+                                };
+                                tags.push((column.name.as_ref(), id, dictionary));
+                            }
                         }
                     }
+                    let tsids = tsids
+                        .ok_or_else(|| invalid(format!("missing integer column {TSID_COLUMN}")))?;
+                    let counts = counts.ok_or_else(|| {
+                        invalid(format!("missing integer column {ROW_COUNT_COLUMN}"))
+                    })?;
                     tags.sort_unstable_by_key(|(name, _, _)| *name);
                     for (row, (tsid, count)) in tsids.into_iter().zip(counts).enumerate() {
                         encoded.clear();
@@ -628,6 +656,109 @@ impl Decoded {
     }
 }
 
+/// Read window for a part whose every chunk is consumed, in offset order.
+///
+/// One MiB keeps several blocks of chunks resident while staying far below the part size
+/// limit. The object reader splits a window into its own concurrently fetched pieces, so
+/// this only sets how much one buffer holds before the next round trip is needed.
+const MERGE_READ_WINDOW: u64 = 1024 * 1024;
+
+/// Forward-only buffered reader over one part's contiguous payload area.
+struct PayloadWindow {
+    area: PartArea,
+    /// Exclusive end of the part's payload area; no chunk crosses it.
+    end: u64,
+    buffered: std::ops::Range<u64>,
+    bytes: bytes::Bytes,
+}
+
+impl PayloadWindow {
+    fn part_id(&self) -> u32 {
+        self.area.part_id()
+    }
+
+    fn new(area: PartArea) -> Self {
+        Self {
+            end: area.bounds().end,
+            area,
+            buffered: 0..0,
+            bytes: bytes::Bytes::new(),
+        }
+    }
+
+    /// Returns one chunk's stored bytes, reading the window that starts at it on a miss.
+    ///
+    /// A chunk larger than the window is fetched on its own: a chunk is never split, so
+    /// every decoded chunk still comes from one validated, contiguous range.
+    async fn chunk(
+        &mut self,
+        column: &Column,
+        metrics: &mut ColumnarReadMetrics,
+    ) -> Result<bytes::Bytes> {
+        let range = column.payload.offset..column.payload.end()?;
+        if range.start >= self.buffered.start && range.end <= self.buffered.end {
+            return Ok(self.slice(&range));
+        }
+        require(
+            range.end <= self.end,
+            "series chunk outside its payload area",
+        )?;
+        let length = (range.end - range.start).max(MERGE_READ_WINDOW);
+        let window = range.start..(range.start + length).min(self.end);
+        let timer = metrics.timer("columnar_series_fetch_wall");
+        let bytes = self
+            .area
+            .reader
+            .read(window.clone())
+            .await
+            .context(OpenDalSnafu)?;
+        drop(timer);
+        require(
+            bytes.len() as u64 == window.end - window.start,
+            "series payload window length mismatch",
+        )?;
+        *metrics.counts.entry("series_payload_reads").or_default() += 1;
+        *metrics.bytes.entry("series_payload_fetched").or_default() += bytes.len() as u64;
+        self.buffered = window;
+        self.bytes = bytes;
+        Ok(self.slice(&range))
+    }
+
+    async fn decode(
+        &mut self,
+        column: &Column,
+        block: &Block,
+        metrics: &mut ColumnarReadMetrics,
+    ) -> Result<Decoded> {
+        let bytes = self.chunk(column, metrics).await?;
+        *metrics.counts.entry("series_columns_served").or_default() += 1;
+        let timer = metrics.timer("columnar_series_decode");
+        let decoded =
+            decode_column_bytes(column, block.rows as usize, block.first, block.last, &bytes);
+        drop(timer);
+        decoded
+    }
+
+    async fn integers(
+        &mut self,
+        column: &Column,
+        block: &Block,
+        metrics: &mut ColumnarReadMetrics,
+    ) -> Result<Vec<u64>> {
+        match self.decode(column, block, metrics).await? {
+            Decoded::Integers(values) => Ok(values),
+            _ => Err(invalid(format!("missing integer column {}", column.name))),
+        }
+    }
+
+    fn slice(&self, range: &std::ops::Range<u64>) -> bytes::Bytes {
+        self.bytes.slice(
+            (range.start - self.buffered.start) as usize
+                ..(range.end - self.buffered.start) as usize,
+        )
+    }
+}
+
 async fn load_column_chunk(
     area: &PartArea,
     column: &Column,
@@ -737,18 +868,6 @@ fn decode_column_bytes(
             )?;
         }
         Ok(Decoded::Strings(dictionary))
-    }
-}
-
-async fn read_integers(
-    area: &PartArea,
-    block: &Block,
-    name: &str,
-    metrics: &mut ColumnarReadMetrics,
-) -> Result<Vec<u64>> {
-    match get_column(area, block, name, metrics).await? {
-        Decoded::Integers(values) => Ok(values),
-        _ => Err(invalid(format!("missing integer column {name}"))),
     }
 }
 

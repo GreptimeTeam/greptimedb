@@ -440,36 +440,48 @@ pub(crate) async fn write_series(
     .await?;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        let mut streams = Vec::with_capacity(sources.len());
-        let mut heads = BinaryHeap::new();
-        for source in sources {
-            let mut stream = match &source.meta_ref().format {
-                FileFormat::NarthexSeriesIndex(_) => open_series(layer, cache, source, &metadata)
+        // Sources are independent objects: open all of them and pull their first key
+        // concurrently instead of paying one round trip per source before merging starts.
+        let opened = futures::future::try_join_all(sources.iter().map(|source| {
+            let metadata = metadata.clone();
+            async move {
+                let mut stream = match &source.meta_ref().format {
+                    FileFormat::NarthexSeriesIndex(_) => {
+                        open_series(layer, cache, source, &metadata)
+                            .await?
+                            .read_full_keys()
+                    }
+                    FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
+                        layer.object_store().clone(),
+                        source.clone(),
+                        &layer.build_region_dir(source.region_id()),
+                        crate::cache::columnar::MetadataCache::maintenance(cache),
+                    )
                     .await?
-                    .read_full_keys(),
-                FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
-                    layer.object_store().clone(),
-                    source.clone(),
-                    &layer.build_region_dir(source.region_id()),
-                    crate::cache::columnar::MetadataCache::maintenance(cache),
-                )
-                .await?
-                .read(Default::default())?
-                .map(|block| {
-                    let block = block?;
-                    let rows = block.num_rows() as u64;
-                    let key = block
-                        .into_key()
-                        .ok_or_else(|| invalid("expected a series maintenance key"))?;
-                    Ok((key, rows))
-                })
-                .boxed(),
-                FileFormat::Parquet => {
-                    return Err(invalid("expected Narthex series or samples"));
-                }
-            };
-            if let Some((key, rows)) = stream.try_next().await? {
-                heads.push(Reverse((key, streams.len(), rows)));
+                    .read(Default::default())?
+                    .map(|block| {
+                        let block = block?;
+                        let rows = block.num_rows() as u64;
+                        let key = block
+                            .into_key()
+                            .ok_or_else(|| invalid("expected a series maintenance key"))?;
+                        Ok((key, rows))
+                    })
+                    .boxed(),
+                    FileFormat::Parquet => {
+                        return Err(invalid("expected Narthex series or samples"));
+                    }
+                };
+                let head = stream.try_next().await?;
+                Ok::<_, crate::error::Error>((stream, head))
+            }
+        }))
+        .await?;
+        let mut streams = Vec::with_capacity(opened.len());
+        let mut heads = BinaryHeap::new();
+        for (index, (stream, head)) in opened.into_iter().enumerate() {
+            if let Some((key, rows)) = head {
+                heads.push(Reverse((key, index, rows)));
             }
             streams.push(stream);
         }

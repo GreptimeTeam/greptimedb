@@ -2186,3 +2186,59 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
         "{error}"
     );
 }
+
+/// A merge consumes every chunk of every part, and a part's chunks are contiguous, so the
+/// exact-key stream reads payload windows: store reads must track the payload size, not
+/// the number of column chunks.
+#[tokio::test]
+async fn full_key_reader_reads_payload_windows_not_column_chunks() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    // 40 single-row blocks: each one stores a TSID chunk, a row-count chunk and both tag
+    // chunks, so reading per chunk would cost 160 store reads.
+    let keys: Vec<_> = (0..40)
+        .map(|i| new_sparse_primary_key(&[&format!("host-{i:03}"), "west"], &meta, 1, i))
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+        .await
+        .unwrap();
+    let exact = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
+    // One payload window plus the part's framing and root page.
+    let reads = reads.lock().unwrap();
+    assert!(
+        reads.len() <= 6,
+        "expected payload windows instead of per-chunk reads, got {} reads over 160 chunks",
+        reads.len()
+    );
+}
