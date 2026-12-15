@@ -350,8 +350,9 @@ mod tests {
     }
 
     /// In a UTC session the fold stores what the plain assignment cast stored for
-    /// strings arrow also accepts; a string the fold cannot parse (date-only, for
-    /// one) keeps that cast.
+    /// the samples below; a string the fold cannot parse (date-only, for one) keeps
+    /// that cast. The fold does not match arrow for every string arrow accepts:
+    /// see the leap-second test below.
     #[test]
     fn test_utc_fold_matches_arrow_cast() {
         use datatypes::arrow::array::{Array, StringArray};
@@ -401,6 +402,8 @@ mod tests {
         }
     }
 
+    /// Arrow casts a leap second to `1483228799`; the fold stores `1483228800`
+    /// like a direct `INSERT ... VALUES`.
     #[test]
     fn test_utc_fold_leap_second_matches_direct_insert() {
         let schema = Arc::new(DFSchema::empty());
