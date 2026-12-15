@@ -10316,9 +10316,13 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     later.sort();
     let no_values = r#"{"status":"success","data":[]}"#;
     let all_labels = r#"{"status":"success","data":["__name__","job","pod","zone"]}"#;
+    let demo_labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
     let all_job_values = r#"{"status":"success","data":["demo","other"]}"#;
+    let demo_requests = vec![req_a.clone(), req_b.clone()];
+    let demo_pods = r#"{"status":"success","data":["pod_a","pod_b"]}"#;
+    let recent_pods = r#"{"status":"success","data":["pod_a"]}"#;
 
-    let check_discovery = async |client: &TestClient| {
+    let check_discovery = async |client: &TestClient, flushed: bool| {
         for (path, expected) in [
             (
                 r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
@@ -10326,11 +10330,19 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
             ),
             (
                 r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
-                &recent,
+                if flushed { &all_series } else { &recent },
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&end=3&experimental_narthex=true"#,
+                if flushed { &all_series } else { &recent },
             ),
             (
                 r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=3&experimental_narthex=true"#,
-                &later,
+                if flushed { &all_series } else { &later },
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                if flushed { &demo_requests } else { &recent },
             ),
         ] {
             let (status, body) = get(client, path).await;
@@ -10343,8 +10355,24 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
                 all_labels,
             ),
             (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                if flushed { all_labels } else { demo_labels },
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&end=3&experimental_narthex=true"#,
+                if flushed { all_labels } else { demo_labels },
+            ),
+            (
                 r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
                 all_job_values,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                if flushed { demo_pods } else { recent_pods },
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_requests{job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                if flushed { demo_pods } else { recent_pods },
             ),
         ] {
             let (status, body) = get(client, path).await;
@@ -10367,9 +10395,19 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     };
 
     route.take_promql_executions();
-    check_discovery(&client).await;
+    check_discovery(&client, false).await;
     flush_table(&client, "nx_requests").await;
-    check_discovery(&client).await;
+    check_discovery(&client, true).await;
+
+    validate_data(
+        "narthex sql distinct pod",
+        &client,
+        "SELECT DISTINCT pod FROM nx_requests WHERE job = 'demo' \
+         AND greptime_timestamp >= '1970-01-01T00:00:00Z'::TIMESTAMP(3) \
+         AND greptime_timestamp <= '1970-01-01T00:00:03Z'::TIMESTAMP(3)",
+        r#"[["pod_a"]]"#,
+    )
+    .await;
 
     // ON special labels only expose authorized Narthex metrics, fields and schemas.
     for (path, expected) in [
