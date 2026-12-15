@@ -9621,6 +9621,67 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         assert_eq!(all_series, series_of(&body), "{path}");
     }
 
+    // Control: the read switch on a separate flat metric, without a write switch.
+    let flat = WriteRequest {
+        timeseries: vec![series("flat_metric", Some("flat_pod"), 4.0, 1000)],
+        ..Default::default()
+    };
+    let res = client
+        .post("/v1/prometheus/write?physical_table=flat_phy")
+        .header("Content-Encoding", "snappy")
+        .body(prom_store::snappy_compress(&flat.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE flat_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("flat_phy") && ddl.contains("physical_metric_table"),
+        "{ddl}"
+    );
+    assert!(!ddl.contains("narthex"), "{ddl}");
+
+    let flat_series = vec![vec![
+        ("__name__".to_string(), "flat_metric".to_string()),
+        ("job".to_string(), "demo".to_string()),
+        ("pod".to_string(), "flat_pod".to_string()),
+    ]];
+    let form = [
+        ("match[]", "flat_metric"),
+        ("start", "0"),
+        ("end", "10000"),
+        ("experimental_narthex", "true"),
+    ];
+    for endpoint in ["labels", "series"] {
+        let path = format!("/v1/prometheus/api/v1/{endpoint}");
+        let check = |method: &str, fused: bool, (status, body): (StatusCode, String)| {
+            assert_eq!(StatusCode::OK, status, "{method} {path}: {body}");
+            if endpoint == "labels" {
+                assert_eq!(labels, body, "{method} {path}");
+            } else {
+                assert_eq!(flat_series, series_of(&body), "{method} {path}: {body}");
+            }
+            assert_eq!(
+                fused,
+                executes_fused_series(&route.take_plan()),
+                "{method} {path}"
+            );
+        };
+        for flag in [
+            "&experimental_narthex=true",
+            "&experimental_narthex=false",
+            "",
+        ] {
+            let url = format!("{path}?match[]=flat_metric&start=0&end=10000{flag}");
+            check(
+                "GET",
+                flag == "&experimental_narthex=true",
+                get(&client, &url).await,
+            );
+        }
+        check("POST", true, post_form(&client, &path, &form).await);
+    }
+
     instance.guard.remove_all().await;
 }
 
