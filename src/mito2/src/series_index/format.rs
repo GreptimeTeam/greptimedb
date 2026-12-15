@@ -347,6 +347,7 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     }
 }
 
+/// Keeps the first position per name to avoid quadratic schema lookups.
 pub(crate) fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
     let mut positions = HashMap::with_capacity(schema.fields().len());
     for (index, field) in schema.fields().iter().enumerate() {
