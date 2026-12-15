@@ -1288,6 +1288,7 @@ mod tests {
     use crate::datafusion::QUERY_FALLBACK_HINT;
     use crate::parser::{PromQuery, QueryLanguageParser};
     use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
+    use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
     use crate::{QueryEngineFactory, QueryEngineRef};
 
     async fn create_test_engine() -> QueryEngineRef {
@@ -2414,6 +2415,63 @@ mod tests {
         assert!(
             matches!(scan, LogicalPlan::TableScan(_)),
             "{query}: right `Partial` reads the bare scan: {display}"
+        );
+    }
+
+    /// A chain of folds the route refuses costs one composition attempt per operator, whatever
+    /// hangs below it.
+    ///
+    /// `abs` over a histogram fold declares no field kind, so the leaf refuses the route and so
+    /// does every `+` above it: both the composition and the whole-expression attempt of each
+    /// level decline. Offering the composition again below the whole-expression attempt plans each
+    /// level's subtree twice, which is one attempt per operator path instead of per operator.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_offer_each_composition_once() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let mut query = "abs(sum(hist_metric))".to_string();
+        let mut attempts = Vec::new();
+        for _ in 0..5 {
+            query = format!("{query} + sum by (tag_0) (rate(other_metric[5m]))");
+            let _ = take_native_attempts();
+            let _ = take_reported_decline();
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.clone(),
+                    start: "0".to_string(),
+                    end: "10".to_string(),
+                    step: "5s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let error = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .expect_err("the native route refuses a fold with no field kind");
+            assert_eq!(
+                Some("root_declares_no_field_kind"),
+                take_reported_decline(),
+                "`{query}` reports the cause its composition gives: {error}"
+            );
+            attempts.push(take_native_attempts());
+        }
+        assert_eq!(
+            vec![2, 3, 4, 5, 6],
+            attempts,
+            "one native attempt per operator above the refused leaf"
         );
     }
 

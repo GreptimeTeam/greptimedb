@@ -250,9 +250,14 @@ const NATIVE_DECLINE_UNRECORDED: &str = "cause_not_recorded";
 /// another, which the drop merges into one label set.
 const UNPROVED_LABELSET_CHECK_NULLABLE_KEY: &str = "nullable_key";
 
+/// Records `reason` as the cause the offer reports, replacing the one an attempt left behind.
+fn record_native_decline(reason: &'static str) {
+    NATIVE_DECLINE.with(|record| record.set(Some(reason)));
+}
+
 /// Refuses the expression, recording `reason` as the cause the offer will fail with.
 fn declined<T>(reason: &'static str) -> Option<T> {
-    NATIVE_DECLINE.with(|record| record.set(Some(reason)));
+    record_native_decline(reason);
     None
 }
 
@@ -733,21 +738,27 @@ impl PromPlanner {
             // pushes its own `Partial` state from the regions and publishes the `Final` frame the
             // match reads. One machine keeps the whole tree, whose one execution already reads
             // every partition.
-            if self.native_fused
+            //
+            // The composition is offered once either way: it plans the operands below it itself,
+            // so a second offer below the whole-expression attempt would plan every level's
+            // subtree twice.
+            let composes_first = self.native_fused
                 && query_engine_state.with_dist_planner()
-                && subtree_aggregate_operands(prom_expr)
-            {
+                && subtree_aggregate_operands(prom_expr);
+            let mut composed_decline = None;
+            let mut composed_error = None;
+            if composes_first {
                 let composed = self
                     .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
                     .await;
                 self.ctx = saved.clone();
                 match composed {
                     Ok(Some(planned)) => return Ok(Some(planned)),
-                    Ok(None) => {}
-                    Err(error) => return Err(error),
+                    // The whole-expression attempt below records a cause of its own.
+                    Ok(None) => composed_decline = take_native_decline(),
+                    // A refused composition is no reason to lose a tree one machine can plan.
+                    Err(error) => composed_error = Some(error),
                 }
-                // The whole-expression attempt below records the cause it reports.
-                let _ = take_native_decline();
             }
             let whole = Box::pin(self.try_plan_native_fused_with_context(
                 prom_expr,
@@ -760,6 +771,17 @@ impl PromPlanner {
                 Ok(Some(planned)) => return Ok(Some(planned)),
                 Ok(None) => {}
                 Err(error) => return Err(error),
+            }
+            if composes_first {
+                self.ctx = saved;
+                if let Some(error) = composed_error {
+                    return Err(error);
+                }
+                // Both attempts refused: the composition's cause is the one this offer reports.
+                if let Some(reason) = composed_decline {
+                    record_native_decline(reason);
+                }
+                return Ok(None);
             }
             let composed = self
                 .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
