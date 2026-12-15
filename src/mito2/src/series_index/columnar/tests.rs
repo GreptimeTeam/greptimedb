@@ -2293,17 +2293,42 @@ async fn full_key_reader_reads_a_straddling_chunk_once() {
         .await
         .unwrap();
     assert_eq!(exact.len(), keys.len());
-    let reads = reads.lock().unwrap();
-    let total: u64 = reads
+    let end = catalog.final_trailer.payload_end;
+    assert_payload_reads_tile(reads.lock().unwrap().as_slice(), end);
+    assert!(payload > 0, "fixture payload must not be empty");
+}
+
+/// Asserts the payload reads of one part cover its payload area exactly once.
+///
+/// Every read is clipped to `[HEADER_SIZE, payload_end)`, so framing pages are ignored, and
+/// the clipped ranges must tile the area: a single overlapped byte fails the gap check on
+/// the following range, a single missing byte fails the adjacency check.
+fn assert_payload_reads_tile(
+    reads: &[(String, object_store::layers::mock::BytesRange)],
+    payload_end: u64,
+) {
+    let mut ranges: Vec<std::ops::Range<u64>> = reads
         .iter()
-        .map(|(_, range)| range.size().unwrap_or(0))
-        .sum();
-    // Only the part's framing pages sit outside the payload area, so reading more than the
-    // payload means some byte crossed the wire twice.
-    let framing = 8 * 1024;
-    assert!(
-        total <= payload + framing,
-        "read {total} bytes for a {payload} byte payload ({} requests)",
-        reads.len()
+        .map(|(_, range)| {
+            let size = range
+                .size()
+                .unwrap_or_else(|| panic!("payload read without an explicit size: {range:?}"));
+            let start = range.offset().max(super::metadata::HEADER_SIZE);
+            start..(range.offset() + size).min(payload_end)
+        })
+        .filter(|range| !range.is_empty())
+        .collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut cursor = super::metadata::HEADER_SIZE;
+    for range in &ranges {
+        assert_eq!(
+            range.start, cursor,
+            "payload ranges overlap or skip bytes at {cursor}: {ranges:?}"
+        );
+        cursor = range.end;
+    }
+    assert_eq!(
+        cursor, payload_end,
+        "payload ranges end at {cursor}, not {payload_end}: {ranges:?}"
     );
 }
