@@ -267,4 +267,36 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn test_clone_shares_write_progress() {
+        let progress = Arc::new(WriteProgress::default());
+        let attribution = WriteAttribution::new(5, Some(progress.clone()));
+        let cloned = attribution.clone();
+
+        cloned.record(5).unwrap();
+        assert_eq!(progress.written(), 5);
+
+        attribution.record(5).unwrap();
+        assert_eq!(progress.written(), 10);
+    }
+
+    #[test]
+    fn test_filter_returns_empty_for_all_false_mask() {
+        let progress = Arc::new(WriteProgress::default());
+        let attribution = WriteAttribution::new(3, Some(progress.clone()));
+
+        let filtered = attribution
+            .filter(&RegionMask::new(
+                BooleanArray::from(vec![false, false, false]),
+                0,
+            ))
+            .unwrap();
+
+        assert_eq!(filtered.row_count(), 0);
+        assert!(!filtered.is_tracked());
+
+        filtered.record(0).unwrap();
+        assert_eq!(progress.written(), 0);
+    }
 }
