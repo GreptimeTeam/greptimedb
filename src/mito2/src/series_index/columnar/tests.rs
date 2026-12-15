@@ -300,7 +300,7 @@ async fn full_key_reader_reconstructs_sparse_keys_and_counts() {
     let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
         .await
         .unwrap();
-    let mut stream = reader.read_full_keys();
+    let mut stream = reader.read_full_keys(self::entry().time_range);
     drop(reader);
     for (i, key) in keys.iter().enumerate() {
         let (actual, count, _, _) = stream.try_next().await.unwrap().unwrap();
@@ -1478,6 +1478,7 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
         1,
         trailer.payload_end,
         &manifest.tags,
+        true,
     )
     .unwrap() else {
         panic!("expected leaf");
@@ -1932,6 +1933,7 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
         1,
         trailer.payload_end,
         &catalog.tags,
+        true,
     )
     .unwrap();
     let blocks = page.blocks().unwrap();
@@ -1940,7 +1942,7 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
         assert!(Arc::ptr_eq(&block.columns[4].name, &catalog.tags[0].name));
     }
     let exact = reader
-        .read_full_keys()
+        .read_full_keys(self::entry().time_range)
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -1976,25 +1978,7 @@ async fn time_range_prunes_series_by_min_max() {
     )
     .await;
     let reader = format.reader(store.clone(), handle).await.unwrap();
-    let tsids = |range: Option<TimestampRange>| {
-        let mut req = request(&[TSID_COLUMN]);
-        req.time_range = range;
-        let stream = reader.read(req).unwrap();
-        async move {
-            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
-            batches
-                .iter()
-                .flat_map(|b| {
-                    b.column(0)
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .unwrap()
-                        .values()
-                        .to_vec()
-                })
-                .collect::<Vec<_>>()
-        }
-    };
+    let tsids = |range| tsids_in(reader.as_ref(), range);
     let ms = Timestamp::new_millisecond;
     let range = |start: i64, end: i64| TimestampRange::new(ms(start), ms(end));
     assert_eq!(tsids(None).await, [1, 2, 3]);
@@ -2044,7 +2028,7 @@ async fn appended_time_bounds_merge_into_the_writer_unit() {
         .await
         .unwrap();
     let rows = reader
-        .read_full_keys()
+        .read_full_keys(self::entry().time_range)
         .map_ok(|(key, count, min, max)| (key.bytes().to_vec(), count, min, max))
         .try_collect::<Vec<_>>()
         .await
@@ -2052,5 +2036,125 @@ async fn appended_time_bounds_merge_into_the_writer_unit() {
     assert_eq!(
         rows,
         [(k1, 3, ms(10), ms(61)), (k2, 1, ms(1000), ms(1000)),]
+    );
+}
+
+async fn tsids_in(reader: &dyn FormatReader, range: Option<TimestampRange>) -> Vec<u64> {
+    let mut req = request(&[TSID_COLUMN]);
+    req.time_range = range;
+    let batches = reader
+        .read(req)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+async fn put_part(store: &ObjectStore, handle: &FileHandle, region_dir: &str, bytes: Vec<u8>) {
+    let (path, _) = handle
+        .meta_ref()
+        .narthex_objects(region_dir)
+        .unwrap()
+        .swap_remove(0);
+    store.write(&path, bytes).await.unwrap();
+}
+
+#[tokio::test]
+async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
+    use crate::access_layer::AccessLayer;
+    use crate::sst::narthex::write_series;
+    use common_time::timestamp::TimeUnit;
+    use store_api::region_request::PathType;
+
+    let env = crate::test_util::TestEnv::new().await;
+    let store = store();
+    let layer = AccessLayer::new(
+        "test/",
+        PathType::Data,
+        store.clone(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    );
+    let meta = metadata();
+    let dir = layer.build_region_dir(meta.region_id);
+    let ms = Timestamp::new_millisecond;
+    // Written before per-series time bounds existed: tags `a` (TSID 1) and `b` (TSID 2),
+    // one row each, file time range [0 s, 100 s].
+    let v1 = FileHandle::new(
+        serde_json::from_str::<FileMeta>(include_str!(
+            "../../../../../tests/compatibility/manifest/narthex/series-v1-meta.json"
+        ))
+        .unwrap(),
+        new_noop_file_purger(),
+    );
+    put_part(
+        &store,
+        &v1,
+        &dir,
+        include_bytes!("../../../../../tests/compatibility/manifest/narthex/series-v1.part")
+            .to_vec(),
+    )
+    .await;
+    let reader = super::reader::ColumnarReader::open(store.clone(), v1.clone(), &dir)
+        .await
+        .unwrap();
+    assert_eq!(reader.catalog().time_unit, None);
+    assert_eq!(
+        tsids_in(&reader, TimestampRange::new(ms(60_000), ms(70_000))).await,
+        [1, 2]
+    );
+
+    let k1 = new_sparse_primary_key(&["a"], &meta, 1, 1);
+    let k2 = new_sparse_primary_key(&["b"], &meta, 1, 2);
+    let k3 = new_sparse_primary_key(&["c"], &meta, 1, 3);
+    let format = ColumnarSeriesFormat::default();
+    let v2 = build(
+        &format,
+        &store,
+        &[batch(&[k1.clone(), k3.clone()], false, 50_000)],
+    )
+    .await;
+    let bytes = store.read(&part_path(&v2, 0)).await.unwrap().to_vec();
+    put_part(&store, &v2, &dir, bytes).await;
+    let merged = write_series(&layer, None, meta.clone(), &[v1, v2])
+        .await
+        .unwrap();
+    let reader = super::reader::ColumnarReader::open(
+        store.clone(),
+        FileHandle::new(merged, new_noop_file_purger()),
+        &dir,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reader.catalog().time_unit, Some(TimeUnit::Millisecond));
+    let rows = reader
+        .read_full_keys(self::entry().time_range)
+        .map_ok(|(key, count, min, max)| (key.bytes().to_vec(), count, min, max))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    // Series from the version 1 input take its file range as their bounds.
+    assert_eq!(
+        rows,
+        [
+            (k1, 2, ms(0), ms(100_000)),
+            (k2, 1, ms(0), ms(100_000)),
+            (k3, 1, ms(50_000), ms(50_000)),
+        ]
+    );
+    assert_eq!(
+        tsids_in(&reader, TimestampRange::new(ms(60_000), ms(70_000))).await,
+        [1, 2]
     );
 }

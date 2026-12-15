@@ -39,6 +39,9 @@ use crate::error::{InvalidMetaSnafu, Result};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 
 pub(crate) const VERSION: u32 = 2;
+/// Version 1 files carry no per-series time bounds. They stay readable so that index
+/// merges can rewrite them as the current version.
+pub(crate) const VERSION_WITHOUT_TIME_BOUNDS: u32 = 1;
 
 /// Packing and compression choices are internal and do not change the wire version.
 #[derive(Debug, Clone)]
@@ -103,8 +106,8 @@ pub(crate) struct Part {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Descriptor {
-    /// Unit of the per-series time bounds.
-    pub(crate) time_unit: TimeUnit,
+    /// Unit of the per-series time bounds. Absent in version 1 files.
+    pub(crate) time_unit: Option<TimeUnit>,
     pub(crate) parts: Vec<Part>,
 }
 
@@ -114,7 +117,8 @@ pub(crate) struct Catalog {
     pub(crate) tags: Vec<Tag>,
     pub(crate) files: Vec<Part>,
     pub(crate) final_trailer: Trailer,
-    pub(crate) time_unit: TimeUnit,
+    /// `None` when the file has no per-series time bounds.
+    pub(crate) time_unit: Option<TimeUnit>,
 }
 
 impl Catalog {

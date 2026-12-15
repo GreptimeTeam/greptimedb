@@ -503,7 +503,7 @@ async fn test_narthex_flush_and_reopen_with_large_label() {
             .await
             .unwrap();
     let keys = reader
-        .read_full_keys()
+        .read_full_keys(index.time_range())
         .try_collect::<Vec<_>>()
         .await
         .unwrap();

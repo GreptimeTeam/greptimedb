@@ -157,6 +157,9 @@ descriptor's `time_unit` names their unit, which is the writer's time index
 unit; inputs in another unit are rounded outward. Readers round a scan range
 outward into this unit before comparing. The region manifest records file time
 coverage. These two columns are not part of the logical schema readers expose.
+Readers also accept version 1 artifacts, which have neither these columns nor
+`time_unit`. A scan never prunes their series by time, and an index merge
+uses the source file's time range as the bounds of each of their series.
 Tags named `job` and `instance` are ordinary tag columns, not dedicated
 identifier components.
 

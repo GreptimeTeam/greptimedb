@@ -37,13 +37,13 @@ use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
-use crate::series_index::columnar::{Catalog, catalog, invalid, require, unsupported};
+use crate::series_index::columnar::{Catalog, VERSION, catalog, invalid, require, unsupported};
 use crate::series_index::format::{FormatReader, SeriesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN,
 };
-use crate::sst::file::{FileFormat, FileHandle};
+use crate::sst::file::{FileFormat, FileHandle, FileTimeRange};
 use crate::sst::location;
 
 pub(crate) struct ColumnarReader {
@@ -207,7 +207,7 @@ impl ColumnarReader {
             size,
         )
         .await?;
-        metadata::validate_header(
+        let version = metadata::validate_header(
             &object
                 .read(0..metadata::HEADER_SIZE)
                 .await
@@ -234,6 +234,10 @@ impl ColumnarReader {
         let descriptor = reader
             .descriptor(mapping_end..mapping_end + trailer.metadata_size)
             .await?;
+        require(
+            descriptor.time_unit.is_some() == (version == VERSION),
+            "series descriptor does not match file version",
+        )?;
         let tags = reader.mapping(start..mapping_end).await?;
         let mut manifest = Catalog {
             generation: file.file_id,
@@ -322,19 +326,23 @@ impl FormatReader for ColumnarReader {
                 .map_err(|e| invalid(format!("series projection: {e}")))?,
         );
         // Rounding the scan bounds outward into the file unit can only keep more series.
-        let unit = self.manifest.time_unit;
-        let time_range = request.time_range.map(|range| {
-            (
-                range
-                    .start()
-                    .and_then(|t| t.convert_to(unit))
-                    .map(|t| t.value()),
-                range
-                    .end()
-                    .and_then(|t| t.convert_to_ceil(unit))
-                    .map(|t| t.value()),
-            )
-        });
+        // Files without bounds are never pruned.
+        let time_range = self
+            .manifest
+            .time_unit
+            .zip(request.time_range)
+            .map(|(unit, range)| {
+                (
+                    range
+                        .start()
+                        .and_then(|t| t.convert_to(unit))
+                        .map(|t| t.value()),
+                    range
+                        .end()
+                        .and_then(|t| t.convert_to_ceil(unit))
+                        .map(|t| t.value()),
+                )
+            });
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(request.clone());
         Ok(Box::pin(async_stream::try_stream! {
@@ -365,13 +373,14 @@ impl FormatReader for ColumnarReader {
 }
 
 impl ColumnarReader {
-    /// Stream every exact sparse key and its stored row count in file order.
+    /// Stream every exact sparse key, its stored row count and its time bounds in file
+    /// order. A file without per-series bounds reports `file_range` for every series.
     pub(crate) fn read_full_keys(
         &self,
+        file_range: FileTimeRange,
     ) -> BoxStream<'static, Result<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
         let mut pages = self.leaf_pages(Default::default());
         let manifest = self.manifest.clone();
-        let unit = manifest.time_unit;
         Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             let codec = SparsePrimaryKeyCodec::schemaless();
@@ -381,8 +390,14 @@ impl ColumnarReader {
                 for block in page.blocks()? {
                     let tsids = read_integers(&area, block, TSID_COLUMN, &mut metrics).await?;
                     let counts = read_integers(&area, block, ROW_COUNT_COLUMN, &mut metrics).await?;
-                    let mins = read_integers(&area, block, MIN_TS_COLUMN, &mut metrics).await?;
-                    let maxs = read_integers(&area, block, MAX_TS_COLUMN, &mut metrics).await?;
+                    let bounds = match manifest.time_unit {
+                        Some(unit) => Some((
+                            unit,
+                            read_integers(&area, block, MIN_TS_COLUMN, &mut metrics).await?,
+                            read_integers(&area, block, MAX_TS_COLUMN, &mut metrics).await?,
+                        )),
+                        None => None,
+                    };
                     // Block metadata lists only physically present tag chunks.
                     let mut tags = Vec::new();
                     for column in &block.columns {
@@ -397,8 +412,13 @@ impl ColumnarReader {
                     }
                     tags.sort_unstable_by_key(|(name, _, _)| *name);
                     for (row, (tsid, count)) in tsids.into_iter().zip(counts).enumerate() {
-                        let min = Timestamp::new(mins[row] as i64, unit);
-                        let max = Timestamp::new(maxs[row] as i64, unit);
+                        let (min, max) = match &bounds {
+                            Some((unit, mins, maxs)) => (
+                                Timestamp::new(mins[row] as i64, *unit),
+                                Timestamp::new(maxs[row] as i64, *unit),
+                            ),
+                            None => file_range,
+                        };
                         encoded.clear();
                         codec.encode_internal(block.table_id, tsid, &mut encoded)
                             .map_err(|error| invalid(error.to_string()))?;
@@ -422,6 +442,7 @@ impl ColumnarReader {
     ) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
         let cache = self.cache.clone();
         let manifest = self.manifest.clone();
+        let time_bounds = manifest.time_unit.is_some();
         let store = self.store.clone();
         let handle = self.handle.clone();
         let prefix = self.prefix.clone();
@@ -452,7 +473,8 @@ impl ColumnarReader {
                             && framing[1].len() as u64 == metadata::TRAILER_SIZE,
                         "series framing length mismatch",
                     )?;
-                    metadata::validate_header(&framing[0])?;
+                    let version = metadata::validate_header(&framing[0])?;
+                    require(time_bounds == (version == VERSION), "series part version mismatch")?;
                     let trailer = Trailer::decode(&framing[1], size)?;
                     require(trailer.generation == object_generation && trailer.part_id == part_id
                         && trailer.mapping_size == 0 && trailer.metadata_size == 0 && trailer.depth > 0,
@@ -571,7 +593,14 @@ async fn load_metadata_page(
                 .await
                 .context(OpenDalSnafu)?;
             let decoded = reference.payload.unpack(&bytes)?;
-            Page::decode(&decoded, &reference, depth, payload_end, &catalog.tags)
+            Page::decode(
+                &decoded,
+                &reference,
+                depth,
+                payload_end,
+                &catalog.tags,
+                catalog.time_unit.is_some(),
+            )
         },
     )
     .await

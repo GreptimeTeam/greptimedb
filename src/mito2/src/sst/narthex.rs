@@ -465,7 +465,7 @@ pub(crate) async fn write_series(
             let mut stream = match &source.meta_ref().format {
                 FileFormat::NarthexSeriesIndex(_) => open_series(layer, cache, source, &metadata)
                     .await?
-                    .read_full_keys(),
+                    .read_full_keys(source.time_range()),
                 FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
                     layer.object_store().clone(),
                     source.clone(),
