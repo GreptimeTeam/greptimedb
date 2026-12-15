@@ -39,6 +39,7 @@ use servers_api::prometheus_handler::{
     is_promql_schema_matcher, metric_name_matches,
 };
 use session::context::QueryContextRef;
+use session::hints::{PROMETHEUS_METADATA_DISTINCT, PROMETHEUS_METADATA_DISTINCT_VALUE};
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::storage::TableId;
@@ -52,8 +53,8 @@ use crate::error::{
 };
 use crate::instance::Instance;
 use crate::instance::promql::discovery::{
-    MetadataScanCandidate, PhysicalMetricMember, logical_metric_label_scan,
-    physical_metric_required_tags,
+    MetadataScanCandidate, PhysicalMetricMember, is_logical_metric_table,
+    logical_metric_label_scan, metric_tag_names, physical_metric_required_tags,
 };
 use crate::instance::promql::permission::check_metadata_permissions;
 
@@ -70,6 +71,36 @@ pub(super) fn remove_output_sort(plan: LogicalPlan) -> LogicalPlan {
         }
         plan => plan,
     }
+}
+
+/// Returns the execution context for one Prometheus distinct scan.
+///
+/// Only ordinary logical metric tag scans opt into the metadata distinct
+/// optimizer; the caller's context stays unmarked.
+fn distinct_scan_context(ctx: &QueryContextRef, tag_scan: bool) -> QueryContextRef {
+    if !tag_scan {
+        return ctx.clone();
+    }
+    let mut execution_ctx = ctx.fork();
+    execution_ctx.set_extension(
+        PROMETHEUS_METADATA_DISTINCT,
+        PROMETHEUS_METADATA_DISTINCT_VALUE,
+    );
+    Arc::new(execution_ctx)
+}
+
+/// Returns whether scanning `columns` on `table` is an ordinary logical metric
+/// tag scan eligible for the metadata distinct optimizer.
+///
+/// An empty column list is the zero-tag constant projection.
+fn is_metadata_distinct_tag_scan<C: AsRef<str>>(table: &TableRef, columns: &[C]) -> bool {
+    if columns.is_empty() || !is_logical_metric_table(table) {
+        return false;
+    }
+    let tag_names = metric_tag_names(table);
+    columns
+        .iter()
+        .all(|column| tag_names.iter().any(|tag| tag.as_str() == column.as_ref()))
 }
 
 impl Instance {
@@ -684,12 +715,15 @@ impl Instance {
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<RecordBatch>> {
+        let execution_ctx =
+            distinct_scan_context(ctx, is_metadata_distinct_tag_scan(&table, &tag_names));
         let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             table, scan_plan, conditions, tag_names, start, end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &execution_ctx)
+            .await
     }
 
     /// Scans `physical` for the distinct `__table_id` and `columns` tuples that
@@ -1186,6 +1220,7 @@ mod tests {
     use datatypes::vectors::{StringVector, UInt32Vector, VectorRef};
     use promql_parser::label::{METRIC_NAME, MatchOp};
     use servers_api::prom_store::FIELD_NAME_LABEL;
+    use session::context::QueryContext;
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
         PHYSICAL_TABLE_METADATA_KEY,
@@ -1201,6 +1236,33 @@ mod tests {
         physical_metric_required_tags, physical_metric_scan_supports,
     };
     use super::*;
+
+    #[test]
+    fn distinct_scan_context_marks_only_logical_metric_tag_scans() {
+        let ctx: QueryContextRef = Arc::new(QueryContext::with("greptime", "public"));
+        let logical = metric_table_with_schema(false);
+        let physical = metric_table_with_schema(true);
+        let marked = |table: &TableRef, columns: &[String]| {
+            distinct_scan_context(&ctx, is_metadata_distinct_tag_scan(table, columns))
+                .extension(PROMETHEUS_METADATA_DISTINCT)
+                == Some(PROMETHEUS_METADATA_DISTINCT_VALUE)
+        };
+
+        assert!(marked(&logical, &["host".to_string()]));
+        assert!(marked(&logical, &["host".to_string(), "zone".to_string()]));
+        assert!(!marked(&logical, &[]));
+        assert!(!marked(&logical, &["value".to_string()]));
+        assert!(!marked(
+            &logical,
+            &[DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()]
+        ));
+        assert!(!marked(&physical, &["host".to_string()]));
+        assert!(!marked(
+            &physical,
+            &[DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()]
+        ));
+        assert_eq!(ctx.extension(PROMETHEUS_METADATA_DISTINCT), None);
+    }
 
     #[tokio::test]
     async fn remove_output_sort_keeps_schema_and_row_selection() {
