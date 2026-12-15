@@ -20431,6 +20431,28 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
         assert_eq!(native, legacy, "{sql}");
     }
 
+    // A binary body over two occurrences of the metric reads nothing on the empty grid: the fold
+    // answers no row and `or` answers `vector(1)`. Only the native route is read here.
+    for (expr, expected) in [
+        (
+            "last_over_time((empty_grid + empty_grid)[1m:5m])",
+            Vec::new(),
+        ),
+        (
+            "last_over_time((empty_grid + empty_grid)[1m:5m]) or vector(1)",
+            vec![(720_000, String::new(), 1.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (720, 720, '1m') {expr}");
+        observer.clear();
+        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+        assert_eq!(native, expected, "{sql}");
+        assert!(
+            observer.fused().is_some(),
+            "{sql} did not run on the native physical route"
+        );
+    }
+
     // `absent_over_time` answers 1 where its presence fold is empty, as Prometheus does. This is
     // read against Prometheus alone: the existing route answers no row here, because its window
     // rewrite hands the absent function no series at all rather than an empty window.
