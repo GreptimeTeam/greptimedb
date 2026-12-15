@@ -419,7 +419,7 @@ impl ColumnarPreparedSource {
             tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.discovered_keys = discovered_keys;
-            // Series bounds lie inside the index's time range, so an index the scan range
+            // Every row of an index lies inside its time range, so an index the scan range
             // covers cannot prune anything and its bounds are not read.
             request.time_range = index_range.and_then(|(first, last)| {
                 input

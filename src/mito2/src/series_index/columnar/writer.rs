@@ -15,6 +15,8 @@
 //! Streaming aggregation and owned OpenDAL outputs.
 
 use async_trait::async_trait;
+use common_time::Timestamp;
+use common_time::timestamp::TimeUnit;
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
@@ -25,9 +27,6 @@ use store_api::storage::FileId;
 
 use crate::cache::file_cache::FileType;
 use crate::error::Result;
-use common_time::Timestamp;
-use common_time::timestamp::TimeUnit;
-
 use crate::series_index::artifact_writer::Outputs;
 use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integers};
 use crate::series_index::columnar::metadata::{

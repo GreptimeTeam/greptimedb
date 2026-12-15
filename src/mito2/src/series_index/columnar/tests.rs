@@ -14,11 +14,12 @@
 
 //! Codec correctness, corruption handling, range selection and artifact lifecycle.
 
-use common_time::Timestamp;
-use common_time::range::TimestampRange;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+
+use common_time::Timestamp;
+use common_time::range::TimestampRange;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion_expr::Operator;
