@@ -238,6 +238,7 @@ pub(crate) async fn write_samples(
     guard: Option<Arc<dyn SstWriteGuard>>,
     cancellation: Option<tokio_util::sync::CancellationToken>,
     build_series: bool,
+    use_file_sequence: bool,
 ) -> Result<(SstInfoArray, Option<FileMeta>)> {
     let mut buffered = VecDeque::new();
     let mut exhausted = false;
@@ -279,6 +280,7 @@ pub(crate) async fn write_samples(
     let mut writer = Box::new(crate::series_index::samples::writer::SamplesWriter::new(
         ColumnarSamplesFormat {
             ipc_pages,
+            use_file_sequence,
             ..Default::default()
         },
         request.metadata.clone(),

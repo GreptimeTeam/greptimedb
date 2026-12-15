@@ -1021,6 +1021,7 @@ impl MemtableSstWriter {
                             context.guard,
                             None,
                             true,
+                            false,
                         )
                         .await?
                     } else {
