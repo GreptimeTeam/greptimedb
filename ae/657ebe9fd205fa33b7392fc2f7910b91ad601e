@@ -1,0 +1,76 @@
+src/cmd/Cargo.toml
+  s_65c3d8db9d2f8f::t_0a28a8117c63c2 32
+  s_65c3d8db9d2f8f::t_09cf64a85a7ef3 24,33-34
+src/meta-srv/src/event.rs
+  s_65c3d8db9d2f8f::t_0a28a8117c63c2 26
+Cargo.toml
+  s_65c3d8db9d2f8f::t_61eacbb3270578 340,358,360,367,369
+Makefile
+  s_65c3d8db9d2f8f::t_439c9e15c6cca1 139
+docker/dev-builder/android/Dockerfile
+  s_65c3d8db9d2f8f::t_448819aa9b4b51 46
+src/cmd/src/datanode/scanbench.rs
+  s_65c3d8db9d2f8f::t_0bed692ca534c7 30,42,705,720,722-723,843
+src/common/meta/Cargo.toml
+  s_65c3d8db9d2f8f::t_4ab0af7cf2a38e 8-9,72
+src/common/meta/src/error.rs
+  s_65c3d8db9d2f8f::t_b0499524836f30 22,45-51,637,657,666,681,696,706,1442-1448,1465,1570
+src/common/meta/src/test_util.rs
+  s_65c3d8db9d2f8f::t_99c257acd2dc21 24,26,45-48,238
+src/common/meta/src/wal_provider.rs
+  s_65c3d8db9d2f8f::t_1eb9eeea2ac007 15,17,19,21,31-33,35,42-47,52,54,246,274,287,307,331-332,334-338,353,400,402,404,410,412,434-450,467
+src/common/wal/Cargo.toml
+  s_65c3d8db9d2f8f::t_0a14475623e1f2 8-9,24
+src/common/wal/src/config/kafka/common.rs
+  s_65c3d8db9d2f8f::t_62bed904ea7d68 21,23,33,121
+src/common/wal/src/lib.rs
+  s_65c3d8db9d2f8f::t_239e3e753d6821 24
+src/datanode/Cargo.toml
+  s_65c3d8db9d2f8f::t_0bd01cd76edde2 8-9
+src/datanode/src/datanode.rs
+  s_65c3d8db9d2f8f::t_3983bc8ee75c88 43,52,832,854-860,961
+src/datanode/src/error.rs
+  s_65c3d8db9d2f8f::t_33f7f499860605 33-39,479
+src/log-store/Cargo.toml
+  s_65c3d8db9d2f8f::t_dc53833984ff51 15-16,45
+src/log-store/src/error.rs
+  s_65c3d8db9d2f8f::t_80faa064bf87c4 22,148,161,188,197,207,506,580,604
+src/log-store/src/lib.rs
+  s_65c3d8db9d2f8f::t_c60b59d385ff9f 16,25-36
+src/log-store/src/test_util/log_store_util.rs
+  s_65c3d8db9d2f8f::t_0dd89ca858de46 18,20,24,39
+src/meta-srv/Cargo.toml
+  s_65c3d8db9d2f8f::t_d89494c7b6239a 8-9,65
+src/meta-srv/src/error.rs
+  s_65c3d8db9d2f8f::t_1d24229b1cd36e 21,886,901,918,1098-1102,1294,1331,1337,1339,1343-1345,1347,1380,1410
+src/meta-srv/src/metasrv.rs
+  s_65c3d8db9d2f8f::t_c0ec51bd10f649 89,808,992,1441,1483-1490,1509,1519,1529
+src/meta-srv/src/metasrv/builder.rs
+  s_65c3d8db9d2f8f::t_0cc8acf8f7b88f 54-56,92,94,623,787,996
+src/meta-srv/src/procedure.rs
+  s_65c3d8db9d2f8f::t_40b64ee2bd5a59 29
+src/meta-srv/src/procedure/region_migration/upgrade_candidate_region.rs
+  s_65c3d8db9d2f8f::t_5ca56779cc33c1 1135
+src/mito2/Cargo.toml
+  s_65c3d8db9d2f8f::t_bd0f71c44bbff9 9,104
+src/mito2/src/region/opener.rs
+  s_65c3d8db9d2f8f::t_31b5eab991f66e 784,802
+tests-integration/Cargo.toml
+  s_65c3d8db9d2f8f::t_69480e9fb46591 28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ae657ebe9fd205fa33b7392fc2f7910b91ad601e",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
