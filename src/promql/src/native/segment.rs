@@ -470,7 +470,6 @@ pub fn canonical_boundary_stages(
     tree: &NativeTree,
     children: &[LogicalPlan],
     source_tags: &[Vec<String>],
-    grid: &Arc<EvalGrid>,
     time_index: &str,
     tags: &[String],
     metric: &Option<Arc<str>>,
@@ -488,7 +487,7 @@ pub fn canonical_boundary_stages(
     let NativeType::Samples(schema) = &tree.root().output else {
         return None;
     };
-    schema.eval_grid.as_ref()?;
+    let grid = schema.eval_grid.as_ref()?;
     let fields = schema
         .fields
         .iter()
@@ -664,14 +663,11 @@ fn build_evaluated_segment(
         }
     }
     if matches!(tree.root().expr, NativeExpr::Merge { .. }) {
-        // Inside a subquery the merge is on the subquery's grid, not on the caller's.
-        let publish_grid = fused_publish_grid(tree.root(), grid);
         let (plan, tags) = canonical_boundary_stages(
             Arc::clone(&promql),
             &tree,
             &inputs,
             &local_tags,
-            &publish_grid,
             time_index,
             &[],
             &None,
@@ -969,15 +965,11 @@ pub fn segment_tree(
                 child_tags[index] = source_tags.clone();
             }
         }
-        // Recursion reaches a merge inside a subquery window with the statement's grid, not the
-        // subquery's, so the root's own grid is bound.
-        let publish_grid = fused_publish_grid(parent.root(), grid);
         return canonical_boundary_stages(
             Arc::clone(&promql),
             &parent,
             &inputs,
             &child_tags,
-            &publish_grid,
             time_index,
             tags,
             metric,

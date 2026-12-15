@@ -3601,19 +3601,10 @@ fn fused_merges_answer_histograms(plan: &LogicalPlan) -> bool {
 
 /// Every native tree the plan carries, outermost first: one per stage the plan splits into.
 fn fused_trees(plan: &LogicalPlan) -> Vec<String> {
-    fn visit(plan: &LogicalPlan, trees: &mut Vec<String>) {
-        if let LogicalPlan::Extension(Extension { node }) = plan
-            && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
-        {
-            trees.push(fused.tree().to_string());
-        }
-        for input in plan.inputs() {
-            visit(input, trees);
-        }
-    }
-    let mut trees = Vec::new();
-    visit(plan, &mut trees);
-    trees
+    fused_stages(plan)
+        .into_iter()
+        .map(|fused| fused.tree().to_string())
+        .collect()
 }
 
 /// The fixture `build_native_fused_plan` plans against, for tests that state the outcome themselves.
@@ -19856,8 +19847,7 @@ fn assert_stage_grids_agree(plan: &LogicalPlan, query: &str) {
         && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
     {
         for (source_index, child) in fused.children().iter().enumerate() {
-            let nested = fused_stages(child);
-            let Some(stage) = nested.first() else {
+            let Some(stage) = find_fused_series(child) else {
                 continue;
             };
             let bound = fused
@@ -19893,131 +19883,104 @@ fn assert_stage_grids_agree(plan: &LogicalPlan, query: &str) {
 /// Each statement root has to gather: `absent_over_time`, `days_in_month` and `clamp_max` read a
 /// vector as a whole. Cutting the prefix inside the window keeps the scan width, and the
 /// statement's grid cannot address that prefix, because the prefix answers on the subquery's grid.
+///
+/// A scan whose tags carry `__type__` and `__unit__` keeps two series apart, so a window that
+/// drops the name cannot prove its series distinct and the statement gathers. Each per-series
+/// prefix becomes a stage of its own, and the canonical boundary a rewrite needs becomes one too:
+/// the pieces of one label set have to be collected before the window above them folds.
 #[tokio::test]
 async fn native_subquery_frame_placement_publishes_on_the_subquery_grid() {
-    let provider = || async {
-        build_test_table_provider_with_options(
-            &[(DEFAULT_SCHEMA_NAME.to_string(), "m".to_string())],
-            1,
-            1,
-            vec![],
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-            ConcreteDataType::float64_datatype(),
-            NATIVE_ENGINE,
-        )
-        .await
-    };
-    for (query, subquery_step_ms) in [
-        ("absent_over_time(rate(nonexistent[5m])[5m:])", 60_000),
-        (
-            "days_in_month(min_over_time((idelta(m[1m]))[1m:1m]))",
-            60_000,
-        ),
-        ("clamp_max(sum_over_time(acos(m)[90s:30s]),10)", 30_000),
-        ("absent_over_time(rate(m[5m])[5m:1m])", 60_000),
-        ("max_over_time(avg_over_time(m[1m:1m])[5m:10s])", 10_000),
-        ("max_over_time(rate(m[5m])[5m:])", 60_000),
-    ] {
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            provider().await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` has to answer natively: {error}"));
-        let stages = fused_stages(&plan);
-        assert!(
-            stages.len() >= 2,
-            "`{query}` answers as the prefix stage and the gather above it: {}",
-            plan.display_indent()
-        );
-        // The statement evaluates every 5 s, so a stage on another step is one the cut out.
-        assert_eq!(
-            5_000,
-            stages[0].binding().grid.spec().step_ms,
-            "`{query}` answers on the statement grid: {}",
-            plan.display_indent()
-        );
-        assert!(
-            stages
-                .iter()
-                .any(|stage| stage.binding().grid.spec().step_ms == subquery_step_ms),
-            "`{query}` publishes a stage on the subquery's {subquery_step_ms}ms grid: {}",
-            plan.display_indent()
-        );
-        assert_stage_grids_agree(&plan, query);
-    }
-}
-
-/// The same six shapes over a scan whose tags carry `__type__` and `__unit__`.
-///
-/// Those tags keep two series apart, so a window that drops the name cannot prove its series
-/// distinct and the statement gathers. Each per-series prefix becomes a stage of its own, and the
-/// canonical boundary a rewrite needs becomes one too: the pieces of one label set have to be
-/// collected before the window above them folds.
-#[tokio::test]
-async fn native_subquery_frame_placement_answers_metadata_tagged_scans() {
-    let specs = vec![(
+    let metadata_specs = vec![(
         (DEFAULT_SCHEMA_NAME.to_string(), "m_meta".to_string()),
         3,
         1,
     )];
-    let tags = vec![vec![
+    let metadata_tags = vec![vec![
         "tag_0".to_string(),
         "__type__".to_string(),
         "__unit__".to_string(),
     ]];
-    for (query, subquery_step_ms) in [
-        ("absent_over_time(rate(nonexistent[5m])[5m:])", 60_000),
-        (
-            "days_in_month(min_over_time((idelta(m_meta[1m]))[1m:1m]))",
-            60_000,
-        ),
-        ("clamp_max(sum_over_time(acos(m_meta)[90s:30s]),10)", 30_000),
-        ("absent_over_time(rate(m_meta[5m])[5m:1m])", 60_000),
-        (
-            "max_over_time(avg_over_time(m_meta[1m:1m])[5m:10s])",
-            10_000,
-        ),
-        ("max_over_time(rate(m_meta[5m])[5m:])", 60_000),
-    ] {
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await,
-            &build_eval_stmt(query),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` has to answer natively: {error}"));
-        let stages = fused_stages(&plan);
-        assert!(
-            stages.len() >= 2,
-            "`{query}` answers as the prefix stage and the gather above it: {}",
-            plan.display_indent()
-        );
-        assert!(
-            stages.iter().any(|stage| stage.is_canonical_producer()),
-            "`{query}` collects the pieces of a label set at a canonical boundary: {}",
-            plan.display_indent()
-        );
-        assert_eq!(
-            5_000,
-            stages[0].binding().grid.spec().step_ms,
-            "`{query}` answers on the statement grid: {}",
-            plan.display_indent()
-        );
-        assert!(
-            stages
-                .iter()
-                .any(|stage| stage.binding().grid.spec().step_ms == subquery_step_ms),
-            "`{query}` publishes a stage on the subquery's {subquery_step_ms}ms grid: {}",
-            plan.display_indent()
-        );
-        assert_stage_grids_agree(&plan, query);
+    for (query_metric, metadata_tagged) in [("m", false), ("m_meta", true)] {
+        let mut queries = vec![
+            (
+                format!("days_in_month(min_over_time((idelta({query_metric}[1m]))[1m:1m]))"),
+                60_000,
+            ),
+            (
+                format!("clamp_max(sum_over_time(acos({query_metric})[90s:30s]),10)"),
+                30_000,
+            ),
+            (
+                format!("absent_over_time(rate({query_metric}[5m])[5m:1m])"),
+                60_000,
+            ),
+            (
+                format!("max_over_time(avg_over_time({query_metric}[1m:1m])[5m:10s])"),
+                10_000,
+            ),
+            (
+                format!("max_over_time(rate({query_metric}[5m])[5m:])"),
+                60_000,
+            ),
+        ];
+        if !metadata_tagged {
+            // A metric neither fixture holds answers the same typed empty input, so the shape is
+            // checked once rather than under both fixtures.
+            queries.push((
+                "absent_over_time(rate(nonexistent[5m])[5m:])".to_string(),
+                60_000,
+            ));
+        }
+        for (query, subquery_step_ms) in queries {
+            let provider = if metadata_tagged {
+                build_test_table_provider_with_tsid_tag_names(&metadata_specs, &metadata_tags, None)
+                    .await
+            } else {
+                build_test_table_provider_with_options(
+                    &[(DEFAULT_SCHEMA_NAME.to_string(), query_metric.to_string())],
+                    1,
+                    1,
+                    vec![],
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                    ConcreteDataType::float64_datatype(),
+                    NATIVE_ENGINE,
+                )
+                .await
+            };
+            let plan = PromPlanner::stmt_to_plan_with_annotations(
+                provider,
+                &build_eval_stmt(&query),
+                &build_query_engine_state(),
+                None,
+                true,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` has to answer natively: {error}"));
+            let stages = fused_stages(&plan);
+            if metadata_tagged {
+                assert!(
+                    stages.iter().any(|stage| stage.is_canonical_producer()),
+                    "`{query}` collects the pieces of a label set at a canonical boundary: {}",
+                    plan.display_indent()
+                );
+            }
+            // The statement evaluates every 5 s, so a stage on another step is one the cut out.
+            assert_eq!(
+                5_000,
+                stages[0].binding().grid.spec().step_ms,
+                "`{query}` answers on the statement grid: {}",
+                plan.display_indent()
+            );
+            assert!(
+                stages
+                    .iter()
+                    .any(|stage| stage.binding().grid.spec().step_ms == subquery_step_ms),
+                "`{query}` publishes a stage on the subquery's {subquery_step_ms}ms grid: {}",
+                plan.display_indent()
+            );
+            assert_stage_grids_agree(&plan, &query);
+        }
     }
 }
 

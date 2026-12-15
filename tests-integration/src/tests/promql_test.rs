@@ -21553,6 +21553,10 @@ async fn native_promql_subquery_frame_placement_answers_a_plain_metric() {
     let hosts_sql = format!("TQL EVAL (600, 600, '1s') {hosts_query}");
     observer.clear();
     let hosts_rows = native_result_rows(native_tql_output(&instance, &hosts_sql, true).await).await;
+    assert!(
+        observer.fused().is_some(),
+        "`{hosts_query}` runs on the native route"
+    );
     assert_eq!(
         vec![
             (600_000, "h0".to_string(), 1.0),
