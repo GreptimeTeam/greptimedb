@@ -37,7 +37,7 @@ use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{Catalog, catalog, invalid, require, unsupported};
-use crate::series_index::format::{FormatReader, SeriesReadRequest};
+use crate::series_index::format::{self, FormatReader, SeriesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::{FileFormat, FileHandle};
@@ -58,23 +58,27 @@ impl ColumnarReader {
         metadata: &store_api::metadata::RegionMetadata,
     ) -> Result<()> {
         let mut fields = self.schema.fields().to_vec();
-        for column in metadata.primary_key_columns().skip(2) {
-            if self
+        {
+            let present: HashSet<&str> = self
                 .schema
-                .field_with_name(&column.column_schema.name)
-                .is_ok()
-            {
-                continue;
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect();
+            for column in metadata.primary_key_columns().skip(2) {
+                if present.contains(column.column_schema.name.as_str()) {
+                    continue;
+                }
+                require(
+                    column.column_schema.is_nullable()
+                        && column.column_schema.default_constraint().is_none(),
+                    "missing series tag must be nullable without a default",
+                )?;
+                fields.push(Arc::new(crate::sst::with_field_id(
+                    Field::new(&column.column_schema.name, DataType::Utf8, true),
+                    column.column_id,
+                )));
             }
-            require(
-                column.column_schema.is_nullable()
-                    && column.column_schema.default_constraint().is_none(),
-                "missing series tag must be nullable without a default",
-            )?;
-            fields.push(Arc::new(crate::sst::with_field_id(
-                Field::new(&column.column_schema.name, DataType::Utf8, true),
-                column.column_id,
-            )));
         }
         self.schema = Arc::new(Schema::new(fields));
         crate::series_index::format::validate_series_schema(&self.schema, metadata)
@@ -293,18 +297,21 @@ impl FormatReader for ColumnarReader {
 
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema();
-        let mut projection = Vec::new();
+        let positions = format::column_positions(&schema);
+        let mut projection = Vec::with_capacity(request.projection.len());
         for name in &request.projection {
-            projection.push(
-                schema
-                    .index_of(name)
-                    .map_err(|_| invalid(format!("unknown series projection {name}")))?,
-            );
+            let index = positions
+                .get(name.as_str())
+                .ok_or_else(|| invalid(format!("unknown series projection {name}")))?;
+            projection.push(*index);
         }
         for filter in &request.filters {
-            schema
-                .index_of(filter.column_name())
-                .map_err(|_| invalid(format!("unknown series filter {}", filter.column_name())))?;
+            if !positions.contains_key(filter.column_name()) {
+                return Err(invalid(format!(
+                    "unknown series filter {}",
+                    filter.column_name()
+                )));
+            }
         }
         let projected = Arc::new(
             schema
