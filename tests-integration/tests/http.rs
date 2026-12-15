@@ -10216,7 +10216,7 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
             ),
             ("/v1/prometheus/api/v1/label/pod/values", all_pods),
             (
-                r#"/v1/prometheus/api/v1/label/greptime_value/values?match[]={job="demo"}&start=0&end=10"#,
+                r#"/v1/prometheus/api/v1/label/greptime_value/values?match[]=nx_requests&start=0&end=10"#,
                 no_values,
             ),
             (
@@ -10419,6 +10419,14 @@ async fn test_prometheus_name_regex_permission_filtering() {
         ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
         "{ddl}"
     );
+
+    validate_data(
+        "name regex permission rows",
+        &client,
+        "SELECT COUNT(*) FROM nx_requests",
+        "[[1]]",
+    )
+    .await;
 
     let endpoints = [
         ("labels", "/v1/prometheus/api/v1/labels"),
