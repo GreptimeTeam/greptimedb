@@ -2384,7 +2384,7 @@ struct ExactMetricSelector {
 
 /// A simple selector naming its metric with one `__name__` regex.
 struct RegexMetricSelector {
-    query: String,
+    selector: VectorSelector,
     schema: String,
     name_matcher: Matcher,
     matchers: Vec<Matcher>,
@@ -2422,7 +2422,7 @@ fn classify_selector_query(query: String, query_ctx: &QueryContext) -> Result<Se
             matchers,
         }));
     }
-    if let Some(regex) = regex_metric_selector(query.clone(), &selector, query_ctx) {
+    if let Some(regex) = regex_metric_selector(selector, query_ctx) {
         return Ok(SelectorQuery::Regex(regex));
     }
     Ok(SelectorQuery::Promql(query))
@@ -2431,8 +2431,7 @@ fn classify_selector_query(query: String, query_ctx: &QueryContext) -> Result<Se
 /// Returns the target schema and `__name__` regex of a simple, unmodified
 /// selector. Anything else stays on the PromQL path.
 fn regex_metric_selector(
-    query: String,
-    selector: &VectorSelector,
+    selector: VectorSelector,
     query_ctx: &QueryContext,
 ) -> Option<RegexMetricSelector> {
     if selector.name.is_some()
@@ -2474,7 +2473,7 @@ fn regex_metric_selector(
         .cloned()
         .collect();
     Some(RegexMetricSelector {
-        query,
+        selector,
         schema,
         name_matcher,
         matchers,
@@ -2598,14 +2597,6 @@ async fn target_is_narthex(
     is_narthex_logical_metric(handler, query_ctx, &target.catalog, &target.schema, &table).await
 }
 
-/// Rewrites the metric-name matcher of a simple selector to one exact metric.
-fn exact_metric_query(query: &str, metric: &str) -> Result<String> {
-    let mut expr = promql_parser::parser::parse(query)
-        .map_err(|reason| InvalidQuerySnafu { reason }.build())?;
-    update_metric_name_matcher(&mut expr, metric);
-    Ok(expr.to_string())
-}
-
 async fn route_regex_selector(
     handler: &PrometheusHandlerRef,
     query_ctx: &QueryContextRef,
@@ -2620,42 +2611,31 @@ async fn route_regex_selector(
         std::slice::from_ref(&name_matchers),
     )
     .await?;
-    let mut narthex = Vec::new();
-    let mut others = Vec::new();
-    for table in tables {
+    for table in tables.iter().filter(|table| is_logical_metric_table(table)) {
         let name = table.table_info().name.clone();
         if is_narthex_logical_metric(
             handler,
             query_ctx,
             query_ctx.current_catalog(),
             &regex.schema,
-            &table,
+            table,
         )
         .await?
         {
-            narthex.push(name);
+            routed.exact_scans.push(OrdinarySelectorScan {
+                target: PermissionTableTarget::new(
+                    query_ctx.current_catalog(),
+                    regex.schema.as_str(),
+                    name.as_str(),
+                ),
+                matchers: regex.matchers.clone(),
+            });
         } else {
-            others.push(name);
+            // Replaying the regex would rediscover targets filtered out by authorization.
+            let mut expr = PromqlExpr::VectorSelector(regex.selector.clone());
+            update_metric_name_matcher(&mut expr, &name);
+            routed.old_queries.push(expr.to_string());
         }
-    }
-    if narthex.is_empty() {
-        routed.old_queries.push(regex.query);
-        return Ok(());
-    }
-    for name in narthex {
-        routed.exact_scans.push(OrdinarySelectorScan {
-            target: PermissionTableTarget::new(
-                query_ctx.current_catalog(),
-                regex.schema.as_str(),
-                name.as_str(),
-            ),
-            matchers: regex.matchers.clone(),
-        });
-    }
-    for name in others {
-        routed
-            .old_queries
-            .push(exact_metric_query(&regex.query, &name)?);
     }
     Ok(())
 }
@@ -5317,6 +5297,7 @@ mod tests {
                 Arc::new(Schema::new(vec![])),
             );
             if logical {
+                info.meta.engine = METRIC_ENGINE_NAME.to_string();
                 info.meta.options.extra_options.insert(
                     LOGICAL_TABLE_METADATA_KEY.to_string(),
                     "physical_metric_table".to_string(),
@@ -5393,6 +5374,8 @@ mod tests {
                 "pq_requests",
                 &[(LOGICAL_TABLE_METADATA_KEY, "flat_phy")],
             ),
+            (1029, "denied", &[(LOGICAL_TABLE_METADATA_KEY, "nx.phy")]),
+            (1030, "plain_requests", &[]),
         ];
         for (id, name, options) in tables {
             let mut info = test_table_info(
@@ -5402,7 +5385,12 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 Arc::new(Schema::new(vec![])),
             );
-            info.meta.engine = METRIC_ENGINE_NAME.to_string();
+            info.meta.engine = if options.is_empty() {
+                "mito"
+            } else {
+                METRIC_ENGINE_NAME
+            }
+            .to_string();
             for (key, value) in *options {
                 info.meta
                     .options
@@ -5873,7 +5861,7 @@ mod tests {
     #[tokio::test]
     async fn cross_format_regex_scans_narthex_and_expands_old_side() {
         let handler = narthex_selector_test_handler(false, None);
-        let selector = r#"{__name__=~"(nx|pq)_requests", job="demo"}"#;
+        let selector = r#"{__name__=~"(nx|pq|plain)_requests", job="demo"}"#;
         let response = query_series_response(handler.clone(), vec![selector]).await;
         assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
@@ -5897,6 +5885,36 @@ mod tests {
             (Column::from("host"), "nx_requests".to_string()),
         ]);
         assert_eq!(response.data, PrometheusResponse::Series(vec![expected]));
+    }
+
+    #[tokio::test]
+    async fn regex_routes_only_authorized_logical_metrics() {
+        let handler: PrometheusHandlerRef = narthex_selector_test_handler(false, Some("denied"));
+        let ctx = Arc::new(selector_context());
+        let routed = route_selector_queries(
+            &handler,
+            &ctx,
+            vec![r#"{__name__=~"pq_requests|denied",job="demo"}"#.to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(routed.exact_scans.is_empty());
+        assert!(routed.ordinary_selectors.is_empty());
+        assert_eq!(routed.old_queries.len(), 1);
+        let query = &routed.old_queries[0];
+        assert_eq!(
+            retrieve_exact_metric_name_from_promql(query).as_deref(),
+            Some("pq_requests")
+        );
+        assert!(query.contains(r#"job="demo""#), "{query}");
+
+        let routed =
+            route_selector_queries(&handler, &ctx, vec![r#"{__name__=~"denied"}"#.to_string()])
+                .await
+                .unwrap();
+        assert!(routed.old_queries.is_empty());
+        assert!(routed.exact_scans.is_empty());
+        assert!(routed.ordinary_selectors.is_empty());
     }
 
     #[tokio::test]
@@ -5952,12 +5970,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_series_query_expands_metric_name_regex() {
-        let cpu_user = test_table_info(
+        let mut cpu_user = test_table_info(
             1024,
             "cpu_user",
             DEFAULT_SCHEMA_NAME,
             DEFAULT_CATALOG_NAME,
             Arc::new(Schema::new(vec![])),
+        );
+        cpu_user.meta.engine = METRIC_ENGINE_NAME.to_string();
+        cpu_user.meta.options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            "flat_phy".to_string(),
         );
         let manager = MemoryCatalogManager::new_with_table(EmptyTable::from_table_info(&cpu_user));
         let mut cpu_system = cpu_user.clone();
