@@ -49,7 +49,7 @@ their ordinals. The descriptor has the following fields.
 
 ```json
 {
-  "time_unit": "Millisecond",
+  "time_bounds": {"unit": "Millisecond", "granularity": 60000},
   "parts": [{
     "num_series": 1,
     "first": {"table_id": 1, "tsid": 1},
@@ -58,8 +58,9 @@ their ordinals. The descriptor has the following fields.
 }
 ```
 
-`time_unit` is one of `Second`, `Millisecond`, `Microsecond`, or `Nanosecond`,
-the unit of every per-series time bound in the artifact. Part summaries hold
+`time_bounds` describes the per-series time bounds. `unit` is one of `Second`,
+`Millisecond`, `Microsecond`, or `Nanosecond`, and `granularity` is a positive
+number of units. Part summaries hold
 inclusive coarse series bounds for pruning. Adjacent parts
 may share a bound when distinct exact keys have the same TSID. The empty summary
 uses zero bounds. The part count must match the region inventory, and readers
@@ -151,14 +152,15 @@ for that identifier under the uniqueness assumption. The count is not necessaril
 the query-visible row count after deduplication or snapshot filtering.
 
 The minimum and maximum timestamps are inclusive bounds of the input rows
-aggregated for the identifier, stored as the u64 bit pattern of the i64 value.
-A series may have no sample at some instants between its bounds. The
-descriptor's `time_unit` names their unit, which is the writer's time index
-unit; inputs in another unit are rounded outward. Readers round a scan range
-outward into this unit before comparing. The region manifest records file time
+aggregated for the identifier. A stored value `q` stands for `q * granularity`
+in `unit`, and is written as the u64 bit pattern of the i64 `q`. Writers use
+the time index unit and a granularity of 60 seconds, rounding minimums down and
+maximums up, so the bounds contain every input row. A series may have no
+sample at some instants between its bounds. Readers round a scan range outward
+into `unit` and compare it with `q * granularity`, saturating on overflow. The region manifest records file time
 coverage. These two columns are not part of the logical schema readers expose.
 Readers also accept version 1 artifacts, which have neither these columns nor
-`time_unit`. A scan never prunes their series by time, and an index merge
+`time_bounds`. A scan never prunes their series by time, and an index merge
 uses the source file's time range as the bounds of each of their series.
 Tags named `job` and `instance` are ordinary tag columns, not dedicated
 identifier components.

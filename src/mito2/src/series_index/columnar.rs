@@ -106,8 +106,8 @@ pub(crate) struct Part {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Descriptor {
-    /// Unit of the per-series time bounds. Absent in version 1 files.
-    pub(crate) time_unit: Option<TimeUnit>,
+    /// Absent in version 1 files.
+    pub(crate) time_bounds: Option<TimeBounds>,
     pub(crate) parts: Vec<Part>,
 }
 
@@ -118,7 +118,42 @@ pub(crate) struct Catalog {
     pub(crate) files: Vec<Part>,
     pub(crate) final_trailer: Trailer,
     /// `None` when the file has no per-series time bounds.
-    pub(crate) time_unit: Option<TimeUnit>,
+    pub(crate) time_bounds: Option<TimeBounds>,
+}
+
+/// Encoding of the per-series time bounds. A stored bound `q` stands for
+/// `q * granularity` in `unit`; minimums are rounded down and maximums up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TimeBounds {
+    pub(crate) unit: TimeUnit,
+    pub(crate) granularity: i64,
+}
+
+impl TimeBounds {
+    /// Pruning only needs bounds as fine as typical query steps and lookbacks. Coarser
+    /// values repeat across series and compress better.
+    const GRANULARITY_SECONDS: i64 = 60;
+
+    pub(crate) fn new(unit: TimeUnit) -> Self {
+        Self {
+            unit,
+            granularity: Self::GRANULARITY_SECONDS * (1_000_000_000 / i64::from(unit.factor())),
+        }
+    }
+
+    pub(crate) fn floor(self, value: i64) -> i64 {
+        value.div_euclid(self.granularity)
+    }
+
+    pub(crate) fn ceil(self, value: i64) -> i64 {
+        // Cannot overflow: the quotient is at most `i64::MAX / granularity`.
+        self.floor(value) + i64::from(value.rem_euclid(self.granularity) != 0)
+    }
+
+    /// The time a stored bound stands for, in `unit`.
+    pub(crate) fn value(self, stored: i64) -> i64 {
+        stored.saturating_mul(self.granularity)
+    }
 }
 
 impl Catalog {

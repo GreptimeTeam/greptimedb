@@ -33,7 +33,9 @@ use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integ
 use crate::series_index::columnar::metadata::{
     self, Block, Column, Page, PageReference, Trailer, pack,
 };
-use crate::series_index::columnar::{ColumnarSeriesFormat, Part, catalog, invalid, require};
+use crate::series_index::columnar::{
+    ColumnarSeriesFormat, Part, TimeBounds, catalog, invalid, require,
+};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::identity::decode_series_identity;
@@ -58,8 +60,7 @@ struct Row {
 
 pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
-    /// Unit of the stored per-series time bounds.
-    time_unit: TimeUnit,
+    time_bounds: TimeBounds,
     prefix: String,
     generation: FileId,
     parts: Vec<Part>,
@@ -106,7 +107,7 @@ impl ColumnarWriter {
         )?;
         let tags = tag_columns(&metadata);
         Ok(Self {
-            time_unit: metadata.time_index_type().unit(),
+            time_bounds: TimeBounds::new(metadata.time_index_type().unit()),
             options,
             prefix,
             generation: file_id,
@@ -168,7 +169,7 @@ impl ColumnarWriter {
     /// their tags and are ordered by exact key, so the format can represent the pair
     /// without inventing a second identity.
     /// `min` and `max` bound the input rows of `key`. They are rounded outward to the writer's
-    /// time unit; a bound that overflows it becomes unbounded.
+    /// time unit and bound granularity; a bound that overflows the unit becomes unbounded.
     pub(crate) async fn append_key(
         &mut self,
         key: &[u8],
@@ -176,12 +177,13 @@ impl ColumnarWriter {
         min: Timestamp,
         max: Timestamp,
     ) -> Result<()> {
-        let min = min
-            .convert_to(self.time_unit)
-            .map_or(i64::MIN, |t| t.value());
-        let max = max
-            .convert_to_ceil(self.time_unit)
-            .map_or(i64::MAX, |t| t.value());
+        let unit = self.time_bounds.unit;
+        let min = self
+            .time_bounds
+            .floor(min.convert_to(unit).map_or(i64::MIN, |t| t.value()));
+        let max = self
+            .time_bounds
+            .ceil(max.convert_to_ceil(unit).map_or(i64::MAX, |t| t.value()));
         if self.current.is_some() && key == self.last_key.as_slice() {
             if let Some(row) = self.current.as_mut() {
                 row.count = row
@@ -393,7 +395,7 @@ impl ColumnarWriter {
             catalog::write_descriptor(
                 &mut self.outputs,
                 &mut self.position,
-                self.time_unit,
+                self.time_bounds,
                 &self.parts,
             )
             .await?;

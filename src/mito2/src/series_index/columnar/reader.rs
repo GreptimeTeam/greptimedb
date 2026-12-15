@@ -37,7 +37,9 @@ use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
-use crate::series_index::columnar::{Catalog, VERSION, catalog, invalid, require, unsupported};
+use crate::series_index::columnar::{
+    Catalog, TimeBounds, VERSION, catalog, invalid, require, unsupported,
+};
 use crate::series_index::format::{FormatReader, SeriesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{
@@ -235,7 +237,10 @@ impl ColumnarReader {
             .descriptor(mapping_end..mapping_end + trailer.metadata_size)
             .await?;
         require(
-            descriptor.time_unit.is_some() == (version == VERSION),
+            descriptor.time_bounds.is_some() == (version == VERSION)
+                && descriptor
+                    .time_bounds
+                    .is_none_or(|bounds| bounds.granularity > 0),
             "series descriptor does not match file version",
         )?;
         let tags = reader.mapping(start..mapping_end).await?;
@@ -244,7 +249,7 @@ impl ColumnarReader {
             tags,
             files: descriptor.parts,
             final_trailer: trailer,
-            time_unit: descriptor.time_unit,
+            time_bounds: descriptor.time_bounds,
         };
         let mut names = HashSet::from([
             TABLE_ID_COLUMN,
@@ -327,22 +332,23 @@ impl FormatReader for ColumnarReader {
         );
         // Rounding the scan bounds outward into the file unit can only keep more series.
         // Files without bounds are never pruned.
-        let time_range = self
-            .manifest
-            .time_unit
-            .zip(request.time_range)
-            .map(|(unit, range)| {
-                (
-                    range
-                        .start()
-                        .and_then(|t| t.convert_to(unit))
-                        .map(|t| t.value()),
-                    range
-                        .end()
-                        .and_then(|t| t.convert_to_ceil(unit))
-                        .map(|t| t.value()),
-                )
-            });
+        let time_range =
+            self.manifest
+                .time_bounds
+                .zip(request.time_range)
+                .map(|(bounds, range)| {
+                    (
+                        bounds,
+                        range
+                            .start()
+                            .and_then(|t| t.convert_to(bounds.unit))
+                            .map(|t| t.value()),
+                        range
+                            .end()
+                            .and_then(|t| t.convert_to_ceil(bounds.unit))
+                            .map(|t| t.value()),
+                    )
+                });
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(request.clone());
         Ok(Box::pin(async_stream::try_stream! {
@@ -390,9 +396,9 @@ impl ColumnarReader {
                 for block in page.blocks()? {
                     let tsids = read_integers(&area, block, TSID_COLUMN, &mut metrics).await?;
                     let counts = read_integers(&area, block, ROW_COUNT_COLUMN, &mut metrics).await?;
-                    let bounds = match manifest.time_unit {
-                        Some(unit) => Some((
-                            unit,
+                    let bounds = match manifest.time_bounds {
+                        Some(time_bounds) => Some((
+                            time_bounds,
                             read_integers(&area, block, MIN_TS_COLUMN, &mut metrics).await?,
                             read_integers(&area, block, MAX_TS_COLUMN, &mut metrics).await?,
                         )),
@@ -413,9 +419,9 @@ impl ColumnarReader {
                     tags.sort_unstable_by_key(|(name, _, _)| *name);
                     for (row, (tsid, count)) in tsids.into_iter().zip(counts).enumerate() {
                         let (min, max) = match &bounds {
-                            Some((unit, mins, maxs)) => (
-                                Timestamp::new(mins[row] as i64, *unit),
-                                Timestamp::new(maxs[row] as i64, *unit),
+                            Some((time_bounds, mins, maxs)) => (
+                                Timestamp::new(time_bounds.value(mins[row] as i64), time_bounds.unit),
+                                Timestamp::new(time_bounds.value(maxs[row] as i64), time_bounds.unit),
                             ),
                             None => file_range,
                         };
@@ -442,7 +448,7 @@ impl ColumnarReader {
     ) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
         let cache = self.cache.clone();
         let manifest = self.manifest.clone();
-        let time_bounds = manifest.time_unit.is_some();
+        let time_bounds = manifest.time_bounds.is_some();
         let store = self.store.clone();
         let handle = self.handle.clone();
         let prefix = self.prefix.clone();
@@ -599,7 +605,7 @@ async fn load_metadata_page(
                 depth,
                 payload_end,
                 &catalog.tags,
-                catalog.time_unit.is_some(),
+                catalog.time_bounds.is_some(),
             )
         },
     )
@@ -984,7 +990,7 @@ async fn read_block(
     area: &PartArea,
     block: &Block,
     request: &SeriesReadRequest,
-    time_range: Option<(Option<i64>, Option<i64>)>,
+    time_range: Option<(TimeBounds, Option<i64>, Option<i64>)>,
     schema: SchemaRef,
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Option<ProjectedBlock>> {
@@ -1049,7 +1055,7 @@ async fn read_block(
         }
     }
     // Applied after the predicate mask cache so cached masks stay range-independent.
-    if let Some((start, end)) = time_range
+    if let Some((bounds, start, end)) = time_range
         && !selected.is_empty()
     {
         let min = get_query_column(area, block, MIN_TS_COLUMN, metrics).await?;
@@ -1059,7 +1065,8 @@ async fn read_block(
         };
         let before = selected.len();
         selected.retain(|&i| {
-            start.is_none_or(|s| max[i] as i64 >= s) && end.is_none_or(|e| (min[i] as i64) < e)
+            start.is_none_or(|s| bounds.value(max[i] as i64) >= s)
+                && end.is_none_or(|e| bounds.value(min[i] as i64) < e)
         });
         *metrics.counts.entry("series_time_pruned").or_default() +=
             (before - selected.len()) as u64;

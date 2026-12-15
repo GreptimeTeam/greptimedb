@@ -1962,18 +1962,21 @@ async fn time_range_prunes_series_by_min_max() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat::default();
-    // tsid 1 has a gap: samples at 10 and 50, none in between.
+    // Times are in minutes. tsid 1 has a gap: samples at 10 and 50, none in between.
+    const M: i64 = 60_000;
     let k1 = new_sparse_primary_key(&["a"], &meta, 1, 1);
     let k2 = new_sparse_primary_key(&["b"], &meta, 1, 2);
     let k3 = new_sparse_primary_key(&["c"], &meta, 1, 3);
+    let k4 = new_sparse_primary_key(&["d"], &meta, 1, 4);
     let handle = build(
         &format,
         &store,
         &[
-            batch(std::slice::from_ref(&k1), false, 10),
-            batch(std::slice::from_ref(&k1), false, 50),
-            batch(std::slice::from_ref(&k2), false, 100),
-            batch(std::slice::from_ref(&k3), false, 20),
+            batch(std::slice::from_ref(&k1), false, 10 * M),
+            batch(std::slice::from_ref(&k1), false, 50 * M),
+            batch(std::slice::from_ref(&k2), false, 100 * M),
+            batch(std::slice::from_ref(&k3), false, 20 * M),
+            batch(std::slice::from_ref(&k4), false, 200 * M + 1),
         ],
     )
     .await;
@@ -1981,22 +1984,32 @@ async fn time_range_prunes_series_by_min_max() {
     let tsids = |range| tsids_in(reader.as_ref(), range);
     let ms = Timestamp::new_millisecond;
     let range = |start: i64, end: i64| TimestampRange::new(ms(start), ms(end));
-    assert_eq!(tsids(None).await, [1, 2, 3]);
+    assert_eq!(tsids(None).await, [1, 2, 3, 4]);
     // Min/max is a hull: the gap in tsid 1 still matches.
-    assert_eq!(tsids(range(30, 40)).await, [1]);
-    assert_eq!(tsids(range(15, 25)).await, [1, 3]);
+    assert_eq!(tsids(range(30 * M, 40 * M)).await, [1]);
+    assert_eq!(tsids(range(15 * M, 25 * M)).await, [1, 3]);
     // The end bound is exclusive and the start bound inclusive.
-    assert!(tsids(range(51, 100)).await.is_empty());
-    assert_eq!(tsids(Some(TimestampRange::from_start(ms(100)))).await, [2]);
+    assert!(tsids(range(51 * M, 100 * M)).await.is_empty());
     assert_eq!(
-        tsids(Some(TimestampRange::until_end(ms(11), false))).await,
+        tsids(Some(TimestampRange::from_start(ms(100 * M)))).await,
+        [2, 4]
+    );
+    assert_eq!(
+        tsids(Some(TimestampRange::until_end(ms(11 * M), false))).await,
         [1]
     );
-    // A finer query unit is rounded outward to the stored millisecond bounds:
-    // [50.001 ms, 50.002 ms) still overlaps the sample at 50 ms.
+    // Bounds are stored in whole minutes: the sample at 200 min + 1 ms keeps tsid 4 for
+    // the rest of that minute.
+    assert_eq!(tsids(range(200 * M + 30_000, 201 * M)).await, [4]);
+    // A finer query unit is rounded outward to the stored bounds: a range starting
+    // 1 us after 50 min still overlaps the sample at 50 min.
     let us = Timestamp::new_microsecond;
     assert_eq!(
-        tsids(TimestampRange::new(us(50_001), us(50_002))).await,
+        tsids(TimestampRange::new(
+            us(50 * M * 1000 + 1),
+            us(50 * M * 1000 + 2)
+        ))
+        .await,
         [1]
     );
 }
@@ -2012,11 +2025,14 @@ async fn appended_time_bounds_merge_into_the_writer_unit() {
     let k1 = new_sparse_primary_key(&["a"], &meta, 1, 1);
     let k2 = new_sparse_primary_key(&["b"], &meta, 1, 2);
     let (ms, us) = (Timestamp::new_millisecond, Timestamp::new_microsecond);
-    // Index merges append one row per source; equal keys widen the hull and coarser
-    // writer units round it outward.
-    writer.append_key(&k1, 1, ms(10), ms(20)).await.unwrap();
+    // Index merges append one row per source; equal keys widen the hull, which is rounded
+    // outward to the writer unit and to whole minutes.
     writer
-        .append_key(&k1, 2, us(40_000), us(60_001))
+        .append_key(&k1, 1, ms(70_000), ms(80_000))
+        .await
+        .unwrap();
+    writer
+        .append_key(&k1, 2, us(130_000_000), us(150_000_001))
         .await
         .unwrap();
     writer
@@ -2035,7 +2051,7 @@ async fn appended_time_bounds_merge_into_the_writer_unit() {
         .unwrap();
     assert_eq!(
         rows,
-        [(k1, 3, ms(10), ms(61)), (k2, 1, ms(1000), ms(1000)),]
+        [(k1, 3, ms(60_000), ms(180_000)), (k2, 1, ms(0), ms(60_000))]
     );
 }
 
@@ -2109,9 +2125,9 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     let reader = super::reader::ColumnarReader::open(store.clone(), v1.clone(), &dir)
         .await
         .unwrap();
-    assert_eq!(reader.catalog().time_unit, None);
+    assert_eq!(reader.catalog().time_bounds, None);
     assert_eq!(
-        tsids_in(&reader, TimestampRange::new(ms(60_000), ms(70_000))).await,
+        tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
 
@@ -2137,7 +2153,10 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     )
     .await
     .unwrap();
-    assert_eq!(reader.catalog().time_unit, Some(TimeUnit::Millisecond));
+    assert_eq!(
+        reader.catalog().time_bounds,
+        Some(super::TimeBounds::new(TimeUnit::Millisecond))
+    );
     let rows = reader
         .read_full_keys(self::entry().time_range)
         .map_ok(|(key, count, min, max)| (key.bytes().to_vec(), count, min, max))
@@ -2148,13 +2167,13 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     assert_eq!(
         rows,
         [
-            (k1, 2, ms(0), ms(100_000)),
-            (k2, 1, ms(0), ms(100_000)),
-            (k3, 1, ms(50_000), ms(50_000)),
+            (k1, 2, ms(0), ms(120_000)),
+            (k2, 1, ms(0), ms(120_000)),
+            (k3, 1, ms(0), ms(60_000)),
         ]
     );
     assert_eq!(
-        tsids_in(&reader, TimestampRange::new(ms(60_000), ms(70_000))).await,
+        tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
 }
