@@ -208,6 +208,29 @@ fn request(names: &[&str]) -> SeriesReadRequest {
 }
 
 #[test]
+fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
+    let mut builder = codec::DictionaryBuilder::default();
+    let mut out = Vec::new();
+    builder.append(1, "z");
+    builder.append(3, "");
+    builder.append(4, "z");
+    assert_eq!(builder.bounds(), Some(("", "z")));
+    assert_eq!(builder.null_count(7), 4);
+    builder.encode(7, &mut out).unwrap();
+    let decoded = codec::decode_dictionary(&out, 7).unwrap();
+    assert_eq!(decoded.codes, [0, 1, 0, 2, 1, 0, 0]);
+    assert_eq!(decoded.values, [None, Some("z".into()), Some("".into())]);
+
+    builder.clear();
+    assert_eq!(builder.bounds(), None);
+    builder.append(0, "a");
+    builder.encode(1, &mut out).unwrap();
+    let decoded = codec::decode_dictionary(&out, 1).unwrap();
+    assert_eq!(decoded.codes, [1]);
+    assert_eq!(decoded.values, [None, Some("a".into())]);
+}
+
+#[test]
 fn integer_and_dictionary_wire() {
     let values = [0, 1, u64::MAX, 0, 1 << 63, 7, 7];
     let bytes = codec::encode_integers(&values);

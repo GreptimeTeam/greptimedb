@@ -44,7 +44,9 @@ use crate::ddl::test_util::datanode_handler::{
     DatanodeWatcher, NaiveDatanodeHandler, RetryErrorDatanodeHandler,
     UnexpectedErrorDatanodeHandler,
 };
-use crate::ddl::test_util::{assert_column_name, get_raw_table_info, put_datanode_address};
+use crate::ddl::test_util::{
+    assert_column_name, create_default_schema, get_raw_table_info, put_datanode_address,
+};
 use crate::error::{Error, Result};
 use crate::key::table_route::TableRouteValue;
 use crate::kv_backend::memory::MemoryKvBackend;
@@ -174,9 +176,41 @@ pub(crate) fn test_create_table_task(name: &str) -> CreateTableTask {
 }
 
 #[tokio::test]
+async fn test_on_prepare_rejects_missing_schema() {
+    let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    // Even a leftover table name must not make IF NOT EXISTS succeed.
+    context
+        .table_metadata_manager
+        .create_table_metadata(
+            test_create_table_task("leftover").table_info,
+            TableRouteValue::physical(vec![]),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    for (name, if_not_exists) in [("new_table", false), ("leftover", true)] {
+        let mut task = test_create_table_task(name);
+        task.create_table.create_if_not_exists = if_not_exists;
+        let mut procedure = CreateTableProcedure::new(task, context.clone()).unwrap();
+        assert_matches!(
+            procedure
+                .executor
+                .on_prepare(&context.table_metadata_manager)
+                .await,
+            Err(Error::SchemaNotFound { .. })
+        );
+        assert_matches!(
+            procedure.on_prepare().await,
+            Err(Error::SchemaNotFound { .. })
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_on_prepare_table_exists_err() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_table_task("foo");
     assert!(!task.create_table.create_if_not_exists);
     // Puts a value to table name key.
@@ -199,6 +233,7 @@ async fn test_on_prepare_table_exists_err() {
 async fn test_on_prepare_with_create_if_table_exists() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let mut task = test_create_table_task("foo");
     task.create_table.create_if_not_exists = true;
     task.table_info.ident.table_id = 1024;
@@ -223,6 +258,7 @@ async fn test_on_prepare_with_create_if_table_exists() {
 async fn test_on_prepare_without_create_if_table_exists() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let mut task = test_create_table_task("foo");
     task.create_table.create_if_not_exists = true;
     let mut procedure = CreateTableProcedure::new(task, ddl_context).unwrap();
@@ -242,6 +278,7 @@ async fn test_on_datanode_create_regions_should_retry() {
     common_telemetry::init_default_ut_logging();
     let node_manager = Arc::new(MockDatanodeManager::new(RetryErrorDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_table_task("foo");
     assert!(!task.create_table.create_if_not_exists);
     let mut procedure = CreateTableProcedure::new(task, ddl_context).unwrap();
@@ -260,6 +297,7 @@ async fn test_on_datanode_create_regions_should_not_retry() {
     common_telemetry::init_default_ut_logging();
     let node_manager = Arc::new(MockDatanodeManager::new(UnexpectedErrorDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_table_task("foo");
     assert!(!task.create_table.create_if_not_exists);
     let mut procedure = CreateTableProcedure::new(task, ddl_context).unwrap();
@@ -279,6 +317,7 @@ async fn test_on_datanode_create_regions_remaps_addresses_when_retrying() {
     let datanode_handler = DatanodeWatcher::new(tx).with_handler(create_request_handler);
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_table_task("foo");
     let mut procedure = CreateTableProcedure::new(task, ddl_context.clone()).unwrap();
     procedure.on_prepare().await.unwrap();
@@ -299,6 +338,7 @@ async fn test_on_create_metadata_error() {
     common_telemetry::init_default_ut_logging();
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_table_task("foo");
     assert!(!task.create_table.create_if_not_exists);
     let mut procedure = CreateTableProcedure::new(task.clone(), ddl_context.clone()).unwrap();
@@ -333,6 +373,7 @@ async fn test_on_create_metadata() {
     let datanode_handler = DatanodeWatcher::new(tx).with_handler(create_request_handler);
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let task = test_create_table_task("foo");
     assert!(!task.create_table.create_if_not_exists);
     let mut procedure = CreateTableProcedure::new(task, ddl_context.clone()).unwrap();
@@ -362,6 +403,7 @@ async fn test_memory_region_keeper_guard_dropped_on_procedure_done() {
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let kv_backend = Arc::new(MemoryKvBackend::new());
     let ddl_context = new_ddl_context_with_kv_backend(node_manager, kv_backend);
+    create_default_schema(&ddl_context).await;
 
     let task = test_create_table_task("foo");
     let mut procedure = CreateTableProcedure::new(task, ddl_context.clone()).unwrap();
@@ -463,6 +505,7 @@ async fn test_on_prepare_uses_peer_alloc_context_provider() {
         });
         let allocator = Arc::new(Allocator::default());
         let mut context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+        create_default_schema(&context).await;
         if mode != ProviderMode::Absent {
             context.peer_alloc_context_provider = Some(provider.clone());
         }

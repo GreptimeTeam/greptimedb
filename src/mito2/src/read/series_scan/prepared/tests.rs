@@ -2349,6 +2349,7 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         time_range: None,
         merge_mode: crate::region::options::MergeMode::LastNonNull,
         read_parallelism: 1,
+        ignore_file_not_found: false,
     }
     .build_flat_sst_reader()
     .await
