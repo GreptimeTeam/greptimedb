@@ -28,7 +28,7 @@ use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::storage::{FileId, SequenceNumber};
 
-use crate::access_layer::{AccessLayer, SstWriteRequest};
+use crate::access_layer::{AccessLayer, EncodedSstIndexBuildParams, SstWriteRequest};
 use crate::access_layer::{OperationType, SstInfoArray};
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
@@ -38,10 +38,13 @@ use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
 use crate::series_index::format::{FormatWriter, SamplesFormatReader};
 use crate::series_index::samples::ColumnarSamplesFormat;
+use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::reader::SamplesReader;
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, FileTimeRange, NarthexFileKind, RegionFileId,
 };
+use crate::sst::index::build::IndexBuildInputs;
+use crate::sst::index::{IndexBuildType, IndexOutput, Indexer, IndexerBuilder};
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::flat_format::replace_sequence_column;
@@ -118,6 +121,113 @@ fn sample_primary_keys(batch: &RecordBatch) -> Result<&dyn Array> {
         .column_by_name("__primary_key")
         .map(|keys| keys.as_ref())
         .ok_or_else(|| invalid("narthex samples lack primary key"))
+}
+
+async fn sample_indexer(
+    layer: &AccessLayer,
+    request: &mut SstWriteRequest,
+    id: RegionFileId,
+) -> Indexer {
+    let Some(inputs) = request.index_build_inputs.take() else {
+        return Indexer::default();
+    };
+    let params = EncodedSstIndexBuildParams {
+        metadata: request.metadata.clone(),
+        index_options: request.index_options.clone(),
+        inverted_index_config: request.inverted_index_config.clone(),
+        fulltext_index_config: request.fulltext_index_config.clone(),
+        bloom_filter_index_config: request.bloom_filter_index_config.clone(),
+    };
+    build_sample_indexer(layer, params, inputs, id, request.op_type.into()).await
+}
+
+async fn build_sample_indexer(
+    layer: &AccessLayer,
+    params: EncodedSstIndexBuildParams,
+    inputs: IndexBuildInputs,
+    id: RegionFileId,
+    build_type: IndexBuildType,
+) -> Indexer {
+    if inputs.plan.is_empty() {
+        return Indexer::default();
+    }
+    let mut builder = params.indexer_builder(
+        layer.build_puffin_manager(),
+        false,
+        layer.intermediate_manager().clone(),
+    );
+    builder.build_type = build_type;
+    builder.index_build_inputs = Some(inputs);
+    builder.build(id, 0, None).await
+}
+
+/// Builds a series index's sidecar from the resident samples before publication.
+pub(crate) async fn build_part_indexes(
+    layer: &AccessLayer,
+    params: EncodedSstIndexBuildParams,
+    inputs: IndexBuildInputs,
+    id: RegionFileId,
+    part: &NarthexBulkPart,
+) -> Result<IndexOutput> {
+    let metadata = params.metadata.clone();
+    let mut indexer = build_sample_indexer(layer, params, inputs, id, IndexBuildType::Flush).await;
+    if indexer.requires_row_scan() {
+        for batch in part.read(crate::sst::to_sst_arrow_schema(&metadata)) {
+            match batch {
+                Ok(batch) => indexer.update_flat(&batch).await,
+                Err(error) => {
+                    indexer.abort().await;
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(indexer.finish().await)
+}
+
+/// Imports persisted extension sketches from the complete set of series merge inputs.
+pub(crate) async fn merge_series_sidecars(
+    layer: &AccessLayer,
+    metadata: store_api::metadata::RegionMetadataRef,
+    index_options: crate::region::options::IndexOptions,
+    plan: crate::sst::index::registry::IndexBuildPlan,
+    sources: &[FileHandle],
+    output: &mut FileMeta,
+) -> Result<()> {
+    let scope =
+        crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    // A sketch covering only some inputs cannot describe the merged series index.
+    if sources.iter().any(|source| {
+        source.meta_ref().partition_expr != scope || !source.meta_ref().exists_index()
+    }) {
+        return Ok(());
+    }
+    let inputs = IndexBuildInputs {
+        plan: Arc::new(plan),
+        inputs: Arc::from(sources),
+        input_puffin_manager: layer.build_puffin_manager(),
+        can_merge_inputs: true,
+        memory_limit: None,
+        output_rows: None,
+    };
+    let params = EncodedSstIndexBuildParams {
+        metadata,
+        index_options,
+        inverted_index_config: Default::default(),
+        fulltext_index_config: Default::default(),
+        bloom_filter_index_config: Default::default(),
+    };
+    let mut indexer = build_sample_indexer(
+        layer,
+        params,
+        inputs,
+        output.file_id(),
+        IndexBuildType::Compact,
+    )
+    .await;
+    indexer.finish().await.apply_to(output)?;
+    output.partition_expr = scope;
+    Ok(())
 }
 
 /// Reuses the narthex codec and the caller's merged, sequence-normalized source.
@@ -203,6 +313,10 @@ pub(crate) async fn write_samples(
     } else {
         None
     };
+    let mut series_indexes = match &index {
+        Some(index) => sample_indexer(layer, &mut request, index.file.file_id()).await,
+        None => Indexer::default(),
+    };
     let mut rows = 0;
     let mut series = 0;
     let mut previous_key = Vec::new();
@@ -251,23 +365,27 @@ pub(crate) async fn write_samples(
                 index.writer.write(&batch).await?;
             }
             writer.write(&batch).await?;
+            series_indexes.update_flat(&batch).await;
         }
         Ok(())
     }
     .await;
     if let Err(error) = write_result {
+        series_indexes.abort().await;
         if let Some(index) = index {
             let _ = index.writer.abort().await;
         }
         return Err(abort_narthex_write(writer, error).await);
     }
     if rows == 0 {
+        series_indexes.abort().await;
         writer.abort().await?;
         return Ok(Default::default());
     }
     let (file_size, meta) = match writer.finish().await {
         Ok(result) => result,
         Err(error) => {
+            series_indexes.abort().await;
             if let Some(index) = index {
                 let _ = index.writer.abort().await;
             }
@@ -296,7 +414,11 @@ pub(crate) async fn write_samples(
         guard.narthex_samples_written(&info);
     }
     let index = match index {
-        Some(index) => Some(index.finish(time_range).await?),
+        Some(index) => {
+            let mut file = index.finish(time_range).await?;
+            series_indexes.finish().await.apply_to(&mut file)?;
+            Some(file)
+        }
         None => None,
     };
     Ok((smallvec::smallvec![info], index))
@@ -375,9 +497,12 @@ impl SeriesSstWriter {
 
     async fn finish(mut self, time_range: FileTimeRange) -> Result<FileMeta> {
         self.file.time_range = time_range;
-        let (file_size, meta) = self.writer.finish().await?;
-        self.file.file_size = file_size;
-        self.file.format = FileFormat::NarthexSeriesIndex(Box::new(meta));
+        let output = self.writer.finish().await?;
+        self.file.file_size = output.file_size;
+        // Each index row represents one distinct series, regardless of its sample count.
+        self.file.num_rows = output.num_series;
+        self.file.num_series = output.num_series;
+        self.file.format = FileFormat::NarthexSeriesIndex(Box::new(output.meta));
         Ok(self.file)
     }
 }

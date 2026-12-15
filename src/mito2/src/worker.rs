@@ -808,6 +808,7 @@ impl<S: LogStore> WorkerStarter<S> {
             self.schema_metadata_manager.clone(),
             series_index_task_state.clone(),
             series_index_receiver,
+            index_registry(&self.config, self.plugins.get())?,
             self.config.experimental_series_index_maintenance_interval,
             self.time_provider.clone(),
         );
