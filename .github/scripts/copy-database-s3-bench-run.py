@@ -1188,7 +1188,16 @@ class BenchmarkRunner:
                 extra.update(self._window_probe(cell_dir))
                 rows = extra["probe"]["total_rows"]
             elif (window_case := self.ctl.window_export_case(case)) is not None:
-                span, parallelism, profiled = window_case
+                span, parallelism, chunks, profiled = window_case
+                chunk_args = []
+                if chunks > 1:
+                    span_seconds = (
+                        iso_to_epoch_ms(ds[f"{span}_end"]) - iso_to_epoch_ms(ds[f"{span}_start"])
+                    ) // 1000
+                    chunk_args = [
+                        "--chunk-time-window", f"{-(-span_seconds // chunks)}s",
+                        "--chunk-parallelism", str(chunks),
+                    ]
                 profiler = self._start_cpu_profiles(cell_dir) if profiled else None
                 try:
                     extra.update(
@@ -1200,6 +1209,7 @@ class BenchmarkRunner:
                                 "--to", export_uri.rstrip("/"), "--schemas", METRIC_DB,
                                 "--format", "parquet", "--parallelism", str(parallelism),
                                 "--start-time", ds[f"{span}_start"], "--end-time", ds[f"{span}_end"],
+                                *chunk_args,
                                 "--timeout", "6h", "--no-proxy", "--progress", "always",
                             ],
                         )

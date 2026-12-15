@@ -47,21 +47,25 @@ ALL_CASES = (
     "ordinary_p4",
 )
 ORDINARY_CASES = frozenset({"ordinary_p1", "ordinary_p4"})
-WINDOW_CASE_RE = re.compile(r"^(window|bulk)_p([1-9][0-9]{0,2})(_prof)?$")
+WINDOW_CASE_RE = re.compile(r"^(window|bulk)_p([1-9][0-9]{0,2})(?:_c([1-9][0-9]?))?(_prof)?$")
 
 
-def window_export_case(case: str) -> tuple[str, int, bool] | None:
-    """`window_p8` / `bulk_p32` / `window_p8_prof` -> (span, parallelism, profiled)."""
+def window_export_case(case: str) -> tuple[str, int, int, bool] | None:
+    """`window_p8` / `bulk_p16_c2` / `window_p8_prof` -> (span, parallelism, chunks, profiled).
+
+    `_c<N>` splits the window into N time chunks exported concurrently (`--chunk-parallelism N`).
+    """
     match = WINDOW_CASE_RE.match(case)
     if not match:
         return None
-    return match.group(1), int(match.group(2)), match.group(3) is not None
+    chunks = int(match.group(3)) if match.group(3) else 1
+    return match.group(1), int(match.group(2)), chunks, match.group(4) is not None
 
 
 def is_profile_case(case: str) -> bool:
     """Profiled cells pay the profiler's overhead, so their timings stay out of comparisons."""
     parsed = window_export_case(case)
-    return parsed is not None and parsed[2]
+    return parsed is not None and parsed[3]
 
 DEFAULT_CASES = "window_probe,window_p1,window_p8,bulk_p8,window_p8_prof"
 HISTORY_START = datetime(2026, 12, 1, tzinfo=timezone.utc)

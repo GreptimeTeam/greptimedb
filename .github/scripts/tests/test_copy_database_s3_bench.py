@@ -148,10 +148,11 @@ class TestControlPlane(unittest.TestCase):
         self.assertEqual(ctl.grid_points(0, 3600, 15, 10), 10)
 
     def test_window_export_cases_parse_parallelism(self):
-        self.assertEqual(ctl.window_export_case("window_p1"), ("window", 1, False))
-        self.assertEqual(ctl.window_export_case("bulk_p64"), ("bulk", 64, False))
-        self.assertEqual(ctl.window_export_case("bulk_p32_prof"), ("bulk", 32, True))
-        for bad in ("window_p0", "window_p", "bulk_p1000", "packed_p4", "window_p8_x"):
+        self.assertEqual(ctl.window_export_case("window_p1"), ("window", 1, 1, False))
+        self.assertEqual(ctl.window_export_case("bulk_p64"), ("bulk", 64, 1, False))
+        self.assertEqual(ctl.window_export_case("bulk_p16_c2"), ("bulk", 16, 2, False))
+        self.assertEqual(ctl.window_export_case("bulk_p32_prof"), ("bulk", 32, 1, True))
+        for bad in ("window_p0", "window_p", "bulk_p1000", "packed_p4", "window_p8_x", "bulk_p8_c0"):
             self.assertIsNone(ctl.window_export_case(bad), bad)
         plan = ctl.build_plan(**default_plan_kwargs(cases="window_p8,window_p64,bulk_p32_prof"))
         self.assertEqual(plan["cases"], ["window_p8", "window_p64", "bulk_p32_prof"])
