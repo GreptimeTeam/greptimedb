@@ -20993,7 +20993,7 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
     // rewrite hands the absent function no series at all rather than an empty window.
     let sql = "TQL EVAL (720, 720, '1m') absent_over_time(empty_grid[1m:5m])";
     assert_eq!(
-        native_rows(native_tql_output(&instance, &sql, true).await, None).await,
+        native_rows(native_tql_output(&instance, sql, true).await, None).await,
         vec![(720_000, String::new(), 1.0)],
         "{sql}"
     );
@@ -21027,7 +21027,7 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
     // rewrite, which this statement does not pin.
     let sql = "TQL EVAL (720, 720, '1m') empty_grid[1m:5m]";
     assert!(
-        native_result_rows(native_tql_output(&instance, &sql, true).await)
+        native_result_rows(native_tql_output(&instance, sql, true).await)
             .await
             .is_empty(),
         "{sql}"
@@ -21036,7 +21036,7 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
     // `(540s, 600s]` does hold the 1m step boundary at 600s, so the fold answers its sample.
     let sql = "TQL EVAL (600, 600, '1m') min_over_time(empty_grid[1m:1m])";
     assert_eq!(
-        native_result_rows(native_tql_output(&instance, &sql, true).await).await,
+        native_result_rows(native_tql_output(&instance, sql, true).await).await,
         vec![(600_000, "a".to_string(), 3.0)],
         "{sql}"
     );
