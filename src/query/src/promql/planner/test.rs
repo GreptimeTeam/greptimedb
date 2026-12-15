@@ -2617,6 +2617,125 @@ async fn native_metric_discovery_prepares_one_source_per_metric() {
     );
 }
 
+/// A provider whose `public` schema holds the named ordinary Mito tables, read under `scope`.
+///
+/// Each table has the shape the native route scans: one string tag, a time index and one `Float64`
+/// field, named by the pair.
+async fn ordinary_table_discovery_provider(
+    tables: &[(&str, &str)],
+    scope: MetricDiscoveryScope,
+) -> DfTableSourceProvider {
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    for (idx, (name, field)) in tables.iter().enumerate() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                "tag_0".to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "timestamp".to_string(),
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                (*field).to_string(),
+                ConcreteDataType::float64_datatype(),
+                true,
+            ),
+        ]));
+        let table_meta = TableMetaBuilder::empty()
+            .schema(schema)
+            .engine(NATIVE_ENGINE.to_string())
+            .primary_key_indices(vec![0])
+            .value_indices(vec![2])
+            .next_column_id(1024)
+            .build()
+            .unwrap();
+        let table_info = TableInfoBuilder::default()
+            .name((*name).to_string())
+            .meta(table_meta)
+            .build()
+            .unwrap();
+        assert!(
+            catalog_list
+                .register_table_sync(RegisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.to_string(),
+                    schema: DEFAULT_SCHEMA_NAME.to_string(),
+                    table_name: (*name).to_string(),
+                    table_id: 1024 + idx as u32,
+                    table: EmptyTable::from_table_info(&table_info),
+                })
+                .is_ok()
+        );
+    }
+    let mut ctx = (*QueryContext::arc()).clone();
+    ctx.set_metric_discovery_scope(scope);
+    DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        Arc::new(ctx),
+        DummyDecoder::arc(),
+        false,
+    )
+}
+
+/// A selector naming no metric discovers the ordinary tables the native route can scan, bounded by
+/// the scope like any other discovered table.
+#[tokio::test]
+async fn native_metric_discovery_reads_ordinary_tables() {
+    let plan = build_native_fused_plan_with_provider(
+        "{__name__=~\"test|hidden\"}",
+        true,
+        ordinary_table_discovery_provider(
+            &[("test", "field_0"), ("hidden", "field_0")],
+            MetricDiscoveryScope::allowed([(
+                DEFAULT_CATALOG_NAME.to_string(),
+                DEFAULT_SCHEMA_NAME.to_string(),
+                "test".to_string(),
+            )]),
+        )
+        .await,
+    )
+    .await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    fn source_metrics(plan: &LogicalPlan, out: &mut Vec<String>) {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
+        {
+            out.push(source.metric_name().to_string());
+        }
+        for input in plan.inputs() {
+            source_metrics(input, out);
+        }
+    }
+    let mut sources = Vec::new();
+    source_metrics(&plan, &mut sources);
+    // The regex matches `hidden` too, so a scope that let it through would show it here.
+    assert_eq!(vec!["test".to_string()], sources, "{plan:?}");
+}
+
+/// A `__field__` selector names a field column: a discovered table that lacks it is left out
+/// rather than declining the whole statement.
+#[tokio::test]
+async fn native_metric_discovery_skips_tables_without_the_field_selector() {
+    let plan = build_native_fused_plan_with_provider(
+        "{__name__=~\"cpu_.*\", __field__=\"field_0\"}",
+        true,
+        ordinary_table_discovery_provider(
+            &[("cpu_total", "field_0"), ("cpu_history", "value")],
+            MetricDiscoveryScope::Unrestricted,
+        )
+        .await,
+    )
+    .await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    let formatted = format!("{plan:?}");
+    assert!(formatted.contains("cpu_total"), "{formatted}");
+    assert!(!formatted.contains("cpu_history"), "{formatted}");
+}
+
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.
 ///
 /// The fixture's two metric tables carry one tag `tag_0` and no `job` column, so a `job` matcher

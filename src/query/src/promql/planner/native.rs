@@ -1210,7 +1210,7 @@ impl PromPlanner {
                 if let Some(reason) = alternatives.merge_refusal() {
                     return Ok(declined(reason));
                 }
-                // A nameless selector enumerates the schema's logical metric tables, one scan each,
+                // A nameless selector enumerates the schema's discoverable tables, one scan each,
                 // unioned into one input.
                 if discovers_metric_name(selector) {
                     let name_matchers = alternatives.shared.find_matchers(METRIC_NAME);
@@ -1239,7 +1239,7 @@ impl PromPlanner {
                     }
                     let mut metrics = self
                         .table_provider
-                        .logical_metric_tables(&effective_schema)
+                        .discoverable_tables(&effective_schema)
                         .await
                         .map_err(|error| DataFusionError::External(Box::new(error)))
                         .context(DataFusionPlanningSnafu)?;
@@ -1290,6 +1290,20 @@ impl PromPlanner {
                                     .map(|group| &group.rows)
                                     .any(keeps))
                     });
+                    // A `__field__` selector names a field column: a table that lacks it would
+                    // decline its scan, and with it the whole statement, so leave it out here.
+                    if let Some(field_matchers) = &self.ctx.field_column_matcher {
+                        metrics.retain(|table| {
+                            let fields: Vec<String> = table
+                                .table_info()
+                                .meta
+                                .field_column_names()
+                                .cloned()
+                                .collect();
+                            Self::field_columns_selected_by(field_matchers, &fields)
+                                .is_ok_and(|selected| !selected.is_empty())
+                        });
+                    }
                     metrics.sort_by_key(|table| table.table_info().name.clone());
                     if metrics.len() > MAX_DISCOVERED_METRICS {
                         return Err(DataFusionError::Plan(format!(
