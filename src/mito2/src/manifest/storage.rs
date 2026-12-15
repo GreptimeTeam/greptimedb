@@ -100,7 +100,7 @@ fn list_start_after(store: &ObjectStore, path: &str, version: ManifestVersion) -
     );
     // Manifest files are named `{version:020}.{json,checkpoint}[.gz]` and sort lexicographically;
     // `{path}{version:020}` is a strict prefix of `{path}{version:020}.{json,checkpoint}[.gz]`.
-    Some(format!("{path}{version:020}"))
+    Some(format!("{}{version:020}", path.trim_start_matches('/')))
 }
 
 pub fn gen_path(path: &str, file: &str, compress_type: CompressionType) -> String {
@@ -1036,6 +1036,19 @@ mod tests {
             .save_checkpoint(5, "checkpoint".as_bytes())
             .await
             .unwrap();
+
+        // Check the lister before scan's version filter can hide an ineffective cursor.
+        let entries = log_store
+            .conditional_entries(3, false)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(
+            entries
+                .iter()
+                .filter(|entry| entry.metadata().is_file())
+                .all(|entry| entry.name() >= "00000000000000000003")
+        );
 
         // start > 0: `start_after` must skip pre-start deltas without losing any.
         let entries = log_store.delta_storage.scan(3, 10).await.unwrap();
