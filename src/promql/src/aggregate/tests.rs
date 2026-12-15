@@ -3702,14 +3702,31 @@ fn wide_custom_histogram() -> GridSample {
 
 /// The export of a fold that holds one wide histogram and no compensation admits the payload it
 /// builds: the export builds a compensation with the value's layout, and both batches double their
-/// buffers.
+/// buffers. Covered for a fold no add reached and for one an exponential sample poisoned, which
+/// exports two empty histograms that keep the wide custom bounds.
 #[test]
 fn a_single_histogram_is_admitted_for_the_payload_it_exports() {
     let schema = schema_with_grid_len(&["value"], 1);
-    for op in [AggregateOp::Sum, AggregateOp::Avg] {
-        let series = histogram_series(&schema, "a", vec![(0, wide_custom_histogram())]);
+    let exponential = histogram_sample(0, &[(0, 1.0)], &[], 1.0, 1.0, CounterResetHint::Unknown);
+    let cases = [
+        vec![histogram_series(
+            &schema,
+            "a",
+            vec![(0, wide_custom_histogram())],
+        )],
+        vec![
+            histogram_series(&schema, "a", vec![(0, wide_custom_histogram())]),
+            histogram_series(&schema, "b", vec![(0, exponential)]),
+        ],
+    ];
+    for (op, input) in [AggregateOp::Sum, AggregateOp::Avg]
+        .into_iter()
+        .flat_map(|op| cases.iter().map(move |input| (op, input)))
+    {
         let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
-        aggregator.update(&series).unwrap();
+        for series in input {
+            aggregator.update(series).unwrap();
+        }
         let mut peak = 0;
         let partial = aggregator
             .finish_partial_budgeted(|bytes| {
@@ -3717,10 +3734,13 @@ fn a_single_histogram_is_admitted_for_the_payload_it_exports() {
                 Ok(())
             })
             .unwrap();
-        let payload = only_payload(&partial).heap_bytes();
+        let is_poisoned = input.len() > 1;
+        let exported = only_payload(&partial);
+        assert_eq!(exported.poisoned, is_poisoned, "{op:?}");
+        let payload = exported.heap_bytes();
         assert!(
             payload <= peak,
-            "{op:?}: admitted at most {peak} bytes, then exported {payload}"
+            "{op:?} poisoned={is_poisoned}: admitted at most {peak} bytes, then exported {payload}"
         );
     }
 }
