@@ -6371,13 +6371,22 @@ impl PromPlanner {
             )
         };
 
-        // push time index column if it exists
-        if let (Some(left_time_index_column), Some(right_time_index_column)) = (
-            left_time_index_column.clone(),
-            right_time_index_column.clone(),
-        ) {
-            left_tag_columns.insert(left_time_index_column);
-            right_tag_columns.insert(right_time_index_column);
+        let mut left_keys = left_tag_columns
+            .into_iter()
+            .map(Column::from_name)
+            .collect::<Vec<_>>();
+        let mut right_keys = right_tag_columns
+            .into_iter()
+            .map(Column::from_name)
+            .collect::<Vec<_>>();
+        // DataFusion pairs join keys by position. Time column names can sort on
+        // opposite sides of a label, so use the same position on both sides.
+        if let (Some(left_time), Some(right_time)) =
+            (left_time_index_column.as_ref(), right_time_index_column)
+        {
+            let index = left_keys.partition_point(|key| key.name.as_str() < left_time.as_str());
+            left_keys.insert(index, Column::from_name(left_time.clone()));
+            right_keys.insert(index, Column::from_name(right_time));
         }
 
         let right = LogicalPlanBuilder::from(right)
@@ -6393,16 +6402,7 @@ impl PromPlanner {
             .join_detailed(
                 right,
                 JoinType::Inner,
-                (
-                    left_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                    right_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                ),
+                (left_keys, right_keys),
                 force_empty_join.then_some(lit(false)),
                 NullEquality::NullEqualsNull,
             )
