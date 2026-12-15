@@ -660,9 +660,7 @@ fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
     labels_in_name_order(a).cmp(labels_in_name_order(b))
 }
 
-/// The label pairs of `metric` in name order, its `__name__` where it sorts. `SeriesLabels::tags`
-/// returns ordinary labels sorted by name without `__name__`, so `__name__` is inserted where it
-/// sorts and no list is built per comparison.
+/// `SeriesLabels::tags` is sorted by name and excludes `__name__`.
 fn labels_in_name_order(metric: &SeriesLabels) -> impl Iterator<Item = (&str, &str)> {
     let tags = metric.tags();
     let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
