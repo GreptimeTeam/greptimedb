@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,7 @@ use api::v1::{
 use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_error::ext::ErrorExt;
+use common_error::status_code::StatusCode;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::{Output, OutputData};
@@ -42,6 +44,7 @@ use query::parser::{PromQuery, QueryLanguageParser, QueryStatement};
 use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use query::promql::window::windowed_eval_stmt;
+use query::query_engine::QueryEngineContext;
 use rstest::rstest;
 use rstest_reuse::apply;
 use servers::query_handler::sql::SqlQueryHandler;
@@ -21499,54 +21502,131 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
     }
 }
 
-/// Plans `promql` at the single evaluation point `start` and returns the plan, without executing it.
-async fn plan_promql_statement(
-    instance: &Arc<Instance>,
-    promql: &str,
-    query_ctx: Arc<QueryContext>,
-    start: SystemTime,
+/// Parses `query` as an instant PromQL statement evaluated at `at`.
+fn promql_statement(
+    query: &str,
+    query_ctx: &Arc<QueryContext>,
+    at: SystemTime,
     interval: Duration,
     lookback: Duration,
-) -> datafusion::logical_expr::LogicalPlan {
+) -> QueryStatement {
     let query = PromQuery {
-        query: promql.to_string(),
+        query: query.to_string(),
         ..PromQuery::default()
     };
     let QueryStatement::Promql(mut eval_stmt, alias) =
-        QueryLanguageParser::parse_promql(&query, &query_ctx).unwrap()
+        QueryLanguageParser::parse_promql(&query, query_ctx).unwrap()
     else {
         unreachable!("a PromQL statement parses as one")
     };
-    eval_stmt.start = start;
-    eval_stmt.end = start;
+    eval_stmt.start = at;
+    eval_stmt.end = at;
     eval_stmt.interval = interval;
     eval_stmt.lookback_delta = lookback;
-    instance
-        .query_engine()
-        .planner()
-        .plan(&QueryStatement::Promql(eval_stmt, alias), query_ctx)
-        .await
-        .unwrap()
+    QueryStatement::Promql(eval_stmt, alias)
 }
 
-/// Executes an already planned statement and reports its physical plan and its rows.
-async fn execute_planned_statement(
+/// Plans `statement` physically as the engine would execute it, without running it.
+async fn plan_physical(
     instance: &Arc<Instance>,
-    plan: datafusion::logical_expr::LogicalPlan,
+    statement: &QueryStatement,
     query_ctx: Arc<QueryContext>,
-) -> (Arc<dyn ExecutionPlan>, Vec<(i64, String, f64)>) {
-    let output = instance
-        .query_engine()
-        .execute(plan, query_ctx)
+) -> (Arc<dyn ExecutionPlan>, QueryEngineContext) {
+    let logical = instance
+        .statement_executor()
+        .plan(statement, query_ctx.clone())
         .await
-        .unwrap();
-    let physical = output
-        .meta
-        .plan
-        .clone()
-        .expect("the engine reports its physical plan");
-    let rows = native_rows(output, Some("host")).await;
-    (physical, rows)
+        .unwrap_or_else(|error| panic!("failed to plan the statement: {error:?}"));
+    let context = instance
+        .query_engine()
+        .engine_context(query_ctx)
+        .expect("the engine builds an execution context");
+    let analyzed = context
+        .state()
+        .analyzer()
+        .execute_and_check(logical, context.state().config_options(), |_, _| {})
+        .expect("the statement analyzes");
+    let optimized = context
+        .state()
+        .optimizer()
+        .optimize(analyzed, context.state(), |_, _| {})
+        .expect("the statement optimizes");
+    let plan = context
+        .state()
+        .query_planner()
+        .create_physical_plan(&optimized, context.state())
+        .await
+        .expect("the statement becomes physical");
+    (plan, context)
+}
+
+/// Asserts the deepest `query` error in `error`'s chain is `RequestOutdated`.
+///
+/// A native stage's frame stream re-wraps a scan error, so the outermost status is not the scan's.
+fn assert_request_outdated(label: &str, error: &query::error::Error) {
+    let mut status = error.status_code();
+    let mut source: Option<&(dyn Error + 'static)> = error.source();
+    while let Some(current) = source {
+        if let Some(error) = current.downcast_ref::<query::error::Error>() {
+            status = error.status_code();
+        }
+        source = current.source();
+    }
+    assert_eq!(
+        status,
+        StatusCode::RequestOutdated,
+        "the stale {label} plan: {error}"
+    );
+}
+
+/// Executes `plan` with `context` and asserts it is refused as `RequestOutdated`.
+async fn assert_stale_plan_outdated(
+    label: &str,
+    plan: &Arc<dyn ExecutionPlan>,
+    context: &QueryEngineContext,
+) {
+    let error =
+        match datafusion::physical_plan::collect(plan.clone(), context.build_task_ctx()).await {
+            Ok(batches) => panic!(
+                "the stale {label} plan answered {} batches instead of failing",
+                batches.len()
+            ),
+            Err(error) => query::error::Error::from(error),
+        };
+    assert_request_outdated(label, &error);
+}
+
+/// The rows of a fresh plan of `statement`, retried until the split route reaches its scan.
+async fn fresh_rows_until_split(
+    instance: &Arc<Instance>,
+    statement: &QueryStatement,
+    query_ctx: Arc<QueryContext>,
+) -> Vec<(i64, String, f64)> {
+    let mut last = None;
+    for _ in 0..20 {
+        match instance
+            .statement_executor()
+            .execute_stmt(statement.clone(), query_ctx.clone())
+            .await
+        {
+            Ok(output) => {
+                let physical = output
+                    .meta
+                    .plan
+                    .clone()
+                    .expect("the engine reports its physical plan");
+                let regions = merge_scan_region_counts(&physical);
+                if !regions.is_empty() && regions.iter().all(|count| *count == 2) {
+                    return native_rows(output, Some("host")).await;
+                }
+                last = Some(format!("the scan read regions {regions:?}"));
+            }
+            Err(error) => last = Some(format!("{error:?}")),
+        }
+        // The frontend's route cache is invalidated asynchronously after the DDL.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("a fresh plan never saw both regions: {last:?}");
 }
 
 /// The regions each merge scan in `plan` dispatches its region plan to.
@@ -21562,15 +21642,16 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
-/// Plans `topk(1, rate(..))` over an unpartitioned Narthex table, splits it by time through the
-/// repartition DDL, and checks the saved plan is refused while a fresh plan answers both regions.
+/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
+/// value through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
+/// while fresh SQL and native plans answer both regions.
 #[tokio::test(flavor = "multi_thread")]
-async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
+async fn distributed_narthex_value_repartition_rejects_stale_plans() {
     common_telemetry::init_default_ut_logging();
     let (store_config, _store_guard) =
         crate::test_util::get_test_store_config(&crate::test_util::StorageType::File);
-    let home_dir = common_test_util::temp_dir::create_temp_dir("narthex_topk_rate_pre_split_home");
-    let cluster = GreptimeDbClusterBuilder::new("distributed_narthex_topk_rate_pre_split")
+    let home_dir = common_test_util::temp_dir::create_temp_dir("narthex_value_repartition_home");
+    let cluster = GreptimeDbClusterBuilder::new("distributed_narthex_value_repartition")
         .await
         // The repartition task stages manifests in the storage every node reads.
         .with_store_config(store_config)
@@ -21597,74 +21678,95 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
         .build(false)
         .await;
     let instance = cluster.fe_instance().clone();
-    let query_ctx = native_query_context(true, 2);
+    let sql_ctx = native_query_context(false, 2);
+    let legacy_ctx = native_query_context(false, 2);
+    let native_ctx = native_query_context(true, 2);
+
     execute_all(
         &instance,
         "CREATE TABLE nx_route_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-         WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
+         WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', \
+         'sst_format' = 'narthex', 'append_mode' = 'true'); \
          CREATE TABLE nx_route (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
          ENGINE=metric WITH ('on_physical_table' = 'nx_route_phy'); \
          INSERT INTO nx_route (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
          ADMIN FLUSH_TABLE('nx_route_phy');",
-        query_ctx.clone(),
+        native_ctx.clone(),
     )
     .await;
 
     let at = UNIX_EPOCH + Duration::from_secs(300);
     let interval = Duration::from_secs(5);
     let lookback = Duration::from_secs(300);
-    let query = "topk(1, rate(nx_route[5m]))";
+    let sql_statement =
+        QueryLanguageParser::parse_sql("SELECT host, ts, val FROM nx_route ORDER BY ts", &sql_ctx)
+            .unwrap();
+    let legacy_sum = promql_statement("sum(nx_route)", &legacy_ctx, at, interval, lookback);
+    let native_sum = promql_statement("sum(nx_route)", &native_ctx, at, interval, lookback);
+    let native_topk = promql_statement(
+        "topk(1, rate(nx_route[5m]))",
+        &native_ctx,
+        at,
+        interval,
+        lookback,
+    );
 
-    // Planned while the table is one unpartitioned region, and never physically planned here.
-    let saved =
-        plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback).await;
+    let (held_sql, sql_exec_ctx) = plan_physical(&instance, &sql_statement, sql_ctx.clone()).await;
+    let (held_legacy, legacy_exec_ctx) =
+        plan_physical(&instance, &legacy_sum, legacy_ctx.clone()).await;
+    let (held_native, native_exec_ctx) =
+        plan_physical(&instance, &native_sum, native_ctx.clone()).await;
+    let saved_topk = instance
+        .statement_executor()
+        .plan(&native_topk, native_ctx.clone())
+        .await
+        .unwrap();
+    for (label, plan) in [
+        ("SQL", &held_sql),
+        ("legacy", &held_legacy),
+        ("native", &held_native),
+    ] {
+        let regions = merge_scan_region_counts(plan);
+        assert!(
+            !regions.is_empty() && regions.iter().all(|count| *count == 1),
+            "the held {label} plan must read the single unpartitioned region, got {regions:?}"
+        );
+    }
 
     execute_all(
         &instance,
-        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (ts) \
-         (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00')",
-        query_ctx.clone(),
+        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (val) (val < 150, val >= 150)",
+        QueryContext::arc(),
     )
     .await;
 
-    let expected = vec![(300_000, "h0".to_string(), 1.0)];
-    // A fresh plan sees the split and reads both regions through their raw samples.
-    let mut control = None;
-    for _ in 0..20 {
-        let replanned =
-            plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
-                .await;
-        let (physical, rows) =
-            execute_planned_statement(&instance, replanned, query_ctx.clone()).await;
-        let regions = merge_scan_region_counts(&physical);
-        let converged = regions.iter().all(|count| *count == 2);
-        control = Some((regions, rows));
-        if converged {
-            break;
-        }
-        // The frontend's route cache is invalidated asynchronously after the DDL.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    let (control_regions, control_rows) = control.expect("the control ran");
+    let fresh_sql = fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone()).await;
     assert_eq!(
-        vec![2],
-        control_regions,
-        "the split must reach the control's scan"
+        vec![
+            (60_000, "h0".to_string(), 60.0),
+            (240_000, "h0".to_string(), 240.0),
+        ],
+        fresh_sql,
+        "a fresh SQL plan reads both value-partitioned rows"
     );
+    let fresh_native = fresh_rows_until_split(&instance, &native_topk, native_ctx.clone()).await;
     assert_eq!(
-        expected, control_rows,
-        "the re-planned statement answers the whole series"
+        vec![(300_000, "h0".to_string(), 1.0)],
+        fresh_native,
+        "a fresh native plan rates the split series at 1.0"
     );
 
-    // The saved plan's first physical planning happens here, after the split; its remote stage
-    // still computed the frame per region, which the split routes now refuse.
+    for (label, plan, context) in [
+        ("SQL", &held_sql, &sql_exec_ctx),
+        ("legacy", &held_legacy, &legacy_exec_ctx),
+        ("native", &held_native, &native_exec_ctx),
+    ] {
+        assert_stale_plan_outdated(label, plan, context).await;
+    }
     let error = instance
         .query_engine()
-        .execute(saved, query_ctx)
+        .execute(saved_topk, native_ctx)
         .await
-        .expect_err("the saved plan must not answer from region-local frames");
-    assert!(
-        format!("{error:?}").contains("may split a series"),
-        "the saved plan failed for a reason other than the split routes: {error:?}"
-    );
+        .expect_err("the held topk(rate) logical plan must be refused after the split");
+    assert_request_outdated("topk(rate)", &error);
 }
