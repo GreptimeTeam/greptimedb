@@ -102,7 +102,7 @@ use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_manifest::RegionEditQueues;
-use crate::worker::handle_write::StallMode;
+use crate::worker::handle_write::{StallMode, StalledWriteRetry};
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -1491,9 +1491,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
 
             if self.flush_receiver.has_changed().unwrap_or(false) {
-                // A notification the group sent while this batch ran may be the only reason to
-                // flush this worker, so it needs the same handling as one received above. A
-                // closed channel needs none.
+                // Unlike changed(), has_changed() leaves the notification unread. Consume it
+                // before scheduling flushes so a notification arriving during the retry survives.
+                self.flush_receiver.mark_unchanged();
                 self.handle_flush_notification().await;
             }
 
@@ -1809,17 +1809,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
-    /// Rechecks the write buffer pressure after the group reported that memory may be free.
-    ///
-    /// Notifications merge, and a worker only reads the current pressure when it handles one, so
-    /// handling a notification that a previous batch already observed costs a recheck but loses
-    /// nothing.
+    /// Notifications coalesce: the buffer may have filled up or freed memory since the last one.
     async fn handle_flush_notification(&mut self) {
-        // Also flush this worker if other workers trigger flush as this worker may have a large
-        // memtable to flush. We may not have chance to flush that memtable if we never write to
-        // this worker. So only flushing other workers may not release enough memory.
         self.maybe_flush_worker();
-        // A flush job is finished, handles stalled requests.
         self.handle_stalled_requests().await;
     }
 
@@ -1882,7 +1874,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             BackgroundNotify::EnterStaging(req) => self.handle_enter_staging_result(req).await,
             BackgroundNotify::StagingEnded(drained) => {
                 self.stalled_requests.remove_staging_drain(&region_id);
-                self.handle_region_stalled_requests(&region_id, StallMode::Stall)
+                self.handle_region_stalled_requests(&region_id, StalledWriteRetry::Ddl)
                     .await;
                 let _ = drained.send(());
             }

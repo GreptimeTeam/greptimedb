@@ -57,7 +57,7 @@ use crate::sst::index::IndexBuildType;
 use crate::sst::{file, location};
 use crate::wal::EntryId;
 use crate::worker::handle_close;
-use crate::worker::handle_write::StallMode;
+use crate::worker::handle_write::StalledWriteRetry;
 use crate::worker::{RegionWorkerLoop, WorkerListener};
 
 pub(crate) type RegionEditQueues = HashMap<RegionId, RegionEditQueue>;
@@ -239,7 +239,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .await;
         }
         // Handles the stalled requests.
-        self.handle_region_stalled_requests(&change_result.region_id, StallMode::Stall)
+        self.handle_region_stalled_requests(&change_result.region_id, StalledWriteRetry::Ddl)
             .await;
     }
 
@@ -638,11 +638,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
 
         if edit_result.update_region_state {
-            // Writes stalled specifically by this edit are handled before the next queued edit.
-            // Otherwise the next edit could reserve a committed sequence before those writes.
-            // Writes that a write buffer limit parked are rejected rather than admitted here while
-            // the pressure persists, so this order does not bypass backpressure.
-            self.handle_edit_stalled_requests(&edit_result.region_id)
+            // Settle this edit's writes before the next edit reserves a committed sequence.
+            self.handle_region_stalled_requests(&edit_result.region_id, StalledWriteRetry::Edit)
                 .await;
         }
 

@@ -36,6 +36,14 @@ use crate::sst::index::IndexBuildType;
 use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_write::StallMode;
 
+/// Write admission under one region's buffer limits, before applying engine-wide limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteBufferDecision {
+    Admit,
+    Stall,
+    Reject,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RegionWriteBufferPressure {
     pub(crate) stalled_region_ids: HashSet<RegionId>,
@@ -135,11 +143,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         for region in &regions {
             if self.flush_scheduler.is_flush_requested(region.region_id)
-                || !region.is_writable()
-                || region.defers_background_flush()
+                || !region.can_flush_in_background()
             {
-                // Already flushing, not writable, staging, whose rows must stay in the WAL, or
-                // awaiting its Leader lease, which it needs to commit a flush.
                 continue;
             }
 
@@ -218,65 +223,76 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let mut pressure = RegionWriteBufferPressure::default();
 
         for region_id in region_ids {
-            let Some(region) = self.regions.get_region(region_id) else {
-                continue;
-            };
-            if !region.is_writable() {
-                continue;
-            }
-
-            let status = region_write_buffer_status(
-                &region.version(),
-                self.config.default_region_write_buffer_size,
-                self.stalled_requests.estimated_size(&region_id),
-            );
-
-            if region.is_staging() {
-                // Staging regions don't flush, so waiting would not release their memory. Writes
-                // are rejected at twice the region limit or at half of the engine's flush limit,
-                // which reserves memory headroom for other regions.
-                let staging_usage = self.staging_regions.record_and_memtable_usage(&region);
-                if status.should_reject
-                    || staging_usage >= self.write_buffer_manager.flush_limit() / 2
-                {
+            match self.maybe_flush_write_region(region_id) {
+                WriteBufferDecision::Admit => (),
+                WriteBufferDecision::Stall => {
+                    pressure.stalled_region_ids.insert(region_id);
+                }
+                WriteBufferDecision::Reject => {
                     pressure.rejected_region_ids.insert(region_id);
                 }
-                continue;
-            }
-
-            // A region that awaits its Leader lease cannot commit a flush yet, so it rejects the
-            // writes it would stall, from its write buffer on: only the lease would release them.
-            if region.manifest_ctx.awaits_leader_lease() {
-                if status.should_stall || status.should_reject {
-                    pressure.rejected_region_ids.insert(region_id);
-                }
-                continue;
-            }
-
-            if status.should_flush && !self.flush_scheduler.is_flush_requested(region.region_id) {
-                let task = self.new_flush_task(
-                    &region,
-                    FlushReason::RegionFull,
-                    None,
-                    self.config.clone(),
-                );
-                if let Err(e) = self.flush_scheduler.schedule_flush(
-                    region.region_id,
-                    &region.version_control,
-                    task,
-                ) {
-                    error!(e; "Failed to schedule flush task for region {}", region.region_id);
-                }
-            }
-
-            if status.should_reject {
-                pressure.rejected_region_ids.insert(region_id);
-            } else if status.should_stall {
-                pressure.stalled_region_ids.insert(region_id);
             }
         }
 
         pressure
+    }
+
+    /// Checks only buffer pressure. Preparing the write context still validates the region state.
+    pub(super) fn maybe_flush_write_region(&mut self, region_id: RegionId) -> WriteBufferDecision {
+        let Some(region) = self.regions.get_region(region_id) else {
+            return WriteBufferDecision::Admit;
+        };
+        // Ending staging runs outside the worker. Both checks must use the same snapshot.
+        let state = region.state();
+        if !state.is_writable() {
+            return WriteBufferDecision::Admit;
+        }
+        let status = region_write_buffer_status(
+            &region.version(),
+            self.config.default_region_write_buffer_size,
+            self.stalled_requests.estimated_size(&region_id),
+        );
+
+        if state.in_staging_session() {
+            // Staging cannot flush. Reserve headroom for other regions instead of stalling.
+            let usage = self.staging_regions.record_and_memtable_usage(&region);
+            return if status.should_reject || usage >= self.write_buffer_manager.flush_limit() / 2 {
+                WriteBufferDecision::Reject
+            } else {
+                WriteBufferDecision::Admit
+            };
+        }
+
+        // Only the lease can release these writes, so reject rather than stall them.
+        if region.manifest_ctx.awaits_leader_lease() {
+            return if status.should_stall || status.should_reject {
+                WriteBufferDecision::Reject
+            } else {
+                WriteBufferDecision::Admit
+            };
+        }
+
+        if status.should_flush && !self.flush_scheduler.is_flush_requested(region_id) {
+            self.flush_full_region(&region);
+        }
+
+        if status.should_reject {
+            WriteBufferDecision::Reject
+        } else if status.should_stall {
+            WriteBufferDecision::Stall
+        } else {
+            WriteBufferDecision::Admit
+        }
+    }
+
+    fn flush_full_region(&mut self, region: &MitoRegionRef) {
+        let task = self.new_flush_task(region, FlushReason::RegionFull, None, self.config.clone());
+        if let Err(e) =
+            self.flush_scheduler
+                .schedule_flush(region.region_id, &region.version_control, task)
+        {
+            error!(e; "Failed to schedule flush task for region {}", region.region_id);
+        }
     }
 
     /// Creates a flush task with specific `reason` for the `region`.
@@ -337,7 +353,7 @@ fn region_write_buffer_status(
     };
 
     let mutable_usage = version.memtables.mutable_usage();
-    let memory_usage = region_memtable_usage(version);
+    let memory_usage = mutable_usage + version.memtables.immutables_usage();
     region_write_buffer_status_from_usage(
         write_buffer_size,
         mutable_usage,
@@ -372,8 +388,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         request: RegionFlushRequest,
         sender: OptionOutputTx,
     ) {
-        let region = match self.regions.flushable_region(region_id) {
-            Ok(region) => region,
+        let (region, state) = match self.regions.flushable_region(region_id) {
+            Ok(pair) => pair,
             Err(e) => {
                 sender.send(Err(e));
                 return;
@@ -394,7 +410,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         // A staging region must keep its WAL until staging ends, and a region that awaits its
         // Leader lease cannot commit a flush before it is downgraded, so they flush nothing.
-        if (region.is_staging() || region.manifest_ctx.refuses_commits_awaiting_leader_lease())
+        if (state.in_staging_session()
+            || region
+                .manifest_ctx
+                .refuses_commits_awaiting_leader_lease(state))
             && !region.version().memtables.is_empty()
         {
             sender.send(match request.reason {
@@ -413,7 +432,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        let reason = resolve_flush_reason(request.reason, region.is_downgrading());
+        let reason = resolve_flush_reason(request.reason, state.is_downgrading());
         let mut task =
             self.new_flush_task(&region, reason, request.row_group_size, self.config.clone());
         task.push_sender(sender);
@@ -437,8 +456,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let release_capped = version.pending_tails.iter().any(|tail| {
                 Some(tail.node_id) == node_id && tail.after <= version.flushed_entry_id
             });
-            if !region.is_writable()
-                || region.defers_background_flush()
+            if !region.can_flush_in_background()
                 || self.flush_scheduler.is_flush_requested(region_id)
                 || region_memtable_usage(&version) == 0
                 || release_capped
@@ -459,7 +477,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let now = self.time_provider.current_time_millis();
 
         for region in &regions {
-            if self.flush_scheduler.is_flush_requested(region.region_id) || !region.is_writable() {
+            let state = region.state();
+            if self.flush_scheduler.is_flush_requested(region.region_id) || !state.is_writable() {
                 // Already flushing or not writable.
                 continue;
             }
@@ -468,7 +487,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // that awaits its Leader lease, which it needs to commit a flush, pins its topic's
             // prune point while it has rows: the update above only keeps the id fresh while the
             // memtable is empty.
-            if region.defers_background_flush() {
+            if state.in_staging_session() || region.manifest_ctx.awaits_leader_lease() {
                 continue;
             }
 

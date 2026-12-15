@@ -1996,7 +1996,10 @@ async fn test_successful_staging_end_keeps_rows_of_rejected_flush() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1024, 0);
-    let request = CreateRequestBuilder::new().build();
+    // Even a single staging write exceeds the region flush threshold when the edit completes.
+    let request = CreateRequestBuilder::new()
+        .insert_option(WRITE_BUFFER_SIZE_KEY, "1B")
+        .build();
     let schema = rows_schema(&request);
     let table_dir = request.table_dir.clone();
     engine
@@ -2014,20 +2017,20 @@ async fn test_successful_staging_end_keeps_rows_of_rejected_flush() {
         .await
         .unwrap_err();
 
-    let imported_file = first_file(&engine.get_region(region_id).unwrap()).await;
-    submit_staging_edit(
-        &engine,
-        region_id,
-        imported_file,
-        float_range_expr("field_0", 0., 100.).as_json_str().unwrap(),
-    )
-    .await
-    .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let imported_file = first_file(&region).await;
+    let expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
+    submit_staging_edit(&engine, region_id, imported_file, expr.clone())
+        .await
+        .unwrap();
     engine
         .set_region_role_state_gracefully(region_id, SettableRegionRoleState::Leader)
         .await
         .unwrap();
 
+    assert_eq!(Some(expr), region.metadata().partition_expr);
+    assert!(region.version().memtables.immutables().is_empty());
+    assert_eq!((1, 1), scan_inputs(&engine, region_id).await);
     assert_eq!(5, count_rows(&engine, region_id).await);
     reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
     assert_eq!(5, count_rows(&engine, region_id).await);

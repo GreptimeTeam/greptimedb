@@ -28,7 +28,7 @@ use crate::request::{
     WorkerRequest, WorkerRequestWithTime,
 };
 use crate::worker::RegionWorkerLoop;
-use crate::worker::handle_write::StallMode;
+use crate::worker::handle_write::StalledWriteRetry;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_enter_staging_request(
@@ -292,7 +292,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
         enter_staging_result.sender.send(result.map(|_| 0));
         // Handles the stalled requests.
-        self.handle_region_stalled_requests(&enter_staging_result.region_id, StallMode::Stall)
-            .await;
+        self.handle_region_stalled_requests(
+            &enter_staging_result.region_id,
+            StalledWriteRetry::Ddl,
+        )
+        .await;
     }
 }

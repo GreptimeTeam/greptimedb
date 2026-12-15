@@ -285,9 +285,9 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   bytes when grouping rows by series.
 - Staging regions, ending staging included, never flush: a flush would stage its SST and
   release the rows' WAL, losing them if staging does not end successfully. Every flush
-  trigger in `worker/handle_flush.rs` must skip them: background triggers test `is_writable()`
-  and `defers_background_flush()`, a flush request `is_flushable()` and `is_staging()` (`is_writable()` and
-  `is_flushable()` are false while ending staging). `handle_close` leaves staging first.
+  trigger in `worker/handle_flush.rs` must use one role snapshot to decide eligibility and
+  exclude staging. Staging can end outside the worker between two role reads. Background
+  flushes require a writable, non-staging leader with its lease; `handle_close` leaves staging first.
   Tail replays never run for them: entering staging fails while tails are pending.
 - Direct SST imports without a staging binding and direct SST ingestion are rejected in staging.
   Direct ingestion counts newly visible Parquet bytes once per open region instance.

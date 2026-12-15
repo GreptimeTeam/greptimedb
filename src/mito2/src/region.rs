@@ -169,14 +169,22 @@ impl RegionRoleState {
         }
     }
 
-    /// Returns whether a region in this state is admitted to flush.
-    pub(crate) fn is_flushable(self) -> bool {
+    /// Both normal and staging leaders accept writes, but only the former can flush them.
+    pub(crate) fn is_writable(self) -> bool {
         matches!(
             self,
-            Self::Leader(RegionLeaderState::Writable)
-                | Self::Leader(RegionLeaderState::Staging)
-                | Self::Leader(RegionLeaderState::Downgrading)
+            Self::Leader(RegionLeaderState::Writable | RegionLeaderState::Staging)
         )
+    }
+
+    /// A downgrading leader may still commit its final flush.
+    pub(crate) fn is_downgrading(self) -> bool {
+        self == Self::Leader(RegionLeaderState::Downgrading)
+    }
+
+    /// Returns whether a region in this state is admitted to flush.
+    pub(crate) fn is_flushable(self) -> bool {
+        self.is_writable() || self.is_downgrading()
     }
 
     /// Returns whether the region is staging or ending staging. A staged edit belongs to the
@@ -636,16 +644,7 @@ impl MitoRegion {
 
     /// Returns whether the region is writable.
     pub(crate) fn is_writable(&self) -> bool {
-        matches!(
-            self.manifest_ctx.state.load(),
-            RegionRoleState::Leader(RegionLeaderState::Writable)
-                | RegionRoleState::Leader(RegionLeaderState::Staging)
-        )
-    }
-
-    /// Returns whether the region is flushable.
-    pub(crate) fn is_flushable(&self) -> bool {
-        self.manifest_ctx.state.load().is_flushable()
+        self.state().is_writable()
     }
 
     /// Returns whether the region should abort index building.
@@ -661,24 +660,16 @@ impl MitoRegion {
             )
     }
 
-    /// Returns whether the region is downgrading.
-    pub(crate) fn is_downgrading(&self) -> bool {
-        matches!(
-            self.manifest_ctx.state.load(),
-            RegionRoleState::Leader(RegionLeaderState::Downgrading)
-        )
-    }
-
     /// Returns whether the region is in staging mode.
     pub(crate) fn is_staging(&self) -> bool {
         self.manifest_ctx.state.load() == RegionRoleState::Leader(RegionLeaderState::Staging)
     }
 
-    /// Returns whether background flush triggers must skip the region: a staging region keeps
-    /// its rows in the WAL until staging ends, and a region that awaits its Leader lease cannot
-    /// commit a flush yet.
-    pub(crate) fn defers_background_flush(&self) -> bool {
-        self.is_staging() || self.manifest_ctx.awaits_leader_lease()
+    /// Test the role once: staging can end outside the worker between separate checks for
+    /// writability and staging. A region awaiting its Leader lease cannot commit a flush yet.
+    pub(crate) fn can_flush_in_background(&self) -> bool {
+        self.state() == RegionRoleState::Leader(RegionLeaderState::Writable)
+            && !self.manifest_ctx.awaits_leader_lease()
     }
 
     /// Returns whether a downgrade's flush has to write the region's memtable. It may skip the
@@ -3096,16 +3087,15 @@ impl ManifestContext {
     /// It reads atomics only.
     pub(crate) fn ensure_leader_lease_or_downgrading(&self, region_id: RegionId) -> Result<()> {
         ensure!(
-            !self.refuses_commits_awaiting_leader_lease(),
+            !self.refuses_commits_awaiting_leader_lease(self.state.load()),
             RegionLeaseNotReceivedSnafu { region_id }
         );
         Ok(())
     }
 
     /// Returns whether [Self::ensure_leader_lease_or_downgrading] fails.
-    pub(crate) fn refuses_commits_awaiting_leader_lease(&self) -> bool {
-        self.awaits_leader_lease()
-            && self.state.load() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
+    pub(crate) fn refuses_commits_awaiting_leader_lease(&self, state: RegionRoleState) -> bool {
+        self.awaits_leader_lease() && !state.is_downgrading()
     }
 
     /// Sets the [`RegionRole`] following [next_state]. Leaving staging or becoming a follower
@@ -3351,21 +3341,21 @@ impl RegionMap {
         Ok(region)
     }
 
-    /// Gets flushable region by region id.
-    ///
-    /// Returns error if the region does not exist or not flushable.
-    pub(crate) fn flushable_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
+    /// Returns the state that admitted the flush request so the caller can distinguish staging
+    /// and downgrading without observing a later role transition.
+    pub(crate) fn flushable_region(
+        &self,
+        region_id: RegionId,
+    ) -> Result<(MitoRegionRef, RegionRoleState)> {
         let region = self
             .get_region(region_id)
             .context(RegionNotFoundSnafu { region_id })?;
+        let state = region.state();
         ensure!(
-            region.is_flushable(),
-            FlushableRegionStateSnafu {
-                region_id,
-                state: region.state(),
-            }
+            state.is_flushable(),
+            FlushableRegionStateSnafu { region_id, state }
         );
-        Ok(region)
+        Ok((region, state))
     }
 
     /// Remove region by id.
