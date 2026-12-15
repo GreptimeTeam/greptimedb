@@ -30,6 +30,7 @@ use common_telemetry::tracing::Instrument as _;
 use common_telemetry::{debug, error, info, warn};
 use common_time::Timestamp;
 use itertools::Itertools;
+use object_store::services::{GCS_SCHEME, MEMORY_SCHEME, OSS_SCHEME, S3_SCHEME};
 use object_store::{Entry, ErrorKind, Lister, ObjectStore};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt as _, ensure};
@@ -953,7 +954,16 @@ impl LocalGcWorker {
         region_dir: &str,
         concurrency: usize,
     ) -> Result<Vec<(Lister, Option<String>)>> {
-        if concurrency <= 1 || !store.info().capability().list_with_start_after() {
+        // A cursor alone does not guarantee ordered pages. In particular, the first
+        // FS listing streams read_dir order and includes the region directory itself.
+        let info = store.info();
+        if concurrency <= 1
+            || !info.capability().list_with_start_after()
+            || !matches!(
+                info.scheme(),
+                S3_SCHEME | GCS_SCHEME | OSS_SCHEME | MEMORY_SCHEME
+            )
+        {
             return Ok(vec![(
                 store.lister(region_dir).await.context(OpenDalSnafu)?,
                 None,
@@ -965,9 +975,10 @@ impl LocalGcWorker {
         let mut lister = store.lister_with(region_dir);
         for end in partitions {
             // OpenDAL's cursor is an operator-relative key, not a file name.
-            let start = format!("{}{end}", region_dir.trim_start_matches('/'));
-            listers.push((lister.await.context(OpenDalSnafu)?, Some(end)));
-            lister = store.lister_with(region_dir).start_after(&start);
+            let boundary = format!("{}{end}", region_dir.trim_start_matches('/'));
+            let current = lister.await.context(OpenDalSnafu)?;
+            lister = store.lister_with(region_dir).start_after(&boundary);
+            listers.push((current, Some(boundary)));
         }
         listers.push((lister.await.context(OpenDalSnafu)?, None));
 
@@ -1111,67 +1122,44 @@ impl LocalGcWorker {
     async fn list_region_files_concurrent(
         listers: Vec<(Lister, Option<String>)>,
     ) -> Result<Vec<Entry>> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
-        let mut handles = vec![];
+        let mut tasks = tokio::task::JoinSet::new();
 
         for (lister, end) in listers {
-            let tx = tx.clone();
-            let handle = tokio::spawn(
-                async move {
-                    let stream = lister.take_while(|e: &std::result::Result<Entry, _>| match e {
-                        Ok(e) => {
-                            if let Some(end) = &end {
-                                // reach end, stop listing
-                                e.name() < end.as_str()
-                            } else {
-                                // no end, take all entries
-                                true
-                            }
-                        }
-                        // Entry went wrong. Keep listing so the error can be propagated below
-                        // instead of returning a partial listing as success.
-                        Err(err) => {
-                            warn!("Failed to list entry: {}", err);
-                            true
-                        }
-                    });
-                    let stream = stream
-                        .filter(|e| {
-                            if let Ok(e) = &e {
-                                // Artifact directories contain narthex objects; skip other directories.
-                                e.metadata().is_file() || location::is_narthex_file_dir(e.path())
-                            } else {
-                                // error entry, take for further logging
-                                true
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .await;
-                    // ordering of files doesn't matter here, so we can send them directly
-                    tx.send(stream).await.expect("Failed to send entries");
-                }
-                .instrument(common_telemetry::tracing::info_span!("gc_list_partition")),
+            tasks.spawn(
+                async move { Self::list_region_partition(lister, end.as_deref()).await }
+                    .instrument(common_telemetry::tracing::info_span!("gc_list_partition")),
             );
-
-            handles.push(handle);
         }
 
-        // Wait for all listers to finish
-        for handle in handles {
-            handle.await.context(JoinSnafu)?;
-        }
-
-        drop(tx); // Close the channel to stop receiving
-
-        // Collect all entries from the channel
-        let mut all_entries = vec![];
-        while let Some(stream) = rx.recv().await {
-            for entry in stream {
-                all_entries.push(entry.context(OpenDalSnafu)?);
-            }
+        let mut all_entries = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            all_entries.extend(result.context(JoinSnafu)??);
         }
 
         Ok(all_entries)
+    }
+
+    async fn list_region_partition(
+        mut lister: impl tokio_stream::Stream<Item = object_store::Result<Entry>> + Unpin,
+        end: Option<&str>,
+    ) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+            // The next partition starts strictly after this key, so this one owns equality.
+            if end.is_some_and(|end| entry.path() > end) {
+                // OpenDAL emits common prefixes before the files on each S3/GCS/OSS
+                // page. A later prefix can precede an in-range file on the same page.
+                // Only a file beyond the end puts the rest of this and later pages past it.
+                if entry.metadata().is_file() {
+                    break;
+                }
+                continue;
+            }
+            if entry.metadata().is_file() || location::is_narthex_file_dir(entry.path()) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1531,6 +1519,7 @@ mod tests {
         let dir = "/data/region/";
         let names = [
             "0.parquet",
+            "4",
             "4.parquet",
             "8.parquet",
             "c.parquet",
@@ -1549,6 +1538,68 @@ mod tests {
         let mut listed: Vec<_> = entries.iter().map(|entry| entry.name()).collect();
         listed.sort_unstable();
         assert_eq!(listed, names);
+    }
+
+    #[tokio::test]
+    async fn test_gc_lists_filesystem_data_directory_once() {
+        use common_test_util::temp_dir::create_temp_dir;
+        use object_store::services::Fs;
+
+        let tmp = create_temp_dir("gc-list-data");
+        let store = ObjectStore::new(Fs::default().root(&tmp.path().to_string_lossy())).unwrap();
+        let dir = "/region/42/data/";
+        let samples = "90000000-0000-0000-0000-000000000000/";
+        for name in ["f.parquet", "0.parquet", "8.parquet", "4.parquet"] {
+            store.write(&format!("{dir}{name}"), "sst").await.unwrap();
+        }
+        store
+            .write(&format!("{dir}{samples}part-0.samples"), "part")
+            .await
+            .unwrap();
+
+        let listers = LocalGcWorker::partition_region_files(&store, dir, 4)
+            .await
+            .unwrap();
+        let entries = LocalGcWorker::list_region_files_concurrent(listers)
+            .await
+            .unwrap();
+        let mut listed: Vec<_> = entries.iter().map(|entry| entry.name()).collect();
+        listed.sort_unstable();
+        assert_eq!(
+            listed,
+            ["0.parquet", "4.parquet", "8.parquet", samples, "f.parquet"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_gc_partition_lists_files_after_out_of_range_directory() {
+        use object_store::services::Memory;
+
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let samples = "10000000-0000-0000-0000-000000000000/";
+        let later_samples = "f0000000-0000-0000-0000-000000000000/";
+        for dir in [samples, later_samples] {
+            store
+                .write(&format!("region/{dir}part-0.samples"), "part")
+                .await
+                .unwrap();
+        }
+        for file in ["2.parquet", "7.parquet", "9.parquet"] {
+            store.write(&format!("region/{file}"), "sst").await.unwrap();
+        }
+        // Model a delimited cloud page: all common prefixes, then its files in key order.
+        let mut page = store.list("region/").await.unwrap();
+        page.sort_unstable_by(|a, b| {
+            (a.metadata().is_file(), a.path()).cmp(&(b.metadata().is_file(), b.path()))
+        });
+        let entries = LocalGcWorker::list_region_partition(
+            tokio_stream::iter(page.into_iter().map(Ok)),
+            Some("region/8"),
+        )
+        .await
+        .unwrap();
+        let listed: Vec<_> = entries.iter().map(|entry| entry.name()).collect();
+        assert_eq!(listed, [samples, "2.parquet", "7.parquet"]);
     }
 
     #[test]
