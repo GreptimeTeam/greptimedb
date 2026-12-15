@@ -1011,32 +1011,24 @@ impl MemtableSstWriter {
                     guard: Some(Arc::new(uncommitted.clone())),
                     ..Default::default()
                 };
-                let (ssts, index) =
-                    if write_request.sst_write_format == crate::sst::FormatType::Narthex {
-                        let sequence = write_request.sequence_override();
-                        crate::sst::narthex::write_samples(
-                            &access_layer,
-                            write_request,
-                            sequence,
-                            context.guard,
-                            None,
-                            true,
-                            false,
-                        )
+                let (ssts, index) = if write_request.sst_write_format
+                    == crate::sst::FormatType::Narthex
+                {
+                    crate::sst::narthex::write_samples(&access_layer, write_request, context, true)
                         .await?
-                    } else {
-                        (
-                            access_layer
-                                .write_sst_with_context(
-                                    write_request,
-                                    &write_opts,
-                                    &mut metrics,
-                                    context,
-                                )
-                                .await?,
-                            None,
-                        )
-                    };
+                } else {
+                    (
+                        access_layer
+                            .write_sst_with_context(
+                                write_request,
+                                &write_opts,
+                                &mut metrics,
+                                context,
+                            )
+                            .await?,
+                        None,
+                    )
+                };
                 if let Some(index) = &index {
                     uncommitted.track_series_index(index);
                 }
