@@ -20003,23 +20003,22 @@ async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
         (DEFAULT_SCHEMA_NAME.to_string(), "a".to_string()),
         (DEFAULT_SCHEMA_NAME.to_string(), "b".to_string()),
     ];
-    for query in ["(a / b) * 100"] {
-        let provider = build_test_table_provider_with_tsid(&tables, 2, 1).await;
-        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
-        let stages = fused_stages(&plan);
-        let root = stages
-            .first()
-            .unwrap_or_else(|| panic!("`{query}` answers natively: {}", plan.display_indent()));
-        let NativeExpr::Binary { left, .. } = &root.tree().root().expr else {
-            panic!(
-                "`{query}` broadcasts a scalar over the match: {}",
-                root.tree()
-            );
-        };
-        assert!(
-            matches!(left.expr, NativeExpr::Binary { .. }),
-            "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
-            plan.display_indent()
+    let query = "(a / b) * 100";
+    let provider = build_test_table_provider_with_tsid(&tables, 2, 1).await;
+    let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+    let stages = fused_stages(&plan);
+    let root = stages
+        .first()
+        .unwrap_or_else(|| panic!("`{query}` answers natively: {}", plan.display_indent()));
+    let NativeExpr::Binary { left, .. } = &root.tree().root().expr else {
+        panic!(
+            "`{query}` broadcasts a scalar over the match: {}",
+            root.tree()
         );
-    }
+    };
+    assert!(
+        matches!(left.expr, NativeExpr::Binary { .. }),
+        "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
+        plan.display_indent()
+    );
 }
