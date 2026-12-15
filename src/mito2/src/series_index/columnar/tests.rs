@@ -2084,21 +2084,55 @@ async fn reversed_time_bounds_fail_the_read() {
     let store = store();
     let meta = metadata();
     let entry = entry();
-    let mut writer = ColumnarSeriesFormat::default()
+    let format = ColumnarSeriesFormat {
+        compression: Compression::None,
+        ..Default::default()
+    };
+    let mut writer = format
         .narthex_writer(meta.clone(), store.clone(), entry.file_id, &region_dir())
         .unwrap();
     let key = new_sparse_primary_key(&["a"], &meta, 1, 1);
-    let ms = Timestamp::new_millisecond;
+    let minute = |m: i64| Timestamp::new_millisecond(m * 60_000);
+    let error = writer
+        .append_key(&key, 1, minute(2), minute(1))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("reversed series time bounds"),
+        "{error}"
+    );
+
+    // Swap the stored bounds in the uncompressed part to get a corrupt index.
+    let (low, high) = (0x0123_4567, 0x0765_4321);
     writer
-        .append_key(&key, 1, ms(120_000), ms(0))
+        .append_key(&key, 1, minute(low), minute(high))
         .await
         .unwrap();
     let handle = handle_of(entry, writer).await;
+    let (path, _) = handle
+        .meta_ref()
+        .narthex_objects(&region_dir())
+        .unwrap()
+        .swap_remove(0);
+    let mut bytes = store.read(&path).await.unwrap().to_vec();
+    let low_bytes = codec::encode_integers(&[low as u64]);
+    let high_bytes = codec::encode_integers(&[high as u64]);
+    let stored = [low_bytes.as_slice(), high_bytes.as_slice()].concat();
+    let at: Vec<_> = bytes
+        .windows(stored.len())
+        .enumerate()
+        .filter(|(_, w)| *w == stored)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1);
+    bytes[at[0]..at[0] + stored.len()].copy_from_slice(&[high_bytes, low_bytes].concat());
+    put_part(&store, &handle, &region_dir(), bytes).await;
+
     let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
         .await
         .unwrap();
     let mut req = request(&[TSID_COLUMN]);
-    req.time_range = TimestampRange::new(ms(30_000), ms(90_000));
+    req.time_range = TimestampRange::new(minute(low), minute(low + 1));
     let error = reader
         .read(req)
         .unwrap()

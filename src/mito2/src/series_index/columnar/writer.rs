@@ -164,6 +164,9 @@ impl ColumnarWriter {
         let max = self
             .time_bounds
             .ceil(max.convert_to_ceil(unit).map_or(i64::MAX, |t| t.value()));
+        if min > max {
+            return Err(invalid("reversed series time bounds"));
+        }
         if let Some(row) = self.block.counts.len().checked_sub(1) {
             match key.cmp(&self.last_key) {
                 std::cmp::Ordering::Equal => {
