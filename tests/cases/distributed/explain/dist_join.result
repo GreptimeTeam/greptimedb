@@ -406,6 +406,152 @@ ORDER BY b.b_id;
 | 101  | 1          | 1              |
 +------+------------+----------------+
 
+-- The group of key 10 below is unbalanced across the two probe regions and spans both of them:
+-- the probe rows `p_id` 2 and 6 are in the region `p_id < 100` and join both build rows of key
+-- 10 (601, 602 and 701, 702), while `p_id` 101 is in the region `100 <= p_id < 200` and joins the
+-- same two build rows (601, 602). The six values sum to 3809, so AVG(p.p_val + b.b_val) is
+-- 3809/6 = 634.8333333333334; averaging the two region averages instead would give 626.5.
+--
+-- Without the session opt-in the join runs on the frontend and the aggregate runs above it.
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = false;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_ProjectionExec: expr=[b_key@0 as b_key, avg(p.p_val + b.b_val)@1 as avg_val] REDACTED
+|_|_|_AggregateExec: mode=SinglePartitioned, gby=[b_key@1 as b_key], aggr=[avg(p.p_val + b.b_val)] REDACTED
+|_|_|_REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-------+-------------------+
+| b_key | avg_val           |
++-------+-------------------+
+| 10    | 634.8333333333334 |
++-------+-------------------+
+
+-- With the opt-in the join is broadcast and the partial state aggregate runs in the regions
+-- above the join, while the merge aggregate runs on the frontend over the state of both probe
+-- regions: AVG is a steppable aggregate, so its lower state is absorbed into the remote join
+-- template of the `MaterializeBroadcastJoin` stage.
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = true;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_ProjectionExec: expr=[b_key@0 as b_key, avg(p.p_val + b.b_val)@1 as avg_val] REDACTED
+|_|_|_AggregateExec: mode=FinalPartitioned, gby=[b_key@0 as b_key], aggr=[__avg_merge(__avg_state(p.p_val + b.b_val)) as avg(p.p_val + b.b_val)] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[b_key@0 as b_key], aggr=[__avg_merge(__avg_state(p.p_val + b.b_val)) as avg(p.p_val + b.b_val)] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_AggregateExec: mode=FinalPartitioned, gby=[b_key@0 as b_key], aggr=[__avg_state(dist_join_probe.p_val + b_val) as __avg_state(p.p_val + b.b_val)], ordering_mode=Sorted REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[b_key@1 as b_key], aggr=[__avg_state(dist_join_probe.p_val + b_val) as __avg_state(p.p_val + b.b_val)], ordering_mode=Sorted REDACTED
+|_|_|_REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
+|_|_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_AggregateExec: mode=FinalPartitioned, gby=[b_key@0 as b_key], aggr=[__avg_state(dist_join_probe.p_val + b_val) as __avg_state(p.p_val + b.b_val)], ordering_mode=Sorted REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[b_key@1 as b_key], aggr=[__avg_state(dist_join_probe.p_val + b_val) as __avg_state(p.p_val + b.b_val)], ordering_mode=Sorted REDACTED
+|_|_|_REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
+|_|_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- The rewritten plan returns the same average as the plain one.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-------+-------------------+
+| b_key | avg_val           |
++-------+-------------------+
+| 10    | 634.8333333333334 |
++-------+-------------------+
+
 DROP TABLE dist_join_probe;
 
 Affected Rows: 0
