@@ -14,11 +14,12 @@
 
 //! prom supply the prometheus HTTP API Server compliance
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use auth::PermissionTableTargets;
+use auth::{PermissionTableTarget, PermissionTableTargets};
 use catalog::CatalogManagerRef;
 use common_query::Output;
 use promql_parser::label::{MatchOp, Matcher};
@@ -34,6 +35,27 @@ pub const PROMETHEUS_API_VERSION: &str = "v1";
 const PROMQL_SCHEMA_MATCHERS: [&str; 2] = ["__database__", "__schema__"];
 
 pub type PrometheusHandlerRef = Arc<dyn PrometheusHandler + Send + Sync>;
+
+/// The table a label-values query targets.
+///
+/// [`Self::Exact`] names a table the caller selected explicitly and keeps its
+/// full schema. [`Self::Discovered`] names a logical metric table found by a
+/// non-exact selector, whose projection and matchers are restricted to row key
+/// tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelValueMetric {
+    Exact(String),
+    Discovered(String),
+}
+
+impl LabelValueMetric {
+    /// Returns the target table name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Exact(name) | Self::Discovered(name) => name,
+        }
+    }
+}
 
 /// A Prometheus query paired with its parsed statement.
 #[derive(Debug, Clone)]
@@ -226,15 +248,41 @@ pub trait PrometheusHandler {
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
 
+    /// Queries the distinct values of `label_name` for `metric` matching `matchers`.
+    ///
+    /// `start` and `end` bound the time index inclusively; an absent bound leaves
+    /// that side unbounded.
     async fn query_label_values(
         &self,
-        metric: String,
+        metric: LabelValueMetric,
         label_name: String,
         matchers: Vec<Matcher>,
-        start: SystemTime,
-        end: SystemTime,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
+
+    /// Queries the distinct non-empty tag tuples of one authorized logical metric
+    /// table.
+    ///
+    /// Each row holds only tags the series carries on this table; the caller adds
+    /// `__name__`. `matchers` must hold only ordinary label matchers: `__name__`
+    /// names the target table and the database and field matchers name no column,
+    /// so the caller resolves all three before calling. `start` and `end` bound
+    /// the time index inclusively; an absent bound leaves that side unbounded.
+    async fn query_series_labels(
+        &self,
+        _target: PermissionTableTarget,
+        _matchers: Vec<Matcher>,
+        _start: Option<SystemTime>,
+        _end: Option<SystemTime>,
+        _ctx: &QueryContextRef,
+    ) -> Result<Vec<BTreeMap<String, String>>> {
+        crate::error::NotSupportedSnafu {
+            feat: "query_series_labels",
+        }
+        .fail()
+    }
 
     fn catalog_manager(&self) -> CatalogManagerRef;
 }
