@@ -49,8 +49,8 @@ use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::EvalGrid;
 use futures::future::BoxFuture;
 use promql::extension_plan::{
-    FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
-    RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
+    FieldKind, FrameRedeclare, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
+    InputLocality, RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
     matching_operands_drop_key,
 };
 use promql::native::plan::{
@@ -1342,6 +1342,34 @@ impl PromPlanner {
                         )?);
                         continue;
                     }
+                    // One `=` `__field__` matcher names the single column the selector reads: a
+                    // candidate whose metadata lacks it selects nothing there, as a table a label
+                    // matcher cannot satisfy selects nothing, so it is not a source of this
+                    // selector. Any other field selection is a condition over the table's own
+                    // columns, which only that table decides, so every candidate is kept and each
+                    // states its own outcome. Resolved over the candidates the scope left and
+                    // before any of them is planned, so a table outside the scope is neither read
+                    // nor named.
+                    if let Some([field]) = self.ctx.field_column_matcher.as_deref()
+                        && field.op == MatchOp::Equal
+                    {
+                        let mut carrying = Vec::with_capacity(metrics.len());
+                        for table in &metrics {
+                            if table
+                                .table_info()
+                                .meta
+                                .field_column_names()
+                                .any(|column| column == &field.value)
+                            {
+                                carrying.push(table.clone());
+                            }
+                        }
+                        // A statement no candidate can answer keeps the refusal one table alone
+                        // states, which the candidates below report with their own field columns.
+                        if !carrying.is_empty() {
+                            metrics = carrying;
+                        }
+                    }
                     let mut sources = Vec::with_capacity(metrics.len());
                     let mut selector_metadata: Option<DiscoveredSelectorMetadata> = None;
                     let mut discovered_partitioned = false;
@@ -1390,7 +1418,7 @@ impl PromPlanner {
                             .iter()
                             .map(|field| field.name.to_string())
                             .collect();
-                        sources.push(LogicalPlan::Extension(Extension {
+                        let source = LogicalPlan::Extension(Extension {
                             node: Arc::new(
                                 RawSeriesSource::try_new(
                                     metric.clone(),
@@ -1400,7 +1428,8 @@ impl PromPlanner {
                                 )
                                 .context(DataFusionPlanningSnafu)?,
                             ),
-                        }));
+                        });
+                        let mut redeclared = None;
                         if let Some((first_schema, _, union_tags, _)) = &mut selector_metadata {
                             let first_fields = first_schema
                                 .fields
@@ -1413,13 +1442,22 @@ impl PromPlanner {
                                 .map(|field| field.name.as_ref())
                                 .collect::<Vec<_>>();
                             if first_fields != metric_fields {
-                                return Err(DataFusionError::Plan(format!(
-                                    "discovered metric {} has an unsupported field layout; expected {:?}, found {:?}",
-                                    table.table_info().name,
-                                    first_fields,
-                                    metric_fields,
-                                )))
-                                .context(DataFusionPlanningSnafu);
+                                // A discovered metric answers one sample per timestamp, so a
+                                // selector reads one value field per metric, and two metrics may
+                                // name it for themselves. The union states one layout, so this
+                                // one is re-declared under the first metric's name: the source
+                                // keeps reading its own column, and only the frame's declaration
+                                // changes.
+                                if first_fields.len() != 1 || metric_fields.len() != 1 {
+                                    return Err(DataFusionError::Plan(format!(
+                                        "discovered metric {} has an unsupported field layout; expected {:?}, found {:?}",
+                                        table.table_info().name,
+                                        first_fields,
+                                        metric_fields,
+                                    )))
+                                    .context(DataFusionPlanningSnafu);
+                                }
+                                redeclared = Some(vec![first_fields[0].to_string()]);
                             }
                             union_tags.extend(tags);
                             union_tags.sort();
@@ -1427,6 +1465,16 @@ impl PromPlanner {
                         } else {
                             selector_metadata = Some((schema, time, tags, metric));
                         }
+                        let source = match redeclared {
+                            Some(fields) => LogicalPlan::Extension(Extension {
+                                node: Arc::new(
+                                    FrameRedeclare::try_new(source, fields)
+                                        .context(DataFusionPlanningSnafu)?,
+                                ),
+                            }),
+                            None => source,
+                        };
+                        sources.push(source);
                     }
                     let Some((schema, time, mut tags, single_metric)) = selector_metadata else {
                         return Ok(declined("discovered_selectors_disagree_on_their_layout"));
@@ -1693,22 +1741,24 @@ impl PromPlanner {
                 // bounded on its own column.
                 let mut union_unit = None;
                 for child in &mut union.inputs {
-                    let LogicalPlan::Extension(extension) = child.as_ref() else {
+                    // A child that re-declares its value field reads through the same source
+                    // below the re-declaration.
+                    let Some((redeclare, extension)) = discovered_child_source(child.as_ref())
+                    else {
                         return Err(DataFusionError::Internal(format!(
                             "Union child at {index} is not a RawSeriesSource for time-bound pushdown"
                         )))
                         .context(DataFusionPlanningSnafu);
                     };
-                    let source = extension
-                        .node
-                        .as_any()
-                        .downcast_ref::<RawSeriesSource>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(format!(
-                                "Union child at {index} is not a RawSeriesSource for time-bound pushdown"
-                            ))
-                        })
-                        .context(DataFusionPlanningSnafu)?;
+                    let redeclare = redeclare.map(|wrapper| Arc::clone(&wrapper.node));
+                    let source_extension = Arc::clone(&extension.node);
+                    let Some(source) = source_extension.as_any().downcast_ref::<RawSeriesSource>()
+                    else {
+                        return Err(DataFusionError::Internal(format!(
+                            "Union child at {index} is not a RawSeriesSource for time-bound pushdown"
+                        )))
+                        .context(DataFusionPlanningSnafu);
+                    };
                     let mut inputs = source.inputs().into_iter().cloned().collect::<Vec<_>>();
                     let Some(LogicalPlan::TableScan(table_scan)) = inputs.first_mut() else {
                         return Err(DataFusionError::Internal(format!(
@@ -1742,11 +1792,17 @@ impl PromPlanner {
                     }
                     let source_filter = scan_time_filter(start, end, inclusive, &source_time, unit);
                     table_scan.filters.push(source_filter);
-                    let replacement = extension
-                        .node
+                    let replacement = source_extension
                         .with_exprs_and_inputs(vec![], inputs)
                         .context(DataFusionPlanningSnafu)?;
-                    *child = Arc::new(LogicalPlan::Extension(Extension { node: replacement }));
+                    let mut rebuilt = LogicalPlan::Extension(Extension { node: replacement });
+                    if let Some(redeclare) = redeclare {
+                        let node = redeclare
+                            .with_exprs_and_inputs(vec![], vec![rebuilt])
+                            .context(DataFusionPlanningSnafu)?;
+                        rebuilt = LogicalPlan::Extension(Extension { node });
+                    }
+                    *child = Arc::new(rebuilt);
                 }
                 input_time_units
                     .push(union_unit.map_or(RawTimeUnit::Millisecond, RawTimeUnit::from));
@@ -2522,7 +2578,33 @@ fn is_sourced_plan(plan: &LogicalPlan) -> bool {
             LogicalPlan::Extension(extension)
                 if extension.node.as_any().is::<RawSeriesSource>()
                     || extension.node.as_any().is::<RowSeriesSource>()
+                    || extension.node.as_any().is::<FrameRedeclare>()
         )
+}
+
+/// The raw source a discovered union child reads, and the re-declaration above it.
+fn discovered_child_source(plan: &LogicalPlan) -> Option<(Option<&Extension>, &Extension)> {
+    let LogicalPlan::Extension(extension) = plan else {
+        return None;
+    };
+    if extension.node.as_any().is::<RawSeriesSource>() {
+        return Some((None, extension));
+    }
+    if !extension.node.as_any().is::<FrameRedeclare>() {
+        return None;
+    }
+    let inputs = plan.inputs();
+    let [input] = inputs.as_slice() else {
+        return None;
+    };
+    let LogicalPlan::Extension(source) = *input else {
+        return None;
+    };
+    source
+        .node
+        .as_any()
+        .is::<RawSeriesSource>()
+        .then_some((Some(extension), source))
 }
 
 /// Reads every tag as its text with `NULL` as `''`, since Prometheus treats an empty label as
