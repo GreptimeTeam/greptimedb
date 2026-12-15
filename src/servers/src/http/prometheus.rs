@@ -3282,8 +3282,8 @@ mod tests {
             EmptyTable::from_table_info(&table_info),
         ));
 
-        // The URL wins over the form, both win over the hint, and an absent
-        // parameter leaves the hint alone.
+        // The URL wins over the form and over the hint; an absent parameter
+        // leaves the hint alone.
         for (url, form, hint, expected) in [
             (Some(true), None, None, "true"),
             (None, Some(true), None, "true"),
