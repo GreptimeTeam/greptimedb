@@ -688,9 +688,10 @@ impl PayloadWindow {
 
     /// Returns one chunk's stored bytes, reading the window that covers it on a miss.
     ///
-    /// A chunk never spans two fetches: bytes of this chunk that the resident window
-    /// already holds are reused, and only the missing tail is fetched, so no payload byte
-    /// is transferred twice.
+    /// No payload byte is transferred twice, but a chunk can take two fetches to assemble:
+    /// the bytes the resident window already holds are reused and only the missing tail is
+    /// read. Reusing a prefix costs one copy of the chunk, and the prefix, the tail and the
+    /// copy are resident together while it runs.
     async fn chunk(
         &mut self,
         column: &Column,
@@ -712,7 +713,8 @@ impl PayloadWindow {
             range.start
         };
         let prefix = (from > range.start).then(|| self.slice(&(range.start..from)));
-        // A chunk larger than the window is fetched in one go; it is never split.
+        // One fetch covers the missing tail and the window after it, which is large enough
+        // that a chunk larger than the window is covered whole.
         let length = (range.end - from).max(MERGE_READ_WINDOW);
         let window = from..(from + length).min(self.end);
         let timer = metrics.timer("columnar_series_fetch_wall");
@@ -744,6 +746,8 @@ impl PayloadWindow {
             None if reusable => Ok(self.slice(&range)),
             None => Ok(fetched),
             Some(prefix) => {
+                // The copy spans the whole chunk, not just the prefix, and both sources stay
+                // live until it finishes.
                 let mut joined = bytes::BytesMut::with_capacity((range.end - range.start) as usize);
                 joined.extend_from_slice(&prefix);
                 joined.extend_from_slice(&fetched[..(range.end - from) as usize]);
