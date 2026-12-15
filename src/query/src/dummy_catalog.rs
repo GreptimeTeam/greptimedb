@@ -17,7 +17,9 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
@@ -29,17 +31,20 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_recordbatch::{DfRecordBatch, OrderOption};
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
 use datafusion::datasource::TableProvider;
-use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::{RecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion_common::DataFusionError;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datatypes::arrow::array::{Array, UInt32Array};
 use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
 use datatypes::data_type::DataType;
 use datatypes::types::json_type::JsonNativeType;
+use futures::Stream;
 use futures::stream::BoxStream;
 use session::context::{QueryContext, QueryContextRef};
 use session::hints::{PROMETHEUS_METADATA_DISTINCT, PROMETHEUS_METADATA_DISTINCT_VALUE};
@@ -48,7 +53,9 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, is_metric_engine,
 };
-use store_api::region_engine::{RegionEngineRef, RegionScanner};
+use store_api::region_engine::{
+    LiveSeriesTagBatches, LiveSeriesTagReservation, RegionEngineRef, RegionScanner,
+};
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use store_api::storage::{
     MetadataAggrHint, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
@@ -61,6 +68,60 @@ use table::table::scan::RegionScanExec;
 use crate::error::{GetRegionMetadataSnafu, Result};
 use crate::optimizer::slice_agg_cache::{slice_agg_cache_enabled, slicing_range};
 use crate::options::{FlowIncrementalMode, FlowQueryExtensions, scan_read_policy};
+
+/// Per-scan cap for the metadata-only tag fast path, which must stay bounded
+/// even when the query memory pool is unbounded.
+const PROMETHEUS_METADATA_DISTINCT_MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+struct MaterializedTags {
+    batches: Vec<DfRecordBatch>,
+    _reservation: LiveSeriesTagReservation,
+}
+
+#[derive(Debug)]
+struct MaterializedTagsPartition {
+    schema: SchemaRef,
+    materialized: Arc<MaterializedTags>,
+}
+
+impl PartitionStream for MaterializedTagsPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        Box::pin(MaterializedTagsStream {
+            schema: self.schema.clone(),
+            batches: self.materialized.batches.clone().into_iter(),
+            _materialized: self.materialized.clone(),
+        })
+    }
+}
+
+struct MaterializedTagsStream {
+    schema: SchemaRef,
+    batches: std::vec::IntoIter<DfRecordBatch>,
+    _materialized: Arc<MaterializedTags>,
+}
+
+impl Stream for MaterializedTagsStream {
+    type Item = datafusion::error::Result<DfRecordBatch>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        Poll::Ready(this.batches.next().map(Ok))
+    }
+}
+
+impl RecordBatchStream for MaterializedTagsStream {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
 
 /// Resolve to the given region (specified by [RegionId]) unconditionally.
 #[derive(Clone, Debug)]
@@ -193,6 +254,8 @@ impl DummyTableProvider {
         projection: Option<&Vec<usize>>,
         request: &ScanRequest,
         sliced: bool,
+        memory_pool: &Arc<dyn MemoryPool>,
+        max_bytes: usize,
     ) -> datafusion::error::Result<Option<Arc<dyn ExecutionPlan>>> {
         if !request.prometheus_metadata_distinct
             || !self.has_prometheus_metadata_distinct_marker()
@@ -243,23 +306,31 @@ impl DummyTableProvider {
         }
         let table_id = self.region_id.table_id();
         let batches = match scanner
-            .read_live_series_tags(&tag_ids, table_id)
+            .read_live_series_tags(&tag_ids, table_id, memory_pool, max_bytes)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?
         {
             Some(batches) => batches,
             None => return Ok(None),
         };
-        let Some(batches) =
+        let Some((batches, reservation)) =
             self.convert_prometheus_metadata_distinct_batches(&expected_schema, batches, table_id)
         else {
             return Ok(None);
         };
-        let partitions = vec![batches];
-        let Ok(exec) = MemorySourceConfig::try_new_exec(&partitions, expected_schema, None) else {
+        let partition: Arc<dyn PartitionStream> = Arc::new(MaterializedTagsPartition {
+            schema: expected_schema.clone(),
+            materialized: Arc::new(MaterializedTags {
+                batches,
+                _reservation: reservation,
+            }),
+        });
+        let Ok(exec) =
+            StreamingTableExec::try_new(expected_schema, vec![partition], None, None, false, None)
+        else {
             return Ok(None);
         };
-        let exec: Arc<dyn ExecutionPlan> = exec;
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(exec);
         Ok(Some(exec))
     }
 
@@ -289,39 +360,62 @@ impl DummyTableProvider {
     fn convert_prometheus_metadata_distinct_batches(
         &self,
         expected_schema: &SchemaRef,
-        batches: Vec<DfRecordBatch>,
+        source: LiveSeriesTagBatches,
         table_id: u32,
-    ) -> Option<Vec<DfRecordBatch>> {
-        let expected_columns = expected_schema.fields().len();
+    ) -> Option<(Vec<DfRecordBatch>, LiveSeriesTagReservation)> {
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = source;
         let mut output = Vec::with_capacity(batches.len());
-        for batch in batches {
-            let schema = batch.schema();
-            if schema.fields().len() != expected_columns + 1 {
+        for raw in batches {
+            let batch = self.convert_prometheus_metadata_distinct_batch(
+                expected_schema,
+                &raw.batch,
+                table_id,
+            )?;
+            let bytes = batch.get_array_memory_size();
+            if !reservation.try_charge(bytes) {
                 return None;
             }
-            let table_ids = batch.column(0).as_any().downcast_ref::<UInt32Array>()?;
-            if table_ids.null_count() != 0
-                || table_ids.values().iter().any(|&value| value != table_id)
-            {
-                return None;
-            }
-            let mut columns = Vec::with_capacity(expected_columns);
-            for (column_index, field) in expected_schema.fields().iter().enumerate() {
-                let batch_index = column_index + 1;
-                if schema.field(batch_index).name() != field.name() {
-                    return None;
-                }
-                let array = batch.column(batch_index);
-                let array = if array.data_type() == field.data_type() {
-                    array.clone()
-                } else {
-                    datatypes::arrow::compute::cast(array.as_ref(), field.data_type()).ok()?
-                };
-                columns.push(array);
-            }
-            output.push(DfRecordBatch::try_new(expected_schema.clone(), columns).ok()?);
+            output.push(batch);
+            reservation.release(raw.charged_bytes);
+            drop(raw.batch);
         }
-        Some(output)
+        Some((output, reservation))
+    }
+
+    fn convert_prometheus_metadata_distinct_batch(
+        &self,
+        expected_schema: &SchemaRef,
+        batch: &DfRecordBatch,
+        table_id: u32,
+    ) -> Option<DfRecordBatch> {
+        let expected_columns = expected_schema.fields().len();
+        let schema = batch.schema();
+        if schema.fields().len() != expected_columns + 1 {
+            return None;
+        }
+        let table_ids = batch.column(0).as_any().downcast_ref::<UInt32Array>()?;
+        if table_ids.null_count() != 0 || table_ids.values().iter().any(|&value| value != table_id)
+        {
+            return None;
+        }
+        let mut columns = Vec::with_capacity(expected_columns);
+        for (column_index, field) in expected_schema.fields().iter().enumerate() {
+            let batch_index = column_index + 1;
+            if schema.field(batch_index).name() != field.name() {
+                return None;
+            }
+            let array = batch.column(batch_index);
+            let array = if array.data_type() == field.data_type() {
+                array.clone()
+            } else {
+                datatypes::arrow::compute::cast(array.as_ref(), field.data_type()).ok()?
+            };
+            columns.push(array);
+        }
+        DfRecordBatch::try_new(expected_schema.clone(), columns).ok()
     }
 }
 
@@ -373,12 +467,15 @@ impl TableProvider for DummyTableProvider {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
         }
 
+        let memory_pool = state.runtime_env().memory_pool.clone();
         if let Some(exec) = self
             .prometheus_metadata_distinct_scan(
                 scanner.as_mut(),
                 projection,
                 &request,
                 sliced_projection.is_some(),
+                &memory_pool,
+                PROMETHEUS_METADATA_DISTINCT_MAX_BYTES,
             )
             .await?
         {
@@ -943,10 +1040,18 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
-    use common_error::ext::ErrorExt;
+    use common_error::ext::{BoxedError, ErrorExt};
     use common_error::status_code::StatusCode;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use futures::TryStreamExt;
+    use futures::future::BoxFuture;
     use session::context::QueryContextBuilder;
-    use store_api::storage::ScanReadPolicy;
+    use store_api::region_engine::{
+        LiveSeriesTagBatch, PrepareRequest, QueryScanContext, ScannerProperties,
+    };
+    use store_api::storage::{ColumnId, ScanReadPolicy, TableId};
 
     use super::*;
     use crate::error::Error;
@@ -1132,17 +1237,273 @@ mod tests {
             ],
         )
         .unwrap();
-
-        let converted = provider
-            .convert_prometheus_metadata_distinct_batches(&expected, vec![batch.clone()], table_id)
+        let raw_bytes = batch.get_array_memory_size();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let reservation = LiveSeriesTagReservation::new(&pool, 1024 * 1024);
+        assert!(reservation.try_charge(raw_bytes));
+        let (converted, reservation) = provider
+            .convert_prometheus_metadata_distinct_batches(
+                &expected,
+                LiveSeriesTagBatches {
+                    batches: vec![LiveSeriesTagBatch {
+                        batch: batch.clone(),
+                        charged_bytes: raw_bytes,
+                    }],
+                    reservation,
+                },
+                table_id,
+            )
             .expect("matching table id and schema convert");
+        let converted_bytes = converted[0].get_array_memory_size();
         assert_eq!(converted[0].schema(), expected);
         assert_eq!(converted[0].num_rows(), 1);
+        assert_eq!(converted_bytes, reservation.size());
+        assert_eq!(converted_bytes, pool.reserved());
+        drop(converted);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let reservation = LiveSeriesTagReservation::new(&pool, 1024 * 1024);
+        assert!(reservation.try_charge(raw_bytes));
         assert!(
             provider
-                .convert_prometheus_metadata_distinct_batches(&expected, vec![batch], table_id + 1)
+                .convert_prometheus_metadata_distinct_batches(
+                    &expected,
+                    LiveSeriesTagBatches {
+                        batches: vec![LiveSeriesTagBatch {
+                            batch,
+                            charged_bytes: raw_bytes,
+                        }],
+                        reservation,
+                    },
+                    table_id + 1,
+                )
                 .is_none()
         );
+        assert_eq!(0, pool.reserved());
+    }
+
+    #[derive(Debug)]
+    struct LiveTagScanner {
+        schema: SchemaRef,
+        metadata: RegionMetadataRef,
+        properties: ScannerProperties,
+        batches: Vec<DfRecordBatch>,
+    }
+
+    impl DisplayAs for LiveTagScanner {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "LiveTagScanner")
+        }
+    }
+
+    impl RegionScanner for LiveTagScanner {
+        fn name(&self) -> &str {
+            "LiveTagScanner"
+        }
+
+        fn properties(&self) -> &ScannerProperties {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn metadata(&self) -> RegionMetadataRef {
+            self.metadata.clone()
+        }
+
+        fn prepare(&mut self, _request: PrepareRequest) -> std::result::Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn scan_partition(
+            &self,
+            _ctx: &QueryScanContext,
+            _metrics_set: &ExecutionPlanMetricsSet,
+            _partition: usize,
+        ) -> std::result::Result<common_recordbatch::SendableRecordBatchStream, BoxedError>
+        {
+            unimplemented!()
+        }
+
+        fn has_predicate_without_region(&self) -> bool {
+            false
+        }
+
+        fn add_dyn_filter_to_predicate(
+            &mut self,
+            filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Vec<bool> {
+            vec![false; filter_exprs.len()]
+        }
+
+        fn set_logical_region(&mut self, _logical_region: bool) {}
+
+        fn set_query_load_region_id(&mut self, _region_id: RegionId) {}
+
+        fn read_live_series_tags(
+            &self,
+            _tag_ids: &[ColumnId],
+            _table_id: TableId,
+            memory_pool: &Arc<dyn MemoryPool>,
+            max_bytes: usize,
+        ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>>
+        {
+            let batches = self.batches.clone();
+            let reservation = LiveSeriesTagReservation::new(memory_pool, max_bytes);
+            Box::pin(async move {
+                let mut materialized = Vec::with_capacity(batches.len());
+                for batch in batches {
+                    let charged_bytes = batch.get_array_memory_size();
+                    if !reservation.try_charge(charged_bytes) {
+                        return Ok(None);
+                    }
+                    materialized.push(LiveSeriesTagBatch {
+                        batch,
+                        charged_bytes,
+                    });
+                }
+                Ok(Some(LiveSeriesTagBatches {
+                    batches: materialized,
+                    reservation,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prometheus_metadata_distinct_scan_bounds_and_releases_materialization() {
+        use datatypes::arrow::array::{ArrayRef, StringArray};
+        use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
+
+        let metadata =
+            crate::optimizer::test_util::mock_table_provider(test_region_id()).region_metadata();
+        let engine = Arc::new(
+            crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone())
+                .with_engine_name("metric"),
+        );
+        let query_ctx = QueryContextBuilder::default()
+            .extensions(HashMap::from([(
+                PROMETHEUS_METADATA_DISTINCT.to_string(),
+                PROMETHEUS_METADATA_DISTINCT_VALUE.to_string(),
+            )]))
+            .build();
+        let provider = DummyTableProvider::new(metadata.region_id, engine, metadata.clone())
+            .with_query_context(query_ctx);
+        let expected = provider
+            .prometheus_metadata_distinct_schema(&[0])
+            .expect("tag projection is metadata distinct eligible");
+        let table_id = provider.region_id.table_id();
+        let raw_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ArrowDataType::UInt32,
+                false,
+            ),
+            Field::new("k0", ArrowDataType::Utf8, true),
+        ]));
+        let raw_batch = DfRecordBatch::try_new(
+            raw_schema,
+            vec![
+                Arc::new(UInt32Array::from(vec![table_id])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let expected_bytes = provider
+            .convert_prometheus_metadata_distinct_batch(&expected, &raw_batch, table_id)
+            .expect("raw batch converts")
+            .get_array_memory_size();
+        let request = ScanRequest {
+            prometheus_metadata_distinct: true,
+            ..Default::default()
+        };
+        let projection = vec![0];
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut scanner = LiveTagScanner {
+            schema: expected.clone(),
+            metadata: metadata.clone(),
+            properties: ScannerProperties::new(vec![], false, 0),
+            batches: vec![raw_batch.clone()],
+        };
+        let plan = provider
+            .prometheus_metadata_distinct_scan(
+                &mut scanner,
+                Some(&projection),
+                &request,
+                false,
+                &pool,
+                PROMETHEUS_METADATA_DISTINCT_MAX_BYTES,
+            )
+            .await
+            .unwrap()
+            .expect("bounded materialization succeeds");
+        assert_eq!(expected_bytes, pool.reserved());
+        let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        assert_eq!(expected_bytes, pool.reserved());
+        drop(plan);
+        assert_eq!(
+            expected_bytes,
+            pool.reserved(),
+            "opened stream keeps the materialization charged"
+        );
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(1, batches.len());
+        assert_eq!(1, batches[0].num_rows());
+        assert_eq!(0, pool.reserved());
+
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        let mut scanner = LiveTagScanner {
+            schema: expected.clone(),
+            metadata: metadata.clone(),
+            properties: ScannerProperties::new(vec![], false, 0),
+            batches: vec![raw_batch.clone()],
+        };
+        assert!(
+            provider
+                .prometheus_metadata_distinct_scan(
+                    &mut scanner,
+                    Some(&projection),
+                    &request,
+                    false,
+                    &tiny_pool,
+                    PROMETHEUS_METADATA_DISTINCT_MAX_BYTES,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "a bounded pool refuses the raw materialization"
+        );
+        assert_eq!(0, tiny_pool.reserved());
+
+        let cap_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut scanner = LiveTagScanner {
+            schema: expected,
+            metadata,
+            properties: ScannerProperties::new(vec![], false, 0),
+            batches: vec![raw_batch.clone()],
+        };
+        let raw_bytes = raw_batch.get_array_memory_size();
+        assert!(expected_bytes > 0);
+        assert!(
+            provider
+                .prometheus_metadata_distinct_scan(
+                    &mut scanner,
+                    Some(&projection),
+                    &request,
+                    false,
+                    &cap_pool,
+                    raw_bytes,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "converted output refused while raw is live falls back"
+        );
+        assert_eq!(0, cap_pool.reserved());
     }
 
     #[test]

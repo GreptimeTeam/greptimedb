@@ -32,6 +32,7 @@ use common_recordbatch::util::ChainedRecordBatchStream;
 use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::tracing::{self, Instrument};
 use common_telemetry::{debug, warn};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datafusion_common::tree_node::TreeNode;
@@ -50,8 +51,8 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
-    ScannerProperties, SendableRawSeriesStream,
+    LiveSeriesTagBatches, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource,
+    RegionScanner, ScannerProperties, SendableRawSeriesStream,
 };
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use store_api::storage::{ColumnId, TableId};
@@ -882,9 +883,12 @@ impl RegionScanner for SeriesScan {
         &self,
         tag_ids: &[ColumnId],
         table_id: TableId,
-    ) -> BoxFuture<'static, std::result::Result<Option<Vec<RecordBatch>>, BoxedError>> {
+        memory_pool: &Arc<dyn MemoryPool>,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>> {
         let tag_ids = tag_ids.to_vec();
         let stream_ctx = self.stream_ctx.clone();
+        let memory_pool = memory_pool.clone();
         let ranges = self
             .properties
             .partitions
@@ -901,7 +905,15 @@ impl RegionScanner for SeriesScan {
             if !prepared::has_exact_table_id_filter(&stream_ctx, table_id) {
                 return Ok(None);
             }
-            match prepared::read_live_series_tags(&stream_ctx, &ranges, &tag_ids).await {
+            match prepared::read_live_series_tags(
+                &stream_ctx,
+                &ranges,
+                &tag_ids,
+                &memory_pool,
+                max_bytes,
+            )
+            .await
+            {
                 Ok(batches) => Ok(batches),
                 Err(error) => Err(BoxedError::new(error)),
             }
