@@ -14842,6 +14842,45 @@ async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
     );
 }
 
+/// A subquery root that names one evaluation point runs its body's kernel there, so a `topk`
+/// parameter that overflows int64 is refused at execution where a root naming no point answers
+/// the layout without rows.
+#[tokio::test]
+async fn empty_subquery_grid_root_runs_the_body_kernel_at_a_named_point() {
+    // `(query, at seconds, rows)`: `None` expects execution to refuse `1e30` as a `k`.
+    for (query, at, rows) in [
+        // `(300s, 360s]` holds no multiple of the 5m step; `(540s, 600s]` holds 600s.
+        ("topk(1e30, vector(1))[1m:5m]", 360, Some(0usize)),
+        ("topk(1e30, some_metric)[1m:5m]", 360, Some(0usize)),
+        ("topk(1e30, vector(1))[1m:5m]", 600, None),
+    ] {
+        let plan = plan_native_at_instant(query, at)
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` at {at}s was refused: {error}"));
+        let state = build_query_engine_state();
+        let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
+        let answer =
+            datafusion::physical_plan::collect(physical, state.session_state().task_ctx()).await;
+        match (answer, rows) {
+            (Ok(batches), Some(expected)) => {
+                let answered: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+                assert_eq!(expected, answered, "`{query}` at {at}s answered rows");
+            }
+            (Ok(batches), None) => panic!(
+                "`{query}` at {at}s answered {} rows instead of refusing `1e30`: {batches:?}",
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+            ),
+            (Err(error), Some(expected)) => {
+                panic!("`{query}` at {at}s failed instead of answering {expected} rows: {error}")
+            }
+            (Err(error), None) => assert!(
+                error.to_string().contains("overflows int64"),
+                "`{query}` at {at}s refused `1e30` with another error: {error}"
+            ),
+        }
+    }
+}
+
 /// A range function over a subquery that names no evaluation point answers nothing through its own
 /// kernel: the window is planned over the body's empty grid at the subquery's own step, which no
 /// window of the fold reads.
