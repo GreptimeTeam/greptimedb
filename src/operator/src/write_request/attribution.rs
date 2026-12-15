@@ -19,15 +19,16 @@ use partition::partition::RegionMask;
 use session::write_progress::WriteProgress;
 use snafu::ensure;
 
-/// Row ownership in payload order. Kept in process memory, never encoded in an RPC.
+/// Row ownership in payload order, optionally associated with [`WriteProgress`].
+/// Kept in process memory and never encoded in an RPC.
 #[derive(Clone, Debug, Default)]
 pub struct WriteAttribution {
     spans: Vec<(usize, Option<Arc<WriteProgress>>)>,
 }
 
 impl WriteAttribution {
-    /// Creates an attribution with one ownership span for `rows` rows and optional
-    /// [`WriteProgress`].
+    /// Creates an attribution with one ownership span for `rows` rows and an
+    /// optional [`WriteProgress`].
     pub fn new(rows: usize, progress: Option<Arc<WriteProgress>>) -> Self {
         Self {
             spans: vec![(rows, progress)],
@@ -51,6 +52,11 @@ impl WriteAttribution {
     }
 
     /// Selects ownership using the exact mask applied to the Arrow payload.
+    ///
+    /// Returns an error if the row count does not match the mask length. When the
+    /// length matches, untracked ownership returns an empty attribution. For
+    /// tracked ownership, each span is narrowed to the number of true mask bits
+    /// in its slice, and spans with no selected rows are omitted.
     pub fn filter(&self, mask: &RegionMask) -> Result<Self> {
         ensure!(
             self.row_count() == mask.array().len(),
@@ -73,8 +79,12 @@ impl WriteAttribution {
         Ok(selected)
     }
 
-    /// Successful writes must acknowledge every input row, including duplicates, as
-    /// Mito's `RegionWriteCtx::push_bulk` does. A partial count cannot identify owners.
+    /// Records acknowledged rows for tracked ownership.
+    ///
+    /// Untracked ownership is a no-op. For tracked ownership, returns an error
+    /// unless `affected_rows` matches [`Self::row_count`] (including duplicates,
+    /// as Mito's `RegionWriteCtx::push_bulk` does); on success, each span with
+    /// progress advances its [`WriteProgress`].
     pub(crate) fn record(&self, affected_rows: usize) -> Result<()> {
         if !self.is_tracked() {
             return Ok(());
@@ -96,7 +106,10 @@ impl WriteAttribution {
         Ok(())
     }
 
-    /// Direct row writes have one owner even when a refreshed route splits them.
+    /// Rebuilds ownership for a refreshed route with `rows` rows.
+    ///
+    /// Returns an error when more than one ownership span exists. Otherwise,
+    /// preserves the single owner, if any.
     pub(crate) fn for_rows(&self, rows: usize) -> Result<Self> {
         ensure!(
             self.spans.len() <= 1,
@@ -146,6 +159,31 @@ mod tests {
                 .filter(&RegionMask::new(BooleanArray::from(vec![true]), 1))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_filter_drops_unselected_owner_spans() {
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+
+        let mut attribution = WriteAttribution::new(2, Some(first.clone()));
+        attribution.extend(WriteAttribution::new(2, Some(second.clone())));
+
+        let filtered = attribution
+            .filter(&RegionMask::new(
+                BooleanArray::from(vec![true, true, false, false]),
+                2,
+            ))
+            .unwrap();
+
+        assert_eq!(filtered.spans.len(), 1);
+        assert_eq!(filtered.row_count(), 2);
+        assert_eq!(attribution.row_count(), 4);
+
+        filtered.record(2).unwrap();
+
+        assert_eq!(first.written(), 2);
+        assert_eq!(second.written(), 0);
     }
 
     #[test]

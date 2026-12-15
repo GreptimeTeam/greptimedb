@@ -26,10 +26,11 @@ use store_api::storage::RegionId;
 
 pub use self::attribution::WriteAttribution;
 
-/// Counts rows in row-based insert and delete requests, and Arrow IPC bulk inserts.
+/// Counts rows in row-based insert or delete [`RegionRequest`] entries and
+/// Arrow IPC bulk inserts.
 ///
 /// Each row-based entry contributes the number of rows it carries, and entries
-/// without row data are skipped. Non-write requests return zero.
+/// without row data are skipped. Other requests return zero.
 pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
     match &request.body {
         Some(Body::Inserts(inserts)) => inserts
@@ -58,7 +59,7 @@ pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
     }
 }
 
-/// Returns the region ID of a single-region write request.
+/// Extracts the [`RegionId`] from a single-region [`RegionRequest`].
 ///
 /// Supports single-entry insert and delete batches and bulk inserts. Insert and
 /// delete batches with zero or multiple entries, and non-write requests, return

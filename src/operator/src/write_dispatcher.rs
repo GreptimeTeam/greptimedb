@@ -49,8 +49,8 @@ pub use self::options::WriteRetryOptions;
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
 use crate::req_convert::TablePartitioner;
+use crate::write_request;
 pub use crate::write_request::WriteAttribution;
-use crate::write_request::{write_region_id, write_row_count};
 
 /// Best-effort markers a follow-up (a Flow dirty-window notification) needs for
 /// one write entry.
@@ -163,7 +163,7 @@ impl WriteDispatcher {
     ) -> Result<RegionResponse> {
         let regions = requests
             .iter()
-            .map(|(request, _)| write_region_id(request))
+            .map(|(request, _)| write_request::write_region_id(request))
             .collect::<Result<Vec<_>>>()?;
         let peers = self
             .resolve_peers(&regions)
@@ -578,7 +578,7 @@ async fn prepare_with_notifications(
     let regions = requests
         .iter()
         .flat_map(|(_, requests, _)| requests)
-        .map(write_region_id)
+        .map(write_request::write_region_id)
         .collect::<Result<Vec<_>>>()
         .context(RequestRegionSnafu)?;
     let peers = resolve_peers(partition_manager, &regions)
@@ -595,7 +595,7 @@ async fn prepare_with_notifications(
             let notification = notifications.get(index).cloned().flatten();
             let peer = get_peer(
                 &peers,
-                write_region_id(&request).context(RequestRegionSnafu)?,
+                write_request::write_region_id(&request).context(RequestRegionSnafu)?,
             )
             .context(RequestRegionSnafu)?;
             match by_peer.entry(peer) {
@@ -753,7 +753,7 @@ impl WriteRetry {
     async fn reroute_failed_writes(&self, writes: Vec<RoutedWrite>) -> Result<Vec<RoutedWrite>> {
         let regions = writes
             .iter()
-            .map(|write| write_region_id(&write.request))
+            .map(|write| write_request::write_region_id(&write.request))
             .collect::<Result<Vec<_>>>()?;
         self.invalidate_routes(&regions).await?;
         let mut table_names = HashMap::new();
@@ -834,7 +834,7 @@ impl WriteRetry {
                 }
                 .build()
             })?;
-            let table_id = write_region_id(&request)?.table_id();
+            let table_id = write_request::write_region_id(&request)?.table_id();
             let (table_info, partitioner) =
                 partitioners.get(&table_id).context(UnexpectedSnafu {
                     err_msg: "Refreshed write has no partition snapshot",
@@ -889,7 +889,7 @@ impl WriteRetry {
     ) -> Result<Vec<RoutedWrite>> {
         let regions = requests
             .iter()
-            .map(|(request, _)| write_region_id(request))
+            .map(|(request, _)| write_request::write_region_id(request))
             .collect::<Result<Vec<_>>>()?;
         let peers = resolve_peers(&self.partition_manager, &regions)
             .await
@@ -1007,7 +1007,7 @@ fn direct_attribution(
     request: &RegionRequest,
     progress: Option<Arc<WriteProgress>>,
 ) -> WriteAttribution {
-    WriteAttribution::new(write_row_count(request), progress)
+    WriteAttribution::new(write_request::write_row_count(request), progress)
 }
 
 async fn resolve_peers(
