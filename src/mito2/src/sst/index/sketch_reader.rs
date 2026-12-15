@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use common_error::ext::BoxedError;
-use common_time::range::TimestampRange;
 use partition::expr::PartitionExpr;
 use store_api::index_snapshot::{RegionIndexSnapshot, SnapshotFile};
 use store_api::sketch::{SketchRequest, SketchResponse, SketchSamplingInfo, SketchSamplingOptions};
@@ -40,7 +39,7 @@ pub struct SketchReadContext<'a> {
 impl<'a> SketchReadContext<'a> {
     pub(crate) fn new(
         snapshot: &'a dyn RegionIndexSnapshot,
-        range: TimestampRange,
+        files: impl Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + 'a,
         sampling: Option<SketchSamplingOptions>,
     ) -> Result<Self, BoxedError> {
         let scope = snapshot.metadata().partition_expr.as_deref();
@@ -50,7 +49,7 @@ impl<'a> SketchReadContext<'a> {
             .map_err(BoxedError::new)?
             .flatten();
         let mut previous = None;
-        let files = snapshot.files(range, None).filter_map(move |file| {
+        let files = files.filter_map(move |file| {
             file.and_then(|file| {
                 let eligible = overlaps_region(
                     scope,
