@@ -68,6 +68,7 @@ mito-codec.workspace = true
 moka = { workspace = true, features = ["future"] }
 mysql_async.workspace = true
 object-store.workspace = true
+parking_lot.workspace = true
 partition.workspace = true
 percent-encoding.workspace = true
 prometheus.workspace = true

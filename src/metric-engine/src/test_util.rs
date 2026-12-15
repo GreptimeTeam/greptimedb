@@ -199,6 +199,43 @@ impl TestEnv {
         options: Vec<(String, String)>,
         ts_type: ConcreteDataType,
     ) {
+        self.create_physical_region_with_value(
+            physical_region_id,
+            table_dir,
+            options,
+            ts_type,
+            false,
+        )
+        .await
+    }
+
+    /// Creates a physical region Narthex can store, whose value column is nullable.
+    ///
+    /// Narthex samples require nullable value fields.
+    pub async fn create_narthex_physical_region(
+        &self,
+        physical_region_id: RegionId,
+        table_dir: &str,
+        options: Vec<(String, String)>,
+    ) {
+        self.create_physical_region_with_value(
+            physical_region_id,
+            table_dir,
+            options,
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            true,
+        )
+        .await
+    }
+
+    async fn create_physical_region_with_value(
+        &self,
+        physical_region_id: RegionId,
+        table_dir: &str,
+        options: Vec<(String, String)>,
+        ts_type: ConcreteDataType,
+        value_nullable: bool,
+    ) {
         let region_create_request = RegionCreateRequest {
             engine: METRIC_ENGINE_NAME.to_string(),
             column_metadatas: vec![
@@ -213,7 +250,7 @@ impl TestEnv {
                     column_schema: ColumnSchema::new(
                         greptime_value(),
                         ConcreteDataType::float64_datatype(),
-                        false,
+                        value_nullable,
                     ),
                 },
             ],

@@ -65,7 +65,8 @@ use crate::mito_engine_options::{
     SST_FORMAT_KEY, TTL_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
     TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
-    TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM, WRITE_BUFFER_SIZE_KEY,
+    TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_REMOTE_COMPACTION, TWCS_TIME_WINDOW, TWCS_TRIGGER_FILE_NUM,
+    WRITE_BUFFER_SIZE_KEY,
 };
 use crate::path_utils::table_dir;
 use crate::storage::{ColumnId, RegionId};
@@ -1975,6 +1976,7 @@ impl TryFrom<&PbOption> for SetRegionOption {
             | TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER
             | TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW
             | TWCS_MAX_OUTPUT_FILE_SIZE
+            | TWCS_REMOTE_COMPACTION
             | TWCS_TIME_WINDOW => Ok(Self::Twsc(key.clone(), value.clone())),
             SST_FORMAT_KEY => Ok(Self::Format(value.clone())),
             APPEND_MODE_KEY => {
@@ -2057,6 +2059,7 @@ impl From<&UnsetRegionOption> for SetRegionOption {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
             UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow
+            | UnsetRegionOption::TwcsRemoteCompaction
             | UnsetRegionOption::TwcsMaxOutputFileSize => {
                 SetRegionOption::Twsc(unset_option.to_string(), String::new())
             }
@@ -2090,6 +2093,7 @@ impl TryFrom<&str> for UnsetRegionOption {
             TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM => Ok(Self::TwcsInactiveWindowTriggerFileNum),
             TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER => Ok(Self::TwcsInactiveWindowL1MergeTrigger),
             TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => Ok(Self::TwcsExperimentalMaxGroupsPerWindow),
+            TWCS_REMOTE_COMPACTION => Ok(Self::TwcsRemoteCompaction),
             TWCS_MAX_OUTPUT_FILE_SIZE => Ok(Self::TwcsMaxOutputFileSize),
             TWCS_TIME_WINDOW => Ok(Self::TwcsTimeWindow),
             MAX_ROW_GROUP_ROW_COUNT => Ok(Self::MaxRowGroupRowCount),
@@ -2116,6 +2120,7 @@ pub enum UnsetRegionOption {
     CompactionOutputParallelism,
     TwcsExperimentalMaxGroupsPerWindow,
     SketchWindow,
+    TwcsRemoteCompaction,
 }
 
 impl UnsetRegionOption {
@@ -2129,6 +2134,7 @@ impl UnsetRegionOption {
             Self::TwcsInactiveWindowTriggerFileNum => TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM,
             Self::TwcsInactiveWindowL1MergeTrigger => TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
             Self::TwcsExperimentalMaxGroupsPerWindow => TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
+            Self::TwcsRemoteCompaction => TWCS_REMOTE_COMPACTION,
             Self::TwcsMaxOutputFileSize => TWCS_MAX_OUTPUT_FILE_SIZE,
             Self::TwcsTimeWindow => TWCS_TIME_WINDOW,
             Self::MaxRowGroupRowCount => MAX_ROW_GROUP_ROW_COUNT,
@@ -2967,7 +2973,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unset_twcs_window_trigger_options_try_from() {
+    fn test_unset_twcs_options_try_from() {
         for (key, expected) in [
             (
                 "compaction.twcs.active_window.trigger_file_num",
@@ -2984,6 +2990,10 @@ mod tests {
             (
                 TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
                 UnsetRegionOption::TwcsExperimentalMaxGroupsPerWindow,
+            ),
+            (
+                TWCS_REMOTE_COMPACTION,
+                UnsetRegionOption::TwcsRemoteCompaction,
             ),
         ] {
             assert_eq!(expected, UnsetRegionOption::try_from(key).unwrap());

@@ -628,7 +628,7 @@ impl ActiveWriter {
         limits: LogicalTableExportLimits,
     ) -> Result<Self> {
         let path = table.output.path.clone();
-        let conditional = store.info().capability().write_with_if_not_exists;
+        let conditional = store.info().capability().write_with_if_not_exists();
         if !conditional {
             ensure!(
                 !store

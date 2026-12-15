@@ -90,6 +90,7 @@ impl TreeNodeRewriter for PlanTreeExpressionSimplifier {
 pub fn patch_batch_timezone(
     expected_schema: arrow_schema::SchemaRef,
     mut columns: Vec<ArrayRef>,
+    num_rows: usize,
 ) -> Result<arrow::record_batch::RecordBatch, ArrowError> {
     for (expected_field, column) in expected_schema.fields().iter().zip(&mut columns) {
         let expected_type = expected_field.data_type();
@@ -103,7 +104,11 @@ pub fn patch_batch_timezone(
             *column = arrow::compute::cast(column, expected_type)?;
         }
     }
-    arrow::record_batch::RecordBatch::try_new(expected_schema, columns)
+    arrow::record_batch::RecordBatch::try_new_with_options(
+        expected_schema,
+        columns,
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )
 }
 
 fn rewrite_column(

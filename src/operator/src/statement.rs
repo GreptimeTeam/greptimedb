@@ -91,6 +91,7 @@ pub use self::admin::{
     AdminFunctionRecordingLayer, AdminFunctionRequest, AdminFunctionResponse, AdminFunctionService,
     AdminFunctionServiceRef, admin_output_schema,
 };
+pub use self::ddl::ddl_procedure_id_schema;
 use self::set::{
     set_bytea_output, set_datestyle, set_intervalstyle, set_timezone, validate_client_encoding,
 };

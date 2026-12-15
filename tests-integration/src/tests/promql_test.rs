@@ -17202,7 +17202,12 @@ async fn native_promql_whole_vector_operators_over_an_aggregate_keep_their_route
             ReportedName::Nothing,
         );
         let root = observer.root_plan();
-        let fused = fused_nodes(&root);
+        // The producer runs on the region, so it is found in the region's own plan.
+        let fused = observer
+            .all_plans()
+            .iter()
+            .flat_map(fused_nodes)
+            .collect::<Vec<_>>();
         assert_eq!(
             2,
             fused.len(),

@@ -30,7 +30,8 @@ use common_telemetry::tracing::Instrument as _;
 use common_telemetry::{debug, error, info, warn};
 use common_time::Timestamp;
 use itertools::Itertools;
-use object_store::{Entry, ErrorKind, Lister};
+use object_store::services::{GCS_SCHEME, MEMORY_SCHEME, OSS_SCHEME, S3_SCHEME};
+use object_store::{Entry, ErrorKind, Lister, ObjectStore};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt as _, ensure};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, RegionId};
@@ -54,7 +55,7 @@ use crate::region::{MitoRegionRef, RegionRoleState};
 use crate::sst::file::{RegionFileId, RegionIndexId, delete_files, delete_indexes};
 use crate::sst::location::SstObjectType;
 use crate::sst::location::{self};
-use crate::worker::DROPPING_MARKER_FILE;
+use crate::worker::{DROPPING_MARKER_FILE, remove_region_dir_once};
 
 #[cfg(test)]
 mod worker_test;
@@ -441,8 +442,10 @@ pub(crate) struct RegionGcOutcome {
     pub removed_files: Vec<RemovedFile>,
     /// `true` when the pass is not settled and the caller must retry the region
     /// next pass: a registered extension's `on_region_gc` returned `Err`, the
-    /// protection snapshot changed, or a narthex artifact directory still holds
-    /// objects this pass did not judge.
+    /// protection snapshot changed, a narthex artifact directory still holds
+    /// objects this pass did not judge, an open region has no collected
+    /// manifest version, or a dropped region's directory holds an SST object
+    /// written after the listing.
     pub extension_cleanup_failed: bool,
     /// `true` if the manifest snapshot or leadership changed before deletion;
     /// the caller retries the region next pass.
@@ -520,9 +523,13 @@ impl LocalGcWorker {
                 GC_ERRORS_TOTAL
                     .with_label_values(&["manifest_mismatch"])
                     .inc();
+                // Metasrv collects no version for a region it treats as dropped, so this may be a
+                // retired region whose drop failed. Retry it so metasrv keeps the tombstone until
+                // a heartbeat closes the region and GC can remove its directory. A live region
+                // that opened after the version was collected only gets one more pass.
                 return Ok(RegionGcOutcome {
                     removed_files: vec![],
-                    extension_cleanup_failed: false,
+                    extension_cleanup_failed: file_ref_manifest_version.is_none(),
                     snapshot_changed: false,
                 });
             }
@@ -681,6 +688,30 @@ impl LocalGcWorker {
             pending
         };
 
+        // Nothing else reclaims the manifest and the drop marker of a dropped region. Remove the
+        // directory before notifying extensions, which may check whether it is gone. A
+        // referenced SST keeps it until the pass after the reference goes away. The recursive
+        // delete may also take a Parquet file written after its check. Only the retired region
+        // publishes Parquet files here, and it publishes none once it enters staging, so such a
+        // file is referenced by no region.
+        let mut dropped_dir_pending = false;
+        if region.is_none() {
+            let region_dir = self.access_layer.build_region_dir(region_id);
+            if !remove_region_dir_once(&region_dir, self.access_layer.object_store(), false).await?
+                && tmp_ref_files.is_empty()
+                && !narthex_cleanup_pending
+            {
+                // An SST object written after the listing is reclaimed by the next pass.
+                dropped_dir_pending = self.has_listed_sst_object(&region_dir).await?;
+                if !dropped_dir_pending {
+                    warn!(
+                        "gc: dropped region {} keeps SST objects outside the paths GC lists, its directory is left behind",
+                        region_id
+                    );
+                }
+            }
+        }
+
         // Notify extensions so they can clean up sidecar files. Fire when there
         // are removed files, or on a full-listing pass (lets extensions reconcile
         // orphans even when mito deleted nothing). Cleanup is always scoped to
@@ -737,9 +768,39 @@ impl LocalGcWorker {
             removed_files: deletable_files,
             extension_cleanup_failed: extension_cleanup_failed
                 || dropped_files_deferred
-                || narthex_cleanup_pending,
+                || narthex_cleanup_pending
+                || dropped_dir_pending,
             snapshot_changed,
         })
+    }
+
+    /// Whether `region_dir` holds a Parquet or narthex object that a full listing judges.
+    async fn has_listed_sst_object(&self, region_dir: &str) -> Result<bool> {
+        let mut lister = self
+            .access_layer
+            .object_store()
+            .lister_with(region_dir)
+            .recursive(true)
+            .await
+            .context(OpenDalSnafu)?;
+        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+            let listed = if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
+                narthex_object_dir(region_dir, file_id, entry.path()).is_some()
+            } else {
+                // The full listing collects Parquet files only from the region root, and GC
+                // deletes them by the canonical name of the parsed ID.
+                location::parent_dir(entry.path().trim_start_matches('/'))
+                    == Some(region_dir.trim_start_matches('/'))
+                    && matches!(
+                        location::parse_sst_object_path(entry.name()),
+                        Ok((file_id, SstObjectType::Parquet)) if entry.name() == format!("{file_id}.parquet")
+                    )
+            };
+            if listed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Deletes `removed_files` and reclaims their narthex artifacts.
@@ -889,31 +950,37 @@ impl LocalGcWorker {
     /// Create partitioned listers for concurrent file listing based on concurrency level.
     /// Returns a vector of (lister, end_boundary) pairs for parallel processing.
     async fn partition_region_files(
-        &self,
-        region_id: RegionId,
+        store: &ObjectStore,
+        region_dir: &str,
         concurrency: usize,
     ) -> Result<Vec<(Lister, Option<String>)>> {
-        let region_dir = self.access_layer.build_region_dir(region_id);
+        // A cursor alone does not guarantee ordered pages. In particular, the first
+        // FS listing streams read_dir order and includes the region directory itself.
+        let info = store.info();
+        if concurrency <= 1
+            || !info.capability().list_with_start_after()
+            || !matches!(
+                info.scheme(),
+                S3_SCHEME | GCS_SCHEME | OSS_SCHEME | MEMORY_SCHEME
+            )
+        {
+            return Ok(vec![(
+                store.lister(region_dir).await.context(OpenDalSnafu)?,
+                None,
+            )]);
+        }
 
         let partitions = gen_partition_from_concurrency(concurrency);
-        let bounds = vec![None]
-            .into_iter()
-            .chain(partitions.iter().map(|p| Some(p.clone())))
-            .chain(vec![None])
-            .collect::<Vec<_>>();
-
-        let mut listers = vec![];
-        for part in bounds.windows(2) {
-            let start = part[0].clone();
-            let end = part[1].clone();
-            let mut lister = self.access_layer.object_store().lister_with(&region_dir);
-            if let Some(s) = start {
-                lister = lister.start_after(&s);
-            }
-
-            let lister = lister.await.context(OpenDalSnafu)?;
-            listers.push((lister, end));
+        let mut listers = Vec::with_capacity(partitions.len() + 1);
+        let mut lister = store.lister_with(region_dir);
+        for end in partitions {
+            // OpenDAL's cursor is an operator-relative key, not a file name.
+            let boundary = format!("{}{end}", region_dir.trim_start_matches('/'));
+            let current = lister.await.context(OpenDalSnafu)?;
+            lister = store.lister_with(region_dir).start_after(&boundary);
+            listers.push((current, Some(boundary)));
         }
+        listers.push((lister.await.context(OpenDalSnafu)?, None));
 
         Ok(listers)
     }
@@ -938,17 +1005,20 @@ impl LocalGcWorker {
             .max(1)
             .min(self.opt.max_concurrent_lister_per_gc_job);
 
-        let listers = self
-            .partition_region_files(region_id, concurrency)
-            .await
-            .inspect_err(|_| {
-                GC_ERRORS_TOTAL.with_label_values(&["list_failed"]).inc();
-            })?;
+        let region_dir = self.access_layer.build_region_dir(region_id);
+        let listers = Self::partition_region_files(
+            self.access_layer.object_store(),
+            &region_dir,
+            concurrency,
+        )
+        .await
+        .inspect_err(|_| {
+            GC_ERRORS_TOTAL.with_label_values(&["list_failed"]).inc();
+        })?;
         let lister_cnt = listers.len();
 
         // Concurrently list Parquet files and samples directories at the region root.
-        let mut all_entries = self
-            .list_region_files_concurrent(listers)
+        let mut all_entries = Self::list_region_files_concurrent(listers)
             .await
             .inspect_err(|_| {
                 GC_ERRORS_TOTAL.with_label_values(&["list_failed"]).inc();
@@ -1050,70 +1120,46 @@ impl LocalGcWorker {
     /// Concurrently list all files in the region directory using the provided listers.
     /// Returns a vector of all file entries found across all partitions.
     async fn list_region_files_concurrent(
-        &self,
         listers: Vec<(Lister, Option<String>)>,
     ) -> Result<Vec<Entry>> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
-        let mut handles = vec![];
+        let mut tasks = tokio::task::JoinSet::new();
 
         for (lister, end) in listers {
-            let tx = tx.clone();
-            let handle = tokio::spawn(
-                async move {
-                    let stream = lister.take_while(|e: &std::result::Result<Entry, _>| match e {
-                        Ok(e) => {
-                            if let Some(end) = &end {
-                                // reach end, stop listing
-                                e.name() < end.as_str()
-                            } else {
-                                // no end, take all entries
-                                true
-                            }
-                        }
-                        // Entry went wrong. Keep listing so the error can be propagated below
-                        // instead of returning a partial listing as success.
-                        Err(err) => {
-                            warn!("Failed to list entry: {}", err);
-                            true
-                        }
-                    });
-                    let stream = stream
-                        .filter(|e| {
-                            if let Ok(e) = &e {
-                                // Artifact directories contain narthex objects; skip other directories.
-                                e.metadata().is_file() || location::is_narthex_file_dir(e.path())
-                            } else {
-                                // error entry, take for further logging
-                                true
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .await;
-                    // ordering of files doesn't matter here, so we can send them directly
-                    tx.send(stream).await.expect("Failed to send entries");
-                }
-                .instrument(common_telemetry::tracing::info_span!("gc_list_partition")),
+            tasks.spawn(
+                async move { Self::list_region_partition(lister, end.as_deref()).await }
+                    .instrument(common_telemetry::tracing::info_span!("gc_list_partition")),
             );
-
-            handles.push(handle);
         }
 
-        // Wait for all listers to finish
-        for handle in handles {
-            handle.await.context(JoinSnafu)?;
-        }
-
-        drop(tx); // Close the channel to stop receiving
-
-        // Collect all entries from the channel
-        let mut all_entries = vec![];
-        while let Some(stream) = rx.recv().await {
-            for entry in stream {
-                all_entries.push(entry.context(OpenDalSnafu)?);
-            }
+        let mut all_entries = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            all_entries.extend(result.context(JoinSnafu)??);
         }
 
         Ok(all_entries)
+    }
+
+    async fn list_region_partition(
+        mut lister: impl tokio_stream::Stream<Item = object_store::Result<Entry>> + Unpin,
+        end: Option<&str>,
+    ) -> Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
+            // The next partition starts strictly after this key, so this one owns equality.
+            if end.is_some_and(|end| entry.path() > end) {
+                // OpenDAL emits common prefixes before the files on each S3/GCS/OSS
+                // page. A later prefix can precede an in-range file on the same page.
+                // Only a file beyond the end puts the rest of this and later pages past it.
+                if entry.metadata().is_file() {
+                    break;
+                }
+                continue;
+            }
+            if entry.metadata().is_file() || location::is_narthex_file_dir(entry.path()) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1457,6 +1503,104 @@ fn gen_partition_from_concurrency(concurrency: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_gc_lists_each_partition_file_once(#[values(false, true)] supports_cursor: bool) {
+        use object_store::layers::CapabilityOverrideLayer;
+        use object_store::services::Memory;
+
+        let store =
+            ObjectStore::new(Memory::default())
+                .unwrap()
+                .layer(CapabilityOverrideLayer::new(move |capability| {
+                    capability.with_list_with_start_after(supports_cursor)
+                }));
+        let dir = "/data/region/";
+        let names = [
+            "0.parquet",
+            "4",
+            "4.parquet",
+            "8.parquet",
+            "c.parquet",
+            "f.parquet",
+        ];
+        for name in names {
+            store.write(&format!("{dir}{name}"), "sst").await.unwrap();
+        }
+        let listers = LocalGcWorker::partition_region_files(&store, dir, 4)
+            .await
+            .unwrap();
+        assert_eq!(listers.len(), if supports_cursor { 4 } else { 1 });
+        let entries = LocalGcWorker::list_region_files_concurrent(listers)
+            .await
+            .unwrap();
+        let mut listed: Vec<_> = entries.iter().map(|entry| entry.name()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, names);
+    }
+
+    #[tokio::test]
+    async fn test_gc_lists_filesystem_data_directory_once() {
+        use common_test_util::temp_dir::create_temp_dir;
+        use object_store::services::Fs;
+
+        let tmp = create_temp_dir("gc-list-data");
+        let store = ObjectStore::new(Fs::default().root(&tmp.path().to_string_lossy())).unwrap();
+        let dir = "/region/42/data/";
+        let samples = "90000000-0000-0000-0000-000000000000/";
+        for name in ["f.parquet", "0.parquet", "8.parquet", "4.parquet"] {
+            store.write(&format!("{dir}{name}"), "sst").await.unwrap();
+        }
+        store
+            .write(&format!("{dir}{samples}part-0.samples"), "part")
+            .await
+            .unwrap();
+
+        let listers = LocalGcWorker::partition_region_files(&store, dir, 4)
+            .await
+            .unwrap();
+        let entries = LocalGcWorker::list_region_files_concurrent(listers)
+            .await
+            .unwrap();
+        let mut listed: Vec<_> = entries.iter().map(|entry| entry.name()).collect();
+        listed.sort_unstable();
+        assert_eq!(
+            listed,
+            ["0.parquet", "4.parquet", "8.parquet", samples, "f.parquet"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_gc_partition_lists_files_after_out_of_range_directory() {
+        use object_store::services::Memory;
+
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let samples = "10000000-0000-0000-0000-000000000000/";
+        let later_samples = "f0000000-0000-0000-0000-000000000000/";
+        for dir in [samples, later_samples] {
+            store
+                .write(&format!("region/{dir}part-0.samples"), "part")
+                .await
+                .unwrap();
+        }
+        for file in ["2.parquet", "7.parquet", "9.parquet"] {
+            store.write(&format!("region/{file}"), "sst").await.unwrap();
+        }
+        // Model a delimited cloud page: all common prefixes, then its files in key order.
+        let mut page = store.list("region/").await.unwrap();
+        page.sort_unstable_by(|a, b| {
+            (a.metadata().is_file(), a.path()).cmp(&(b.metadata().is_file(), b.path()))
+        });
+        let entries = LocalGcWorker::list_region_partition(
+            tokio_stream::iter(page.into_iter().map(Ok)),
+            Some("region/8"),
+        )
+        .await
+        .unwrap();
+        let listed: Vec<_> = entries.iter().map(|entry| entry.name()).collect();
+        assert_eq!(listed, [samples, "2.parquet", "7.parquet"]);
+    }
 
     #[test]
     fn test_gen_partition_from_concurrency() {

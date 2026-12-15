@@ -40,8 +40,8 @@ use crate::ddl::TableMetadata;
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, NaiveDatanodeHandler};
 use crate::ddl::test_util::{
-    assert_column_name, create_physical_table_metadata, get_raw_table_info, test_column_metadatas,
-    test_create_logical_table_task, test_create_physical_table_task,
+    assert_column_name, create_default_schema, create_physical_table_metadata, get_raw_table_info,
+    test_column_metadatas, test_create_logical_table_task, test_create_physical_table_task,
 };
 use crate::error::{Error, Result};
 use crate::key::table_route::{PhysicalTableRouteValue, TableRouteValue};
@@ -97,9 +97,24 @@ fn assert_creates_request(
 }
 
 #[tokio::test]
+async fn test_on_prepare_rejects_missing_schema() {
+    for if_not_exists in [false, true] {
+        let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+        let mut task = test_create_logical_table_task("foo");
+        task.create_table.create_if_not_exists = if_not_exists;
+        let mut procedure = CreateLogicalTablesProcedure::new(vec![task], 1024, context);
+        assert_matches!(
+            procedure.on_prepare().await,
+            Err(Error::SchemaNotFound { .. })
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_on_prepare_physical_table_not_found() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let tasks = vec![test_create_logical_table_task("foo")];
     let physical_table_id = 1024u32;
     let mut procedure = CreateLogicalTablesProcedure::new(tasks, physical_table_id, ddl_context);

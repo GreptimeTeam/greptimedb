@@ -43,11 +43,11 @@ impl UploadLimits {
         let info = store.info();
         let caps = info.capability();
         let part = caps
-            .write_multi_max_size
-            .unwrap_or(WRITE_BYTES)
-            .min(WRITE_BYTES);
+            .write_multi_max_size()
+            .unwrap_or(u64::MAX)
+            .min(WRITE_BYTES as u64);
         ensure!(
-            part > 0 && caps.write_multi_min_size.unwrap_or(0) <= part,
+            part > 0 && caps.write_multi_min_size().unwrap_or(0) <= part,
             error::ParquetWriterResourceSnafu {
                 reason: "backend cannot accept bounded 8 MiB parts"
             }
@@ -59,9 +59,14 @@ impl UploadLimits {
             "azblob" => 50_000,
             _ => u64::MAX,
         };
-        let object = (caps.write_total_max_size.unwrap_or(usize::MAX) as u64)
-            .min(parts.saturating_mul(part as u64));
-        Ok(Self { part, object })
+        let object = caps
+            .write_total_max_size()
+            .unwrap_or(u64::MAX)
+            .min(parts.saturating_mul(part));
+        Ok(Self {
+            part: part as usize, // Bounded by WRITE_BYTES above.
+            object,
+        })
     }
 }
 
@@ -77,7 +82,7 @@ struct Upload {
 
 impl Upload {
     async fn open(store: &ObjectStore, path: String, limits: UploadLimits) -> Result<Self> {
-        let conditional = store.info().capability().write_with_if_not_exists;
+        let conditional = store.info().capability().write_with_if_not_exists();
         if !conditional {
             ensure!(
                 !store

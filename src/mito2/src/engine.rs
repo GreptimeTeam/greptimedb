@@ -183,6 +183,7 @@ use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_optio
 use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -602,6 +603,16 @@ impl MitoEngine {
     pub fn get_primary_key_encoding(&self, region_id: RegionId) -> Option<PrimaryKeyEncoding> {
         self.find_region(region_id)
             .map(|r| r.primary_key_encoding())
+    }
+
+    /// Returns the SST format the opened region actually stores.
+    ///
+    /// The manifest owns the format of an existing region, so an open request's options do
+    /// not decide it: ask here instead of re-deriving it from the request that opened the
+    /// region.
+    pub fn get_sst_format(&self, region_id: RegionId) -> Option<FormatType> {
+        self.find_region(region_id)
+            .map(|r| r.version().options.sst_format.unwrap_or_default())
     }
 
     /// Handle substrait query and return a stream of record batches
