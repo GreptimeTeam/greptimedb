@@ -114,8 +114,8 @@ env:
   TOPOLOGY: ${{ inputs.topology || 'distributed' }}
   DATANODES: ${{ inputs.datanodes || '2' }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag || 'v1.4.0-beta.1' }}
-  GREPTIMEDB_IMAGE_INPUT: ${{ inputs.greptimedb_image || (github.event_name == 'push' && 'greptime/greptimedb-dev:dev-20261215-1797294651-dc3909e3') || '' }}
-  BENCH_IMAGES: ${{ inputs.images || '' }}
+  GREPTIMEDB_IMAGE_INPUT: ${{ inputs.greptimedb_image || '' }}
+  BENCH_IMAGES: ${{ inputs.images || (github.event_name == 'push' && '[{"label":"base","image":"greptime/greptimedb-dev:dev-20261215-1797294651-dc3909e3"},{"label":"opt","image":"greptime/greptimedb-dev:dev-20261215-1797300522-6dabd268"}]') || '' }}
   REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type || 'c6id.4xlarge' }}
   LOGICAL_TABLES: ${{ inputs.logical_tables || '1634' }}
   TAG_POOL: ${{ inputs.tag_pool || '300' }}
@@ -126,8 +126,8 @@ env:
   PARTITION_BY: ${{ inputs.partition_by || 'table_id' }}
   ORDINARY_TABLES: ${{ inputs.ordinary_tables || '0' }}
   ORDINARY_ROWS_PER_TABLE: ${{ inputs.ordinary_rows_per_table || '2000000' }}
-  CASES: ${{ inputs.cases || 'window_p64,window_p1,window_p8,window_p32,bulk_p8,bulk_p32,bulk_p32_prof' }}
-  ROUNDS: ${{ inputs.rounds || '1' }}
+  CASES: ${{ inputs.cases || 'window_p64,window_p1,window_p8,window_p32,bulk_p8,bulk_p32,bulk_p64' }}
+  ROUNDS: ${{ inputs.rounds || '5' }}
   EXTRA_ENV: ${{ inputs.extra_env || '' }}
   QUERY_PARALLELISM: ${{ inputs.query_parallelism || '4' }}
   MEMORY_POOL_SIZE: ${{ inputs.memory_pool_size || '4GiB' }}
