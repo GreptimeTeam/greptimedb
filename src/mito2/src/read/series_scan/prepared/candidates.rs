@@ -121,18 +121,14 @@ impl CandidateRuns {
         self.unsorted_runs
     }
 
-    /// Snapshots the keys selected so far in key order. The current run must be finished.
-    pub(super) fn keys(
-        &mut self,
-        reservation: &MemoryReservation,
-    ) -> Result<Arc<[ExactSeriesKey]>> {
-        debug_assert!(self.run.is_empty());
-        self.collapse(reservation)?;
-        Ok(self
-            .stack
+    /// Snapshots the keys selected so far in key order. The current run must be finished
+    /// and the stack collapsed.
+    pub(super) fn keys(&self) -> Arc<[ExactSeriesKey]> {
+        debug_assert!(self.run.is_empty() && self.stack.len() <= 1);
+        self.stack
             .first()
             .map(|(run, _)| run.iter().map(|c| c.key.clone()).collect())
-            .unwrap_or_else(|| Arc::from([])))
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     /// Returns every candidate in key order.
@@ -142,7 +138,7 @@ impl CandidateRuns {
         Ok(self.stack.pop().map(|(run, _)| run).unwrap_or_default())
     }
 
-    fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
+    pub(super) fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
         while self.stack.len() > 1 {
             self.merge_top(reservation)?;
         }
