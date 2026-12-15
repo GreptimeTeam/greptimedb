@@ -1424,8 +1424,11 @@ impl Group {
                 .saturating_add(sample.heap_bytes()),
         )?;
         if accumulator.uses_custom_buckets() != sample.uses_custom_buckets() {
+            // Poisoning drops the compensation, so the state releases its bytes.
             accumulator.poison();
-            return Ok(retained);
+            return Ok(retained
+                .saturating_sub(before)
+                .saturating_add(accumulator_bytes(accumulator)));
         }
         match fold.op {
             AggregateOp::Sum => accumulator.fold_sum(&sample)?,
