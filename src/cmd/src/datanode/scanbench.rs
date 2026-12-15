@@ -27,6 +27,7 @@ use common_meta::cache::{new_schema_cache, new_table_schema_cache};
 use common_meta::key::SchemaMetadataManager;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_wal::config::DatanodeWalConfig;
+#[cfg(feature = "kafka-wal")]
 use common_wal::config::kafka::DatanodeKafkaConfig;
 use common_wal::config::raft_engine::RaftEngineConfig;
 use datafusion::execution::SessionStateBuilder;
@@ -38,6 +39,7 @@ use datafusion_physical_plan::{DisplayAs, DisplayFormatType};
 use datatypes::arrow::compute;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+#[cfg(feature = "kafka-wal")]
 use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
@@ -700,6 +702,7 @@ fn mock_schema_metadata_manager() -> Arc<SchemaMetadataManager> {
 #[derive(Debug, PartialEq)]
 enum ScanbenchLogStore<'a> {
     RaftEngine(&'a RaftEngineConfig),
+    #[cfg(feature = "kafka-wal")]
     Kafka(&'a DatanodeKafkaConfig),
     Noop,
 }
@@ -714,7 +717,10 @@ fn select_log_store(
         DatanodeWalConfig::RaftEngine(config) if enable_wal => {
             Ok(ScanbenchLogStore::RaftEngine(config))
         }
+        #[cfg(feature = "kafka-wal")]
         DatanodeWalConfig::Kafka(config) if enable_wal => Ok(ScanbenchLogStore::Kafka(config)),
+        #[cfg(not(feature = "kafka-wal"))]
+        DatanodeWalConfig::Kafka(_) if enable_wal => error::IllegalConfigSnafu { msg: "Kafka WAL requires the 'kafka-wal' Cargo feature" }.fail(),
         DatanodeWalConfig::ObjectStore(_) if enable_wal => error::IllegalConfigSnafu {
             msg: "object store WAL is not wired into scanbench yet; disable WAL or use another provider",
         }
@@ -834,6 +840,7 @@ impl ScanbenchCommand {
                 println!("{} Using RaftEngine WAL", "✓".green());
                 components.build(log_store).await?
             }
+            #[cfg(feature = "kafka-wal")]
             ScanbenchLogStore::Kafka(kafka_config) => {
                 let log_store = Arc::new(
                     KafkaLogStore::try_new(kafka_config)

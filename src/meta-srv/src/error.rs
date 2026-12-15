@@ -18,6 +18,7 @@ use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_meta::DatanodeId;
 use common_procedure::ProcedureId;
+#[cfg(feature = "kafka-wal")]
 use common_wal::kafka::rskafka_client_error_to_retry_hint;
 use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
@@ -882,6 +883,7 @@ pub enum Error {
         error: common_meta::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display(
         "Failed to build a Kafka partition client, topic: {}, partition: {}",
         topic,
@@ -896,6 +898,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display(
         "Failed to delete records from Kafka, topic: {}, partition: {}, offset: {}",
         topic,
@@ -912,6 +915,7 @@ pub enum Error {
         offset: u64,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display("Failed to get offset from Kafka, topic: {}", topic))]
     GetOffset {
         topic: String,
@@ -1089,13 +1093,13 @@ impl ErrorExt for Error {
             | Error::ChooseItems { .. }
             | Error::FlowStateHandler { .. }
             | Error::BuildWalProvider { .. }
-            | Error::BuildPartitionClient { .. }
             | Error::BuildKafkaClient { .. } => StatusCode::Internal,
 
-            Error::DeleteRecords { .. }
-            | Error::GetOffset { .. }
-            | Error::PeerUnavailable { .. }
-            | Error::PusherNotFound { .. } => StatusCode::Unexpected,
+            #[cfg(feature = "kafka-wal")]
+            Error::BuildPartitionClient { .. } => StatusCode::Internal,
+            #[cfg(feature = "kafka-wal")]
+            Error::DeleteRecords { .. } | Error::GetOffset { .. } => StatusCode::Unexpected,
+            Error::PeerUnavailable { .. } | Error::PusherNotFound { .. } => StatusCode::Unexpected,
             Error::MailboxTimeout { .. } | Error::ExceededDeadline { .. } => StatusCode::Cancelled,
             Error::RepartitionPendingTails { .. }
             | Error::LeaderHoldsSkipWalWrites { .. }
@@ -1287,6 +1291,7 @@ impl ErrorExt for Error {
             Error::SerializePartitionExpr { source, .. }
             | Error::DeserializePartitionExpr { source, .. } => source.retry_hint(),
 
+            #[cfg(feature = "kafka-wal")]
             Error::DeleteRecords { error, .. }
             | Error::BuildPartitionClient { error, .. }
             | Error::GetOffset { error, .. } => rskafka_client_error_to_retry_hint(error),
@@ -1323,19 +1328,23 @@ pub(crate) fn match_for_io_error(err_status: &tonic::Status) -> Option<&std::io:
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "kafka-wal")]
     use std::time::Duration;
 
     use common_error::ext::ErrorExt;
     use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
+    #[cfg(feature = "kafka-wal")]
     use rskafka::BackoffError;
+    #[cfg(feature = "kafka-wal")]
     use rskafka::client::error::Error as KafkaClientError;
     use snafu::ResultExt;
 
-    use super::{
-        BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu, GetOffsetSnafu,
-    };
+    use super::DeallocateRegionsSnafu;
+    #[cfg(feature = "kafka-wal")]
+    use super::{BuildPartitionClientSnafu, DeleteRecordsSnafu, GetOffsetSnafu};
 
+    #[cfg(feature = "kafka-wal")]
     fn retry_failed_kafka_error() -> KafkaClientError {
         KafkaClientError::RetryFailed(BackoffError::DeadlineExceded {
             deadline: Duration::from_secs(1),
@@ -1368,6 +1377,7 @@ mod tests {
         assert!(!err.retry_hint().is_retryable());
     }
 
+    #[cfg(feature = "kafka-wal")]
     #[test]
     fn test_kafka_retry_failed_errors_are_retryable() {
         let delete_records_err = Err::<(), _>(retry_failed_kafka_error())
@@ -1397,6 +1407,7 @@ mod tests {
         assert!(get_offset_err.retry_hint().is_retryable());
     }
 
+    #[cfg(feature = "kafka-wal")]
     #[test]
     fn test_kafka_non_retry_failed_errors_are_not_retryable() {
         let delete_records_err = Err::<(), _>(KafkaClientError::InvalidResponse("invalid".into()))

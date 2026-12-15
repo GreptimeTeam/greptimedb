@@ -23,6 +23,7 @@ use snafu::ResultExt;
 pub mod gc;
 pub mod region_migration;
 pub mod repartition;
+#[cfg(feature = "kafka-wal")]
 pub(crate) mod wal_prune;
 
 /// EventHandlerImpl is the default event handler implementation in metasrv.

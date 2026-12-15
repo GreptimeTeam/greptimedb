@@ -51,7 +51,9 @@ use common_meta::region_registry::LeaderRegionRegistry;
 use common_meta::sequence::SequenceBuilder;
 use common_meta::state_store::KvStateStore;
 use common_meta::stats::topic::TopicStatsRegistry;
-use common_meta::wal_provider::{WalProvider, build_kafka_client, build_wal_provider};
+#[cfg(feature = "kafka-wal")]
+use common_meta::wal_provider::build_kafka_client;
+use common_meta::wal_provider::{WalProvider, build_wal_provider};
 use common_procedure::ProcedureManagerRef;
 use common_procedure::local::{LocalManager, ManagerConfig};
 use common_stat::ResourceStatImpl;
@@ -87,7 +89,9 @@ use crate::procedure::repartition::gc_requirement::RepartitionGcRequirementManag
 use crate::procedure::repartition::{
     DefaultRepartitionProcedureFactory, GcDisabledRepartitionProcedureFactory,
 };
+#[cfg(feature = "kafka-wal")]
 use crate::procedure::wal_prune::Context as WalPruneContext;
+#[cfg(feature = "kafka-wal")]
 use crate::procedure::wal_prune::manager::{WalPruneManager, WalPruneTicker};
 use crate::region::flush_trigger::RegionFlushTrigger;
 use crate::region::supervisor::{
@@ -616,6 +620,7 @@ impl MetasrvBuilder {
         };
 
         // Kafka WAL prune ticker and manager.
+        #[cfg(feature = "kafka-wal")]
         let wal_prune_ticker = if let Some(remote_wal_options) = options.wal.remote_wal_options()
             && options.wal.enable_active_wal_pruning()
         {
@@ -779,6 +784,7 @@ impl MetasrvBuilder {
             region_supervisor_ticker,
             cache_invalidator,
             leader_region_registry,
+            #[cfg(feature = "kafka-wal")]
             wal_prune_ticker,
             region_flush_ticker,
             table_id_allocator,
@@ -987,6 +993,7 @@ mod tests {
         assert!(metasrv.wal_provider.is_remote_wal());
         assert!(metasrv.region_supervisor_ticker.is_some());
         assert!(metasrv.region_flush_ticker.is_none());
+        #[cfg(feature = "kafka-wal")]
         assert!(metasrv.wal_prune_ticker.is_none());
     }
 

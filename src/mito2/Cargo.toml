@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-test = ["common-test-util", "rstest", "rstest_reuse", "rskafka"]
+test = ["common-test-util", "rstest", "rstest_reuse", "rskafka", "log-store/kafka-wal"]
 testing = ["test"]
 test-shared-fs-region-migration = []
 enterprise = ["datatypes/enterprise", "store-api/enterprise"]
@@ -101,7 +101,7 @@ common-meta = { workspace = true, features = ["testing"] }
 common-test-util.workspace = true
 criterion = { workspace = true, features = ["async", "async_tokio"] }
 dotenv.workspace = true
-log-store = { workspace = true, features = ["testing"] }
+log-store = { workspace = true, features = ["testing", "kafka-wal"] }
 mito-codec = { workspace = true, features = ["testing"] }
 object-store = { workspace = true, features = ["services-memory"] }
 rskafka.workspace = true

@@ -337,7 +337,7 @@ common-grpc-expr = { path = "src/common/grpc-expr" }
 common-macro = { path = "src/common/macro" }
 common-mem-prof = { path = "src/common/mem-prof" }
 common-memory-manager = { path = "src/common/memory-manager" }
-common-meta = { path = "src/common/meta" }
+common-meta = { path = "src/common/meta", default-features = false }
 common-options = { path = "src/common/options" }
 common-plugins = { path = "src/common/plugins" }
 common-pprof = { path = "src/common/pprof" }
@@ -355,18 +355,18 @@ common-telemetry = { path = "src/common/telemetry" }
 common-test-util = { path = "src/common/test-util" }
 common-time = { path = "src/common/time" }
 common-version = { path = "src/common/version" }
-common-wal = { path = "src/common/wal" }
+common-wal = { path = "src/common/wal", default-features = false }
 common-workload = { path = "src/common/workload" }
-datanode = { path = "src/datanode" }
+datanode = { path = "src/datanode", default-features = false }
 datatypes = { path = "src/datatypes" }
 file-engine = { path = "src/file-engine" }
 flow = { path = "src/flow" }
 frontend = { path = "src/frontend", default-features = false }
 index = { path = "src/index" }
 log-query = { path = "src/log-query" }
-log-store = { path = "src/log-store" }
+log-store = { path = "src/log-store", default-features = false }
 meta-client = { path = "src/meta-client" }
-meta-srv = { path = "src/meta-srv" }
+meta-srv = { path = "src/meta-srv", default-features = false }
 metric-engine = { path = "src/metric-engine" }
 mito-codec = { path = "src/mito-codec" }
 mito2 = { path = "src/mito2" }

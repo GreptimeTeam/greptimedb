@@ -86,6 +86,7 @@ use crate::procedure::ProcedureManagerListenerAdapter;
 use crate::procedure::drain_datanode::manager::DrainDatanodeManagerRef;
 use crate::procedure::region_migration::manager::RegionMigrationManagerRef;
 use crate::procedure::repartition::gc_requirement::RepartitionGcRequirementManagerRef;
+#[cfg(feature = "kafka-wal")]
 use crate::procedure::wal_prune::manager::WalPruneTickerRef;
 use crate::pubsub::{PublisherRef, SubscriptionManagerRef};
 use crate::region::flush_trigger::RegionFlushTickerRef;
@@ -804,6 +805,7 @@ pub struct Metasrv {
     cache_invalidator: CacheInvalidatorRef,
     leader_region_registry: LeaderRegionRegistryRef,
     topic_stats_registry: TopicStatsRegistryRef,
+    #[cfg(feature = "kafka-wal")]
     wal_prune_ticker: Option<WalPruneTickerRef>,
     region_flush_ticker: Option<RegionFlushTickerRef>,
     table_id_allocator: ResourceIdAllocatorRef,
@@ -987,6 +989,7 @@ impl Metasrv {
         if let Some(region_supervisor_ticker) = &self.region_supervisor_ticker {
             notifier.add_listener(region_supervisor_ticker.clone() as _);
         }
+        #[cfg(feature = "kafka-wal")]
         if let Some(wal_prune_ticker) = &self.wal_prune_ticker {
             notifier.add_listener(wal_prune_ticker.clone() as _);
         }
@@ -1435,6 +1438,7 @@ mod tests {
         };
 
         use crate::metasrv::builder::MetasrvBuilder;
+        #[cfg(feature = "kafka-wal")]
         use crate::procedure::wal_prune::manager::WalPruneTicker;
         use crate::region::flush_trigger::RegionFlushTicker;
 
@@ -1476,9 +1480,14 @@ mod tests {
             .unwrap();
         assert!(metasrv.election().is_none());
 
-        let (wal_prune_tx, _wal_prune_rx) = tokio::sync::mpsc::channel(8);
-        let wal_prune_ticker = Arc::new(WalPruneTicker::new(Duration::from_secs(60), wal_prune_tx));
-        metasrv.wal_prune_ticker = Some(wal_prune_ticker.clone());
+        #[cfg(feature = "kafka-wal")]
+        let wal_prune_ticker = {
+            let (wal_prune_tx, _wal_prune_rx) = tokio::sync::mpsc::channel(8);
+            let wal_prune_ticker =
+                Arc::new(WalPruneTicker::new(Duration::from_secs(60), wal_prune_tx));
+            metasrv.wal_prune_ticker = Some(wal_prune_ticker.clone());
+            wal_prune_ticker
+        };
 
         let (region_flush_tx, _region_flush_rx) = tokio::sync::mpsc::channel(8);
         let region_flush_ticker = Arc::new(RegionFlushTicker::new(
@@ -1497,6 +1506,7 @@ mod tests {
         metasrv.plugins().insert(customizer);
 
         assert!(!region_supervisor_ticker.has_tick_handle());
+        #[cfg(feature = "kafka-wal")]
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());
@@ -1506,6 +1516,7 @@ mod tests {
         metasrv.try_start().await.unwrap();
 
         assert!(region_supervisor_ticker.has_tick_handle());
+        #[cfg(feature = "kafka-wal")]
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_some());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_some());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_some());
@@ -1515,6 +1526,7 @@ mod tests {
         metasrv.shutdown().await.unwrap();
 
         assert!(!region_supervisor_ticker.has_tick_handle());
+        #[cfg(feature = "kafka-wal")]
         assert!(wal_prune_ticker.tick_handle.lock().unwrap().is_none());
         assert!(region_flush_ticker.tick_handle.lock().unwrap().is_none());
         assert!(gc_ticker.tick_handle.lock().unwrap().is_none());

@@ -26,6 +26,7 @@ pub mod test_util;
 #[cfg(test)]
 mod tests;
 pub mod utils;
+#[cfg(feature = "kafka-wal")]
 pub mod wal_prune;
 
 /// Rejects new work with [`RetryLater`](crate::error::Error::RetryLater) until the procedure

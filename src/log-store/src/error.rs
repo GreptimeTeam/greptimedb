@@ -19,6 +19,7 @@ use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_runtime::error::Error as RuntimeError;
+#[cfg(feature = "kafka-wal")]
 use common_wal::kafka::rskafka_client_error_to_retry_hint;
 use object_store::error::retry_hint_from_opendal_error;
 use serde_json::error::Error as JsonError;
@@ -144,6 +145,7 @@ pub enum Error {
         location: Location,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display(
         "Failed to build a Kafka client, broker endpoints: {:?}",
         broker_endpoints
@@ -156,6 +158,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display(
         "Failed to build a Kafka partition client, topic: {}, partition: {}",
         topic,
@@ -182,6 +185,7 @@ pub enum Error {
         location: Location,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display("Failed to produce batch records to Kafka"))]
     BatchProduce {
         #[snafu(implicit)]
@@ -190,6 +194,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display("Failed to read a record from Kafka, topic: {}", topic))]
     ConsumeRecord {
         topic: String,
@@ -199,6 +204,7 @@ pub enum Error {
         error: rskafka::client::error::Error,
     },
 
+    #[cfg(feature = "kafka-wal")]
     #[snafu(display("Failed to get the latest offset, topic: {}", topic))]
     GetOffset {
         topic: String,
@@ -497,6 +503,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(feature = "kafka-wal")]
 fn rskafka_client_error_to_status_code(error: &rskafka::client::error::Error) -> StatusCode {
     match error {
         rskafka::client::error::Error::Connection(_)
@@ -570,6 +577,7 @@ impl ErrorExt for Error {
                 StatusCode::StorageUnavailable
             }
             // Kafka producer related errors
+            #[cfg(feature = "kafka-wal")]
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }
@@ -593,6 +601,7 @@ impl ErrorExt for Error {
             | UnconfirmedWalEpochStart { .. }
             | ObjectStoreWalFailing { .. } => RetryHint::Retryable,
             ObjectStoreWalLeaseExpired { .. } => RetryHint::RetryAfterRouteRefresh,
+            #[cfg(feature = "kafka-wal")]
             BuildClient { error, .. }
             | BuildPartitionClient { error, .. }
             | BatchProduce { error, .. }

@@ -1132,7 +1132,7 @@ mod tests {
 /// `ContextProvider`, as they do inside metasrv's procedure manager.
 ///
 /// Requires a Kafka broker: `GT_KAFKA_ENDPOINTS=127.0.0.1:9092`.
-#[cfg(test)]
+#[cfg(all(test, feature = "kafka-wal"))]
 mod wal_prune_deadlock_tests {
     use std::assert_matches;
     use std::sync::Arc;

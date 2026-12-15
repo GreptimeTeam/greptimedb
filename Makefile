@@ -136,7 +136,7 @@ build-android-bin: ## Build greptime binary for android.
 	TARGET_DIR="${TARGET_DIR}" \
 	TARGET="${TARGET}" \
 	RELEASE="${RELEASE}" \
-	CARGO_BUILD_EXTRA_OPTS="--bin greptime --no-default-features"
+	CARGO_BUILD_EXTRA_OPTS="--bin greptime --no-default-features --features all-wal"
 
 .PHONY: strip-android-bin
 strip-android-bin: build-android-bin ## Strip greptime binary for android.
