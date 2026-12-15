@@ -81,6 +81,7 @@ tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 typetag.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
