@@ -2830,8 +2830,6 @@ mod tests {
         ordered_outputs: Mutex<Vec<bool>>,
         /// Whether each executed query asked the rollup cache to stay out of it.
         nocache: Mutex<Vec<bool>>,
-        /// Fixed scalar output returned for every query.
-        scalar_values: Option<Vec<(i64, f64)>>,
     }
 
     #[async_trait::async_trait]
@@ -2880,10 +2878,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(query.query().query.clone());
-            match &self.scalar_values {
-                Some(values) => Ok(scalar_output(values)),
-                None => Ok(Output::new_with_record_batches(RecordBatches::empty())),
-            }
+            Ok(Output::new_with_record_batches(RecordBatches::empty()))
         }
 
         async fn check_query_permission(&self, _: &[PromQuery], _: &QueryContextRef) -> Result<()> {
@@ -3062,7 +3057,6 @@ mod tests {
                     queries: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
                     nocache: Mutex::new(Vec::new()),
-                    scalar_values: None,
                 });
                 let app = axum::Router::new()
                     .route(
@@ -3193,7 +3187,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
             .with_prometheus_handler(handler.clone())
@@ -3307,7 +3300,6 @@ mod tests {
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
-                scalar_values: None,
             });
             let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
             if !explicit {
@@ -3345,7 +3337,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let state: PrometheusHandlerRef = handler.clone();
 
@@ -3402,7 +3393,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let state: PrometheusHandlerRef = handler.clone();
         instant_query(
@@ -3462,7 +3452,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let response = range_query(
             None,
@@ -3504,7 +3493,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         })
     }
 
@@ -3647,7 +3635,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let response = range_query(
             None,
@@ -3693,33 +3680,7 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         })
-    }
-
-    /// One unlabeled scalar series with one sample per timestamp.
-    fn scalar_output(values: &[(i64, f64)]) -> Output {
-        let schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new(
-                "ts",
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
-            ),
-            ColumnSchema::new("scalar(val)", ConcreteDataType::float64_datatype(), false),
-        ]));
-        let batch = RecordBatch::new(
-            schema.clone(),
-            vec![
-                Arc::new(datatypes::vectors::TimestampMillisecondVector::from_values(
-                    values.iter().map(|(timestamp, _)| *timestamp),
-                )) as _,
-                Arc::new(datatypes::vectors::Float64Vector::from_values(
-                    values.iter().map(|(_, value)| *value),
-                )) as _,
-            ],
-        )
-        .unwrap();
-        Output::new_with_record_batches(RecordBatches::try_new(schema, vec![batch]).unwrap())
     }
 
     /// Runs a range query over the grid 0s, 15s, 30s, 45s and returns its response with the
@@ -3775,65 +3736,6 @@ mod tests {
         .await;
         let queries = handler.queries.lock().unwrap().clone();
         (response, queries)
-    }
-
-    /// A scalar over several metrics is one unlabeled series, one value per step.
-    #[tokio::test]
-    async fn range_query_reports_a_multi_metric_scalar_as_one_series() {
-        // cpu_user holds 10 at 0s and 11 at 15s, cpu_system 20 at 0s and 21 at 30s, with a 10s
-        // lookback: one sample at 15s and at 30s, none at 0s or 45s because both or neither metric
-        // holds one there.
-        for (query, expected) in [
-            (
-                r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
-                [f64::NAN, 11.0, 21.0, f64::NAN],
-            ),
-            (
-                r#"scalar(sum({__name__=~"cpu_user|cpu_system"}))"#,
-                [30.0, 11.0, 21.0, f64::NAN],
-            ),
-        ] {
-            let values = expected
-                .iter()
-                .enumerate()
-                .map(|(step, value)| (step as i64 * 15_000, *value))
-                .collect::<Vec<_>>();
-            let handler = Arc::new(TestPrometheusHandler {
-                fused_series_planner: true,
-                catalog_manager: MemoryCatalogManager::new(),
-                deny_operation: false,
-                denied_table: None,
-                metric_names: Vec::new(),
-                label_metric_names: Vec::new(),
-                label_lookups: Mutex::new(Vec::new()),
-                queries: Mutex::new(Vec::new()),
-                ordered_outputs: Mutex::new(Vec::new()),
-                nocache: Mutex::new(Vec::new()),
-                scalar_values: Some(values),
-            });
-            let (response, queries) = evaluated_range_query(handler, query, Some(true)).await;
-
-            assert_eq!(vec![query.to_string()], queries, "{query}");
-            assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
-
-            let json = serde_json::to_value(&response).unwrap();
-            assert_eq!("matrix", json["data"]["resultType"], "{query}");
-            let series = json["data"]["result"].as_array().unwrap();
-            assert_eq!(1, series.len(), "{query}: {series:?}");
-            assert_eq!(serde_json::json!({}), series[0]["metric"], "{query}");
-
-            let reported = series[0]["values"].as_array().unwrap();
-            assert_eq!(expected.len(), reported.len(), "{query}: {reported:?}");
-            for (index, expected) in expected.into_iter().enumerate() {
-                assert_eq!(
-                    index as f64 * 15.0,
-                    reported[index][0].as_f64().unwrap(),
-                    "{query}"
-                );
-                let value = reported[index][1].as_str().unwrap().parse::<f64>().unwrap();
-                assert_eq!(expected.to_bits(), value.to_bits(), "{query}");
-            }
-        }
     }
 
     /// A multi-metric selector is evaluated once as written, not once per metric.
@@ -3951,7 +3853,7 @@ mod tests {
             (r#"denied + {__name__=~"cpu.*"}"#, false, Some("denied")),
         ] {
             let handler = Arc::new(TestPrometheusHandler {
-                fused_series_planner: false,
+                fused_series_planner: true,
                 catalog_manager: MemoryCatalogManager::new(),
                 deny_operation,
                 denied_table,
@@ -3961,7 +3863,6 @@ mod tests {
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
-                scalar_values: None,
             });
             let (response, queries) = evaluated_range_query(handler, query, Some(true)).await;
             assert_eq!(
@@ -3986,7 +3887,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let query_ctx = QueryContext::with("promql_timer_test", "parse_error");
         let db = query_ctx.get_db_string();
@@ -4041,7 +3941,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         })
     }
 
@@ -4196,7 +4095,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         })
     }
 
@@ -4341,7 +4239,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let state: PrometheusHandlerRef = handler.clone();
         let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -5080,7 +4977,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         let response = labels_query(
@@ -5634,7 +5530,6 @@ mod tests {
                 queries: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
-                scalar_values: None,
             })),
             Query(MetadataQuery::default()),
             Extension(query_ctx.clone()),
@@ -5653,7 +5548,6 @@ mod tests {
             queries: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
-            scalar_values: None,
         });
         let response = metadata_query(
             None,
