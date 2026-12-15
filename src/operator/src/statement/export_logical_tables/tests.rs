@@ -811,11 +811,12 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
                 .unwrap(),
         );
         let store = store.layer(object_store::layers::CapabilityOverrideLayer::new(
-            move |mut capability| {
+            move |capability| {
                 if packed {
-                    capability.write_multi_max_size = Some(256);
+                    capability.with_write_multi_max_size(Some(256))
+                } else {
+                    capability
                 }
-                capability
             },
         ));
         let packed = packed
@@ -947,9 +948,8 @@ async fn metric_fallback_and_ordinary_preserve_ambiguous_commits() {
     });
     let store = ObjectStore::new(object_store::services::Memory::default())
         .unwrap()
-        .layer(CapabilityOverrideLayer::new(|mut capability| {
-            capability.write_with_if_not_exists = false;
-            capability
+        .layer(CapabilityOverrideLayer::new(|capability| {
+            capability.with_write_with_if_not_exists(false)
         }))
         .layer(
             MockLayerBuilder::default()
@@ -957,7 +957,7 @@ async fn metric_fallback_and_ordinary_preserve_ambiguous_commits() {
                 .build()
                 .unwrap(),
         );
-    assert!(!store.info().capability().write_with_if_not_exists);
+    assert!(!store.info().capability().write_with_if_not_exists());
     let rows = || stream(vec![batch(vec![Some(1025)], vec![Some("a")])]);
     assert!(
         export_stream(
