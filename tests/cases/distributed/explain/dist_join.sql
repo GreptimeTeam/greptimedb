@@ -211,6 +211,66 @@ WHERE p.p_id < 200
 GROUP BY b.b_id
 ORDER BY b.b_id;
 
+-- The group of key 10 below is unbalanced across the two probe regions and spans both of them:
+-- the probe rows `p_id` 2 and 6 are in the region `p_id < 100` and join both build rows of key
+-- 10 (601, 602 and 701, 702), while `p_id` 101 is in the region `100 <= p_id < 200` and joins the
+-- same two build rows (601, 602). The six values sum to 3809, so AVG(p.p_val + b.b_val) is
+-- 3809/6 = 634.8333333333334; averaging the two region averages instead would give 626.5.
+--
+-- Without the session opt-in the join runs on the frontend and the aggregate runs above it.
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = false;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- With the opt-in the join is broadcast and the partial state aggregate runs in the regions
+-- above the join, while the merge aggregate runs on the frontend over the state of both probe
+-- regions: AVG is a steppable aggregate, so its lower state is absorbed into the remote join
+-- template of the `MaterializeBroadcastJoin` stage.
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = true;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The rewritten plan returns the same average as the plain one.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;
