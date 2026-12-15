@@ -20,6 +20,7 @@ use common_base::readable_size::ReadableSize;
 use common_telemetry::{error, info, warn};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use tokio::time::MissedTickBehavior;
 
 use crate::common::ObjectStoreConfig;
 use crate::data::export_v2::data::{CopyOptions, build_copy_target, execute_copy_database};
@@ -144,6 +145,10 @@ fn chunk_parallelism_warning(
         format!(
             "--chunk-parallelism {chunk_parallelism} has no effect because the export is one chunk; \
              split it with a --chunk-time-window shorter than the --start-time to --end-time range"
+        )
+    } else if chunks_left == 1 {
+        format!(
+            "--chunk-parallelism {chunk_parallelism} has no effect because only 1 chunk is left to export"
         )
     } else {
         format!(
@@ -587,6 +592,8 @@ async fn copy_schema(
         tokio::time::Instant::now() + COPY_HEARTBEAT_INTERVAL,
         COPY_HEARTBEAT_INTERVAL,
     );
+    // The default `Burst` would log every missed heartbeat at once after a stall.
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let output = loop {
         tokio::select! {
             output = &mut copy => break output?,
@@ -740,6 +747,10 @@ mod tests {
         assert_eq!(
             chunk_parallelism_warning(8, 3, 10).unwrap(),
             "--chunk-parallelism 8 exceeds the 3 chunks left to export, so at most 3 run at once"
+        );
+        assert_eq!(
+            chunk_parallelism_warning(8, 1, 2).unwrap(),
+            "--chunk-parallelism 8 has no effect because only 1 chunk is left to export"
         );
     }
 
