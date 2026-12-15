@@ -34,6 +34,7 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
 use frontend::instance::Instance;
 use query::datafusion::{QUERY_FALLBACK_HINT, QUERY_PARALLELISM_HINT};
 use query::dist_plan::MergeScanExec;
@@ -20597,6 +20598,250 @@ async fn distributed_native_promql_over_a_time_partitioned_narthex_table_matches
         .build(false)
         .await;
     assert_time_split_narthex_matches_reference(cluster.fe_instance()).await;
+}
+
+/// Two datanodes serve a tag-partitioned logical metric whose series are whole in one region:
+/// direct `rate` ships evaluated frames from the region that evaluated it, while `sum(rate)` keeps
+/// partial aggregate state in the regions and the final fold on the frontend.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_rate_pushdown")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE rate_probe_phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(job, instance)) \
+         PARTITION ON COLUMNS (job) (job < 'db', job >= 'db') ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        QueryContext::arc(),
+    )
+    .await;
+    execute_all(
+        &instance,
+        "CREATE TABLE rate_probe (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(job, instance)) ENGINE=metric \
+         WITH ('on_physical_table'='rate_probe_phy')",
+        QueryContext::arc(),
+    )
+    .await;
+    // `val` grows by `k` every 30s, so `rate(rate_probe[5m])` is `k/30` per second at every
+    // timestamp in `[300s, 600s]`, where the 5m window is fully covered, for `k` = 1..=4.
+    for (times, flush) in [
+        (0..=300u32, true),
+        (330..=570u32, true),
+        (600..=600u32, false),
+    ] {
+        let rows = [("api", "0"), ("api", "1"), ("db", "0"), ("db", "1")]
+            .into_iter()
+            .zip(1u32..)
+            .flat_map(|((job, instance), k)| {
+                times.clone().step_by(30).map(move |t| {
+                    format!(
+                        "('{job}', '{instance}', {}, {})",
+                        u64::from(t) * 1000,
+                        k * (t / 30) + 1
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        execute_all(
+            &instance,
+            &format!("INSERT INTO rate_probe (job, instance, ts, val) VALUES {rows}"),
+            QueryContext::arc(),
+        )
+        .await;
+        if flush {
+            execute_all(
+                &instance,
+                "ADMIN FLUSH_TABLE('rate_probe_phy')",
+                QueryContext::arc(),
+            )
+            .await;
+        }
+    }
+
+    for (expression, folded) in [
+        ("rate(rate_probe[5m])", false),
+        ("sum(rate(rate_probe[5m]))", true),
+    ] {
+        let before = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+        cluster.reset_network_do_get_peak();
+        let output = instance
+            .do_query(
+                &format!("TQL EVAL (300, 600, '60s') {expression}"),
+                native_query_context(true, 2),
+            )
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{expression}: {error:?}"));
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .unwrap_or_else(|| panic!("{expression}: no frontend physical plan"));
+        let display = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        let nodes = native_plan_nodes(&plan);
+        let shape = native_plan_shape(&plan);
+        let (_, rows) = native_labelled_rows(output).await;
+        let after = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+
+        let timestamps = rows
+            .iter()
+            .map(|row| row.0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            timestamps,
+            vec![300_000, 360_000, 420_000, 480_000, 540_000, 600_000],
+            "{expression}: {rows:?}"
+        );
+        if folded {
+            assert_eq!(rows.len(), 6, "{expression}: {rows:?}");
+            for (ts, labels, value) in &rows {
+                assert!(labels.is_empty(), "{expression} at {ts}: {labels:?}");
+                assert!(
+                    (value - 10.0 / 30.0).abs() <= 1e-9,
+                    "{expression} at {ts}: {value}"
+                );
+            }
+        } else {
+            assert_eq!(rows.len(), 24, "{expression}: {rows:?}");
+            for (ts, labels, value) in &rows {
+                let slope = match (
+                    labels.get("job").map(String::as_str),
+                    labels.get("instance").map(String::as_str),
+                ) {
+                    (Some("api"), Some("0")) => 1.0 / 30.0,
+                    (Some("api"), Some("1")) => 2.0 / 30.0,
+                    (Some("db"), Some("0")) => 3.0 / 30.0,
+                    (Some("db"), Some("1")) => 4.0 / 30.0,
+                    other => panic!("{expression} at {ts}: unexpected series {other:?}"),
+                };
+                assert!(
+                    (value - slope).abs() <= 1e-9,
+                    "{expression} at {ts} for {labels:?}: {value} != {slope}"
+                );
+            }
+        }
+        assert!(
+            nodes.iter().any(|node| node.name() == "FusedSeriesExec"),
+            "{expression}: the native route must run: {display}"
+        );
+        assert!(
+            !shape.regions_per_scan.is_empty()
+                && shape.regions_per_scan.iter().all(|regions| *regions == 2),
+            "{expression}: every scan selects both tag regions: {display}"
+        );
+        assert_eq!(
+            shape.routers,
+            usize::from(folded),
+            "{expression}: only the fold gathers the regions into one partition: {display}"
+        );
+        assert!(
+            shape
+                .scan_orderings
+                .iter()
+                .all(|ordering| ordering.as_deref() == Some("contiguous")),
+            "{expression}: the tag partition keeps every series whole inside one region: {display}"
+        );
+
+        let scans = nodes
+            .iter()
+            .filter_map(|node| node.downcast_ref::<MergeScanExec>())
+            .collect::<Vec<_>>();
+        assert_eq!(scans.len(), 1, "{expression}: one merge scan: {display}");
+        let scan = scans[0];
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{expression}: wire schema: {error}"));
+        assert_eq!(
+            declaration.content(),
+            if folded {
+                FrameContent::AggregateState
+            } else {
+                FrameContent::Evaluated
+            },
+            "{expression}: {display}"
+        );
+        assert_eq!(
+            declaration.labels(),
+            FrameLabelMode::Explicit,
+            "{expression}: named series cross the wire: {display}"
+        );
+        let remote = format!("{scan:?}");
+        assert!(
+            remote.contains("FusedSeries") && !remote.contains("RawSeriesSource"),
+            "{expression}: the regions run the native node instead of shipping raw samples: {remote}"
+        );
+        if folded {
+            assert!(
+                remote.contains("stage: Partial") && remote.contains("AggregateState"),
+                "{expression}: the regions export partial aggregate state: {remote}"
+            );
+            assert!(
+                display.contains("Aggregate: sum by [] final")
+                    && display.contains("Input: aggregate state"),
+                "{expression}: the frontend folds the partial states: {display}"
+            );
+        } else {
+            assert!(
+                remote.contains("function: Rate") && !remote.contains("stage: Partial"),
+                "{expression}: the regions evaluate rate: {remote}"
+            );
+            assert!(
+                display.contains("Input: evaluated samples"),
+                "{expression}: the frontend reads the shipped evaluated frames: {display}"
+            );
+        }
+        assert_eq!(
+            cluster.network_do_get_active(),
+            0,
+            "{expression}: every response body is finished"
+        );
+        let peak_do_get = cluster.network_do_get_peak_active();
+        assert!(
+            peak_do_get > 0,
+            "{expression}: the region reads travel over the datanode network addresses"
+        );
+        let served = before
+            .iter()
+            .map(|(id, requests)| {
+                let after_requests = after.get(id).copied().unwrap_or_default();
+                (*id, after_requests - *requests)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            served.len(),
+            2,
+            "{expression}: both datanodes are instrumented: {before:?} -> {after:?}"
+        );
+        assert!(
+            served.iter().all(|(_, requests)| *requests > 0),
+            "{expression}: both datanodes serve the scan: {served:?}"
+        );
+    }
 }
 
 /// A narthex table partitioned on its sample value keeps every write, so one series can hold
