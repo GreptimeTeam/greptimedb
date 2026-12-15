@@ -188,6 +188,14 @@ async fn wait_written(write: JoinHandle<Result<AffectedRows, BoxedError>>) -> Af
     result.expect("the write never went on").unwrap().unwrap()
 }
 
+/// Waits until a write fails with `code`.
+async fn wait_refused(write: JoinHandle<Result<AffectedRows, BoxedError>>, code: StatusCode) {
+    let result = tokio::time::timeout(WAIT, write).await;
+    let error = result.expect("the write never failed").unwrap();
+    let error = error.unwrap_err();
+    assert_eq!(code, error.status_code(), "{error:?}");
+}
+
 fn last_entry_id(region: &MitoRegionRef) -> u64 {
     region.version_control.current().last_entry_id
 }
@@ -257,12 +265,15 @@ async fn test_worker_submits_while_a_write_is_in_flight() {
     assert_eq!(2, count_rows(&engine, b).await);
 }
 
+/// A failed append fails its own write, and a skip-WAL write behind it still applies.
 #[tokio::test]
-async fn test_failed_append_fails_every_inflight_write() {
+async fn test_failed_append_fails_its_write() {
     let mut env = TestEnv::with_prefix("pipeline-append-fails").await;
     let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
     let region_id = RegionId::new(1, 1);
     let (table_dir, schema) = create_region(&engine, region_id).await;
+    let other = RegionId::new(1, 2);
+    create_region(&engine, other).await;
     let region = engine.get_region(region_id).unwrap();
 
     log_store.hold_creates();
@@ -270,10 +281,16 @@ async fn test_failed_append_fails_every_inflight_write() {
     wait_parked(&log_store, 1).await;
     let write_b = put_range(&engine, region_id, &schema, 3, 5);
     wait_parked(&log_store, 2).await;
+    let (paused, resume) = test_hooks::pause_after_round(&engine.get_region(other).unwrap());
+    let skipped = put(&engine, other, rows_of(&schema, build_rows(0, 1)), true);
+    assert_eq!(3, wait_paused(paused).await);
+    resume.send(()).unwrap();
     log_store.fail_creates();
     log_store.release_creates();
     write_a.await.unwrap().unwrap_err();
     write_b.await.unwrap().unwrap_err();
+    assert_eq!(1, wait_written(skipped).await);
+    assert_eq!(1, count_rows(&engine, other).await);
     assert_eq!(0, count_rows(&engine, region_id).await);
     assert_eq!(0, region.version_control.committed_sequence());
     assert_eq!(0, last_entry_id(&region));
@@ -281,10 +298,7 @@ async fn test_failed_append_fails_every_inflight_write() {
     log_store.allow_creates();
     assert_eq!(
         1,
-        put_range(&engine, region_id, &schema, 5, 6)
-            .await
-            .unwrap()
-            .unwrap()
+        wait_written(put_range(&engine, region_id, &schema, 5, 6)).await
     );
     reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
     let rows = scan_rows(&engine, region_id).await;
@@ -424,16 +438,8 @@ async fn test_inflight_writes_of_all_workers_reject_writes() {
     let request = RegionRequest::BulkInserts(build_bulk_insert_request(b, 50));
     let write_b = send_request(&engine, b, request);
     assert_eq!(1, wait_paused(paused).await);
-    let error = tokio::time::timeout(WAIT, put_range(&engine, c, &schema, 0, 50))
-        .await
-        .expect("the engine admitted the write")
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        StatusCode::StorageUnavailable,
-        error.status_code(),
-        "{error:?}"
-    );
+    let rejected = put_range(&engine, c, &schema, 0, 50);
+    wait_refused(rejected, StatusCode::StorageUnavailable).await;
     resume.send(()).unwrap();
 
     log_store.release_creates();
@@ -445,10 +451,7 @@ async fn test_inflight_writes_of_all_workers_reject_writes() {
     }
     assert_eq!(
         50,
-        put_range(&engine, c, &schema, 0, 50)
-            .await
-            .unwrap()
-            .unwrap()
+        wait_written(put_range(&engine, c, &schema, 0, 50)).await
     );
 }
 
@@ -480,8 +483,7 @@ async fn test_inflight_write_counts_only_requests_it_took() {
     let dropped = put(&engine, missing, rows_of(&schema, big), false);
     wait_until(|| worker.queued_requests() == 2).await;
     resume.send(()).unwrap();
-    let error = dropped.await.unwrap().unwrap_err();
-    assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
+    wait_refused(dropped, StatusCode::RegionNotFound).await;
     wait_parked(&log_store, 2).await;
     let third = put_range(&engine, region_id, &schema, 2, 3);
     wait_parked(&log_store, 3).await;
@@ -506,17 +508,20 @@ async fn test_rejected_write_leaves_nothing_in_flight() {
     let held = put_range(&engine, region_id, &schema, 0, 1);
     assert_eq!(1, wait_paused(paused).await);
     resume.send(()).unwrap();
-    let (paused, resume) = test_hooks::pause_after_round(&region);
-    let request = RegionPutRequest {
-        skip_wal: false,
-        rows: rows_of(&schema, build_rows(1, 2)),
-        hint: None,
-        partition_expr_version: Some(u64::MAX),
-    };
-    let rejected = send_request(&engine, region_id, RegionRequest::Put(request));
-    assert_eq!(1, wait_paused(paused).await);
-    resume.send(()).unwrap();
-    rejected.await.unwrap().unwrap_err();
+    // A write without rows passes the same checks.
+    for rows in [build_rows(1, 2), Vec::new()] {
+        let (paused, resume) = test_hooks::pause_after_round(&region);
+        let request = RegionPutRequest {
+            skip_wal: false,
+            rows: rows_of(&schema, rows),
+            hint: None,
+            partition_expr_version: Some(u64::MAX),
+        };
+        let rejected = send_request(&engine, region_id, RegionRequest::Put(request));
+        assert_eq!(1, wait_paused(paused).await);
+        resume.send(()).unwrap();
+        wait_refused(rejected, StatusCode::InvalidArguments).await;
+    }
 
     log_store.release_creates();
     assert_eq!(1, held.await.unwrap().unwrap());
@@ -658,11 +663,8 @@ async fn test_downgrade_waits_for_inflight_write() {
         panic!("unexpected response {response:?}");
     };
     assert!(success.last_entry_id().unwrap() >= written_through);
-    let error = put_range(&engine, region_id, &schema, 3, 4)
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(StatusCode::RegionNotReady, error.status_code(), "{error:?}");
+    let refused = put_range(&engine, region_id, &schema, 3, 4);
+    wait_refused(refused, StatusCode::RegionNotReady).await;
 }
 
 #[tokio::test]
@@ -927,10 +929,7 @@ async fn test_finished_flush_waits_for_the_writes_it_retries() {
     let region_id = RegionId::new(1, 1);
     let (_, schema) = create_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    put_range(&engine, region_id, &schema, 0, 2)
-        .await
-        .unwrap()
-        .unwrap();
+    wait_written(put_range(&engine, region_id, &schema, 0, 2)).await;
     set_write_buffer_size_to_current_usage(&engine, region_id).await;
 
     log_store.hold_creates();
@@ -1106,16 +1105,8 @@ async fn test_inflight_writes_count_toward_staging_limit() {
     log_store.hold_creates();
     let held = put_range(&engine, region_id, &schema, 0, 50);
     wait_parked(&log_store, 1).await;
-    let error = tokio::time::timeout(WAIT, put_range(&engine, other, &schema, 0, 1))
-        .await
-        .expect("the staging region admitted the write")
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        StatusCode::StorageUnavailable,
-        error.status_code(),
-        "{error:?}"
-    );
+    let rejected = put_range(&engine, other, &schema, 0, 1);
+    wait_refused(rejected, StatusCode::StorageUnavailable).await;
 
     engine
         .set_region_role(region_id, RegionRole::Leader)

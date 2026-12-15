@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use api::v1::OpType;
 use common_telemetry::{debug, error};
@@ -96,13 +96,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.inflight_writes.queue.len(),
             reason.as_str()
         );
-        let _timer = WRITE_DRAIN_ELAPSED
-            .with_label_values(&[reason.as_str()])
-            .start_timer();
+        let mut waited = Duration::ZERO;
         while !self.inflight_writes.is_empty() {
+            let start = Instant::now();
             let result = self.inflight_writes.wait_front().await;
+            waited += start.elapsed();
             self.apply_front_write(result).await;
         }
+        WRITE_DRAIN_ELAPSED
+            .with_label_values(&[reason.as_str()])
+            .observe(waited.as_secs_f64());
     }
 
     /// Applies the front write in flight, whose append completed with `result`, and the writes

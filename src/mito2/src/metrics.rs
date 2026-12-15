@@ -129,10 +129,11 @@ lazy_static! {
             "mito submitted write batches waiting to be applied in each worker",
             &[WORKER_LABEL]
         ).unwrap();
-    /// Elapsed time a worker waits for its writes in flight, by the reason it waits.
+    /// Elapsed time a worker waits for the appends of its writes in flight, by the reason it
+    /// waits. It does not include applying them.
     pub static ref WRITE_DRAIN_ELAPSED: HistogramVec = register_histogram_vec!(
             "greptime_mito_write_drain_elapsed",
-            "mito elapsed time waiting for writes in flight",
+            "mito elapsed time waiting for the appends of writes in flight",
             &[DRAIN_REASON],
             // 0.001 ~ 100
             exponential_buckets(0.001, 10.0, 6).unwrap(),

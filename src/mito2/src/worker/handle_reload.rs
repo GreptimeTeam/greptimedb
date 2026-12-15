@@ -28,14 +28,25 @@ use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Returns whether the region waits for a reload that no catchup or flush holds back. A flush
-    /// of the old instance would report to the replacement, so the reload waits until the flush
-    /// reports here, which checks again. The region may still be a leader while it is fenced, so
-    /// callers check that it is a follower.
+    /// Returns whether the region waits for a reload that may start now. A flush of the old
+    /// instance would report to the replacement, so the reload waits until the flush reports
+    /// here, which checks again.
     pub(crate) fn can_start_reload(&self, region: &MitoRegionRef) -> bool {
-        region.manifest_ctx.is_reload_pending()
-            && !self.catchup_regions.is_region_exists(region.region_id)
-            && !self.flush_scheduler.is_flush_requested(region.region_id)
+        let region_id = region.region_id;
+        if !region.manifest_ctx.is_reload_pending()
+            || self.catchup_regions.is_region_exists(region_id)
+            || self.flush_scheduler.is_flush_requested(region_id)
+        {
+            return false;
+        }
+        if !region.is_follower() {
+            warn!(
+                "Region {region_id} waits for a reload but is {:?}, not reloading it",
+                region.state()
+            );
+            return false;
+        }
+        true
     }
 
     /// Starts reloading the region from its manifest and this node's WAL if a manifest version
@@ -51,13 +62,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // The worker drained its writes in flight before it got here and a Follower takes no
         // writes, so every acknowledged write has an entry id at or below the one read below.
         debug_assert!(self.inflight_writes.is_empty());
-        if !region.is_follower() {
-            warn!(
-                "Region {region_id} waits for a reload but is {:?}, not reloading it",
-                region.state()
-            );
-            return;
-        }
         let opener = match self.region_reopener(&region) {
             Ok(opener) => opener.skip_wal_replay(false),
             Err(e) => {
