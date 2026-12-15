@@ -31,8 +31,9 @@ build-time dictionary.
 
 ## Wire specification
 
-The header and `NXSERIES` trailer both carry version 1. Region manifests
-containing series indexes must record `catalog_tail_size`. Rebuild indexes
+The header and `NXSERIES` trailer both carry the file version, 2 for current
+writers. Region manifests containing series indexes must record
+`catalog_tail_size`. Rebuild indexes
 after [reingesting the samples](mito-samples.md#json-descriptor).
 
 Each row represents one canonical sparse primary key. Two series that share
@@ -208,7 +209,7 @@ The metadata is a tree that maps identifier ranges to column locations:
 - The **root page** is the tree's entrypoint, referenced by the trailer. It is
   either a leaf or an internal page; there is no separate root page encoding.
 
-Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+Versions 1 and 2 use depth 0 for an empty final part, depth 1 for a leaf root, and
 depth 2 for an internal root. Internal pages cannot occur below the root.
 
 Each page is encoded and compressed independently. The diagrams below show its
@@ -416,7 +417,7 @@ frame content checksum.
 ## Codec selection and evolution
 
 Encoding IDs have separate column and metadata namespaces. IDs are explicitly
-assigned and never reused. Version 1 supports:
+assigned and never reused. Versions 1 and 2 support:
 
 | Namespace | ID | Meaning |
 | --- | ---: | --- |
@@ -439,7 +440,7 @@ A new encoding gets a new ID and its own documented payload interpretation;
 it can coexist with older encodings in the same file. A codec can define its
 own payload prefix for parameters. A new compression method likewise receives
 a new ID. Neither change requires rewriting the outer layout. Changing the outer structures or the meaning of an existing field
-requires a new file version. Reserved fields must remain zero in version 1.
+requires a new file version. Reserved fields must remain zero in versions 1 and 2.
 
 Unknown versions, reserved bits, or metadata codecs fail open/read explicitly.
 An unknown column codec may be skipped when its column is neither projected nor
@@ -448,7 +449,7 @@ It must never be interpreted as null or silently decoded with a default codec.
 
 ## Format limits
 
-Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+Versions 1 and 2 use depth 0 for an empty final part, depth 1 for a leaf root, and
 depth 2 for an internal root. At most 1,365 leaf references fit in the root. An
 artifact may use additional parts when that limit is reached.
 Part size and block packing choices do not alter the wire layout.

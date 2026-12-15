@@ -397,11 +397,12 @@ impl ColumnarReader {
                     let tsids = read_integers(&area, block, TSID_COLUMN, &mut metrics).await?;
                     let counts = read_integers(&area, block, ROW_COUNT_COLUMN, &mut metrics).await?;
                     let bounds = match manifest.time_bounds {
-                        Some(time_bounds) => Some((
-                            time_bounds,
-                            read_integers(&area, block, MIN_TS_COLUMN, &mut metrics).await?,
-                            read_integers(&area, block, MAX_TS_COLUMN, &mut metrics).await?,
-                        )),
+                        Some(time_bounds) => {
+                            let mins = read_integers(&area, block, MIN_TS_COLUMN, &mut metrics).await?;
+                            let maxs = read_integers(&area, block, MAX_TS_COLUMN, &mut metrics).await?;
+                            check_time_bounds(&mins, &maxs)?;
+                            Some((time_bounds, mins, maxs))
+                        }
                         None => None,
                     };
                     // Block metadata lists only physically present tag chunks.
@@ -986,6 +987,19 @@ async fn cached_block_projection(
     Ok(true)
 }
 
+/// A reversed range would silently prune a live series instead of failing the read, which
+/// lets discovery fall back to samples.
+fn check_time_bounds(mins: &[u64], maxs: &[u64]) -> Result<()> {
+    require(
+        mins.len() == maxs.len()
+            && mins
+                .iter()
+                .zip(maxs)
+                .all(|(min, max)| (*min as i64) <= (*max as i64)),
+        "reversed series time bounds",
+    )
+}
+
 async fn read_block(
     area: &PartArea,
     block: &Block,
@@ -1063,6 +1077,7 @@ async fn read_block(
         let (Decoded::Integers(min), Decoded::Integers(max)) = (min.as_ref(), max.as_ref()) else {
             return Err(invalid("missing series time bound columns"));
         };
+        check_time_bounds(min, max)?;
         let before = selected.len();
         selected.retain(|&i| {
             start.is_none_or(|s| bounds.value(max[i] as i64) >= s)

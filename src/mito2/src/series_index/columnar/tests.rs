@@ -2079,6 +2079,47 @@ async fn appended_time_bounds_merge_into_the_writer_unit() {
     );
 }
 
+#[tokio::test]
+async fn reversed_time_bounds_fail_the_read() {
+    let store = store();
+    let meta = metadata();
+    let entry = entry();
+    let mut writer = ColumnarSeriesFormat::default()
+        .narthex_writer(meta.clone(), store.clone(), entry.file_id, &region_dir())
+        .unwrap();
+    let key = new_sparse_primary_key(&["a"], &meta, 1, 1);
+    let ms = Timestamp::new_millisecond;
+    writer
+        .append_key(&key, 1, ms(120_000), ms(0))
+        .await
+        .unwrap();
+    let handle = handle_of(entry, writer).await;
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+    let mut req = request(&[TSID_COLUMN]);
+    req.time_range = TimestampRange::new(ms(30_000), ms(90_000));
+    let error = reader
+        .read(req)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("reversed series time bounds"),
+        "{error}"
+    );
+    let error = reader
+        .read_full_keys(self::entry().time_range)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("reversed series time bounds"),
+        "{error}"
+    );
+}
+
 async fn tsids_in(reader: &dyn FormatReader, range: Option<TimestampRange>) -> Vec<u64> {
     let mut req = request(&[TSID_COLUMN]);
     req.time_range = range;
