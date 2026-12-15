@@ -515,9 +515,8 @@ impl ScanRegion {
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
-        // Only SeqScan consumes a split. Other scanners can still use a
-        // full count when every source is covered.
-        let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
+        // SeqScan and UnorderedScan can both preserve the residual ranges.
+        let allow_partial = !self.use_series_scan();
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
