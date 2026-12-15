@@ -31,6 +31,9 @@ impl MetricEngineInner {
         req: RegionCloseRequest,
     ) -> Result<AffectedRows> {
         let data_region_id = utils::to_data_region_id(region_id);
+        let _lifecycle_guard = self
+            .lock_physical_region_lifecycle_if_not_logical(region_id)
+            .await;
         if self
             .state
             .read()
