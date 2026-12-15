@@ -490,16 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn test_partitioned_fst_config() {
-        let config: MitoConfig = toml::from_str("[inverted_index]").unwrap();
-        assert!(!config.inverted_index.experimental_partitioned_fst);
-        let config: MitoConfig =
-            toml::from_str("[inverted_index]\nexperimental_partitioned_fst = true").unwrap();
-        let restored: MitoConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert!(restored.inverted_index.experimental_partitioned_fst);
-    }
-
-    #[test]
     fn test_series_index_config() {
         assert_eq!(
             MitoConfig::default().experimental_series_index_maintenance_interval,

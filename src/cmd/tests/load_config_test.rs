@@ -204,6 +204,7 @@ fn test_datanode_startup_loads_quoted_source_paths() {
         .unwrap();
     assert_eq!(opts.component.logging.level.as_deref(), Some("warn"));
     let mito = find_mito(&opts.component.region_engine);
+    assert!(!mito.inverted_index.experimental_partitioned_fst);
     assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
     assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
 }

@@ -6,6 +6,3 @@ from_range = [">=v1.2.0"]
 to_range = ["=v1.2.0", "=v1.2.1"]
 features = ["table", "wal", "downgrade", "append", "preserve_row_sequence", "sst", "float", "byte_stream_split", "encoding", "inverted_index"]
 owner = "metasrv"
-
-[old_config]
-datanode = "partitioned-fst.toml"

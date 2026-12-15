@@ -220,9 +220,9 @@ def run_downgrade_for_version(
             "--topology",
             topology,
             "--test-filter",
-            "^downgrade_compatibility$",
+            "^(downgrade_compatibility|partitioned_fst_downgrade)$",
             "--expect-cases",
-            "1",
+            "2" if topology == "distributed" else "1",
         ]
 
         run_compat(
