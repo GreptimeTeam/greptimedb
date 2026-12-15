@@ -55,71 +55,9 @@ pub(crate) async fn unset(State(handler): State<MaintenanceHandler>) -> AdminRes
 }
 
 impl MaintenanceHandler {
-    pub(crate) async fn get_maintenance(&self) -> crate::Result<MaintenanceResponse> {
-        let enabled = self
-            .metasrv
-            .runtime_switch_manager()
-            .maintenance_mode()
-            .await
-            .context(RuntimeSwitchManagerSnafu)?;
-        Ok(MaintenanceResponse { enabled })
-    }
-
-    pub(crate) async fn set_maintenance(&self) -> crate::Result<MaintenanceResponse> {
-        util::ensure_leader(&self.metasrv)?;
-        self.metasrv
-            .runtime_switch_manager()
-            .set_maintenance_mode()
-            .await
-            .context(RuntimeSwitchManagerSnafu)?;
-        // TODO(weny): Add a record to the system events.
-        info!("Enable the maintenance mode.");
-        Ok(MaintenanceResponse { enabled: true })
-    }
-
-    pub(crate) async fn unset_maintenance(&self) -> crate::Result<MaintenanceResponse> {
-        util::ensure_leader(&self.metasrv)?;
-        self.metasrv
-            .runtime_switch_manager()
-            .unset_maintenance_mode()
-            .await
-            .context(RuntimeSwitchManagerSnafu)?;
-        // TODO(weny): Add a record to the system events.
-        info!("Disable the maintenance mode.");
-        Ok(MaintenanceResponse { enabled: false })
-    }
-    async fn handle_legacy_maintenance(
-        &self,
-        params: &HashMap<String, String>,
-    ) -> crate::Result<MaintenanceResponse> {
-        let enable = get_enable_from_params(params)?;
-        if enable {
-            self.set_maintenance().await
-        } else {
-            self.unset_maintenance().await
-        }
-    }
-}
-
-fn get_enable_from_params(params: &HashMap<String, String>) -> crate::Result<bool> {
-    params
-        .get("enable")
-        .map(|v| v.parse::<bool>())
-        .context(MissingRequiredParameterSnafu { param: "enable" })?
-        .context(ParseBoolSnafu {
-            err_msg: "'enable' must be 'true' or 'false'",
-        })
-}
-
-const MAINTENANCE_PATH: &str = "maintenance";
-const ENABLE_SUFFIX: &str = "enable";
-const DISABLE_SUFFIX: &str = "disable";
-const STATUS_SUFFIX: &str = "status";
-
-impl MaintenanceHandler {
     // TODO(weny): Remove the legacy version of the maintenance API.
     // However, we need to keep the legacy version for a while to avoid breaking the existing operators.
-    pub(super) async fn handle(
+    pub(crate) async fn handle(
         &self,
         path: &str,
         method: http::Method,
@@ -172,7 +110,7 @@ impl MaintenanceHandler {
                 } else if path.ends_with(MAINTENANCE_PATH) {
                     // Handle POST request to '/admin/maintenance' with URL parameters. (The legacy version)
                     warn!(
-                        "Found PUT request to '/admin/maintenance', it's deprecated, will be removed in the future"
+                        "Found POST request to '/admin/maintenance', it's deprecated, will be removed in the future"
                     );
                     let response = self.handle_legacy_maintenance(params).await?;
                     to_json_response(response)
@@ -186,4 +124,65 @@ impl MaintenanceHandler {
             .fail(),
         }
     }
+
+    pub(crate) async fn get_maintenance(&self) -> crate::Result<MaintenanceResponse> {
+        let enabled = self
+            .metasrv
+            .runtime_switch_manager()
+            .maintenance_mode()
+            .await
+            .context(RuntimeSwitchManagerSnafu)?;
+        Ok(MaintenanceResponse { enabled })
+    }
+
+    pub(crate) async fn set_maintenance(&self) -> crate::Result<MaintenanceResponse> {
+        util::ensure_leader(&self.metasrv)?;
+        self.metasrv
+            .runtime_switch_manager()
+            .set_maintenance_mode()
+            .await
+            .context(RuntimeSwitchManagerSnafu)?;
+        // TODO(weny): Add a record to the system events.
+        info!("Enable the maintenance mode.");
+        Ok(MaintenanceResponse { enabled: true })
+    }
+
+    pub(crate) async fn unset_maintenance(&self) -> crate::Result<MaintenanceResponse> {
+        util::ensure_leader(&self.metasrv)?;
+        self.metasrv
+            .runtime_switch_manager()
+            .unset_maintenance_mode()
+            .await
+            .context(RuntimeSwitchManagerSnafu)?;
+        // TODO(weny): Add a record to the system events.
+        info!("Disable the maintenance mode.");
+        Ok(MaintenanceResponse { enabled: false })
+    }
+
+    async fn handle_legacy_maintenance(
+        &self,
+        params: &HashMap<String, String>,
+    ) -> crate::Result<MaintenanceResponse> {
+        let enable = get_enable_from_params(params)?;
+        if enable {
+            self.set_maintenance().await
+        } else {
+            self.unset_maintenance().await
+        }
+    }
 }
+
+fn get_enable_from_params(params: &HashMap<String, String>) -> crate::Result<bool> {
+    params
+        .get("enable")
+        .map(|v| v.parse::<bool>())
+        .context(MissingRequiredParameterSnafu { param: "enable" })?
+        .context(ParseBoolSnafu {
+            err_msg: "'enable' must be 'true' or 'false'",
+        })
+}
+
+const MAINTENANCE_PATH: &str = "maintenance";
+const ENABLE_SUFFIX: &str = "enable";
+const DISABLE_SUFFIX: &str = "disable";
+const STATUS_SUFFIX: &str = "status";

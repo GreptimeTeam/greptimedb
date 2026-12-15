@@ -29,7 +29,7 @@ use common_meta::kv_backend::chroot::ChrootKvBackend;
 use common_meta::kv_backend::etcd::EtcdStore;
 use common_meta::kv_backend::memory::MemoryKvBackend;
 use common_meta::kv_backend::{KvBackendRef, ResettableKvBackendRef};
-use common_telemetry::info;
+use common_telemetry::{info, warn};
 use either::Either;
 use servers::configurator::GrpcRouterConfiguratorRef;
 use servers::http::{ExtraHttpRouterProviders, HttpServer, HttpServerBuilder};
@@ -263,7 +263,16 @@ macro_rules! add_compressed_service {
 pub(crate) const LEGACY_MAINTENANCE_ENV: &str = "GREPTIME_METASRV_LEGACY_RPC_MAINTENANCE";
 
 pub fn router(metasrv: Arc<Metasrv>) -> Router {
-    let legacy_maintenance = std::env::var(LEGACY_MAINTENANCE_ENV).as_deref() == Ok("true");
+    let legacy_maintenance = match std::env::var(LEGACY_MAINTENANCE_ENV).as_deref() {
+        Ok("true") => true,
+        Err(std::env::VarError::NotPresent) | Ok("false" | "") => false,
+        _ => {
+            warn!(
+                "Invalid {LEGACY_MAINTENANCE_ENV}, expected true or false; legacy RPC maintenance is disabled"
+            );
+            false
+        }
+    };
     let mut router = tonic::transport::Server::builder()
         // For the legacy maintenance API on the RPC port.
         .accept_http1(legacy_maintenance)

@@ -89,10 +89,9 @@ impl Service<http::Request<Body>> for Admin {
                     | "/admin/maintenance/enable"
                     | "/admin/maintenance/disable"
             ) {
-                return Ok(http::Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(Body::empty())
-                    .unwrap());
+                let mut response = http::Response::new(Body::empty());
+                *response.status_mut() = http::StatusCode::NOT_FOUND;
+                return Ok(response);
             }
             let req = match inner_admin_auth(user_provider, permission_checker, req).await {
                 Ok(req) => req,
@@ -112,10 +111,11 @@ impl Service<http::Request<Body>> for Admin {
                 .await
             {
                 Ok(response) => response.map(Body::new),
-                Err(e) => http::Response::builder()
-                    .status(http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::new(e.to_string()))
-                    .unwrap(),
+                Err(e) => {
+                    let mut response = http::Response::new(Body::new(e.to_string()));
+                    *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+                    response
+                }
             };
             Ok(response)
         })
@@ -664,6 +664,21 @@ mod axum_admin_tests {
                     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
                 }
                 assert!(!bytes.starts_with(b"HTTP/1.1 200"));
+
+                // HTTP/2 reaches tonic's router even when HTTP/1.1 is disabled.
+                let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap();
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(tonic::body::Body::empty())
+                    .unwrap();
+                let response = channel.oneshot(request).await.unwrap();
+                assert_eq!(StatusCode::OK, response.status());
+                assert_eq!(response.headers()["grpc-status"], "12");
                 assert!(
                     !metasrv
                         .runtime_switch_manager()

@@ -34,13 +34,14 @@ use crate::error::{self, Result};
 use crate::metasrv::Metasrv;
 
 /// Returns a 200 response with a JSON body.
-pub fn to_json_response<T>(response: T) -> Result<http::Response<String>>
+pub(crate) fn to_json_response<T>(response: T) -> Result<http::Response<String>>
 where
     T: Serialize + Debug,
 {
-    let response = serde_json::to_string(&response).context(error::SerializeToJsonSnafu {
-        input: format!("{response:?}"),
-    })?;
+    let response =
+        serde_json::to_string(&response).with_context(|_| error::SerializeToJsonSnafu {
+            input: format!("{response:?}"),
+        })?;
     http::Response::builder()
         .header("Content-Type", "application/json")
         .status(http::StatusCode::OK)
@@ -49,10 +50,10 @@ where
 }
 
 /// Returns a 404 response with an empty body.
-pub fn to_not_found_response() -> Result<http::Response<String>> {
+pub(crate) fn to_not_found_response() -> Result<http::Response<String>> {
     http::Response::builder()
         .status(http::StatusCode::NOT_FOUND)
-        .body("".to_string())
+        .body(String::new())
         .context(error::InvalidHttpBodySnafu)
 }
 
