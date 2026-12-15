@@ -19,7 +19,7 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use snafu::ResultExt;
 
 use crate::error::{Result, ScanMemoryExhaustedSnafu};
-use crate::read::series_scan::prepared::Candidate;
+use crate::read::series_scan::prepared::{Candidate, invalid};
 use crate::series_index::identity::ExactSeriesKey;
 
 /// Distinct series candidates collected from a sequence of readers.
@@ -33,7 +33,7 @@ use crate::series_index::identity::ExactSeriesKey;
 /// back to binary search, and its run is sorted and deduplicated when it finishes. Such a
 /// reader's repeated fresh keys are materialized until then.
 #[derive(Default)]
-pub(super) struct CandidateRuns {
+pub(crate) struct CandidateRuns {
     stack: Vec<(Vec<Candidate>, usize)>,
     run: Vec<Candidate>,
     /// The current reader's previous input key, including keys found to be duplicates.
@@ -48,7 +48,7 @@ impl CandidateRuns {
     ///
     /// Within one reader, a repeated key must be adjacent or the reader is unsorted; fresh keys
     /// of the current reader are not searched until [`Self::finish_run`].
-    pub(super) fn contains(&mut self, key: &[u8]) -> bool {
+    pub(crate) fn contains(&mut self, key: &[u8]) -> bool {
         if !self.last_input.is_empty() {
             match key.cmp(self.last_input.as_slice()) {
                 Ordering::Equal => return true,
@@ -81,12 +81,12 @@ impl CandidateRuns {
     }
 
     /// Adds a key that [`Self::contains`] did not find.
-    pub(super) fn push(&mut self, candidate: Candidate) {
+    pub(crate) fn push(&mut self, candidate: Candidate) {
         self.run.push(candidate);
     }
 
     /// Closes the current reader's run. Call it before each reader starts.
-    pub(super) fn finish_run(&mut self, reservation: &MemoryReservation) -> Result<()> {
+    pub(crate) fn finish_run(&mut self, reservation: &MemoryReservation) -> Result<()> {
         for (_, cursor) in &mut self.stack {
             *cursor = 0;
         }
@@ -94,7 +94,15 @@ impl CandidateRuns {
         let mut run = std::mem::take(&mut self.run);
         if std::mem::take(&mut self.run_unsorted) {
             run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-            run.dedup_by(|a, b| a.key == b.key);
+            let mut released = 0;
+            run.dedup_by(|dropped, kept| {
+                let duplicate = dropped.key == kept.key;
+                if duplicate {
+                    released += dropped.reserved_bytes();
+                }
+                duplicate
+            });
+            reservation.shrink(released);
         }
         if run.is_empty() {
             return Ok(());
@@ -108,22 +116,22 @@ impl CandidateRuns {
         Ok(())
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.run.len() + self.stack.iter().map(|(run, _)| run.len()).sum::<usize>()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Readers whose keys went backwards at least once.
-    pub(super) fn unsorted_runs(&self) -> u64 {
+    pub(crate) fn unsorted_runs(&self) -> u64 {
         self.unsorted_runs
     }
 
     /// Snapshots the keys selected so far in key order. The current run must be finished
     /// and the stack collapsed.
-    pub(super) fn keys(&self) -> Arc<[ExactSeriesKey]> {
+    pub(crate) fn keys(&self) -> Arc<[ExactSeriesKey]> {
         debug_assert!(self.run.is_empty() && self.stack.len() <= 1);
         self.stack
             .first()
@@ -132,13 +140,13 @@ impl CandidateRuns {
     }
 
     /// Returns every candidate in key order.
-    pub(super) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<Vec<Candidate>> {
+    pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<Vec<Candidate>> {
         self.finish_run(reservation)?;
         self.collapse(reservation)?;
         Ok(self.stack.pop().map(|(run, _)| run).unwrap_or_default())
     }
 
-    pub(super) fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
+    pub(crate) fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
         while self.stack.len() > 1 {
             self.merge_top(reservation)?;
         }
@@ -148,8 +156,9 @@ impl CandidateRuns {
     /// Merges the two topmost runs. The output buffer coexists with both inputs, so it is
     /// charged until they are freed; each candidate is charged once when it is created.
     fn merge_top(&mut self, reservation: &MemoryReservation) -> Result<()> {
-        let (top, _) = self.stack.pop().unwrap();
-        let (below, _) = self.stack.pop().unwrap();
+        let (Some((top, _)), Some((below, _))) = (self.stack.pop(), self.stack.pop()) else {
+            return Err(invalid("merging fewer than two candidate runs"));
+        };
         let bytes = (top.len() + below.len()) * size_of::<Candidate>();
         reservation
             .try_grow(bytes)
@@ -158,11 +167,12 @@ impl CandidateRuns {
         let mut top = top.into_iter().peekable();
         let mut below = below.into_iter().peekable();
         while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
-            merged.push(if a.key < b.key {
-                below.next().unwrap()
+            let next = if a.key < b.key {
+                below.next()
             } else {
-                top.next().unwrap()
-            });
+                top.next()
+            };
+            merged.extend(next);
         }
         merged.extend(below);
         merged.extend(top);

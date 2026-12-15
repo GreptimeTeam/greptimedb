@@ -2879,16 +2879,25 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
         for &tsid in reader {
             let key = candidate_key(tsid);
             if !runs.contains(key.bytes()) {
-                runs.push(Candidate {
+                let candidate = Candidate {
                     key,
                     tags: HashMap::new(),
                     metric: None,
-                });
+                };
+                reservation.grow(candidate.reserved_bytes());
+                runs.push(candidate);
             }
         }
     }
     let candidates = runs.into_sorted(&reservation).unwrap();
-    assert_eq!(reservation.size(), 0);
+    // Duplicates dropped from unsorted runs give back their charge.
+    assert_eq!(
+        reservation.size(),
+        candidates
+            .iter()
+            .map(Candidate::reserved_bytes)
+            .sum::<usize>()
+    );
     candidates.into_iter().map(|c| c.key.id().tsid).collect()
 }
 
