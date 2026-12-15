@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::promql::planner::native::{
-    take_native_attempts, take_reported_decline, take_reported_unproved_labelset_check,
+    MAX_DISCOVERED_METRICS, take_native_attempts, take_reported_decline,
+    take_reported_unproved_labelset_check,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1219,6 +1220,30 @@ async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
     let specs = names
         .iter()
         .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), (*name).to_string()), 1, 1))
+        .collect::<Vec<_>>();
+    let tags = names
+        .iter()
+        .map(|_| vec!["tag_0".to_string()])
+        .collect::<Vec<_>>();
+    build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+}
+
+/// One more metric table than discovery admits: `metric_0000` carries `field_0` and `field_1`,
+/// every other table only `field_0`.
+async fn discovery_limit_provider() -> DfTableSourceProvider {
+    let names = (0..=MAX_DISCOVERED_METRICS)
+        .map(|index| format!("metric_{index:04}"))
+        .collect::<Vec<_>>();
+    let specs = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), name.clone()),
+                1,
+                if index == 0 { 2 } else { 1 },
+            )
+        })
         .collect::<Vec<_>>();
     let tags = names
         .iter()
@@ -2964,6 +2989,46 @@ async fn native_metric_discovery_selects_the_field_the_metric_carries() {
     }
 }
 
+/// The discovery limit counts the candidates left after a `=` `__field__` matcher narrows them:
+/// 1025 tables with one carrying `field_1` read that one, while a field every table carries still
+/// refuses.
+#[tokio::test]
+async fn native_metric_discovery_limit_counts_the_tables_a_field_selects() {
+    let query = r#"{__name__=~"metric_.*", __field__="field_1"}"#;
+    let plan =
+        build_native_fused_plan_with_provider(query, true, discovery_limit_provider().await).await;
+    let display = plan.display_indent().to_string();
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert_eq!(
+        vec![("metric_0000".to_string(), vec!["field_1".to_string()])],
+        bindings,
+        "`{query}`: only the metric carrying the selected field is read: {display}"
+    );
+    assert!(
+        discovered_union(&plan).is_none(),
+        "`{query}`: one metric is left, so there is nothing to union: {display}"
+    );
+
+    let query = r#"{__name__=~"metric_.*", __field__="field_0"}"#;
+    let error = PromPlanner::stmt_to_plan_with_annotations(
+        discovery_limit_provider().await,
+        &build_eval_stmt(query),
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("every table carries `field_0`, over the discovery limit");
+    assert_eq!(
+        format!(
+            "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
+            MAX_DISCOVERED_METRICS + 1
+        ),
+        planning_error_message(error),
+    );
+}
+
 /// A `__field__` matcher no discovered metric table can satisfy is refused, with the same cause one
 /// table alone produces: the statement names a column none of the candidates carry.
 #[tokio::test]
@@ -3237,39 +3302,40 @@ async fn native_metric_discovery_keeps_the_value_field_redeclaration_on_the_fron
 
 /// Discovered metrics whose value layouts differ by more than a name still refuse the statement:
 /// the union answers one frame layout, and one selector reads one value per timestamp.
-///
-/// The refusal is the route's, not this test's shape: the statement either fails to plan or is
-/// planned by the existing route, and in neither case does a native fused node answer it.
 #[tokio::test]
 async fn native_metric_discovery_refuses_layouts_that_differ_by_more_than_a_name() {
-    for tables in [
+    for (tables, expected) in [
         // Two value fields against one.
-        vec![
-            ("sensor_a", &["temperature", "pressure"][..]),
-            ("sensor_b", &["humidity"][..]),
-        ],
+        (
+            vec![
+                ("sensor_a", &["temperature", "pressure"][..]),
+                ("sensor_b", &["humidity"][..]),
+            ],
+            r#"discovered metric sensor_b has an unsupported field layout; expected ["temperature", "pressure"], found ["humidity"]"#,
+        ),
         // One value field against two.
-        vec![
-            ("sensor_a", &["temperature"][..]),
-            ("sensor_b", &["humidity", "pressure"][..]),
-        ],
+        (
+            vec![
+                ("sensor_a", &["temperature"][..]),
+                ("sensor_b", &["humidity", "pressure"][..]),
+            ],
+            r#"discovered metric sensor_b has an unsupported field layout; expected ["temperature"], found ["humidity", "pressure"]"#,
+        ),
     ] {
-        let result = PromPlanner::stmt_to_plan_with_annotations(
+        let error = PromPlanner::stmt_to_plan_with_annotations(
             distinctly_named_value_fields_provider(&tables).await,
             &build_eval_stmt(r#"{__name__=~"sensor_a|sensor_b", host="h"}"#),
             &build_query_engine_state(),
             None,
             true,
         )
-        .await;
-        match result {
-            // A planning failure refuses it as well, in this route or below it.
-            Err(_) => {}
-            Ok(plan) => assert!(
-                find_fused_series(&plan).is_none(),
-                "the native route answered layouts that differ by a field count: {plan:?}"
-            ),
-        }
+        .await
+        .expect_err("layouts that differ by more than a name are refused");
+        assert_eq!(
+            expected,
+            planning_error_message(error).as_str(),
+            "{tables:?}"
+        );
     }
 }
 
@@ -5969,6 +6035,17 @@ fn decline_reason(error: &crate::promql::error::Error) -> &str {
     match error {
         crate::promql::error::Error::NativeDeclined { reason, .. } => reason,
         other => panic!("expected a native decline, got {other:?}"),
+    }
+}
+
+/// The message of the `Plan` error a planning refusal carries.
+fn planning_error_message(error: crate::promql::error::Error) -> String {
+    match error {
+        crate::promql::error::Error::DataFusionPlanning {
+            error: datafusion::error::DataFusionError::Plan(message),
+            ..
+        } => message,
+        other => panic!("expected a DataFusion planning error, got {other:?}"),
     }
 }
 
