@@ -18,23 +18,13 @@ use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::utils::conjunction;
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
 use snafu::{OptionExt, ResultExt};
 use table::TableRef;
 
 use crate::promql::error::{
     DataFusionPlanningSnafu, Result, SystemTimeOutOfRangeSnafu, TimeIndexNotFoundSnafu,
-    TimestampOutOfRangeSnafu,
 };
-
-/// Converts a [`SystemTime`] to a millisecond [`Timestamp`].
-///
-/// `duration_since` reports an instant before the epoch as an error rather than
-/// a negative duration, and an RFC3339 query parameter can name one, so the sign
-/// is recovered here instead of unwrapping.
-fn millis_since_epoch(time: SystemTime) -> Result<Timestamp> {
-    Ok(Timestamp::new_millisecond(signed_millis_since_epoch(time)?))
-}
 
 /// Converts a [`SystemTime`] to signed milliseconds since the Unix epoch, rejecting instants
 /// outside the `i64` millisecond range.
@@ -55,11 +45,29 @@ fn signed_millis(millis: u128, before_epoch: bool) -> Option<i64> {
     Some(if before_epoch { -millis } else { millis })
 }
 
-fn build_time_filter(time_index_expr: Expr, start: Timestamp, end: Timestamp) -> Expr {
-    time_index_expr
-        .clone()
-        .gt_eq(Expr::Literal(timestamp_to_scalar_value(start), None))
-        .and(time_index_expr.lt_eq(Expr::Literal(timestamp_to_scalar_value(end), None)))
+/// Converts a time bound to the table's time index unit.
+///
+/// `round_up` rounds toward positive infinity for a lower bound; otherwise the
+/// value rounds toward negative infinity for an upper bound.
+fn time_bound(time: SystemTime, unit: TimeUnit, round_up: bool) -> Result<Timestamp> {
+    let (duration, before_epoch) = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (duration, false),
+        Err(earlier) => (earlier.duration(), true),
+    };
+    let nanos =
+        i128::from(duration.as_secs()) * 1_000_000_000 + i128::from(duration.subsec_nanos());
+    let nanos = if before_epoch { -nanos } else { nanos };
+    let factor = i128::from(unit.factor());
+    let quotient = nanos.div_euclid(factor);
+    let value = if round_up && nanos.rem_euclid(factor) != 0 {
+        quotient + 1
+    } else {
+        quotient
+    };
+    let value = i64::try_from(value)
+        .ok()
+        .with_context(|| SystemTimeOutOfRangeSnafu { time })?;
+    Ok(Timestamp::new(value, unit))
 }
 
 fn timestamp_to_scalar_value(timestamp: Timestamp) -> ScalarValue {
@@ -76,10 +84,73 @@ fn timestamp_to_scalar_value(timestamp: Timestamp) -> ScalarValue {
 pub fn rewrite_label_values_query(
     table: TableRef,
     scan_plan: LogicalPlan,
-    mut conditions: Vec<Expr>,
+    conditions: Vec<Expr>,
     label_name: String,
     start: SystemTime,
     end: SystemTime,
+) -> Result<LogicalPlan> {
+    rewrite_label_values_query_with_bounds(
+        table,
+        scan_plan,
+        conditions,
+        label_name,
+        Some(start),
+        Some(end),
+    )
+}
+
+/// Rewrite label values query to DataFusion logical plan with optional inclusive
+/// time bounds.
+///
+/// An absent bound omits its time predicate.
+pub fn rewrite_label_values_query_with_bounds(
+    table: TableRef,
+    scan_plan: LogicalPlan,
+    conditions: Vec<Expr>,
+    label_name: String,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
+) -> Result<LogicalPlan> {
+    rewrite_distinct_query(
+        table,
+        scan_plan,
+        conditions,
+        vec![col(Column::from_name(label_name))],
+        start,
+        end,
+    )
+}
+
+/// Rewrite series labels query to DataFusion logical plan.
+///
+/// Projects `tag_names` and deduplicates the tuples. With no tags it projects a
+/// constant so a visible matching row still yields one row.
+pub fn rewrite_series_labels_query(
+    table: TableRef,
+    scan_plan: LogicalPlan,
+    conditions: Vec<Expr>,
+    tag_names: Vec<String>,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
+) -> Result<LogicalPlan> {
+    let projections = if tag_names.is_empty() {
+        vec![lit("")]
+    } else {
+        tag_names
+            .into_iter()
+            .map(|name| col(Column::from_name(name)))
+            .collect::<Vec<_>>()
+    };
+    rewrite_distinct_query(table, scan_plan, conditions, projections, start, end)
+}
+
+fn rewrite_distinct_query(
+    table: TableRef,
+    scan_plan: LogicalPlan,
+    mut conditions: Vec<Expr>,
+    projections: Vec<Expr>,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
 ) -> Result<LogicalPlan> {
     let schema = table.schema();
     let ts_column = schema
@@ -94,29 +165,28 @@ pub fn rewrite_label_values_query(
         .with_context(|| TimeIndexNotFoundSnafu {
             table: table.table_info().full_table_name(),
         })?;
-
-    // We only support millisecond precision at most.
-    let start = millis_since_epoch(start)?;
-    let start = start.convert_to(unit).context(TimestampOutOfRangeSnafu {
-        timestamp: start.value(),
-        unit,
-    })?;
-    let end = millis_since_epoch(end)?;
-    let end = end.convert_to(unit).context(TimestampOutOfRangeSnafu {
-        timestamp: end.value(),
-        unit,
-    })?;
     let time_index_expr = col(Column::from_name(ts_column.name.clone()));
 
-    conditions.push(build_time_filter(time_index_expr, start, end));
-    // Safety: `conditions` is not empty.
-    let filter = conjunction(conditions).unwrap();
+    if let Some(start) = start {
+        let start = time_bound(start, unit, true)?;
+        conditions.push(
+            time_index_expr
+                .clone()
+                .gt_eq(Expr::Literal(timestamp_to_scalar_value(start), None)),
+        );
+    }
+    if let Some(end) = end {
+        let end = time_bound(end, unit, false)?;
+        conditions.push(time_index_expr.lt_eq(Expr::Literal(timestamp_to_scalar_value(end), None)));
+    }
 
-    // Builds time filter
-    let logical_plan = LogicalPlanBuilder::from(scan_plan)
-        .filter(filter)
-        .context(DataFusionPlanningSnafu)?
-        .project(vec![col(Column::from_name(label_name))])
+    let mut builder = LogicalPlanBuilder::from(scan_plan);
+    if let Some(filter) = conjunction(conditions) {
+        builder = builder.filter(filter).context(DataFusionPlanningSnafu)?;
+    }
+
+    let logical_plan = builder
+        .project(projections)
         .context(DataFusionPlanningSnafu)?
         .distinct()
         .context(DataFusionPlanningSnafu)?
@@ -128,7 +198,16 @@ pub fn rewrite_label_values_query(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
+
+    use datafusion::datasource::provider_as_source;
+    use datafusion_expr::Operator;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder};
+    use table::table::adapter::DfTableProviderAdapter;
+    use table::test_util::EmptyTable;
 
     use super::*;
 
@@ -137,11 +216,11 @@ mod tests {
         // `SystemTime::duration_since` reports these as an error; unwrapping it
         // panicked on any request whose RFC3339 start named a pre-epoch instant.
         let time = UNIX_EPOCH - Duration::from_millis(1);
-        assert_eq!(millis_since_epoch(time).unwrap().value(), -1);
-        assert_eq!(millis_since_epoch(UNIX_EPOCH).unwrap().value(), 0);
+        assert_eq!(signed_millis_since_epoch(time).unwrap(), -1);
+        assert_eq!(signed_millis_since_epoch(UNIX_EPOCH).unwrap(), 0);
 
         let time = UNIX_EPOCH + Duration::from_millis(1);
-        assert_eq!(millis_since_epoch(time).unwrap().value(), 1);
+        assert_eq!(signed_millis_since_epoch(time).unwrap(), 1);
     }
 
     #[test]
@@ -155,7 +234,369 @@ mod tests {
         // Windows cannot represent this SystemTime. The conversion boundary is
         // tested above on every platform; exercise the wrapper where possible.
         if let Some(time) = UNIX_EPOCH.checked_add(Duration::from_millis(i64::MAX as u64 + 1)) {
-            assert!(millis_since_epoch(time).is_err());
+            assert!(signed_millis_since_epoch(time).is_err());
         }
+    }
+
+    #[test]
+    fn time_bound_rounds_to_the_column_unit_and_direction() {
+        let positive = UNIX_EPOCH + Duration::from_nanos(1_500_000);
+        assert_eq!(
+            time_bound(positive, TimeUnit::Millisecond, true)
+                .unwrap()
+                .value(),
+            2
+        );
+        assert_eq!(
+            time_bound(positive, TimeUnit::Millisecond, false)
+                .unwrap()
+                .value(),
+            1
+        );
+        assert_eq!(
+            time_bound(positive, TimeUnit::Second, true)
+                .unwrap()
+                .value(),
+            1
+        );
+        assert_eq!(
+            time_bound(positive, TimeUnit::Second, false)
+                .unwrap()
+                .value(),
+            0
+        );
+        assert_eq!(
+            time_bound(positive, TimeUnit::Microsecond, true)
+                .unwrap()
+                .value(),
+            1500
+        );
+        assert_eq!(
+            time_bound(positive, TimeUnit::Nanosecond, true)
+                .unwrap()
+                .value(),
+            1_500_000
+        );
+
+        let negative = UNIX_EPOCH - Duration::from_nanos(100_000);
+        assert_eq!(
+            time_bound(negative, TimeUnit::Millisecond, true)
+                .unwrap()
+                .value(),
+            0
+        );
+        assert_eq!(
+            time_bound(negative, TimeUnit::Millisecond, false)
+                .unwrap()
+                .value(),
+            -1
+        );
+        assert_eq!(
+            time_bound(negative, TimeUnit::Nanosecond, true)
+                .unwrap()
+                .value(),
+            -100_000
+        );
+        assert_eq!(
+            time_bound(negative, TimeUnit::Nanosecond, false)
+                .unwrap()
+                .value(),
+            -100_000
+        );
+
+        let before = UNIX_EPOCH - Duration::from_millis(1);
+        assert_eq!(
+            time_bound(before, TimeUnit::Second, true).unwrap().value(),
+            0
+        );
+        assert_eq!(
+            time_bound(before, TimeUnit::Second, false).unwrap().value(),
+            -1
+        );
+        assert_eq!(
+            time_bound(before, TimeUnit::Millisecond, false)
+                .unwrap()
+                .value(),
+            -1
+        );
+    }
+
+    #[test]
+    fn time_bound_rejects_instants_outside_the_column_unit() {
+        let late = UNIX_EPOCH + Duration::from_secs(10_000_000_000);
+        assert_eq!(
+            time_bound(late, TimeUnit::Second, false).unwrap().value(),
+            10_000_000_000
+        );
+        assert!(time_bound(late, TimeUnit::Nanosecond, false).is_err());
+
+        let early = UNIX_EPOCH - Duration::from_secs(10_000_000_000);
+        assert_eq!(
+            time_bound(early, TimeUnit::Second, true).unwrap().value(),
+            -10_000_000_000
+        );
+        assert!(time_bound(early, TimeUnit::Nanosecond, true).is_err());
+    }
+
+    fn metric_table(tag_names: &[&str], unit: TimeUnit) -> TableRef {
+        let mut columns = tag_names
+            .iter()
+            .map(|name| ColumnSchema::new(*name, ConcreteDataType::string_datatype(), false))
+            .collect::<Vec<_>>();
+        let time_type = match unit {
+            TimeUnit::Second => ConcreteDataType::timestamp_second_datatype(),
+            TimeUnit::Millisecond => ConcreteDataType::timestamp_millisecond_datatype(),
+            TimeUnit::Microsecond => ConcreteDataType::timestamp_microsecond_datatype(),
+            TimeUnit::Nanosecond => ConcreteDataType::timestamp_nanosecond_datatype(),
+        };
+        columns.push(ColumnSchema::new("ts", time_type, false).with_time_index(true));
+        columns.push(ColumnSchema::new(
+            "value",
+            ConcreteDataType::float64_datatype(),
+            true,
+        ));
+        let schema = Arc::new(Schema::new(columns));
+        let value_index = tag_names.len() + 1;
+        let meta = TableMetaBuilder::empty()
+            .schema(schema)
+            .primary_key_indices((0..tag_names.len()).collect())
+            .value_indices(vec![value_index])
+            .next_column_id((value_index + 1) as u32)
+            .build()
+            .unwrap();
+        let info = TableInfoBuilder::default()
+            .name("metric")
+            .meta(meta)
+            .build()
+            .unwrap();
+        EmptyTable::from_table_info(&info)
+    }
+
+    fn scan_plan(table: &TableRef) -> LogicalPlan {
+        let source = provider_as_source(Arc::new(DfTableProviderAdapter::new(table.clone())));
+        LogicalPlanBuilder::scan("metric", source, None)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    fn distinct_input(plan: &LogicalPlan) -> &LogicalPlan {
+        let LogicalPlan::Distinct(distinct) = plan else {
+            panic!("expected distinct, got {plan:?}");
+        };
+        distinct.input().as_ref()
+    }
+
+    fn projection_input(plan: &LogicalPlan) -> &LogicalPlan {
+        let LogicalPlan::Projection(projection) = plan else {
+            panic!("expected projection, got {plan:?}");
+        };
+        projection.input.as_ref()
+    }
+
+    fn filter_below_distinct(plan: &LogicalPlan) -> Option<&Expr> {
+        match projection_input(distinct_input(plan)) {
+            LogicalPlan::Filter(filter) => Some(&filter.predicate),
+            _ => None,
+        }
+    }
+
+    fn bound_literals(predicate: &Expr, unit: TimeUnit) -> Vec<(Operator, i64)> {
+        datafusion_expr::utils::split_conjunction(predicate)
+            .into_iter()
+            .map(|term| {
+                let Expr::BinaryExpr(binary) = term else {
+                    panic!("expected a bound comparison, got {term:?}");
+                };
+                let Expr::Literal(value, _) = binary.right.as_ref() else {
+                    panic!("expected a literal bound, got {term:?}");
+                };
+                let value = match (unit, value) {
+                    (TimeUnit::Second, ScalarValue::TimestampSecond(Some(value), _)) => *value,
+                    (TimeUnit::Millisecond, ScalarValue::TimestampMillisecond(Some(value), _)) => {
+                        *value
+                    }
+                    (TimeUnit::Microsecond, ScalarValue::TimestampMicrosecond(Some(value), _)) => {
+                        *value
+                    }
+                    (TimeUnit::Nanosecond, ScalarValue::TimestampNanosecond(Some(value), _)) => {
+                        *value
+                    }
+                    _ => panic!("unexpected bound {value:?} for {unit:?}"),
+                };
+                (binary.op, value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn series_labels_plan_projects_only_tags_without_time_bounds() {
+        let table = metric_table(&["host", "zone"], TimeUnit::Millisecond);
+        let plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec!["host".to_string(), "zone".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["host", "zone"]);
+        assert!(matches!(&plan, LogicalPlan::Distinct(_)));
+        assert!(filter_below_distinct(&plan).is_none());
+        assert!(matches!(
+            projection_input(distinct_input(&plan)),
+            LogicalPlan::TableScan(_)
+        ));
+    }
+
+    #[test]
+    fn series_labels_plan_has_optional_one_sided_time_bounds() {
+        let table = metric_table(&["host"], TimeUnit::Millisecond);
+        let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
+
+        let start_plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec!["host".to_string()],
+            Some(instant),
+            None,
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&start_plan).expect("start bound adds a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Millisecond),
+            vec![(Operator::GtEq, 1002)]
+        );
+
+        let end_plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec!["host".to_string()],
+            None,
+            Some(instant),
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&end_plan).expect("end bound adds a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Millisecond),
+            vec![(Operator::LtEq, 1001)]
+        );
+
+        let both_plan = rewrite_series_labels_query(
+            table,
+            scan_plan(&metric_table(&["host"], TimeUnit::Millisecond)),
+            vec![],
+            vec!["host".to_string()],
+            Some(instant),
+            Some(instant),
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&both_plan).expect("both bounds add a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Millisecond),
+            vec![(Operator::GtEq, 1002), (Operator::LtEq, 1001)]
+        );
+    }
+
+    #[test]
+    fn series_labels_plan_rounds_pre_epoch_bounds_in_column_unit() {
+        let table = metric_table(&["host"], TimeUnit::Second);
+        let instant = UNIX_EPOCH - Duration::from_millis(1_500);
+
+        let start_plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec!["host".to_string()],
+            Some(instant),
+            None,
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&start_plan).expect("start bound adds a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Second),
+            vec![(Operator::GtEq, -1)]
+        );
+
+        let end_plan = rewrite_series_labels_query(
+            table,
+            scan_plan(&metric_table(&["host"], TimeUnit::Second)),
+            vec![],
+            vec!["host".to_string()],
+            None,
+            Some(instant),
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&end_plan).expect("end bound adds a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Second),
+            vec![(Operator::LtEq, -2)]
+        );
+    }
+
+    #[test]
+    fn series_labels_plan_without_tags_projects_constant_distinct() {
+        let table = metric_table(&[], TimeUnit::Millisecond);
+        let plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(&plan, LogicalPlan::Distinct(_)));
+        let LogicalPlan::Projection(projection) = distinct_input(&plan) else {
+            panic!("expected projection below distinct, got {plan:?}");
+        };
+        assert_eq!(projection.expr.len(), 1);
+        assert!(matches!(
+            &projection.expr[0],
+            Expr::Literal(ScalarValue::Utf8(Some(value)), _) if value.is_empty()
+        ));
+        assert_eq!(plan.schema().fields().len(), 1);
+    }
+
+    #[test]
+    fn label_values_plan_skips_filter_without_conditions() {
+        let table = metric_table(&["host"], TimeUnit::Millisecond);
+        let plan = rewrite_label_values_query_with_bounds(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            "host".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(filter_below_distinct(&plan).is_none());
+        assert_eq!(plan.schema().fields()[0].name(), "host");
+
+        let plan = rewrite_label_values_query_with_bounds(
+            table,
+            scan_plan(&metric_table(&["host"], TimeUnit::Millisecond)),
+            vec![],
+            "host".to_string(),
+            Some(UNIX_EPOCH),
+            None,
+        )
+        .unwrap();
+        let predicate = filter_below_distinct(&plan).expect("start bound adds a filter");
+        assert_eq!(
+            bound_literals(predicate, TimeUnit::Millisecond),
+            vec![(Operator::GtEq, 0)]
+        );
     }
 }

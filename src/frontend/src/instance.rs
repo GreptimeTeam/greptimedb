@@ -35,7 +35,7 @@ mod query_option_value;
 mod region_query;
 mod schema_selection;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, atomic};
@@ -92,8 +92,8 @@ use servers_api::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
 use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
-use servers_api::prometheus_handler::{
-    ParsedPromQuery, PrometheusHandler, resolve_schema_from_matchers,
+use servers::prometheus_handler::{
+    LabelValueMetric, ParsedPromQuery, PrometheusHandler, resolve_schema_from_matchers,
 };
 use servers_api::query_handler::sql::SqlQueryHandler;
 use servers_api::request_memory_limiter::ServerMemoryLimiter;
@@ -2324,23 +2324,38 @@ impl PrometheusHandler for Instance {
 
     async fn query_label_values(
         &self,
-        metric: String,
+        metric: LabelValueMetric,
         label_name: String,
         matchers: Vec<Matcher>,
-        start: SystemTime,
-        end: SystemTime,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
         let schema =
             resolve_schema_from_matchers(&matchers)?.unwrap_or_else(|| ctx.current_schema());
-        let target = PermissionTableTarget::new(ctx.current_catalog(), schema.as_str(), &metric);
+        let target =
+            PermissionTableTarget::new(ctx.current_catalog(), schema.as_str(), metric.name());
         self.check_query_target_permission(
             PermissionTableTargets::resolved(vec![target.clone()]),
             ctx,
         )
         .await?;
 
-        self.handle_query_label_values(target, label_name, matchers, start, end, ctx)
+        self.handle_query_label_values(metric, target, label_name, matchers, (start, end), ctx)
+            .await
+            .map_err(BoxedError::new)
+            .context(ExecuteQuerySnafu)
+    }
+
+    async fn query_series_labels(
+        &self,
+        target: PermissionTableTarget,
+        matchers: Vec<Matcher>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<Vec<BTreeMap<String, String>>> {
+        self.handle_query_series_labels(target, matchers, start, end, ctx)
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)
@@ -6771,11 +6786,11 @@ mod tests {
 
         let err = PrometheusHandler::query_label_values(
             &instance,
-            physical_table.to_string(),
+            LabelValueMetric::Exact(physical_table.to_string()),
             "host".to_string(),
             vec![],
-            SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
+            Some(SystemTime::UNIX_EPOCH),
+            Some(SystemTime::UNIX_EPOCH),
             &ctx,
         )
         .await

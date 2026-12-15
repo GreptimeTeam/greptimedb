@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -23,16 +23,21 @@ use common_catalog::consts::INFORMATION_SCHEMA_NAME;
 use common_catalog::format_full_table_name;
 use common_recordbatch::{RecordBatch, util};
 use common_telemetry::tracing;
-use datafusion_expr::LogicalPlan;
+use datafusion_expr::{Expr, LogicalPlan};
 use datatypes::arrow::array::{Array, UInt32Array};
 use futures::StreamExt;
-use promql_parser::label::{Matcher, Matchers};
+use promql_parser::label::{METRIC_NAME, Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
-use servers_api::prometheus;
+use servers::prom_store::{FIELD_NAME_LABEL, is_database_selection_label};
+use servers::prometheus;
+use servers::prometheus_handler::LabelValueMetric;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
-use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
+    is_metric_engine_internal_column,
+};
 use store_api::storage::TableId;
 use table::TableRef;
 
@@ -195,20 +200,11 @@ impl Instance {
         Ok(physical_tables)
     }
 
-    /// Scans `table` for the distinct values of `column` that match `matchers`
-    /// within the time range.
-    ///
-    /// Callers look the table up and decode the batches; the plan between is the
-    /// same whether the projected column is a label or `__table_id`.
-    async fn scan_distinct_column(
+    fn distinct_scan_input(
         &self,
-        table: TableRef,
+        table: &TableRef,
         matchers: Vec<Matcher>,
-        column: String,
-        start: SystemTime,
-        end: SystemTime,
-        ctx: &QueryContextRef,
-    ) -> Result<Vec<RecordBatch>> {
+    ) -> Result<(LogicalPlan, Vec<Expr>)> {
         let dataframe = self
             .query_engine
             .read_table(table.clone())
@@ -219,11 +215,14 @@ impl Instance {
         let scan_plan = dataframe.into_unoptimized_plan();
         let conditions = PromPlanner::matchers_to_expr(Matchers::new(matchers), scan_plan.schema())
             .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        let logical_plan = promql::label_values::rewrite_label_values_query(
-            table, scan_plan, conditions, column, start, end,
-        )
-        .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        Ok((scan_plan, conditions))
+    }
 
+    async fn execute_distinct_query(
+        &self,
+        logical_plan: LogicalPlan,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<RecordBatch>> {
         let results = self
             .query_engine
             .execute(logical_plan, ctx.clone())
@@ -237,6 +236,47 @@ impl Instance {
             OutputData::RecordBatches(rbs) => Ok(rbs.take()),
             _ => unreachable!("should not happen"),
         }
+    }
+
+    /// Scans `table` for the distinct values of `column` that match `matchers`
+    /// within the optional inclusive time range.
+    ///
+    /// Callers look the table up and decode the batches; the plan between is the
+    /// same whether the projected column is a label or `__table_id`.
+    async fn scan_distinct_column(
+        &self,
+        table: TableRef,
+        matchers: Vec<Matcher>,
+        column: String,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<RecordBatch>> {
+        let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
+        let logical_plan = promql::label_values::rewrite_label_values_query_with_bounds(
+            table, scan_plan, conditions, column, start, end,
+        )
+        .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        self.execute_distinct_query(logical_plan, ctx).await
+    }
+
+    /// Scans `table` for the distinct tag tuples that match `matchers` within the
+    /// optional inclusive time range.
+    async fn scan_distinct_series_labels(
+        &self,
+        table: TableRef,
+        matchers: Vec<Matcher>,
+        tag_names: Vec<String>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<RecordBatch>> {
+        let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
+        let logical_plan = promql::label_values::rewrite_series_labels_query(
+            table, scan_plan, conditions, tag_names, start, end,
+        )
+        .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        self.execute_distinct_query(logical_plan, ctx).await
     }
 
     /// Returns the `__table_id`s of `physical` carrying a row that matches every
@@ -266,8 +306,8 @@ impl Instance {
                 physical,
                 matchers.to_vec(),
                 DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                start,
-                end,
+                Some(start),
+                Some(end),
                 ctx,
             )
             .await?;
@@ -294,11 +334,11 @@ impl Instance {
     #[tracing::instrument(skip_all)]
     pub(crate) async fn handle_query_label_values(
         &self,
+        metric: LabelValueMetric,
         target: PermissionTableTarget,
         label_name: String,
         matchers: Vec<Matcher>,
-        start: SystemTime,
-        end: SystemTime,
+        (start, end): (Option<SystemTime>, Option<SystemTime>),
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>> {
         let full_table_name =
@@ -312,16 +352,29 @@ impl Instance {
                 table_name: full_table_name.clone(),
             })?;
 
-        // Check label column existence before building the query plan so a missing label can be
-        // reported as `TableColumnNotFound` and handled like Prometheus expects.
-        if table.schema().column_schema_by_name(&label_name).is_none() {
-            return table::error::ColumnNotExistsSnafu {
-                column_name: label_name,
-                table_name: full_table_name,
+        let matchers = match metric {
+            LabelValueMetric::Exact(_) => {
+                // Check label column existence before building the query plan so a missing label
+                // can be reported as `TableColumnNotFound` and handled like Prometheus expects.
+                if table.schema().column_schema_by_name(&label_name).is_none() {
+                    return table::error::ColumnNotExistsSnafu {
+                        column_name: label_name,
+                        table_name: full_table_name,
+                    }
+                    .fail()
+                    .context(TableSnafu);
+                }
+                matchers
             }
-            .fail()
-            .context(TableSnafu);
-        }
+            LabelValueMetric::Discovered(_) => {
+                let Some((_, matchers)) =
+                    logical_metric_label_scan(&table, Some(&label_name), matchers)
+                else {
+                    return Ok(Vec::new());
+                };
+                matchers
+            }
+        };
 
         let batches = self
             .scan_distinct_column(table, matchers, label_name, start, end, ctx)
@@ -338,13 +391,175 @@ impl Instance {
 
         Ok(results)
     }
+
+    /// Handles a series labels query for one logical metric table, returning its
+    /// distinct non-empty tag tuples.
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn handle_query_series_labels(
+        &self,
+        target: PermissionTableTarget,
+        matchers: Vec<Matcher>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<BTreeMap<String, String>>> {
+        let full_table_name =
+            format_full_table_name(&target.catalog, &target.schema, &target.table);
+        let table = self
+            .catalog_manager
+            .table(&target.catalog, &target.schema, &target.table, Some(ctx))
+            .await
+            .context(CatalogSnafu)?
+            .with_context(|| TableNotFoundSnafu {
+                table_name: full_table_name,
+            })?;
+        let Some((tag_names, matchers)) = logical_metric_label_scan(&table, None, matchers) else {
+            return Ok(Vec::new());
+        };
+
+        let batches = self
+            .scan_distinct_series_labels(table, matchers, tag_names.clone(), start, end, ctx)
+            .await?;
+        Ok(collect_series_label_rows(batches, &tag_names))
+    }
+}
+
+/// Returns whether `table` is a logical metric table.
+fn is_logical_metric_table(table: &TableRef) -> bool {
+    let info = table.table_info();
+    info.meta.engine == METRIC_ENGINE_NAME
+        && !info.is_physical_table()
+        && info
+            .meta
+            .options
+            .extra_options
+            .contains_key(LOGICAL_TABLE_METADATA_KEY)
+}
+
+/// Returns whether a matcher selects a table or schema rather than a label column.
+fn is_selection_matcher(name: &str) -> bool {
+    name == FIELD_NAME_LABEL || is_database_selection_label(name)
+}
+
+/// Returns whether `name` is reserved by Prometheus rather than a table tag.
+fn is_reserved_label(name: &str) -> bool {
+    name == METRIC_NAME || is_selection_matcher(name)
+}
+
+/// Returns the real row key tags of a logical metric table.
+fn metric_tag_names(table: &TableRef) -> Vec<String> {
+    let info = table.table_info();
+    let time_index = info
+        .meta
+        .schema
+        .timestamp_column()
+        .map(|column| column.name.as_str());
+    info.meta
+        .row_key_column_names()
+        .filter(|name| {
+            let name = name.as_str();
+            !is_metric_engine_internal_column(name)
+                && Some(name) != time_index
+                && !is_reserved_label(name)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Restricts `matchers` to real tags, applying missing-label semantics to the rest.
+///
+/// Returns `None` when a non-tag matcher rejects the empty string, which leaves
+/// the table with no matching series.
+fn metric_tag_matchers(tag_names: &[String], matchers: Vec<Matcher>) -> Option<Vec<Matcher>> {
+    let mut filtered = Vec::with_capacity(matchers.len());
+    for matcher in matchers {
+        if is_selection_matcher(&matcher.name) {
+            continue;
+        }
+        if tag_names.iter().any(|tag| tag == &matcher.name) {
+            filtered.push(matcher);
+        } else if !matcher.is_match("") {
+            return None;
+        }
+    }
+    Some(filtered)
+}
+
+/// Resolves the tags and tag-only matchers of a logical metric table.
+///
+/// Returns `None` when the table is not a logical metric table, when
+/// `label_name` is not a tag, or when a matcher excludes the missing-label
+/// value, so callers return no rows without reading non-tag columns.
+fn logical_metric_label_scan(
+    table: &TableRef,
+    label_name: Option<&str>,
+    matchers: Vec<Matcher>,
+) -> Option<(Vec<String>, Vec<Matcher>)> {
+    if !is_logical_metric_table(table) {
+        return None;
+    }
+    let tag_names = metric_tag_names(table);
+    if label_name.is_some_and(|label| !tag_names.iter().any(|tag| tag == label)) {
+        return None;
+    }
+    let matchers = metric_tag_matchers(&tag_names, matchers)?;
+    Some((tag_names, matchers))
+}
+
+fn collect_series_label_rows(
+    batches: Vec<RecordBatch>,
+    tag_names: &[String],
+) -> Vec<BTreeMap<String, String>> {
+    let mut rows = BTreeSet::new();
+    for batch in batches {
+        if tag_names.is_empty() {
+            if batch.num_rows() > 0 {
+                rows.insert(BTreeMap::new());
+            }
+            continue;
+        }
+        let columns = tag_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    name.clone(),
+                    batch.iter_column_as_string(index).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            let mut labels = BTreeMap::new();
+            for (name, values) in &columns {
+                if let Some(Some(value)) = values.get(row)
+                    && !value.is_empty()
+                {
+                    labels.insert(name.clone(), value.clone());
+                }
+            }
+            rows.insert(labels);
+        }
+    }
+    rows.into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::Int64Array;
+    use datafusion::datasource::provider_as_source;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion_expr::{LogicalPlanBuilder, Sort, col, lit};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::vectors::{StringVector, VectorRef};
+    use promql_parser::label::MatchOp;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TSID_COLUMN_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    };
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder};
+    use table::requests::TableOptions;
+    use table::table::adapter::DfTableProviderAdapter;
+    use table::test_util::EmptyTable;
 
     use super::*;
 
@@ -413,5 +628,287 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(values, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn series_label_rows_omit_empty_and_missing_tags() {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true),
+        ]));
+        let batch = RecordBatch::new(
+            schema,
+            vec![
+                Arc::new(StringVector::from(vec![Some("api"), Some(""), Some("api")])) as VectorRef,
+                Arc::new(StringVector::from(vec![Some("east"), Some("west"), None])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let rows = collect_series_label_rows(
+            vec![batch.clone(), batch],
+            &["host".to_string(), "zone".to_string()],
+        );
+        assert_eq!(
+            rows,
+            vec![
+                BTreeMap::from([("host".to_string(), "api".to_string())]),
+                BTreeMap::from([
+                    ("host".to_string(), "api".to_string()),
+                    ("zone".to_string(), "east".to_string()),
+                ]),
+                BTreeMap::from([("zone".to_string(), "west".to_string())]),
+            ]
+        );
+    }
+
+    fn metric_table_with_schema(physical: bool) -> TableRef {
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new("value", ConcreteDataType::float64_datatype(), true),
+            ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ConcreteDataType::uint32_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                ConcreteDataType::uint64_datatype(),
+                false,
+            ),
+            ColumnSchema::new(METRIC_NAME, ConcreteDataType::string_datatype(), true),
+        ]));
+        let mut options = TableOptions::default();
+        options.extra_options.insert(
+            if physical {
+                PHYSICAL_TABLE_METADATA_KEY
+            } else {
+                LOGICAL_TABLE_METADATA_KEY
+            }
+            .to_string(),
+            "physical_metric".to_string(),
+        );
+        let meta = TableMetaBuilder::empty()
+            .schema(schema)
+            .primary_key_indices(vec![0, 1, 4, 5, 6])
+            .value_indices(vec![3])
+            .engine(METRIC_ENGINE_NAME.to_string())
+            .next_column_id(7)
+            .options(options)
+            .build()
+            .unwrap();
+        let info = TableInfoBuilder::default()
+            .name("cpu_usage")
+            .meta(meta)
+            .build()
+            .unwrap();
+        EmptyTable::from_table_info(&info)
+    }
+
+    fn scan_plan(table: &TableRef) -> LogicalPlan {
+        let source = provider_as_source(Arc::new(DfTableProviderAdapter::new(table.clone())));
+        LogicalPlanBuilder::scan("cpu_usage", source, None)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn metric_tags_only_include_real_row_key_tags() {
+        let table = metric_table_with_schema(false);
+        assert!(is_logical_metric_table(&table));
+        assert_eq!(
+            metric_tag_names(&table),
+            vec!["host".to_string(), "zone".to_string()]
+        );
+        assert!(!is_logical_metric_table(&metric_table_with_schema(true)));
+    }
+
+    #[test]
+    fn discovered_label_projection_rejects_non_tags() {
+        let table = metric_table_with_schema(false);
+        for label in [
+            "value",
+            "greptime_timestamp",
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+            METRIC_NAME,
+            "__schema__",
+            "__field__",
+        ] {
+            assert!(
+                logical_metric_label_scan(&table, Some(label), vec![]).is_none(),
+                "{label}"
+            );
+        }
+
+        let (tag_names, matchers) = logical_metric_label_scan(
+            &table,
+            Some("host"),
+            vec![Matcher::new(MatchOp::Equal, "host", "a")],
+        )
+        .unwrap();
+        assert_eq!(tag_names, vec!["host".to_string(), "zone".to_string()]);
+        assert_eq!(matchers, vec![Matcher::new(MatchOp::Equal, "host", "a")]);
+        assert!(
+            logical_metric_label_scan(&metric_table_with_schema(true), Some("host"), vec![])
+                .is_none()
+        );
+    }
+
+    fn regex_matcher(label: &str, value: &str) -> Matcher {
+        Matcher::new_matcher(
+            promql_parser::parser::token::T_EQL_REGEX,
+            label.to_string(),
+            value.to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn non_tag_matchers_follow_missing_label_semantics() {
+        let table = metric_table_with_schema(false);
+        for label in [
+            "value",
+            "greptime_timestamp",
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+            METRIC_NAME,
+        ] {
+            for matcher in [
+                Matcher::new(MatchOp::Equal, label, ""),
+                Matcher::new(MatchOp::NotEqual, label, "42"),
+                regex_matcher(label, ".*"),
+            ] {
+                assert_eq!(
+                    logical_metric_label_scan(&table, Some("host"), vec![matcher.clone()]),
+                    Some((
+                        vec!["host".to_string(), "zone".to_string()],
+                        Vec::<Matcher>::new(),
+                    )),
+                    "{label}: {matcher:?}"
+                );
+            }
+            for matcher in [
+                Matcher::new(MatchOp::Equal, label, "42"),
+                Matcher::new(MatchOp::NotEqual, label, ""),
+                regex_matcher(label, ".+"),
+            ] {
+                assert!(
+                    logical_metric_label_scan(&table, Some("host"), vec![matcher.clone()])
+                        .is_none(),
+                    "{label}: {matcher:?}"
+                );
+            }
+        }
+
+        let matchers = vec![
+            Matcher::new(MatchOp::Equal, "host", "a"),
+            Matcher::new(MatchOp::NotEqual, "value", "42"),
+            Matcher::new(MatchOp::Equal, "__schema__", "private"),
+        ];
+        let (_, matchers) = logical_metric_label_scan(&table, Some("host"), matchers).unwrap();
+        assert_eq!(matchers, vec![Matcher::new(MatchOp::Equal, "host", "a")]);
+    }
+
+    #[test]
+    fn series_label_scan_matches_tags_and_missing_labels() {
+        let table = metric_table_with_schema(false);
+        let (tag_names, matchers) = logical_metric_label_scan(
+            &table,
+            None,
+            vec![
+                Matcher::new(MatchOp::NotEqual, "value", "42"),
+                Matcher::new(MatchOp::Equal, "zone", "east"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(tag_names, vec!["host".to_string(), "zone".to_string()]);
+        assert_eq!(matchers, vec![Matcher::new(MatchOp::Equal, "zone", "east")]);
+        assert!(
+            logical_metric_label_scan(
+                &table,
+                None,
+                vec![Matcher::new(MatchOp::Equal, "value", "42")],
+            )
+            .is_none()
+        );
+        assert!(logical_metric_label_scan(&metric_table_with_schema(true), None, vec![]).is_none());
+    }
+
+    #[test]
+    fn discovered_label_plan_only_reads_tags() {
+        let table = metric_table_with_schema(false);
+        let (_, matchers) = logical_metric_label_scan(
+            &table,
+            Some("host"),
+            vec![
+                Matcher::new(MatchOp::Equal, "host", "a"),
+                Matcher::new(MatchOp::NotEqual, "value", "42"),
+                Matcher::new(MatchOp::Equal, "greptime_timestamp", ""),
+                Matcher::new(MatchOp::Equal, DATA_SCHEMA_TABLE_ID_COLUMN_NAME, ""),
+            ],
+        )
+        .unwrap();
+        let plan = scan_plan(&table);
+        let conditions =
+            PromPlanner::matchers_to_expr(Matchers::new(matchers), plan.schema()).unwrap();
+        let plan = promql::label_values::rewrite_label_values_query_with_bounds(
+            table,
+            plan,
+            conditions,
+            "host".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.schema().fields().len(), 1);
+        assert_eq!(plan.schema().fields()[0].name(), "host");
+
+        let LogicalPlan::Distinct(distinct) = &plan else {
+            panic!("expected distinct, got {plan:?}");
+        };
+        let LogicalPlan::Projection(projection) = distinct.input().as_ref() else {
+            panic!("expected projection below distinct, got {plan:?}");
+        };
+        let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
+            panic!("expected filter below projection, got {plan:?}");
+        };
+        let predicate = filter.predicate.to_string();
+        assert!(predicate.contains("host"), "{predicate}");
+        for column in [
+            "value",
+            "greptime_timestamp",
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+        ] {
+            assert!(!predicate.contains(column), "{predicate}");
+        }
+    }
+
+    #[test]
+    fn series_label_rows_without_tags_preserve_visibility() {
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "constant",
+            ConcreteDataType::string_datatype(),
+            false,
+        )]));
+        let visible = RecordBatch::new(
+            schema.clone(),
+            vec![Arc::new(StringVector::from(vec![""])) as VectorRef],
+        )
+        .unwrap();
+        assert_eq!(
+            collect_series_label_rows(vec![visible], &[]),
+            vec![BTreeMap::new()]
+        );
+        assert!(collect_series_label_rows(Vec::new(), &[]).is_empty());
+        let empty = RecordBatch::new_empty(schema);
+        assert!(collect_series_label_rows(vec![empty], &[]).is_empty());
     }
 }
