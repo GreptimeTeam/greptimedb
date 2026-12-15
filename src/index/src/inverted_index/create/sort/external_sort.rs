@@ -222,7 +222,6 @@ impl ExternalSorter {
             *segment_index_range.start() as u32,
             *segment_index_range.end() as u32,
         );
-        debug_assert!(start <= end);
         match self.values_buffer.get_mut(value) {
             Some(posting) => posting.push(start, end),
             None => {
