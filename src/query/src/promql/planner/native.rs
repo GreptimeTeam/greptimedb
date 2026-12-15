@@ -1716,7 +1716,7 @@ impl PromPlanner {
         let (metric, time, tags) = (metric.clone(), time.clone(), tags.clone());
         // The unit each input hands its timestamps over in, which its evaluation is bound to.
         let mut input_time_units = Vec::with_capacity(prepared.len());
-        for (index, (compiled_input, (scan, schema, _, time, _, _, _, _))) in
+        for (index, (compiled_input, (scan, _, _, time, _, _, _, _))) in
             compiled.inputs.iter().zip(prepared.iter_mut()).enumerate()
         {
             if compiled_input.source_index != index {
@@ -3572,7 +3572,6 @@ mod tests {
     use datafusion::arrow::datatypes::TimeUnit as ArrowTimeUnit;
     use datafusion::physical_plan::ExecutionPlan;
     use datatypes::series::SeriesOrdering;
-    use datatypes::series::frame::FrameLabelMode;
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use promql::native::plan::{
         NativeExpr, NativeNode, NativeTree, fused_output_tags, reads_across_series,
