@@ -187,6 +187,43 @@ mod tests {
     }
 
     #[test]
+    fn test_mixed_tracked_and_untracked_spans_keep_their_ownership() {
+        let owner_a = Arc::new(WriteProgress::default());
+        let owner_b = Arc::new(WriteProgress::default());
+
+        let mut attribution = WriteAttribution::new(2, Some(owner_a.clone()));
+        attribution.extend(WriteAttribution::new(3, None));
+        attribution.extend(WriteAttribution::new(1, Some(owner_b.clone())));
+
+        let filtered = attribution
+            .filter(&RegionMask::new(
+                BooleanArray::from(vec![false, true, false, true, false, true]),
+                3,
+            ))
+            .unwrap();
+
+        assert_eq!(filtered.row_count(), 3);
+        assert_eq!(attribution.row_count(), 6);
+        assert_eq!(filtered.spans.len(), 3);
+
+        assert_eq!(filtered.spans[0].0, 1);
+        assert!(Arc::ptr_eq(filtered.spans[0].1.as_ref().unwrap(), &owner_a));
+        assert_eq!(filtered.spans[1].0, 1);
+        assert!(filtered.spans[1].1.is_none());
+        assert_eq!(filtered.spans[2].0, 1);
+        assert!(Arc::ptr_eq(filtered.spans[2].1.as_ref().unwrap(), &owner_b));
+
+        assert!(filtered.record(2).is_err());
+        assert_eq!(owner_a.written(), 0);
+        assert_eq!(owner_b.written(), 0);
+
+        filtered.record(3).unwrap();
+
+        assert_eq!(owner_a.written(), 1);
+        assert_eq!(owner_b.written(), 1);
+    }
+
+    #[test]
     fn test_for_rows_preserves_single_owner() {
         let owner = Arc::new(WriteProgress::default());
         let attribution = WriteAttribution::new(5, Some(owner.clone()));
