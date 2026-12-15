@@ -44,6 +44,22 @@ SHOW CREATE TABLE hint_table;
 
 DROP TABLE hint_table;
 
+CREATE TABLE multi_hint_table (
+  host STRING,
+  "zone" STRING,
+  ts TIMESTAMP TIME INDEX,
+  PRIMARY KEY(host, "zone")
+)
+WITH ('repartition.column.hint' = ' host, zone ');
+
+SHOW CREATE TABLE multi_hint_table;
+
+ALTER TABLE multi_hint_table SET 'repartition.column.hint' = 'host,,zone';
+
+SHOW CREATE TABLE multi_hint_table;
+
+DROP TABLE multi_hint_table;
+
 CREATE TABLE alter_hint_table (
   host STRING,
   ts TIMESTAMP TIME INDEX,

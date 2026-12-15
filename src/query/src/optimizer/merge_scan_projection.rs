@@ -41,8 +41,7 @@ impl OptimizerRule for MergeScanProjection {
         let LogicalPlan::Projection(projection) = &plan else {
             return Ok(Transformed::no(plan));
         };
-        // Remote batches do not yet preserve the row count of empty projections.
-        if projection.expr.is_empty() || !projection.expr.iter().all(can_project_remotely) {
+        if !projection.expr.iter().all(can_project_remotely) {
             return Ok(Transformed::no(plan));
         }
         let LogicalPlan::Extension(extension) = projection.input.as_ref() else {

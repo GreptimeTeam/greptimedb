@@ -17,12 +17,12 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Float64Array, UInt32Array};
 use datafusion::error::DataFusionError;
-use datatypes::series::Label;
 use datatypes::series::histogram::HistogramBatchBuilder;
 use datatypes::series::samples::{
     FieldSpec, HistogramSamples, RowCursor, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
 };
 use datatypes::series::time::{EvalGrid, GridRange, GridSpec, TimeAxis};
+use datatypes::series::{Label, SeriesLabels};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -629,6 +629,48 @@ fn reports_the_earliest_failing_point() {
         error.contains("at 100000 ms: grouping labels must ensure unique matches"),
         "{error}"
     );
+}
+
+#[test]
+fn dense_grouped_arithmetic_keeps_sparse_grid_offsets_and_operand_order() {
+    let grid = budget_grid(8);
+    let schema = field_schema(1, &grid);
+    let labels = Labels::from([("job".to_string(), "api".to_string())]);
+    let left_values = [(0, 20.0_f64), (1, 30.0), (2, 40.0), (5, 50.0), (6, 60.0)];
+    let right_values = [(1, 4.0_f64), (2, 8.0), (3, 10.0), (4, 12.0), (5, 5.0)];
+    let to_points = |values: &[(usize, f64)]| {
+        values
+            .iter()
+            .map(|&(point, value)| (point, value.to_bits()))
+            .collect::<Points>()
+    };
+    let left = sparse_series(&schema, &labels, &to_points(&left_values)).unwrap();
+    let right = sparse_series(&schema, &labels, &to_points(&right_values)).unwrap();
+    let expected = to_points(&[(1, 7.5), (2, 5.0), (5, 10.0)]);
+    for cardinality in [
+        Cardinality::ManyToOne(vec![]),
+        Cardinality::OneToMany(vec![]),
+    ] {
+        let matching = BinaryMatching {
+            op: BinaryOp::Div,
+            return_bool: false,
+            labels: MatchingLabels::On(vec![Arc::from("job")]),
+            cardinality,
+            fill: FillValues::default(),
+        };
+        let got = binary_vectors(
+            &matching,
+            &schema,
+            std::slice::from_ref(&left),
+            &schema,
+            std::slice::from_ref(&right),
+        )
+        .unwrap();
+        let [result] = got.as_slice() else {
+            panic!("expected one series: {got:?}")
+        };
+        assert_eq!(points_of(result), expected);
+    }
 }
 
 /// Binary and set operations evaluated by the Prometheus v3.15.0 engine; see the header of
@@ -3724,4 +3766,65 @@ fn a_column_reservation_over_the_limit_reaches_the_caller() {
         !refused.is_empty(),
         "the refusal is a reservation past the phase figure"
     );
+}
+
+#[test]
+fn sort_rows_matches_stepwise_duplicate_detection() {
+    let make_rows = |host, entries: &[(usize, usize)]| {
+        let metric = SeriesLabels::try_new(
+            Some(Arc::from("m")),
+            vec![Label {
+                name: Arc::from("host"),
+                value: Arc::from(host),
+            }],
+        )
+        .unwrap();
+        (
+            key_of(&metric),
+            ResultRows {
+                metric,
+                points: entries.iter().map(|(point, _)| *point).collect(),
+                groups: entries.iter().map(|(_, group)| *group).collect(),
+                values: (0..entries.len()).map(|_| None).collect(),
+            },
+        )
+    };
+    let scenarios: [[&[(usize, usize)]; 2]; 3] = [
+        [&[], &[(4, 0), (0, 0), (3, 0)]],
+        [&[(9, 0), (2, 0), (9, 0), (2, 1)], &[(8, 0), (3, 0), (8, 0)]],
+        [&[(8, 0), (2, 0), (2, 1)], &[(4, 0), (2, 7), (2, 6), (2, 7)]],
+    ];
+    for scenario in scenarios {
+        let mut results = Results {
+            series: scenario
+                .iter()
+                .zip(["a", "b"])
+                .map(|(rows, host)| make_rows(host, rows))
+                .collect(),
+            ..Default::default()
+        };
+        let expected = (0..=9).find_map(|point| {
+            results
+                .series
+                .iter()
+                .filter_map(|(key, rows)| {
+                    let mut groups = HashSet::new();
+                    let mut count = 0;
+                    let mut same_group = false;
+                    for (&index, &group) in rows.points.iter().zip(&rows.groups) {
+                        if index == point {
+                            count += 1;
+                            same_group |= !groups.insert(group);
+                        }
+                    }
+                    (count >= 2).then(|| (point, same_group, key.clone()))
+                })
+                .max_by_key(|(_, same_group, _)| *same_group)
+        });
+        let actual = results
+            .sort_rows()
+            .map(|d| (d.point, d.within_group, d.key));
+        assert_eq!(actual, expected);
+        assert!(results.series.values().all(|rows| rows.points.is_sorted()));
+    }
 }

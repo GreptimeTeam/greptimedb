@@ -29,7 +29,7 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::vectors::VectorRef;
 use snafu::ResultExt;
 use snafu::prelude::*;
-use table::metadata::TableInfo;
+use table::metadata::{TableInfo, TableMeta};
 
 use crate::error::{
     ColumnDataTypeSnafu, ColumnNotFoundSnafu, InvalidInsertRequestSnafu, InvalidJsonFormatSnafu,
@@ -111,8 +111,11 @@ fn prepare_rows(rows: &mut Option<Rows>) -> Result<()> {
 
         for idx in &indexes {
             for row in &mut rows.rows {
-                if let Some(value_data) = row.values[*idx].value_data.take() {
-                    row.values[*idx].value_data = Some(encode_string_to_jsonb_binary(value_data)?);
+                // Short rows are reported by the column count check that runs after this.
+                if let Some(value) = row.values.get_mut(*idx)
+                    && let Some(value_data) = value.value_data.take()
+                {
+                    value.value_data = Some(encode_string_to_jsonb_binary(value_data)?);
                 }
             }
         }
@@ -127,18 +130,26 @@ fn validate_rows(rows: &Option<Rows>) -> Result<()> {
     };
 
     for (col_idx, schema) in rows.schema.iter().enumerate() {
-        let column_type =
-            ColumnDataTypeWrapper::try_new(schema.datatype, schema.datatype_extension.clone())
-                .context(ColumnDataTypeSnafu)?
-                .into();
-
-        let ConcreteDataType::Vector(d) = column_type else {
-            return Ok(());
+        // Resolves the enum alone so unknown datatypes are rejected without building
+        // a full type for every column.
+        let datatype = ColumnDataTypeWrapper::try_new(schema.datatype, None)
+            .context(ColumnDataTypeSnafu)?
+            .datatype();
+        if datatype != ColumnDataType::Vector {
+            continue;
+        }
+        let ConcreteDataType::Vector(d) =
+            ColumnDataTypeWrapper::new(datatype, schema.datatype_extension.clone()).into()
+        else {
+            continue;
         };
 
         for row in &rows.rows {
-            let value = &row.values[col_idx].value_data;
-            if let Some(data) = value {
+            // Short rows are reported by the column count check that runs after this.
+            if let Some(Value {
+                value_data: Some(data),
+            }) = row.values.get(col_idx)
+            {
                 validate_vector_col(data, d.dim)?;
             }
         }
@@ -354,51 +365,53 @@ pub fn column_schema(
                 .context(ColumnNotFoundSnafu {
                     msg: format!("unable to find column {column_name} in table schema"),
                 })?;
-
-            let (datatype, datatype_extension) =
-                ColumnDataTypeWrapper::try_from(column_schema.data_type.clone())
-                    .context(ColumnDataTypeSnafu)?
-                    .to_parts();
-
-            Ok(ColumnSchema {
-                column_name: column_name.clone(),
-                datatype: datatype as i32,
-                semantic_type: semantic_type(table_info, column_name)?.into(),
-                datatype_extension,
-                options: options_from_column_schema(column_schema),
-            })
+            grpc_column_schema(column_schema, semantic_type(table_info, column_name)?)
         })
         .collect::<Result<Vec<_>>>()
 }
 
-fn semantic_type(table_info: &TableInfo, column: &str) -> Result<SemanticType> {
-    let table_meta = &table_info.meta;
-    let table_schema = &table_meta.schema;
+fn grpc_column_schema(
+    column_schema: &datatypes::schema::ColumnSchema,
+    semantic_type: SemanticType,
+) -> Result<ColumnSchema> {
+    let (datatype, datatype_extension) =
+        ColumnDataTypeWrapper::try_from(column_schema.data_type.clone())
+            .context(ColumnDataTypeSnafu)?
+            .to_parts();
 
-    let time_index_column = &table_schema
+    Ok(ColumnSchema {
+        column_name: column_schema.name.clone(),
+        datatype: datatype as i32,
+        semantic_type: semantic_type.into(),
+        datatype_extension,
+        options: options_from_column_schema(column_schema),
+    })
+}
+
+fn semantic_type(table_info: &TableInfo, column: &str) -> Result<SemanticType> {
+    let table_schema = &table_info.meta.schema;
+    table_schema
         .timestamp_column()
         .with_context(|| table::error::MissingTimeIndexColumnSnafu {
             table_name: table_info.name.clone(),
         })
-        .context(MissingTimeIndexColumnSnafu)?
-        .name;
-
-    let semantic_type = if column == time_index_column {
-        SemanticType::Timestamp
-    } else {
-        let column_index = table_schema.column_index_by_name(column);
-        let column_index = column_index.context(ColumnNotFoundSnafu {
+        .context(MissingTimeIndexColumnSnafu)?;
+    let column_index = table_schema
+        .column_index_by_name(column)
+        .context(ColumnNotFoundSnafu {
             msg: format!("unable to find column {column} in table schema"),
         })?;
+    Ok(semantic_type_at(&table_info.meta, column_index))
+}
 
-        if table_meta.primary_key_indices.contains(&column_index) {
-            SemanticType::Tag
-        } else {
-            SemanticType::Field
-        }
-    };
-
-    Ok(semantic_type)
+fn semantic_type_at(table_meta: &TableMeta, column_index: usize) -> SemanticType {
+    if table_meta.schema.timestamp_index() == Some(column_index) {
+        SemanticType::Timestamp
+    } else if table_meta.primary_key_indices.contains(&column_index) {
+        SemanticType::Tag
+    } else {
+        SemanticType::Field
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +626,69 @@ mod tests {
         }];
         let row_count = 3;
         assert!(columns_to_rows(columns, row_count).is_err());
+    }
+
+    #[test]
+    fn test_preprocess_checks_vector_dim_after_other_columns() {
+        let mut requests = vec![RowInsertRequest {
+            table_name: "t".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        ..Default::default()
+                    },
+                    ColumnSchema {
+                        column_name: "v".to_string(),
+                        datatype: ColumnDataType::Vector as i32,
+                        datatype_extension: Some(ColumnDataTypeExtension {
+                            type_ext: Some(TypeExt::VectorType(VectorTypeExtension { dim: 3 })),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                rows: vec![Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(ValueData::StringValue("h".to_string())),
+                        },
+                        Value {
+                            value_data: Some(ValueData::BinaryValue(vec![0; 4])),
+                        },
+                    ],
+                }],
+            }),
+        }];
+        let err = preprocess_row_insert_requests(&mut requests).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Expecting 12 bytes of data for vector column, but got 4"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_preprocess_rejects_unknown_datatype_after_other_columns() {
+        let mut requests = vec![RowInsertRequest {
+            table_name: "t".to_string(),
+            rows: Some(Rows {
+                schema: vec![
+                    ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        ..Default::default()
+                    },
+                    ColumnSchema {
+                        column_name: "x".to_string(),
+                        datatype: i32::MAX,
+                        ..Default::default()
+                    },
+                ],
+                rows: vec![],
+            }),
+        }];
+        assert!(preprocess_row_insert_requests(&mut requests).is_err());
     }
 
     #[test]

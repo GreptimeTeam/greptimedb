@@ -600,6 +600,17 @@ impl MetadataRegion {
             .await
     }
 
+    /// Drops the cached contents of the physical region's metadata region.
+    ///
+    /// Waits for in-flight cache fills, so none started before this call
+    /// publishes its result after it.
+    pub(crate) async fn invalidate_cache(&self, physical_region_id: RegionId) {
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+        let cache_access_lock = self.cache_access_lock(metadata_region_id);
+        let _cache_guard = cache_access_lock.write().await;
+        self.cache.invalidate(&metadata_region_id).await;
+    }
+
     /// Writes metadata and invalidates the corresponding cache entry.
     async fn write_metadata(
         &self,

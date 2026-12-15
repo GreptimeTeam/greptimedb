@@ -34,7 +34,7 @@ use table::table_name::TableName;
 use crate::ddl::drop_table::executor::DropTableExecutor;
 use crate::ddl::event::table::{TableDdlEvent, TableDdlEventType, TableDdlLocator};
 use crate::ddl::utils::{
-    add_peer_context_if_needed, convert_region_routes_to_detecting_regions,
+    add_peer_context_if_needed, convert_region_routes_to_detecting_regions, ensure_schema_exists,
     is_metric_engine_logical_table, map_to_procedure_error, region_storage_path,
 };
 use crate::ddl::{CreateRequestBuilder, DdlContext, build_template_from_raw_table_info};
@@ -93,6 +93,12 @@ impl UndropTableProcedure {
             table_name: self.data.task.table_id.to_string(),
         })?;
         let table_name = &dropped_table.table_name;
+        ensure_schema_exists(
+            &self.context.table_metadata_manager,
+            &table_name.catalog_name,
+            &table_name.schema_name,
+        )
+        .await?;
         ensure!(
             !self
                 .context

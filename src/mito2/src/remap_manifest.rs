@@ -182,7 +182,6 @@ impl RemapManifest {
                 append_mode: None,
                 pending_tails: Default::default(),
                 series_indexes: Default::default(),
-                series_window_seconds: None,
                 handoff_floors: Default::default(),
             };
 
@@ -241,7 +240,7 @@ impl RemapManifest {
                 // ownership and object inventory must still agree in all builds.
                 let same_inventory = match (&existing.format, &file_meta.format) {
                     (FileFormat::NarthexSamples(left), FileFormat::NarthexSamples(right)) => {
-                        left == right
+                        left.parts == right.parts
                     }
                     _ => false,
                 };
@@ -253,26 +252,33 @@ impl RemapManifest {
                     }
                 );
             }
-            let file_meta_clone = file_meta.clone();
-
             // Insert or merge into target manifest
             // Same file might be added from multiple overlapping old regions
             use std::collections::hash_map::Entry;
             match target_manifest.files.entry(*file_id) {
                 Entry::Vacant(e) => {
-                    e.insert(file_meta_clone);
+                    e.insert(file_meta.clone());
                 }
                 #[cfg(debug_assertions)]
-                Entry::Occupied(e) => {
-                    // File already exists - verify it's the same physical file
-                    Self::verify_file_consistency(e.get(), &file_meta_clone)?;
-                }
+                Entry::Occupied(e) => Self::verify_file_consistency(e.get(), file_meta)?,
                 #[cfg(not(debug_assertions))]
-                Entry::Occupied(_) => {}
+                Entry::Occupied(_) => (),
             }
         }
 
-        // The destination builds its own series coverage after admitting the samples.
+        for (file_id, index) in &source_manifest.series_indexes {
+            let existing = target_manifest
+                .series_indexes
+                .entry(*file_id)
+                .or_insert_with(|| index.clone());
+            ensure!(
+                existing == index,
+                error::InconsistentFileSnafu {
+                    file_id: *file_id,
+                    reason: "narthex series index identity mismatch",
+                }
+            );
+        }
         Ok(())
     }
 
@@ -648,7 +654,6 @@ mod tests {
             append_mode: None,
             pending_tails: Default::default(),
             series_indexes: Default::default(),
-            series_window_seconds: None,
             handoff_floors: Default::default(),
         }
     }

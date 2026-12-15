@@ -85,11 +85,11 @@ pub(crate) fn validate_metadata(metadata: &RegionMetadata) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn tag_columns(metadata: &RegionMetadataRef) -> Vec<(ColumnId, String)> {
+pub(crate) fn tag_columns(metadata: &RegionMetadataRef) -> Vec<(ColumnId, std::sync::Arc<str>)> {
     metadata
         .primary_key_columns()
         .filter(|column| !is_reserved_column(column.column_id))
-        .map(|column| (column.column_id, column.column_schema.name.clone()))
+        .map(|column| (column.column_id, column.column_schema.name.as_str().into()))
         .collect()
 }
 

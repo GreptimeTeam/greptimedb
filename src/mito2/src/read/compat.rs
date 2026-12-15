@@ -77,6 +77,37 @@ pub(crate) fn has_same_columns_and_pk_encoding(
     &projection_mapper.input_arrow_schema(compaction) == read_format.arrow_schema()
 }
 
+/// Returns whether batches read with `read_format` need no [FlatCompatBatch] to match
+/// the batches `mapper` converts.
+pub(crate) fn read_format_matches_mapper(
+    mapper: &FlatProjectionMapper,
+    read_format: &FlatReadFormat,
+) -> bool {
+    let actual = read_format.metadata();
+    let actual_schema = flat_projected_columns(
+        actual,
+        read_format.format_projection(),
+        read_format.json_target_types(),
+    );
+    same_projected_columns(
+        mapper.metadata(),
+        mapper.batch_schema(),
+        actual,
+        &actual_schema,
+    )
+}
+
+fn same_projected_columns(
+    expected: &RegionMetadata,
+    expect_schema: &[(ColumnId, ConcreteDataType)],
+    actual: &RegionMetadata,
+    actual_schema: &[(ColumnId, ConcreteDataType)],
+) -> bool {
+    expect_schema == actual_schema
+        && actual.primary_key == expected.primary_key
+        && actual.primary_key_encoding == expected.primary_key_encoding
+}
+
 /// A helper struct to adapt schema of the batch to an expected schema.
 pub(crate) struct FlatCompatBatch {
     /// Indices to convert actual fields to expect fields.
@@ -106,10 +137,7 @@ impl FlatCompatBatch {
         );
 
         let expect_schema = mapper.batch_schema();
-        if expect_schema == actual_schema
-            && actual.primary_key == mapper.metadata().primary_key
-            && actual.primary_key_encoding == mapper.metadata().primary_key_encoding
-        {
+        if same_projected_columns(mapper.metadata(), expect_schema, actual, &actual_schema) {
             // Although the SST has a different schema, but the schema after projection is the same
             // as expected schema.
             return Ok(None);

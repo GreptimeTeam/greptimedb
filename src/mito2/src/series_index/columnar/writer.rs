@@ -14,54 +14,58 @@
 
 //! Streaming aggregation and owned OpenDAL outputs.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::datatypes::UInt32Type;
 use datatypes::arrow::record_batch::RecordBatch;
 use mito_codec::row_converter::SparseOffsetsCache;
+use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use object_store::ObjectStore;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
+use store_api::storage::FileId;
 
-use crate::error::{Result, SerdeJsonSnafu};
-use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactObject};
+use crate::cache::file_cache::FileType;
+use crate::error::{DecodeSnafu, Result};
 use crate::series_index::artifact_writer::Outputs;
-use crate::series_index::columnar::codec::{self, encode_dictionary, encode_integers};
+use crate::series_index::columnar::codec::{self, DictionaryBuilder, encode_integers};
 use crate::series_index::columnar::metadata::{
     self, Block, Column, Page, PageReference, Trailer, pack,
 };
-use crate::series_index::columnar::{
-    ColumnarSeriesFormat, MANIFEST_LIMIT, Manifest, Part, Tag, VERSION, invalid, require,
-};
+use crate::series_index::columnar::{ColumnarSeriesFormat, Part, catalog, invalid, require};
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::decode_series_identity;
-use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::identity::visit_series_labels;
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN};
-use crate::sst::file::FileMeta;
+use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta};
 
-/// Maximum owned row bytes per block; a single larger row is flushed on its own.
+/// Bound decoded block size, allowing one oversized series on its own.
 const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 
-#[derive(Debug)]
-struct Row {
-    /// The exact series identity; `id` is only its prefix.
-    key: ExactSeriesKey,
-    count: u64,
-    tags: Vec<Option<String>>,
+#[derive(Default)]
+struct SeriesBlock {
+    table_id: u32,
+    tsids: Vec<u64>,
+    counts: Vec<u64>,
+    // A wide region can contain many tags that are absent from this table.
+    columns: Vec<Option<Box<DictionaryBuilder>>>,
+    decoded_bytes: usize,
 }
 
 pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
-    manifest: Manifest,
+    prefix: String,
+    generation: FileId,
+    parts: Vec<Part>,
     outputs: Outputs,
-    tags: Vec<(u32, String)>,
+    tags: Vec<(u32, std::sync::Arc<str>)>,
     offsets: SparseOffsetsCache,
     buffer: Vec<u8>,
+    ordinals: HashMap<u32, usize>,
     last_key: Vec<u8>,
-    current: Option<Row>,
-    rows: Vec<Row>,
-    row_bytes: usize,
+    block: SeriesBlock,
     leaves: Vec<Vec<Block>>,
     leaf_bytes: usize,
     descriptor_bytes: usize,
@@ -78,10 +82,11 @@ impl ColumnarWriter {
         options: ColumnarSeriesFormat,
         metadata: RegionMetadataRef,
         store: ObjectStore,
-        file: &FileMeta,
-        prefix: String,
+        file_id: FileId,
+        region_dir: &str,
     ) -> Result<Self> {
         validate_metadata(&metadata)?;
+        let prefix = crate::sst::location::narthex_series_index_dir(region_dir, file_id);
         require(
             prefix.ends_with('/') && !prefix.split('/').any(|part| part == ".."),
             "invalid narthex series prefix",
@@ -95,26 +100,11 @@ impl ColumnarWriter {
             "invalid columnar writer options",
         )?;
         let tags = tag_columns(&metadata);
-        let manifest = Manifest {
-            prefix,
-            format: ArtifactFormat::ColumnarSeries,
-            version: VERSION,
-            identity_encoding: IdentityEncoding::CURRENT_SERIES_INDEX,
-            region_id: metadata.region_id.as_u64(),
-            generation: file.file_id,
-            tags: tags
-                .iter()
-                .map(|(id, name)| Tag {
-                    column_id: *id,
-                    name: name.clone(),
-                })
-                .collect(),
-            coverage: super::SeriesCoverage::from_file(file),
-            files: Vec::new(),
-        };
         Ok(Self {
             options,
-            manifest,
+            prefix,
+            generation: file_id,
+            parts: Vec::new(),
             outputs: Outputs {
                 store,
                 active: None,
@@ -122,13 +112,19 @@ impl ColumnarWriter {
                 committed: false,
                 upload: None,
             },
+            ordinals: tags
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| (*id, i))
+                .collect(),
+            block: SeriesBlock {
+                columns: (0..tags.len()).map(|_| None).collect(),
+                ..Default::default()
+            },
             tags,
             offsets: SparseOffsetsCache::new(),
             buffer: Vec::new(),
             last_key: Vec::new(),
-            current: None,
-            rows: Vec::new(),
-            row_bytes: 0,
             leaves: Vec::new(),
             leaf_bytes: 12,
             descriptor_bytes: 0,
@@ -138,69 +134,59 @@ impl ColumnarWriter {
         })
     }
 
-    async fn push_current(&mut self) -> Result<()> {
-        if let Some(row) = self.current.take() {
-            let row_bytes = std::mem::size_of::<Row>()
-                + row.tags.capacity() * std::mem::size_of::<Option<String>>()
-                + row
-                    .tags
-                    .iter()
-                    .flatten()
-                    .map(String::capacity)
-                    .sum::<usize>();
-            if self.row_bytes.saturating_add(row_bytes) > BLOCK_BYTE_BUDGET
-                || self
-                    .rows
-                    .first()
-                    .is_some_and(|first| first.key.id().table_id != row.key.id().table_id)
-            {
-                self.flush_block().await?;
-            }
-            self.row_bytes += row_bytes;
-            self.rows.push(row);
-            if self.rows.len() >= self.options.block_rows || self.row_bytes >= BLOCK_BYTE_BUDGET {
-                self.flush_block().await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Aggregates the input rows represented by one exact key.
-    ///
-    /// Identity is the exact sparse primary key, never `(table_id, tsid)`: distinct
-    /// series may share a `tsid`, and both keep their own row and labels. Rows carry
-    /// their tags and are ordered by exact key, so the format can represent the pair
-    /// without inventing a second identity.
+    /// Keep the last series open across batches and block boundaries. Two keys
+    /// sharing a table and TSID can still identify distinct series.
     pub(crate) async fn append_key(&mut self, key: &[u8], count: u64) -> Result<()> {
-        if self.current.is_some() && key == self.last_key.as_slice() {
-            if let Some(row) = self.current.as_mut() {
-                row.count = row
-                    .count
-                    .checked_add(count)
-                    .ok_or_else(|| invalid("series row count overflow"))?;
+        if let Some(last) = self.block.counts.last_mut() {
+            match key.cmp(&self.last_key) {
+                std::cmp::Ordering::Equal => {
+                    *last = last
+                        .checked_add(count)
+                        .ok_or_else(|| invalid("series row count overflow"))?;
+                    return Ok(());
+                }
+                std::cmp::Ordering::Less => {
+                    return Err(invalid("series input is not sorted by primary key"));
+                }
+                std::cmp::Ordering::Greater => {}
             }
-            return Ok(());
         }
-        let (exact, tags) =
-            decode_series_identity(key, &self.tags, &mut self.offsets, &mut self.buffer)?;
-        if self.current.is_some() {
-            // Input arrives in sparse-key order. A regression is a contract violation,
-            // and the previous key cannot be the current one: equal keys return above.
-            // A different key that shares `(table_id, tsid)` is a different series and
-            // becomes its own row.
-            require(
-                key > self.last_key.as_slice(),
-                "series input is not sorted by primary key",
-            )?;
-        }
-        self.push_current().await?;
-        self.current = Some(Row {
-            key: exact,
-            count,
-            tags,
-        });
+
+        let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
+        let block = &mut self.block;
+        // Budget the decoded representation including null slots, regardless of
+        // how many values the dictionaries share.
+        let bytes =
+            key.len() + size_of::<[u64; 2]>() + self.tags.len() * size_of::<Option<String>>();
+        let pending = if !block.counts.is_empty()
+            && (block.table_id != view.table_id()
+                || block.counts.len() >= self.options.block_rows
+                || block.decoded_bytes.saturating_add(bytes) > BLOCK_BYTE_BUDGET)
+        {
+            Some(block.encode(&self.tags, &self.options)?)
+        } else {
+            None
+        };
+        let row = block.tsids.len();
+        visit_series_labels(
+            &mut view,
+            &self.ordinals,
+            &mut self.buffer,
+            |ordinal, value| {
+                block.columns[ordinal]
+                    .get_or_insert_with(Default::default)
+                    .append(row, value);
+            },
+        )?;
+        block.table_id = view.table_id();
+        block.tsids.push(view.tsid());
+        block.counts.push(count);
+        block.decoded_bytes += bytes;
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
+        if let Some((block, chunks)) = pending {
+            self.write_block(block, chunks).await?;
+        }
         Ok(())
     }
 
@@ -236,15 +222,7 @@ impl ColumnarWriter {
         Ok(())
     }
 
-    async fn flush_block(&mut self) -> Result<()> {
-        if self.rows.is_empty() {
-            return Ok(());
-        }
-        let rows = std::mem::take(&mut self.rows);
-        self.row_bytes = 0;
-        // TODO: benchmark inline versus offloaded codecs for latency, throughput,
-        // and async-worker responsiveness before adding scheduling overhead.
-        let (mut block, chunks) = encode_block(rows, &self.tags, &self.options)?;
+    async fn write_block(&mut self, mut block: Block, chunks: Vec<Vec<u8>>) -> Result<()> {
         let mut descriptor = Vec::new();
         block.encode(&mut descriptor);
         require(
@@ -253,16 +231,14 @@ impl ColumnarWriter {
         )?;
         let needs_leaf =
             !self.leaves.is_empty() && self.leaf_bytes + descriptor.len() > self.options.page_bytes;
-        if needs_leaf && self.leaves.len() == self.options.root_capacity {
-            self.finish_part().await?;
+        if self.outputs.active.is_some()
+            && (self.position >= self.options.part_bytes
+                || self.descriptor_bytes >= self.options.metadata_bytes
+                || needs_leaf && self.leaves.len() == self.options.root_capacity)
+        {
+            self.finish_part(false).await?;
         }
-        if self.outputs.active.is_none() {
-            let id = u32::try_from(self.manifest.files.len())
-                .map_err(|_| invalid("too many series parts"))?;
-            self.outputs.open(self.manifest.part_path(id)).await?;
-            self.outputs.write(metadata::header()).await?;
-            self.position = metadata::HEADER_SIZE;
-        }
+        self.ensure_part().await?;
         for (column, chunk) in block.columns.iter_mut().zip(chunks) {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
@@ -279,10 +255,22 @@ impl ColumnarWriter {
             .last_mut()
             .ok_or_else(|| invalid("missing series leaf"))?
             .push(block);
-        if self.position >= self.options.part_bytes
-            || self.descriptor_bytes >= self.options.metadata_bytes
-        {
-            self.finish_part().await?;
+        Ok(())
+    }
+
+    async fn ensure_part(&mut self) -> Result<()> {
+        if self.outputs.active.is_none() {
+            let id =
+                u32::try_from(self.parts.len()).map_err(|_| invalid("too many series parts"))?;
+            self.outputs
+                .open(crate::sst::location::narthex_part_path(
+                    &self.prefix,
+                    id as usize,
+                    "series",
+                ))
+                .await?;
+            self.outputs.write(metadata::header()).await?;
+            self.position = metadata::HEADER_SIZE;
         }
         Ok(())
     }
@@ -311,10 +299,8 @@ impl ColumnarWriter {
         })
     }
 
-    async fn finish_part(&mut self) -> Result<()> {
-        if self.leaves.is_empty() {
-            return Ok(());
-        }
+    async fn finish_part(&mut self, final_part: bool) -> Result<Trailer> {
+        self.ensure_part().await?;
         let payload_end = self.position;
         let mut children = Vec::new();
         for leaf in std::mem::take(&mut self.leaves) {
@@ -328,89 +314,100 @@ impl ColumnarWriter {
                 .last_id();
             children.push(self.write_page(Page::Leaf(leaf), first, last).await?);
         }
-        let first = children[0].first;
-        let last = children[children.len() - 1].last;
-        let depth = if children.len() == 1 { 1 } else { 2 };
-        let root = if depth == 1 {
-            children.remove(0)
-        } else {
-            self.write_page(Page::Internal(children), first, last)
-                .await?
+        let (root, depth) = match children.len() {
+            0 => (Trailer::empty_root(), 0),
+            1 => (children.remove(0), 1),
+            len => {
+                let first = children[0].first;
+                let last = children[len - 1].last;
+                (
+                    self.write_page(Page::Internal(children), first, last)
+                        .await?,
+                    2,
+                )
+            }
         };
+        let part_id =
+            u32::try_from(self.parts.len()).map_err(|_| invalid("too many series parts"))?;
+        self.parts.push(Part {
+            part_id,
+            file_size: 0,
+            num_series: self.part_rows,
+            first: root.first,
+            last: root.last,
+        });
+        let catalog_start = self.position;
+        if final_part {
+            catalog::write_mapping(
+                &mut self.outputs,
+                &mut self.position,
+                &self.tags,
+                self.options.zstd_level,
+            )
+            .await?;
+        }
+        let metadata_start = self.position;
+        if final_part {
+            catalog::write_descriptor(&mut self.outputs, &mut self.position, &self.parts).await?;
+        }
         let file_length = self
             .position
             .checked_add(metadata::TRAILER_SIZE)
             .ok_or_else(|| invalid("series file length overflow"))?;
-        self.outputs
-            .write(
-                Trailer {
-                    root,
-                    depth,
-                    file_length,
-                    payload_end,
-                }
-                .encode(),
-            )
-            .await?;
-        self.outputs.close().await?;
-        self.manifest.files.push(Part {
-            part_id: u32::try_from(self.manifest.files.len())
-                .map_err(|_| invalid("too many series parts"))?,
-            file_size: file_length,
-            num_series: self.part_rows,
-            first,
-            last,
-        });
+        let trailer = Trailer {
+            root,
+            generation: self.generation,
+            part_id,
+            depth,
+            file_length,
+            payload_end,
+            mapping_size: metadata_start - catalog_start,
+            metadata_size: self.position - metadata_start,
+            extension_size: 0,
+        };
+        self.outputs.write(trailer.encode()).await?;
+        self.outputs.close(FileType::Series(part_id)).await?;
+        self.parts[part_id as usize].file_size = file_length;
         self.position = 0;
         self.part_rows = 0;
         self.descriptor_bytes = 0;
         self.leaf_bytes = 12;
-        Ok(())
+        Ok(trailer)
     }
 
-    async fn complete(&mut self) -> Result<ArtifactMetadata> {
+    async fn complete(&mut self) -> Result<(u64, NarthexSeriesIndexMeta)> {
         require(!self.failed, "series writer failed previously")?;
-        self.push_current().await?;
-        self.flush_block().await?;
-        self.finish_part().await?;
-        let bytes = serde_json::to_vec(&self.manifest).context(SerdeJsonSnafu)?;
-        require(
-            bytes.len() <= MANIFEST_LIMIT,
-            "series manifest exceeds size limit",
-        )?;
-        let mut file_size = bytes.len() as u64;
-        let manifest_size = file_size;
-        let mut objects = Vec::with_capacity(self.manifest.files.len() + 1);
-        for part in &self.manifest.files {
-            objects.push(ArtifactObject {
-                path: self.manifest.part_path(part.part_id),
-                file_size: part.file_size,
-                tail_size: None,
-            });
+        if !self.block.counts.is_empty() {
+            let (block, chunks) = self.block.encode(&self.tags, &self.options)?;
+            self.write_block(block, chunks).await?;
+        }
+        let trailer = self.finish_part(true).await?;
+        let mut file_size = 0u64;
+        let mut parts = smallvec::SmallVec::with_capacity(self.parts.len());
+        for part in &self.parts {
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("series artifact length overflow"))?;
+            parts.push(NarthexPartMeta {
+                file_size: part.file_size,
+            });
         }
-        objects.push(ArtifactObject {
-            path: self.manifest.path(),
-            file_size: manifest_size,
-            tail_size: None,
-        });
-        self.outputs.open(self.manifest.path()).await?;
-        self.outputs.write(bytes).await?;
-        self.outputs.close().await?;
+        let catalog_tail_size = trailer.file_length - trailer.catalog_start()?;
         self.outputs.commit().await;
-        Ok(ArtifactMetadata {
-            format: ArtifactFormat::ColumnarSeries,
-            generation: self.manifest.generation,
-            objects,
+        Ok((
             file_size,
-        })
+            NarthexSeriesIndexMeta {
+                parts,
+                catalog_tail_size,
+            },
+        ))
     }
 }
 
 #[async_trait]
 impl FormatWriter for ColumnarWriter {
+    type Output = (u64, NarthexSeriesIndexMeta);
+
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         require(!self.failed, "series writer failed previously")?;
         // A cancelled write must not allow a later finish to publish partial input.
@@ -421,7 +418,7 @@ impl FormatWriter for ColumnarWriter {
         }
         result
     }
-    async fn finish(mut self: Box<Self>) -> Result<ArtifactMetadata> {
+    async fn finish(mut self: Box<Self>) -> Result<Self::Output> {
         let result = self.complete().await;
         if result.is_err()
             && let Err(error) = self.outputs.cleanup().await
@@ -435,85 +432,101 @@ impl FormatWriter for ColumnarWriter {
     }
 }
 
-fn encode_block(
-    rows: Vec<Row>,
-    tags: &[(u32, String)],
-    options: &ColumnarSeriesFormat,
-) -> Result<(Block, Vec<Vec<u8>>)> {
-    let first = rows
-        .first()
-        .ok_or_else(|| invalid("empty series block"))?
-        .key
-        .id();
-    let last = rows
-        .last()
-        .ok_or_else(|| invalid("empty series block"))?
-        .key
-        .id();
-    let mut block = Block {
-        table_id: first.table_id,
-        first: first.tsid,
-        last: last.tsid,
-        rows: rows.len() as u32,
-        columns: Vec::new(),
-    };
-    let mut chunks = Vec::new();
-    for (name, values) in [
-        (
-            TSID_COLUMN,
-            rows.iter().map(|r| r.key.id().tsid).collect::<Vec<_>>(),
-        ),
-        (ROW_COUNT_COLUMN, rows.iter().map(|r| r.count).collect()),
-    ] {
-        let (payload, bytes) = pack(
-            &encode_integers(&values),
-            0,
-            codec::INTEGER,
-            options.compression,
-            options.zstd_level,
-            false,
-        )?;
-        block.columns.push(Column {
-            name: name.into(),
-            payload,
-            null_count: 0,
-            bounds: None,
-        });
-        chunks.push(bytes);
-    }
-    for (index, (_, name)) in tags.iter().enumerate() {
-        let values: Vec<_> = rows.iter().map(|row| row.tags[index].as_deref()).collect();
-        let null_count = values.iter().filter(|v| v.is_none()).count() as u32;
-        if null_count == block.rows {
-            continue;
+impl SeriesBlock {
+    fn encode(
+        &mut self,
+        tags: &[(u32, std::sync::Arc<str>)],
+        options: &ColumnarSeriesFormat,
+    ) -> Result<(Block, Vec<Vec<u8>>)> {
+        let mut block = Block {
+            table_id: self.table_id,
+            first: *self
+                .tsids
+                .first()
+                .ok_or_else(|| invalid("empty series block"))?,
+            last: *self
+                .tsids
+                .last()
+                .ok_or_else(|| invalid("empty series block"))?,
+            rows: self.tsids.len() as u32,
+            columns: Vec::new(),
+        };
+        let mut chunks = Vec::new();
+        for (name, values) in [(TSID_COLUMN, &self.tsids), (ROW_COUNT_COLUMN, &self.counts)] {
+            let (payload, bytes) = pack(
+                &encode_integers(values),
+                0,
+                codec::INTEGER,
+                options.compression,
+                options.zstd_level,
+                false,
+            )?;
+            block.columns.push(Column {
+                name: name.into(),
+                ordinal: None,
+                payload,
+                null_count: 0,
+                bounds: None,
+            });
+            chunks.push(bytes);
         }
-        let min = values
+        let mut tag_bounds = Vec::new();
+        let mut scratch = Vec::new();
+        for (index, (_, name)) in tags.iter().enumerate() {
+            let Some(column) = &self.columns[index] else {
+                continue;
+            };
+            let Some((min, max)) = column.bounds() else {
+                continue;
+            };
+            let null_count = column.null_count(self.tsids.len()) as u32;
+            column.encode(self.tsids.len(), &mut scratch)?;
+            let (payload, bytes) = pack(
+                &scratch,
+                0,
+                codec::DICTIONARY,
+                options.compression,
+                options.zstd_level,
+                false,
+            )?;
+            block.columns.push(Column {
+                name: name.clone(),
+                ordinal: Some(
+                    u32::try_from(index).map_err(|_| invalid("series ordinal overflow"))?,
+                ),
+                payload,
+                null_count,
+                bounds: None,
+            });
+            tag_bounds.push((min, max));
+            chunks.push(bytes);
+        }
+        // Bounds are optional. Keep them only when the descriptor fits in a metadata page.
+        let bounds_size: usize = tag_bounds
             .iter()
-            .flatten()
-            .min()
-            .copied()
-            .ok_or_else(|| invalid("missing tag minimum"))?;
-        let max = values
-            .iter()
-            .flatten()
-            .max()
-            .copied()
-            .ok_or_else(|| invalid("missing tag maximum"))?;
-        let (payload, bytes) = pack(
-            &encode_dictionary(&values)?,
-            0,
-            codec::DICTIONARY,
-            options.compression,
-            options.zstd_level,
-            false,
-        )?;
-        block.columns.push(Column {
-            name: name.clone(),
-            payload,
-            null_count,
-            bounds: Some((min.to_owned(), max.to_owned())),
-        });
-        chunks.push(bytes);
+            .map(|(min, max)| 2 * size_of::<u64>() + min.len() + max.len())
+            .sum();
+        if 12 + block.encoded_size_without_bounds() + bounds_size <= metadata::PAGE_LIMIT {
+            for (column, (min, max)) in block.columns.iter_mut().skip(2).zip(tag_bounds) {
+                column.bounds = Some((min.to_owned(), max.to_owned()));
+            }
+        }
+        self.tsids.clear();
+        self.counts.clear();
+        self.decoded_bytes = 0;
+        // Avoid retaining the sum of unrelated high-cardinality tables' peaks.
+        let mut retained = 0;
+        for slot in &mut self.columns {
+            if let Some(column) = slot {
+                let capacity = column.capacity_bytes();
+                if retained + capacity > BLOCK_BYTE_BUDGET {
+                    *slot = None;
+                } else {
+                    retained += capacity;
+                    column.clear();
+                }
+            }
+        }
+        Ok((block, chunks))
     }
-    Ok((block, chunks))
 }

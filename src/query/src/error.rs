@@ -18,7 +18,7 @@ use std::time::{Duration, TryFromFloatSecsError};
 use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
-use common_query::error::datafusion_status_code;
+use common_query::error::{datafusion_retry_hint, datafusion_status_code};
 use datafusion::error::DataFusionError;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::Value;
@@ -310,6 +310,16 @@ pub enum Error {
         source: BoxedError,
     },
 
+    #[snafu(display(
+        "The routes of table {} changed during planning and may split a series across regions",
+        table
+    ))]
+    RoutesChangedDuringPlanning {
+        table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Cannot change read-only table: {}", table))]
     TableReadOnly {
         table: String,
@@ -387,6 +397,16 @@ pub enum Error {
         location: Location,
     },
 
+    /// A `Flow` declared a memory budget that this build does not support: the
+    /// `max_memory` flow option is an enterprise feature, so the query is refused
+    /// instead of silently running without the limit it asked for.
+    #[snafu(display("{}", reason))]
+    UnsupportedFlowMemoryBudget {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(transparent)]
     Datatypes {
         source: datatypes::error::Error,
@@ -421,6 +441,8 @@ impl ErrorExt for Error {
             | InvalidQueryContextExtension { .. }
             | ConflictingSnapshotSequence { .. } => StatusCode::InvalidArguments,
 
+            UnsupportedFlowMemoryBudget { .. } => StatusCode::Unsupported,
+
             BuildBackend { source, .. } => source.status_code(),
             ListObjects { .. } => StatusCode::StorageUnavailable,
 
@@ -449,6 +471,7 @@ impl ErrorExt for Error {
             MissingTableMutationHandler { .. } => StatusCode::Unexpected,
             GetRegionMetadata { .. } => StatusCode::RegionNotReady,
             TableReadOnly { .. } => StatusCode::Unsupported,
+            RoutesChangedDuringPlanning { .. } => StatusCode::RequestOutdated,
             NativeColumnsNotPublishable { .. } => StatusCode::Unsupported,
 
             GetFulltextOptions { source, .. }
@@ -466,7 +489,8 @@ impl ErrorExt for Error {
 
         match self {
             BuildBackend { source, .. } | ListObjects { source, .. } => source.retry_hint(),
-            GetRegionMetadata { .. } => RetryHint::Retryable,
+            GetRegionMetadata { .. } | RoutesChangedDuringPlanning { .. } => RetryHint::Retryable,
+            DataFusion { error, .. } => datafusion_retry_hint::<Self>(error),
             ParseFileFormat { source, .. } | InferSchema { source, .. } => source.retry_hint(),
             Catalog { source, .. } => source.retry_hint(),
             CreateRecordBatch { source, .. } => source.retry_hint(),

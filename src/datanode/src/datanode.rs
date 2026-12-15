@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use catalog::information_schema::NoopInformationExtension;
 use catalog::kvbackend::KvBackendCatalogManagerBuilder;
@@ -140,7 +140,8 @@ impl Datanode {
         Ok(())
     }
 
-    /// If `leases_notifier` exists, it waits until leases have been obtained in all regions.
+    /// If `leases_notifier` exists, waits until a heartbeat response carrying region leases
+    /// has been handled.
     pub async fn wait_coordinated(&mut self) {
         if let Some(notifier) = self.leases_notifier.take() {
             notifier.notified().await;
@@ -1043,39 +1044,14 @@ fn validate_object_store_wal_config(config: &ObjectStoreWalConfig) -> Result<()>
         }
         .build()
     })?;
-    ensure!(
-        config.flush_interval >= Duration::from_millis(10),
+    config.validate().map_err(|invalid| {
         InvalidObjectStoreWalConfigSnafu {
-            field: "flush_interval",
-            value: format!("{:?}", config.flush_interval),
-            reason: "must be at least 10ms",
+            field: invalid.field,
+            value: invalid.value,
+            reason: invalid.reason,
         }
-    );
-    ensure!(
-        config.max_batch_bytes.as_bytes() > 0,
-        InvalidObjectStoreWalConfigSnafu {
-            field: "max_batch_bytes",
-            value: config.max_batch_bytes.to_string(),
-            reason: "must be greater than 0",
-        }
-    );
-    ensure!(
-        config.max_unpersisted_bytes.as_bytes() > 0,
-        InvalidObjectStoreWalConfigSnafu {
-            field: "max_unpersisted_bytes",
-            value: config.max_unpersisted_bytes.to_string(),
-            reason: "must be greater than 0",
-        }
-    );
-    ensure!(
-        config.max_unpersisted_age > Duration::ZERO,
-        InvalidObjectStoreWalConfigSnafu {
-            field: "max_unpersisted_age",
-            value: format!("{:?}", config.max_unpersisted_age),
-            reason: "must be greater than 0",
-        }
-    );
-    Ok(())
+        .build()
+    })
 }
 
 /// Open all regions belong to this datanode.
@@ -1532,11 +1508,22 @@ mod tests {
             let builder = object_store_wal_builder(data_home.path().to_str().unwrap(), config);
             let err = build_err(builder).await;
 
-            let Error::InvalidObjectStoreWalConfig { field, value, .. } = &err else {
+            let Error::InvalidObjectStoreWalConfig {
+                field,
+                value,
+                reason,
+                ..
+            } = &err
+            else {
                 panic!("unexpected error for {expected_field}: {err:?}");
             };
             assert_eq!(*field, expected_field);
             assert_eq!(*value, expected_value);
+            match expected_field {
+                "prefix" => {}
+                "flush_interval" => assert_eq!(reason, "must be at least 10ms"),
+                _ => assert_eq!(reason, "must be greater than 0"),
+            }
             assert_eq!(StatusCode::InvalidArguments, err.status_code());
             // The builder stops before it creates any storage or log store.
             assert!(is_empty_dir(data_home.path()));
@@ -1621,12 +1608,12 @@ mod tests {
         let engine = datanode.region_server.mito_engine().unwrap();
         engine.renew_node_lease(Instant::now() + WAIT);
         // Observe the real close flag without starting network heartbeats.
-        let heartbeat_running = datanode
+        let (heartbeat_running, _shutdown_rx) = datanode
             .heartbeat_task
             .as_ref()
             .unwrap()
-            .running_flag_for_test();
-        heartbeat_running.store(true, Ordering::Release);
+            .try_mark_running()
+            .unwrap();
         let provider = Provider::object_store_provider(
             REGION,
             config.node_prefix(0, FIXED_DIRECTORY_GENERATION),

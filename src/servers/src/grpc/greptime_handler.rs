@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -26,7 +27,6 @@ use api::v1::query_request::Query;
 use api::v1::{GreptimeRequest, QueryRequest as ApiQueryRequest, RequestHeader};
 use auth::UserProviderRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
-use common_catalog::parse_catalog_and_schema_from_db_string;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_grpc::flight::do_put::DoPutResponse;
@@ -37,7 +37,7 @@ use common_session::ReadPreference;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use common_telemetry::{debug, error, tracing, warn};
 use common_time::timezone::parse_timezone;
-use futures_util::StreamExt;
+use futures_util::{FutureExt as _, StreamExt};
 use session::context::{Channel, QueryContextBuilder, QueryContextRef};
 use session::hints::{INSERT_SKIP_WAL_HINT, READ_PREFERENCE_HINT, is_reserved_extension_key};
 use snafu::{OptionExt, ResultExt};
@@ -46,10 +46,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 
-use crate::error::{InvalidQuerySnafu, JoinTaskSnafu, Result, UnknownHintSnafu};
+use crate::error::{AuthSnafu, InvalidQuerySnafu, JoinTaskSnafu, Result, UnknownHintSnafu};
 use crate::grpc::flight::PutRecordBatchRequestStream;
 use crate::grpc::{FlightCompression, TonicResult, context_auth};
-use crate::metrics::{self, METRIC_SERVER_GRPC_DB_REQUEST_TIMER};
+use crate::metrics::{self, METRIC_AUTH_FAILURE, METRIC_SERVER_GRPC_DB_REQUEST_TIMER};
 use crate::query_handler::grpc::ServerGrpcQueryHandlerRef;
 
 #[derive(Clone)]
@@ -88,18 +88,70 @@ impl GreptimeRequestHandler {
         let query = request.request.context(InvalidQuerySnafu {
             reason: "Expecting non-empty GreptimeRequest.",
         })?;
-        self.authenticate_request_with_query_ctx(request.header.as_ref(), &query_ctx)
+        self.auth_and_bind_schema(request.header.as_ref(), &query, &query_ctx)
             .await?;
         self.handle_request_with_query_ctx(query, query_ctx).await
     }
 
-    pub(crate) async fn authenticate_request_with_query_ctx(
+    pub(crate) async fn auth_and_bind_schema(
         &self,
         header: Option<&RequestHeader>,
+        query: &QueryRequest,
         query_ctx: &QueryContextRef,
     ) -> Result<()> {
-        let user_info = context_auth::auth(self.user_provider.clone(), header, query_ctx).await?;
-        query_ctx.set_current_user(user_info);
+        let user_info = context_auth::authenticate(self.user_provider.clone(), header).await?;
+        query_ctx.set_current_user(user_info.clone());
+
+        let is_sql = matches!(
+            query,
+            QueryRequest::Query(ApiQueryRequest {
+                query: Some(Query::Sql(_)),
+            })
+        );
+        if !is_sql {
+            if query_ctx.current_schema().is_empty() {
+                query_ctx.set_current_schema(DEFAULT_SCHEMA_NAME);
+            }
+            return context_auth::authorize_schema(
+                self.user_provider.as_ref(),
+                query_ctx.current_catalog(),
+                &query_ctx.current_schema(),
+                &user_info,
+            )
+            .await;
+        }
+
+        if !query_ctx.current_schema().is_empty() {
+            return context_auth::authorize_schema(
+                self.user_provider.as_ref(),
+                query_ctx.current_catalog(),
+                &query_ctx.current_schema(),
+                &user_info,
+            )
+            .await;
+        }
+
+        let catalog = query_ctx.current_catalog().to_string();
+        if let Some(provider) = &self.user_provider
+            && let Err(error) = provider
+                .authorize(&catalog, DEFAULT_SCHEMA_NAME, &user_info)
+                .await
+        {
+            if matches!(
+                error.status_code(),
+                StatusCode::AccessDenied | StatusCode::PermissionDenied
+            ) {
+                return Ok(());
+            }
+            METRIC_AUTH_FAILURE
+                .with_label_values(&[error.status_code().as_ref()])
+                .inc();
+            return Err(error).context(AuthSnafu);
+        }
+
+        // The frontend checks DEFAULT_SCHEMA_NAME via cached schema_exists before
+        // GrpcQueryInterceptor::pre_execute and SqlQueryInterceptor::pre_parsing.
+        query_ctx.set_allow_default_schema_fallback(true);
         Ok(())
     }
 
@@ -118,8 +170,7 @@ impl GreptimeRequestHandler {
             })
         );
         let request_type = request_type(&query).to_string();
-        let db = query_ctx.get_db_string();
-        let timer = RequestTimer::new(db.clone(), request_type);
+        let timer = RequestTimer::new(query_ctx.clone(), request_type);
         let tracing_context = TracingContext::from_current_span();
 
         async move {
@@ -142,7 +193,7 @@ impl GreptimeRequestHandler {
                 })
             };
 
-            match runtime {
+            let result = match runtime {
                 Some(runtime) => {
                     let task = runtime.spawn(result_future);
                     let result = if cancel_on_drop {
@@ -152,12 +203,23 @@ impl GreptimeRequestHandler {
                         // https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
                         task.await
                     };
-                    result.context(JoinTaskSnafu).inspect_err(|e| {
-                        timer.record(e.status_code());
-                    })?
+                    result.context(JoinTaskSnafu).flatten()
                 }
-                None => result_future.await,
-            }
+                None => match AssertUnwindSafe(result_future).catch_unwind().await {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        timer.record(StatusCode::Unexpected);
+                        resume_unwind(payload);
+                    }
+                },
+            };
+
+            let status_code = match &result {
+                Ok(_) => StatusCode::Success,
+                Err(e) => e.status_code(),
+            };
+            timer.record(status_code);
+            result
         }
     }
 
@@ -213,12 +275,12 @@ pub(crate) fn create_query_context(
     extensions: Vec<(String, String)>,
     snapshot_seqs: HashMap<u64, u64>,
 ) -> Result<QueryContextRef> {
-    let (catalog, schema) = header
-        .map(|header| {
+    let (catalog, schema) = match header {
+        Some(header) => {
             // We provide dbname field in newer versions of protos/sdks
             // parse dbname from header in priority
-            if !header.dbname.is_empty() {
-                parse_catalog_and_schema_from_db_string(&header.dbname)
+            if let Some(scope) = context_auth::parse_grpc_db_string(&header.dbname)? {
+                scope
             } else {
                 (
                     if !header.catalog.is_empty() {
@@ -229,17 +291,13 @@ pub(crate) fn create_query_context(
                     if !header.schema.is_empty() {
                         header.schema.to_lowercase()
                     } else {
-                        DEFAULT_SCHEMA_NAME.to_string()
+                        String::new()
                     },
                 )
             }
-        })
-        .unwrap_or_else(|| {
-            (
-                DEFAULT_CATALOG_NAME.to_string(),
-                DEFAULT_SCHEMA_NAME.to_string(),
-            )
-        });
+        }
+        None => (DEFAULT_CATALOG_NAME.to_string(), String::new()),
+    };
     let timezone = parse_timezone(header.map(|h| h.timezone.as_str()));
     let mut ctx_builder = QueryContextBuilder::default()
         .current_catalog(catalog)
@@ -284,26 +342,27 @@ pub(crate) fn create_query_context(
 
 /// Histogram timer for handling gRPC request.
 ///
-/// The timer records the elapsed time with [StatusCode::Success] on drop.
+/// Records the elapsed time with the status passed to [`RequestTimer::record`],
+/// or [`StatusCode::Cancelled`] when dropped before completion.
 pub(crate) struct RequestTimer {
     start: Instant,
-    db: String,
+    query_ctx: QueryContextRef,
     request_type: String,
     status_code: StatusCode,
 }
 
 impl RequestTimer {
     /// Returns a new timer.
-    pub fn new(db: String, request_type: String) -> RequestTimer {
+    pub fn new(query_ctx: QueryContextRef, request_type: String) -> RequestTimer {
         RequestTimer {
             start: Instant::now(),
-            db,
+            query_ctx,
             request_type,
-            status_code: StatusCode::Success,
+            status_code: StatusCode::Cancelled,
         }
     }
 
-    /// Consumes the timer and record the elapsed time with specific `status_code`.
+    /// Consumes the timer and records the elapsed time with specific `status_code`.
     pub fn record(mut self, status_code: StatusCode) {
         self.status_code = status_code;
     }
@@ -311,9 +370,10 @@ impl RequestTimer {
 
 impl Drop for RequestTimer {
     fn drop(&mut self) {
+        let db = self.query_ctx.get_db_string();
         METRIC_SERVER_GRPC_DB_REQUEST_TIMER
             .with_label_values(&[
-                self.db.as_str(),
+                db.as_str(),
                 self.request_type.as_str(),
                 self.status_code.as_ref(),
             ])
@@ -324,14 +384,20 @@ impl Drop for RequestTimer {
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::result::Result as StdResult;
     use std::time::Duration;
 
     use async_trait::async_trait;
     use chrono::FixedOffset;
+    use client::{Client, Database, OutputData};
     use common_error::ext::BoxedError;
     use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
+    use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper};
     use common_time::Timezone;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::vectors::{Int32Vector, StringVector, VectorRef};
     use futures::stream::{self, BoxStream};
     use query::options::FLOW_SCHEDULED_TIME_MILLIS;
     use session::context::QueryContext;
@@ -346,7 +412,81 @@ mod tests {
 
     use super::*;
     use crate::error::{ExecuteGrpcRequestSnafu, InvalidParameterSnafu};
+    use crate::grpc::GrpcServerConfig;
+    use crate::grpc::builder::GrpcServerBuilder;
     use crate::query_handler::grpc::GrpcQueryHandler;
+    use crate::server::Server;
+
+    struct MismatchedBatchQueryHandler;
+
+    #[async_trait]
+    impl GrpcQueryHandler for MismatchedBatchQueryHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "value",
+                ConcreteDataType::int32_datatype(),
+                false,
+            )]));
+            let column: VectorRef = Arc::new(Int32Vector::from_slice([1]));
+            let first_batch = RecordBatch::new(schema.clone(), [column]);
+            let batch_schema = schema.clone();
+            let mismatched_batch = stream::once(async move {
+                let column: VectorRef = Arc::new(StringVector::from_slice(&["wrong type"]));
+                RecordBatch::new(batch_schema, [column])
+            });
+            let batches = Box::pin(stream::iter([first_batch]).chain(mismatched_batch));
+            let batches = RecordBatchStreamWrapper::new(schema, batches);
+            Ok(Output::new_with_stream(Box::pin(batches)))
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_flight_schema_type_mismatch_after_batch() {
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(MismatchedBatchQueryHandler),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let mut server =
+            GrpcServerBuilder::new(GrpcServerConfig::default(), common_runtime::query_runtime())
+                .flight_handler(Arc::new(handler))
+                .build();
+        server
+            .start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+
+        let client = Client::with_query_and_control_managers(
+            Default::default(),
+            Default::default(),
+            vec![server.bind_addr().unwrap().to_string()],
+        );
+        let database = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+        let output = database.sql("SELECT 1").await.unwrap();
+        let OutputData::Stream(mut batches) = output.data else {
+            panic!("expected a Flight result stream");
+        };
+        assert_eq!(batches.next().await.unwrap().unwrap().num_rows(), 1);
+
+        let error = batches.next().await.unwrap().unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::SchemaTypeMismatch);
+        let message = error.output_msg();
+        assert!(
+            message.contains("Column 'value' type mismatch: expected Int32, got Utf8"),
+            "{message}"
+        );
+        assert!(batches.next().await.is_none());
+        server.shutdown().await.unwrap();
+    }
 
     struct BlockingQueryHandler {
         started: Arc<Notify>,
@@ -384,9 +524,15 @@ mod tests {
 
     async fn check_request_cancellation(
         request: QueryRequest,
+        query_ctx: QueryContextRef,
         runtime: Option<Runtime>,
         cancels: bool,
     ) -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        let req_type = request_type(&request);
+        let db = query_ctx.get_db_string();
+        let before_success = timer_sample_count(&db, req_type, StatusCode::Success);
+        let before_cancelled = timer_sample_count(&db, req_type, StatusCode::Cancelled);
+
         let started = Arc::new(Notify::new());
         let finished = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
@@ -403,7 +549,7 @@ mod tests {
             FlightCompression::default(),
         );
         let task = AbortOnDropHandle::new(tokio::spawn(
-            handler.handle_request_with_query_ctx(request, QueryContext::arc()),
+            handler.handle_request_with_query_ctx(request, query_ctx),
         ));
         timeout(Duration::from_secs(5), started.notified()).await?;
         task.abort();
@@ -414,12 +560,23 @@ mod tests {
             timeout(Duration::from_secs(5), completed.notified()).await?;
         }
         timeout(Duration::from_secs(5), finished.notified()).await?;
+
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Cancelled),
+            before_cancelled + 1
+        );
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Success),
+            before_success
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn test_drop_read_request_cancels_execution()
     -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        let query_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "cancel_read").into();
         // Payloads are opaque here; cancellation is tested before do_query returns Output.
         for query in [
             Query::LogicalPlan(Vec::new()),
@@ -427,7 +584,8 @@ mod tests {
         ] {
             let request = QueryRequest::Query(ApiQueryRequest { query: Some(query) });
             for runtime in [None, Some(common_runtime::query_runtime())] {
-                check_request_cancellation(request.clone(), runtime, true).await?;
+                check_request_cancellation(request.clone(), query_ctx.clone(), runtime, true)
+                    .await?;
             }
         }
         Ok(())
@@ -436,6 +594,8 @@ mod tests {
     #[tokio::test]
     async fn test_drop_other_request_preserves_spawned_execution()
     -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        let query_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "cancel_other").into();
         let requests = [
             QueryRequest::Inserts(Default::default()),
             QueryRequest::RowInserts(Default::default()),
@@ -462,10 +622,196 @@ mod tests {
             for runtime in [None, Some(common_runtime::query_runtime())] {
                 // Without a separate runtime, preserve the existing inline cancellation behavior.
                 let cancels = runtime.is_none();
-                check_request_cancellation(request.clone(), runtime, cancels).await?;
+                check_request_cancellation(request.clone(), query_ctx.clone(), runtime, cancels)
+                    .await?;
             }
         }
         Ok(())
+    }
+
+    enum MockQueryHandler {
+        Ok,
+        InvalidParam,
+        Panic,
+    }
+
+    #[async_trait]
+    impl GrpcQueryHandler for MockQueryHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            match self {
+                Self::Ok => Ok(Output::new_with_affected_rows(1)),
+                Self::InvalidParam => InvalidParameterSnafu {
+                    reason: "invalid request param",
+                }
+                .fail(),
+                Self::Panic => panic!("mock do_query panic"),
+            }
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    fn timer_sample_count(db: &str, request_type: &str, status_code: StatusCode) -> u64 {
+        METRIC_SERVER_GRPC_DB_REQUEST_TIMER
+            .with_label_values(&[db, request_type, status_code.as_ref()])
+            .get_sample_count()
+    }
+
+    #[tokio::test]
+    async fn test_request_timer_records_ok_and_error_status_code() {
+        let request = QueryRequest::Inserts(Default::default());
+        let req_type = request_type(&request);
+        let query_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "timer_ok_and_err").into();
+        let db = query_ctx.get_db_string();
+
+        for (label, runtime) in [
+            ("inline", None),
+            ("spawned", Some(common_runtime::query_runtime())),
+        ] {
+            for (outcome, expected_status) in [
+                (MockQueryHandler::Ok, StatusCode::Success),
+                (MockQueryHandler::InvalidParam, StatusCode::InvalidArguments),
+            ] {
+                let before_expected = timer_sample_count(&db, req_type, expected_status);
+                let before_success = timer_sample_count(&db, req_type, StatusCode::Success);
+                let handler = GreptimeRequestHandler::new(
+                    Arc::new(outcome),
+                    None,
+                    runtime.clone(),
+                    FlightCompression::default(),
+                );
+                let result = handler
+                    .handle_request_with_query_ctx(request.clone(), query_ctx.clone())
+                    .await;
+                if expected_status == StatusCode::Success {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().status_code(), expected_status);
+                    assert_eq!(
+                        timer_sample_count(&db, req_type, StatusCode::Success),
+                        before_success,
+                        "did not expect Success timer sample on error for {label} path"
+                    );
+                }
+                assert_eq!(
+                    timer_sample_count(&db, req_type, expected_status),
+                    before_expected + 1,
+                    "expected {expected_status:?} timer sample for {label} path"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_request_timer_records_panic_status_code() {
+        let request = QueryRequest::Inserts(Default::default());
+        let req_type = request_type(&request);
+
+        let spawned_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "timer_panic_spawned").into();
+        let spawned_db = spawned_ctx.get_db_string();
+        let before_success = timer_sample_count(&spawned_db, req_type, StatusCode::Success);
+        let before_unexpected = timer_sample_count(&spawned_db, req_type, StatusCode::Unexpected);
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(MockQueryHandler::Panic),
+            None,
+            Some(common_runtime::query_runtime()),
+            FlightCompression::default(),
+        );
+        let err = handler
+            .handle_request_with_query_ctx(request.clone(), spawned_ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::Unexpected);
+        assert_eq!(
+            timer_sample_count(&spawned_db, req_type, StatusCode::Unexpected),
+            before_unexpected + 1
+        );
+        assert_eq!(
+            timer_sample_count(&spawned_db, req_type, StatusCode::Success),
+            before_success
+        );
+
+        let inline_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "timer_panic_inline").into();
+        let inline_db = inline_ctx.get_db_string();
+        let before_inline_success = timer_sample_count(&inline_db, req_type, StatusCode::Success);
+        let before_inline_unexpected =
+            timer_sample_count(&inline_db, req_type, StatusCode::Unexpected);
+        let inline_handler = GreptimeRequestHandler::new(
+            Arc::new(MockQueryHandler::Panic),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let join_err =
+            tokio::spawn(inline_handler.handle_request_with_query_ctx(request, inline_ctx))
+                .await
+                .unwrap_err();
+        assert_eq!(
+            join_err.into_panic().downcast_ref::<&str>(),
+            Some(&"mock do_query panic")
+        );
+        assert_eq!(
+            timer_sample_count(&inline_db, req_type, StatusCode::Unexpected),
+            before_inline_unexpected + 1
+        );
+        assert_eq!(
+            timer_sample_count(&inline_db, req_type, StatusCode::Success),
+            before_inline_success
+        );
+    }
+
+    #[test]
+    fn test_request_timer_records_cancelled_when_dropped_before_poll() {
+        let request = QueryRequest::Query(ApiQueryRequest {
+            query: Some(Query::LogicalPlan(Vec::new())),
+        });
+        let req_type = request_type(&request);
+        let query_ctx: QueryContextRef =
+            QueryContext::with(DEFAULT_CATALOG_NAME, "timer_drop_before_poll").into();
+        let db = query_ctx.get_db_string();
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(MockQueryHandler::Ok),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+
+        let before_cancelled = timer_sample_count(&db, req_type, StatusCode::Cancelled);
+        let before_success = timer_sample_count(&db, req_type, StatusCode::Success);
+        drop(handler.handle_request_with_query_ctx(request.clone(), query_ctx.clone()));
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Cancelled),
+            before_cancelled + 1
+        );
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Success),
+            before_success
+        );
+
+        let before_cancelled = timer_sample_count(&db, req_type, StatusCode::Cancelled);
+        let before_unexpected = timer_sample_count(&db, req_type, StatusCode::Unexpected);
+        let unwind_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _future = handler.handle_request_with_query_ctx(request, query_ctx);
+            panic!("unrelated caller panic");
+        }));
+        assert!(unwind_result.is_err());
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Cancelled),
+            before_cancelled + 1
+        );
+        assert_eq!(
+            timer_sample_count(&db, req_type, StatusCode::Unexpected),
+            before_unexpected
+        );
     }
 
     #[test]
@@ -578,7 +924,7 @@ mod tests {
         .unwrap();
         assert_eq!(query_context.get_snapshot(7), Some(88));
         assert_eq!(query_context.current_catalog(), "cat-a-log");
-        assert_eq!(query_context.current_schema(), DEFAULT_SCHEMA_NAME);
+        assert_eq!(query_context.current_schema(), "");
         assert_eq!(
             query_context.timezone(),
             Timezone::Offset(FixedOffset::east_opt(3600).unwrap())
@@ -654,6 +1000,254 @@ mod tests {
             status
                 .metadata()
                 .contains_key(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grpc_sql_and_non_sql_decoupled_schema_admission() {
+        use api::v1::auth_header::AuthScheme;
+        use api::v1::{AuthHeader, Basic, DdlRequest, InsertRequests};
+        use arrow_flight::Ticket;
+        use prost::Message;
+
+        use crate::grpc::flight::FlightCraft;
+
+        struct AnalyticsOnlyProvider;
+
+        #[async_trait]
+        impl auth::UserProvider for AnalyticsOnlyProvider {
+            fn name(&self) -> &str {
+                "analytics-only"
+            }
+
+            async fn authenticate(
+                &self,
+                id: auth::Identity<'_>,
+                password: auth::Password<'_>,
+            ) -> auth::error::Result<auth::UserInfoRef> {
+                let auth::Identity::UserId(username, _) = id;
+                let auth::Password::PlainText(pwd) = password else {
+                    unreachable!()
+                };
+                if username == "analyst"
+                    && common_base::secrets::ExposeSecret::expose_secret(&pwd) == "pwd"
+                {
+                    Ok(auth::userinfo_by_name(Some(username.to_string())))
+                } else {
+                    auth::error::UserPasswordMismatchSnafu {
+                        username: username.to_string(),
+                    }
+                    .fail()
+                }
+            }
+
+            async fn authorize(
+                &self,
+                catalog: &str,
+                schema: &str,
+                user: &auth::UserInfoRef,
+            ) -> auth::error::Result<()> {
+                if catalog == "greptime" && schema == "analytics" {
+                    Ok(())
+                } else {
+                    auth::error::AccessDeniedSnafu {
+                        catalog: catalog.to_string(),
+                        schema: schema.to_string(),
+                        username: user.username().to_string(),
+                    }
+                    .fail()
+                }
+            }
+        }
+
+        struct RecordingGrpcHandler {
+            seen_schemas: std::sync::Mutex<Vec<(String, bool)>>,
+        }
+
+        #[async_trait]
+        impl GrpcQueryHandler for RecordingGrpcHandler {
+            async fn do_query(&self, _: QueryRequest, ctx: QueryContextRef) -> Result<Output> {
+                self.seen_schemas.lock().unwrap().push((
+                    ctx.current_schema(),
+                    ctx.take_allow_default_schema_fallback(),
+                ));
+                Ok(Output::new_with_affected_rows(1))
+            }
+
+            fn handle_put_record_batch_stream(
+                &self,
+                _: PutRecordBatchRequestStream,
+                _: QueryContextRef,
+            ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<DoPutResponse>> + Send>>
+            {
+                Box::pin(stream::empty())
+            }
+        }
+
+        let header_with = |dbname: &str, password: &str| {
+            Some(RequestHeader {
+                dbname: dbname.to_string(),
+                authorization: Some(AuthHeader {
+                    auth_scheme: Some(AuthScheme::Basic(Basic {
+                        username: "analyst".to_string(),
+                        password: password.to_string(),
+                    })),
+                }),
+                ..Default::default()
+            })
+        };
+
+        let inner = Arc::new(RecordingGrpcHandler {
+            seen_schemas: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = GreptimeRequestHandler::new(
+            inner.clone(),
+            Some(Arc::new(AnalyticsOnlyProvider)),
+            None,
+            FlightCompression::default(),
+        );
+
+        // 1. Unary Handle SQL with omitted dbname succeeds with current_schema == "" and fallback disabled.
+        let req = GreptimeRequest {
+            header: header_with("", "pwd"),
+            request: Some(QueryRequest::Query(ApiQueryRequest {
+                query: Some(Query::Sql(
+                    "INSERT INTO analytics.t VALUES (1, 2)".to_string(),
+                )),
+            })),
+        };
+        handler
+            .handle_request(req, vec![], Channel::Grpc)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec![("".to_string(), false)],
+            *inner.seen_schemas.lock().unwrap()
+        );
+
+        // 2. Flight DoGet SQL with omitted dbname succeeds with current_schema == "" and fallback disabled.
+        let flight_req = GreptimeRequest {
+            header: header_with("", "pwd"),
+            request: Some(QueryRequest::Query(ApiQueryRequest {
+                query: Some(Query::Sql("SELECT * FROM analytics.t".to_string())),
+            })),
+        };
+        let ticket = Ticket::new(flight_req.encode_to_vec());
+        let resp = handler.do_get(tonic::Request::new(ticket)).await.unwrap();
+        let mut stream = resp.into_inner();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+        assert_eq!(
+            vec![("".to_string(), false), ("".to_string(), false)],
+            *inner.seen_schemas.lock().unwrap()
+        );
+
+        // 3. Explicit dbname="public" on SQL fails with PermissionDenied.
+        let explicit_public = GreptimeRequest {
+            header: header_with("public", "pwd"),
+            request: Some(QueryRequest::Query(ApiQueryRequest {
+                query: Some(Query::Sql("SELECT 1".to_string())),
+            })),
+        };
+        let status = Status::from(
+            handler
+                .handle_request(explicit_public, vec![], Channel::Grpc)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(status.code(), Code::PermissionDenied);
+
+        // 4. Malformed trailing-dash dbname="greptime-" fails with InvalidArgument.
+        let malformed = GreptimeRequest {
+            header: header_with("greptime-", "pwd"),
+            request: Some(QueryRequest::Query(ApiQueryRequest {
+                query: Some(Query::Sql("SELECT 1".to_string())),
+            })),
+        };
+        let status = Status::from(
+            handler
+                .handle_request(malformed, vec![], Channel::Grpc)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(status.code(), Code::InvalidArgument);
+
+        // 5. Bad credentials fail with Unauthenticated.
+        let bad_creds = GreptimeRequest {
+            header: header_with("", "wrong"),
+            request: Some(QueryRequest::Query(ApiQueryRequest {
+                query: Some(Query::Sql("SELECT 1".to_string())),
+            })),
+        };
+        let status = Status::from(
+            handler
+                .handle_request(bad_creds, vec![], Channel::Grpc)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(status.code(), Code::Unauthenticated);
+
+        // 6. Non-SQL raw Ddl / Inserts with omitted dbname default to public and fail with PermissionDenied.
+        for request in [
+            QueryRequest::Ddl(DdlRequest::default()),
+            QueryRequest::Inserts(InsertRequests::default()),
+        ] {
+            let req = GreptimeRequest {
+                header: header_with("", "pwd"),
+                request: Some(request),
+            };
+            let status = Status::from(
+                handler
+                    .handle_request(req, vec![], Channel::Grpc)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(status.code(), Code::PermissionDenied);
+        }
+
+        // 7. Non-SQL raw Inserts with allowed dbname="analytics" succeed.
+        let allowed_inserts = GreptimeRequest {
+            header: header_with("analytics", "pwd"),
+            request: Some(QueryRequest::Inserts(InsertRequests::default())),
+        };
+        handler
+            .handle_request(allowed_inserts, vec![], Channel::Grpc)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec![
+                ("".to_string(), false),
+                ("".to_string(), false),
+                ("analytics".to_string(), false),
+            ],
+            *inner.seen_schemas.lock().unwrap()
+        );
+
+        // 8. When `public` is allowed (or no user provider), omitted-db SQL leaves
+        // `current_schema == ""` and authorizes the frontend to resolve the default schema.
+        let open_inner = Arc::new(RecordingGrpcHandler {
+            seen_schemas: std::sync::Mutex::new(Vec::new()),
+        });
+        let open_handler = GreptimeRequestHandler::new(
+            open_inner.clone(),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let open_req = GreptimeRequest {
+            header: None,
+            request: Some(QueryRequest::Query(ApiQueryRequest {
+                query: Some(Query::Sql("SELECT 1".to_string())),
+            })),
+        };
+        open_handler
+            .handle_request(open_req, vec![], Channel::Grpc)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec![("".to_string(), true)],
+            *open_inner.seen_schemas.lock().unwrap()
         );
     }
 }

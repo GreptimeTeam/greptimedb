@@ -20,8 +20,6 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
 use common_base::range_read::{Metadata, RangeReader, SizeAwareRangeReader};
-#[cfg(feature = "enterprise")]
-use futures::future::Either;
 use futures::{AsyncRead, AsyncSeek, AsyncWrite};
 use object_store::{FuturesAsyncWriter, ObjectStore};
 use pin_project::pin_project;
@@ -53,11 +51,6 @@ pub(crate) enum IndexWriteBuffer {
     /// Requests exact parts of the given size, clamped to the backend's limits,
     /// with the store's default concurrency.
     Chunk(usize),
-    /// Requests parts sized by the given limits with one upload at a time, and
-    /// buffers writes through [`crate::sst::upload::buffered::writer`], which
-    /// assembles whole parts and rejects writes beyond the object size limit.
-    #[cfg(feature = "enterprise")]
-    Bounded(crate::sst::upload::buffered::UploadLimits),
 }
 
 impl From<Option<usize>> for IndexWriteBuffer {
@@ -150,24 +143,8 @@ impl InstrumentedStore {
             IndexWriteBuffer::Chunk(bytes) => {
                 self.object_store.writer_with(path).chunk(bytes).await
             }
-            #[cfg(feature = "enterprise")]
-            IndexWriteBuffer::Bounded(limits) => {
-                self.object_store
-                    .writer_with(path)
-                    .chunk(limits.chunk_bytes)
-                    .concurrent(1)
-                    .await
-            }
         }
         .context(OpenDalSnafu)?;
-        #[cfg(feature = "enterprise")]
-        let writer: IndexObjectWriter = match self.write_buffer {
-            IndexWriteBuffer::Bounded(limits) => Either::Right(Box::new(
-                crate::sst::upload::buffered::writer(writer, limits),
-            )),
-            _ => Either::Left(writer.into_futures_async_write()),
-        };
-        #[cfg(not(feature = "enterprise"))]
         let writer = writer.into_futures_async_write();
         Ok(InstrumentedAsyncWrite::new(
             writer,
@@ -250,14 +227,6 @@ impl<R: AsyncSeek + Unpin + Send> AsyncSeek for InstrumentedAsyncRead<'_, R> {
 }
 
 /// The [`AsyncWrite`] sink of a Puffin index file.
-///
-/// The bounded side is boxed because [`crate::sst::upload::buffered::writer`]
-/// returns an opaque `impl AsyncWrite`, which keeps that private adapter out of
-/// this alias; the plain side stays concrete.
-#[cfg(feature = "enterprise")]
-pub type IndexObjectWriter = Either<FuturesAsyncWriter, Box<dyn AsyncWrite + Send + Sync + Unpin>>;
-/// The [`AsyncWrite`] sink of a Puffin index file.
-#[cfg(not(feature = "enterprise"))]
 pub type IndexObjectWriter = FuturesAsyncWriter;
 
 /// A wrapper around [`AsyncWrite`] that adds instrumentation for monitoring

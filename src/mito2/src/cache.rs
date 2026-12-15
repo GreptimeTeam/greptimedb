@@ -839,6 +839,36 @@ impl CacheStrategy {
         }
     }
 
+    /// Loads SST metadata from the decoded or compact memory cache without storage I/O.
+    pub(crate) async fn load_sst_meta_from_memory(
+        &self,
+        file_id: RegionFileId,
+        page_index_policy: PageIndexPolicy,
+    ) -> Option<Arc<CachedSstMeta>> {
+        let manager = match self {
+            Self::EnableAll(manager) | Self::Compaction(manager) => manager,
+            Self::Disabled => return None,
+        };
+        match manager
+            .observe_sst_meta(
+                file_id,
+                page_index_policy,
+                &mut MetadataCacheMetrics::default(),
+            )
+            .await
+        {
+            SstMetaObservation::Decoded(decoded) => Some(decoded),
+            SstMetaObservation::Compact(compact) => {
+                let decoded = manager
+                    .decode_compact_sst_meta(file_id, &compact, &self.sst_meta_runtime())
+                    .await?;
+                manager.put_sst_meta_data(file_id, decoded.clone()).await;
+                Some(decoded)
+            }
+            SstMetaObservation::Miss => None,
+        }
+    }
+
     /// Resolves an observed metadata entry and updates this caller's cache metrics.
     pub(crate) async fn resolve_sst_meta(
         &self,
@@ -929,6 +959,24 @@ impl CacheStrategy {
         match self {
             CacheStrategy::EnableAll(cache_manager) => cache_manager.get_prefilter_result(key),
             CacheStrategy::Compaction(_) | CacheStrategy::Disabled => None,
+        }
+    }
+
+    /// Returns whether prefilter results are cached at all.
+    pub(crate) fn has_prefilter_result_cache(&self) -> bool {
+        match self {
+            CacheStrategy::EnableAll(cache_manager) => {
+                cache_manager.prefilter_result_cache.is_some()
+            }
+            CacheStrategy::Compaction(_) | CacheStrategy::Disabled => false,
+        }
+    }
+
+    /// Calls [CacheManager::contains_prefilter_result()].
+    pub(crate) fn contains_prefilter_result(&self, key: &PrefilterKey) -> bool {
+        match self {
+            CacheStrategy::EnableAll(cache_manager) => cache_manager.contains_prefilter_result(key),
+            CacheStrategy::Compaction(_) | CacheStrategy::Disabled => false,
         }
     }
 
@@ -1260,13 +1308,14 @@ impl CacheManager {
     ) -> Option<Arc<CachedSstMeta>> {
         match observation {
             SstMetaObservation::Decoded(decoded) => return Some(decoded),
-            SstMetaObservation::Compact(compact) => match compact.decode(runtime).await {
-                Ok(decoded) => return Some(decoded),
-                Err(err) => {
-                    warn!(err; "Failed to decode compact SST metadata, region_id: {}, file_id: {}", file_id.region_id(), file_id.file_id());
-                    self.remove_parquet_meta_data(file_id).await;
+            SstMetaObservation::Compact(compact) => {
+                if let Some(decoded) = self
+                    .decode_compact_sst_meta(file_id, &compact, runtime)
+                    .await
+                {
+                    return Some(decoded);
                 }
-            },
+            }
             SstMetaObservation::Miss => {}
         }
 
@@ -1308,7 +1357,23 @@ impl CacheManager {
         None
     }
 
-    /// Gets cached fused SST metadata from in-memory cache.
+    async fn decode_compact_sst_meta(
+        &self,
+        file_id: RegionFileId,
+        compact: &CompactSstMeta,
+        runtime: &Runtime,
+    ) -> Option<Arc<CachedSstMeta>> {
+        match compact.decode(runtime).await {
+            Ok(decoded) => Some(decoded),
+            Err(err) => {
+                warn!(err; "Failed to decode compact SST metadata, region_id: {}, file_id: {}", file_id.region_id(), file_id.file_id());
+                self.remove_parquet_meta_data(file_id).await;
+                None
+            }
+        }
+    }
+
+    /// Gets already-decoded SST metadata from in-memory cache.
     /// This method does not perform I/O.
     pub(crate) async fn get_sst_meta_data_from_mem_cache(
         &self,
@@ -1627,6 +1692,13 @@ impl CacheManager {
         self.prefilter_result_cache
             .as_ref()
             .and_then(|cache| update_hit_miss(cache.get(key), PREFILTER_RESULT_TYPE))
+    }
+
+    /// Returns whether a prefilter result is cached, without counting a hit or a miss.
+    pub(crate) fn contains_prefilter_result(&self, key: &PrefilterKey) -> bool {
+        self.prefilter_result_cache
+            .as_ref()
+            .is_some_and(|cache| cache.contains_key(key))
     }
 
     pub(crate) fn put_prefilter_result(&self, key: PrefilterKey, result: Arc<BooleanBuffer>) {
@@ -3302,7 +3374,7 @@ mod tests {
                 .index_metadata_size(index_metadata_size as u64)
                 .index_content_size(128)
                 .index_content_page_size(64)
-                .index_result_cache_size(128)
+                .index_result_cache_size(1024)
                 .puffin_metadata_size(puffin_metadata_size as u64)
                 .build(),
         );
@@ -3325,7 +3397,9 @@ mod tests {
             .await;
         let predicate = PredicateKey::new_bloom(Arc::new(BTreeMap::new()));
         let selection = Arc::new(RowGroupSelection::default());
-        result_cache.put(predicate.clone(), index_id.file_id(), selection);
+        result_cache
+            .put(predicate.clone(), index_id.file_id(), selection)
+            .await;
         let metadata = Arc::new(FileMetadata {
             blobs: Vec::new(),
             properties: HashMap::new(),
@@ -3341,7 +3415,12 @@ mod tests {
                 .await
                 .is_some()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_some());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_some()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)
@@ -3384,7 +3463,12 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_none());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_none()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)
@@ -3399,11 +3483,13 @@ mod tests {
         inverted_cache
             .put_metadata(file_key.clone(), Arc::new(InvertedIndexMetas::default()))
             .await;
-        result_cache.put(
-            predicate.clone(),
-            index_id.file_id(),
-            Arc::new(RowGroupSelection::default()),
-        );
+        result_cache
+            .put(
+                predicate.clone(),
+                index_id.file_id(),
+                Arc::new(RowGroupSelection::default()),
+            )
+            .await;
         puffin_metadata_cache
             .put_metadata(
                 metadata_key.clone(),
@@ -3424,7 +3510,12 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(result_cache.get(&predicate, index_id.file_id()).is_none());
+        assert!(
+            result_cache
+                .get(&predicate, index_id.file_id())
+                .await
+                .is_none()
+        );
         assert!(
             puffin_metadata_cache
                 .get_metadata(&metadata_key)

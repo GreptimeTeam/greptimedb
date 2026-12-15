@@ -64,11 +64,12 @@ impl NarthexBulkPart {
         prefix: &str,
         region_id: RegionId,
         cache: Option<&WriteCache>,
+        preserve_existing: bool,
     ) -> Result<()> {
         for (index, sample_part) in self.parts().iter().enumerate() {
             let bytes = &sample_part.bytes;
             let path = narthex_part_path(prefix, index, "samples");
-            let part = Some(index as u32);
+            let part = index as u32;
             if let Some(cache) = cache {
                 let key = IndexKey::new(region_id, self.file_id(), FileType::Samples(part));
                 let files = cache.file_cache();
@@ -91,7 +92,9 @@ impl NarthexBulkPart {
                     )
                     .await?;
             } else if let Err(error) = write_object(store, &path, bytes.clone()).await {
-                if let Err(err) = store.delete_with(prefix).recursive(true).await {
+                if !preserve_existing
+                    && let Err(err) = store.delete_with(prefix).recursive(true).await
+                {
                     common_telemetry::warn!(err; "Cleaning failed Narthex upload {prefix}");
                 }
                 return Err(error).context(OpenDalSnafu);
@@ -111,6 +114,7 @@ impl NarthexBulkPart {
     pub(crate) fn file_id(&self) -> FileId {
         self.0.file_id
     }
+
     pub(crate) fn parts(&self) -> &[MemorySamplePart] {
         &self.0.parts
     }
@@ -119,8 +123,20 @@ impl NarthexBulkPart {
     }
 
     pub(super) fn key(&self, block: &Block) -> Bytes {
+        self.0.keys.slice_ref(self.key_bytes(block))
+    }
+
+    pub(super) fn key_bytes(&self, block: &Block) -> &[u8] {
         let start = block.key.offset as usize;
-        self.0.keys.slice(start..start + block.key.length as usize)
+        &self.0.keys[start..start + block.key.length as usize]
+    }
+
+    /// Streams encoded keys and row counts without decoding the samples payload.
+    pub(crate) fn series_keys(&self) -> impl Iterator<Item = (Bytes, u64)> + '_ {
+        self.0
+            .blocks
+            .iter()
+            .map(|(_, block)| (self.key(block), u64::from(block.rows)))
     }
 
     pub(crate) fn primary_keys(&self) -> crate::memtable::BoxedPrimaryKeyIterator {

@@ -32,8 +32,7 @@ use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 const MULTIPART_UPLOAD_MINIMUM_SIZE: ReadableSize = ReadableSize::mb(5);
-const DEFAULT_SERIES_INDEX_MIN_FILES: usize = 4;
-const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Default maximum number of SST files to scan concurrently.
 pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
 
@@ -84,34 +83,15 @@ pub struct MitoConfig {
     /// Number of meta action updated to trigger a new checkpoint
     /// for the manifest (default 10).
     pub manifest_checkpoint_distance: u64,
-    /// Number of removed files to keep in manifest's `removed_files` field before also
-    /// remove them from `removed_files`. Mostly for debugging purpose.
-    /// If set to 0, it will only use `keep_removed_file_ttl` to decide when to remove files
-    /// from `removed_files` field.
-    pub experimental_manifest_keep_removed_file_count: usize,
-    /// How long to keep removed files in the `removed_files` field of manifest
-    /// after they are removed from manifest.
-    /// files will only be removed from `removed_files` field
-    /// if both `keep_removed_file_count` and `keep_removed_file_ttl` is reached.
-    #[serde(with = "humantime_serde")]
-    pub experimental_manifest_keep_removed_file_ttl: Duration,
     /// Whether to compress manifest and checkpoint file by gzip (default false).
     pub compress_manifest: bool,
 
     // Background job configs:
     /// Max number of running background index build jobs (default: 1/8 of cpu cores).
     pub max_background_index_builds: usize,
-    /// Build certified series indexes for authoritative Narthex regions.
-    pub experimental_enable_series_index: bool,
-    /// Interval between series-index maintenance runs (default 5 min). Zero uses the default.
+    /// Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
-    /// Under development. Native series indexes persist this window width on first build.
-    #[serde(with = "humantime_serde")]
-    pub experimental_series_index_bucket_width: Duration,
-    /// Minimum uncovered live sample SSTs per native series index window.
-    /// Zero uses the default of 4.
-    pub experimental_series_index_min_files: usize,
     /// Max number of running background flush jobs (default: 1/2 of cpu cores).
     pub max_background_flushes: usize,
     /// Max number of running background compaction jobs (default: 1/4 of cpu cores).
@@ -193,7 +173,8 @@ pub struct MitoConfig {
     pub max_concurrent_scan_files: usize,
     /// Whether to allow stale entries read during replay.
     pub allow_stale_entries: bool,
-    /// Memory limit for table scans across all queries (default: 25% of system memory).
+    /// Memory limit for table scans across all queries (default: 30% of system memory).
+    /// 15% of it is set aside for reading row groups ahead of scans.
     /// Setting it to 0 or "unlimited" disables the limit.
     /// Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "50%").
     pub scan_memory_limit: MemoryLimit,
@@ -226,13 +207,19 @@ pub struct MitoConfig {
     /// When enabled, forces using BulkMemtable and BulkMemtableBuilder.
     pub default_flat_format: bool,
 
-    /// Answers eligible scalar COUNT queries from manifest row counts instead
-    /// of scanning SST rows. May read Parquet footers to prove uniqueness and
-    /// the absence of deletes. The SST metadata cache
+    /// Uses SST metadata by default for eligible ungrouped `COUNT`, `MIN(ts)`,
+    /// and `MAX(ts)` queries, where `ts` is the time index. Parquet footers can
+    /// verify file bounds and manifest row counts. Non-append files also require
+    /// proof of uniqueness and the absence of deletes. During planning, each
+    /// region scan can fetch up to 128 footers missing from both in-memory
+    /// metadata caches.
+    ///
+    /// The SST metadata cache
     /// (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
     /// `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
-    /// Partial counts use captured source containers without a single-instant
-    /// snapshot across partitions. Append-mode scans only use full metadata counts.
+    /// Partial aggregates use captured source containers without a single-instant
+    /// snapshot across partitions. Only sequential scans can combine metadata
+    /// and scanned rows.
     pub experimental_metadata_aggr: bool,
 
     pub gc: GcConfig,
@@ -245,15 +232,12 @@ impl Default for MitoConfig {
             worker_channel_size: 128,
             worker_request_batch_size: 64,
             manifest_checkpoint_distance: 10,
-            experimental_manifest_keep_removed_file_count: 256,
-            experimental_manifest_keep_removed_file_ttl: Duration::from_secs(60 * 60),
             compress_manifest: false,
             max_background_index_builds: divide_num_cpus(8),
-            experimental_enable_series_index: false,
-            experimental_series_index_min_files: DEFAULT_SERIES_INDEX_MIN_FILES,
+
             experimental_series_index_maintenance_interval:
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL,
-            experimental_series_index_bucket_width: Duration::from_secs(5 * 24 * 60 * 60),
+
             max_background_flushes: divide_num_cpus(2),
             max_background_compactions: divide_num_cpus(4),
             max_background_purges: get_total_cpu_cores(),
@@ -281,7 +265,7 @@ impl Default for MitoConfig {
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
             allow_stale_entries: false,
-            scan_memory_limit: MemoryLimit::Percentage(25),
+            scan_memory_limit: MemoryLimit::Percentage(30),
             scan_memory_mode: ScanMemoryMode::Basic,
             scan_memory_on_exhausted: OnExhaustedPolicy::Fail,
             index: IndexConfig::default(),
@@ -291,7 +275,7 @@ impl Default for MitoConfig {
             min_compaction_interval: Duration::from_secs(0),
             schedule_compaction_after_edit: true,
             default_flat_format: true,
-            experimental_metadata_aggr: false,
+            experimental_metadata_aggr: true,
             gc: GcConfig::default(),
         };
 
@@ -352,15 +336,11 @@ impl MitoConfig {
             self.max_background_purges = cpu_cores;
         }
 
-        if self.experimental_series_index_min_files == 0 {
-            self.experimental_series_index_min_files = DEFAULT_SERIES_INDEX_MIN_FILES;
-        }
-
         if self
             .experimental_series_index_maintenance_interval
             .is_zero()
         {
-            warn!("Sanitize series-index maintenance interval 0 to 5 minutes");
+            warn!("Sanitize series-index maintenance interval 0 to five minutes");
             self.experimental_series_index_maintenance_interval =
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL;
         }
@@ -511,36 +491,19 @@ mod tests {
 
     #[test]
     fn test_series_index_config() {
-        let defaults: MitoConfig = toml::from_str("").unwrap();
-        assert_eq!(4, defaults.experimental_series_index_min_files);
-        assert!(!MitoConfig::default().experimental_enable_series_index);
         assert_eq!(
-            MitoConfig::default().experimental_series_index_bucket_width,
-            Duration::from_secs(5 * 24 * 60 * 60)
+            MitoConfig::default().experimental_series_index_maintenance_interval,
+            Duration::from_secs(30 * 60)
         );
-        let mut config: MitoConfig = toml::from_str(
-            "experimental_enable_series_index = true
-             experimental_series_index_maintenance_interval = '30s'
-             experimental_series_index_min_files = 2
-             experimental_series_index_bucket_width = '2days'",
-        )
-        .unwrap();
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_maintenance_interval = '30s'").unwrap();
         config.sanitize("/data").unwrap();
-        assert_eq!(2, config.experimental_series_index_min_files);
-        assert!(config.experimental_enable_series_index);
         assert_eq!(
             config.experimental_series_index_maintenance_interval,
             Duration::from_secs(30)
         );
-        assert_eq!(
-            config.experimental_series_index_bucket_width,
-            Duration::from_secs(2 * 24 * 60 * 60)
-        );
         let restored: MitoConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(config, restored);
-        config.experimental_series_index_min_files = 0;
-        config.sanitize("/data").unwrap();
-        assert_eq!(4, config.experimental_series_index_min_files);
 
         let mut config: MitoConfig =
             toml::from_str("experimental_series_index_maintenance_interval = '0s'").unwrap();

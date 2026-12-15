@@ -14,16 +14,13 @@
 
 use serde_json::json;
 
-use crate::manifest::action::{
-    RegionCheckpoint, RegionManifest, RegionMetaAction, RegionMetaActionList,
-};
+use crate::manifest::action::{RegionCheckpoint, RegionMetaAction, RegionMetaActionList};
 use crate::sst::file::FileMeta;
 
 const EDIT: &str =
-    include_str!("../../../../../tests/compatibility/manifest/table_compaction/legacy-edit.json");
-const MANIFEST: &str = include_str!(
-    "../../../../../tests/compatibility/manifest/table_compaction/legacy-manifest.json"
-);
+    include_str!("../../../../../tests/compatibility/manifest/region_edit/legacy-edit.json");
+const MANIFEST: &str =
+    include_str!("../../../../../tests/compatibility/manifest/region_edit/legacy-manifest.json");
 
 #[test]
 fn test_file_only_manifest_compatibility() {
@@ -48,8 +45,6 @@ fn test_file_only_manifest_compatibility() {
             .collect::<Vec<_>>()
     );
     assert_eq!(Some(8), edit.committed_sequence);
-    let encoded = String::from_utf8(actions.encode().unwrap()).unwrap();
-    assert!(!encoded.contains("table_compaction") && !encoded.contains("extensions"));
     let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
     manifest["future_core_option"] = json!(true);
     let checkpoint = json!({"last_version":12,"compacted_actions":1,"checkpoint":manifest});
@@ -58,13 +53,11 @@ fn test_file_only_manifest_compatibility() {
     assert_eq!(12, manifest.manifest_version);
     assert_eq!(5, manifest.flushed_entry_id);
     assert_eq!(8, manifest.flushed_sequence);
-    let encoded = String::from_utf8(decoded.encode().unwrap()).unwrap();
-    assert!(!encoded.contains("table_compaction") && !encoded.contains("extensions"));
-    for level in [0, 1, 2, 3, 255] {
+    for (level, supported) in [(0, true), (1, true), (2, false), (3, false), (255, false)] {
         let mut file = serde_json::to_value(&edit.files_to_add[0]).unwrap();
         file["level"] = level.into();
         assert_eq!(
-            crate::sst::file::is_supported_level(level),
+            supported,
             serde_json::from_value::<FileMeta>(file).is_ok(),
             "level {level}"
         );
@@ -137,40 +130,4 @@ fn test_file_meta_row_sequence_provenance_is_optional() {
             .get("row_sequence_provenance")
             .is_none()
     );
-}
-
-#[rstest::rstest]
-#[case("table_compaction")]
-#[case("extensions")]
-#[test]
-fn test_staging_manifest_prototype_state_is_rejected(#[case] field: &str) {
-    // Staging blobs are parsed as standalone manifests, so they need the same gate
-    // as checkpoints and deltas instead of silently dropping recovery evidence.
-    assert!(RegionManifest::decode(MANIFEST.as_bytes()).is_ok());
-    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
-    manifest[field] = json!({"legacy_state": true});
-    assert!(matches!(
-        RegionManifest::decode(&serde_json::to_vec(&manifest).unwrap()),
-        Err(crate::error::Error::UnsupportedOperation { .. })
-    ));
-}
-
-#[rstest::rstest]
-#[case("table_compaction")]
-#[case("extensions")]
-#[test]
-fn test_prototype_task_state_is_not_silently_discarded(#[case] field: &str) {
-    let mut actions: serde_json::Value = serde_json::from_str(EDIT).unwrap();
-    actions["actions"][0]["Edit"][field] = json!({"legacy_state":true});
-    assert!(matches!(
-        RegionMetaActionList::decode(&serde_json::to_vec(&actions).unwrap()),
-        Err(crate::error::Error::UnsupportedOperation { .. })
-    ));
-    let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
-    manifest[field] = json!({"legacy_state":true});
-    let checkpoint = json!({"last_version":12,"compacted_actions":1,"checkpoint":manifest});
-    assert!(matches!(
-        RegionCheckpoint::decode(&serde_json::to_vec(&checkpoint).unwrap()),
-        Err(crate::error::Error::UnsupportedOperation { .. })
-    ));
 }

@@ -97,7 +97,15 @@ impl Dispatch {
         let mut failed_regions = Vec::new();
         for (region_id, role) in failed {
             // A concurrent failover may have achieved the goal despite the child failure.
-            if utils::region_to_drain(ctx, region_id).await?.is_some() {
+            if utils::read_route_to_drain(
+                &ctx.table_metadata_manager,
+                &ctx.region_migration_manager,
+                ctx.persistent_ctx.node_id,
+                region_id,
+            )
+            .await?
+            .is_some()
+            {
                 failed_regions.push(region_id);
             } else {
                 migrated.push((region_id, role));
@@ -144,7 +152,15 @@ impl Dispatch {
             if ctx.region_migration_manager.tracker().contains(region_id) {
                 continue;
             }
-            if utils::region_to_drain(ctx, region_id).await?.is_some() {
+            if utils::read_route_to_drain(
+                &ctx.table_metadata_manager,
+                &ctx.region_migration_manager,
+                ctx.persistent_ctx.node_id,
+                region_id,
+            )
+            .await?
+            .is_some()
+            {
                 failed.push(region_id);
             }
         }

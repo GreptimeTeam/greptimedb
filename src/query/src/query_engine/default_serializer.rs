@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 use catalog::CatalogManagerRef;
@@ -34,24 +34,40 @@ use promql::functions::register_promql_functions;
 use prost::Message;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
+#[cfg(test)]
+use substrait::SubstraitPlan;
 use substrait::df_logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
 use substrait::error::{DecodeDfPlanSnafu, DecodeRelSnafu};
 use substrait::extension_serializer::ExtensionSerializer;
 use substrait::substrait_proto_df::proto::{
     ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, Plan, Type,
 };
-use substrait::{DFLogicalSubstraitConvertor, Extensions, SubstraitPlan};
+use substrait::{DFLogicalSubstraitConvertor, Extensions, LogicalPlanEncoder};
 
-use crate::dist_plan::MergeScanLogicalPlan;
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::query_engine::QueryEngineState;
 
 /// Extended [`substrait::extension_serializer::ExtensionSerializer`] but supports [`MergeScanLogicalPlan`] serialization.
 #[derive(Debug)]
 pub struct DefaultSerializer;
 
+impl DefaultSerializer {
+    pub(crate) fn encoder() -> &'static LogicalPlanEncoder {
+        static ENCODER: LazyLock<LogicalPlanEncoder> =
+            LazyLock::new(|| LogicalPlanEncoder::new(DefaultSerializer));
+        &ENCODER
+    }
+}
+
 impl SerializerRegistry for DefaultSerializer {
     fn serialize_logical_plan(&self, node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
-        if node.name() == MergeScanLogicalPlan::name() {
+        if node.name() == MaterializedInput::NAME {
+            let node = node
+                .as_any()
+                .downcast_ref::<MaterializedInput>()
+                .expect("Failed to downcast MaterializedInput");
+            node.encode_batches()
+        } else if node.name() == MergeScanLogicalPlan::name() {
             let merge_scan = node
                 .as_any()
                 .downcast_ref::<MergeScanLogicalPlan>()
@@ -59,8 +75,8 @@ impl SerializerRegistry for DefaultSerializer {
 
             let input = merge_scan.input();
             let is_placeholder = merge_scan.is_placeholder();
-            let input = DFLogicalSubstraitConvertor
-                .encode(input, DefaultSerializer)
+            let input = Self::encoder()
+                .encode(input)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
                 .to_vec();
 
@@ -196,6 +212,15 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
         let Some(detail) = rel.detail.as_ref() else {
             return self.inner.consume_extension_leaf(rel).await;
         };
+        if detail.type_url == MaterializedInput::NAME {
+            let batches = MaterializedInput::decode_batches(detail.value.as_ref())?;
+            let schema = batches
+                .first()
+                .map(|b| b.schema())
+                .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()));
+            let schema = DFSchema::try_from(schema.as_ref().clone())?;
+            return Ok(MaterializedInput::new(Arc::new(schema), batches).into_logical_plan());
+        }
         if detail.type_url != MergeScanLogicalPlan::name() {
             return self.inner.consume_extension_leaf(rel).await;
         }

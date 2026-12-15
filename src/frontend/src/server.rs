@@ -144,6 +144,7 @@ where
                     self.instance.clone(),
                     Some(self.instance.clone()),
                     opts.prom_store.with_metric_engine,
+                    opts.prom_store.store_exemplars,
                     opts.prom_store.prom_validation_mode,
                     pending_rows_batcher,
                 )
@@ -184,7 +185,7 @@ where
 
         if let Some(configurator) = self.plugins.get::<RouterConfigurator>() {
             info!("Adding extra router from plugins");
-            builder = builder.with_extra_router(configurator.router());
+            builder = builder.with_router_configurator(&configurator);
         }
 
         builder.add_layer(axum::middleware::from_fn_with_state(
@@ -464,6 +465,7 @@ where
                     instance.clone(),
                     Some(instance.clone()),
                     prom_store.with_metric_engine,
+                    prom_store.store_exemplars,
                     prom_store.prom_validation_mode,
                     pending_rows_batcher,
                 )
@@ -1072,7 +1074,7 @@ mod tests {
         );
     }
 
-    /// One frontend whose rollup cache holds exactly one chunk, with an HTTP listener
+    /// One frontend whose rollup cache holds exactly one span, with an HTTP listener
     /// that authenticates `greptime:greptime` when `secured` is set.
     async fn reset_endpoint_services(
         secured: bool,
@@ -1082,11 +1084,9 @@ mod tests {
         Arc<crate::promql_query_cache::PromqlRollupCache>,
     ) {
         use common_recordbatch::RecordBatches;
-        use datatypes::arrow::datatypes::Schema as ArrowSchema;
 
-        use crate::promql_query_cache::{
-            Insert, PlanSchema, QueryIdentity, QueryRoute, TimeChunk, TimeChunkKey,
-        };
+        use crate::promql_query_cache::Fill;
+        use crate::promql_query_cache::test_support::{identity, span};
 
         let options = FrontendOptions {
             http: HttpOptions {
@@ -1123,26 +1123,9 @@ mod tests {
             .promql_rollup_cache()
             .expect("enabling the cache installs one")
             .clone();
-        let key = TimeChunkKey::new(
-            QueryIdentity {
-                tenant: "greptime".to_string(),
-                catalog: "greptime".to_string(),
-                schema: "public".to_string(),
-                query: "rate(cpu[5m])".to_string(),
-                source_table: "cpu".to_string(),
-                table_id: 1024,
-                step_ms: 60_000,
-                lookback_ms: 300_000,
-                route: QueryRoute::Legacy,
-                output_schema: PlanSchema::of(&ArrowSchema::empty()),
-                alias: None,
-                read_preference: None,
-            },
-            TimeChunk::new(0, 300_000),
-        );
-        assert_eq!(
-            Insert::Stored,
-            cache.insert(&key, Arc::new(RecordBatches::empty()), Arc::default())
+        cache.publish(
+            &Arc::new(identity()),
+            Fill::new(span(0, 5), RecordBatches::empty()),
         );
         assert_eq!(1, cache.entry_count());
 
@@ -1303,5 +1286,168 @@ mod tests {
             .send()
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_http_server_builder_wires_catalog_scoped_and_debug_routes() {
+        use axum::body::Body;
+        use axum::http::{Request as HttpRequest, StatusCode as HttpStatusCode};
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        struct AnalyticsOnlyProvider;
+
+        #[async_trait::async_trait]
+        impl auth::UserProvider for AnalyticsOnlyProvider {
+            fn name(&self) -> &str {
+                "analytics-only"
+            }
+
+            async fn authenticate(
+                &self,
+                _: auth::Identity<'_>,
+                _: auth::Password<'_>,
+            ) -> auth::error::Result<auth::UserInfoRef> {
+                Ok(auth::userinfo_by_name(Some("analyst".to_string())))
+            }
+
+            async fn authorize(
+                &self,
+                catalog: &str,
+                schema: &str,
+                user: &auth::UserInfoRef,
+            ) -> auth::error::Result<()> {
+                if catalog == "greptime" && schema == "analytics" {
+                    Ok(())
+                } else {
+                    auth::error::AccessDeniedSnafu {
+                        catalog: catalog.to_string(),
+                        schema: schema.to_string(),
+                        username: user.username().to_string(),
+                    }
+                    .fail()
+                }
+            }
+        }
+
+        let options = FrontendOptions::default();
+        let meta_client = Arc::new(
+            MetaClientBuilder::new(0, Role::Frontend)
+                .enable_procedure()
+                .build(),
+        );
+        let instance = Arc::new(
+            FrontendBuilder::new_test(&options, meta_client)
+                .try_build()
+                .await
+                .unwrap(),
+        );
+        let plugins = Plugins::new();
+        plugins.insert::<UserProviderRef>(Arc::new(AnalyticsOnlyProvider));
+        let configurator = plugins.get_or_insert(RouterConfigurator::default);
+        configurator.configure_catalog_scoped(|router| {
+            router.route("/v1/test/catalog-scoped", get(|| async { "ok" }))
+        });
+        configurator.configure(|router| {
+            router
+                .route("/v1/test/schema-scoped", get(|| async { "ok" }))
+                .route("/status/test/extra", get(|| async { "ok" }))
+        });
+
+        let services = Services::new(options.clone(), instance, plugins);
+        let server = services
+            .http_server_builder(&options, services.server_memory_limiter.clone())
+            .build();
+        let app = server.build(server.make_app()).unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/status/test/extra")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
+
+        // Catalog-scoped route: 401 without auth, 200 for analytics-only user without db.
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/v1/test/catalog-scoped")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/v1/test/catalog-scoped")
+                    .header("authorization", "Basic YW5hbHlzdDpwd2Q=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
+
+        // Schema-scoped extra route: 403 for analytics-only user without db, 200 with db=analytics.
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/v1/test/schema-scoped")
+                    .header("authorization", "Basic YW5hbHlzdDpwd2Q=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/v1/test/schema-scoped?db=analytics")
+                    .header("authorization", "Basic YW5hbHlzdDpwd2Q=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
+
+        // /debug/* stays authenticated (401 without auth, 200 for analytics-only user without db).
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/debug/workload_scheduler")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/debug/workload_scheduler")
+                    .header("authorization", "Basic YW5hbHlzdDpwd2Q=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), HttpStatusCode::OK);
     }
 }

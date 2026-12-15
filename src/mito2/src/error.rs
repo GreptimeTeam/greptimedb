@@ -44,40 +44,6 @@ use crate::worker::WorkerId;
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
-    #[cfg(feature = "enterprise")]
-    #[snafu(display("Failed to route multi-region compaction input"))]
-    RouteMultiRegion {
-        #[snafu(source)]
-        source: PartitionError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "enterprise")]
-    #[snafu(display("Invalid multi-region compaction: {reason}"))]
-    InvalidMultiRegionCompaction {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "enterprise")]
-    #[snafu(display("Multi-region compaction resource limit: {reason}"))]
-    MultiRegionCompactionResource {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("SST writer {kind} needs {bytes} bytes, budget is {limit}"))]
-    SstWriteMemoryExceeded {
-        kind: &'static str,
-        bytes: usize,
-        limit: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Unexpected data type"))]
     DataTypeMismatch {
         source: datatypes::error::Error,
@@ -554,6 +520,19 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         source: BoxedError,
+    },
+
+    #[snafu(display(
+        "Failed to replay the WAL of node {} for the catchup of region {}",
+        node_id,
+        region_id
+    ))]
+    ReplayNodeWal {
+        region_id: RegionId,
+        node_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+        source: Arc<Error>,
     },
 
     #[snafu(display("Failed to list the WAL of node {} for region {}", node_id, region_id))]
@@ -1425,6 +1404,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("The catchup of region {} is abandoned by its caller", region_id))]
+    CatchupAbandoned {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to get schema metadata"))]
     GetSchemaMetadata {
         source: common_meta::error::Error,
@@ -1696,6 +1682,7 @@ impl Error {
             | Error::RegionLeaseExpired { .. }
             | Error::RegionLeaseNotReceived { .. }
             | Error::EndStagingPending { .. }
+            | Error::CatchupAbandoned { .. }
             | Error::SerdeJson { .. }
             | Error::CompressObject { .. } => false,
             Error::OpenDal { error, .. } => !matches!(
@@ -1720,13 +1707,6 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
-            #[cfg(feature = "enterprise")]
-            RouteMultiRegion { source, .. } => source.status_code(),
-            #[cfg(feature = "enterprise")]
-            InvalidMultiRegionCompaction { .. } => StatusCode::InvalidArguments,
-            #[cfg(feature = "enterprise")]
-            MultiRegionCompactionResource { .. } => StatusCode::RuntimeResourcesExhausted,
-            SstWriteMemoryExceeded { .. } => StatusCode::RuntimeResourcesExhausted,
             DataTypeMismatch { source, .. } => source.status_code(),
             OpenDal { .. }
             | MetadataCopyFileNotFound { .. }
@@ -1743,6 +1723,7 @@ impl ErrorExt for Error {
             | ResolveWalProvider { source, .. }
             | CheckWalHistory { source, .. }
             | HandoffWal { source, .. } => source.status_code(),
+            ReplayNodeWal { source, .. } => source.status_code(),
             CompressObject { .. }
             | DecompressObject { .. }
             | SerdeJson { .. }
@@ -1895,7 +1876,7 @@ impl ErrorExt for Error {
             | DecodePrimaryKeyRange { .. } => StatusCode::Internal,
             RegionBusy { .. } | EndStagingPending { .. } => StatusCode::RegionBusy,
             GetSchemaMetadata { source, .. } => source.status_code(),
-            Timeout { .. } => StatusCode::Cancelled,
+            Timeout { .. } | CatchupAbandoned { .. } => StatusCode::Cancelled,
 
             DecodeArrowRowGroup { .. } => StatusCode::Internal,
 
@@ -1969,6 +1950,7 @@ impl ErrorExt for Error {
             | RegionStopped { .. }
             | RegionBusy { .. }
             | RegionPendingTails { .. }
+            | ReplayNodeWal { .. }
             | EndStaging { .. }
             | EndStagingPending { .. }
             | ManualCompactionAlreadyRunning { .. }

@@ -254,8 +254,44 @@ fn is_scan_local(expr: &Expr, schema: &DfSchemaRef) -> bool {
 #[cfg(test)]
 mod tests {
     use datafusion_common::Column as DfColumn;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, SchemaBuilder};
 
     use super::*;
+    use crate::metadata::FilterPushDownType;
+    use crate::table::Table;
+    use crate::table::numbers::NumbersTable;
+
+    #[test]
+    fn dictionary_schema_matches_across_independent_scan_requests() {
+        let mut table_info =
+            NumbersTable::table_info(42, "metrics".to_string(), MITO_ENGINE.into());
+        Arc::make_mut(&mut table_info).meta.schema = Arc::new(
+            SchemaBuilder::try_from_columns(vec![
+                ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+                ColumnSchema::new("sample", ConcreteDataType::string_datatype(), true),
+            ])
+            .unwrap()
+            .build()
+            .unwrap(),
+        );
+        let table = Arc::new(Table::new(
+            table_info,
+            FilterPushDownType::Unsupported,
+            NumbersTable::table(42).data_source(),
+        ));
+        let adapter = DfTableProviderAdapter::new(table);
+        let schema = adapter.schema();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+        );
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema, adapter.schema());
+        let independent = adapter.clone_for_scan().unwrap();
+        assert_eq!(schema, independent.schema());
+        assert!(!Arc::ptr_eq(&adapter.scan_req, &independent.scan_req));
+    }
 
     #[test]
     fn test_is_scan_local_normal_column() {
