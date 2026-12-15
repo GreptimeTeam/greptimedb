@@ -888,11 +888,12 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
 
     // The next check reloads the region, which is a follower now, so it waits for the append.
     time_provider.set_elapsed(0);
-    fence(&fenced).await;
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 5, 6);
     assert_eq!(1, wait_paused(paused).await);
+    // Fencing it earlier would let the previous check reload it with nothing in flight.
+    fence(&fenced).await;
     let drain = test_hooks::drain_started(&region);
     time_provider.set_elapsed(CHECK_REGION_INTERVAL.as_millis() as i64);
     resume.send(()).unwrap();
@@ -1178,8 +1179,9 @@ async fn test_deferred_lease_work_waits_for_inflight_write() {
         WorkerRequest::try_from_region_request(region_id, request, Some(region.metadata()))
             .unwrap();
     submit_to_worker(&engine, region_id, request).await;
+    let drain = test_hooks::drain_started(&region);
     resume.send(()).unwrap();
-    wait_parked(&log_store, 1).await;
+    wait_drain(drain).await;
 
     log_store.release_creates();
     assert_eq!(1, skipped.await.unwrap().unwrap());
