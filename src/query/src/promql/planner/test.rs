@@ -58,6 +58,7 @@ use promql::native::plan::{
     AggregateKind, AggregateStage, BoundVectorOp, Grouping, NativeExpr, NativeNode, NativeType,
     ParameterizedOp, unifies_its_own_contributions,
 };
+use promql::raw_time::RawTimeUnit;
 use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
@@ -3300,6 +3301,149 @@ async fn native_metric_discovery_keeps_the_value_field_redeclaration_on_the_fron
     );
 }
 
+/// The two discovered metrics whose tables store their time index in different units: `sensor_a`
+/// in milliseconds and `sensor_b` in microseconds, under the same value field name, so only the
+/// unit differs.
+async fn mixed_time_unit_discovery_plan() -> LogicalPlan {
+    build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        value_fields_provider_with_units(&[
+            (
+                "sensor_a",
+                &["value"],
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+            (
+                "sensor_b",
+                &["value"],
+                ConcreteDataType::timestamp_microsecond_datatype(),
+            ),
+        ])
+        .await,
+    )
+    .await
+}
+
+/// A discovered union hands the node above it one unit, so the planner states the finest one the
+/// discovered tables use and widens the coarser source into it above its own scan.
+#[tokio::test]
+async fn native_metric_discovery_widens_the_coarser_source_to_the_finest_time_unit() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
+    // The node above the union reads the finest unit, which is what its sources publish.
+    for input in fused.tree().root().inputs() {
+        assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
+    }
+
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    assert_eq!(2, union.inputs.len(), "{display}");
+    // One value field name needs no second declaration; the unit does need converting.
+    let LogicalPlan::Extension(extension) = union.inputs[0].as_ref() else {
+        panic!("the millisecond source is not re-declared: {display}");
+    };
+    let redeclare = extension
+        .node
+        .as_any()
+        .downcast_ref::<FrameRedeclare>()
+        .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
+    assert_eq!(vec!["value".to_string()], redeclare.fields(), "{display}");
+    assert_eq!(
+        RawTimeUnit::Microsecond,
+        redeclare.published_time_unit(RawTimeUnit::Millisecond),
+        "{display}"
+    );
+    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
+        panic!("the widening does not sit on one source: {display}");
+    };
+    assert!(
+        source.node.as_any().is::<RawSeriesSource>(),
+        "the widening does not sit on the source: {display}"
+    );
+    // The finest source keeps its own ticks: nothing is inserted above it.
+    assert!(
+        matches!(union.inputs[1].as_ref(), LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<RawSeriesSource>()),
+        "the microsecond source needs no conversion: {display}"
+    );
+    assert!(
+        display.contains("time_unit=millisecond->microsecond"),
+        "{display}"
+    );
+}
+
+/// Each source's scan is bounded in the unit its own table stores, before the union reads one.
+#[tokio::test]
+async fn native_metric_discovery_bounds_each_source_in_its_own_unit() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let mut filters = table_scans(&plan)
+        .iter()
+        .map(|scan| {
+            scan.filters
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        })
+        .collect::<Vec<_>>();
+    filters.sort();
+    assert_eq!(2, filters.len(), "{display}");
+    assert!(
+        filters.iter().any(|filter| {
+            filter.contains(
+                "timestamp > TimestampMillisecond(-1000, None) \
+                 AND timestamp <= TimestampMillisecond(100000000, None)",
+            )
+        }),
+        "{filters:?}\n{display}"
+    );
+    assert!(
+        filters.iter().any(|filter| {
+            filter.contains(
+                "timestamp > TimestampMicrosecond(-1000000, None) \
+                 AND timestamp <= TimestampMicrosecond(100000000000, None)",
+            )
+        }),
+        "{filters:?}\n{display}"
+    );
+}
+
+/// The widening stays on the frontend, beside the value-field re-declaration: the distributed
+/// planner ships the source alone to its region, so a region converts no ticks and needs no other
+/// source's unit.
+#[tokio::test]
+async fn native_metric_discovery_keeps_the_time_unit_widening_on_the_frontend() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let state = build_dist_query_engine_state();
+    let config = state.session_state().config_options().clone();
+    let analyzed = state
+        .session_state()
+        .analyzer()
+        .rules
+        .iter()
+        .find(|rule| rule.name() == "DistPlannerAnalyzer")
+        .expect("the distributed planner is an analyzer rule of this state")
+        .analyze(plan, &config)
+        .unwrap();
+    let display = analyzed.display_indent().to_string();
+
+    let (merges, redeclarations) = merge_scans_and_redeclarations(&analyzed);
+    assert_eq!(2, merges, "one merge scan per discovered metric: {display}");
+    assert_eq!(
+        1, redeclarations,
+        "only the coarser metric is widened: {display}"
+    );
+    assert_eq!(
+        vec!["sensor_a".to_string(), "sensor_b".to_string()],
+        remote_source_metrics(&analyzed),
+        "{display}"
+    );
+}
+
 /// Discovered metrics whose value layouts differ by more than a name still refuse the statement:
 /// the union answers one frame layout, and one selector reads one value per timestamp.
 #[tokio::test]
@@ -3337,33 +3481,6 @@ async fn native_metric_discovery_refuses_layouts_that_differ_by_more_than_a_name
             "{tables:?}"
         );
     }
-}
-
-/// Discovered metrics whose tables store their time index in different units still refuse the
-/// statement: a union reads one unit, and answering needs a per-source rescale.
-#[tokio::test]
-async fn native_metric_discovery_refuses_discovered_metrics_with_mixed_time_units() {
-    assert_eq!(
-        "discovered_metrics_disagree_on_time_unit",
-        native_decline_reason(
-            r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
-            value_fields_provider_with_units(&[
-                (
-                    "sensor_a",
-                    &["value"],
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                ),
-                (
-                    "sensor_b",
-                    &["value"],
-                    ConcreteDataType::timestamp_microsecond_datatype(),
-                ),
-            ])
-            .await,
-        )
-        .await,
-        "a union reads one unit, so metrics stored in different units are refused"
-    );
 }
 
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.
