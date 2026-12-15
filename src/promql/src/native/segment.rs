@@ -719,13 +719,13 @@ fn build_inner_segment(
         let (metric, time_index, tags) = per_source.get(*index)?;
         (scans, metric.clone(), time_index.clone(), tags.clone())
     } else {
-        // One binding cannot describe several sources, so each child gets its own
-        // explicit-label source.
+        // One binding cannot describe several sources, so each child that does not already answer
+        // the frame gets its own explicit-label source.
         let source_fields = tree_source_fields(&tree).ok()?;
         let mut children = Vec::with_capacity(sources.len());
         for (local_index, &source_index) in sources.iter().enumerate() {
             let scan = scans.get(local_index)?;
-            if is_sourced_plan(scan) {
+            if is_sourced_plan(scan) || is_empty_discovered_input(scan) {
                 children.push(scan.clone());
                 continue;
             }
