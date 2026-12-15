@@ -20482,6 +20482,38 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
         "{sql}"
     );
 
+    // A zero-point subquery body never runs its kernel, even when the parameter would be
+    // refused; the same body on a grid naming a point still refuses it.
+    for (body, expected_error) in [
+        ("topk(1e30, empty_grid)", "overflows int64"),
+        ("limitk(1e30, empty_grid)", "overflows int64"),
+        ("limit_ratio(NaN, empty_grid)", "Ratio value is NaN"),
+    ] {
+        let sql = format!("TQL EVAL (35, 35, '1s') sum_over_time({body}[5s:10s]) or vector(7)");
+        observer.clear();
+        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+        assert_eq!(native, vec![(35_000, String::new(), 7.0)], "{sql}");
+        assert!(
+            observer.fused().is_some(),
+            "{sql} did not run on the native physical route"
+        );
+
+        let sql = format!("TQL EVAL (40, 40, '1s') sum_over_time({body}[5s:10s])");
+        observer.clear();
+        let result = instance
+            .do_query(&sql, native_query_context(true, 4))
+            .await
+            .remove(0);
+        let error = match result {
+            Ok(output) => collect_error(output).await,
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains(expected_error),
+            "{sql} refused with another error: {error}"
+        );
+    }
+
     // A body that reads no table at all cannot answer from an empty window either, and its
     // matching still refuses the duplicate it would produce where a window does name a point.
     let body = r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;

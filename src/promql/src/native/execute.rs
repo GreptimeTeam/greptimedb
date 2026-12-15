@@ -672,11 +672,6 @@ impl InstantRuntime {
         if spec.step_ms <= 0 || self.selection.lookback_ms < 0 {
             return 0;
         }
-        // A grid of no points decides nothing, and its absent last point is not a bound to derive
-        // one from.
-        if spec.len == 0 {
-            return 0;
-        }
         let query_end = grid_end_ms(spec);
         if query_end < spec.start_ms {
             return 0;
@@ -878,11 +873,6 @@ impl InstantRuntime {
                 Some(series) => EvaluatedChunk::try_new(series, true),
                 None => no_row_chunk(&self.answer, metric),
             };
-        }
-        // A grid of no points names no instant, so there is nothing to select and no last point to
-        // bound the selection with: the series closes with a chunk that holds no row.
-        if spec.len == 0 {
-            return no_row_chunk(&self.answer, self.output_metric(&metric)?);
         }
         let (mut indices, mut timestamps) = select_instants(
             window_time,
@@ -2240,7 +2230,9 @@ fn histogram_output_bytes(series: &Series) -> usize {
 const HISTOGRAM_ROW_HEADER_BYTES: usize =
     7 * std::mem::size_of::<i64>() + 7 * std::mem::size_of::<u32>();
 
-/// The last (inclusive) timestamp of `spec`. [`GridSpec::try_new`] guarantees it fits `i64`.
+/// The last (inclusive) timestamp of `spec`, which must name at least one point.
+///
+/// A grid of no points has no last timestamp; callers never pass one here.
 fn grid_end_ms(spec: GridSpec) -> i64 {
     (i128::from(spec.start_ms) + i128::from(spec.step_ms) * (i128::from(spec.len) - 1)) as i64
 }
