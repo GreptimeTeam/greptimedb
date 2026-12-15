@@ -611,14 +611,46 @@ impl DatafusionQueryEngine {
 
             use crate::dist_plan::MaterializeBroadcastJoin;
 
+            /// Whether `expr` holds a timestamp cast, try cast or literal carrying a timezone.
+            /// Substrait drops the timezone when the template reaches the regions and the
+            /// consumer restores UTC, which changes timezone-dependent functions of the same
+            /// value.
+            fn uses_timezone_timestamp(expr: &datafusion_expr::Expr) -> bool {
+                let is_timezone_timestamp = |data_type: &arrow_schema::DataType| {
+                    matches!(data_type, arrow_schema::DataType::Timestamp(_, Some(_)))
+                };
+                let mut found = false;
+                let _ = expr.apply(|node| {
+                    let timezone_bearing = match node {
+                        datafusion_expr::Expr::Cast(cast) => {
+                            is_timezone_timestamp(cast.field.data_type())
+                        }
+                        datafusion_expr::Expr::TryCast(cast) => {
+                            is_timezone_timestamp(cast.field.data_type())
+                        }
+                        datafusion_expr::Expr::Literal(value, _) => {
+                            is_timezone_timestamp(&value.data_type())
+                        }
+                        _ => false,
+                    };
+                    if timezone_bearing {
+                        found = true;
+                        return Ok(datafusion_common::tree_node::TreeNodeRecursion::Stop);
+                    }
+                    Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+                });
+                found
+            }
+
             /// Whether `exprs` may run in the regions with the aggregate: no volatile function,
-            /// no subquery and no async UDF, whose side effect would be hidden from the
-            /// broadcast fallback.
+            /// no subquery, no async UDF, whose side effect would be hidden from the broadcast
+            /// fallback, and no timezone-bearing timestamp whose zone Substrait would drop.
             fn safe_regional_exprs(exprs: &[datafusion_expr::Expr]) -> bool {
                 exprs.iter().all(|expr| {
                     !expr.is_volatile()
                         && !contains_subquery(expr)
                         && !calls_async_udf_in_expr(expr)
+                        && !uses_timezone_timestamp(expr)
                 })
             }
 
@@ -5892,6 +5924,11 @@ mod tests {
             escape_char: None,
             case_insensitive: false,
         });
+        let timezone_timestamp =
+            || ArrowDataType::Timestamp(arrow_schema::TimeUnit::Second, Some("+08:00".into()));
+        let cast = |expr: Expr, data_type: ArrowDataType| {
+            Expr::Cast(datafusion_expr::Cast::new(Box::new(expr), data_type))
+        };
         let cases = [
             (
                 "distinct",
@@ -5917,6 +5954,36 @@ mod tests {
             (
                 "subquery",
                 aggregate(vec![col("build.host")], vec![count(scalar_subquery_expr())]),
+            ),
+            (
+                "timezone nested cast",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![avg(cast(
+                        cast(col("probe.number"), ArrowDataType::Int64),
+                        timezone_timestamp(),
+                    ))],
+                ),
+            ),
+            (
+                "timezone try cast",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![avg(Expr::TryCast(datafusion_expr::TryCast::new(
+                        Box::new(cast(col("probe.number"), ArrowDataType::Int64)),
+                        timezone_timestamp(),
+                    )))],
+                ),
+            ),
+            (
+                "timezone literal",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![avg(Expr::Literal(
+                        ScalarValue::TimestampSecond(Some(8 * 3600), Some("+08:00".into())),
+                        None,
+                    ))],
+                ),
             ),
             (
                 "volatile",
