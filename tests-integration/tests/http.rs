@@ -9507,7 +9507,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         );
     };
 
-    // The URL and a form body both switch the route on.
+    // The URL and a form body both pass `experimental_narthex=true`.
     let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
     assert_no_promql("labels GET");
     assert_eq!(StatusCode::OK, status, "{body}");
@@ -9563,6 +9563,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         "/v1/prometheus/api/v1/label/pod/values?match[]=nx_metric&start=0&end=10000",
     )
     .await;
+    assert_no_promql("pod label values GET");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(r#"{"status":"success","data":["pod_a","pod_b"]}"#, body);
     let (status, body) = get(
@@ -9600,7 +9601,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     route.take_promql_executions();
 
     // An absent parameter leaves the engine default (off) in place and an
-    // explicit `false` is accepted; both stay on the existing route.
+    // explicit `false` is accepted; both answer without executing PromQL.
     for path in [
         labels_path.to_string(),
         format!("{labels_path}&experimental_narthex=false"),
