@@ -5340,7 +5340,8 @@ mod tests {
         denied_table: Option<&'static str>,
     ) -> Arc<TestPrometheusHandler> {
         let manager = MemoryCatalogManager::with_default_setup();
-        let tables: &[(u32, &str, &[(&str, &str)])] = &[
+        type MetricFixture<'a> = (u32, &'a str, &'a [(&'a str, &'a str)]);
+        let tables: &[MetricFixture<'_>] = &[
             (
                 1024,
                 "nx.phy",
