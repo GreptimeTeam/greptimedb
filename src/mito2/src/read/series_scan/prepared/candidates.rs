@@ -18,8 +18,8 @@ use std::sync::Arc;
 use datafusion::execution::memory_pool::MemoryReservation;
 use snafu::ResultExt;
 
-use super::Candidate;
 use crate::error::{Result, ScanMemoryExhaustedSnafu};
+use crate::read::series_scan::prepared::Candidate;
 use crate::series_index::identity::ExactSeriesKey;
 
 /// Distinct series candidates collected from a sequence of readers.
