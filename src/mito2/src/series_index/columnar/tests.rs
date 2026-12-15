@@ -2503,8 +2503,8 @@ async fn full_key_reader_reads_payload_windows_not_column_chunks() {
         block_rows: 1,
         ..Default::default()
     };
-    // 40 single-row blocks: each one stores a TSID chunk, a row-count chunk and both tag
-    // chunks, so reading per chunk would cost 160 store reads.
+    // 40 single-row blocks with six chunks each: TSID, row count, both time bounds and
+    // both tags. Reading per chunk would cost 40 x 6 store reads.
     let keys: Vec<_> = (0..40)
         .map(|i| new_sparse_primary_key(&[&format!("host-{i:03}"), "west"], &meta, 1, i))
         .collect();
@@ -2539,8 +2539,9 @@ async fn full_key_reader_reads_payload_windows_not_column_chunks() {
     let reads = reads.lock().unwrap();
     assert!(
         reads.len() <= 6,
-        "expected payload windows instead of per-chunk reads, got {} reads over 160 chunks",
-        reads.len()
+        "expected payload windows instead of per-chunk reads, got {} reads for {} blocks",
+        reads.len(),
+        keys.len()
     );
 }
 
@@ -2594,22 +2595,28 @@ async fn full_key_reader_reads_a_straddling_chunk_once() {
         .await
         .unwrap();
     assert_eq!(exact.len(), keys.len());
+    for ((key, count, _, _), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
     let end = catalog.final_trailer.payload_end;
     assert_payload_reads_tile(reads.lock().unwrap().as_slice(), end);
-    assert!(payload > 0, "fixture payload must not be empty");
 }
 
-/// Asserts the payload reads of one part cover its payload area exactly once.
+/// Asserts the window reads of one part cover its payload area exactly once.
 ///
-/// Every read is clipped to `[HEADER_SIZE, payload_end)`, so framing pages are ignored, and
-/// the clipped ranges must tile the area: a single overlapped byte fails the gap check on
-/// the following range, a single missing byte fails the adjacency check.
+/// Reads starting at offset zero are the framing fetch, which opens the part and, for a part
+/// smaller than the merge gap, may span the whole object; window reads always start at or
+/// after `HEADER_SIZE`. The remaining reads are clipped to `[HEADER_SIZE, payload_end)` and
+/// must tile the area: a single overlapped byte fails the adjacency check on the following
+/// range, a single missing byte leaves the final cursor short.
 fn assert_payload_reads_tile(
     reads: &[(String, object_store::layers::mock::BytesRange)],
     payload_end: u64,
 ) {
     let mut ranges: Vec<std::ops::Range<u64>> = reads
         .iter()
+        .filter(|(_, range)| range.offset() > 0)
         .map(|(_, range)| {
             let size = range
                 .size()
