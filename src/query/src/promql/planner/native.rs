@@ -1771,16 +1771,19 @@ impl PromPlanner {
         // A window retains a histogram sample with the window time it was read at, which only a raw
         // input finer than a millisecond produces; `RangeEvaluator::ingest` has no such form.
         if compiled.tree.root().any(&|node| {
-            matches!(&node.expr, NativeExpr::Window { input, .. }
-                if input
+            matches!(
+                &node.expr,
+                NativeExpr::Window { input, .. } | NativeExpr::ParameterizedWindow { input, .. }
+                    if input
                         .output
                         .samples()
                         .is_some_and(|schema| schema.eval_grid.is_none())
-                    && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
-                    && input
-                        .inputs()
-                        .into_iter()
-                        .any(|input| !input.time_unit.is_whole_millis()))
+                        && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
+                        && input
+                            .inputs()
+                            .into_iter()
+                            .any(|input| !input.time_unit.is_whole_millis())
+            )
         }) {
             return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }

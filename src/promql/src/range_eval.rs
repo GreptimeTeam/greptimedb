@@ -195,8 +195,9 @@ pub struct RangeEvaluator {
     /// Whether the fold reads a parameter per output grid point, so [`Self::point_parameters`]
     /// has to be installed before the first push.
     parameterized: bool,
-    /// The parameter of each output grid point, indexed like the grid; empty until installed.
-    point_parameters: Vec<Option<f64>>,
+    /// The parameter of each output grid point, indexed like the grid; `None` until installed, and
+    /// `Some` of no parameters on a grid of no points, which reads none.
+    point_parameters: Option<Vec<Option<f64>>>,
     #[cfg(test)]
     batch_calls: usize,
 }
@@ -829,7 +830,7 @@ impl RangeEvaluator {
             raw_time_unit: RawTimeUnit::Millisecond,
             converted: (Vec::new(), Vec::new()),
             parameterized: false,
-            point_parameters: Vec::new(),
+            point_parameters: None,
             #[cfg(test)]
             batch_calls: 0,
         })
@@ -884,14 +885,14 @@ impl RangeEvaluator {
                 values.len()
             )));
         }
-        self.point_parameters = values;
+        self.point_parameters = Some(values);
         Ok(())
     }
 
     /// Refuses a push into a fold whose per-point parameter is not installed yet: folding with no
     /// parameter would answer every point with a NaN.
     fn check_parameters(&self) -> Result<()> {
-        if self.parameterized && self.point_parameters.is_empty() {
+        if self.parameterized && self.point_parameters.is_none() {
             return Err(DataFusionError::Execution(
                 "a fold that reads a parameter per point was pushed before one was installed"
                     .to_string(),
@@ -915,7 +916,9 @@ impl RangeEvaluator {
             + self.bulk_scratch.bytes()
             + (self.converted.0.capacity() + self.converted.1.capacity())
                 * std::mem::size_of::<i64>()
-            + self.point_parameters.capacity() * std::mem::size_of::<Option<f64>>()
+            + self.point_parameters.as_ref().map_or(0, |parameters| {
+                parameters.capacity() * std::mem::size_of::<Option<f64>>()
+            })
     }
 
     /// An upper bound of the rows the next push hands out, for input whose last sample is at
@@ -1627,7 +1630,7 @@ impl RangeEvaluator {
                 range_ms: self.window.range_ms,
                 offset_ms: self.window.offset_ms,
                 modifier: self.window.modifier,
-                parameters: &self.point_parameters,
+                parameters: self.point_parameters.as_deref(),
             };
             match self.replay {
                 Replay::PerPoint => {
@@ -1765,8 +1768,8 @@ struct RowEvaluator<'a> {
     range_ms: i64,
     offset_ms: i64,
     modifier: Option<RangeModifier>,
-    /// The fold's parameter at each output grid point; empty unless the fold reads one per point.
-    parameters: &'a [Option<f64>],
+    /// The fold's parameter at each output grid point; `None` when the fold binds a constant.
+    parameters: Option<&'a [Option<f64>]>,
 }
 
 impl RowEvaluator<'_> {
@@ -1784,13 +1787,9 @@ impl RowEvaluator<'_> {
         let window_end = window_end + self.modifier.map_or(0, RangeModifier::after_ms);
         // A fold that reads a parameter per point folds with that point's φ; a point whose value is
         // missing folds with NaN, as Prometheus reads a scalar that answers nothing.
-        let parameter = (!self.parameters.is_empty()).then(|| {
-            self.parameters
-                .get(point)
-                .copied()
-                .flatten()
-                .unwrap_or(f64::NAN)
-        });
+        let parameter = self
+            .parameters
+            .map(|parameters| parameters.get(point).copied().flatten().unwrap_or(f64::NAN));
         for field in self.fields {
             let len = field.window_times()[field.head..]
                 .partition_point(|&timestamp| timestamp <= window_end);

@@ -2432,6 +2432,75 @@ fn a_per_point_parameter_folds_each_point_with_its_own_quantile() {
     evaluator.finish().unwrap();
 }
 
+/// A per-point parameter list installs whole: an empty list covers no point of a non-empty grid, a
+/// refused install leaves the fold uninstalled, installing charges the list, and a constant fold
+/// refuses one.
+#[test]
+fn a_point_parameter_list_installs_only_at_its_grid_length() {
+    let window = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 0,
+        anchor_ms: Some(60_000),
+        modifier: None,
+    };
+    let mut evaluator = RangeEvaluator::try_new_parameterized(
+        &raw_schema(1),
+        grid(0, 30_000, 4),
+        window,
+        RangeFunction::QuantileOverTime(0.5),
+    )
+    .unwrap();
+    let error = evaluator
+        .set_point_parameters(Vec::new())
+        .expect_err("an empty list installed on a grid of four points");
+    assert!(
+        error
+            .to_string()
+            .contains("covers 0 point(s) of a grid of 4"),
+        "the empty list was refused for another reason: {error}"
+    );
+    let error = evaluator
+        .push(&chunk(&[(0, vec![Some(1.0)])], 1, 0, true))
+        .expect_err("a fold whose parameter was refused answered a point");
+    assert!(
+        error.to_string().contains("before one was installed"),
+        "the fold was refused for another reason: {error}"
+    );
+
+    let mut values = Vec::with_capacity(4);
+    values.extend([Some(0.0), Some(0.5), Some(1.0), None]);
+    let expected = values.capacity() * std::mem::size_of::<Option<f64>>();
+    let uninstalled = evaluator.retained_bytes();
+    evaluator.set_point_parameters(values).unwrap();
+    assert_eq!(
+        expected,
+        evaluator.retained_bytes().saturating_sub(uninstalled),
+        "installing a parameter list keeps its bytes out of the estimate"
+    );
+
+    let mut constant = RangeEvaluator::try_new(
+        &raw_schema(1),
+        grid(0, 30_000, 4),
+        window,
+        RangeFunction::QuantileOverTime(0.5),
+    )
+    .unwrap();
+    let error = constant
+        .set_point_parameters(vec![Some(0.5); 4])
+        .expect_err("a constant fold took a per-point parameter");
+    assert!(
+        error.to_string().contains("reads no per-point parameter"),
+        "the constant fold was refused for another reason: {error}"
+    );
+    let rows = [(0, vec![Some(1.0)]), (30_000, vec![Some(3.0)])];
+    let chunks = collect_chunks(&mut constant, &[chunk(&rows, 1, 0, true)]);
+    assert!(
+        fold_chunks(&chunks, constant.output_schema()).is_some(),
+        "a constant fold with no parameters answered nothing"
+    );
+    constant.finish().unwrap();
+}
+
 /// Fields of one run stay row-aligned: a field missing where another holds a value keeps a null.
 #[test]
 fn a_run_keeps_its_fields_aligned_and_nulls_only_the_missing_one() {

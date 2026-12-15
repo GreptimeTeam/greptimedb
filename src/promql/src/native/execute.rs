@@ -156,6 +156,28 @@ pub(crate) fn chunk_bytes_beside_samples(series: &Series) -> usize {
         .saturating_sub(std::mem::size_of::<Series>())
 }
 
+/// [`raw_bytes`] without the key, timestamp and sample buffers and the histogram tables it
+/// references: the chunk, its labels and its field descriptors. For [`HeldInput`], which bills
+/// those allocations once.
+fn raw_chunk_bytes_beside_allocations(chunk: &RawSeriesChunk) -> usize {
+    std::mem::size_of::<RawSeriesChunk>()
+        .saturating_add(chunk.metric.as_ref().map_or(0, metric_bytes))
+        .saturating_add(fields_descriptor_bytes(&chunk.fields))
+}
+
+/// The bytes of a field collection's descriptors, without the Arrow buffers behind its samples.
+fn fields_descriptor_bytes(fields: &SeriesFields) -> usize {
+    fields
+        .iter()
+        .map(|field| {
+            field
+                .segments()
+                .len()
+                .saturating_mul(std::mem::size_of::<Samples>() + std::mem::size_of::<usize>())
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 /// The bytes one chunk retained by a binary operand holds: [`chunk_bytes_beside_samples`] plus the
 /// `Series` struct plus the rows its sample slices cover, so a series split into many slices of one
 /// buffer is not billed that buffer per chunk. Histogram tables are excluded; the operand bills
@@ -201,31 +223,36 @@ fn sample_slice_bytes(fields: &SeriesFields) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-/// Every Arrow allocation (values and validity bitmaps) `series`' samples live in, once, with its
+/// Every Arrow allocation (values and validity bitmaps) `fields`' samples live in, once, with its
 /// bytes: full capacity plus one identity slot. A retained slice keeps its whole allocation
 /// resident, so it is billed in full.
 ///
 /// The identity is [`Buffer::data_ptr`], shared by every slice of one allocation; it stays unique
 /// while remembered because the retained chunk keeps the allocation alive.
-fn sample_allocations(series: &Series) -> Vec<(usize, usize)> {
+fn sample_allocations(fields: &SeriesFields) -> Vec<(usize, usize)> {
     let mut allocations = Vec::new();
-    for field in series.fields.iter() {
+    sample_allocations_into(fields, &mut allocations);
+    allocations
+}
+
+/// Adds [`sample_allocations`] of `fields` to `allocations`.
+fn sample_allocations_into(fields: &SeriesFields, allocations: &mut Vec<(usize, usize)>) {
+    for field in fields.iter() {
         for segment in field.segments() {
             match segment.dense() {
-                Some(DenseSamplesRef::Float(values)) => array_allocations(values, &mut allocations),
+                Some(DenseSamplesRef::Float(values)) => array_allocations(values, allocations),
                 Some(DenseSamplesRef::Histogram(histograms)) => {
-                    array_allocations(histograms.indices(), &mut allocations)
+                    array_allocations(histograms.indices(), allocations)
                 }
                 Some(DenseSamplesRef::Mixed(mixed)) => {
-                    array_allocations(mixed.floats(), &mut allocations);
-                    array_allocations(mixed.histograms().indices(), &mut allocations);
+                    array_allocations(mixed.floats(), allocations);
+                    array_allocations(mixed.histograms().indices(), allocations);
                 }
                 // `segments` hands out dense segments only, so a nested chunk never reaches here.
                 None => {}
             }
         }
     }
-    allocations
 }
 
 /// [`sample_allocations`] for a sample array's values and validity bitmap.
@@ -252,12 +279,12 @@ fn buffer_allocation(buffer: &Buffer, allocations: &mut Vec<(usize, usize)>) {
     allocations.push((identity, held.saturating_add(std::mem::size_of::<usize>())));
 }
 
-/// Every histogram table `series` references, once, with its [`table_bytes`] plus one identity
+/// Every histogram table `fields` references, once, with its [`table_bytes`] plus one identity
 /// slot. The identity is the `Arc`'s address, unique while the retained chunk keeps the table
 /// alive.
-fn table_allocations(series: &Series) -> Vec<(usize, usize)> {
+fn table_allocations(fields: &SeriesFields) -> Vec<(usize, usize)> {
     let mut tables: Vec<(usize, usize)> = Vec::new();
-    for field in series.fields.iter() {
+    for field in fields.iter() {
         for segment in field.segments() {
             let table = match segment.dense() {
                 Some(DenseSamplesRef::Histogram(histograms)) => histograms.batch(),
@@ -297,13 +324,13 @@ pub(crate) fn unbilled_sample_buffers(
     series: &Series,
     billed: &HashSet<usize>,
 ) -> (Vec<usize>, usize) {
-    unbilled(sample_allocations(series), billed)
+    unbilled(sample_allocations(&series.fields), billed)
 }
 
 /// The [`table_allocations`] of `series` that `billed` does not list, with their bytes. The caller
 /// adds the returned identities to `billed` after retaining the chunk.
 pub(crate) fn unbilled_tables(series: &Series, billed: &HashSet<usize>) -> (Vec<usize>, usize) {
-    unbilled(table_allocations(series), billed)
+    unbilled(table_allocations(&series.fields), billed)
 }
 
 /// A rough workspace estimate for merging fragments that hold `rows` rows between them. Values
@@ -1054,7 +1081,8 @@ fn known_start(slot: &Option<GridSample>) -> Option<i64> {
 }
 
 /// The chunks a streaming node pulls while a dynamic scalar it needs is still pending. Queued at
-/// the source, every slice would be billed its whole allocation; here each allocation is billed
+/// the source, every slice would be billed its whole allocation; here each allocation — a raw
+/// chunk's key and timestamp buffers, a chunk's sample buffers and histogram tables — is billed
 /// once, and released when the last held chunk referencing it is handed on.
 #[derive(Default)]
 struct HeldInput {
@@ -1067,19 +1095,34 @@ struct HeldInput {
 }
 
 struct HeldChunk {
-    chunk: EvaluatedChunk,
+    chunk: NativeChunk,
     /// The allocations and tables the chunk references.
     references: Vec<usize>,
-    /// [`chunk_bytes_beside_samples`] plus the `references` list.
+    /// [`chunk_bytes_beside_samples`] or [`raw_chunk_bytes_beside_allocations`] plus the
+    /// `references` list.
     beside: usize,
 }
 
 impl HeldInput {
     /// Holds `chunk`, growing `buffer` first so a refused chunk leaves nothing behind.
-    fn hold(&mut self, chunk: EvaluatedChunk, buffer: &mut NodeBuffer) -> Result<()> {
-        let mut allocations = sample_allocations(&chunk.series);
-        allocations.extend(table_allocations(&chunk.series));
-        let beside = chunk_bytes_beside_samples(&chunk.series).saturating_add(
+    fn hold(&mut self, chunk: NativeChunk, buffer: &mut NodeBuffer) -> Result<()> {
+        let (allocations, beside) = match &chunk {
+            NativeChunk::Evaluated(chunk) => {
+                let mut allocations = sample_allocations(&chunk.series.fields);
+                allocations.extend(table_allocations(&chunk.series.fields));
+                (allocations, chunk_bytes_beside_samples(&chunk.series))
+            }
+            NativeChunk::Raw(chunk) => {
+                let mut allocations = Vec::new();
+                buffer_allocation(&chunk.primary_key, &mut allocations);
+                buffer_allocation(chunk.time.as_buffer().inner(), &mut allocations);
+                sample_allocations_into(&chunk.fields, &mut allocations);
+                allocations.extend(table_allocations(&chunk.fields));
+                (allocations, raw_chunk_bytes_beside_allocations(chunk))
+            }
+            NativeChunk::AggregateState(chunk) => (Vec::new(), state_bytes(chunk)),
+        };
+        let beside = beside.saturating_add(
             allocations
                 .len()
                 .saturating_mul(std::mem::size_of::<usize>()),
@@ -1120,8 +1163,9 @@ impl HeldInput {
     }
 
     /// Hands out the oldest held chunk and stops billing it, and every allocation no other held
-    /// chunk references. Once the last one is out, [`Self::bytes`] is zero.
-    fn pop(&mut self) -> Option<EvaluatedChunk> {
+    /// chunk references. Returns the chunk and the bytes released from its charge; once the last
+    /// one is out, [`Self::bytes`] is zero.
+    fn pop(&mut self) -> Option<(NativeChunk, usize)> {
         let held = self.chunks.pop_front()?;
         let mut released = held.beside;
         for identity in held.references {
@@ -1137,7 +1181,7 @@ impl HeldInput {
         if self.chunks.is_empty() {
             *self = Self::default();
         }
-        Some(held.chunk)
+        Some((held.chunk, released))
     }
 
     fn is_empty(&self) -> bool {
@@ -2656,12 +2700,9 @@ enum RuntimeOp {
         // `None` once `finish_windows` has consumed the evaluator.
         window: Option<RangeEvaluator>,
         merge: Option<MergeInput>,
-        // Raw chunks read before the parameter was installed, with the bytes each holds. The
-        // parameter is answered only once the input ended, so the folds wait for it here.
-        held: VecDeque<(NativeChunk, usize)>,
-        // What `held` is charged for, kept beside the queue so handing one chunk to a fold costs
-        // the same whichever chunk it is.
-        held_bytes: usize,
+        // Chunks read before the parameter was installed; shared allocations are billed once.
+        // The parameter is answered only once the input ended, so the folds wait for it here.
+        held: HeldInput,
         state: NodeState,
     },
     ParameterizedHistogram {
@@ -2974,8 +3015,7 @@ impl<'a> TreeBuilder<'a> {
                 RuntimeOp::ParameterizedWindow {
                     input: Box::new(child),
                     parameter: Some(Box::new(parameter)),
-                    held: VecDeque::new(),
-                    held_bytes: 0,
+                    held: HeldInput::default(),
                     window: Some(
                         RangeEvaluator::try_new_parameterized(
                             &input_schema,
@@ -3698,8 +3738,9 @@ impl RuntimeNode {
                     let Some(chunk) = input.pull(inputs, inputs_finished)? else {
                         return Ok(None);
                     };
+                    let bytes = chunk.bytes();
                     if let Some(output) = state
-                        .window(evaluator, merge, chunk, 0)
+                        .window(evaluator, merge, chunk, bytes, 0)
                         .map_err(|error| state.context(error))?
                     {
                         return Ok(Some(NativeChunk::Evaluated(output)));
@@ -3712,7 +3753,6 @@ impl RuntimeNode {
                 window,
                 merge,
                 held,
-                held_bytes,
                 state,
             } => {
                 let Some(evaluator) = window.as_mut() else {
@@ -3730,8 +3770,7 @@ impl RuntimeNode {
                     }
                     if !parameter_node.settled(inputs) {
                         while let Some(chunk) = input.pull(inputs, inputs_finished)? {
-                            state
-                                .hold_raw(held, held_bytes, chunk)
+                            held.hold(chunk, &mut state.buffer)
                                 .map_err(|error| state.context(error))?;
                         }
                         return Ok(None);
@@ -3782,7 +3821,7 @@ impl RuntimeNode {
                     // The values moved into the evaluator, which charges for them from here on.
                     state
                         .buffer
-                        .resize(evaluator.retained_bytes().saturating_add(*held_bytes))
+                        .resize(evaluator.retained_bytes().saturating_add(held.bytes))
                         .map_err(|error| state.context(error))?;
                     // Run the parameter's evaluators' truncation check now: `unclosed` cannot
                     // reach this subtree once it is dropped.
@@ -3795,23 +3834,25 @@ impl RuntimeNode {
                 }
                 loop {
                     // A chunk read before the parameter arrived is folded first, in arrival order.
-                    let chunk = match held.pop_front() {
-                        Some((chunk, bytes)) => {
-                            *held_bytes = (*held_bytes).saturating_sub(bytes);
+                    let (chunk, charge) = match held.pop() {
+                        Some((chunk, released)) => {
                             state
                                 .buffer
-                                .shrink(bytes)
+                                .shrink(released)
                                 .map_err(|error| state.context(error))?;
-                            chunk
+                            (chunk, released)
                         }
                         None => match input.pull(inputs, inputs_finished)? {
-                            Some(chunk) => chunk,
+                            Some(chunk) => {
+                                let charge = chunk.bytes();
+                                (chunk, charge)
+                            }
                             None => return Ok(None),
                         },
                     };
                     // Every fold settles the reservation on what the evaluator retains, so the
                     // chunks still held stay charged beside it through the fold.
-                    let folded = state.window(evaluator, merge, chunk, *held_bytes);
+                    let folded = state.window(evaluator, merge, chunk, charge, held.bytes);
                     if let Some(output) = folded.map_err(|error| state.context(error))? {
                         return Ok(Some(NativeChunk::Evaluated(output)));
                     }
@@ -3872,7 +3913,7 @@ impl RuntimeNode {
                         let chunk = expect_evaluated(chunk, "the map node reads")?;
                         operation
                             .held
-                            .hold(chunk, &mut state.buffer)
+                            .hold(NativeChunk::Evaluated(chunk), &mut state.buffer)
                             .map_err(|error| state.context(error))?;
                     }
                     // A parameter like `scalar(selector)` answers only after its input ends.
@@ -3906,7 +3947,8 @@ impl RuntimeNode {
                         .map_err(|error| state.context(error))
                         .map(|output| output.map(NativeChunk::Evaluated));
                 }
-                while let Some(chunk) = operation.held.pop() {
+                while let Some((chunk, _)) = operation.held.pop() {
+                    let chunk = expect_evaluated(chunk, "the map node held")?;
                     if let Some(output) = state
                         .parameterized_map(operation, chunk)
                         .map_err(|error| state.context(error))?
@@ -4015,7 +4057,7 @@ impl RuntimeNode {
                         let chunk = expect_evaluated(chunk, "the binary node broadcasts over")?;
                         operation
                             .held
-                            .hold(chunk, &mut state.buffer)
+                            .hold(NativeChunk::Evaluated(chunk), &mut state.buffer)
                             .map_err(|error| state.context(error))?;
                     }
                     if !inputs_finished || !scalar.settled(inputs) {
@@ -4025,9 +4067,9 @@ impl RuntimeNode {
                         "a broadcast scalar did not hand over its value".to_string(),
                     ));
                 }
-                while let Some(chunk) = operation.held.pop() {
+                while let Some((chunk, _)) = operation.held.pop() {
                     if let Some(output) = state
-                        .broadcast(operation, NativeChunk::Evaluated(chunk))
+                        .broadcast(operation, chunk)
                         .map_err(|error| state.context(error))?
                     {
                         return Ok(Some(NativeChunk::Evaluated(output)));
@@ -4907,21 +4949,6 @@ impl NodeState {
         Ok(output)
     }
 
-    /// Keeps one input chunk in `held` until the node can fold it, charging its bytes first and
-    /// adding them to `held_bytes`.
-    fn hold_raw(
-        &mut self,
-        held: &mut VecDeque<(NativeChunk, usize)>,
-        held_bytes: &mut usize,
-        chunk: NativeChunk,
-    ) -> Result<()> {
-        let bytes = chunk.bytes();
-        self.buffer.grow(bytes)?;
-        *held_bytes = (*held_bytes).saturating_add(bytes);
-        held.push_back((chunk, bytes));
-        Ok(())
-    }
-
     /// Keeps a dynamic scalar operand's single closed chunk in `slot`, adding its bytes to `held`.
     fn hold_scalar(
         &mut self,
@@ -4972,15 +4999,16 @@ impl NodeState {
         Ok(())
     }
 
-    /// Feeds one chunk to this node's window, keeping `beside` bytes — what the node holds
-    /// outside the evaluator, such as chunks still waiting in a queue — charged through the fold. A
-    /// collecting window only retains the chunk until its input ends; any other window evaluates it
-    /// now.
+    /// Feeds one chunk to this node's window, keeping `charge` bytes for the chunk being folded
+    /// and `beside` bytes — what the node holds outside the evaluator, such as chunks still
+    /// waiting in a queue — charged through the fold. A collecting window only retains the chunk
+    /// until its input ends; any other window evaluates it now.
     fn window(
         &mut self,
         window: &mut RangeEvaluator,
         merge: &mut Option<MergeInput>,
         chunk: NativeChunk,
+        charge: usize,
         beside: usize,
     ) -> Result<Option<EvaluatedChunk>> {
         self.buffer.reserve_grid(window.grid())?;
@@ -5011,7 +5039,7 @@ impl NodeState {
             // The evaluator refuses a raw chunk without labels before it writes a row.
             None => 0,
         };
-        self.buffer.grow(chunk.bytes())?;
+        self.buffer.grow(charge)?;
         self.buffer.grow(workspace)?;
         let metrics = Arc::clone(&self.buffer.metrics);
         let outcome = {

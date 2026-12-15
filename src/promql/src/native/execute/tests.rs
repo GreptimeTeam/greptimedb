@@ -11903,6 +11903,178 @@ fn a_parameterized_window_keeps_the_chunks_waiting_for_its_parameter_charged() {
     assert_eq!(pool.reserved(), 0, "a complete run kept its input");
 }
 
+/// A parameterized window holds its input until a `scalar()` parameter answers; the raw chunks of
+/// one shared frame bill their shared key, timestamp and sample buffers once, not once per chunk.
+/// Chunks that each retain a frame-sized allocation of their own are still billed in full.
+#[test]
+fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
+    const CHUNKS: usize = 32;
+    const LEN: usize = 256;
+    const ROWS: usize = CHUNKS * LEN;
+    let grid = grid(0, LEN as i64, CHUNKS as u64);
+    let schema = raw_schema();
+    let timestamps = ScalarBuffer::from((0..ROWS).map(|at| at as i64).collect::<Vec<i64>>());
+    let values = Float64Array::from((0..ROWS).map(|at| at as f64).collect::<Vec<f64>>());
+    let key = Buffer::from_slice_ref(b"series-a".repeat(CHUNKS));
+    let shared: Vec<RawSeriesChunk> = (0..CHUNKS)
+        .map(|chunk| {
+            RawSeriesChunk::try_new(
+                &schema,
+                key.slice_with_length(chunk * 8, 8),
+                Some(metric()),
+                RawTimestamps::try_new(timestamps.slice(chunk * LEN, LEN)).unwrap(),
+                SeriesFields::one(Samples::from_float(values.slice(chunk * LEN, LEN))),
+                chunk + 1 == CHUNKS,
+            )
+            .unwrap()
+        })
+        .collect();
+    let per_chunk = raw_bytes(&shared[0]);
+    let allocation = ROWS * std::mem::size_of::<f64>() * 2;
+    assert!(
+        per_chunk >= allocation,
+        "one chunk of the frame bills {per_chunk} bytes, less than the {allocation} its shared \
+         timestamp and sample buffers hold"
+    );
+    let per_chunk_total = per_chunk.saturating_mul(CHUNKS);
+    assert!(
+        per_chunk_total > 8 * allocation,
+        "billing the shared frame per chunk costs {per_chunk_total} bytes, too little to tell \
+         from billing it once"
+    );
+    // Each chunk keeps a frame-sized allocation of its own alive.
+    let independent: Vec<RawSeriesChunk> = (0..CHUNKS)
+        .map(|chunk| {
+            let timestamps =
+                ScalarBuffer::from((0..ROWS).map(|at| at as i64).collect::<Vec<i64>>());
+            let values = Float64Array::from((0..ROWS).map(|at| at as f64).collect::<Vec<f64>>());
+            RawSeriesChunk::try_new(
+                &schema,
+                Buffer::from_slice_ref(b"series-a"),
+                Some(metric()),
+                RawTimestamps::try_new(timestamps.slice(chunk * LEN, LEN)).unwrap(),
+                SeriesFields::one(Samples::from_float(values.slice(chunk * LEN, LEN))),
+                chunk + 1 == CHUNKS,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        raw_bytes(&independent[0]) >= allocation,
+        "an independently allocated chunk bills less than the frame-sized buffers it retains"
+    );
+    let tree = NativeTree::try_new(parameterized_window(
+        input(),
+        RangeFunction::QuantileOverTime(0.5),
+        300,
+        None,
+        scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+        Arc::clone(&grid),
+    ))
+    .expect("the fixture is a legal tree");
+    let parameter = evaluated_chunk_of(
+        &evaluated_schema(Arc::clone(&grid)),
+        metric(),
+        0,
+        vec![Some(0.5); CHUNKS],
+        true,
+    );
+    let run = |chunks: &[RawSeriesChunk],
+               pool: Arc<dyn MemoryPool>|
+     -> Result<Vec<EvaluatedChunk>, DataFusionError> {
+        let mut execution = executor(&tree, Arc::clone(&pool));
+        for chunk in chunks {
+            if let Err(error) = execution.push_raw(InputId::new(0), chunk.clone()) {
+                assert_eq!(pool.reserved(), 0, "a refused chunk stayed reserved");
+                return Err(error);
+            }
+            match execution.next_chunk() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    return Err(DataFusionError::Execution(
+                        "the window answered before its parameter did".to_string(),
+                    ));
+                }
+                Err(error) => {
+                    assert_eq!(pool.reserved(), 0, "a refused chunk stayed reserved");
+                    return Err(error);
+                }
+            }
+        }
+        execution.push_evaluated(InputId::new(1), parameter.clone())?;
+        execution.finish()
+    };
+
+    let watched = Arc::new(GrowCallPool::new(1 << 30));
+    let shared_output = run(&shared, Arc::clone(&watched) as Arc<dyn MemoryPool>)
+        .expect("the shared frame fits an unbounded pool");
+    let peak = watched.peak_total();
+    assert!(
+        peak >= allocation,
+        "the window did not bill the shared frame's buffers: {peak} bytes held for {allocation} \
+         bytes of buffers"
+    );
+    assert!(
+        peak < per_chunk_total / 4,
+        "the shared frame was billed per chunk: {peak} bytes held, one chunk bills {per_chunk} \
+         and the frame's buffers hold {allocation}"
+    );
+    let expected = decided(&shared_output);
+    assert_eq!(
+        expected.len(),
+        CHUNKS,
+        "the window answered {} points",
+        expected.len()
+    );
+    assert!(
+        expected
+            .windows(2)
+            .all(|pair| match (pair[0].1, pair[1].1) {
+                (Some(left), Some(right)) => left < right,
+                _ => false,
+            }),
+        "the held chunks were not folded in arrival order: {expected:?}"
+    );
+
+    let budget = bounded_pool(peak);
+    let budgeted = run(&shared, Arc::clone(&budget) as Arc<dyn MemoryPool>)
+        .expect("the shared frame fits the peak it asked for");
+    assert_eq!(
+        decided(&budgeted),
+        expected,
+        "the budgeted run answered differently"
+    );
+    assert_eq!(budget.reserved(), 0, "a complete run kept the shared frame");
+
+    let refused = bounded_pool(peak);
+    let error = run(&independent, Arc::clone(&refused) as Arc<dyn MemoryPool>)
+        .expect_err("independent frame-sized allocations fit one shared frame's budget");
+    assert!(is_resources_exhausted(&error), "{error}");
+    assert_eq!(
+        refused.reserved(),
+        0,
+        "a refused independent chunk stayed reserved"
+    );
+
+    let watched = Arc::new(GrowCallPool::new(1 << 30));
+    let independent_output = run(&independent, Arc::clone(&watched) as Arc<dyn MemoryPool>)
+        .expect("the independent chunks fit an unbounded pool");
+    assert_eq!(
+        decided(&independent_output),
+        expected,
+        "the independent run answered differently"
+    );
+    assert!(
+        watched.peak_total() >= CHUNKS * allocation,
+        "the independent allocations were not billed in full: {} bytes for {CHUNKS} allocations \
+         of {allocation} bytes",
+        watched.peak_total()
+    );
+    drop(shared_output);
+    drop(budgeted);
+    drop(independent_output);
+}
+
 /// A parameterized window over a map holds the complementary fragments of one label set while its
 /// per-point φ comes from `scalar()` over a collecting window. That window flushes only once its
 /// own input settled, in the same ending pass that finds this window's input already drained into

@@ -4450,6 +4450,33 @@ async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined
     );
 }
 
+/// A per-point quantile window keeps one time per sample as a plain window does, so a raw histogram
+/// window over a sub-millisecond time index is declined at planning rather than failing while it
+/// ingests a timestamp it cannot carry.
+#[tokio::test]
+async fn native_fused_parameterized_histogram_window_over_a_microsecond_time_index_is_declined() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_microsecond_datatype(),
+        false,
+        native_histogram_value_type().clone(),
+        MITO_ENGINE,
+    )
+    .await;
+    assert_eq!(
+        "histogram_over_a_sub_millisecond_time_index",
+        native_decline_reason(
+            "quantile_over_time(time() / 120, some_metric[5m])",
+            table_provider
+        )
+        .await,
+        "a per-point histogram window needs a millisecond timeline"
+    );
+}
+
 /// An append-mode table is served by the fused node, not handed back to the existing plan: its raw
 /// series stream collapses a repeated timestamp to the row the existing plan reads, so both agree.
 #[tokio::test]
@@ -7875,8 +7902,9 @@ fn assert_payload_carries_the_fold(plan: &LogicalPlan, query: &str) {
         u32::from_le_bytes(payload[..4].try_into().unwrap()),
         "`{query}`: the payload's envelope version"
     );
-    // `NativeExpr::ParameterizedWindow` is variant 19 (`native_tree_variants_are_positional`), so
-    // the body starts with it while a build that knows only variants up to 18 cannot read it.
+    // `NativeExpr::ParameterizedWindow` is variant 19
+    // (`native_expr_variant_indices_are_a_wire_contract`), so the body starts with it while a
+    // build that knows only variants up to 18 cannot read it.
     assert_eq!(19, payload[8], "`{query}`: the body starts with the fold");
     let plan_bytes = DefaultSerializer::encoder()
         .encode(plan)
