@@ -196,21 +196,26 @@ impl CapturedScanLayout {
 /// A route that partitions on a column the captured scan does not know about has
 /// changed layout: a series the scan may hold in one region can now be split.
 /// Routes without partition expressions describe an unpartitioned layout, and a
-/// single region covers every layout, so it matches any captured layout. Duplicate
-/// region numbers or malformed route expressions do not match. Route leader
-/// placement is irrelevant here.
+/// single region covers every layout, so it matches any captured layout. A route
+/// with a nonempty legacy `Value`/`MaxValue` bound parses as no expression, but a
+/// route set where every region carries one still matches: region pruning falls
+/// back to all regions and disjointness remains unproven. Duplicate region numbers
+/// or malformed route expressions do not match. Route leader placement is
+/// irrelevant here.
 fn routes_match_partition_layout(columns: &BTreeSet<String>, routes: &[RegionRoute]) -> bool {
     if routes.is_empty() {
         return false;
     }
     let mut partitioned = 0usize;
+    let mut legacy_bounds = 0usize;
     let mut route_columns = BTreeSet::new();
     let mut region_numbers = std::collections::HashSet::with_capacity(routes.len());
     for route in routes {
         if !region_numbers.insert(route.region.id.region_number()) {
             return false;
         }
-        match PartitionExpr::from_json_str(&route.region.partition_expr()) {
+        let partition_expr = route.region.partition_expr();
+        match PartitionExpr::from_json_str(&partition_expr) {
             Ok(Some(expr)) => {
                 partitioned += 1;
                 let mut names = std::collections::HashSet::new();
@@ -220,11 +225,15 @@ fn routes_match_partition_layout(columns: &BTreeSet<String>, routes: &[RegionRou
                 }
                 route_columns.extend(names);
             }
+            Ok(None) if !partition_expr.is_empty() => legacy_bounds += 1,
             Ok(None) => {}
             Err(_) => return false,
         }
     }
     if partitioned == 0 {
+        if legacy_bounds == routes.len() {
+            return true;
+        }
         return columns.is_empty() || routes.len() == 1;
     }
     if partitioned != routes.len() || columns.is_empty() {
@@ -1796,6 +1805,52 @@ mod tests {
             .map(|(index, expression)| region_route(index as u32 + 1, expression))
             .collect::<Vec<_>>();
         assert!(!routes_match_partition_layout(&columns, &incomplete));
+
+        let mut legacy = vec![region_route(1, None), region_route(2, None)];
+        legacy[0].region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
+        legacy[1].region.partition_expr = r#""MaxValue""#.to_string();
+        assert!(routes_match_partition_layout(&columns, &legacy));
+
+        let mut mixed_legacy_missing = legacy.clone();
+        mixed_legacy_missing[1].region.partition_expr.clear();
+        assert!(!routes_match_partition_layout(
+            &columns,
+            &mixed_legacy_missing
+        ));
+
+        let mut mixed_legacy_expr = legacy.clone();
+        mixed_legacy_expr[1] = region_route(
+            2,
+            Some(partition_col("host").gt_eq(Value::String("m".into()))),
+        );
+        assert!(!routes_match_partition_layout(&columns, &mixed_legacy_expr));
+
+        let mut malformed_legacy = legacy.clone();
+        malformed_legacy[1].region.partition_expr = "{invalid".to_string();
+        assert!(!routes_match_partition_layout(&columns, &malformed_legacy));
+
+        let mut duplicate_legacy = legacy.clone();
+        duplicate_legacy.push(legacy[0].clone());
+        assert!(!routes_match_partition_layout(&columns, &duplicate_legacy));
+    }
+
+    #[tokio::test]
+    async fn legacy_multi_region_bounds_fall_back_to_all_regions_without_disjoint_proof() {
+        let mut routes = vec![region_route(1, None), region_route(2, None)];
+        routes[0].region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
+        routes[1].region.partition_expr = r#""MaxValue""#.to_string();
+        let (planner, plan, table_name) = planner_and_plan_for_routes(vec![0], routes).await;
+
+        let (mut regions, disjoint) = planner.get_regions(&table_name, &plan).await.unwrap();
+        regions.sort_unstable();
+        assert_eq!(
+            regions,
+            vec![
+                RegionId::new(LOGICAL_TABLE_ID, 1),
+                RegionId::new(LOGICAL_TABLE_ID, 2)
+            ]
+        );
+        assert!(!disjoint);
     }
 
     #[tokio::test]
