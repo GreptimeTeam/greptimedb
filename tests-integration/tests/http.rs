@@ -1744,6 +1744,7 @@ pub async fn test_prometheus_promql_api(store_type: StorageType) {
 #[derive(Default)]
 struct PromRouteObserver {
     last_plan: Mutex<Option<Arc<dyn ExecutionPlan>>>,
+    promql_executions: Mutex<usize>,
 }
 
 impl PromQueryInterceptor for PromRouteObserver {
@@ -1755,6 +1756,7 @@ impl PromQueryInterceptor for PromRouteObserver {
         _query_ctx: QueryContextRef,
     ) -> servers::error::Result<common_query::Output> {
         *self.last_plan.lock().unwrap() = output.meta.plan.clone();
+        *self.promql_executions.lock().unwrap() += 1;
         Ok(output)
     }
 }
@@ -1767,6 +1769,14 @@ impl PromRouteObserver {
             .unwrap()
             .take()
             .expect("the request finished without the observer seeing the plan it executed")
+    }
+
+    /// Counts and clears the PromQL executions since the previous call.
+    fn take_promql_executions(&self) -> usize {
+        let mut executions = self.promql_executions.lock().unwrap();
+        let count = *executions;
+        *executions = 0;
+        count
     }
 }
 
@@ -9431,6 +9441,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.text().await;
     assert!(body.contains("sst_format = 'narthex'"), "{body}");
+    route.take_promql_executions();
 
     async fn get(client: &TestClient, path: &str) -> (StatusCode, String) {
         let res = client.get(path).send().await;
@@ -9488,45 +9499,36 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     let labels_path = "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000";
     let series_path = "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000";
     let nx_metric_form = [("match[]", "nx_metric"), ("start", "0"), ("end", "10000")];
+    let assert_no_promql = |request: &str| {
+        assert_eq!(
+            0,
+            route.take_promql_executions(),
+            "{request}: the request must not execute PromQL"
+        );
+    };
 
     // The URL and a form body both switch the route on.
     let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
-    let plan = route.take_plan();
+    assert_no_promql("labels GET");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(labels, body);
-    assert!(
-        executes_fused_series(&plan),
-        "labels GET did not run on the fused route"
-    );
 
     let mut form = nx_metric_form.to_vec();
     form.push(("experimental_narthex", "true"));
     let (status, body) = post_form(&client, "/v1/prometheus/api/v1/labels", &form).await;
-    let plan = route.take_plan();
+    assert_no_promql("labels POST");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(labels, body);
-    assert!(
-        executes_fused_series(&plan),
-        "labels POST did not run on the fused route"
-    );
 
     let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
-    let plan = route.take_plan();
+    assert_no_promql("series GET");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(all_series, series_of(&body), "{body}");
-    assert!(
-        executes_fused_series(&plan),
-        "series GET did not run on the fused route"
-    );
 
     let (status, body) = post_form(&client, "/v1/prometheus/api/v1/series", &form).await;
-    let plan = route.take_plan();
+    assert_no_promql("series POST");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(all_series, series_of(&body), "{body}");
-    assert!(
-        executes_fused_series(&plan),
-        "series POST did not run on the fused route"
-    );
 
     // The selector's label matcher filters the series and is not reported as a label.
     let (status, body) = get(
@@ -9534,13 +9536,9 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         r#"/v1/prometheus/api/v1/series?match[]=nx_metric{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
     )
     .await;
-    let plan = route.take_plan();
+    assert_no_promql("matcher-filtered series GET");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(all_series[1..], series_of(&body), "{body}");
-    assert!(
-        executes_fused_series(&plan),
-        "matcher-filtered series GET did not run on the fused route"
-    );
 
     // Metric discovery over both metrics the physical table holds.
     let mut discovered = all_series.clone();
@@ -9554,7 +9552,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_.*"}&start=0&end=10000&experimental_narthex=true"#,
     )
     .await;
-    route.take_plan();
+    assert_no_promql("regex series GET");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(discovered, series_of(&body), "{body}");
 
@@ -9577,26 +9575,19 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         r#"{"status":"success","data":["nx_builder","nx_metric"]}"#,
         body
     );
+    route.take_promql_executions();
 
     // Reading the same rows out of Narthex SST files rather than the memtable
     // answers identically.
     flush_table(&client, "nx_metric").await;
     let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
-    let plan = route.take_plan();
+    assert_no_promql("labels GET after flush");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(labels, body);
-    assert!(
-        executes_fused_series(&plan),
-        "labels GET after flush did not run on the fused route"
-    );
     let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
-    let plan = route.take_plan();
+    assert_no_promql("series GET after flush");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(all_series, series_of(&body), "{body}");
-    assert!(
-        executes_fused_series(&plan),
-        "series GET after flush did not run on the fused route"
-    );
 
     // Axum's bool extractor rejects an invalid value rather than ignoring it.
     for path in [
@@ -9606,6 +9597,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         let (status, body) = get(&client, path).await;
         assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
     }
+    route.take_promql_executions();
 
     // An absent parameter leaves the engine default (off) in place and an
     // explicit `false` is accepted; both stay on the existing route.
@@ -9614,26 +9606,18 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         format!("{labels_path}&experimental_narthex=false"),
     ] {
         let (status, body) = get(&client, &path).await;
-        let plan = route.take_plan();
+        assert_no_promql(&path);
         assert_eq!(StatusCode::OK, status, "{path}: {body}");
         assert_eq!(labels, body, "{path}");
-        assert!(
-            !executes_fused_series(&plan),
-            "{path}: absent and false switches must stay on the existing route"
-        );
     }
     for path in [
         series_path.to_string(),
         format!("{series_path}&experimental_narthex=false"),
     ] {
         let (status, body) = get(&client, &path).await;
-        let plan = route.take_plan();
+        assert_no_promql(&path);
         assert_eq!(StatusCode::OK, status, "{path}: {body}");
         assert_eq!(all_series, series_of(&body), "{path}");
-        assert!(
-            !executes_fused_series(&plan),
-            "{path}: absent and false switches must stay on the existing route"
-        );
     }
 
     instance.guard.remove_all().await;
