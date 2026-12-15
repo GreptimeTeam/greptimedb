@@ -32,10 +32,16 @@ use crate::series_index::identity::ExactSeriesKey;
 /// Sorted input is the fast path, not a requirement: a reader whose keys go backwards falls
 /// back to binary search, and its run is sorted and deduplicated when it finishes. Such a
 /// reader's repeated fresh keys are materialized until then.
+///
+/// The reservation covers each candidate's heap bytes and every allocated candidate slot,
+/// including spare capacity, so it tracks what the runs hold rather than how many keys are
+/// live.
 #[derive(Default)]
 pub(crate) struct CandidateRuns {
     stack: Vec<(Vec<Candidate>, usize)>,
     run: Vec<Candidate>,
+    /// Candidate slots charged to the reservation.
+    slots: usize,
     /// The current reader's previous input key, including keys found to be duplicates.
     /// Empty before the reader's first key; a valid key always has a prefix.
     last_input: Vec<u8>,
@@ -80,9 +86,27 @@ impl CandidateRuns {
         false
     }
 
-    /// Adds a key that [`Self::contains`] did not find.
-    pub(crate) fn push(&mut self, candidate: Candidate) {
+    /// Adds a key that [`Self::contains`] did not find, charging it before it is stored.
+    pub(crate) fn push(
+        &mut self,
+        candidate: Candidate,
+        reservation: &MemoryReservation,
+    ) -> Result<()> {
+        let additional = if self.run.len() == self.run.capacity() {
+            self.run.capacity().max(16)
+        } else {
+            0
+        };
+        reservation
+            .try_grow(candidate.heap_bytes() + additional * SLOT_BYTES)
+            .context(ScanMemoryExhaustedSnafu)?;
+        if additional > 0 {
+            self.run.reserve_exact(additional);
+            self.slots += additional;
+            self.settle_slots(reservation);
+        }
         self.run.push(candidate);
+        Ok(())
     }
 
     /// Closes the current reader's run. Call it before each reader starts.
@@ -98,16 +122,17 @@ impl CandidateRuns {
             run.dedup_by(|dropped, kept| {
                 let duplicate = dropped.key == kept.key;
                 if duplicate {
-                    released += dropped.reserved_bytes();
+                    released += dropped.heap_bytes();
                 }
                 duplicate
             });
             reservation.shrink(released);
+            run.shrink_to_fit();
         }
-        if run.is_empty() {
-            return Ok(());
+        if !run.is_empty() {
+            self.stack.push((run, 0));
         }
-        self.stack.push((run, 0));
+        self.settle_slots(reservation);
         while let [.., (below, _), (top, _)] = self.stack.as_slice()
             && top.len() * 2 >= below.len()
         {
@@ -139,10 +164,14 @@ impl CandidateRuns {
             .unwrap_or_else(|| Arc::from([]))
     }
 
-    /// Returns every candidate in key order.
+    /// Returns every candidate in key order. Their charge stays in `reservation`.
     pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<Vec<Candidate>> {
         self.finish_run(reservation)?;
         self.collapse(reservation)?;
+        if let Some((run, _)) = self.stack.last_mut() {
+            run.shrink_to_fit();
+        }
+        self.settle_slots(reservation);
         Ok(self.stack.pop().map(|(run, _)| run).unwrap_or_default())
     }
 
@@ -153,17 +182,18 @@ impl CandidateRuns {
         Ok(())
     }
 
-    /// Merges the two topmost runs. The output buffer coexists with both inputs, so it is
-    /// charged until they are freed; each candidate is charged once when it is created.
+    /// Merges the two topmost runs. The output buffer is charged before it is allocated,
+    /// while both inputs are still held.
     fn merge_top(&mut self, reservation: &MemoryReservation) -> Result<()> {
         let (Some((top, _)), Some((below, _))) = (self.stack.pop(), self.stack.pop()) else {
             return Err(invalid("merging fewer than two candidate runs"));
         };
-        let bytes = (top.len() + below.len()) * size_of::<Candidate>();
+        let len = top.len() + below.len();
         reservation
-            .try_grow(bytes)
+            .try_grow(len * SLOT_BYTES)
             .context(ScanMemoryExhaustedSnafu)?;
-        let mut merged = Vec::with_capacity(top.len() + below.len());
+        self.slots += len;
+        let mut merged = Vec::with_capacity(len);
         let mut top = top.into_iter().peekable();
         let mut below = below.into_iter().peekable();
         while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
@@ -176,11 +206,30 @@ impl CandidateRuns {
         }
         merged.extend(below);
         merged.extend(top);
-        reservation.shrink(bytes);
         self.stack.push((merged, 0));
+        self.settle_slots(reservation);
         Ok(())
     }
+
+    /// Matches the slot charge to the capacity the runs hold. Growth was charged before it
+    /// was allocated; this releases freed or shrunk buffers.
+    fn settle_slots(&mut self, reservation: &MemoryReservation) {
+        let slots = self.run.capacity()
+            + self
+                .stack
+                .iter()
+                .map(|(run, _)| run.capacity())
+                .sum::<usize>();
+        match slots.cmp(&self.slots) {
+            Ordering::Greater => reservation.grow((slots - self.slots) * SLOT_BYTES),
+            Ordering::Less => reservation.shrink((self.slots - slots) * SLOT_BYTES),
+            Ordering::Equal => {}
+        }
+        self.slots = slots;
+    }
 }
+
+const SLOT_BYTES: usize = size_of::<Candidate>();
 
 /// Returns the first position at or after `from` whose key is not less than `key`.
 ///

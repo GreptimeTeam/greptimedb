@@ -287,13 +287,11 @@ struct Candidate {
 }
 
 impl Candidate {
-    /// The bytes preparation charges for this candidate, released again if it is dropped as
-    /// a duplicate.
-    fn reserved_bytes(&self) -> usize {
+    /// Bytes this candidate owns outside its slot in a candidate vector.
+    fn heap_bytes(&self) -> usize {
         self.key.bytes().len()
             + self.tags.values().flatten().map(String::len).sum::<usize>()
             + self.tags.capacity() * (size_of::<(u32, Option<String>)>() + 16)
-            + size_of::<Candidate>()
             + 64
     }
 }
@@ -760,10 +758,7 @@ impl ColumnarPreparedSource {
                         tags: values,
                         metric,
                     };
-                    reservation
-                        .try_grow(candidate.reserved_bytes())
-                        .context(crate::error::ScanMemoryExhaustedSnafu)?;
-                    candidates.push(candidate);
+                    candidates.push(candidate, &reservation)?;
                 }
                 *preparation_metrics
                     .bytes
@@ -784,6 +779,9 @@ impl ColumnarPreparedSource {
                 preparation_metrics.add_elapsed("columnar_prepare_candidates", started.elapsed());
             }
         }
+        // Every reader is done, so release the snapshot before the last merges are charged.
+        drop(discovered_keys);
+        drop(discovered_key_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
         preparation_metrics
@@ -795,8 +793,6 @@ impl ColumnarPreparedSource {
         preparation_metrics
             .counts
             .insert("prepare_retained_rows", retained_rows as u64);
-        drop(discovered_keys);
-        drop(discovered_key_reservation);
         let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
         Ok(Self {

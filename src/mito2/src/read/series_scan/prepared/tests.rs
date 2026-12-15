@@ -2884,19 +2884,17 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
                     tags: HashMap::new(),
                     metric: None,
                 };
-                reservation.grow(candidate.reserved_bytes());
-                runs.push(candidate);
+                runs.push(candidate, &reservation).unwrap();
             }
         }
     }
     let candidates = runs.into_sorted(&reservation).unwrap();
-    // Duplicates dropped from unsorted runs give back their charge.
+    // The reservation holds exactly the survivors and the slots of the returned vector.
+    assert_eq!(candidates.capacity(), candidates.len());
     assert_eq!(
         reservation.size(),
-        candidates
-            .iter()
-            .map(Candidate::reserved_bytes)
-            .sum::<usize>()
+        candidates.iter().map(Candidate::heap_bytes).sum::<usize>()
+            + candidates.capacity() * size_of::<Candidate>()
     );
     candidates.into_iter().map(|c| c.key.id().tsid).collect()
 }
@@ -2912,6 +2910,11 @@ fn candidate_runs_handle_unsorted_and_repeated_input() {
     );
     assert_eq!(
         collect_candidates(&[vec![1, 1, 2, 2], vec![2, 2, 3]]),
+        [1, 2, 3]
+    );
+    // An unsorted reader alternating two keys materializes every repeat until it finishes.
+    assert_eq!(
+        collect_candidates(&[[2, 1].repeat(2048), vec![3]]),
         [1, 2, 3]
     );
 }
