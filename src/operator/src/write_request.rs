@@ -87,13 +87,18 @@ pub(crate) fn write_region_id(request: &RegionRequest) -> Result<RegionId> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use api::v1::region::region_request::Body;
     use api::v1::region::{
         BulkInsertRequest, DeleteRequest, DeleteRequests, FlushRequest, InsertRequest,
-        InsertRequests,
+        InsertRequests, bulk_insert_request,
     };
-    use api::v1::{Row, Rows};
+    use api::v1::{ArrowIpc, Row, Rows};
     use common_meta::error::Error;
+    use datatypes::arrow::array::Int32Array;
+    use datatypes::arrow::datatypes::{DataType, Field, Schema};
+    use datatypes::arrow::record_batch::RecordBatch;
 
     use super::*;
 
@@ -138,6 +143,28 @@ mod tests {
             header: None,
             body: Some(Body::BulkInsert(BulkInsertRequest {
                 region_id: region_id.as_u64(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn bulk_request_with_ipc(region_id: RegionId, rows: usize) -> RegionRequest {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![0; rows]))],
+        )
+        .unwrap();
+        let (schema, data_header, payload) =
+            common_grpc::flight::record_batch_to_ipc(batch).unwrap();
+        RegionRequest {
+            header: None,
+            body: Some(Body::BulkInsert(BulkInsertRequest {
+                region_id: region_id.as_u64(),
+                body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
+                    schema,
+                    data_header,
+                    payload,
+                })),
                 ..Default::default()
             })),
         }
@@ -286,8 +313,32 @@ mod tests {
     }
 
     #[test]
-    fn test_write_row_count_is_zero_for_bulk_insert() {
+    fn test_write_row_count_counts_arrow_ipc_bulk_insert_rows() {
+        assert_eq!(write_row_count(&bulk_request_with_ipc(region(1), 3)), 3);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_empty_arrow_ipc_bulk_insert() {
+        assert_eq!(write_row_count(&bulk_request_with_ipc(region(1), 0)), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_bulk_insert_without_body() {
         assert_eq!(write_row_count(&bulk_request(region(1))), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_invalid_arrow_ipc_header() {
+        let mut request = bulk_request_with_ipc(region(1), 3);
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            unreachable!()
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            unreachable!()
+        };
+        ipc.data_header = "invalid".into();
+
+        assert_eq!(write_row_count(&request), 0);
     }
 
     #[test]
