@@ -50,8 +50,8 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
-use store_api::storage::SequenceRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::{ColumnId, SequenceRange, TableId};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -80,6 +80,18 @@ fn invalid(reason: impl Into<String>) -> Error {
         reason: reason.into(),
     }
     .build()
+}
+
+pub(crate) async fn read_live_series_tags(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+    tag_ids: &[ColumnId],
+) -> Result<Option<Vec<RecordBatch>>> {
+    narthex::read_live_series_tags(context, ranges, tag_ids).await
+}
+
+pub(crate) fn has_exact_table_id_filter(context: &StreamContext, table_id: TableId) -> bool {
+    narthex::has_exact_table_id_filter(context, table_id)
 }
 
 /// Errors are shared too: a failed execution must not restart discovery in another partition.

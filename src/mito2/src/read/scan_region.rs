@@ -1609,6 +1609,16 @@ impl ScanInput {
         self.narthex_format
     }
 
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn has_extension_ranges(&self) -> bool {
+        !self.extension_ranges.is_empty()
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    pub(crate) fn has_extension_ranges(&self) -> bool {
+        false
+    }
+
     pub(crate) fn uses_scan_memory_limit(&self) -> bool {
         let covered = self
             .scan_memory_tracker

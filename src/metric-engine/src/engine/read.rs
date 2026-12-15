@@ -773,6 +773,134 @@ mod test {
         assert!(explain.contains("\"mode\":\"legacy\""), "{explain}");
     }
 
+    #[tokio::test]
+    async fn test_narthex_logical_scan_reads_live_series_tags_with_exact_table_id() {
+        use datafusion::logical_expr::{col, lit};
+        use datatypes::arrow::array::{StringArray, UInt32Array};
+
+        let env = TestEnv::new().await;
+        let physical_region_id = env.default_physical_region_id();
+        env.create_narthex_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            vec![
+                ("sst_format".to_string(), "narthex".to_string()),
+                (
+                    "memtable.bulk.encode_row_threshold".to_string(),
+                    "1000".to_string(),
+                ),
+                (
+                    "memtable.bulk.encode_bytes_threshold".to_string(),
+                    "1000000".to_string(),
+                ),
+            ],
+        )
+        .await;
+        let logical_region_id = env.default_logical_region_id();
+        env.metric()
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Create(create_logical_region_request(
+                    &["job"],
+                    physical_region_id,
+                    &format!("logical/{}", logical_region_id.table_id()),
+                )),
+            )
+            .await
+            .unwrap();
+
+        let schema = row_schema_with_tags(&["job"]);
+        let rows: Vec<Row> = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, job)| Row {
+                values: vec![
+                    Value {
+                        value_data: Some(ValueData::TimestampMillisecondValue(index as i64)),
+                    },
+                    Value {
+                        value_data: Some(ValueData::F64Value(index as f64)),
+                    },
+                    Value {
+                        value_data: Some(ValueData::StringValue(job.to_string())),
+                    },
+                ],
+            })
+            .collect();
+        env.metric()
+            .handle_request(
+                logical_region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal: false,
+                    rows: Rows { schema, rows },
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+        env.metric()
+            .handle_request(
+                physical_region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let logical_metadata = env
+            .metric()
+            .inner
+            .logical_region_metadata(physical_region_id, logical_region_id)
+            .await
+            .unwrap();
+        let job_index = logical_metadata.column_index_by_name("job").unwrap();
+        let scanner = env
+            .metric()
+            .handle_query(
+                logical_region_id,
+                ScanRequest {
+                    projection: Some(vec![job_index]),
+                    filters: vec![col("job").eq(lit("a"))],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let job_id = scanner.metadata().column_by_name("job").unwrap().column_id;
+        assert_eq!(
+            job_id,
+            logical_metadata.column_by_name("job").unwrap().column_id
+        );
+        let wrong_table = scanner
+            .read_live_series_tags(&[job_id], logical_region_id.table_id() + 1)
+            .await
+            .unwrap();
+        assert!(
+            wrong_table.is_none(),
+            "the injected table id restriction must match exactly"
+        );
+        let batches = scanner
+            .read_live_series_tags(&[job_id], logical_region_id.table_id())
+            .await
+            .unwrap()
+            .expect("live narthex series indexes answer the metadata-only scan");
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_rows(), 1);
+        let table_ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let jobs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(table_ids.value(0), logical_region_id.table_id());
+        assert_eq!(jobs.value(0), "a");
+    }
+
     /// Writes the same rows to every logical region in four flushes, then
     /// compacts the data region so its output certifies logical row counts.
     async fn logical_count_env(prefix: &str, logical_regions: &[RegionId]) -> TestEnv {
