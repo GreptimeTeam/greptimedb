@@ -514,18 +514,10 @@ pub fn sort_instant(
 /// A zero equals its own negative, so both signs are one run; a NaN never equals another NaN, so a
 /// run holds one series and keeps the place the value sort gave it.
 fn order_equal_runs(keyed: &mut [(f64, Series)]) {
-    let mut start = 0;
-    while start < keyed.len() {
-        let value = keyed[start].0;
-        let mut end = start + 1;
-        while end < keyed.len() && keyed[end].0 == value {
-            end += 1;
+    for run in keyed.chunk_by_mut(|(a, _), (b, _)| a == b) {
+        if run.len() > 1 {
+            run.sort_unstable_by(|(_, a), (_, b)| compare_labels(&a.metric, &b.metric));
         }
-        if end - start > 1 {
-            keyed[start..end]
-                .sort_unstable_by(|(_, a), (_, b)| compare_labels(&a.metric, &b.metric));
-        }
-        start = end;
     }
 }
 
@@ -646,57 +638,45 @@ fn group_key_from(labels: &[(Arc<str>, Arc<str>)], grouping: &Grouping) -> Group
 fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
     #[cfg(test)]
     calls::record_label_list();
-    let mut labels: Vec<_> = metric
-        .tags()
+    let tags = metric.tags();
+    let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
+    tags[..at]
         .iter()
         .map(|tag| (tag.name.clone(), tag.value.clone()))
-        .collect();
-    if let Some(name) = metric.name() {
-        labels.push((Arc::from("__name__"), Arc::from(name)));
-    }
-    labels.sort();
-    labels
+        .chain(
+            metric
+                .name()
+                .map(|name| (Arc::from("__name__"), Arc::from(name))),
+        )
+        .chain(
+            tags[at..]
+                .iter()
+                .map(|tag| (tag.name.clone(), tag.value.clone())),
+        )
+        .collect()
 }
 
 /// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first. Reads both
 /// label sets in place: a `SeriesLabels` keeps its ordinary labels sorted by name, so the pairs come
-/// out of a merge with `__name__` compared where it sorts, and no list is built per comparison.
+/// out of an iterator chain with `__name__` inserted where it sorts, and no list is built per
+/// comparison.
 fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
-    let (mut a_index, mut a_named) = (0, false);
-    let (mut b_index, mut b_named) = (0, false);
-    loop {
-        match (
-            next_label(a, &mut a_index, &mut a_named),
-            next_label(b, &mut b_index, &mut b_named),
-        ) {
-            (Some(a), Some(b)) => match a.cmp(&b) {
-                Ordering::Equal => {}
-                order => return order,
-            },
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-        }
-    }
+    labels_in_name_order(a).cmp(labels_in_name_order(b))
 }
 
-/// The next label pair of `metric` in name order, its `__name__` where it sorts and never twice.
-fn next_label<'a>(
-    metric: &'a SeriesLabels,
-    index: &mut usize,
-    named: &mut bool,
-) -> Option<(&'a str, &'a str)> {
+/// The label pairs of `metric` in name order, its `__name__` where it sorts.
+fn labels_in_name_order<'a>(metric: &'a SeriesLabels) -> impl Iterator<Item = (&'a str, &'a str)> {
     let tags = metric.tags();
-    let tag = tags.get(*index);
-    if let (false, Some(name)) = (*named, metric.name())
-        && tag.is_none_or(|tag| tag.name.as_ref() > "__name__")
-    {
-        *named = true;
-        return Some(("__name__", name));
-    }
-    let tag = tag?;
-    *index += 1;
-    Some((tag.name.as_ref(), tag.value.as_ref()))
+    let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
+    tags[..at]
+        .iter()
+        .map(|tag| (tag.name.as_ref(), tag.value.as_ref()))
+        .chain(metric.name().map(|name| ("__name__", name)))
+        .chain(
+            tags[at..]
+                .iter()
+                .map(|tag| (tag.name.as_ref(), tag.value.as_ref())),
+        )
 }
 
 /// `github.com/facette/natsort.Compare`, which `sort_by_label` uses: digit runs compare as

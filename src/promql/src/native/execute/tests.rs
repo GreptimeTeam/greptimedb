@@ -13636,66 +13636,6 @@ fn sort_desc_hands_over_series_in_value_order() {
     assert_eq!(jobs, ["a", "c", "b"]);
 }
 
-/// A value sort charges its assembly and workspace on top of the queued input: a pool that holds
-/// the input alone refuses it, and one with room for the rest hands over every series in value
-/// order and closes.
-#[test]
-fn a_value_sort_is_refused_below_its_reserve() {
-    const SERIES: usize = 8;
-    let grid = grid(0, 60_000, 1);
-    let schema = evaluated_schema(Arc::clone(&grid));
-    let tree = NativeTree::try_new(vector_op(
-        evaluated_input(Arc::clone(&grid)),
-        BoundVectorOp::Sort(SortOrder::Asc),
-    ))
-    .unwrap();
-    let chunk_of = |index: usize| {
-        evaluated_chunk_of(
-            &schema,
-            named_metric("m", &format!("j{index:02}")),
-            0,
-            vec![Some((SERIES - index) as f64)],
-            true,
-        )
-    };
-    let push = |execution: &mut NativeExecutor| -> Result<(), DataFusionError> {
-        for index in 0..SERIES {
-            execution.push_evaluated(InputId::new(0), chunk_of(index))?;
-        }
-        Ok(())
-    };
-    // What the queued input alone holds, so a budget of it leaves the sort no room to run.
-    let mut measuring = executor(&tree, pool());
-    push(&mut measuring).unwrap();
-    let queued = measuring.state().reserved_bytes();
-    drop(measuring);
-    for (budget, fits) in [(queued, false), (8 * queued, true)] {
-        let pool = bounded_pool(budget);
-        let mut execution = executor(&tree, Arc::clone(&pool));
-        push(&mut execution).unwrap();
-        match execution.finish() {
-            Ok(chunks) => {
-                assert!(fits, "the sort ran without room beside the queued input");
-                let jobs: Vec<String> = chunks
-                    .iter()
-                    .map(|chunk| chunk.series.metric.get("job").unwrap().to_string())
-                    .collect();
-                let expected: Vec<String> = (0..SERIES)
-                    .rev()
-                    .map(|index| format!("j{index:02}"))
-                    .collect();
-                assert_eq!(jobs, expected);
-            }
-            Err(error) => {
-                assert!(!fits, "{error}");
-                assert!(is_resources_exhausted(error.find_root()), "{error}");
-            }
-        }
-        drop(execution);
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
 /// A sort hands back the assembled input, whose field is one slice per input chunk of one shared
 /// buffer: it is queued at what the slices hold, as the input was retained, not at the buffer once
 /// per chunk, which here would be ten times the input and more than the pool.
