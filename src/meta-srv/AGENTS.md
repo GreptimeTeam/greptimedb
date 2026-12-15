@@ -75,8 +75,9 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   the recovered-procedure and concurrent-submission tests when changing this boundary.
 - **HTTP admin writes**: drain, mark-schedulable, maintenance, procedure-manager
   pause/resume, recovery and `sequence/table/set-next-id` call `util::ensure_leader`.
-  `/admin/*` is served only by the HTTP listener; the check lives in the handler
-  methods rather than a route layer.
+  With `GREPTIME_METASRV_LEGACY_RPC_MAINTENANCE=true` (default false),
+  the RPC listener also serves the legacy maintenance endpoints
+  under `/admin/maintenance` with the same authorization and leader check.
 - **Leader election**: via `common-meta`'s election; transitions in `state.rs`.
   Node registration cleanup follows leadership when election is enabled and the
   metasrv lifecycle otherwise. The builder sets role-specific idle limits on

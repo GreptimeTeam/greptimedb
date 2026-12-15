@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use api::helper::{
-    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, proto_value_type,
-    proto_value_type_match,
+    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, pb_value_to_value_ref,
+    proto_value_type, proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
 use api::v1::value::ValueData;
@@ -29,7 +29,7 @@ use common_telemetry::info;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::prelude::DataType;
+use datatypes::prelude::{ConcreteDataType, DataType};
 use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
@@ -116,6 +116,17 @@ impl WriteRequest {
                     reason: format!("duplicate column {}", column.column_name),
                 }
             );
+            // Converting the type checks its extensions (e.g. decimal precision and scale) on
+            // every path, including sparse writes that skip `check_schema`.
+            ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
+                .map_err(|err| {
+                    InvalidRequestSnafu {
+                        region_id,
+                        reason: format!("invalid type for column {}: {err}", column.column_name),
+                    }
+                    .build()
+                })?;
         }
 
         let mut has_null = vec![false; rows.schema.len()];
@@ -719,6 +730,24 @@ pub(crate) fn validate_proto_value(
                 ),
             }
         );
+    }
+
+    // List and struct values carry nested type extensions; decoding them here
+    // lets `KeyValues` decode the stored rows without failing later.
+    if matches!(
+        value.value_data,
+        Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+    ) {
+        pb_value_to_value_ref(value, column_schema.datatype_extension.as_ref()).map_err(|err| {
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "invalid value for column {}: {err}",
+                    column_schema.column_name
+                ),
+            }
+            .build()
+        })?;
     }
 
     Ok(())
@@ -1966,6 +1995,56 @@ mod tests {
 
         let err = WriteRequest::new(RegionId::new(1, 1), OpType::Put, rows, None).unwrap_err();
         check_invalid_request(&err, "duplicate column c0");
+    }
+
+    #[test]
+    fn test_write_request_invalid_nested_decimal_value() {
+        let list_rows = |datatype_extension| Rows {
+            schema: vec![ColumnSchema {
+                column_name: "c0".to_string(),
+                datatype: ColumnDataType::List as i32,
+                semantic_type: SemanticType::Field as i32,
+                datatype_extension,
+                ..Default::default()
+            }],
+            rows: vec![Row {
+                values: vec![Value {
+                    value_data: Some(ValueData::ListValue(api::v1::ListValue {
+                        items: vec![Value {
+                            value_data: Some(ValueData::Decimal128Value(api::v1::Decimal128 {
+                                hi: 0,
+                                lo: 1,
+                            })),
+                        }],
+                    })),
+                }],
+            }],
+        };
+
+        // The column type itself is invalid.
+        let (_, invalid_extension) = ColumnDataTypeWrapper::list_datatype(
+            ColumnDataTypeWrapper::decimal128_datatype(65, 30),
+        )
+        .to_parts();
+        let err = WriteRequest::new(
+            RegionId::new(1, 1),
+            OpType::Put,
+            list_rows(invalid_extension),
+            None,
+        )
+        .unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid type for column c0: Invalid decimal precision 65 or scale 30",
+        );
+
+        // The column type converts, but the list value can't be decoded without its extension.
+        let err =
+            WriteRequest::new(RegionId::new(1, 1), OpType::Put, list_rows(None), None).unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid value for column c0: Missing type extension for list value",
+        );
     }
 
     #[test]

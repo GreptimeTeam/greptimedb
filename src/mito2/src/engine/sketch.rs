@@ -41,7 +41,8 @@ impl SketchReader for MitoEngine {
             })
             .map_err(BoxedError::new)?;
         let range = TimestampRange::try_from(request.time_range)?;
-        let ctx = SketchReadContext::new(&snapshot, range, request.sampling)?;
+        let ctx =
+            SketchReadContext::new(&snapshot, snapshot.sketch_files(range), request.sampling)?;
         handler.query(ctx, &request).await
     }
 }
