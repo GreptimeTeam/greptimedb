@@ -38,7 +38,7 @@ use snafu::ResultExt;
 use store_api::storage::{ScanRequest, TableId};
 use table::TableRef;
 
-use crate::error::{self, InternalSnafu};
+use crate::error::{self, InternalSnafu, InvalidQueryContextExtensionSnafu};
 use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::information_memory_table::get_schema_columns;
 use crate::system_schema::information_schema::{
@@ -141,14 +141,17 @@ impl InformationSchemaSessionVariables {
                 .map(|(name, value)| (name.to_string(), value.to_string())),
         );
 
-        // `query.*` options report the engine's effective value, so an option
-        // the session never set shows its default rather than going missing.
-        //
-        // The bound context is the one the statement was *planned* with, and a
-        // prepared statement reuses that plan for every `EXECUTE`, so its
-        // options are frozen. This table describes the session, not the plan.
+        // `query.*` options report the engine's effective value, refreshed from
+        // the live session so a prepared statement does not report the snapshot
+        // it was planned with.
         if let Some(query_options) = self.query_options.as_ref() {
-            let live_query_ctx = Arc::new(query_ctx.with_session_query_options());
+            let live_query_ctx =
+                Arc::new(query_ctx.with_session_query_options().map_err(|error| {
+                    InvalidQueryContextExtensionSnafu {
+                        reason: error.to_string(),
+                    }
+                    .build()
+                })?);
             for name in session::query_options::reported_query_options() {
                 if let Some(value) = query_options.effective_value(name, live_query_ctx.clone())? {
                     rows.push((name.to_string(), value));

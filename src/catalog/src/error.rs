@@ -189,6 +189,13 @@ pub enum Error {
         source: common_recordbatch::error::Error,
     },
 
+    #[snafu(display("Invalid query context extension: {}", reason))]
+    InvalidQueryContextExtension {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Internal error"))]
     Internal {
         #[snafu(implicit)]
@@ -330,7 +337,9 @@ impl ErrorExt for Error {
             | Error::PartitionManagerNotFound { .. }
             | Error::ProcedureIdNotFound { .. } => StatusCode::Unexpected,
 
-            Error::ViewPlanColumnsChanged { .. } => StatusCode::InvalidArguments,
+            Error::ViewPlanColumnsChanged { .. } | Error::InvalidQueryContextExtension { .. } => {
+                StatusCode::InvalidArguments
+            }
 
             Error::ViewInfoNotFound { .. } => StatusCode::TableNotFound,
 
