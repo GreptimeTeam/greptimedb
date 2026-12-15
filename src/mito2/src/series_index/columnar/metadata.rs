@@ -40,9 +40,18 @@ const COLUMN_MIN_BYTES: usize = PAYLOAD_BYTES + 8;
 const fn block_min_bytes(positional: usize) -> usize {
     28 + positional * COLUMN_MIN_BYTES
 }
+/// Columns every block carries before its tag columns: TSID, row count and the two
+/// time bounds.
+const BLOCK_POSITIONAL_COLUMNS: usize = 4;
+/// Bytes a leaf page adds in front of the block descriptors it carries.
+pub(crate) const LEAF_PREFIX_BYTES: usize = 12;
 pub(crate) const PAGE_TARGET: usize = 65536;
 pub(crate) const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 pub(crate) const PAGE_STORED_LIMIT: usize = PAGE_LIMIT + PAGE_TARGET;
+/// Most tag columns one block descriptor can describe, whatever its rows and bounds are.
+pub(crate) const MAX_BLOCK_TAG_COLUMNS: usize =
+    (PAGE_LIMIT - LEAF_PREFIX_BYTES - block_min_bytes(BLOCK_POSITIONAL_COLUMNS))
+        / (COLUMN_MIN_BYTES + 5);
 pub(crate) const ROOT_CAPACITY: usize = (PAGE_TARGET - 12) / PAGE_REFERENCE_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -205,7 +214,8 @@ impl Block {
     }
     /// Fixed bytes in a block descriptor, excluding the optional string pairs.
     pub(crate) fn encoded_size_without_bounds(&self) -> usize {
-        block_min_bytes(4) + (self.columns.len() - 4) * (COLUMN_MIN_BYTES + 5)
+        block_min_bytes(BLOCK_POSITIONAL_COLUMNS)
+            + (self.columns.len() - BLOCK_POSITIONAL_COLUMNS) * (COLUMN_MIN_BYTES + 5)
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {

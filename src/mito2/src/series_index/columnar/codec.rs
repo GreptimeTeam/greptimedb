@@ -325,10 +325,12 @@ pub(super) struct DictionaryBuilder {
 }
 
 impl DictionaryBuilder {
-    /// The writer visits each tag at most once per row. The block row limit
-    /// bounds both the number of dictionary entries and the code width.
-    pub(super) fn append(&mut self, row: usize, value: &str) {
+    /// The writer visits each tag at most once per row. Returns whether this is the
+    /// first value of the column, so a caller can count the columns a block carries
+    /// without looking the column up a second time.
+    pub(super) fn append(&mut self, row: usize, value: &str) -> bool {
         debug_assert!(row >= self.rows);
+        let first = self.present == 0;
         self.codes.resize(self.codes.len() + row - self.rows, 0);
         let code = if let Some(&code) = self.lookup.get(value) {
             code
@@ -342,6 +344,7 @@ impl DictionaryBuilder {
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
         self.present += 1;
+        first
     }
 
     pub(super) fn null_count(&self, rows: usize) -> usize {

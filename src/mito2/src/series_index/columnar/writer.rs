@@ -40,7 +40,7 @@ use crate::series_index::columnar::{
     ColumnarSeriesFormat, Part, TimeBounds, catalog, invalid, require,
 };
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::visit_series_labels;
+use crate::series_index::identity::{max_key_labels, visit_series_labels};
 use crate::series_index::writer::{tag_columns, validate_metadata};
 use crate::series_index::{
     MAX_TS_COLUMN, MIN_TS_COLUMN, MetricSeriesId, ROW_COUNT_COLUMN, TSID_COLUMN,
@@ -49,6 +49,12 @@ use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta};
 
 /// Bound decoded block size, allowing one oversized series on its own.
 const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+
+/// What one row costs a reader: its four positional columns, one `u32` code per tag
+/// column the block carries, and the label bytes it stages, which the key length bounds.
+fn decoded_row_bytes(active_columns: usize, key_len: usize) -> usize {
+    size_of::<[u64; 4]>() + active_columns * size_of::<u32>() + key_len
+}
 
 #[derive(Default)]
 struct SeriesBlock {
@@ -60,6 +66,10 @@ struct SeriesBlock {
     maxs: Vec<u64>,
     // A wide region can contain many tags that are absent from this table.
     columns: Vec<Option<Box<DictionaryBuilder>>>,
+    /// Tag columns that carry a value in this block. A column absent from every row of
+    /// the block is encoded as nothing, so it costs no code slot and no descriptor entry.
+    active_columns: usize,
+    /// Decoded size the rows staged so far cost a reader.
     decoded_bytes: usize,
 }
 
@@ -195,14 +205,20 @@ impl ColumnarWriter {
 
         let mut view = SparsePrimaryKeyView::new(key, &mut self.offsets).context(DecodeSnafu)?;
         let block = &mut self.block;
-        // Budget the decoded representation including null slots, regardless of
-        // how many values the dictionaries share.
-        let bytes =
-            key.len() + size_of::<[u64; 4]>() + self.tags.len() * size_of::<Option<String>>();
-        let pending = if !block.counts.is_empty()
+        // Size the incoming series before staging it, so a block never holds more than it
+        // may and an oversized series still starts a block of its own. `key.len()` bounds
+        // both the label bytes and the labels the series can carry, so neither bound
+        // depends on the width of the region's tag schema. Activating a column also owes
+        // a code for every row staged before it.
+        let added = max_key_labels(key.len()).min(self.tags.len());
+        let rows = block.counts.len();
+        let bytes = decoded_row_bytes(block.active_columns + added, key.len())
+            + added.saturating_mul(rows).saturating_mul(size_of::<u32>());
+        let pending = if rows > 0
             && (block.table_id != view.table_id()
-                || block.counts.len() >= self.options.block_rows
-                || block.decoded_bytes.saturating_add(bytes) > BLOCK_BYTE_BUDGET)
+                || rows >= self.options.block_rows
+                || block.decoded_bytes.saturating_add(bytes) > BLOCK_BYTE_BUDGET
+                || block.active_columns + added > metadata::MAX_BLOCK_TAG_COLUMNS)
         {
             Some(block.encode(&self.tags, &self.options)?)
         } else {
@@ -214,9 +230,12 @@ impl ColumnarWriter {
             &self.ordinals,
             &mut self.buffer,
             |ordinal, value| {
-                block.columns[ordinal]
-                    .get_or_insert_with(Default::default)
-                    .append(row, value);
+                let column = block.columns[ordinal].get_or_insert_with(Default::default);
+                if column.append(row, value) {
+                    // The column now carries a code in every row staged so far.
+                    block.active_columns += 1;
+                    block.decoded_bytes += row * size_of::<u32>();
+                }
             },
         )?;
         block.table_id = view.table_id();
@@ -224,7 +243,7 @@ impl ColumnarWriter {
         block.counts.push(count);
         block.mins.push(min as u64);
         block.maxs.push(max as u64);
-        block.decoded_bytes += bytes;
+        block.decoded_bytes += decoded_row_bytes(block.active_columns, key.len());
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
         if let Some((block, chunks)) = pending {
@@ -275,7 +294,7 @@ impl ColumnarWriter {
         let mut descriptor = Vec::new();
         block.encode(&mut descriptor);
         require(
-            descriptor.len() + 12 <= metadata::PAGE_LIMIT,
+            metadata::LEAF_PREFIX_BYTES + descriptor.len() <= metadata::PAGE_LIMIT,
             "series descriptor exceeds leaf limit",
         )?;
         let needs_leaf =
@@ -580,7 +599,9 @@ impl SeriesBlock {
             .iter()
             .map(|(min, max)| 2 * size_of::<u64>() + min.len() + max.len())
             .sum();
-        if 12 + block.encoded_size_without_bounds() + bounds_size <= metadata::PAGE_LIMIT {
+        if metadata::LEAF_PREFIX_BYTES + block.encoded_size_without_bounds() + bounds_size
+            <= metadata::PAGE_LIMIT
+        {
             for (column, (min, max)) in block.columns.iter_mut().skip(4).zip(tag_bounds) {
                 column.bounds = Some((min.to_owned(), max.to_owned()));
             }
@@ -590,6 +611,7 @@ impl SeriesBlock {
         self.mins.clear();
         self.maxs.clear();
         self.decoded_bytes = 0;
+        self.active_columns = 0;
         // Avoid retaining the sum of unrelated high-cardinality tables' peaks.
         let mut retained = 0;
         for slot in &mut self.columns {

@@ -191,7 +191,6 @@ impl Hash for ExactSeriesKey {
 
 /// Prints at most [`HEX_LIMIT`] bytes of a key, so logs stay bounded.
 struct Hex<'a>(&'a [u8]);
-
 const HEX_LIMIT: usize = 64;
 
 impl fmt::Debug for Hex<'_> {
@@ -222,6 +221,16 @@ pub(crate) fn visit_series_labels(
         Ok(())
     })
     .context(DecodeSnafu)
+}
+
+/// Fewest bytes one label occupies in an encoded key: its four-byte column id and the
+/// two marker bytes of an empty string.
+const MIN_LABEL_BYTES: usize = 6;
+
+/// Most labels a key of `key_len` bytes can carry. Callers that must size work before
+/// reading a key use this instead of the width of the region's tag schema.
+pub(crate) fn max_key_labels(key_len: usize) -> usize {
+    key_len / MIN_LABEL_BYTES
 }
 
 #[cfg(test)]
@@ -335,6 +344,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(Some(label), tags[0]);
+    }
+
+    #[test]
+    fn max_key_labels_bounds_every_encoded_key() {
+        use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        // A label costs a four-byte column id plus the framing of an empty string at the
+        // very least, so a key of any shape must stay within the bound.
+        for labels in 0..=24u32 {
+            for len in [0, 1, 7, 8, 9, 64] {
+                let value = "x".repeat(len);
+                let mut encoded = Vec::new();
+                codec.encode_internal(1, 7, &mut encoded).unwrap();
+                codec
+                    .encode_raw_tag_value(
+                        (0..labels).map(|id| (id + 10, value.as_bytes())),
+                        &mut encoded,
+                    )
+                    .unwrap();
+                assert!(
+                    max_key_labels(encoded.len()) >= labels as usize,
+                    "{labels} labels of {len} bytes in {} bytes",
+                    encoded.len()
+                );
+            }
+        }
     }
 
     #[test]

@@ -172,7 +172,14 @@ async fn build(
     store: &ObjectStore,
     batches: &[RecordBatch],
 ) -> FileHandle {
-    let meta = metadata();
+    build_with(format, metadata(), store, batches).await
+}
+async fn build_with(
+    format: &ColumnarSeriesFormat,
+    meta: RegionMetadataRef,
+    store: &ObjectStore,
+    batches: &[RecordBatch],
+) -> FileHandle {
     let entry = entry();
     let mut writer = format
         .writer(meta.clone(), store.clone(), &entry)
@@ -183,6 +190,39 @@ async fn build(
     }
     let artifact = writer.finish().await.unwrap();
     finished_file(entry, artifact)
+}
+
+/// A region whose physical tag schema is the union of many tables' tag names, which is
+/// what a metric region looks like: wide on disk, narrow per series.
+fn wide_metadata(tags: u32) -> RegionMetadataRef {
+    // The base fixture holds tag_0, tag_1, field_0 and ts on column ids 0 to 3.
+    let names: Vec<String> = (2..tags).map(|id| format!("tag_{id}")).collect();
+    let extra: Vec<(&str, u32, bool)> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u32 + 4, true))
+        .collect();
+    evolved(&extra)
+}
+
+/// Rows per block for a written artifact, one entry per block.
+async fn block_rows(
+    format: &ColumnarSeriesFormat,
+    store: &ObjectStore,
+    handle: FileHandle,
+) -> Vec<usize> {
+    format
+        .reader(store.clone(), handle)
+        .await
+        .unwrap()
+        .read(request(&[TSID_COLUMN]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .iter()
+        .map(RecordBatch::num_rows)
+        .collect()
 }
 async fn manifest(store: &ObjectStore, handle: &FileHandle) -> Catalog {
     super::reader::ColumnarReader::open(store.clone(), handle.clone(), &region_dir())
@@ -741,6 +781,154 @@ async fn same_exact_series_continues_across_batches_leaves_and_parts() {
     for (index, row) in rows[1..].iter().enumerate() {
         assert_eq!(*row, ((index + 1) as u64, 1, "a".to_owned()));
     }
+}
+
+/// A block holds `block_rows` series even when the region declares hundreds of tag
+/// columns the series do not carry. Charging every row for the whole tag schema split
+/// 20,000 rows into twelve blocks of about 1,700 rows.
+#[tokio::test]
+async fn block_rows_do_not_depend_on_schema_width() {
+    let store = store();
+    let meta = wide_metadata(200);
+    let format = ColumnarSeriesFormat::default();
+    let n = 20_000;
+    let keys: Vec<_> = (0..n)
+        .map(|tsid| new_sparse_primary_key(&["a", "b"], &meta, 1, tsid))
+        .collect();
+    let handle = build_with(&format, meta, &store, &[batch(&keys, false, 0)]).await;
+    assert_eq!(
+        block_rows(&format, &store, handle).await,
+        [8192, 8192, 3616]
+    );
+}
+
+/// A wide table activates thousands of columns in one series; the table that follows it
+/// still fills its blocks. Charging retained column buffers to the next block made every
+/// later block hold a single row.
+#[tokio::test]
+async fn block_rows_survive_a_wide_table() {
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let store = store();
+    let tags = 5_000u32;
+    let meta = wide_metadata(tags);
+    let codec = SparsePrimaryKeyCodec::schemaless();
+    // Table 1 holds one series carrying every tag column the region declares.
+    let mut wide = Vec::new();
+    codec.encode_internal(1, 0, &mut wide).unwrap();
+    codec
+        .encode_raw_tag_value(
+            (0..2u32).chain(4..tags + 2).map(|id| (id, b"v".as_slice())),
+            &mut wide,
+        )
+        .unwrap();
+    let mut keys = vec![wide];
+    for series in 0..200u64 {
+        let mut key = Vec::new();
+        codec.encode_internal(2, series, &mut key).unwrap();
+        codec
+            .encode_raw_tag_value([(0, b"a".as_slice()), (1, b"b")].into_iter(), &mut key)
+            .unwrap();
+        keys.push(key);
+    }
+    let format = ColumnarSeriesFormat {
+        block_rows: 32,
+        ..Default::default()
+    };
+    let handle = build_with(&format, meta, &store, &[batch(&keys, false, 0)]).await;
+    let rows = block_rows(&format, &store, handle).await;
+    assert_eq!(rows[0], 1);
+    assert!(
+        rows[1..rows.len() - 1].iter().all(|&rows| rows == 32),
+        "{rows:?}"
+    );
+}
+
+/// Series that each carry a tag column of their own still bound what a block costs a
+/// reader. Every block materializes one code per row per column it carries, so a block
+/// of `rows` series with `rows` columns must stay inside the budget.
+#[tokio::test]
+async fn rotating_tags_bound_a_block() {
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let store = store();
+    let tags = 4_096u32;
+    let meta = wide_metadata(tags);
+    let codec = SparsePrimaryKeyCodec::schemaless();
+    let mut keys = Vec::new();
+    for series in 0..tags - 2 {
+        let mut key = Vec::new();
+        codec
+            .encode_internal(1, u64::from(series), &mut key)
+            .unwrap();
+        codec
+            .encode_raw_tag_value([(4 + series, b"v".as_slice())].into_iter(), &mut key)
+            .unwrap();
+        keys.push(key);
+    }
+    let format = ColumnarSeriesFormat::default();
+    let handle = build_with(&format, meta, &store, &[batch(&keys, false, 0)]).await;
+    let rows = block_rows(&format, &store, handle).await;
+    assert!(rows[0] > 1_000, "{rows:?}");
+    assert!(
+        rows[0] * rows[0] * std::mem::size_of::<u32>() <= 8 * 1024 * 1024,
+        "{rows:?}"
+    );
+    assert_eq!(rows.iter().sum::<usize>(), keys.len());
+}
+
+/// A series that keeps arriving after its block filled up still aggregates into one
+/// row, and the block that filled up is written before the next series starts one.
+#[tokio::test]
+async fn repeated_key_aggregates_across_a_full_block() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        ..Default::default()
+    };
+    let a = new_sparse_primary_key(&["a", "x"], &meta, 1, 0);
+    let b = new_sparse_primary_key(&["a", "x"], &meta, 1, 1);
+    let c = new_sparse_primary_key(&["a", "x"], &meta, 1, 2);
+    let handle = build_with(
+        &format,
+        meta,
+        &store,
+        &[
+            batch(&[a, b.clone()], false, 0),
+            batch(&[b.clone(), b, c], false, 1),
+        ],
+    )
+    .await;
+    let batches = format
+        .reader(store.clone(), handle)
+        .await
+        .unwrap()
+        .read(request(&[TSID_COLUMN, ROW_COUNT_COLUMN]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let rows: Vec<(u64, u64)> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let counts = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|row| (ids.value(row), counts.value(row)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(rows, [(0, 1), (1, 3), (2, 1)]);
+    assert_eq!(batches.len(), 2, "the filled block is written first");
 }
 
 /// Regressions in sparse-key order are refused instead of opening a second row for
