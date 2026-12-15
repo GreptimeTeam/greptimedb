@@ -28,9 +28,10 @@ use crate::request::{BackgroundNotify, WorkerRequest, WorkerRequestWithTime};
 use crate::worker::RegionWorkerLoop;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Returns whether the region waits for a reload that may start now. A flush of the old
-    /// instance would report to the replacement, so the reload waits until the flush reports
-    /// here, which checks again.
+    /// Returns whether the region waits for a reload that no catchup or flush holds back. A flush
+    /// of the old instance would report to the replacement, so the reload waits until the flush
+    /// reports here, which checks again. The region may still be a leader while it is fenced, so
+    /// callers check that it is a follower.
     pub(crate) fn can_start_reload(&self, region: &MitoRegionRef) -> bool {
         region.manifest_ctx.is_reload_pending()
             && !self.catchup_regions.is_region_exists(region.region_id)

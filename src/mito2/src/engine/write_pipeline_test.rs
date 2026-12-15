@@ -79,27 +79,37 @@ async fn new_engine(
         .await
 }
 
+/// Sends a request on its own task, which returns the affected rows.
+fn send_request(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    request: RegionRequest,
+) -> JoinHandle<Result<AffectedRows, BoxedError>> {
+    let engine = engine.clone();
+    tokio::spawn(async move {
+        let response = engine.handle_request(region_id, request).await?;
+        Ok(response.affected_rows)
+    })
+}
+
 fn put(
     engine: &MitoEngine,
     region_id: RegionId,
     rows: Rows,
     skip_wal: bool,
 ) -> JoinHandle<Result<AffectedRows, BoxedError>> {
-    let engine = engine.clone();
-    tokio::spawn(async move {
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Put(RegionPutRequest {
-                    skip_wal,
-                    rows,
-                    hint: None,
-                    partition_expr_version: None,
-                }),
-            )
-            .await
-            .map(|output| output.affected_rows)
-    })
+    let request = RegionPutRequest {
+        skip_wal,
+        rows,
+        hint: None,
+        partition_expr_version: None,
+    };
+    send_request(engine, region_id, RegionRequest::Put(request))
+}
+
+fn flush(engine: &MitoEngine, region_id: RegionId) -> JoinHandle<Result<AffectedRows, BoxedError>> {
+    let request = RegionRequest::Flush(RegionFlushRequest::default());
+    send_request(engine, region_id, request)
 }
 
 fn put_range(
@@ -349,6 +359,13 @@ async fn test_skip_wal_write_behind_inflight_write() {
         resume.send(()).unwrap();
         writes.push(write);
     }
+    // A write without rows is answered at once and adds nothing in flight.
+    for skip_wal in [true, false] {
+        let ((paused, resume), empty) = submit(Vec::new(), skip_wal);
+        assert_eq!(4, wait_paused(paused).await);
+        resume.send(()).unwrap();
+        assert_eq!(0, wait_written(empty).await);
+    }
 
     log_store.release_creates();
     for write in writes {
@@ -404,11 +421,8 @@ async fn test_inflight_writes_of_all_workers_reject_writes() {
     assert_eq!(1, wait_paused(paused).await);
     resume.send(()).unwrap();
     let (paused, resume) = test_hooks::pause_after_round(&engine.get_region(b).unwrap());
-    let write_b = {
-        let engine = engine.clone();
-        let request = RegionRequest::BulkInserts(build_bulk_insert_request(b, 50));
-        tokio::spawn(async move { engine.handle_request(b, request).await })
-    };
+    let request = RegionRequest::BulkInserts(build_bulk_insert_request(b, 50));
+    let write_b = send_request(&engine, b, request);
     assert_eq!(1, wait_paused(paused).await);
     let error = tokio::time::timeout(WAIT, put_range(&engine, c, &schema, 0, 50))
         .await
@@ -427,13 +441,7 @@ async fn test_inflight_writes_of_all_workers_reject_writes() {
     write_b.await.unwrap().unwrap();
     assert_eq!(50, count_rows(&engine, b).await);
     for region_id in [a, b] {
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Flush(RegionFlushRequest::default()),
-            )
-            .await
-            .unwrap();
+        flush(&engine, region_id).await.unwrap().unwrap();
     }
     assert_eq!(
         50,
@@ -499,21 +507,13 @@ async fn test_rejected_write_leaves_nothing_in_flight() {
     assert_eq!(1, wait_paused(paused).await);
     resume.send(()).unwrap();
     let (paused, resume) = test_hooks::pause_after_round(&region);
-    let rejected = {
-        let engine = engine.clone();
-        let rows = rows_of(&schema, build_rows(1, 2));
-        tokio::spawn(async move {
-            let request = RegionPutRequest {
-                skip_wal: false,
-                rows,
-                hint: None,
-                partition_expr_version: Some(u64::MAX),
-            };
-            engine
-                .handle_request(region_id, RegionRequest::Put(request))
-                .await
-        })
+    let request = RegionPutRequest {
+        skip_wal: false,
+        rows: rows_of(&schema, build_rows(1, 2)),
+        hint: None,
+        partition_expr_version: Some(u64::MAX),
     };
+    let rejected = send_request(&engine, region_id, RegionRequest::Put(request));
     assert_eq!(1, wait_paused(paused).await);
     resume.send(()).unwrap();
     rejected.await.unwrap().unwrap_err();
@@ -557,19 +557,12 @@ async fn test_stalled_write_retry_does_not_block_worker() {
     .unwrap();
     let stalled = put_range(&engine, region_id, &schema, 0, 1);
     wait_until(|| engine.stalling_count(region_id) == 1).await;
-    let flush = {
-        let engine = engine.clone();
-        tokio::spawn(async move {
-            engine
-                .handle_request(filler, RegionRequest::Flush(RegionFlushRequest::default()))
-                .await
-        })
-    };
+    let flushed = flush(&engine, filler);
     listener.wait_flush_started().await;
 
     log_store.hold_creates();
     listener.resume_flush();
-    flush.await.unwrap().unwrap();
+    flushed.await.unwrap().unwrap();
     wait_parked(&log_store, 1).await;
     let later = put_range(&engine, region_id, &schema, 1, 2);
     wait_parked(&log_store, 2).await;
@@ -680,7 +673,6 @@ async fn test_alter_waits_for_inflight_write() {
     let (_, schema) = create_region(&engine, region_id).await;
 
     let (write, alter) = write_then_send(&engine, &log_store, region_id, &schema, 1, || {
-        let engine = engine.clone();
         let request = RegionAlterRequest {
             kind: AlterKind::AddColumns {
                 columns: vec![AddColumn {
@@ -697,11 +689,7 @@ async fn test_alter_waits_for_inflight_write() {
                 }],
             },
         };
-        tokio::spawn(async move {
-            engine
-                .handle_request(region_id, RegionRequest::Alter(request))
-                .await
-        })
+        send_request(&engine, region_id, RegionRequest::Alter(request))
     })
     .await;
     assert!(!alter.is_finished());
@@ -726,15 +714,8 @@ async fn test_close_waits_for_inflight_write() {
     let (table_dir, schema) = create_region(&engine, region_id).await;
 
     let (write, close) = write_then_send(&engine, &log_store, region_id, &schema, 3, || {
-        let engine = engine.clone();
-        tokio::spawn(async move {
-            engine
-                .handle_request(
-                    region_id,
-                    RegionRequest::Close(RegionCloseRequest::default()),
-                )
-                .await
-        })
+        let request = RegionRequest::Close(RegionCloseRequest::default());
+        send_request(&engine, region_id, request)
     })
     .await;
     assert!(!close.is_finished());
@@ -790,17 +771,6 @@ async fn test_writes_of_a_batch_precede_its_ddl() {
     create_region(&engine, other).await;
     let region = engine.get_region(region_id).unwrap();
     let worker = engine.inner.workers.worker(region_id);
-    let flush = |region_id| {
-        let engine = engine.clone();
-        tokio::spawn(async move {
-            engine
-                .handle_request(
-                    region_id,
-                    RegionRequest::Flush(RegionFlushRequest::default()),
-                )
-                .await
-        })
-    };
     let (paused, resume) = test_hooks::pause_after_round(&engine.get_region(other).unwrap());
     log_store.hold_creates();
     let held = put_range(&engine, other, &schema, 0, 1);
@@ -810,7 +780,7 @@ async fn test_writes_of_a_batch_precede_its_ddl() {
     // batch, which submits the write before it waits for both writes.
     let write = put_range(&engine, region_id, &schema, 0, 3);
     wait_until(|| worker.queued_requests() == 1).await;
-    let flushed = flush(region_id);
+    let flushed = flush(&engine, region_id);
     wait_until(|| worker.queued_requests() == 2).await;
     resume.send(()).unwrap();
     wait_parked(&log_store, 2).await;
@@ -882,6 +852,7 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     let (_, schema) = create_region(&engine, region_id).await;
     create_region(&engine, fenced).await;
     let region = engine.get_region(region_id).unwrap();
+    let fenced = engine.get_region(fenced).unwrap();
 
     let (paused, resume) = test_hooks::pause_after_round(&region);
     log_store.hold_creates();
@@ -901,8 +872,10 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
         "the topic's latest entry id {topic_latest_entry_id} passes an unflushed write"
     );
 
-    // The next check runs with an append held, and the worker goes on submitting.
+    // The next check runs with an append held and a region that is still a leader while it is
+    // being fenced, and the worker goes on submitting.
     time_provider.set_elapsed(0);
+    fenced.manifest_ctx.set_reload_pending();
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 3, 4);
@@ -917,9 +890,9 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     assert_eq!(1, held.await.unwrap().unwrap());
     assert_eq!(1, next.await.unwrap().unwrap());
 
-    // The next check reloads a fenced region, so it waits for the append.
+    // The next check reloads the region, which is a follower now, so it waits for the append.
     time_provider.set_elapsed(0);
-    fence(&engine.get_region(fenced).unwrap()).await;
+    fence(&fenced).await;
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 5, 6);

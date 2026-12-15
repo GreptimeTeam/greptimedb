@@ -634,6 +634,13 @@ impl<S> RegionWorkerLoop<S> {
                 continue;
             }
 
+            // The write buffer limits count rows, so a write without rows must not wait in the
+            // queue of writes in flight.
+            if sender_req.request.rows.rows.is_empty() {
+                sender_req.sender.send(Ok(0));
+                continue;
+            }
+
             // Collect requests by region.
             bytes.entry(region_id).or_insert((region, 0)).1 += sender_req.request.estimated_size();
             region_ctx.push_mutation(

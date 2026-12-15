@@ -2724,6 +2724,13 @@ impl ManifestContext {
         self.promotion_fence.lock().unwrap().reload_pending
     }
 
+    /// Marks the reload pending without the role change that follows it in
+    /// [Self::fence_for_reload].
+    #[cfg(test)]
+    pub(crate) fn set_reload_pending(&self) {
+        self.promotion_fence.lock().unwrap().reload_pending = true;
+    }
+
     /// Returns whether a catchup runs on this instance, see [Self::begin_catchup]. An instance a
     /// catchup replaced keeps the flag set, so it is read on the registered instance.
     pub(crate) fn is_catching_up(&self) -> bool {
