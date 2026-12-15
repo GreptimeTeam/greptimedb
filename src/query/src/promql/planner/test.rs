@@ -14645,6 +14645,15 @@ async fn subquery_inner_points_are_anchored_on_absolute_step_multiples() {
 
 /// Plans `query` at one instant on the native route, over the metric-engine table.
 async fn plan_native_at_instant(query: &str, at: u64) -> Result<LogicalPlan> {
+    plan_native_at_instant_with_provider(query, at, build_native_fused_table_provider().await).await
+}
+
+/// Plans `query` at one instant on the native route, over `table_provider`.
+async fn plan_native_at_instant_with_provider(
+    query: &str,
+    at: u64,
+    table_provider: DfTableSourceProvider,
+) -> Result<LogicalPlan> {
     let eval_stmt = EvalStmt {
         expr: parser::parse(query).unwrap(),
         start: UNIX_EPOCH + Duration::from_secs(at),
@@ -14653,7 +14662,7 @@ async fn plan_native_at_instant(query: &str, at: u64) -> Result<LogicalPlan> {
         lookback_delta: Duration::from_secs(300),
     };
     PromPlanner::stmt_to_plan_with_annotations(
-        build_native_fused_table_provider().await,
+        table_provider,
         &eval_stmt,
         &build_query_engine_state(),
         None,
@@ -14730,7 +14739,8 @@ async fn empty_subquery_grid_root_runs_the_body_kernel_at_a_named_point() {
 
 /// A range function over a subquery that names no evaluation point answers nothing through its own
 /// kernel: the window is planned over the body's empty grid at the subquery's own step, which no
-/// window of the fold reads.
+/// window of the fold reads. A binary body cut out as its own segment keeps that empty grid on its
+/// stage, below the statement's one-point stage.
 #[tokio::test]
 async fn empty_subquery_grid_window_plans_the_body_before_the_fold() {
     let query = "sum_over_time(some_metric[1m:5m])";
@@ -14758,6 +14768,46 @@ async fn empty_subquery_grid_window_plans_the_body_before_the_fold() {
         (360_000, 60_000, 1),
         "`{query}` left the statement's grid"
     );
+    for partition_key_indices in [vec![0], vec![1]] {
+        let query = "sum_over_time((some_metric + 1)[1m:5m])";
+        let plan = plan_native_at_instant_with_provider(
+            query,
+            360,
+            native_engine_provider(partition_key_indices.clone()).await,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
+        let outer = find_fused_series(&plan).unwrap_or_else(|| {
+            panic!("partition on {partition_key_indices:?}: `{query}`: {plan:?}")
+        });
+        let cut = outer
+            .inputs()
+            .into_iter()
+            .find_map(find_fused_series)
+            .unwrap_or_else(|| {
+                panic!("partition on {partition_key_indices:?}: `{query}`: {plan:?}")
+            });
+        let spec = outer.binding().grid.spec();
+        assert_eq!(
+            (spec.start_ms, spec.step_ms, spec.len),
+            (360_000, 60_000, 1),
+            "partition on {partition_key_indices:?}: `{query}`"
+        );
+        let cut_spec = cut.binding().grid.spec();
+        assert_eq!(
+            (cut_spec.start_ms, cut_spec.step_ms, cut_spec.len),
+            (600_000, 300_000, 0),
+            "partition on {partition_key_indices:?}: `{query}`"
+        );
+        let NativeExpr::Window { op, .. } = &outer.tree().root().expr else {
+            panic!("partition on {partition_key_indices:?}: `{query}` is not a window: {plan:?}");
+        };
+        assert_eq!(
+            op.input_grid.as_ref().map(|grid| grid.spec()),
+            Some(cut_spec),
+            "partition on {partition_key_indices:?}: `{query}`"
+        );
+    }
     // The same statement over the existing route's table answers no row either.
     assert!(
         run_subquery_offset_probe("sum_over_time(on_grid[1m:5m])", 360, 360, 60)
