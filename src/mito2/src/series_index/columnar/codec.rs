@@ -328,6 +328,26 @@ pub(super) struct DictionaryBuilder {
 }
 
 impl DictionaryBuilder {
+    const CACHE_SLOTS: usize = 64;
+
+    fn cache_slot(&self, encoded: &[u8]) -> usize {
+        if self.cache.len() == Self::CACHE_SLOTS
+            && let (Some(first), Some(last)) = (encoded.first_chunk(), encoded.last_chunk())
+        {
+            let hash = u64::from_le_bytes(*first)
+                .wrapping_add(u64::from_le_bytes(*last))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            (hash >> (64 - Self::CACHE_SLOTS.ilog2())) as usize
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_slots(&self) -> usize {
+        self.cache.len()
+    }
+
     /// Repeated values can reuse their code without unchunking, validating
     /// UTF-8 or hashing again. Only cache values after a successful decode.
     pub(super) fn append_label(
@@ -337,19 +357,7 @@ impl DictionaryBuilder {
         scratch: &mut Vec<u8>,
     ) -> mito_codec::error::Result<()> {
         let encoded = label.encoded();
-        // A single slot suffices for constant columns. Grow once when we see
-        // distinct values. Always compare the full encoding before reusing a code.
-        const SLOTS: usize = 64;
-        let slot = if self.cache.len() == SLOTS
-            && let (Some(first), Some(last)) = (encoded.first_chunk(), encoded.last_chunk())
-        {
-            let hash = u64::from_le_bytes(*first)
-                .wrapping_add(u64::from_le_bytes(*last))
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            (hash >> (64 - SLOTS.ilog2())) as usize
-        } else {
-            0
-        };
+        let mut slot = self.cache_slot(encoded);
         if let Some((bytes, code)) = self.cache.get(slot)
             && encoded == bytes
         {
@@ -359,9 +367,17 @@ impl DictionaryBuilder {
             // Bound the additional memory per column even for very large labels.
             if encoded.len() <= 256 {
                 if self.cache.is_empty() {
-                    self.cache.push(Default::default());
-                } else if self.cache.len() == 1 && self.lookup.len() > 1 {
-                    self.cache.resize_with(SLOTS, Default::default);
+                    self.cache = vec![(encoded.to_vec(), code)];
+                    return Ok(());
+                }
+                // Keep rare tags at one slot. Charge at least one non-null
+                // occurrence per slot before growing a nonconstant column.
+                if self.cache.len() == 1
+                    && self.present >= Self::CACHE_SLOTS
+                    && self.lookup.len() > 1
+                {
+                    self.cache.resize_with(Self::CACHE_SLOTS, Default::default);
+                    slot = self.cache_slot(encoded);
                 }
                 let entry = &mut self.cache[slot];
                 entry.0.clear();

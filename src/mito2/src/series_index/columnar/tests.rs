@@ -1988,7 +1988,12 @@ fn cached_codes_check_the_whole_label_and_expire_at_block_boundaries() {
     let a = "shared-prefix-a-shared-suffix";
     let b = "shared-prefix-b-shared-suffix";
     for labels in [[a, b, a, a, b], [b, a, b, b, a]] {
-        for (row, label) in labels.iter().enumerate() {
+        // Reach promotion on the second cached value in the first block.
+        for row in 0..62 {
+            builder.append(row, labels[0]);
+        }
+        for (i, label) in labels.iter().enumerate() {
+            let row = i + 62;
             let key = new_sparse_primary_key(&[label], &meta, 1, row as u64);
             SparsePrimaryKeyView::new(&key, &mut offsets)
                 .unwrap()
@@ -1996,12 +2001,39 @@ fn cached_codes_check_the_whole_label_and_expire_at_block_boundaries() {
                 .unwrap();
         }
         let mut bytes = Vec::new();
-        builder.encode(labels.len(), &mut bytes).unwrap();
-        let dictionary = codec::decode_dictionary(&bytes, labels.len()).unwrap();
-        assert_eq!(dictionary.codes, [1, 2, 1, 1, 2]);
-        for (label, code) in labels.iter().zip(dictionary.codes) {
+        assert_eq!(builder.cache_slots(), 64);
+        let rows = 62 + labels.len();
+        builder.encode(rows, &mut bytes).unwrap();
+        let dictionary = codec::decode_dictionary(&bytes, rows).unwrap();
+        assert_eq!(dictionary.codes[62..], [1, 2, 1, 1, 2]);
+        for (label, code) in labels.iter().zip(dictionary.codes.into_iter().skip(62)) {
             assert_eq!(dictionary.values[code as usize].as_deref(), Some(*label));
         }
         builder.clear();
+    }
+}
+
+#[test]
+fn sparse_columns_delay_cache_growth_and_hit_the_promoting_value() {
+    use mito_codec::row_converter::SparseOffsetsCache;
+    use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
+
+    let meta = metadata();
+    let mut builder = codec::DictionaryBuilder::default();
+    let mut scratch = Vec::new();
+    let mut offsets = SparseOffsetsCache::new();
+    for row in 0..65 {
+        let label = if matches!(row, 1 | 63 | 64) { "b" } else { "a" };
+        let key = new_sparse_primary_key(&[label], &meta, 1, row as u64);
+        scratch.clear();
+        SparsePrimaryKeyView::new(&key, &mut offsets)
+            .unwrap()
+            .visit_labels(|_, value| builder.append_label(row, value, &mut scratch))
+            .unwrap();
+        assert_eq!(builder.cache_slots(), if row < 63 { 1 } else { 64 });
+        if row == 64 {
+            // A hit on the just-promoted value skips decoding into scratch.
+            assert!(scratch.is_empty());
+        }
     }
 }
