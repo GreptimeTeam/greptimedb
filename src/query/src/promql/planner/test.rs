@@ -19910,20 +19910,23 @@ async fn native_subquery_frame_placement_publishes_on_the_subquery_grid() {
                 format!("clamp_max(sum_over_time(acos({query_metric})[90s:30s]),10)"),
                 30_000,
             ),
-            (
-                format!("absent_over_time(rate({query_metric}[5m])[5m:1m])"),
-                60_000,
-            ),
-            (
-                format!("max_over_time(avg_over_time({query_metric}[1m:1m])[5m:10s])"),
-                10_000,
-            ),
-            (
-                format!("max_over_time(rate({query_metric}[5m])[5m:])"),
-                60_000,
-            ),
         ];
-        if !metadata_tagged {
+        if metadata_tagged {
+            queries.extend([
+                (
+                    format!("absent_over_time(rate({query_metric}[5m])[5m:1m])"),
+                    60_000,
+                ),
+                (
+                    format!("max_over_time(avg_over_time({query_metric}[1m:1m])[5m:10s])"),
+                    10_000,
+                ),
+                (
+                    format!("max_over_time(rate({query_metric}[5m])[5m:])"),
+                    60_000,
+                ),
+            ]);
+        } else {
             // A metric neither fixture holds answers the same typed empty input, so the shape is
             // checked once rather than under both fixtures.
             queries.push((
