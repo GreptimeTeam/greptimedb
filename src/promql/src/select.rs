@@ -509,15 +509,20 @@ pub fn sort_instant(
     }
 }
 
-/// Orders each run of equal values by the full label set. Prometheus leaves a tie to the storage
-/// order; the label order keeps the result from changing with the order its series arrived in.
-/// A zero equals its own negative, so both signs are one run; a NaN never equals another NaN, so a
-/// run holds one series and keeps the place the value sort gave it.
+/// Orders each run of equal values by the full label set: both zero signs form one run, and NaNs
+/// form one too, ordered descending by label in both sort directions. Prometheus leaves a tie to
+/// the storage order; the label order keeps the result from changing with the order its series
+/// arrived in.
 fn order_equal_runs(keyed: &mut [(f64, Series)]) {
-    for run in keyed.chunk_by_mut(|(a, _), (b, _)| a == b) {
-        if run.len() > 1 {
-            run.sort_unstable_by(|(_, a), (_, b)| compare_labels(&a.metric, &b.metric));
-        }
+    for run in keyed.chunk_by_mut(|(a, _), (b, _)| (a.is_nan() && b.is_nan()) || a == b) {
+        let descending = run[0].0.is_nan();
+        run.sort_unstable_by(|(_, a), (_, b)| {
+            if descending {
+                compare_labels(&b.metric, &a.metric)
+            } else {
+                compare_labels(&a.metric, &b.metric)
+            }
+        });
     }
 }
 
@@ -650,15 +655,14 @@ fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
     labels
 }
 
-/// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first. Reads both
-/// label sets in place: a `SeriesLabels` keeps its ordinary labels sorted by name, so the pairs come
-/// out of an iterator chain with `__name__` inserted where it sorts, and no list is built per
-/// comparison.
+/// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first.
 fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
     labels_in_name_order(a).cmp(labels_in_name_order(b))
 }
 
-/// The label pairs of `metric` in name order, its `__name__` where it sorts.
+/// The label pairs of `metric` in name order, its `__name__` where it sorts. `SeriesLabels::tags`
+/// returns ordinary labels sorted by name without `__name__`, so `__name__` is inserted where it
+/// sorts and no list is built per comparison.
 fn labels_in_name_order(metric: &SeriesLabels) -> impl Iterator<Item = (&str, &str)> {
     let tags = metric.tags();
     let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");

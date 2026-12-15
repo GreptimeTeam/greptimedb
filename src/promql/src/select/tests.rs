@@ -793,8 +793,8 @@ fn sorts_instant_results_like_prometheus() {
     let descending = sort_instant(&SortOrder::Desc, &schema, series).unwrap();
     assert_eq!(rendered(&descending), ["host=a", "host=c", "host=b"]);
 
-    // Go compares with `<`, so a zero ties with its negative and the label set decides, and `Less`
-    // holds for every NaN on its left, so NaNs come out reversed.
+    // Go compares with `<`, so a zero ties with its negative and the label set decides, and NaN
+    // ranks last for both directions.
     let (schema, series) = instant(&[("host=b", Some(-0.0)), ("host=a", Some(0.0))]);
     let ascending = sort_instant(&SortOrder::Asc, &schema, series.clone()).unwrap();
     assert_eq!(rendered(&ascending), ["host=a", "host=b"]);
@@ -856,29 +856,43 @@ fn sort_by_label_accepts_inconsistent_natural_order() {
     }
 }
 
-/// Prometheus leaves a value tie to the order the samples came out of storage. Here a run of equal
-/// values follows the label sets, so reversing the input keeps the same output for both sorts.
+/// NaNs form one run after the numbers in both directions and follow descending label order, so
+/// their arrival order does not change the result.
 #[test]
-fn sort_orders_equal_values_by_labels_whatever_the_input_order() {
-    let labels: Vec<String> = (0..16).map(|index| format!("host=h{index:02}")).collect();
-    let reversed: Vec<String> = labels.iter().rev().cloned().collect();
-    let forward_values: Vec<(&str, Option<f64>)> = labels
-        .iter()
-        .map(|label| (label.as_str(), Some(7.0)))
-        .collect();
-    let backward_values: Vec<(&str, Option<f64>)> = reversed
-        .iter()
-        .map(|label| (label.as_str(), Some(7.0)))
-        .collect();
+fn sort_orders_nan_runs_by_descending_labels_whatever_the_input_order() {
+    let values: Vec<(&str, Option<f64>)> = vec![
+        ("host=a", Some(f64::NAN)),
+        ("host=b", Some(2.0)),
+        ("host=c", Some(f64::NAN)),
+        ("host=d", Some(-0.0)),
+        ("host=e", Some(0.0)),
+        ("host=f", Some(f64::NAN)),
+        ("host=g", Some(1.0)),
+    ];
+    let mut reversed = values.clone();
+    reversed.reverse();
 
-    for order in [SortOrder::Asc, SortOrder::Desc] {
-        let (schema, series) = instant(&forward_values);
+    for (order, expected) in [
+        (
+            SortOrder::Asc,
+            vec![
+                "host=d", "host=e", "host=g", "host=b", "host=f", "host=c", "host=a",
+            ],
+        ),
+        (
+            SortOrder::Desc,
+            vec![
+                "host=b", "host=g", "host=d", "host=e", "host=f", "host=c", "host=a",
+            ],
+        ),
+    ] {
+        let (schema, series) = instant(&values);
         let forward = sort_instant(&order, &schema, series).unwrap();
-        let (schema, series) = instant(&backward_values);
+        let (schema, series) = instant(&reversed);
         let backward = sort_instant(&order, &schema, series).unwrap();
 
-        assert_eq!(rendered(&forward), labels, "{order:?}");
-        assert_eq!(rendered(&backward), labels, "{order:?}");
+        assert_eq!(rendered(&forward), expected, "{order:?}");
+        assert_eq!(rendered(&backward), expected, "{order:?}");
     }
 }
 
