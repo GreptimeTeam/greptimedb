@@ -23,6 +23,7 @@ pub(crate) mod writers;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use arrow::array::{Array, ArrayRef, AsArray, ListArray, StructArray, UInt32Array};
 use arrow::buffer::OffsetBuffer;
@@ -46,6 +47,7 @@ use datafusion_common::TableReference as DfTableReference;
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, col, lit};
 use futures::StreamExt;
 use object_store::ObjectStore;
+use object_store::layers::WrittenBytesLayer;
 use session::context::QueryContextRef;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
@@ -62,6 +64,7 @@ use crate::error::{self, InvalidLogicalTableExportSnafu, LogicalTableExportResou
 use crate::statement::StatementExecutor;
 use crate::statement::database_copy::DatabaseExportFile;
 use crate::statement::export_logical_tables::writers::{ExportWriteBudget, Payload, TableWriters};
+use crate::statement::export_timing::{ExportJobStats, ExportJobTimer};
 
 /// Export preprocessing and per-file limits. Query memory and spill remain
 /// governed by the query engine.
@@ -338,6 +341,7 @@ impl StatementExecutor {
             None,
         )
         .await
+        .map(|(summary, _)| summary)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -352,44 +356,62 @@ impl StatementExecutor {
         query_ctx: QueryContextRef,
         budget: Arc<ExportWriteBudget>,
         packed: Option<PackedWriterRef>,
-    ) -> Result<LogicalTableExportSummary> {
+    ) -> Result<(LogicalTableExportSummary, ExportJobStats)> {
+        let timer = ExportJobTimer::start();
         limits.validate()?;
         let (destination, stream) = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return error::LogicalTableExportCancelledSnafu.fail(),
             result = async {
                 unit.validate_table_routes(self.table_metadata_manager.table_route_manager()).await?;
-                let destination = LogicalExportDestination::new(directory, connection, &self.local_file_access, &self.remote_storage_access, packed).await?;
-                let output = self.query_engine.execute(unit.build_plan(time_range)?, query_ctx)
+                let destination = LogicalExportDestination::new(directory, connection, &self.local_file_access, &self.remote_storage_access, packed, timer.written_bytes()).await?;
+                let output = timer.scan(self.query_engine.execute(unit.build_plan(time_range)?, query_ctx))
                     .await.context(error::ExecLogicalPlanSnafu)?;
                 let stream = match output.data {
                     OutputData::Stream(stream) => stream,
                     OutputData::RecordBatches(batches) => batches.as_stream(),
                     _ => return error::UnexpectedSnafu { violated: "expected physical query rows" }.fail(),
                 };
-                Ok((destination, stream))
+                Ok((destination, timer.wrap(stream)))
             } => result?,
         };
-        export_stream_managed(unit, stream, destination, limits, cancellation, budget).await
+        let summary =
+            export_stream_managed(unit, stream, destination, limits, cancellation, budget).await?;
+        let name = format!(
+            "{} ({} logical tables)",
+            unit.physical_table.table_info().name,
+            unit.logical_tables.len()
+        );
+        let stats = timer.finish(name, summary.rows);
+        Ok((summary, stats))
     }
 }
 
 /// Uses a per-unit backend for files or the request-owned packed destination.
+/// `written` receives the bytes this unit's streams hand to the pack.
 pub(crate) enum LogicalExportDestination {
     Object(ObjectStore),
-    Packed(PackedWriterRef),
+    Packed {
+        writer: PackedWriterRef,
+        written: Arc<AtomicU64>,
+    },
 }
 
 impl LogicalExportDestination {
+    /// Counts the unit's written bytes into `written` for either destination.
     async fn new(
         directory: &str,
         connection: &HashMap<String, String>,
         local_file_access: &LocalFileAccess,
         remote_storage_access: &RemoteStorageAccess,
         packed: Option<PackedWriterRef>,
+        written: &Arc<AtomicU64>,
     ) -> Result<Self> {
-        if let Some(packed) = packed {
-            return Ok(Self::Packed(packed));
+        if let Some(writer) = packed {
+            return Ok(Self::Packed {
+                writer,
+                written: written.clone(),
+            });
         }
         let store = build_backend_for_write(
             &format!("{}/", directory.trim_end_matches('/')),
@@ -399,7 +421,9 @@ impl LogicalExportDestination {
         )
         .await
         .context(error::BuildBackendSnafu)?;
-        Ok(Self::Object(store))
+        Ok(Self::Object(
+            store.layer(WrittenBytesLayer::new(written.clone())),
+        ))
     }
 }
 
@@ -587,8 +611,10 @@ impl ActiveWriter {
         id: u32,
         limits: LogicalTableExportLimits,
         shared: PackedWriterRef,
+        written: Arc<AtomicU64>,
     ) -> Result<Self> {
-        let packed = PackedTableWriter::new(shared, table.name.clone(), id, false);
+        let packed = PackedTableWriter::new(shared, table.name.clone(), id, false)
+            .with_written_bytes(written);
         let path = packed.path().to_owned();
         let writer =
             ParquetFileWriter::open_packed(table.schema.clone(), Some(limits.writer), packed)

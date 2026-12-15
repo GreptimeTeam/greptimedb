@@ -1524,6 +1524,12 @@ impl UncommittedSsts {
                     match kind {
                         NarthexFileKind::Samples => location::narthex_samples_dir(&region_dir, id),
                         NarthexFileKind::SeriesIndex => {
+                            // Cancellation can leave the initial Puffin before its metadata is returned.
+                            let index_id =
+                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                            if let Err(error) = self.access_layer.delete_index(index_id).await {
+                                failure = Some(error);
+                            }
                             location::narthex_series_index_dir(&region_dir, id)
                         }
                     }
