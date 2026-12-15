@@ -1487,17 +1487,17 @@ impl HttpServer {
             )
             .route(
                 "/sql",
-                routing::get(handler::sql).post(handler::sql).layer((
-                    // Tells clients behind a load balancer whose logs to read.
-                    SetResponseHeaderLayer::overriding(
-                        header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
-                        hostname,
-                    ),
-                    middleware::from_fn_with_state(
+                routing::get(handler::sql)
+                    .post(handler::sql)
+                    .layer::<_, Infallible>(middleware::from_fn_with_state(
                         BatchingProtocol::HttpSql,
                         set_http_write_batching,
-                    ),
-                )),
+                    ))
+                    // Tells clients behind a load balancer whose logs to read.
+                    .layer(SetResponseHeaderLayer::overriding(
+                        header::GREPTIME_DB_HEADER_HOSTNAME.clone(),
+                        hostname,
+                    )),
             )
             .route(
                 "/sql/parse",

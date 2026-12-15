@@ -40,6 +40,7 @@ pub struct DatabaseClient {
 }
 
 /// A successful SQL response and the server that sent it.
+#[derive(Debug)]
 pub(crate) struct SqlResponse {
     pub(crate) body: GreptimedbV1Response,
     /// Hostname the server reported. Older servers report none.
@@ -546,6 +547,19 @@ pub(crate) mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        test_server_with_headers(status, body, "").await
+    }
+
+    /// Like [`test_server`], with extra response `headers`, each ending in `\r\n`.
+    async fn test_server_with_headers(
+        status: u16,
+        body: &str,
+        headers: &str,
+    ) -> (
+        DatabaseClient,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = DatabaseClient::new(
@@ -559,6 +573,7 @@ pub(crate) mod tests {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = requests.clone();
         let body = body.to_string();
+        let extra_headers = headers.to_string();
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -591,7 +606,7 @@ pub(crate) mod tests {
                 } else {
                     ""
                 };
-                socket.write_all(format!("HTTP/1.1 {status} Response\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {status} Response\r\n{location}{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
         });
         (client, requests, server)
@@ -599,36 +614,22 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sql_response_names_the_host_on_success_and_failure() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for (status, body) in [
-            (200, r#"{"output":[],"execution_time_ms":0}"#),
-            (500, r#"{"code":1003,"error":"failed"}"#),
-            (200, r#"{"output":[{"error":"failed"}]}"#),
+        let headers = format!("{GREPTIME_DB_HEADER_HOSTNAME}: frontend-2\r\n");
+        for (status, body, expect_err) in [
+            (200, r#"{"output":[],"execution_time_ms":0}"#, false),
+            (500, r#"{"code":1003,"error":"failed"}"#, true),
+            (200, r#"{"output":[{"error":"failed"}]}"#, true),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = DatabaseClient::new(
-                listener.local_addr().unwrap().to_string(),
-                "greptime".into(),
-                None,
-                Duration::from_secs(5),
-                None,
-                true,
-            );
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let _ = socket.read(&mut [0; 4096]).await.unwrap();
-                let response = format!(
-                    "HTTP/1.1 {status} Response\r\n{GREPTIME_DB_HEADER_HOSTNAME}: frontend-2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            });
+            let (client, _, server) = test_server_with_headers(status, body, &headers).await;
+            let result = client.sql_response("SELECT 1", "public").await;
+            server.abort();
 
-            match client.sql_response("SELECT 1", "public").await {
-                Ok(response) => assert_eq!(response.host.as_deref(), Some("frontend-2")),
-                Err(error) => assert!(error.to_string().contains(", host frontend-2)"), "{error}"),
+            if expect_err {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(", host frontend-2)"), "{error}");
+            } else {
+                assert_eq!(result.unwrap().host.as_deref(), Some("frontend-2"));
             }
-            server.await.unwrap();
         }
     }
 

@@ -463,8 +463,7 @@ mod tests {
             let error = client
                 .sql_response(&sql, "public")
                 .await
-                .err()
-                .unwrap()
+                .unwrap_err()
                 .to_string();
             assert!(error.contains("SQL"), "{error}");
             assert!(!error.contains(secret), "{error}");
