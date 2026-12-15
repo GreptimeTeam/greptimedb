@@ -32,7 +32,7 @@ mod sync;
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use api::region::RegionResponse;
@@ -40,6 +40,7 @@ use async_trait::async_trait;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
+use common_telemetry::error;
 use mito_codec::tsid::TsidHash;
 use mito2::engine::MitoEngine;
 #[cfg(feature = "enterprise")]
@@ -57,8 +58,8 @@ use store_api::region_engine::{
     SyncRegionFromResponse,
 };
 use store_api::region_request::{
-    AffectedRows, BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest,
-    RegionRequest, RegionTruncateRequest,
+    AffectedRows, BatchRegionDdlRequest, RegionCatchupRequest, RegionCloseRequest,
+    RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
 };
 use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
 
@@ -644,6 +645,7 @@ impl MetricEngine {
             data_region,
             column_metadata_interner: ColumnMetadataInterner::default(),
             state: state.clone(),
+            physical_region_lifecycle_locks: Arc::default(),
             row_modifier: RowModifier::default(),
             flush_task: RepeatedTask::new(
                 flush_interval,
@@ -767,6 +769,45 @@ impl MetricEngine {
     }
 }
 
+/// Weak index of per-physical-region lifecycle locks.
+///
+/// The outer `std::sync::Mutex` is only held for map lookup/cleanup and never across `.await`.
+type PhysicalRegionLifecycleLockMap = Arc<Mutex<HashMap<RegionId, Weak<tokio::sync::Mutex<()>>>>>;
+
+struct PhysicalRegionLifecycleLease {
+    locks: PhysicalRegionLifecycleLockMap,
+    region_id: RegionId,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl Drop for PhysicalRegionLifecycleLease {
+    fn drop(&mut self) {
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        let weak = Arc::downgrade(&lock);
+        drop(lock);
+
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if locks
+            .get(&self.region_id)
+            .is_some_and(|current| current.ptr_eq(&weak) && current.upgrade().is_none())
+        {
+            locks.remove(&self.region_id);
+        }
+    }
+}
+
+pub(crate) struct PhysicalRegionLifecycleGuard {
+    // Field drop order is declaration order: release the mutex guard before dropping the lease
+    // so the last lease observes zero remaining strong references when pruning the weak map.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _lease: PhysicalRegionLifecycleLease,
+}
+
 struct MetricEngineInner {
     mito: MitoEngine,
     #[cfg(feature = "enterprise")]
@@ -775,11 +816,88 @@ struct MetricEngineInner {
     data_region: DataRegion,
     column_metadata_interner: ColumnMetadataInterner,
     state: Arc<RwLock<MetricEngineState>>,
+    physical_region_lifecycle_locks: PhysicalRegionLifecycleLockMap,
     row_modifier: RowModifier,
     flush_task: RepeatedTask<Error>,
 }
 
 impl MetricEngineInner {
+    /// Serializes physical-region lifecycle transitions (`create`, `open`, `close`, `drop`,
+    /// `clean_up`) for the same physical region so a failed create or open cannot close a Mito
+    /// subregion handle shared with a concurrent operation.
+    pub(crate) async fn lock_physical_region_lifecycle(
+        &self,
+        region_id: RegionId,
+    ) -> PhysicalRegionLifecycleGuard {
+        let data_region_id = utils::to_data_region_id(region_id);
+        let lock = {
+            let mut locks = self
+                .physical_region_lifecycle_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(lock) = locks.get(&data_region_id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(data_region_id, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let lease = PhysicalRegionLifecycleLease {
+            locks: self.physical_region_lifecycle_locks.clone(),
+            region_id: data_region_id,
+            lock: Some(lock.clone()),
+        };
+        let guard = lock.lock_owned().await;
+        PhysicalRegionLifecycleGuard {
+            _guard: guard,
+            _lease: lease,
+        }
+    }
+
+    pub(crate) async fn lock_physical_region_lifecycle_if_not_logical(
+        &self,
+        region_id: RegionId,
+    ) -> Option<PhysicalRegionLifecycleGuard> {
+        if self
+            .state
+            .read()
+            .unwrap()
+            .logical_regions()
+            .contains_key(&region_id)
+        {
+            None
+        } else {
+            Some(self.lock_physical_region_lifecycle(region_id).await)
+        }
+    }
+
+    /// Best-effort close of Mito subregions opened during a failed physical create or open.
+    pub(crate) async fn close_mito_subregions(
+        &self,
+        physical_region_id: RegionId,
+        data_region_id: Option<RegionId>,
+        metadata_region_id: Option<RegionId>,
+    ) {
+        for subregion_id in [data_region_id, metadata_region_id].into_iter().flatten() {
+            if let Err(err) = self
+                .mito
+                .handle_request(
+                    subregion_id,
+                    RegionRequest::Close(RegionCloseRequest {
+                        flush_on_close: false,
+                    }),
+                )
+                .await
+            {
+                error!(
+                    err;
+                    "Failed to close mito region {} after physical metric region {} operation failed",
+                    subregion_id, physical_region_id
+                );
+            }
+        }
+    }
     /// Returns the hash that produces the `__tsid` keys of a data region.
     ///
     /// It comes from the SST format the opened region stores, never from the options of the
