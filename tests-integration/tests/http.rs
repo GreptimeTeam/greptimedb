@@ -10509,6 +10509,199 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     guard.remove_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_name_regex_permission_filtering() {
+    common_telemetry::init_default_ut_logging();
+
+    struct DenyNarthexMetric;
+    impl auth::PermissionChecker for DenyNarthexMetric {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn uses_table_targets(&self) -> bool {
+            true
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(
+                req,
+                auth::PermissionReq::Action(action) if action == auth::PROMQL_QUERY
+            ) && match targets {
+                auth::PermissionTableTargets::Unresolved => true,
+                auth::PermissionTableTargets::Resolved(ref targets) => {
+                    targets.iter().any(|target| target.table == "nx_requests")
+                }
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(Arc::new(DenyNarthexMetric));
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_name_regex_permission",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    let series = |metric: &str, labels: &[(&str, &str)], value: f64, timestamp: i64| {
+        let mut labels = labels
+            .iter()
+            .map(|(name, value)| Label {
+                name: (*name).to_string(),
+                value: (*value).to_string(),
+            })
+            .collect::<Vec<_>>();
+        labels.push(Label {
+            name: prom_store::METRIC_NAME_LABEL.to_string(),
+            value: metric.to_string(),
+        });
+        TimeSeries {
+            labels,
+            samples: vec![Sample { value, timestamp }],
+            ..Default::default()
+        }
+    };
+
+    let narthex_write = WriteRequest {
+        timeseries: vec![series(
+            "nx_requests",
+            &[("job", "demo"), ("pod", "pod_a")],
+            1.0,
+            1000,
+        )],
+        ..Default::default()
+    };
+    let res = client
+        .post("/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true")
+        .header("Content-Encoding", "snappy")
+        .body(prom_store::snappy_compress(&narthex_write.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let flat_write = WriteRequest {
+        timeseries: vec![series(
+            "nx_flat",
+            &[("job", "flat"), ("region", "region_a")],
+            2.0,
+            1000,
+        )],
+        ..Default::default()
+    };
+    let res = client
+        .post("/v1/prometheus/write?physical_table=nx_flat_phy")
+        .header("Content-Encoding", "snappy")
+        .body(prom_store::snappy_compress(&flat_write.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let res = client
+        .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.text().await;
+    assert!(body.contains("sst_format = 'narthex'"), "{body}");
+
+    let res = client
+        .get("/v1/sql?sql=SHOW CREATE TABLE nx_flat_phy")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.text().await;
+    assert!(
+        body.contains("physical_metric_table = 'true'") && !body.contains("narthex"),
+        "{body}"
+    );
+
+    validate_data(
+        "name regex permission tables",
+        &client,
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('nx_requests', 'nx_flat')",
+        "[[2]]",
+    )
+    .await;
+
+    let endpoints = [
+        ("labels", "/v1/prometheus/api/v1/labels"),
+        ("series", "/v1/prometheus/api/v1/series"),
+        ("label values", "/v1/prometheus/api/v1/label/job/values"),
+    ];
+    let combined_regex = r#"{__name__=~"^(nx_requests|nx_flat)$"}"#;
+    let denied_regex = r#"{__name__=~"^nx_requests$"}"#;
+
+    for (endpoint, path) in endpoints {
+        let res = client
+            .get(&format!("{path}?match[]={combined_regex}&start=1&end=10"))
+            .send()
+            .await;
+        let status = res.status();
+        let body = res.text().await;
+        assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+        let expected = match endpoint {
+            "labels" => json!({"status": "success", "data": ["__name__", "job", "region"]}),
+            "series" => json!({
+                "status": "success",
+                "data": [{"__name__": "nx_flat", "job": "flat", "region": "region_a"}],
+            }),
+            "label values" => json!({"status": "success", "data": ["flat"]}),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            expected,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{endpoint}: {body}"
+        );
+    }
+
+    for (endpoint, path) in endpoints {
+        let res = client
+            .get(&format!("{path}?match[]={denied_regex}&start=1&end=10"))
+            .send()
+            .await;
+        let status = res.status();
+        let body = res.text().await;
+        assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+        assert_eq!(
+            json!({"status": "success", "data": []}),
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{endpoint}: {body}"
+        );
+    }
+
+    for (endpoint, path) in endpoints {
+        let res = client
+            .get(&format!("{path}?match[]=nx_requests&start=1&end=10"))
+            .send()
+            .await;
+        let status = res.status();
+        let body = res.text().await;
+        assert_eq!(StatusCode::FORBIDDEN, status, "{endpoint}: {body}");
+    }
+
+    instance.guard.remove_all().await;
+}
+
 /// A Prometheus write interceptor that redirects every remote write to the
 /// `tenant_redirect` schema, like a per-tenant redirection: the incoming
 /// context targets `public` while the destination tables live elsewhere.
