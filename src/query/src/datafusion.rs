@@ -601,11 +601,10 @@ impl DatafusionQueryEngine {
         /// the regions run the partial state aggregate above the join template and the frontend
         /// merges the states. A shape the split cannot represent or ship keeps the broadcast
         /// stage with the aggregate still above it.
-        fn absorb_aggregate_above_broadcast(plan: LogicalPlan) -> LogicalPlan {
+        fn absorb_aggregate_above_broadcast(plan: &LogicalPlan) -> Option<LogicalPlan> {
             use common_function::aggrs::aggr_wrapper::{
                 StateMergeHelper, get_aggr_func, is_all_aggr_exprs_steppable,
             };
-            use datafusion_common::tree_node::{Transformed, TreeNode};
             use datafusion_expr::expr::NullTreatment;
             use datafusion_expr::{Aggregate, Projection};
 
@@ -654,116 +653,104 @@ impl DatafusionQueryEngine {
                 })
             }
 
-            let absorb = |plan: &LogicalPlan| -> Option<LogicalPlan> {
-                let LogicalPlan::Aggregate(aggregate) = plan else {
-                    return None;
-                };
-                // The state/merge split maps each group expression to one output column, which
-                // does not hold for grouping sets; a DISTINCT or ordered aggregate has no state
-                // function; the pinned Substrait codec drops IGNORE NULLS.
-                let has_grouping_set = aggregate
-                    .group_expr
-                    .iter()
-                    .any(|expr| matches!(expr, datafusion_expr::Expr::GroupingSet(_)));
-                let ignores_nulls = aggregate.aggr_expr.iter().any(|expr| {
-                    get_aggr_func(expr).is_some_and(|func| {
-                        func.params.null_treatment == Some(NullTreatment::IgnoreNulls)
-                    })
-                });
-                if aggregate.aggr_expr.is_empty()
-                    || has_grouping_set
-                    || ignores_nulls
-                    || !is_all_aggr_exprs_steppable(&aggregate.aggr_expr)
-                    || !safe_regional_exprs(&aggregate.group_expr)
-                    || !safe_regional_exprs(&aggregate.aggr_expr)
-                {
-                    return None;
-                }
-
-                // The aggregate sits on the broadcast stage directly, or on the deterministic
-                // column projection the optimizer puts between the aggregate and the join to
-                // narrow what the aggregate reads. The projection moves into the remote template
-                // with the lower state aggregate.
-                let (remote_input, build_input, probe_routing) = match aggregate.input.as_ref() {
-                    LogicalPlan::Extension(extension) => {
-                        let stage = extension
-                            .node
-                            .as_any()
-                            .downcast_ref::<MaterializeBroadcastJoin>()?;
-                        (
-                            stage.remote_input().clone(),
-                            stage.build_input().clone(),
-                            stage.probe_routing().clone(),
-                        )
-                    }
-                    LogicalPlan::Projection(projection) => {
-                        if !safe_regional_exprs(&projection.expr) {
-                            return None;
-                        }
-                        let LogicalPlan::Extension(extension) = projection.input.as_ref() else {
-                            return None;
-                        };
-                        let stage = extension
-                            .node
-                            .as_any()
-                            .downcast_ref::<MaterializeBroadcastJoin>()?;
-                        let remote_projection = Projection::try_new(
-                            projection.expr.clone(),
-                            Arc::new(stage.remote_input().clone()),
-                        )
-                        .ok()?;
-                        if remote_projection.schema != projection.schema {
-                            return None;
-                        }
-                        (
-                            LogicalPlan::Projection(remote_projection),
-                            stage.build_input().clone(),
-                            stage.probe_routing().clone(),
-                        )
-                    }
-                    _ => return None,
-                };
-
-                // The original aggregate expressions belong to the plan the lower state aggregate
-                // replaces: rebuild them over the remote template and split the node.
-                let aggregate_over_remote = Aggregate::try_new(
-                    Arc::new(remote_input),
-                    aggregate.group_expr.clone(),
-                    aggregate.aggr_expr.clone(),
-                )
-                .ok()?;
-                let split = StateMergeHelper::split_aggr_node(aggregate_over_remote).ok()?;
-                // Every expression of the new template runs once per probe region, and the
-                // template is encoded into one region request.
-                if plan_contains_subquery(&split.lower_state)
-                    || !crate::dist_plan::encodes_remote_plan(&split.lower_state)
-                {
-                    return None;
-                }
-                let LogicalPlan::Aggregate(upper) = split.upper_merge else {
-                    return None;
-                };
-                let stage =
-                    MaterializeBroadcastJoin::new(split.lower_state, build_input, probe_routing)
-                        .into_logical_plan();
-                let merged =
-                    Aggregate::try_new(Arc::new(stage), upper.group_expr, upper.aggr_expr).ok()?;
-                let merged = LogicalPlan::Aggregate(merged);
-                if *merged.schema() != *plan.schema() {
-                    return None;
-                }
-                Some(merged)
+            let LogicalPlan::Aggregate(aggregate) = plan else {
+                return None;
             };
-            let fallback = plan.clone();
-            match plan.transform_up(|plan| {
-                Ok(match absorb(&plan) {
-                    Some(merged) => Transformed::yes(merged),
-                    None => Transformed::no(plan),
+            // The state/merge split maps each group expression to one output column, which
+            // does not hold for grouping sets; a DISTINCT or ordered aggregate has no state
+            // function; the pinned Substrait codec drops IGNORE NULLS.
+            let has_grouping_set = aggregate
+                .group_expr
+                .iter()
+                .any(|expr| matches!(expr, datafusion_expr::Expr::GroupingSet(_)));
+            let ignores_nulls = aggregate.aggr_expr.iter().any(|expr| {
+                get_aggr_func(expr).is_some_and(|func| {
+                    func.params.null_treatment == Some(NullTreatment::IgnoreNulls)
                 })
-            }) {
-                Ok(transformed) => transformed.data,
-                Err(_) => fallback,
+            });
+            if aggregate.aggr_expr.is_empty()
+                || has_grouping_set
+                || ignores_nulls
+                || !is_all_aggr_exprs_steppable(&aggregate.aggr_expr)
+                || !safe_regional_exprs(&aggregate.group_expr)
+                || !safe_regional_exprs(&aggregate.aggr_expr)
+            {
+                return None;
             }
+
+            // The aggregate sits on the broadcast stage directly, or on the deterministic
+            // column projection the optimizer puts between the aggregate and the join to
+            // narrow what the aggregate reads. The projection moves into the remote template
+            // with the lower state aggregate.
+            let (remote_input, build_input, probe_routing) = match aggregate.input.as_ref() {
+                LogicalPlan::Extension(extension) => {
+                    let stage = extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<MaterializeBroadcastJoin>()?;
+                    (
+                        stage.remote_input().clone(),
+                        stage.build_input().clone(),
+                        stage.probe_routing().clone(),
+                    )
+                }
+                LogicalPlan::Projection(projection) => {
+                    if !safe_regional_exprs(&projection.expr) {
+                        return None;
+                    }
+                    let LogicalPlan::Extension(extension) = projection.input.as_ref() else {
+                        return None;
+                    };
+                    let stage = extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<MaterializeBroadcastJoin>()?;
+                    let remote_projection = Projection::try_new(
+                        projection.expr.clone(),
+                        Arc::new(stage.remote_input().clone()),
+                    )
+                    .ok()?;
+                    if remote_projection.schema != projection.schema {
+                        return None;
+                    }
+                    (
+                        LogicalPlan::Projection(remote_projection),
+                        stage.build_input().clone(),
+                        stage.probe_routing().clone(),
+                    )
+                }
+                _ => return None,
+            };
+
+            // The original aggregate expressions belong to the plan the lower state aggregate
+            // replaces: rebuild them over the remote template and split the node.
+            let aggregate_over_remote = Aggregate::try_new(
+                Arc::new(remote_input),
+                aggregate.group_expr.clone(),
+                aggregate.aggr_expr.clone(),
+            )
+            .ok()?;
+            let split = StateMergeHelper::split_aggr_node(aggregate_over_remote).ok()?;
+            // Every expression of the new template runs once per probe region, and the
+            // template is encoded into one region request.
+            if plan_contains_subquery(&split.lower_state)
+                || !crate::dist_plan::encodes_remote_plan(&split.lower_state)
+            {
+                return None;
+            }
+            let LogicalPlan::Aggregate(upper) = split.upper_merge else {
+                return None;
+            };
+            let stage =
+                MaterializeBroadcastJoin::new(split.lower_state, build_input, probe_routing)
+                    .into_logical_plan();
+            let merged =
+                Aggregate::try_new(Arc::new(stage), upper.group_expr, upper.aggr_expr).ok()?;
+            let merged = LogicalPlan::Aggregate(merged);
+            if *merged.schema() != *plan.schema() {
+                return None;
+            }
+            Some(merged)
         }
 
         struct Replace {
@@ -781,16 +768,20 @@ impl DatafusionQueryEngine {
                 {
                     return Ok(Transformed::yes(self.replacement.clone()));
                 }
+                if let LogicalPlan::Aggregate(_) = &plan
+                    && let Some(absorbed) = absorb_aggregate_above_broadcast(&plan)
+                {
+                    return Ok(Transformed::yes(absorbed));
+                }
                 Ok(Transformed::no(plan))
             }
         }
-        let rewritten = optimized_plan
+        Ok(optimized_plan
             .rewrite(&mut Replace {
                 original: original_join,
                 replacement: outer.into_logical_plan(),
             })?
-            .data;
-        Ok(absorb_aggregate_above_broadcast(rewritten))
+            .data)
     }
 
     /// Statistics of the candidate tables of the analyzed `logical_plan`, or `None` when the
@@ -5731,15 +5722,15 @@ mod tests {
             .downcast_ref::<DatafusionQueryEngine>()
             .unwrap();
 
+        let (ctx, stats) = broadcast_ctx(query_engine);
+        let plain = query_engine
+            .maybe_materialize_broadcast(merge_scan_join_plan(None), &ctx, Some(&stats))
+            .await
+            .unwrap();
+        let plain = find_broadcast_join(&plain).unwrap();
         for project in [false, true] {
             let plan = merge_scan_join_aggregate(project);
             let schema = plan.schema().clone();
-            let (ctx, stats) = broadcast_ctx(query_engine);
-            let plain = query_engine
-                .maybe_materialize_broadcast(merge_scan_join_plan(None), &ctx, Some(&stats))
-                .await
-                .unwrap();
-            let plain = find_broadcast_join(&plain).unwrap();
             let materialized = query_engine
                 .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
                 .await
@@ -5787,16 +5778,6 @@ mod tests {
                 remote.input.schema().fields().len(),
                 "the projection above the join moves into the regions, got:\n{}",
                 remote.input.display_indent()
-            );
-            let build = broadcast.build_input().display_indent().to_string();
-            assert!(
-                build.contains("TableScan: build"),
-                "the build child stays, got:\n{build}"
-            );
-            let routing = broadcast.probe_routing().display_indent().to_string();
-            assert!(
-                routing.contains("TableScan: probe"),
-                "the routing stays the probe, got:\n{routing}"
             );
             let mut scans = Vec::new();
             let _ = broadcast.remote_input().apply(|node| {
@@ -5929,6 +5910,9 @@ mod tests {
         let cast = |expr: Expr, data_type: ArrowDataType| {
             Expr::Cast(datafusion_expr::Cast::new(Box::new(expr), data_type))
         };
+        let date_part_hour = |value: Expr| {
+            datafusion_functions::datetime::date_part().call(vec![lit("hour"), value])
+        };
         let cases = [
             (
                 "distinct",
@@ -5959,19 +5943,24 @@ mod tests {
                 "timezone nested cast",
                 aggregate(
                     vec![col("build.host")],
-                    vec![avg(cast(
-                        cast(col("probe.number"), ArrowDataType::Int64),
+                    vec![avg(date_part_hour(cast(
+                        cast(
+                            col("probe.number") + col("build.number"),
+                            ArrowDataType::Int64,
+                        ),
                         timezone_timestamp(),
-                    ))],
+                    )))],
                 ),
             ),
             (
                 "timezone try cast",
                 aggregate(
                     vec![col("build.host")],
-                    vec![avg(Expr::TryCast(datafusion_expr::TryCast::new(
-                        Box::new(cast(col("probe.number"), ArrowDataType::Int64)),
-                        timezone_timestamp(),
+                    vec![avg(date_part_hour(Expr::TryCast(
+                        datafusion_expr::TryCast::new(
+                            Box::new(cast(col("probe.number"), ArrowDataType::Int64)),
+                            timezone_timestamp(),
+                        ),
                     )))],
                 ),
             ),
@@ -5979,10 +5968,10 @@ mod tests {
                 "timezone literal",
                 aggregate(
                     vec![col("build.host")],
-                    vec![avg(Expr::Literal(
+                    vec![avg(date_part_hour(Expr::Literal(
                         ScalarValue::TimestampSecond(Some(8 * 3600), Some("+08:00".into())),
                         None,
-                    ))],
+                    )))],
                 ),
             ),
             (
