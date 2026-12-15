@@ -1414,7 +1414,7 @@ impl RangeEvaluator {
             )
         });
         let spec = self.grid.spec();
-        let ends = i128::from(self.points_read());
+        let ends = self.points_read() as i128;
         let (start, step) = (i128::from(spec.start_ms), i128::from(spec.step_ms));
         let lowest = i128::from(timestamp) - after;
         let highest = i128::from(timestamp) + i128::from(self.window.range_ms) + before;

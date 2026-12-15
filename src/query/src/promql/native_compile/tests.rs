@@ -2968,7 +2968,8 @@ fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
     assert_eq!(
         compiled.inputs[0].origin,
         CompiledInputOrigin::TypedEmpty {
-            layout_binding: Some(0)
+            layout_binding: Some(0),
+            output_kind: Some(FieldKind::Float),
         }
     );
     assert!(
@@ -4956,7 +4957,8 @@ fn zero_grid_selector_body_reads_a_typed_empty_input() {
             matches!(
                 compiled.inputs[0].origin,
                 CompiledInputOrigin::TypedEmpty {
-                    layout_binding: Some(0)
+                    layout_binding: Some(0),
+                    output_kind: Some(FieldKind::Float),
                 }
             ),
             "`{query}` did not bind the body to a typed empty input"

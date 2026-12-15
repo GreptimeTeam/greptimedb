@@ -493,9 +493,18 @@ impl NativeNode {
     /// e.g. a math function over histograms, a set over two kinds, or a vector binary whose fill
     /// pairs disagree.
     pub fn output_field_kind(&self, input: Option<FieldKind>) -> Option<FieldKind> {
-        let kind_of = |node: &NativeNode| node.output_field_kind(input);
+        self.output_field_kind_by_source(&|_| input)
+    }
+
+    /// The kind this node's output field carries, asking `input_kind` for each input node's
+    /// source index.
+    pub fn output_field_kind_by_source(
+        &self,
+        input_kind: &dyn Fn(usize) -> Option<FieldKind>,
+    ) -> Option<FieldKind> {
+        let kind_of = |node: &NativeNode| node.output_field_kind_by_source(input_kind);
         match &self.expr {
-            NativeExpr::Input(_) => input,
+            NativeExpr::Input(bound) => input_kind(bound.source_index),
             NativeExpr::Scalar(_)
             | NativeExpr::EvalTime { .. }
             | NativeExpr::VectorOf { .. }
