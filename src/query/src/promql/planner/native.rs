@@ -711,8 +711,10 @@ impl PromPlanner {
 
     /// One native attempt at `prom_expr` in the requested output format.
     ///
-    /// Offers the whole expression first, then a binary composition of two frames. Restores the
-    /// planner context afterwards, so a refused attempt leaves nothing behind.
+    /// Offers the whole expression first, then a binary composition of two frames. A statement
+    /// that folds a subtree on each side of a binary is offered the composition first, so each
+    /// fold is an execution of its own. Restores the planner context afterwards, so a refused
+    /// attempt leaves nothing behind.
     ///
     /// Boxed because it recurses through [`Self::try_plan_native_composed_binary`], and polled
     /// through [`GrownStack`], which grows the stack for that recursion.
@@ -726,6 +728,27 @@ impl PromPlanner {
         NATIVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         Box::pin(GrownStack::new(async move {
             let saved = self.ctx.clone();
+            // A fold reads every contribution to its groups, so either side of a binary is a
+            // subtree an execution of its own can answer: it proves the routes of its own scan,
+            // pushes its own `Partial` state from the regions and publishes the `Final` frame the
+            // match reads. One machine keeps the whole tree, whose one execution already reads
+            // every partition.
+            if self.native_fused
+                && query_engine_state.with_dist_planner()
+                && subtree_aggregate_operands(prom_expr)
+            {
+                let composed = self
+                    .try_plan_native_composed_binary(prom_expr, query_engine_state, format)
+                    .await;
+                self.ctx = saved.clone();
+                match composed {
+                    Ok(Some(planned)) => return Ok(Some(planned)),
+                    Ok(None) => {}
+                    Err(error) => return Err(error),
+                }
+                // The whole-expression attempt below records the cause it reports.
+                let _ = take_native_decline();
+            }
             let whole = Box::pin(self.try_plan_native_fused_with_context(
                 prom_expr,
                 query_engine_state,
@@ -2297,6 +2320,62 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> 
         .iter()
         .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
     keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
+}
+
+/// Whether `prom_expr` matches two vector operands that each fold a subtree of their own.
+///
+/// Such a statement splits at the binary without touching the aggregates' own cuts, so each
+/// subtree keeps the placement, state export and segmentation it plans with on its own.
+fn subtree_aggregate_operands(prom_expr: &PromExpr) -> bool {
+    let mut inner = prom_expr;
+    while let PromExpr::Paren(paren) = inner {
+        inner = &paren.expr;
+    }
+    let PromExpr::Binary(binary) = inner else {
+        return false;
+    };
+    // A set operation keeps one side's samples rather than answering a value from both.
+    if binary.op.is_set_operator() {
+        return false;
+    }
+    [&binary.lhs, &binary.rhs]
+        .into_iter()
+        .all(|operand| operand.value_type() != ValueType::Scalar && folds_a_subtree(operand))
+}
+
+/// Whether `expr` holds an aggregate reading a vector, and none grouping by the metric name.
+///
+/// `by (__name__)` groups by the name each metric-bound input declares, which a multi-input tree
+/// declares and a one-input frame does not, so such a statement keeps the whole tree.
+fn folds_a_subtree(expr: &PromExpr) -> bool {
+    #[derive(Default)]
+    struct Folds {
+        aggregate: bool,
+        by_name: bool,
+    }
+
+    impl promql_parser::util::ExprVisitor for Folds {
+        type Error = std::convert::Infallible;
+
+        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            if let PromExpr::Aggregate(aggregate) = expr {
+                self.aggregate = true;
+                self.by_name |= matches!(
+                    &aggregate.modifier,
+                    Some(promql_parser::parser::LabelModifier::Include(labels))
+                        if labels
+                            .labels
+                            .iter()
+                            .any(|label| label.as_str() == METRIC_NAME)
+                );
+            }
+            Ok(true)
+        }
+    }
+
+    let mut folds = Folds::default();
+    let _ = promql_parser::util::walk_expr(&mut folds, expr);
+    folds.aggregate && !folds.by_name
 }
 
 /// Whether `expr` asks for `absent_over_time`, whose window is read through a fold that keeps the

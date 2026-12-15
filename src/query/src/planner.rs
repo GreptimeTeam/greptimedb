@@ -2135,6 +2135,288 @@ mod tests {
         );
     }
 
+    /// The `FusedSeries` node `plan` is, when it is one.
+    fn fused_node(plan: &LogicalPlan) -> Option<&promql::extension_plan::FusedSeries> {
+        match plan {
+            LogicalPlan::Extension(extension) => extension
+                .node
+                .as_any()
+                .downcast_ref::<promql::extension_plan::FusedSeries>(
+            ),
+            _ => None,
+        }
+    }
+
+    /// Whether the root of `fused`'s tree is the aggregate of `stage`.
+    fn fused_stage(
+        fused: &promql::extension_plan::FusedSeries,
+        stage: promql::native::plan::AggregateStage,
+    ) -> bool {
+        matches!(
+            &fused.tree().root().expr,
+            promql::native::plan::NativeExpr::Aggregate { op, .. } if op.stage == stage
+        )
+    }
+
+    /// The `Final` node one side of a composed statement reads, and the state producer below it.
+    fn side_state_split<'a>(
+        child: &'a LogicalPlan,
+        query: &str,
+        side: &str,
+        display: &str,
+    ) -> (
+        &'a promql::extension_plan::FusedSeries,
+        &'a promql::extension_plan::FusedSeries,
+    ) {
+        let final_node = fused_node(child)
+            .unwrap_or_else(|| panic!("{query}: {side} reads no frame: {display}"));
+        let [partial_plan] = final_node.children() else {
+            panic!("{query}: {side} `Final` reads one state producer: {display}");
+        };
+        let partial = fused_node(partial_plan)
+            .unwrap_or_else(|| panic!("{query}: {side} reads no state producer: {display}"));
+        (final_node, partial)
+    }
+
+    /// Each fold either side of a binary is a subtree of its own: both prove the routes of their
+    /// own scan, push their own `Partial` state from the regions, and publish the `Final` frame
+    /// the frontend matches by label.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_push_each_side() {
+        use promql::native::plan::{AggregateStage, NativeExpr};
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query =
+            "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(other_metric[5m]))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        let root = fused_series_nodes(&plan)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{query}: {display}"));
+        let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
+            panic!("{query}: the root matches the two frames: {display}");
+        };
+        assert!(
+            matches!(left.expr, NativeExpr::Input(_)) && matches!(right.expr, NativeExpr::Input(_)),
+            "{query}: {display}"
+        );
+        let [left_plan, right_plan] = root.children() else {
+            panic!("{query}: the root reads the two frames: {display}");
+        };
+        for (side, child, metric) in [
+            ("left", left_plan, "some_metric"),
+            ("right", right_plan, "other_metric"),
+        ] {
+            let (final_node, partial) = side_state_split(child, query, side, &display);
+            assert!(
+                final_node.reads_aggregate_state()
+                    && fused_stage(final_node, AggregateStage::Final),
+                "{query}: {side} answers the `Final` stage: {display}"
+            );
+            assert!(
+                fused_stage(partial, AggregateStage::Partial),
+                "{query}: {side} answers the `Partial` stage: {display}"
+            );
+            assert_eq!(
+                Some(metric),
+                partial.binding().metric_name.as_deref(),
+                "{query}: {side} folds its own metric: {display}"
+            );
+            let [scan] = partial.children() else {
+                panic!("{query}: {side} `Partial` reads one input: {display}");
+            };
+            // The routes keep each series in one region, so the region folds the prefix itself.
+            assert!(
+                matches!(scan, LogicalPlan::TableScan(_)),
+                "{query}: {side} `Partial` reads the bare scan: {display}"
+            );
+        }
+        let expression = promql_parser::parser::parse(query).unwrap().to_string();
+        assert_eq!(
+            vec!["timestamp", expression.as_str(), "tag_0", "__name__"],
+            plan.schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            "{query}: {display}"
+        );
+    }
+
+    /// A side whose routes may split a series keeps its raw source merging the fragments above
+    /// the regions, while the other side folds on the regions: each subtree decides its own
+    /// placement, and neither answer changes.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_fall_back_per_side() {
+        use promql::native::plan::AggregateStage;
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        for (query, pushed_side_reads_a_scan) in [
+            // `ts_routed_metric` is partitioned by `tag_0` in its metadata, but its routes split
+            // each series by time: the right side's fragments merge above the regions.
+            (
+                "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(ts_routed_metric[5m]))",
+                [true, false],
+            ),
+            // `split_metric` is partitioned on a field, so a series spans regions on the left.
+            (
+                "sum by (tag_0) (rate(split_metric[5m])) / sum by (tag_0) (rate(some_metric[5m]))",
+                [false, true],
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            let root = fused_series_nodes(&plan)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let [left_plan, right_plan] = root.children() else {
+                panic!("{query}: the root reads the two frames: {display}");
+            };
+            for (side, child, reads_a_scan) in [
+                ("left", left_plan, pushed_side_reads_a_scan[0]),
+                ("right", right_plan, pushed_side_reads_a_scan[1]),
+            ] {
+                let (final_node, partial) = side_state_split(child, query, side, &display);
+                assert!(
+                    fused_stage(final_node, AggregateStage::Final),
+                    "{query}: {side} answers the `Final` stage: {display}"
+                );
+                assert!(
+                    fused_stage(partial, AggregateStage::Partial),
+                    "{query}: {side} answers the `Partial` stage: {display}"
+                );
+                let [input] = partial.children() else {
+                    panic!("{query}: {side} `Partial` reads one input: {display}");
+                };
+                assert_eq!(
+                    reads_a_scan,
+                    matches!(input, LogicalPlan::TableScan(_)),
+                    "{query}: {side} keeps the fragment-merge of its own routes: {display}"
+                );
+            }
+        }
+    }
+
+    /// A side whose fold may not run on the regions keeps its own shape above them, while the
+    /// other side still folds on the regions.
+    ///
+    /// A histogram's skipped-sample infos go to the collector of the process that folds it, so its
+    /// `Partial` reads the merged raw source; a selector matching no table is a canonical
+    /// label-set merge, which no split crosses, so that side keeps the segment it plans itself.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_keep_unpushed_sides_above_regions() {
+        use promql::native::plan::AggregateStage;
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query = "sum by (tag_0) (hist_metric) / sum by (tag_0) (rate(some_metric[5m]))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("RawSeriesSource"), "{query}: {display}");
+        let root = fused_series_nodes(&plan)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{query}: {display}"));
+        let [left_plan, right_plan] = root.children() else {
+            panic!("{query}: the root reads the two frames: {display}");
+        };
+        for (side, child, folds_on_regions) in
+            [("left", left_plan, false), ("right", right_plan, true)]
+        {
+            let (final_node, partial) = side_state_split(child, query, side, &display);
+            assert!(
+                fused_stage(final_node, AggregateStage::Final),
+                "{query}: {side} answers the `Final` stage: {display}"
+            );
+            assert!(
+                fused_stage(partial, AggregateStage::Partial),
+                "{query}: {side} answers the `Partial` stage: {display}"
+            );
+            let [input] = partial.children() else {
+                panic!("{query}: {side} `Partial` reads one input: {display}");
+            };
+            assert_eq!(
+                folds_on_regions,
+                matches!(input, LogicalPlan::TableScan(_)),
+                "{query}: {side}: {display}"
+            );
+        }
+
+        let query = "sum by (tag_0) (rate(missing_metric[5m])) / \
+                     sum by (tag_0) (rate(some_metric[5m]))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("EmptyRelation"), "{query}: {display}");
+        let root = fused_series_nodes(&plan)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{query}: {display}"));
+        let [left_plan, right_plan] = root.children() else {
+            panic!("{query}: the root reads the two frames: {display}");
+        };
+        let left = fused_node(left_plan).unwrap_or_else(|| panic!("{query}: {display}"));
+        assert!(
+            !left.reads_aggregate_state() && fused_stage(left, AggregateStage::Complete),
+            "{query}: the empty side folds in the one execution it plans itself: {display}"
+        );
+        let [segment_plan] = left.children() else {
+            panic!("{query}: the empty side folds one segment: {display}");
+        };
+        let segment = fused_node(segment_plan).unwrap_or_else(|| panic!("{query}: {display}"));
+        assert!(
+            segment.is_canonical_producer()
+                && segment
+                    .tree()
+                    .to_string()
+                    .contains("Merge: canonical label-set merge"),
+            "{query}: the empty side keeps its canonical merge above the regions: {display}"
+        );
+        let (final_node, partial) = side_state_split(right_plan, query, "right", &display);
+        assert!(
+            fused_stage(final_node, AggregateStage::Final)
+                && fused_stage(partial, AggregateStage::Partial),
+            "{query}: the proven side still folds on the regions: {display}"
+        );
+        let [scan] = partial.children() else {
+            panic!("{query}: right `Partial` reads one input: {display}");
+        };
+        assert!(
+            matches!(scan, LogicalPlan::TableScan(_)),
+            "{query}: right `Partial` reads the bare scan: {display}"
+        );
+    }
+
     /// A query context that asks for the native route and states what a nameless selector may
     /// discover; the default context declines discovery altogether.
     fn native_query_ctx(scope: MetricDiscoveryScope) -> QueryContextRef {
