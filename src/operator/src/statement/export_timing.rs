@@ -156,7 +156,7 @@ pub(crate) fn idle_parallelism_warning(
 ) -> Option<String> {
     (options.contains_key("parallelism") && parallelism > jobs).then(|| {
         format!(
-            "Export to {location}: parallelism={parallelism} exceeds jobs={jobs}, so {} job slots stay idle",
+            "Export to {location}: parallelism={parallelism} exceeds jobs={jobs}, idle_job_slots={}",
             parallelism - jobs
         )
     })
@@ -381,7 +381,7 @@ mod tests {
         let requested = HashMap::from([("parallelism".to_string(), "8".to_string())]);
         assert_eq!(
             idle_parallelism_warning("dir/", &requested, 8, 1).as_deref(),
-            Some("Export to dir/: parallelism=8 exceeds jobs=1, so 7 job slots stay idle")
+            Some("Export to dir/: parallelism=8 exceeds jobs=1, idle_job_slots=7")
         );
         assert_eq!(idle_parallelism_warning("dir/", &requested, 8, 8), None);
         // The CPU-count default is not a request.

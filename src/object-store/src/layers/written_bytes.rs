@@ -20,7 +20,7 @@ use opendal::raw::{
     OpWrite, RpCreateDir, RpPresign, RpRename, RpRestore, RpStat, Service, ServiceInfo, Servicer,
     oio,
 };
-use opendal::{Buffer, Capability, Metadata, OperationContext, Result};
+use opendal::{Buffer, BytesRange, Capability, Hints, Metadata, OperationContext, Result};
 
 /// Adds the bytes each writer accepts to a shared counter, without extra requests.
 #[derive(Debug, Clone)]
@@ -64,6 +64,10 @@ impl Service for WrittenBytesService {
 
     fn capability(&self) -> Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(
@@ -150,6 +154,13 @@ impl oio::Write for WrittenBytesWriter {
     async fn write(&mut self, bs: Buffer) -> Result<()> {
         let len = bs.len() as u64;
         self.inner.write(bs).await?;
+        self.written.fetch_add(len, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
+        let len = range.size().unwrap_or_default();
+        self.inner.copy_from(path, args, range).await?;
         self.written.fetch_add(len, Ordering::Relaxed);
         Ok(())
     }
