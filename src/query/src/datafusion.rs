@@ -6663,6 +6663,7 @@ mod tests {
         let baseline = find_broadcast_join(&baseline)
             .expect("the join of the fixture is broadcast")
             .clone();
+        let baseline_remote = baseline.remote_input().display_indent().to_string();
 
         let aggregate = LogicalPlanBuilder::from(join.clone())
             .aggregate(
@@ -6738,11 +6739,33 @@ mod tests {
                     materialized.display_indent()
                 )
             });
+            // Each rewrite allocates its own schema-only data slot, and a slot is identified by
+            // its allocation (`MaterializedInput::eq` uses `Arc::ptr_eq`), so stages from separate
+            // calls are never equal as a whole even when they rewrite the same join. Compare the
+            // parts the unsafe sort must leave untouched instead.
             assert_eq!(
-                &baseline,
-                broadcast,
-                "{name}: the unsafe local TopK must keep the original broadcast stage, got:\n{}",
+                baseline.build_input(),
+                broadcast.build_input(),
+                "{name}: the unsafe local TopK must keep the build input, got:\n{}",
+                broadcast.build_input().display_indent()
+            );
+            assert_eq!(
+                baseline.probe_routing(),
+                broadcast.probe_routing(),
+                "{name}: the unsafe local TopK must keep the probe routing, got:\n{}",
+                broadcast.probe_routing().display_indent()
+            );
+            assert_eq!(
+                baseline.schema(),
+                broadcast.schema(),
+                "{name}: the unsafe local TopK must keep the output schema, got:\n{}",
                 materialized.display_indent()
+            );
+            assert_eq!(
+                baseline_remote,
+                broadcast.remote_input().display_indent().to_string(),
+                "{name}: the unsafe local TopK must keep the remote template, got:\n{}",
+                broadcast.remote_input().display_indent()
             );
             assert!(
                 !matches!(broadcast.remote_input(), LogicalPlan::Sort(_)),
