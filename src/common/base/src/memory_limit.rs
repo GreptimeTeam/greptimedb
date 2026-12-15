@@ -85,6 +85,14 @@ impl FromStr for MemoryLimit {
         } else {
             let size = ReadableSize::from_str(s)?;
             if size.as_bytes() == 0 {
+                // Only explicit zero disables the limit. Check the significand because
+                // a nonzero value can underflow even before truncation to whole bytes.
+                if s.bytes()
+                    .take_while(|&b| !matches!(b, b'e' | b'E'))
+                    .any(|b| matches!(b, b'1'..=b'9'))
+                {
+                    return Err("a nonzero memory limit must be at least one byte".to_string());
+                }
                 Ok(MemoryLimit::Unlimited)
             } else {
                 Ok(MemoryLimit::Size(size))
@@ -136,6 +144,10 @@ mod tests {
             "512MB".parse::<MemoryLimit>().unwrap(),
             MemoryLimit::Size(ReadableSize(512 * 1024 * 1024))
         );
+        assert_eq!(
+            "0.5KiB".parse::<MemoryLimit>().unwrap(),
+            MemoryLimit::Size(ReadableSize(512))
+        );
         assert_eq!("0".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
     }
 
@@ -156,6 +168,9 @@ mod tests {
     fn test_parse_invalid() {
         assert!("150%".parse::<MemoryLimit>().is_err());
         assert!("-10%".parse::<MemoryLimit>().is_err());
+        assert!("-1GiB".parse::<MemoryLimit>().is_err());
+        assert!("0.5B".parse::<MemoryLimit>().is_err());
+        assert!("1e-999B".parse::<MemoryLimit>().is_err());
         assert!("invalid".parse::<MemoryLimit>().is_err());
     }
 
@@ -254,6 +269,10 @@ mod tests {
         assert_eq!("0".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
         assert_eq!("0%".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
         assert_eq!("0B".parse::<MemoryLimit>().unwrap(), MemoryLimit::Unlimited);
+        assert_eq!(
+            "0e2B".parse::<MemoryLimit>().unwrap(),
+            MemoryLimit::Unlimited
+        );
         assert_eq!(
             "0KB".parse::<MemoryLimit>().unwrap(),
             MemoryLimit::Unlimited
