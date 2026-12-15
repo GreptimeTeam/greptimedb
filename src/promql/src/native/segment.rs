@@ -143,7 +143,6 @@ fn evaluated_input_window(node: &NativeNode) -> bool {
 /// sides of each pairing together, so the node above the match runs in the match's own segment
 /// instead of a stage of its own.
 fn segmentable(node: &NativeNode) -> bool {
-    // A subquery window answers per series on its own grid, whatever its locality reports.
     if evaluated_input_window(node) {
         return true;
     }

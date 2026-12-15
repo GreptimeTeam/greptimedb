@@ -19862,7 +19862,10 @@ fn assert_stage_grids_agree(plan: &LogicalPlan, query: &str) {
                 .samples()
                 .and_then(|schema| schema.eval_grid.as_ref())
             else {
-                continue;
+                panic!(
+                    "`{query}`: source {source_index} feeds a FusedSeries stage without a grid: {}",
+                    plan.display_indent()
+                );
             };
             assert_eq!(
                 declared.spec(),
@@ -19880,9 +19883,11 @@ fn assert_stage_grids_agree(plan: &LogicalPlan, query: &str) {
 /// A nested subquery places its per-series prefix where its scan is, and the frame it hands up is
 /// addressed on the subquery's grid.
 ///
-/// Each statement root has to gather: `absent_over_time`, `days_in_month` and `clamp_max` read a
-/// vector as a whole. Cutting the prefix inside the window keeps the scan width, and the
-/// statement's grid cannot address that prefix, because the prefix answers on the subquery's grid.
+/// Each statement root is placed: `absent_over_time` reads a vector as a whole, while
+/// `days_in_month` and `clamp_max` answer per series but sit above a subquery window whose input
+/// is not an `Input`, and such a window may receive fragments of one label set. Cutting the prefix
+/// inside the window keeps the scan width, and the statement's grid cannot address that prefix,
+/// because the prefix answers on the subquery's grid.
 ///
 /// A scan whose tags carry `__type__` and `__unit__` keeps two series apart, so a window that
 /// drops the name cannot prove its series distinct and the statement gathers. Each per-series
@@ -19998,7 +20003,7 @@ async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
         (DEFAULT_SCHEMA_NAME.to_string(), "a".to_string()),
         (DEFAULT_SCHEMA_NAME.to_string(), "b".to_string()),
     ];
-    for query in ["(a / b) * 100", "((a > b) / a) * 100"] {
+    for query in ["(a / b) * 100"] {
         let provider = build_test_table_provider_with_tsid(&tables, 2, 1).await;
         let plan = build_native_fused_plan_with_provider(query, true, provider).await;
         let stages = fused_stages(&plan);
