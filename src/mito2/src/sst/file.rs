@@ -612,7 +612,7 @@ impl FileMeta {
     }
 
     /// Resolves a Narthex artifact directory against the physical owner's region.
-    pub fn narthex_dir(&self, region_dir: &str) -> Option<String> {
+    pub(crate) fn narthex_dir(&self, region_dir: &str) -> Option<String> {
         match self.format {
             FileFormat::Parquet => None,
             FileFormat::NarthexSamples(_) => {
