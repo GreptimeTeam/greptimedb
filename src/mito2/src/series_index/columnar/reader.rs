@@ -392,7 +392,9 @@ impl ColumnarReader {
     /// A merge consumes every chunk of every part, and a part's chunks are physically
     /// contiguous in `PartArea::bounds`, so this reads whole windows of that area instead
     /// of one range per chunk: per-chunk reads cost one round trip each, a window costs one
-    /// per window.
+    /// per window. Fetches are left to the object reader, which may merge a small part's
+    /// framing ranges with its payload, so this bounds the window reads, not every read of
+    /// the part.
     pub(crate) fn read_full_keys(
         &self,
         file_range: FileTimeRange,
@@ -767,10 +769,10 @@ impl PayloadWindow {
 
     /// Returns one chunk's stored bytes, reading the window that covers it on a miss.
     ///
-    /// No payload byte is transferred twice, but a chunk can take two fetches to assemble:
-    /// the bytes the resident window already holds are reused and only the missing tail is
-    /// read. Reusing a prefix costs one copy of the chunk, and the prefix, the tail and the
-    /// copy are resident together while it runs.
+    /// Windows never fetch the same payload byte twice, but a chunk can take two fetches to
+    /// assemble: the bytes the resident window already holds are reused and only the missing
+    /// tail is read. Reusing a prefix costs one copy of the chunk, and the prefix, the tail
+    /// and the copy are resident together while it runs.
     async fn chunk(
         &mut self,
         column: &Column,
