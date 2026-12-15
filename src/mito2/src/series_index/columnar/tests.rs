@@ -34,6 +34,7 @@ use store_api::storage::FileId;
 
 use super::codec::{self, Compression};
 use super::metadata::{self, PayloadReference, Trailer};
+use super::writer::ColumnarWriterOutput;
 use super::{Catalog, ColumnarSeriesFormat};
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter};
@@ -100,7 +101,7 @@ impl ColumnarSeriesFormat {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         file: &FileMeta,
-    ) -> crate::error::Result<Box<dyn FormatWriter<Output = (u64, NarthexSeriesIndexMeta)>>> {
+    ) -> crate::error::Result<Box<dyn FormatWriter<Output = ColumnarWriterOutput>>> {
         Ok(self.narthex_writer(metadata, store, file.file_id, &region_dir())?)
     }
 
@@ -122,12 +123,9 @@ fn index_meta(file: &mut FileMeta) -> &mut NarthexSeriesIndexMeta {
     index
 }
 
-fn finished_file(
-    mut file: FileMeta,
-    (file_size, index): (u64, NarthexSeriesIndexMeta),
-) -> FileHandle {
-    file.file_size = file_size;
-    file.format = FileFormat::NarthexSeriesIndex(Box::new(index));
+fn finished_file(mut file: FileMeta, output: ColumnarWriterOutput) -> FileHandle {
+    file.file_size = output.file_size;
+    file.format = FileFormat::NarthexSeriesIndex(Box::new(output.meta));
     FileHandle::new(file, new_noop_file_purger())
 }
 fn batch(keys: &[Vec<u8>], dictionary: bool, timestamp: i64) -> RecordBatch {
@@ -453,7 +451,7 @@ async fn read_rows(
 /// Publishes a writer that was created from the returned `entry`.
 async fn handle_of(
     entry: FileMeta,
-    writer: Box<dyn FormatWriter<Output = (u64, NarthexSeriesIndexMeta)>>,
+    writer: Box<dyn FormatWriter<Output = ColumnarWriterOutput>>,
 ) -> FileHandle {
     let artifact = writer.finish().await.unwrap();
     finished_file(entry, artifact)
@@ -592,6 +590,7 @@ async fn same_exact_series_continues_across_batches_leaves_and_parts() {
             .unwrap();
     }
     let artifact = writer.finish().await.unwrap();
+    assert_eq!(artifact.num_series, 1 + rest.len() as u64);
     let handle = finished_file(entry, artifact);
     assert!(manifest(&store, &handle).await.files.len() > 1);
     let batches = format

@@ -416,7 +416,6 @@ pub(crate) async fn write_samples(
     let index = match index {
         Some(index) => {
             let mut file = index.finish(time_range).await?;
-            file.num_rows = rows as u64;
             series_indexes.finish().await.apply_to(&mut file)?;
             Some(file)
         }
@@ -498,9 +497,12 @@ impl SeriesSstWriter {
 
     async fn finish(mut self, time_range: FileTimeRange) -> Result<FileMeta> {
         self.file.time_range = time_range;
-        let (file_size, meta) = self.writer.finish().await?;
-        self.file.file_size = file_size;
-        self.file.format = FileFormat::NarthexSeriesIndex(Box::new(meta));
+        let output = self.writer.finish().await?;
+        self.file.file_size = output.file_size;
+        // Each index row represents one distinct series, regardless of its sample count.
+        self.file.num_rows = output.num_series;
+        self.file.num_series = output.num_series;
+        self.file.format = FileFormat::NarthexSeriesIndex(Box::new(output.meta));
         Ok(self.file)
     }
 }

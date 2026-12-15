@@ -332,7 +332,6 @@ impl SeriesIndexTask {
                 .with_label_values(&["merge", "write"])
                 .inc();
         })?;
-        new_index.num_rows = inputs.iter().map(|input| input.meta_ref().num_rows).sum();
         let plan =
             self.registry
                 .plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);

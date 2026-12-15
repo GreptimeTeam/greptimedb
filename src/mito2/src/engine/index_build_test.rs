@@ -3312,6 +3312,8 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
     let series = version.ssts.series_indexes();
     assert_eq!(series.len(), 1);
     let series_file = series.values().next().unwrap();
+    assert_eq!(series_file.meta_ref().num_rows, 1);
+    assert_eq!(series_file.meta_ref().num_series, 1);
     let snapshot = engine.build_index_snapshot(id).unwrap();
     let mut candidates = snapshot.sketch_files(common_time::range::TimestampRange::min_to_max());
     let candidate = candidates.next().unwrap().unwrap().file;
@@ -3445,20 +3447,17 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
     let index = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let version = region.version();
-            if let Some(index) = version
-                .ssts
-                .series_indexes()
-                .values()
-                .find(|index| index.meta_ref().num_rows == 4)
-            {
-                assert_eq!(version.ssts.series_indexes().len(), 1);
-                break index.clone();
+            let indexes = version.ssts.series_indexes();
+            if indexes.len() == 1 {
+                break indexes.values().next().unwrap().clone();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    assert_eq!(index.meta_ref().num_rows, 1);
+    assert_eq!(index.meta_ref().num_series, 1);
     if first_indexed {
         assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
     } else {

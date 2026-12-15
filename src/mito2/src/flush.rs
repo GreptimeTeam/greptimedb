@@ -1114,7 +1114,6 @@ impl MemtableSstWriter {
                                 &uncommitted,
                             )
                             .await?;
-                            index.num_rows = encoded.sst_info.num_rows as u64;
                             if let (Some(inputs), Some(params)) =
                                 (sample_indexes, index_build_params)
                             {
