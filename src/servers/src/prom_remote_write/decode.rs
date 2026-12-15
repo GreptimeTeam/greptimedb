@@ -821,6 +821,7 @@ mod tests {
             .decode(
                 request.encode_to_vec(),
                 PromValidationMode::Strict,
+                false,
                 &mut processor,
             )
             .unwrap();
