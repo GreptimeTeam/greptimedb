@@ -18,10 +18,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::v1::SemanticType;
+use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
-
-use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion_expr::Operator;
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryDictionaryBuilder, StringArray, UInt8Array, UInt32Array,
@@ -29,10 +29,12 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::prelude::ConcreteDataType;
+use datatypes::schema::ColumnSchema;
 use futures::TryStreamExt;
 use object_store::ObjectStore;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
 use store_api::storage::FileId;
 
 use super::codec::{self, Compression};
@@ -433,6 +435,81 @@ async fn aggregation_projection_and_independent_reads() {
     req.filters
         .push(SimpleFilterEvaluator::new("__series_min_ts".into(), 1i64, Operator::Eq).unwrap());
     assert!(reader.read(req).is_err());
+}
+
+#[tokio::test]
+async fn reordered_repeated_projection_keeps_requested_order() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        ..Default::default()
+    };
+    let a = new_sparse_primary_key(&["", "x"], &meta, 1, 10);
+    let b = new_sparse_primary_key(&["b", "y"], &meta, 1, 20);
+    let handle = build(&format, &store, &[batch(&[a, b], false, 0)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let projection = ["tag_1", TABLE_ID_COLUMN, "tag_1", TSID_COLUMN, "tag_0"];
+    let batches = reader
+        .read(request(&projection))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        assert_eq!(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            projection.to_vec()
+        );
+        let tag_1 = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let repeated_tag_1 = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let table_id = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let tsid = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let tag_0 = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            assert_eq!(tag_1.value(row), repeated_tag_1.value(row));
+            rows.push((
+                tag_1.value(row).to_owned(),
+                tag_0.value(row).to_owned(),
+                table_id.value(row),
+                tsid.value(row),
+            ));
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        vec![
+            ("x".to_owned(), "".to_owned(), 1, 10),
+            ("y".to_owned(), "b".to_owned(), 1, 20),
+        ]
+    );
 }
 
 /// Reads every series row as `(tsid, row count, tag_0)` in artifact order.
@@ -1830,8 +1907,6 @@ fn payload_decoders_share_thread_context_and_release_large_output() {
 
 #[tokio::test]
 async fn compressed_mapping_pages_round_trip() {
-    use store_api::metadata::RegionMetadataBuilder;
-
     let original = metadata();
     let template = original.primary_key_columns().nth(2).unwrap();
     let mut builder = RegionMetadataBuilder::from_existing(original.as_ref().clone());
@@ -1981,6 +2056,7 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
             .is_some_and(|size| size <= super::catalog::IO_CHUNK)
     }));
 }
+
 #[tokio::test]
 async fn time_range_prunes_series_by_min_max() {
     let store = store();
@@ -2176,6 +2252,41 @@ async fn tsids_in(reader: &dyn FormatReader, range: Option<TimestampRange>) -> V
         .collect()
 }
 
+/// Region metadata with tags added after the series file was written.
+fn evolved(tags: &[(&str, u32, bool)]) -> RegionMetadataRef {
+    let mut meta = metadata().as_ref().clone();
+    for &(name, id, nullable) in tags {
+        meta.column_metadatas.push(ColumnMetadata {
+            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), nullable),
+            semantic_type: SemanticType::Tag,
+            column_id: id,
+        });
+        meta.primary_key.push(id);
+    }
+    Arc::new(RegionMetadataBuilder::from_existing(meta).build().unwrap())
+}
+
+/// Reads the single series row of the projected string columns.
+async fn string_row(reader: &dyn FormatReader, names: &[&str]) -> Vec<Option<String>> {
+    let batches = reader
+        .read(request(names))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    (0..names.len())
+        .map(|index| {
+            let values = batches[0]
+                .column(index)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (!values.is_null(0)).then(|| values.value(0).to_owned())
+        })
+        .collect()
+}
+
 async fn put_part(store: &ObjectStore, handle: &FileHandle, region_dir: &str, bytes: Vec<u8>) {
     let (path, _) = handle
         .meta_ref()
@@ -2274,5 +2385,106 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     assert_eq!(
         tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
+    );
+}
+
+#[tokio::test]
+async fn schema_evolution_appends_missing_tags_in_primary_key_order() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat::default();
+    // The key omits the nullable tag_1, so that label is absent from the file.
+    let key = new_sparse_primary_key(&["a"], &meta, 1, 1);
+    let handle = build(&format, &store, &[batch(&[key], false, 0)]).await;
+    let mut reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+    assert!(reader.read(request(&["zeta"])).is_err());
+    let before = string_row(&reader, &["tag_0", "tag_1"]).await;
+    assert_eq!(before, vec![Some("a".to_string()), None]);
+
+    let evolved_meta = evolved(&[
+        ("zeta", 4, true),
+        ("atlas", 5, true),
+        ("bravo", 6, true),
+        ("yankee", 7, true),
+    ]);
+    reader.adapt_tags(&evolved_meta).unwrap();
+
+    let schema = reader.schema();
+    let names: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            TABLE_ID_COLUMN,
+            TSID_COLUMN,
+            ROW_COUNT_COLUMN,
+            "tag_0",
+            "tag_1",
+            "zeta",
+            "atlas",
+            "bravo",
+            "yankee",
+        ]
+    );
+    for (name, id) in [("zeta", 4), ("atlas", 5), ("bravo", 6), ("yankee", 7)] {
+        let field = schema.field_with_name(name).unwrap();
+        assert_eq!(
+            crate::series_index::format::field_id(field).unwrap(),
+            id,
+            "{name}"
+        );
+    }
+    assert_eq!(string_row(&reader, &["tag_0", "tag_1"]).await, before);
+    assert_eq!(
+        string_row(&reader, &["zeta", "atlas", "bravo", "yankee"]).await,
+        vec![None, None, None, None]
+    );
+
+    reader.adapt_tags(&evolved_meta).unwrap();
+    assert_eq!(reader.schema().fields().len(), names.len());
+}
+
+#[tokio::test]
+async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat::default();
+    let key = new_sparse_primary_key(&["a", "x"], &meta, 1, 1);
+    let handle = build(&format, &store, &[batch(&[key], false, 0)]).await;
+    let mut reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+
+    let error = reader
+        .adapt_tags(&evolved(&[("tag_2", 4, false)]))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing series tag must be nullable without a default"),
+        "{error}"
+    );
+    assert_eq!(reader.schema().fields().len(), 5);
+
+    let mut renamed = meta.as_ref().clone();
+    for column in &mut renamed.column_metadatas {
+        if column.column_id == 1 {
+            column.column_schema.name = "tag_1x".to_string();
+        }
+    }
+    let renamed = Arc::new(
+        RegionMetadataBuilder::from_existing(renamed)
+            .build()
+            .unwrap(),
+    );
+    let error = reader.adapt_tags(&renamed).unwrap_err();
+    assert!(
+        error.to_string().contains("rebuild series indexes"),
+        "{error}"
     );
 }
