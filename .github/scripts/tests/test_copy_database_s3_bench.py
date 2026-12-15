@@ -45,13 +45,14 @@ def default_plan_kwargs(**overrides):
         smoke=False,
         topology="distributed",
         datanodes="2",
-        logical_tables="1600",
+        logical_tables="1634",
         tag_pool="300",
         tags_per_table="10",
-        rows_per_table="10000",
+        series_per_table="100",
+        time_layout="",
         partitions="16",
         partition_by="table_id",
-        ordinary_tables="2",
+        ordinary_tables="0",
         ordinary_rows_per_table="2000000",
         cases=ctl.DEFAULT_CASES,
         rounds="1",
@@ -67,35 +68,84 @@ def default_plan_kwargs(**overrides):
 class TestControlPlane(unittest.TestCase):
     def test_default_distributed_plan(self):
         plan = ctl.build_plan(**default_plan_kwargs())
+        ds = plan["dataset"]
         self.assertEqual(plan["topology"], "distributed")
         self.assertEqual(plan["datanodes"], 2)
-        self.assertEqual(plan["dataset"]["logical_tables"], 1600)
-        self.assertEqual(plan["dataset"]["total_metric_rows"], 16_000_000)
-        self.assertEqual(plan["dataset"]["partitions"], 16)
-        self.assertEqual(plan["dataset"]["partition_by"], "table_id")
-        self.assertEqual(plan["dataset"]["total_ordinary_rows"], 4_000_000)
+        self.assertEqual(ds["logical_tables"], 1634)
+        # 100 series x (120 min of 15 s samples) per table.
+        self.assertEqual(ds["rows_per_table"], 48_000)
+        self.assertEqual(ds["total_metric_rows"], 78_432_000)
+        self.assertEqual(ds["planned_window_rows"], 653_600)
+        self.assertEqual(ds["planned_bulk_rows"], 19_608_000)
+        self.assertEqual(ds["flush_waves"], 12)
+        self.assertEqual((ds["start_time"], ds["end_time"]), ("2026-12-01T00:00:00Z", "2026-12-01T02:00:00Z"))
+        self.assertEqual((ds["window_start"], ds["window_end"]), ("2026-12-01T01:00:00Z", "2026-12-01T01:01:00Z"))
+        self.assertEqual((ds["bulk_start"], ds["bulk_end"]), ("2026-12-01T01:00:00Z", "2026-12-01T01:30:00Z"))
+        self.assertEqual(ds["partitions"], 16)
+        self.assertEqual(ds["partition_by"], "table_id")
+        self.assertEqual(ds["total_ordinary_rows"], 0)
         self.assertEqual(
             [c["id"] for c in plan["cells"]],
             [
-                "r1-base-explain_physical",
-                "r1-base-packed_p1",
-                "r1-base-packed_p4",
-                "r1-base-packed_p4_c4",
-                "r1-base-ordinary_p4",
+                "r1-base-window_probe",
+                "r1-base-window_p1",
+                "r1-base-window_p8",
+                "r1-base-bulk_p8",
+                "r1-base-window_p8_prof",
             ],
         )
 
     def test_smoke_overrides_scale_down(self):
-        plan = ctl.build_plan(**default_plan_kwargs(smoke=True, rounds="3", datanodes="4"))
+        plan = ctl.build_plan(**default_plan_kwargs(smoke=True, rounds="3", datanodes="4", ordinary_tables="2"))
+        ds = plan["dataset"]
         self.assertTrue(plan["smoke"])
         self.assertEqual(plan["rounds"], 1)
         self.assertEqual(plan["datanodes"], 2)
-        self.assertEqual(plan["dataset"]["logical_tables"], 64)
-        self.assertEqual(plan["dataset"]["rows_per_table"], 200)
-        self.assertEqual(plan["dataset"]["partitions"], 4)
-        self.assertEqual(plan["dataset"]["ordinary_tables"], 1)
-        self.assertEqual(plan["dataset"]["ordinary_rows_per_table"], 2000)
-        self.assertEqual(plan["cases"], ctl.SMOKE_CASES.split(","))
+        self.assertEqual(ds["logical_tables"], 64)
+        self.assertEqual(ds["series_per_table"], 4)
+        self.assertEqual(ds["history_minutes"], 30)
+        self.assertEqual(ds["total_metric_rows"], 64 * 4 * 120)
+        self.assertEqual((ds["window_start"], ds["window_end"]), ("2026-12-01T00:15:00Z", "2026-12-01T00:16:00Z"))
+        self.assertEqual(ds["bulk_end"], "2026-12-01T00:30:00Z")
+        self.assertEqual(ds["flush_waves"], 3)
+        self.assertEqual(ds["partitions"], 4)
+        self.assertEqual(ds["ordinary_tables"], 1)
+        self.assertEqual(ds["ordinary_rows_per_table"], 2000)
+        self.assertEqual(plan["cases"], ctl.DEFAULT_CASES.split(","))
+
+    def test_time_layout_overrides_and_bounds(self):
+        plan = ctl.build_plan(
+            **default_plan_kwargs(time_layout='{"scrape_interval_seconds": 60, "window_minutes": 5}')
+        )
+        ds = plan["dataset"]
+        self.assertEqual(ds["history_minutes"], 120)
+        self.assertEqual(ds["total_metric_rows"], 1634 * 100 * 120)
+        self.assertEqual(ds["planned_window_rows"], 1634 * 100 * 5)
+        self.assertEqual(ds["window_end"], "2026-12-01T01:05:00Z")
+        for bad, message in (
+            ('{"rows_per_table": 10}', "time_layout must be a JSON object"),
+            ('{"window_offset_minutes": 100}', "exceeds history_minutes"),
+            ('{"scrape_interval_seconds": 0}', "time_layout.scrape_interval_seconds"),
+            ('{"flush_every_minutes": 121}', "flush_every_minutes cannot exceed"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                ctl.build_plan(**default_plan_kwargs(time_layout=bad))
+        with self.assertRaisesRegex(ValueError, "Metric rows"):
+            ctl.build_plan(
+                **default_plan_kwargs(
+                    logical_tables="10000", series_per_table="100", time_layout='{"history_minutes": 240}'
+                )
+            )
+        with self.assertRaisesRegex(ValueError, "series"):
+            ctl.build_plan(**default_plan_kwargs(logical_tables="20000", series_per_table="51"))
+
+    def test_grid_points_counts_samples_in_half_open_ranges(self):
+        # Samples every 15 s: [60 s, 120 s) holds 60, 75, 90, 105.
+        self.assertEqual(ctl.grid_points(60, 120, 15, 480), 4)
+        # Samples every 7 s: [10 s, 30 s) holds 14, 21, 28.
+        self.assertEqual(ctl.grid_points(10, 30, 7, 100), 3)
+        # Stops at the last sample of the history.
+        self.assertEqual(ctl.grid_points(0, 3600, 15, 10), 10)
 
     def test_standalone_rejects_table_id_partitions(self):
         with self.assertRaisesRegex(ValueError, "requires topology='distributed'"):
@@ -128,8 +178,8 @@ class TestControlPlane(unittest.TestCase):
         )
 
     def test_zero_ordinary_tables_filters_ordinary_cases(self):
-        plan = ctl.build_plan(**default_plan_kwargs(ordinary_tables="0"))
-        self.assertNotIn("ordinary_p4", plan["cases"])
+        plan = ctl.build_plan(**default_plan_kwargs(ordinary_tables="0", cases="window_p1,ordinary_p4"))
+        self.assertEqual(plan["cases"], ["window_p1"])
         self.assertEqual(plan["dataset"]["total_ordinary_rows"], 0)
 
     def test_extra_env_blocks_reserved_storage_and_aws_keys(self):
@@ -166,19 +216,50 @@ class TestControlPlane(unittest.TestCase):
         )
         self.assertEqual(tag, "v1.4.0-alpha.1-nightly-20261214")
 
-    def test_parse_export_timing_logs_and_explain_diagnosis(self):
+    def test_parse_export_timing_logs(self):
+        # Lines as operator::statement::export_timing formats them, with s/ms/µs/ns durations.
         sample_log = (
-            "INFO operator::statement::export_timing: greptime_physical_table (1600 logical tables): "
-            "rows=16000000, elapsed=42.500s, first_batch=1.250s, scan_wait=30.100s, write=12.400s\n"
-            "INFO operator::statement::export_timing: o00: "
-            "rows=2000000, elapsed=5.000s, first_batch=200ms, scan_wait=1.500s, write=3.500s\n"
+            "2026-12-15T00:00:01.000Z INFO operator::statement::copy_database: Export job finished: m000001: "
+            "rows=400, bytes=12.5KiB, elapsed=1.500s, throughput=8.3KiB/s, first_batch=900.000ms, "
+            "scan_wait=1.200s, write=300.000ms\n"
+            "2026-12-15T00:00:01.100Z INFO operator::statement::copy_database: Export job finished: m000002: "
+            "rows=400, bytes=12.5KiB, elapsed=500.000ms, throughput=25.0KiB/s, first_batch=none, "
+            "scan_wait=450.000ms, write=50.000ms\n"
+            "2026-12-15T00:00:01.200Z INFO operator::statement::copy_database: Export job finished: m000003: "
+            "rows=0, bytes=0B, elapsed=950.000µs, throughput=0B/s, first_batch=none, "
+            "scan_wait=900.000µs, write=50.000ns\n"
+            "2026-12-15T00:00:02.000Z INFO operator::statement::copy_database: Export to s3://b/p/ finished: "
+            "jobs=3, parallelism=8, rows=800, bytes=25.0KiB, wall=2.000s, throughput=12.5KiB/s, "
+            "sum_elapsed=2.001s, avg_busy_workers=1.00, utilization=12.5%, sum_scan_wait=1.651s, "
+            "sum_write=350.000ms, slowest=[m000001: rows=400, bytes=12.5KiB, elapsed=1.500s, "
+            "throughput=8.3KiB/s, first_batch=900.000ms, scan_wait=1.200s, write=300.000ms]\n"
         )
         timing = ctl.parse_export_timing_logs(sample_log)
-        self.assertEqual(timing["job_count"], 2)
-        self.assertEqual(timing["total_rows"], 18_000_000)
-        self.assertAlmostEqual(timing["sum_scan_wait_s"], 31.6)
-        self.assertAlmostEqual(timing["sum_write_s"], 15.9)
+        self.assertEqual(timing["requests"], 1)
+        self.assertEqual(timing["jobs"], 3)
+        self.assertEqual(timing["rows"], 800)
+        self.assertEqual(timing["bytes"], 25 * 1024)
+        self.assertAlmostEqual(timing["wall_s"], 2.0)
+        self.assertAlmostEqual(timing["sum_scan_wait_s"], 1.651)
+        self.assertAlmostEqual(timing["sum_write_s"], 0.35)
+        self.assertAlmostEqual(timing["utilization_pct"], 12.5)
+        # The slowest=[...] entry repeats m000001 without the prefix and must not count again.
+        self.assertEqual(timing["job_lines"], 3)
+        self.assertEqual(timing["job_elapsed_s"], {"median": 0.5, "p90": 1.5, "max": 1.5})
+        self.assertEqual(timing["job_scan_wait_s"]["median"], 0.45)
+        self.assertEqual(timing["job_write_s"]["median"], 0.05)
+        self.assertAlmostEqual(timing["job_scan_wait_s"]["p90"], 1.2)
+        self.assertEqual(timing["job_first_batch_s"], {"median": 0.9, "p90": 0.9, "max": 0.9})
+        self.assertEqual(ctl.parse_duration_seconds("950.000µs"), 950e-6)
+        self.assertAlmostEqual(ctl.parse_duration_seconds("50.000ns"), 50e-9)
+        self.assertIsNone(ctl.parse_export_timing_logs("INFO Copy table(1/3): greptime.metrics.m000001\n"))
 
+    def test_export_rows_check(self):
+        self.assertEqual(ctl.export_rows_check({"rows": 653_600}, 653_600), (653_600, True))
+        self.assertEqual(ctl.export_rows_check({"rows": 653_000}, 653_600), (653_000, False))
+        self.assertEqual(ctl.export_rows_check(None, 653_600), (653_600, None))
+
+    def test_explain_diagnosis(self):
         plan_text = (
             "0 | SortPreservingMergeExec: [__table_id@0 ASC NULLS LAST]\n"
             "0 |   SortExec: expr=[__table_id@0 ASC NULLS LAST]\n"
@@ -212,6 +293,7 @@ class TestControlPlane(unittest.TestCase):
             root = Path(tmp)
             digest_a = "greptime/greptimedb@sha256:" + "a" * 64
             digest_b = "greptime/greptimedb@sha256:" + "b" * 64
+            plan = ctl.build_plan(**default_plan_kwargs(cases="window_probe,window_p8,window_p8_prof"))
             (root / "run.json").write_text(
                 json.dumps(
                     {
@@ -222,17 +304,8 @@ class TestControlPlane(unittest.TestCase):
                         "memory_pool_size": "4GiB",
                         "instance_type": "c6id.4xlarge",
                         "region": "us-west-2",
-                        "cases": ["explain_physical", "packed_p4"],
-                        "dataset": {
-                            "logical_tables": 1600,
-                            "tag_pool": 300,
-                            "tags_per_table": 10,
-                            "partitions": 16,
-                            "partition_by": "table_id",
-                            "total_metric_rows": 16_000_000,
-                            "ordinary_tables": 2,
-                            "total_ordinary_rows": 4_000_000,
-                        },
+                        "cases": plan["cases"],
+                        "dataset": plan["dataset"],
                         "greptimedb_images": [
                             {"label": "base", "image": digest_a, "version": "1.0", "commit": "1" * 40},
                             {"label": "opt", "image": digest_b, "version": "1.0", "commit": "2" * 40},
@@ -242,55 +315,55 @@ class TestControlPlane(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "dataset.json").write_text(
-                json.dumps(
-                    {
-                        "wall_seconds": 65.2,
-                        "create_seconds": 8.1,
-                        "repartition_seconds": 1.2,
-                        "insert_seconds": 50.0,
-                        "flush_seconds": 5.9,
-                        "physical_regions": 16,
-                        "active_physical_regions": 16,
-                        "physical_region_rows": 16_000_000,
-                        "physical_disk_bytes": 512 * 1024 * 1024,
-                    }
-                ),
+                json.dumps({"wall_seconds": 400.0, "total_rows": 78_432_000, "expected_window_rows": 653_600}),
                 encoding="utf-8",
             )
+
+            def timing(wall):
+                return {"rows": 653_600, "wall_s": wall, "utilization_pct": 50.0, "job_elapsed_s": {"p90": wall / 10}}
+
             cells = [
-                ("r1-base-explain_physical", 1, "base", "explain_physical", 120.0, None, {"has_sort_exec": True}),
-                ("r1-opt-explain_physical", 1, "opt", "explain_physical", 12.0, None, {"has_sort_exec": False, "has_seq_scan": True}),
-                ("r1-base-packed_p4", 1, "base", "packed_p4", 200.0, {"objects": 2, "bytes": 400 * 1024 * 1024}, None),
-                ("r1-opt-packed_p4", 1, "opt", "packed_p4", 20.0, {"objects": 8, "bytes": 400 * 1024 * 1024}, None),
+                # base: rounds of 100 s, 300 s and 120 s -> median 120 s.
+                ("r1-base-window_p8", "base", "window_p8", 100.0, {"rows_check": True, "server_timing": timing(99.0)}),
+                ("r2-base-window_p8", "base", "window_p8", 300.0, {"rows_check": True, "server_timing": timing(299.0)}),
+                ("r3-base-window_p8", "base", "window_p8", 120.0, {"rows_check": True, "server_timing": timing(119.0)}),
+                ("r1-opt-window_p8", "opt", "window_p8", 12.0, {"rows_check": True, "server_timing": timing(11.0)}),
+                ("r2-opt-window_p8", "opt", "window_p8", 13.0, {"rows_check": False, "server_timing": None}),
+                ("r1-base-window_p8_prof", "base", "window_p8_prof", 999.0, {"profiles": {"frontend": {"svg": "profile-frontend.svg"}, "datanode0": {"error": "HTTP 500"}}}),
+                ("r1-opt-window_p8_prof", "opt", "window_p8_prof", 1.0, {}),
+                ("r1-base-window_probe", "base", "window_probe", 3.0, {"probe": {"tables": ["m000000"] * 20, "total_rows": 8000, "latency_s": {"median": 0.1, "p90": 0.2, "max": 0.3}}}),
             ]
-            for cid, rnd, img, case, wall, inv, diag in cells:
+            for cid, img, case, wall, extra in cells:
                 cdir = root / "cells" / cid
                 cdir.mkdir(parents=True)
                 (cdir / "result.json").write_text(
                     json.dumps(
                         {
                             "id": cid,
-                            "round": rnd,
+                            "round": int(cid[1]),
                             "image": img,
                             "case": case,
-                            "outcome": "passed",
+                            "outcome": "failed" if extra.get("rows_check") is False else "passed",
                             "wall_seconds": wall,
-                            "rows": 16_000_000,
-                            "frontend_cpu_seconds": wall * 2,
-                            "datanode_cpu_seconds": wall * 3,
-                            "frontend_peak_rss_bytes": 1024 * 1024 * 1024,
-                            "datanode_peak_rss_bytes": 512 * 1024 * 1024,
-                            "s3_inventory": inv,
-                            "server_timing": {"sum_scan_wait_s": wall * 0.7, "sum_write_s": wall * 0.3},
-                            "explain_diagnosis": diag,
+                            "rows": 653_600,
+                            **extra,
                         }
                     ),
                     encoding="utf-8",
                 )
             md = ctl.render_summary(root)
-            self.assertIn("## A/B Comparison (reference: `base`)", md)
-            self.assertIn("**10.00x**", md)
-            self.assertIn("**SortExec detected (full sort!)**", md)
+            self.assertIn("## A/B Comparison (median wall, reference: `base`)", md)
+            # Medians: base 120 s, opt 12 s (the failed round is excluded).
+            self.assertIn("| `window_p8` | 120.00 | 12.00 | **10.00x** |", md)
+            self.assertIn("| `window_p8` | `base` | 3/3 | 120.00 | 100.00-300.00 | ok | 653,600 | 119.00 |", md)
+            self.assertIn("| `window_p8` | `opt` | 1/2 | 12.00 | 12.00-12.00 | **MISMATCH** |", md)
+            # The profiled case stays out of the timing tables but its flamegraphs are listed.
+            self.assertNotIn("| `window_p8_prof` | `base` | 1/1", md)
+            self.assertNotIn("| `window_p8_prof` | 999.00", md)
+            self.assertIn("| 1 | `base` | `window_p8_prof` | passed | 999.00 |", md)
+            self.assertIn("frontend: `cells/r1-base-window_p8_prof/profile-frontend.svg`", md)
+            self.assertIn("datanode0: failed (HTTP 500)", md)
+            self.assertIn("| `r1-base-window_probe` | 20 | 8,000 | 0.100 | 0.200 | 0.300 |", md)
 
 
 class TestRunnerHelpers(unittest.TestCase):
@@ -359,18 +432,57 @@ class TestRunnerHelpers(unittest.TestCase):
             st = tomllib.loads(st_raw)
             self.assertFalse(st["logging"]["enable_file_logging"])
 
-    def test_metric_and_ordinary_line_protocol_format(self):
-        tags = runner.metric_table_tags(5, 1600, 300, 10)
+    def test_metric_series_walk_is_deterministic_high_entropy_line_protocol(self):
+        tags = runner.metric_table_tags(5, 1634, 300, 10)
         self.assertEqual(len(tags), 10)
-        batch = runner.format_metric_line_batch(5, tags, 0, 5, 100, 1_700_000_000_000, 1_700_003_600_000)
-        lines = batch.splitlines()
-        self.assertEqual(len(lines), 5)
-        self.assertTrue(all(line.startswith("m000005,tag_") and " val=" in line for line in lines))
+        first = runner.MetricSeriesWalk(5, tags, 100)
+        whole = first.lines(range(0, 40 * 15_000, 15_000))
+        self.assertEqual(len(whole), 4000)
+        # Rebuilding the table reproduces it, also when the timestamps arrive in two waves.
+        again = runner.MetricSeriesWalk(5, tags, 100)
+        self.assertEqual(again.lines(range(0, 20 * 15_000, 15_000)) + again.lines(range(20 * 15_000, 40 * 15_000, 15_000)), whole)
+        self.assertNotEqual(runner.MetricSeriesWalk(6, tags, 100).lines(range(0, 15_000, 15_000)), whole[:100])
+
+        series, values, timestamps = set(), set(), []
+        for line in whole:
+            head, field, ts = line.split(" ")
+            self.assertTrue(head.startswith("m000005,tag_"))
+            self.assertEqual(len(head.split(",")), 11)
+            self.assertTrue(field.startswith("val="))
+            value = field[len("val="):]
+            self.assertNotIn("e", value)
+            self.assertEqual(repr(float(value)), value)
+            series.add(head)
+            values.add(value)
+            timestamps.append(int(ts))
+        self.assertEqual(len(series), 100)
+        self.assertEqual(len(values), 4000)
+        self.assertEqual(timestamps, sorted(timestamps))
 
         ord_batch = runner.format_ordinary_line_batch(0, 0, 3, 100, 1_700_000_000_000, 1_700_003_600_000)
         ord_lines = ord_batch.splitlines()
         self.assertEqual(len(ord_lines), 3)
         self.assertTrue(all(line.startswith("o00,az=") and "status_code=" in line for line in ord_lines))
+
+    def test_flush_waves_cover_history_in_order(self):
+        ds = ctl.build_plan(**default_plan_kwargs())["dataset"]
+        waves = runner.flush_wave_point_ranges(ds)
+        self.assertEqual(len(waves), 12)
+        self.assertEqual([len(w) for w in waves], [40] * 12)
+        uneven = ctl.build_plan(
+            **default_plan_kwargs(time_layout=json.dumps(
+                    {
+                        "scrape_interval_seconds": 7,
+                        "history_minutes": 25,
+                        "window_offset_minutes": 5,
+                        "bulk_window_minutes": 20,
+                        "flush_every_minutes": 10,
+                    }
+                ))
+        )["dataset"]
+        waves = runner.flush_wave_point_ranges(uneven)
+        self.assertEqual(len(waves), 3)
+        self.assertEqual([i for w in waves for i in w], list(range(uneven["points_per_series"])))
 
     def test_s3_cleanup_refuses_foreign_keys(self):
         fake_paginator = mock.MagicMock()

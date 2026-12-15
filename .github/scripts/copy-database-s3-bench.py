@@ -32,9 +32,15 @@ import re
 import sys
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ALL_CASES = (
+    "window_probe",
+    "window_p1",
+    "window_p8",
+    "bulk_p8",
+    "window_p8_prof",
     "explain_physical",
     "packed_p1",
     "packed_p4",
@@ -45,8 +51,28 @@ ALL_CASES = (
     "ordinary_p4",
 )
 ORDINARY_CASES = frozenset({"ordinary_p1", "ordinary_p4"})
-DEFAULT_CASES = "explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4"
-SMOKE_CASES = "explain_physical,packed_p4,packed_p4_c4,ordinary_p4"
+# Profiled cells pay the profiler's overhead, so their timings stay out of comparisons.
+PROFILE_CASES = frozenset({"window_p8_prof"})
+DEFAULT_CASES = "window_probe,window_p1,window_p8,bulk_p8,window_p8_prof"
+HISTORY_START = datetime(2026, 12, 1, tzinfo=timezone.utc)
+TIME_LAYOUT_DEFAULTS = {
+    "scrape_interval_seconds": 15,
+    "history_minutes": 120,
+    "window_offset_minutes": 60,
+    "window_minutes": 1,
+    "bulk_window_minutes": 30,
+    "flush_every_minutes": 10,
+}
+TIME_LAYOUT_RANGES = {
+    "scrape_interval_seconds": (1, 3600),
+    "history_minutes": (1, 10080),
+    "window_offset_minutes": (0, 10079),
+    "window_minutes": (1, 10080),
+    "bulk_window_minutes": (1, 10080),
+    "flush_every_minutes": (1, 10080),
+}
+MAX_TOTAL_SERIES = 1_000_000
+MAX_TOTAL_METRIC_ROWS = 500_000_000
 
 IMAGE_LABEL = re.compile(r"[a-z][a-z0-9]{0,11}")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -69,19 +95,24 @@ DIGEST_REF = re.compile(r".+@sha256:[0-9a-f]{64}")
 MEMORY_SIZE = re.compile(r"[1-9][0-9]*(?:MiB|GiB|MB|GB)")
 OWNED_PREFIX = re.compile(r"copy-database-bench/[0-9]+-[0-9]+")
 
-# Parse feat/export-v2-server-timing logs when present in server logs.
+# Frontend log lines from feat/export-v2-server-timing (operator/src/statement/export_timing.rs).
+# Durations use Rust's `{:.3?}` Debug format; sizes use ReadableSize.
+DURATION = r"[0-9.]+(?:ns|µs|us|ms|s)"
+SIZE = r"[0-9.]+(?:B|KiB|MiB|GiB|TiB|PiB)"
 TIMING_SUMMARY_RE = re.compile(
-    r"COPY DATABASE TO\s+(?P<location>\S+).*?rows=(?P<rows>\d+).*?"
-    r"elapsed=(?P<elapsed>[0-9.]+(?:ns|µs|us|ms|s))",
-    re.IGNORECASE,
+    rf"Export to (?P<location>\S+) finished: jobs=(?P<jobs>\d+), parallelism=(?P<parallelism>\d+), "
+    rf"rows=(?P<rows>\d+), bytes=(?P<bytes>{SIZE}), wall=(?P<wall>{DURATION}), "
+    rf"throughput=(?P<throughput>{SIZE})/s, sum_elapsed=(?P<sum_elapsed>{DURATION}), "
+    rf"avg_busy_workers=(?P<avg_busy_workers>[0-9.]+), utilization=(?P<utilization>[0-9.]+)%, "
+    rf"sum_scan_wait=(?P<sum_scan_wait>{DURATION}), sum_write=(?P<sum_write>{DURATION})"
 )
 TIMING_JOB_RE = re.compile(
-    r"(?P<name>[\w.-]+(?:\s+\(\d+\s+logical tables\))?):\s+"
-    r"rows=(?P<rows>\d+),\s+elapsed=(?P<elapsed>[0-9.]+(?:ns|µs|us|ms|s)),\s+"
-    r"first_batch=(?P<first_batch>none|[0-9.]+(?:ns|µs|us|ms|s)),\s+"
-    r"scan_wait=(?P<scan_wait>[0-9.]+(?:ns|µs|us|ms|s)),\s+"
-    r"write=(?P<write>[0-9.]+(?:ns|µs|us|ms|s))"
+    rf"Export job finished: (?P<name>.+?): rows=(?P<rows>\d+), bytes=(?P<bytes>{SIZE}), "
+    rf"elapsed=(?P<elapsed>{DURATION}), throughput=(?P<throughput>{SIZE})/s, "
+    rf"first_batch=(?P<first_batch>none|{DURATION}), scan_wait=(?P<scan_wait>{DURATION}), "
+    rf"write=(?P<write>{DURATION})"
 )
+SIZE_UNITS = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40, "PiB": 1 << 50}
 
 
 def append_github(variable: str, name: str, value: str) -> None:
@@ -237,6 +268,31 @@ def parse_cases(text: str, ordinary_tables: int) -> list[str]:
     return raw
 
 
+def parse_time_layout(text: str) -> dict[str, int]:
+    """Merges a JSON object of time-layout overrides into TIME_LAYOUT_DEFAULTS."""
+    overrides = json.loads(text) if text.strip() else {}
+    if not isinstance(overrides, dict) or not set(overrides) <= set(TIME_LAYOUT_DEFAULTS):
+        raise ValueError(
+            f"time_layout must be a JSON object with keys from {sorted(TIME_LAYOUT_DEFAULTS)}"
+        )
+    layout = dict(TIME_LAYOUT_DEFAULTS)
+    for key, value in overrides.items():
+        lower, upper = TIME_LAYOUT_RANGES[key]
+        layout[key] = int_in_range(f"time_layout.{key}", str(value), lower, upper)
+    return layout
+
+
+def grid_points(lower_s: int, upper_s: int, interval_s: int, points: int) -> int:
+    """Counts samples k*interval_s (0 <= k < points) inside [lower_s, upper_s)."""
+    first = -(-lower_s // interval_s)
+    last = min(points, -(-upper_s // interval_s))
+    return max(0, last - first)
+
+
+def rfc3339(offset_minutes: int) -> str:
+    return (HISTORY_START + timedelta(minutes=offset_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def build_plan(
     *,
     smoke: bool,
@@ -245,7 +301,8 @@ def build_plan(
     logical_tables: str,
     tag_pool: str,
     tags_per_table: str,
-    rows_per_table: str,
+    series_per_table: str,
+    time_layout: str,
     partitions: str,
     partition_by: str,
     ordinary_tables: str,
@@ -270,7 +327,8 @@ def build_plan(
     tpt = int_in_range("tags_per_table", tags_per_table, 2, 64)
     if tpt > pool_size:
         raise ValueError(f"tags_per_table ({tpt}) cannot exceed tag_pool ({pool_size})")
-    rpt = int_in_range("rows_per_table", rows_per_table, 10, 500_000)
+    spt = int_in_range("series_per_table", series_per_table, 1, 10_000)
+    layout = parse_time_layout(time_layout)
     part_count = int_in_range("partitions", partitions, 1, 64)
     ord_tables = int_in_range("ordinary_tables", ordinary_tables, 0, 16)
     ord_rows = int_in_range("ordinary_rows_per_table", ordinary_rows_per_table, 0, 50_000_000)
@@ -283,14 +341,40 @@ def build_plan(
         lt_count = min(lt_count, 64)
         pool_size = min(pool_size, 48)
         tpt = min(tpt, 8)
-        rpt = min(rpt, 200)
+        spt = min(spt, 4)
+        history = min(layout["history_minutes"], 30)
+        offset = min(layout["window_offset_minutes"], history // 2)
+        layout.update(
+            history_minutes=history,
+            window_offset_minutes=offset,
+            window_minutes=min(layout["window_minutes"], history - offset),
+            bulk_window_minutes=min(layout["bulk_window_minutes"], history - offset),
+            flush_every_minutes=min(layout["flush_every_minutes"], 10),
+        )
         part_count = min(part_count, 4)
         ord_tables = min(ord_tables, 1)
         ord_rows = min(ord_rows, 2_000)
         round_count = 1
         q_par = min(q_par, 2)
-        if not cases.strip() or cases.strip() == DEFAULT_CASES:
-            cases = SMOKE_CASES
+
+    history = layout["history_minutes"]
+    offset = layout["window_offset_minutes"]
+    interval = layout["scrape_interval_seconds"]
+    for span in ("window_minutes", "bulk_window_minutes"):
+        if offset + layout[span] > history:
+            raise ValueError(
+                f"window_offset_minutes ({offset}) + {span} ({layout[span]}) "
+                f"exceeds history_minutes ({history})"
+            )
+    if layout["flush_every_minutes"] > history:
+        raise ValueError("flush_every_minutes cannot exceed history_minutes")
+    points = history * 60 // interval
+    if points == 0:
+        raise ValueError("history_minutes must cover at least one scrape_interval_seconds")
+    if lt_count * spt > MAX_TOTAL_SERIES:
+        raise ValueError(f"logical_tables * series_per_table exceeds {MAX_TOTAL_SERIES:,} series")
+    if lt_count * spt * points > MAX_TOTAL_METRIC_ROWS:
+        raise ValueError(f"the history exceeds {MAX_TOTAL_METRIC_ROWS:,} Metric rows")
 
     effective_partition_by = "none" if part_count == 1 else partition_by
     if topology == "standalone" and effective_partition_by == "table_id":
@@ -317,6 +401,9 @@ def build_plan(
                     }
                 )
 
+    def planned_rows(minutes: int) -> int:
+        return lt_count * spt * grid_points(offset * 60, (offset + minutes) * 60, interval, points)
+
     return {
         "smoke": smoke,
         "topology": topology,
@@ -331,16 +418,25 @@ def build_plan(
             "logical_tables": lt_count,
             "tag_pool": pool_size,
             "tags_per_table": tpt,
-            "rows_per_table": rpt,
-            "total_metric_rows": lt_count * rpt,
+            "series_per_table": spt,
+            **layout,
+            "points_per_series": points,
+            "rows_per_table": spt * points,
+            "total_metric_rows": lt_count * spt * points,
+            "flush_waves": -(-history // layout["flush_every_minutes"]),
+            "planned_window_rows": planned_rows(layout["window_minutes"]),
+            "planned_bulk_rows": planned_rows(layout["bulk_window_minutes"]),
             "partitions": part_count,
             "partition_by": effective_partition_by,
             "ordinary_tables": ord_tables,
             "ordinary_rows_per_table": ord_rows if ord_tables > 0 else 0,
             "total_ordinary_rows": ord_tables * ord_rows if ord_tables > 0 else 0,
-            # Fixed deterministic 1-hour window so 15m chunks produce 4 equal chunks.
-            "start_time": "2026-12-01T00:00:00Z",
-            "end_time": "2026-12-01T01:00:00Z",
+            "start_time": rfc3339(0),
+            "end_time": rfc3339(history),
+            "window_start": rfc3339(offset),
+            "window_end": rfc3339(offset + layout["window_minutes"]),
+            "bulk_start": rfc3339(offset),
+            "bulk_end": rfc3339(offset + layout["bulk_window_minutes"]),
         },
         "cells": cells,
     }
@@ -471,32 +567,71 @@ def parse_duration_seconds(token: str) -> float:
     raise ValueError(f"unrecognized duration token: {token!r}")
 
 
-def parse_export_timing_logs(log_text: str) -> dict:
-    """Extract per-job timing lines emitted by feat/export-v2-server-timing when available."""
-    jobs = []
-    for match in TIMING_JOB_RE.finditer(log_text):
-        first_raw = match.group("first_batch")
-        jobs.append(
-            {
-                "name": match.group("name"),
-                "rows": int(match.group("rows")),
-                "elapsed_s": parse_duration_seconds(match.group("elapsed")),
-                "first_batch_s": None if first_raw == "none" else parse_duration_seconds(first_raw),
-                "scan_wait_s": parse_duration_seconds(match.group("scan_wait")),
-                "write_s": parse_duration_seconds(match.group("write")),
-            }
-        )
-    if not jobs:
-        return {}
+def parse_size_bytes(token: str) -> int:
+    number, unit = re.fullmatch(r"([0-9.]+)([A-Za-z]+)", token).groups()
+    return int(float(number) * SIZE_UNITS[unit])
+
+
+def distribution(values: list[float]) -> dict | None:
+    """Median, nearest-rank p90 and max."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    count = len(ordered)
+    middle = count // 2
+    median = ordered[middle] if count % 2 else (ordered[middle - 1] + ordered[middle]) / 2
     return {
-        "job_count": len(jobs),
-        "total_rows": sum(j["rows"] for j in jobs),
-        "sum_scan_wait_s": round(sum(j["scan_wait_s"] for j in jobs), 3),
-        "sum_write_s": round(sum(j["write_s"] for j in jobs), 3),
-        "max_scan_wait_s": round(max(j["scan_wait_s"] for j in jobs), 3),
-        "max_write_s": round(max(j["write_s"] for j in jobs), 3),
-        "slowest_jobs": sorted(jobs, key=lambda j: j["elapsed_s"], reverse=True)[:5],
+        "median": round(median, 6),
+        "p90": round(ordered[-(-count * 9 // 10) - 1], 6),
+        "max": round(ordered[-1], 6),
     }
+
+
+def parse_export_timing_logs(log_text: str) -> dict | None:
+    """Summarizes the export timing lines of one cell, or None when the image does not emit them.
+
+    A cell may issue several COPY DATABASE requests (one per schema and chunk), so request
+    totals add up and the busy-worker ratio is recomputed from the sums.
+    """
+    requests = list(TIMING_SUMMARY_RE.finditer(log_text))
+    if not requests:
+        return None
+    jobs = list(TIMING_JOB_RE.finditer(log_text))
+    wall = sum(parse_duration_seconds(m.group("wall")) for m in requests)
+    sum_elapsed = sum(parse_duration_seconds(m.group("sum_elapsed")) for m in requests)
+    parallelism = max(int(m.group("parallelism")) for m in requests)
+    busy = sum_elapsed / wall if wall > 0 else 0.0
+    return {
+        "requests": len(requests),
+        "jobs": sum(int(m.group("jobs")) for m in requests),
+        "parallelism": parallelism,
+        "rows": sum(int(m.group("rows")) for m in requests),
+        "bytes": sum(parse_size_bytes(m.group("bytes")) for m in requests),
+        "wall_s": round(wall, 6),
+        "sum_elapsed_s": round(sum_elapsed, 6),
+        "avg_busy_workers": round(busy, 3),
+        "utilization_pct": round(busy * 100 / parallelism, 1),
+        "sum_scan_wait_s": round(sum(parse_duration_seconds(m.group("sum_scan_wait")) for m in requests), 6),
+        "sum_write_s": round(sum(parse_duration_seconds(m.group("sum_write")) for m in requests), 6),
+        "job_lines": len(jobs),
+        "job_elapsed_s": distribution([parse_duration_seconds(m.group("elapsed")) for m in jobs]),
+        "job_scan_wait_s": distribution([parse_duration_seconds(m.group("scan_wait")) for m in jobs]),
+        "job_write_s": distribution([parse_duration_seconds(m.group("write")) for m in jobs]),
+        "job_first_batch_s": distribution(
+            [parse_duration_seconds(m.group("first_batch")) for m in jobs if m.group("first_batch") != "none"]
+        ),
+    }
+
+
+def export_rows_check(server_timing: dict | None, expected: int) -> tuple[int, bool | None]:
+    """Exported rows and whether they match the window's ground truth.
+
+    The server summary is the only exported-row count, so an image without it reports the
+    expected count with an unverified (None) check.
+    """
+    if server_timing is None:
+        return expected, None
+    return server_timing["rows"], server_timing["rows"] == expected
 
 
 def diagnose_explain_plan(plan_text: str) -> dict:
@@ -555,6 +690,19 @@ def fmt_mib(byte_count: int | float | None) -> str:
     return f"{byte_count / (1024 * 1024):.1f}"
 
 
+def median(values: list[float]) -> float | None:
+    dist = distribution([v for v in values if v is not None])
+    return dist["median"] if dist else None
+
+
+def rows_check_label(checks: list[bool | None]) -> str:
+    if any(check is False for check in checks):
+        return "**MISMATCH**"
+    if checks and all(checks):
+        return "ok"
+    return "unverified"
+
+
 def render_summary(results_root: Path) -> str:
     run_path = results_root / "run.json"
     dataset_path = results_root / "dataset.json"
@@ -580,9 +728,13 @@ def render_summary(results_root: Path) -> str:
                 f"query_parallelism={run.get('query_parallelism')}, memory_pool={run.get('memory_pool_size')})",
                 f"- **Instance / Region**: `{run.get('instance_type')}` / `{run.get('region')}`",
                 f"- **Metric dataset**: 1 physical table (`partitions={ds.get('partitions')}`, "
-                f"`partition_by={ds.get('partition_by')}`), `{ds.get('logical_tables')}` logical tables, "
-                f"`tag_pool={ds.get('tag_pool')}`, `{ds.get('tags_per_table')}` tags/table, "
-                f"`{ds.get('total_metric_rows', 0):,}` total rows",
+                f"`partition_by={ds.get('partition_by')}`), `{ds.get('logical_tables')}` logical tables x "
+                f"`{ds.get('series_per_table')}` series, `tag_pool={ds.get('tag_pool')}`, "
+                f"`{ds.get('tags_per_table')}` tags/table, one sample per `{ds.get('scrape_interval_seconds')}s`",
+                f"- **History**: `{ds.get('start_time')}` .. `{ds.get('end_time')}` "
+                f"(`{ds.get('total_metric_rows', 0):,}` rows, flushed every `{ds.get('flush_every_minutes')}m`)",
+                f"- **Export windows**: narrow `{ds.get('window_start')}` .. `{ds.get('window_end')}`, "
+                f"bulk `{ds.get('bulk_start')}` .. `{ds.get('bulk_end')}`",
                 f"- **Ordinary dataset**: `{ds.get('ordinary_tables')}` tables, "
                 f"`{ds.get('total_ordinary_rows', 0):,}` total rows",
             ]
@@ -603,55 +755,108 @@ def render_summary(results_root: Path) -> str:
                 f"(create={fmt_num(dataset.get('create_seconds'))}s, "
                 f"repartition={fmt_num(dataset.get('repartition_seconds'))}s, "
                 f"insert={fmt_num(dataset.get('insert_seconds'))}s, "
-                f"flush={fmt_num(dataset.get('flush_seconds'))}s)",
+                f"flush={fmt_num(dataset.get('flush_seconds'))}s, "
+                f"compact={fmt_num(dataset.get('compact_seconds'))}s, "
+                f"settled={dataset.get('compaction_settled')})",
+                f"- Ingest rate: `{fmt_num(dataset.get('insert_rows_per_second'), 0)}` rows/s",
+                f"- Ground truth: total `{fmt_num(dataset.get('total_rows'))}`, "
+                f"narrow window `{fmt_num(dataset.get('expected_window_rows'))}`, "
+                f"bulk window `{fmt_num(dataset.get('expected_bulk_rows'))}` rows",
                 f"- Physical table regions with rows: `{dataset.get('active_physical_regions', '-')}` / "
                 f"`{dataset.get('physical_regions', '-')}`, "
                 f"reported `region_rows={fmt_num(dataset.get('physical_region_rows'))}`, "
-                f"SST `disk_size={fmt_mib(dataset.get('physical_disk_bytes'))} MiB`",
+                f"`disk_size={fmt_mib(dataset.get('physical_disk_bytes'))} MiB`, "
+                f"SST files `{fmt_num(dataset.get('sst_files_before_compaction'))}` before / "
+                f"`{fmt_num(dataset.get('sst_files_after_compaction'))}` after compaction",
                 "",
             ]
         )
 
+    timed_cases = [c for c in run.get("cases", []) if c not in PROFILE_CASES and c != "window_probe"]
+    labels = [img["label"] for img in run.get("greptimedb_images", [])] or sorted({r["image"] for r in records})
+    by_case_img: dict[tuple[str, str], list[dict]] = {}
+    for rec in records:
+        by_case_img.setdefault((rec["case"], rec["image"]), []).append(rec)
+
+    if timed_cases and records:
+        lines.extend(
+            [
+                "## Export Results (median over rounds)",
+                "",
+                "| Case | Image | Passed | Wall (s) | Wall min-max (s) | Rows check | Rows | "
+                "Server wall (s) | Busy workers | Utilization | sum scan_wait (s) | sum write (s) | "
+                "Job elapsed p50/p90/max (s) | Job scan_wait p90 (s) | Job write p90 (s) | First batch p50 (s) |",
+                "| --- | --- | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
+            ]
+        )
+        for case in timed_cases:
+            for label in labels:
+                recs = by_case_img.get((case, label), [])
+                if not recs:
+                    continue
+                passed = [r for r in recs if r.get("outcome") == "passed"]
+                walls = [r["wall_seconds"] for r in passed if r.get("wall_seconds") is not None]
+                timings = [r["server_timing"] for r in passed if r.get("server_timing")]
+
+                def timing(key: str, sub: str | None = None) -> float | None:
+                    values = [t.get(key) if sub is None else (t.get(key) or {}).get(sub) for t in timings]
+                    return median(values)
+
+                job = "/".join(fmt_num(timing("job_elapsed_s", q), 3) for q in ("median", "p90", "max"))
+                util = timing("utilization_pct")
+                lines.append(
+                    f"| `{case}` | `{label}` | {len(passed)}/{len(recs)} | {fmt_num(median(walls))} | "
+                    f"{fmt_num(min(walls)) + '-' + fmt_num(max(walls)) if walls else '-'} | "
+                    f"{rows_check_label([r['rows_check'] for r in recs if 'rows_check' in r]) if any('rows_check' in r for r in recs) else '-'} | "
+                    f"{fmt_num(median([r.get('rows') for r in passed]), 0)} | "
+                    f"{fmt_num(timing('wall_s'))} | {fmt_num(timing('avg_busy_workers'))} | "
+                    f"{fmt_num(util, 1) + '%' if util is not None else '-'} | "
+                    f"{fmt_num(timing('sum_scan_wait_s'))} | {fmt_num(timing('sum_write_s'))} | {job} | "
+                    f"{fmt_num(timing('job_scan_wait_s', 'p90'), 3)} | {fmt_num(timing('job_write_s', 'p90'), 3)} | "
+                    f"{fmt_num(timing('job_first_batch_s', 'median'), 3)} |"
+                )
+        lines.append("")
+
     lines.extend(
         [
-            "## Case Results",
+            "## Cells",
             "",
-            "| Round | Image | Case | Status | Wall (s) | Rows/s | Exported MiB | MiB/s | S3 Objects | "
-            "FE CPU (s) | DN CPU (s) | FE Peak RSS (MiB) | DN Peak RSS (MiB) | scan_wait (s) | write (s) |",
-            "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Round | Image | Case | Status | Wall (s) | Rows | Rows check | Exported MiB | S3 Objects | "
+            "FE CPU (s) | DN CPU (s) | FE Peak RSS (MiB) | DN Peak RSS (MiB) | Error |",
+            "| ---: | --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
     )
-
     for rec in records:
-        wall = rec.get("wall_seconds")
-        rows = rec.get("rows")
-        exp_bytes = (rec.get("s3_inventory") or {}).get("bytes")
-        exp_objs = (rec.get("s3_inventory") or {}).get("objects")
-        rows_per_s = (rows / wall) if (rows and wall and wall > 0) else None
-        mib_per_s = (exp_bytes / (1024 * 1024) / wall) if (exp_bytes and wall and wall > 0) else None
-        timing = rec.get("server_timing") or {}
+        inventory_info = rec.get("s3_inventory") or {}
+        check = rec.get("rows_check")
+        error = (rec.get("error") or "").replace("|", "/").replace("\n", " ")[:160]
         lines.append(
             f"| {rec.get('round', '-')} | `{rec.get('image', '-')}` | `{rec.get('case', '-')}` | "
-            f"{rec.get('outcome', '-')} | {fmt_num(wall)} | {fmt_num(rows_per_s, 0)} | "
-            f"{fmt_mib(exp_bytes)} | {fmt_num(mib_per_s)} | {fmt_num(exp_objs)} | "
+            f"{rec.get('outcome', '-')} | {fmt_num(rec.get('wall_seconds'))} | {fmt_num(rec.get('rows'))} | "
+            f"{'-' if check is None else rows_check_label([check])} | "
+            f"{fmt_mib(inventory_info.get('bytes'))} | {fmt_num(inventory_info.get('objects'))} | "
             f"{fmt_num(rec.get('frontend_cpu_seconds'))} | {fmt_num(rec.get('datanode_cpu_seconds'))} | "
             f"{fmt_mib(rec.get('frontend_peak_rss_bytes'))} | {fmt_mib(rec.get('datanode_peak_rss_bytes'))} | "
-            f"{fmt_num(timing.get('sum_scan_wait_s'))} | {fmt_num(timing.get('sum_write_s'))} |"
+            f"{error} |"
         )
     lines.append("")
 
     # Multi-image A/B speedup table when comparing 2..4 images.
-    images_meta = run.get("greptimedb_images", [])
-    if len(images_meta) >= 2 and records:
-        ref_label = images_meta[0]["label"]
-        other_labels = [img["label"] for img in images_meta[1:]]
-        by_case_img: dict[tuple[str, str], list[float]] = {}
-        for rec in records:
-            if rec.get("outcome") == "passed" and rec.get("wall_seconds"):
-                by_case_img.setdefault((rec["case"], rec["image"]), []).append(rec["wall_seconds"])
+    if len(labels) >= 2 and records:
+        ref_label, other_labels = labels[0], labels[1:]
+
+        def median_wall(case: str, label: str) -> float | None:
+            return median(
+                [
+                    r["wall_seconds"]
+                    for r in by_case_img.get((case, label), [])
+                    if r.get("outcome") == "passed" and r.get("wall_seconds")
+                ]
+            )
+
         lines.extend(
             [
-                f"## A/B Comparison (reference: `{ref_label}`)",
+                f"## A/B Comparison (median wall, reference: `{ref_label}`)",
                 "",
                 "| Case | "
                 + f"`{ref_label}` median (s) | "
@@ -660,23 +865,54 @@ def render_summary(results_root: Path) -> str:
                 "| --- | ---: | " + " | ".join("---: | ---:" for _ in other_labels) + " |",
             ]
         )
-        for case in run.get("cases", []):
-            ref_vals = sorted(by_case_img.get((case, ref_label), []))
-            ref_med = ref_vals[len(ref_vals) // 2] if ref_vals else None
+        for case in [c for c in run.get("cases", []) if c not in PROFILE_CASES]:
+            ref_med = median_wall(case, ref_label)
             cols = [fmt_num(ref_med)]
             for lbl in other_labels:
-                vals = sorted(by_case_img.get((case, lbl), []))
-                med = vals[len(vals) // 2] if vals else None
-                ratio = (ref_med / med) if (ref_med and med and med > 0) else None
+                med = median_wall(case, lbl)
+                ratio = (ref_med / med) if (ref_med and med) else None
                 cols.append(fmt_num(med))
                 cols.append(f"**{ratio:.2f}x**" if ratio is not None else "-")
             lines.append(f"| `{case}` | " + " | ".join(cols) + " |")
         lines.append("")
 
+    probe_records = [r for r in records if r.get("probe")]
+    if probe_records:
+        lines.extend(
+            [
+                "## Narrow-Window Point Queries (`window_probe`)",
+                "",
+                "| Cell | Queries | Rows | Median (s) | p90 (s) | Max (s) | EXPLAIN ANALYZE |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for rec in probe_records:
+            probe_info = rec["probe"]
+            latency = probe_info.get("latency_s") or {}
+            lines.append(
+                f"| `{rec['id']}` | {len(probe_info.get('tables', []))} | {fmt_num(probe_info.get('total_rows'))} | "
+                f"{fmt_num(latency.get('median'), 3)} | {fmt_num(latency.get('p90'), 3)} | "
+                f"{fmt_num(latency.get('max'), 3)} | `cells/{rec['id']}/explain_analyze.txt` |"
+            )
+        lines.append("")
+
+    profile_records = [r for r in records if r.get("profiles")]
+    if profile_records:
+        lines.extend(["## CPU Flamegraphs", ""])
+        for rec in profile_records:
+            entries = []
+            for role, info in sorted(rec["profiles"].items()):
+                if info.get("svg"):
+                    entries.append(f"{role}: `cells/{rec['id']}/{info['svg']}`")
+                else:
+                    entries.append(f"{role}: failed ({info.get('error')})")
+            lines.append(f"- `{rec['id']}`: " + ", ".join(entries))
+        lines.append("")
+
     # EXPLAIN ANALYZE diagnosis highlights.
-    explain_records = [r for r in records if r.get("case") == "explain_physical" and r.get("explain_diagnosis")]
+    explain_records = [r for r in records if r.get("explain_diagnosis")]
     if explain_records:
-        lines.extend(["## `EXPLAIN ANALYZE` Physical Scan Diagnosis", ""])
+        lines.extend(["## `EXPLAIN ANALYZE` Scan Diagnosis", ""])
         for rec in explain_records:
             diag = rec["explain_diagnosis"]
             flags = []
@@ -691,7 +927,7 @@ def render_summary(results_root: Path) -> str:
             if diag.get("has_unordered_scan"):
                 flags.append("UnorderedScan")
             lines.append(
-                f"- `r{rec.get('round')}-{rec.get('image')}` ({rec.get('outcome')}, "
+                f"- `{rec['id']}` ({rec.get('outcome')}, "
                 f"{fmt_num(rec.get('wall_seconds'))}s): {', '.join(flags) or 'no recognized scan markers'}"
             )
         lines.append("")
@@ -707,13 +943,14 @@ def main() -> int:
     p_plan.add_argument("--smoke", choices=("true", "false"), required=True)
     p_plan.add_argument("--topology", required=True)
     p_plan.add_argument("--datanodes", default="2")
-    p_plan.add_argument("--logical-tables", default="1600")
+    p_plan.add_argument("--logical-tables", default="1634")
     p_plan.add_argument("--tag-pool", default="300")
     p_plan.add_argument("--tags-per-table", default="10")
-    p_plan.add_argument("--rows-per-table", default="10000")
+    p_plan.add_argument("--series-per-table", default="100")
+    p_plan.add_argument("--time-layout", default="")
     p_plan.add_argument("--partitions", default="16")
     p_plan.add_argument("--partition-by", default="table_id")
-    p_plan.add_argument("--ordinary-tables", default="2")
+    p_plan.add_argument("--ordinary-tables", default="0")
     p_plan.add_argument("--ordinary-rows-per-table", default="2000000")
     p_plan.add_argument("--cases", default=DEFAULT_CASES)
     p_plan.add_argument("--rounds", default="1")
@@ -770,7 +1007,8 @@ def main() -> int:
             logical_tables=args.logical_tables,
             tag_pool=args.tag_pool,
             tags_per_table=args.tags_per_table,
-            rows_per_table=args.rows_per_table,
+            series_per_table=args.series_per_table,
+            time_layout=args.time_layout,
             partitions=args.partitions,
             partition_by=args.partition_by,
             ordinary_tables=args.ordinary_tables,
@@ -790,11 +1028,14 @@ def main() -> int:
             append_github("GITHUB_OUTPUT", "timeout_minutes", args.timeout_minutes)
         if args.ttl_hours:
             append_github("GITHUB_OUTPUT", "ttl_hours", args.ttl_hours)
+        ds = plan["dataset"]
         print(
             f"{len(plan['cells'])} cells; topology={plan['topology']} (dn={plan['datanodes']}); "
-            f"metric={plan['dataset']['logical_tables']}x{plan['dataset']['rows_per_table']} "
-            f"(partitions={plan['dataset']['partitions']}/{plan['dataset']['partition_by']}); "
-            f"ordinary={plan['dataset']['ordinary_tables']}x{plan['dataset']['ordinary_rows_per_table']}"
+            f"metric={ds['logical_tables']} tables x {ds['rows_per_table']} rows = {ds['total_metric_rows']:,} "
+            f"(partitions={ds['partitions']}/{ds['partition_by']}); "
+            f"window {ds['window_start']}..{ds['window_end']} ~{ds['planned_window_rows']:,} rows, "
+            f"bulk ..{ds['bulk_end']} ~{ds['planned_bulk_rows']:,} rows; "
+            f"ordinary={ds['ordinary_tables']}x{ds['ordinary_rows_per_table']}"
         )
     elif args.command == "image":
         resolved = resolve_images(args.images, args.image, args.tag)

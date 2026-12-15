@@ -39,7 +39,7 @@ on:
       logical_tables:
         description: 'Number of Metric logical tables on greptime_physical_table (16..20000)'
         type: number
-        default: 1600
+        default: 1634
       tag_pool:
         description: 'Union tag column pool width on greptime_physical_table (16..1000)'
         type: number
@@ -48,10 +48,14 @@ on:
         description: 'Number of tag columns per Metric logical table (2..64)'
         type: number
         default: 10
-      rows_per_table:
-        description: 'Rows per Metric logical table across the 1-hour window (10..500000)'
+      series_per_table:
+        description: 'Series per Metric logical table, one sample per scrape interval each (1..10000)'
         type: number
-        default: 10000
+        default: 100
+      time_layout:
+        description: 'JSON overriding any of {"scrape_interval_seconds":15,"history_minutes":120,"window_offset_minutes":60,"window_minutes":1,"bulk_window_minutes":30,"flush_every_minutes":10}'
+        type: string
+        default: ''
       partitions:
         description: 'Region count of greptime_physical_table (1..64; 16 exposes regions > query_parallelism)'
         type: number
@@ -67,15 +71,15 @@ on:
       ordinary_tables:
         description: 'Number of large ordinary Mito tables in database `ordinary` (0..16)'
         type: number
-        default: 2
+        default: 0
       ordinary_rows_per_table:
         description: 'Rows per ordinary Mito table (0..50000000)'
         type: number
         default: 2000000
       cases:
-        description: 'Comma-separated cases: explain_physical,packed_p1,packed_p4,packed_p4_c4,metric_plain_p4,per_table_p4,ordinary_p1,ordinary_p4'
+        description: 'Comma-separated cases: window_probe,window_p1,window_p8,bulk_p8,window_p8_prof,explain_physical,packed_p1,packed_p4,packed_p4_c4,metric_plain_p4,per_table_p4,ordinary_p1,ordinary_p4'
         type: string
-        default: 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4,per_table_p4'
+        default: 'window_probe,window_p1,window_p8,bulk_p8,window_p8_prof'
       rounds:
         description: 'Benchmark rounds per image (1..5; reverses image order on alternating rounds)'
         type: number
@@ -112,15 +116,16 @@ env:
   GREPTIMEDB_IMAGE_INPUT: ${{ inputs.greptimedb_image || '' }}
   BENCH_IMAGES: ${{ inputs.images || '' }}
   REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type || 'c6id.4xlarge' }}
-  LOGICAL_TABLES: ${{ inputs.logical_tables || '1600' }}
+  LOGICAL_TABLES: ${{ inputs.logical_tables || '1634' }}
   TAG_POOL: ${{ inputs.tag_pool || '300' }}
   TAGS_PER_TABLE: ${{ inputs.tags_per_table || '10' }}
-  ROWS_PER_TABLE: ${{ inputs.rows_per_table || '10000' }}
+  SERIES_PER_TABLE: ${{ inputs.series_per_table || '100' }}
+  TIME_LAYOUT: ${{ inputs.time_layout || '' }}
   PARTITIONS: ${{ inputs.partitions || '16' }}
   PARTITION_BY: ${{ inputs.partition_by || 'table_id' }}
-  ORDINARY_TABLES: ${{ inputs.ordinary_tables || '2' }}
+  ORDINARY_TABLES: ${{ inputs.ordinary_tables || '0' }}
   ORDINARY_ROWS_PER_TABLE: ${{ inputs.ordinary_rows_per_table || '2000000' }}
-  CASES: ${{ inputs.cases || 'explain_physical,packed_p1,packed_p4,packed_p4_c4,ordinary_p4,per_table_p4' }}
+  CASES: ${{ inputs.cases || 'window_probe,window_p1,window_p8,bulk_p8,window_p8_prof' }}
   ROUNDS: ${{ inputs.rounds || '1' }}
   EXTRA_ENV: ${{ inputs.extra_env || '' }}
   QUERY_PARALLELISM: ${{ inputs.query_parallelism || '4' }}
@@ -157,7 +162,8 @@ jobs:
           --logical-tables "$LOGICAL_TABLES" \
           --tag-pool "$TAG_POOL" \
           --tags-per-table "$TAGS_PER_TABLE" \
-          --rows-per-table "$ROWS_PER_TABLE" \
+          --series-per-table "$SERIES_PER_TABLE" \
+          --time-layout "$TIME_LAYOUT" \
           --partitions "$PARTITIONS" \
           --partition-by "$PARTITION_BY" \
           --ordinary-tables "$ORDINARY_TABLES" \
@@ -267,7 +273,8 @@ jobs:
           --logical-tables "$LOGICAL_TABLES" \
           --tag-pool "$TAG_POOL" \
           --tags-per-table "$TAGS_PER_TABLE" \
-          --rows-per-table "$ROWS_PER_TABLE" \
+          --series-per-table "$SERIES_PER_TABLE" \
+          --time-layout "$TIME_LAYOUT" \
           --partitions "$PARTITIONS" \
           --partition-by "$PARTITION_BY" \
           --ordinary-tables "$ORDINARY_TABLES" \

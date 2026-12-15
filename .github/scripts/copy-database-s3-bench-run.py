@@ -28,6 +28,7 @@ import http.client
 import importlib.util
 import json
 import os
+import random
 import re
 import signal
 import subprocess
@@ -46,8 +47,26 @@ ORDINARY_DB = "ordinary"
 PHYSICAL_TABLE = "greptime_physical_table"
 I32_MIN = -(1 << 31)
 I32_SPAN = 1 << 32
-FLUSH_WAVES = 4
 LINE_BATCH_SIZE = 4000
+PROBE_TABLES = 20
+PROFILE_SECONDS = 30
+PROFILE_DELAY_SECONDS = 2
+COMPACTION_SETTLE_POLLS = 3
+COMPACTION_SETTLE_TIMEOUT_SECONDS = 600
+# Export-v2 window cases: (dataset window, --parallelism).
+WINDOW_EXPORT_CASES = {
+    "window_p1": ("window", 1),
+    "window_p8": ("window", 8),
+    "bulk_p8": ("bulk", 8),
+    "window_p8_prof": ("window", 8),
+}
+HEX = "0123456789abcdef"
+ALNUM = "bcdfghjklmnpqrstvwxz2456789"
+WORDS = (
+    "api", "auth", "billing", "cart", "checkout", "gateway", "ingest", "kafka",
+    "ledger", "mysql", "nginx", "orders", "redis", "search", "shipping", "worker",
+)
+ZONES = ("us-west-2a", "us-west-2b", "us-west-2c", "us-west-2d")
 
 
 def load_control_module():
@@ -188,41 +207,78 @@ def build_ordinary_table_ddl(
     )
 
 
-def format_metric_line_batch(
-    table_index: int,
-    tag_ids: list[int],
-    row_start: int,
-    row_end: int,
-    total_rows: int,
-    start_ms: int,
-    end_ms: int,
-) -> str:
-    """Deterministic InfluxDB Line Protocol batch for one Metric logical table."""
-    num_series = min(50, max(4, total_rows // 40))
-    span_ms = max(1, end_ms - start_ms)
-    prefix = f"m{table_index:06d}"
-    series_tag_strings = []
-    for series in range(num_series):
-        pairs = []
-        for pos, tag in enumerate(tag_ids):
-            if pos == 0:
-                val = f"inst-{table_index:04d}-{series:02d}"
-            elif pos == 1:
-                val = f"pod-svc-{table_index % 32:02d}-{series % 16:02d}-7f9b8c4d"
-            elif pos == 2:
-                val = f"az-us-west-{(table_index + series) % 4}"
-            else:
-                val = f"t{tag:03d}-v{(table_index + series + pos) % 12}"
-            pairs.append(f"tag_{tag:03d}={val}")
-        series_tag_strings.append(",".join(pairs))
+def random_tag_value(rng: random.Random, position: int) -> str:
+    """A realistic Prometheus-style label value; the first two positions are high cardinality."""
+    kind = position % 8
+    if kind == 0:
+        port = rng.choice((9100, 9090, 8080, 10250, rng.randrange(1024, 65536)))
+        return f"10.{rng.randrange(256)}.{rng.randrange(256)}.{rng.randrange(1, 255)}:{port}"
+    if kind == 1:
+        return (
+            f"{rng.choice(WORDS)}-{rng.choice(WORDS)}-"
+            f"{''.join(rng.choices(HEX, k=10))}-{''.join(rng.choices(ALNUM, k=5))}"
+        )
+    if kind == 2:
+        return f"ns-{rng.choice(WORDS)}-{rng.randrange(40)}"
+    if kind == 3:
+        return f"ip-10-{rng.randrange(256)}-{rng.randrange(256)}-{rng.randrange(256)}.us-west-2.compute.internal"
+    if kind == 4:
+        return rng.choice(WORDS)
+    if kind == 5:
+        return f"{rng.choice(WORDS)}-exporter"
+    if kind == 6:
+        uid = f"{rng.getrandbits(128):032x}"
+        return f"{uid[:8]}-{uid[8:12]}-{uid[12:16]}-{uid[16:20]}-{uid[20:]}"
+    return rng.choice(ZONES)
 
-    lines = []
-    for row_idx in range(row_start, row_end):
-        series = row_idx % num_series
-        ts = start_ms + (row_idx * span_ms) // max(1, total_rows)
-        val = (table_index % 97) + (row_idx % 1000) * 0.25
-        lines.append(f"{prefix},{series_tag_strings[series]} val={val:.2f} {ts}")
-    return "\n".join(lines)
+
+class MetricSeriesWalk:
+    """The series of one Metric logical table: unique label sets and full-precision random walks.
+
+    Seeded by the table index, so every run builds identical data. `lines` advances the walks,
+    so callers must request each table's timestamps once and in order.
+    """
+
+    def __init__(self, table_index: int, tag_ids: list[int], series_count: int):
+        rng = random.Random(table_index)
+        self.prefixes: list[str] = []
+        seen: set[str] = set()
+        while len(self.prefixes) < series_count:
+            tags = ",".join(
+                f"tag_{tag:03d}={random_tag_value(rng, pos)}" for pos, tag in enumerate(tag_ids)
+            )
+            if tags not in seen:
+                seen.add(tags)
+                self.prefixes.append(f"m{table_index:06d},{tags} val=")
+        # Walks start in [10, 1e5) and step by 0.1% of the start, so values stay far from zero
+        # and `repr` never switches to exponent notation.
+        self.values = [rng.uniform(10.0, 100_000.0) for _ in range(series_count)]
+        self.steps = [value * 0.001 for value in self.values]
+        self.rng = rng
+
+    def lines(self, timestamps_ms: range) -> list[str]:
+        """InfluxDB line protocol rows for every series at each timestamp, in time order."""
+        rand = self.rng.random
+        prefixes, values, steps = self.prefixes, self.values, self.steps
+        out = []
+        for ts in timestamps_ms:
+            suffix = f" {ts}"
+            for series, prefix in enumerate(prefixes):
+                value = values[series] + (rand() - 0.5) * steps[series]
+                values[series] = value
+                out.append(prefix + repr(value) + suffix)
+        return out
+
+
+def flush_wave_point_ranges(ds: dict) -> list[range]:
+    """Sample indexes of each flush wave: wave w holds samples in [w, w+1) * flush_every_minutes."""
+    interval = ds["scrape_interval_seconds"]
+    wave_seconds = ds["flush_every_minutes"] * 60
+    bounds = [
+        min(ds["points_per_series"], -(-wave * wave_seconds // interval))
+        for wave in range(ds["flush_waves"] + 1)
+    ]
+    return [range(low, high) for low, high in zip(bounds, bounds[1:])]
 
 
 def format_ordinary_line_batch(
@@ -444,6 +500,8 @@ class BenchmarkRunner:
         self.datanode_base_port = 19510
         self.cluster_pids: dict[str, int] = {}
         self.container_log_offsets: dict[str, int] = {}
+        # Ground-truth row counts of the export windows, set by prepare_dataset.
+        self.expected_rows: dict[str, int] = {}
 
     def pull_all(self) -> None:
         if self.plan["topology"] == "distributed":
@@ -752,15 +810,19 @@ class BenchmarkRunner:
         self.cluster_pids = {}
         self.container_log_offsets = {}
 
-    def scrape_all_metrics(self) -> dict[str, dict[str, float]]:
-        urls = {"frontend": f"http://127.0.0.1:{self.frontend_port}/metrics"}
+    def http_addrs(self) -> dict[str, str]:
+        """Host address of each role's full HTTP server (metrics, debug)."""
+        addrs = {"frontend": f"127.0.0.1:{self.frontend_port}"}
         if self.plan["topology"] == "distributed":
             for idx in range(self.plan["datanodes"]):
-                urls[f"datanode{idx}"] = f"http://127.0.0.1:{self.datanode_base_port + idx}/metrics"
+                addrs[f"datanode{idx}"] = f"127.0.0.1:{self.datanode_base_port + idx}"
+        return addrs
+
+    def scrape_all_metrics(self) -> dict[str, dict[str, float]]:
         scraped = {}
-        for role, url in urls.items():
+        for role, addr in self.http_addrs().items():
             try:
-                with urllib.request.urlopen(url, timeout=10) as resp:
+                with urllib.request.urlopen(f"http://{addr}/metrics", timeout=10) as resp:
                     scraped[role] = parse_prometheus_metrics(resp.read().decode("utf-8"))
             except OSError:
                 scraped[role] = {}
@@ -778,10 +840,14 @@ class BenchmarkRunner:
         ds = self.plan["dataset"]
         start_ms = iso_to_epoch_ms(ds["start_time"])
         end_ms = iso_to_epoch_ms(ds["end_time"])
-        client = SqlClient(f"127.0.0.1:{self.frontend_port}", timeout=600)
+        interval_ms = ds["scrape_interval_seconds"] * 1000
+        client = SqlClient(f"127.0.0.1:{self.frontend_port}", timeout=3600)
         total_start = time.monotonic()
 
-        print(f"::group::Prepare dataset ({ds['logical_tables']} logical tables x {ds['rows_per_table']} rows)")
+        print(
+            f"::group::Prepare dataset ({ds['logical_tables']} logical tables x {ds['rows_per_table']} rows "
+            f"in {ds['flush_waves']} flush waves)"
+        )
         t0 = time.monotonic()
         client.sql(f"CREATE DATABASE IF NOT EXISTS {METRIC_DB}")
         client.sql(
@@ -817,34 +883,25 @@ class BenchmarkRunner:
                 client.sql(build_ordinary_table_ddl(idx, ord_parts, start_ms, end_ms), ORDINARY_DB)
         create_seconds = time.monotonic() - t0 - repart_seconds
 
-        # Write in FLUSH_WAVES waves and flush after each wave to create multi-SST files on S3.
+        # Ingest in time order like a live cluster: each wave writes the next flush_every_minutes
+        # of samples for every series, then flushes, so SSTs cover successive time ranges.
+        walks = [
+            MetricSeriesWalk(idx, logical_tags[idx], ds["series_per_table"])
+            for idx in range(ds["logical_tables"])
+        ]
         t_insert = time.monotonic()
         flush_seconds = 0.0
+        waves = flush_wave_point_ranges(ds)
         workers = 4 if self.plan["smoke"] else 16
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            for wave in range(FLUSH_WAVES):
-                futures = []
-                for idx in range(ds["logical_tables"]):
-                    r_start = (ds["rows_per_table"] * wave) // FLUSH_WAVES
-                    r_end = (ds["rows_per_table"] * (wave + 1)) // FLUSH_WAVES
-                    for b_start in range(r_start, r_end, LINE_BATCH_SIZE):
-                        b_end = min(r_end, b_start + LINE_BATCH_SIZE)
-                        futures.append(
-                            pool.submit(
-                                self._write_metric_slice,
-                                client,
-                                idx,
-                                logical_tags[idx],
-                                b_start,
-                                b_end,
-                                ds["rows_per_table"],
-                                start_ms,
-                                end_ms,
-                            )
-                        )
+            for wave, points in enumerate(waves):
+                timestamps = range(
+                    start_ms + points.start * interval_ms, start_ms + points.stop * interval_ms, interval_ms
+                )
+                futures = [pool.submit(self._write_metric_wave, client, walk, timestamps) for walk in walks]
                 for idx in range(ds["ordinary_tables"]):
-                    r_start = (ds["ordinary_rows_per_table"] * wave) // FLUSH_WAVES
-                    r_end = (ds["ordinary_rows_per_table"] * (wave + 1)) // FLUSH_WAVES
+                    r_start = (ds["ordinary_rows_per_table"] * wave) // len(waves)
+                    r_end = (ds["ordinary_rows_per_table"] * (wave + 1)) // len(waves)
                     for b_start in range(r_start, r_end, LINE_BATCH_SIZE):
                         b_end = min(r_end, b_start + LINE_BATCH_SIZE)
                         futures.append(
@@ -867,53 +924,107 @@ class BenchmarkRunner:
                 for idx in range(ds["ordinary_tables"]):
                     client.sql(f"ADMIN FLUSH_TABLE('{ORDINARY_DB}.o{idx:02d}')", ORDINARY_DB)
                 flush_seconds += time.monotonic() - f0
-                print(f"Completed wave {wave + 1}/{FLUSH_WAVES} + flush", flush=True)
+                print(f"Completed wave {wave + 1}/{len(waves)} + flush", flush=True)
         insert_seconds = time.monotonic() - t_insert - flush_seconds
 
-        # Record region statistics as ground truth (allow one heartbeat cycle for distributed stats).
-        stats_query = (
-            "SELECT p.partition_name, s.region_id, s.region_rows, s.disk_size "
-            "FROM information_schema.partitions p "
-            "JOIN information_schema.region_statistics s ON p.greptime_partition_id = s.region_id "
-            f"WHERE p.table_schema = '{METRIC_DB}' AND p.table_name = '{PHYSICAL_TABLE}' "
-            "ORDER BY s.region_id"
-        )
-        stats_rows = []
-        stats_deadline = time.monotonic() + 20
-        while True:
-            stats_rows = client.sql(stats_query)[0]["records"]["rows"]
-            if sum(int(row[2] or 0) for row in stats_rows) >= ds["total_metric_rows"] or time.monotonic() >= stats_deadline:
-                break
-            time.sleep(2)
+        stats_before = self._wait_region_stats_settled(client)
+        c0 = time.monotonic()
+        client.sql(f"ADMIN COMPACT_TABLE('{METRIC_DB}.{PHYSICAL_TABLE}')", METRIC_DB)
+        stats_after = self._wait_region_stats_settled(client)
+        compact_seconds = time.monotonic() - c0
+
+        def count_rows(lower: str, upper: str) -> int:
+            out = client.sql(
+                f"SELECT count(*) FROM {METRIC_DB}.{PHYSICAL_TABLE} "
+                f"WHERE greptime_timestamp >= '{lower}' AND greptime_timestamp < '{upper}'",
+                METRIC_DB,
+            )
+            return int(out[0]["records"]["rows"][0][0])
+
+        total_rows = count_rows(ds["start_time"], ds["end_time"])
+        if total_rows != ds["total_metric_rows"]:
+            raise RuntimeError(f"loaded {total_rows} Metric rows, expected {ds['total_metric_rows']}")
+        self.expected_rows = {
+            "window": count_rows(ds["window_start"], ds["window_end"]),
+            "bulk": count_rows(ds["bulk_start"], ds["bulk_end"]),
+        }
+        for span, counted in self.expected_rows.items():
+            if counted != ds[f"planned_{span}_rows"]:
+                print(
+                    f"::warning::{span} window holds {counted} rows, the plan predicted {ds[f'planned_{span}_rows']}",
+                    flush=True,
+                )
+
+        regions = stats_after["regions"]
         dataset_summary = {
             "wall_seconds": round(time.monotonic() - total_start, 3),
             "create_seconds": round(create_seconds, 3),
             "repartition_seconds": round(repart_seconds, 3),
             "insert_seconds": round(insert_seconds, 3),
+            "insert_rows_per_second": round(ds["total_metric_rows"] / insert_seconds) if insert_seconds > 0 else None,
             "flush_seconds": round(flush_seconds, 3),
-            "physical_regions": len(stats_rows),
-            "active_physical_regions": sum(1 for row in stats_rows if (row[2] or 0) > 0),
-            "physical_region_rows": sum(int(row[2] or 0) for row in stats_rows),
-            "physical_disk_bytes": sum(int(row[3] or 0) for row in stats_rows),
-            "regions": stats_rows,
+            "compact_seconds": round(compact_seconds, 3),
+            "compaction_settled": stats_after["settled"],
+            "total_rows": total_rows,
+            "expected_window_rows": self.expected_rows["window"],
+            "expected_bulk_rows": self.expected_rows["bulk"],
+            "window_start": ds["window_start"],
+            "window_end": ds["window_end"],
+            "bulk_start": ds["bulk_start"],
+            "bulk_end": ds["bulk_end"],
+            "physical_regions": len(regions),
+            "active_physical_regions": sum(1 for row in regions if (row.get("region_rows") or 0) > 0),
+            "physical_region_rows": sum(int(row.get("region_rows") or 0) for row in regions),
+            "physical_disk_bytes": sum(int(row.get("disk_size") or 0) for row in regions),
+            "sst_files_before_compaction": stats_before["sst_files"],
+            "sst_files_after_compaction": stats_after["sst_files"],
+            "regions_before_compaction": stats_before["regions"],
+            "regions": regions,
         }
         write_json(self.results / "dataset.json", dataset_summary)
-        print(f"Dataset ready: {json.dumps({k: v for k, v in dataset_summary.items() if k != 'regions'})}")
+        print(
+            "Dataset ready: "
+            + json.dumps({k: v for k, v in dataset_summary.items() if not k.startswith("regions")})
+        )
         print("::endgroup::", flush=True)
 
-    def _write_metric_slice(
-        self,
-        client: SqlClient,
-        idx: int,
-        tag_ids: list[int],
-        b_start: int,
-        b_end: int,
-        total_rows: int,
-        start_ms: int,
-        end_ms: int,
-    ) -> None:
-        payload = format_metric_line_batch(idx, tag_ids, b_start, b_end, total_rows, start_ms, end_ms)
-        client.influx_write(METRIC_DB, payload)
+    def _physical_region_stats(self, client: SqlClient) -> list[dict]:
+        """Per-region statistics of the physical table, with whatever columns this image reports."""
+        out = client.sql(
+            "SELECT s.* FROM information_schema.partitions p "
+            "JOIN information_schema.region_statistics s ON p.greptime_partition_id = s.region_id "
+            f"WHERE p.table_schema = '{METRIC_DB}' AND p.table_name = '{PHYSICAL_TABLE}' "
+            "ORDER BY s.region_id"
+        )
+        records = out[0]["records"]
+        names = [column["name"] for column in records["schema"]["column_schemas"]]
+        return [dict(zip(names, row)) for row in records["rows"]]
+
+    def _wait_region_stats_settled(self, client: SqlClient) -> dict:
+        """Polls region statistics until they report rows and stop changing, or time out.
+
+        Distributed statistics arrive by heartbeat and compaction finishes in the background,
+        so a stable SST count over several polls stands in for "compaction is done".
+        """
+        deadline = time.monotonic() + COMPACTION_SETTLE_TIMEOUT_SECONDS
+        previous, stable = None, 0
+        while True:
+            regions = self._physical_region_stats(client)
+            has_sst_num = bool(regions) and "sst_num" in regions[0]
+            sst_files = sum(int(row.get("sst_num") or 0) for row in regions) if has_sst_num else None
+            rows = sum(int(row.get("region_rows") or 0) for row in regions)
+            key = (rows, sst_files, sum(int(row.get("disk_size") or 0) for row in regions))
+            stable = stable + 1 if key == previous and rows > 0 else 0
+            previous = key
+            settled = stable >= COMPACTION_SETTLE_POLLS - 1
+            if settled or time.monotonic() >= deadline:
+                return {"settled": settled, "sst_files": sst_files, "regions": regions}
+            time.sleep(5)
+
+    def _write_metric_wave(self, client: SqlClient, walk: MetricSeriesWalk, timestamps: range) -> None:
+        lines = walk.lines(timestamps)
+        for b_start in range(0, len(lines), LINE_BATCH_SIZE):
+            client.influx_write(METRIC_DB, "\n".join(lines[b_start : b_start + LINE_BATCH_SIZE]))
 
     def _write_ordinary_slice(
         self,
@@ -987,6 +1098,64 @@ class BenchmarkRunner:
         out = client.sql(sql, database, redact_error=True)
         return int(out[0].get("affectedrows", 0)) if out else 0
 
+    def _window_probe(self, cell_dir: Path) -> dict:
+        """EXPLAIN ANALYZE one narrow-window logical-table scan, then time the same scan on evenly spaced tables."""
+        ds = self.plan["dataset"]
+        client = SqlClient(f"127.0.0.1:{self.frontend_port}", timeout=1800)
+        where = f"greptime_timestamp >= '{ds['window_start']}' AND greptime_timestamp < '{ds['window_end']}'"
+        count = ds["logical_tables"]
+        tables = sorted({i * count // PROBE_TABLES for i in range(PROBE_TABLES)})
+        out = client.sql(f"EXPLAIN ANALYZE SELECT * FROM {METRIC_DB}.m{tables[0]:06d} WHERE {where}", METRIC_DB)
+        plan_text = "\n".join(" | ".join(str(v) for v in row) for row in out[0]["records"]["rows"]) + "\n"
+        (cell_dir / "explain_analyze.txt").write_text(plan_text, encoding="utf-8")
+        latencies, rows = [], []
+        for table in tables:
+            started = time.monotonic()
+            out = client.sql(f"SELECT * FROM {METRIC_DB}.m{table:06d} WHERE {where}", METRIC_DB)
+            latencies.append(time.monotonic() - started)
+            rows.append(len(out[0]["records"]["rows"]))
+        return {
+            "explain_diagnosis": self.ctl.diagnose_explain_plan(plan_text),
+            "probe": {
+                "tables": [f"m{table:06d}" for table in tables],
+                "latencies_s": [round(v, 6) for v in latencies],
+                "rows": rows,
+                "total_rows": sum(rows),
+                "latency_s": self.ctl.distribution(latencies),
+            },
+        }
+
+    def _start_cpu_profiles(self, cell_dir: Path) -> tuple[threading.Thread, dict]:
+        """Starts flamegraph captures on every node after a short delay; join the thread for results."""
+        results: dict[str, dict] = {}
+
+        def capture(role: str, addr: str) -> None:
+            url = f"http://{addr}/debug/prof/cpu?seconds={PROFILE_SECONDS}&output=flamegraph"
+            path = cell_dir / f"profile-{role}.svg"
+            try:
+                request = urllib.request.Request(url, data=b"", method="POST")
+                with urllib.request.urlopen(request, timeout=PROFILE_SECONDS + 60) as resp:
+                    body = resp.read()
+                # An idle node collects no samples and returns an empty body.
+                if not body:
+                    raise RuntimeError("empty flamegraph: no CPU samples")
+                path.write_bytes(body)
+                results[role] = {"svg": path.name}
+            except Exception as err:
+                results[role] = {"error": str(err)}
+
+        def run() -> None:
+            time.sleep(PROFILE_DELAY_SECONDS)
+            workers = [threading.Thread(target=capture, args=item) for item in self.http_addrs().items()]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, results
+
     def run_cell(self, cell: dict, image: str) -> bool:
         cell_id = cell["id"]
         case = cell["case"]
@@ -1022,7 +1191,32 @@ class BenchmarkRunner:
         extra: dict = {}
 
         try:
-            if case == "explain_physical":
+            if case == "window_probe":
+                extra.update(self._window_probe(cell_dir))
+                rows = extra["probe"]["total_rows"]
+            elif case in WINDOW_EXPORT_CASES:
+                span, parallelism = WINDOW_EXPORT_CASES[case]
+                profiler = self._start_cpu_profiles(cell_dir) if case in self.ctl.PROFILE_CASES else None
+                try:
+                    extra.update(
+                        self._run_cli_export(
+                            image,
+                            cell_dir,
+                            [
+                                "export-v2", "create", "--addr", "frontend:4000",
+                                "--to", export_uri.rstrip("/"), "--schemas", METRIC_DB,
+                                "--format", "parquet", "--parallelism", str(parallelism),
+                                "--start-time", ds[f"{span}_start"], "--end-time", ds[f"{span}_end"],
+                                "--timeout", "6h", "--no-proxy", "--progress", "always",
+                            ],
+                        )
+                    )
+                finally:
+                    if profiler is not None:
+                        profiler[0].join()
+                        extra["profiles"] = profiler[1]
+                extra["expected_rows"] = self.expected_rows[span]
+            elif case == "explain_physical":
                 client = SqlClient(f"127.0.0.1:{self.frontend_port}", timeout=1800)
                 sql = (
                     f"EXPLAIN ANALYZE SELECT * FROM {METRIC_DB}.{PHYSICAL_TABLE} "
@@ -1162,7 +1356,7 @@ class BenchmarkRunner:
         dn_rss = [v for role, v in peak_rss.items() if role.startswith("datanode")]
 
         s3_inv = None
-        if case != "explain_physical" and outcome == "passed":
+        if case not in ("explain_physical", "window_probe") and outcome == "passed":
             inv_json = run_cmd(
                 [
                     "uv", "run", str(HERE / "copy-database-s3-bench.py"), "inventory",
@@ -1172,6 +1366,15 @@ class BenchmarkRunner:
                 ]
             )
             s3_inv = json.loads(inv_json)
+
+        server_timing = self.ctl.parse_export_timing_logs(fe_logs)
+        if case in WINDOW_EXPORT_CASES and outcome == "passed":
+            expected = extra["expected_rows"]
+            rows, extra["rows_check"] = self.ctl.export_rows_check(server_timing, expected)
+            if extra["rows_check"] is False:
+                outcome = "failed"
+                error_msg = f"exported {rows} rows, but the export window holds {expected}"
+                print(f"::error::Cell {cell_id} failed: {error_msg}", flush=True)
 
         result = {
             **cell,
@@ -1184,7 +1387,7 @@ class BenchmarkRunner:
             "frontend_peak_rss_bytes": peak_rss.get("frontend"),
             "datanode_peak_rss_bytes": max(dn_rss) if dn_rss else None,
             "s3_inventory": s3_inv,
-            "server_timing": self.ctl.parse_export_timing_logs(fe_logs),
+            "server_timing": server_timing,
             "metric_deltas": {
                 role: counter_deltas(metrics_before.get(role, {}), metrics_after.get(role, {}))
                 for role in metrics_after
