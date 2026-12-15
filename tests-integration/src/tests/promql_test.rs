@@ -20599,6 +20599,260 @@ async fn distributed_native_promql_over_a_time_partitioned_narthex_table_matches
     assert_time_split_narthex_matches_reference(cluster.fe_instance()).await;
 }
 
+/// Creates `http_errors_total` and `http_requests_total` on one narthex physical metric table
+/// partitioned by `instance`, so every series stays whole in one of the two regions while each
+/// job keeps one series per region. A series' value is its per-second slope times the timestamp,
+/// so `rate(metric[5m])` at 300s..600s answers that slope and each job's ratio is the ratio of the
+/// summed slopes.
+async fn setup_narthex_ratio_database(instance: &Arc<Instance>, db: &str) {
+    execute_all(
+        instance,
+        &format!("CREATE DATABASE {db}"),
+        QueryContext::arc(),
+    )
+    .await;
+    let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
+    execute_all(
+        instance,
+        "CREATE TABLE phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
+         PRIMARY KEY(job, instance)) \
+         PARTITION ON COLUMNS (instance) (instance < '10.0.0.2', instance >= '10.0.0.2') \
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        ctx.clone(),
+    )
+    .await;
+    for metric in ["http_errors_total", "http_requests_total"] {
+        execute_all(
+            instance,
+            &format!(
+                "CREATE TABLE {metric} (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, \
+                 val DOUBLE, PRIMARY KEY(job, instance)) ENGINE=metric \
+                 WITH ('on_physical_table'='phy')"
+            ),
+            ctx.clone(),
+        )
+        .await;
+    }
+    // (job, instance, requests per second, errors per second)
+    let series = [
+        ("api", "10.0.0.1", 40u32, 1u32),
+        ("api", "10.0.0.2", 60, 4),
+        ("web", "10.0.0.1", 300, 2),
+        ("web", "10.0.0.2", 700, 8),
+    ];
+    for (first, last, flush) in [(0u32, 300u32, true), (330, 570, true), (600, 600, false)] {
+        for metric in ["http_errors_total", "http_requests_total"] {
+            let mut rows = Vec::new();
+            for (job, instance, requests, errors) in series {
+                let slope = if metric == "http_errors_total" {
+                    errors
+                } else {
+                    requests
+                };
+                for t in (first..=last).step_by(30) {
+                    rows.push(format!(
+                        "('{job}', '{instance}', {}, {})",
+                        u64::from(t) * 1000,
+                        u64::from(slope) * u64::from(t)
+                    ));
+                }
+            }
+            execute_all(
+                instance,
+                &format!(
+                    "INSERT INTO {metric} (job, instance, ts, val) VALUES {}",
+                    rows.join(", ")
+                ),
+                ctx.clone(),
+            )
+            .await;
+        }
+        if flush {
+            execute_all(instance, "ADMIN FLUSH_TABLE('phy')", ctx.clone()).await;
+        }
+    }
+}
+
+/// The two grouped `rate`s of the classic error ratio must sum their series per region and match
+/// the division only above the frontend finals: `api` answers `.05` and `web` answers `.01`.
+///
+/// Every job holds one series in each of the two regions, so a `partial` state that never left its
+/// region would answer one instance's ratio (`.025` or `.067` for `api`) instead of the job's.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_division() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_narthex_ratio")
+        .await
+        .with_datanodes(2)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    let db = "narthex_ratio";
+    setup_narthex_ratio_database(&instance, db).await;
+
+    let expression =
+        "sum by(job)(rate(http_errors_total[5m])) / sum by(job)(rate(http_requests_total[5m]))";
+    let query = PromQuery {
+        query: expression.to_string(),
+        start: "300".to_string(),
+        end: "600".to_string(),
+        step: "60s".to_string(),
+        ..PromQuery::default()
+    };
+    let mut ctx = QueryContext::with_db_name(Some(db));
+    ctx.set_extension(QUERY_PARALLELISM_HINT, "4".to_string());
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let output = instance
+        .do_promql_query(&query, Arc::new(ctx))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("{expression}: {error:?}"));
+    let frontend_plan = output.meta.plan.clone().expect("frontend physical plan");
+    let plan_text = datafusion::physical_plan::displayable(frontend_plan.as_ref())
+        .indent(true)
+        .to_string();
+
+    let (_, rows) = native_labelled_rows(output).await;
+    let mut expected = Vec::new();
+    for t in [300_000i64, 360_000, 420_000, 480_000, 540_000, 600_000] {
+        expected.push((
+            t,
+            BTreeMap::from([("job".to_string(), "api".to_string())]),
+            0.05,
+        ));
+        expected.push((
+            t,
+            BTreeMap::from([("job".to_string(), "web".to_string())]),
+            0.01,
+        ));
+    }
+    expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    assert_eq!(
+        expected.len(),
+        rows.len(),
+        "{expression}: rows: {rows:#?}\nplan:\n{plan_text}"
+    );
+    for (actual, expected) in rows.iter().zip(&expected) {
+        assert_eq!(
+            (actual.0, &actual.1),
+            (expected.0, &expected.1),
+            "{expression}: rows: {rows:#?}\nplan:\n{plan_text}"
+        );
+        assert!(
+            (actual.2 - expected.2).abs() < 1e-9,
+            "{expression}: {actual:?} != {expected:?}\nplan:\n{plan_text}"
+        );
+    }
+
+    fn own_tree(node: &Arc<dyn ExecutionPlan>) -> String {
+        datafusion::physical_plan::displayable(node.as_ref())
+            .one_line()
+            .to_string()
+            .split_once('\n')
+            .map(|(_, tree)| tree.to_string())
+            .unwrap_or_default()
+    }
+
+    let nodes = native_plan_nodes(&frontend_plan);
+    let fused_nodes: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .cloned()
+        .collect();
+    let frontend_trees = fused_nodes
+        .iter()
+        .map(own_tree)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let merge_scan_debugs = nodes
+        .iter()
+        .filter(|node| node.downcast_ref::<MergeScanExec>().is_some())
+        .map(|node| format!("{node:?}"))
+        .collect::<Vec<_>>();
+    let evidence = format!(
+        "{expression}\nfrontend plan:\n{plan_text}\nmerge scans ({}):\n{}",
+        merge_scan_debugs.len(),
+        merge_scan_debugs.join("\n---\n")
+    );
+
+    assert_eq!(
+        2,
+        merge_scan_debugs.len(),
+        "each side reads its region through a merge scan:\n{evidence}"
+    );
+    for metric in ["http_errors_total", "http_requests_total"] {
+        let partial = merge_scan_debugs
+            .iter()
+            .filter(|debug| {
+                debug.contains(metric)
+                    && debug.contains("FusedSeries")
+                    && debug.contains("stage: Partial")
+                    && debug.contains("AggregateState")
+            })
+            .count();
+        assert_eq!(
+            1, partial,
+            "{metric}: the region must export its partial aggregate state through the merge scan:\n\
+             {evidence}"
+        );
+    }
+
+    assert_eq!(
+        2,
+        frontend_trees
+            .matches("Aggregate: sum by [job] final")
+            .count(),
+        "each side folds the merged state in a frontend Final aggregate:\n{evidence}"
+    );
+    assert_eq!(
+        2,
+        frontend_trees.matches("Input: aggregate state").count(),
+        "each frontend Final reads its side's aggregate state:\n{evidence}"
+    );
+    let division: Vec<_> = fused_nodes
+        .iter()
+        .filter(|node| own_tree(node).contains("Binary: / "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        1,
+        division.len(),
+        "the division is matched in one frontend node:\n{evidence}"
+    );
+    let division_nodes = native_plan_nodes(&division[0]);
+    let division_scans = division_nodes
+        .iter()
+        .filter(|node| node.downcast_ref::<MergeScanExec>().is_some())
+        .count();
+    assert_eq!(
+        2, division_scans,
+        "both sides' state crosses their merge scans below the division:\n{evidence}"
+    );
+    let division_trees = division_nodes
+        .iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .map(own_tree)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        2,
+        division_trees
+            .matches("Aggregate: sum by [job] final")
+            .count(),
+        "the division matches its two operands only after both frontend finals:\n{evidence}"
+    );
+    assert!(
+        merge_scan_debugs
+            .iter()
+            .all(|debug| !debug.contains("Binary {")),
+        "the division matches on the frontend, not inside a region's partial half:\n{evidence}"
+    );
+}
+
 /// A narthex table partitioned on its sample value keeps every write, so one series can hold
 /// two different samples at the same timestamp, one in each region. Regions do not order writes
 /// against each other, so the native route refuses the series, and the error has to say which
