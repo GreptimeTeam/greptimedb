@@ -130,7 +130,6 @@ struct GrowCallPool {
     inner: GreedyMemoryPool,
     calls: std::sync::Mutex<Vec<(String, usize)>>,
     peak: AtomicUsize,
-    total_peak: AtomicUsize,
 }
 
 impl std::fmt::Display for GrowCallPool {
@@ -145,18 +144,12 @@ impl GrowCallPool {
             inner: GreedyMemoryPool::new(bytes),
             calls: std::sync::Mutex::new(Vec::new()),
             peak: AtomicUsize::new(0),
-            total_peak: AtomicUsize::new(0),
         }
     }
 
-    /// The largest total one consumer was asked to hold at one time.
+    /// The largest total this pool was asked to hold at one time.
     fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
-    }
-
-    /// The largest total this pool was asked to hold at one time, over every consumer.
-    fn peak_total(&self) -> usize {
-        self.total_peak.load(Ordering::SeqCst)
     }
 
     /// The bytes the consumer called `name` asked this pool to admit, in order.
@@ -173,10 +166,6 @@ impl GrowCallPool {
     fn record(&self, reservation: &MemoryReservation, additional: usize) {
         self.peak.fetch_max(
             reservation.size().saturating_add(additional),
-            Ordering::SeqCst,
-        );
-        self.total_peak.fetch_max(
-            self.inner.reserved().saturating_add(additional),
             Ordering::SeqCst,
         );
         self.calls
@@ -1476,9 +1465,8 @@ fn a_window_reserves_the_grid_it_materializes() {
     assert_eq!(short.reserved(), 0);
 
     // With room for the array the window keeps it while it holds the series it is evaluating.
-    let pool = Arc::new(GrowCallPool::new(1 << 20));
-    let watched: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
-    let mut execution = executor(&tree, Arc::clone(&watched));
+    let pool = pool();
+    let mut execution = executor(&tree, Arc::clone(&pool));
     execution
         .push_raw(InputId::new(0), raw_chunk(&schema, &[0], &[1.0], false))
         .unwrap();
@@ -1491,20 +1479,6 @@ fn a_window_reserves_the_grid_it_materializes() {
     assert!(
         held >= array,
         "the window gave the grid's array back: {held} bytes held, {array} reserved for the grid"
-    );
-    // A φ the plan carries as a constant has no subtree to drop and no array of its own, so the
-    // window pays for the grid it is evaluated on and nothing else.
-    let window = "native.window at root";
-    let grids = pool
-        .grows(window)
-        .into_iter()
-        .filter(|bytes| *bytes == array)
-        .count();
-    assert_eq!(
-        1,
-        grids,
-        "the window charged {grids} arrays for a constant φ: {:?}",
-        pool.grows(window)
     );
     drop(execution);
     assert_eq!(pool.reserved(), 0);
@@ -11732,404 +11706,6 @@ fn parameterized_window(
         },
         output,
     }
-}
-
-/// The parameter subtree of a parameterized window is dropped once its φ is installed, and with it
-/// the node that materialized the shared grid: the timestamps outlive that subtree, because the
-/// evaluator places every point it decides on them, so the window keeps their charge.
-#[test]
-fn a_parameterized_window_keeps_the_grid_its_dropped_parameter_materialized() {
-    let points = 1_000u64;
-    let grid = deferred_grid(0, 60_000, points);
-    let array = grid_array_bytes(&grid);
-    let schema = raw_schema();
-    let tree = NativeTree::try_new(parameterized_window(
-        input(),
-        RangeFunction::QuantileOverTime(0.5),
-        600_000,
-        Some(0),
-        eval_time(None, Arc::clone(&grid)),
-        Arc::clone(&grid),
-    ))
-    .expect("the fixture is a legal tree");
-    let pool = pool();
-    let mut execution = executor(&tree, Arc::clone(&pool));
-    execution
-        .push_raw(InputId::new(0), raw_chunk(&schema, &[0], &[1.0], true))
-        .unwrap();
-    let output = vec![execution.next_chunk().unwrap().expect("the fold answers")];
-    assert!(
-        grid.is_materialized(),
-        "the parameter did not materialize the grid it read"
-    );
-    let held = execution.state().reserved_bytes();
-    assert!(
-        held >= array,
-        "the window gave the dropped parameter's grid back: {held} bytes held, {array} reserved \
-         for the grid"
-    );
-    assert_eq!(
-        held,
-        pool.reserved(),
-        "the nodes' reservations are not what the pool holds"
-    );
-    // φ is the evaluation time, past 1 at every point but the first, so every answer is NaN: the
-    // point is where the answers come from, not what they hold.
-    let decided = decided(&output);
-    assert_eq!(
-        decided.len(),
-        points as usize,
-        "the fold answered {} of {points} points",
-        decided.len()
-    );
-    assert_eq!(
-        decided[0],
-        (0, Some(1.0)),
-        "the point whose φ is 0 answers the only sample the window holds"
-    );
-    assert!(
-        decided.iter().all(|(_, value)| value.is_some()),
-        "a point of the answer is missing"
-    );
-    drop(execution);
-    assert_eq!(pool.reserved(), 0, "the grid's charge outlived its node");
-}
-
-/// The value side of a binary expression can materialize the grid a window is evaluated on before
-/// the window's parameter arrives, as `quantile_over_time(scalar(a), m[5m]) + vector(time())` does:
-/// the window's first pull finds no parameter, and `vector(time())` materializes the shared grid
-/// for the rest of the plan. The window must not pay for those timestamps again when its parameter
-/// arrives, or a pool just big enough for one array refuses the query.
-#[test]
-fn a_parameterized_window_leaves_a_grid_its_sibling_materialized_to_that_sibling() {
-    let points = 4_096u64;
-    let run = |pool: Arc<dyn MemoryPool>| -> Result<(Vec<EvaluatedChunk>, Arc<EvalGrid>), DataFusionError> {
-        let grid = deferred_grid(0, 60_000, points);
-        let phi = evaluated_chunk_of(
-            &evaluated_schema(Arc::clone(&grid)),
-            metric(),
-            0,
-            vec![Some(0.5); points as usize],
-            true,
-        );
-        let tree = NativeTree::try_new(binary_of(
-            parameterized_window(
-                input(),
-                RangeFunction::QuantileOverTime(0.5),
-                // The one sample at 0s is in the window of every point.
-                (points as i64 - 1) * 60_000,
-                Some(0),
-                scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
-                Arc::clone(&grid),
-            ),
-            vector_of(eval_time(None, Arc::clone(&grid))),
-            binary_matching(BinaryOp::Add),
-        ))
-        .expect("the fixture is a legal tree");
-        let mut execution = executor(&tree, pool);
-        execution.push_raw(InputId::new(0), raw_chunk(&raw_schema(), &[0], &[1.0], true))?;
-        execution.push_evaluated(InputId::new(1), phi)?;
-        // The window folds nothing before its parameter answers, and the value side materializes
-        // the grid in the same pull.
-        assert!(
-            execution.next_chunk()?.is_none(),
-            "the window answered before its parameter did"
-        );
-        let chunks = execution.finish()?;
-        Ok((chunks, grid))
-    };
-
-    let observed = Arc::new(GrowCallPool::new(1 << 30));
-    let watched: Arc<dyn MemoryPool> = Arc::clone(&observed) as Arc<dyn MemoryPool>;
-    let (chunks, grid) = run(watched).expect("the run fits an unbounded pool");
-    let array = grid_array_bytes(&grid);
-    assert!(
-        grid.is_materialized(),
-        "the value side did not materialize the grid the window is evaluated on"
-    );
-    let window = "native.window at root.left";
-    let value_side = "native.time at root.right.input";
-    assert!(
-        !observed.grows(window).contains(&array),
-        "the window paid for the grid its sibling materialized: {:?}",
-        observed.grows(window)
-    );
-    // Of the nodes that read this grid, exactly one pays for its array, and only once.
-    let charges = observed
-        .grows(window)
-        .into_iter()
-        .chain(observed.grows(value_side))
-        .filter(|bytes| *bytes == array)
-        .count();
-    assert_eq!(charges, 1, "the grid's array was reserved {charges} times");
-    let expected = decided(&chunks);
-    assert_eq!(
-        expected.len(),
-        points as usize,
-        "the binary answered {} of {points} points",
-        expected.len()
-    );
-    assert!(
-        expected.iter().all(|(_, value)| value.is_some()),
-        "a point of the answer is missing"
-    );
-
-    // Exactly the peak of a run that charges the one array: the complete answer, and nothing kept.
-    let pool = bounded_pool(observed.peak_total());
-    let (budgeted, _) = run(Arc::clone(&pool)).expect("the peak is what the run holds");
-    assert_eq!(
-        decided(&budgeted),
-        expected,
-        "the budgeted run answered differently"
-    );
-    drop(budgeted);
-    assert_eq!(pool.reserved(), 0, "a complete run kept its input");
-
-    // One byte short of it: refused, and nothing is kept.
-    let short = bounded_pool(observed.peak_total() - 1);
-    let error = run(Arc::clone(&short)).expect_err("the run asked for more than it holds at once");
-    assert!(is_resources_exhausted(&error), "{error}");
-    assert_eq!(short.reserved(), 0, "a refused fold kept its input");
-}
-
-/// Two `Arc<EvalGrid>`s of the same shape are two arrays: the parameter materializes one and the
-/// window is evaluated on the other. A decoded plan binds every position to a grid of its own, and
-/// both arrays outlive the dropped parameter, so the window keeps paying for both.
-#[test]
-fn a_parameterized_window_pays_for_its_own_grid_and_the_one_its_parameter_materialized() {
-    let points = 1_000u64;
-    let grid = deferred_grid(0, 60_000, points);
-    let parameter_grid = deferred_grid(0, 60_000, points);
-    assert_eq!(
-        parameter_grid.spec(),
-        grid.spec(),
-        "the two grids are not of the same shape"
-    );
-    let array = grid_array_bytes(&grid);
-    let schema = raw_schema();
-    let tree = NativeTree::try_new(parameterized_window(
-        input(),
-        RangeFunction::QuantileOverTime(0.5),
-        (points as i64 - 1) * 60_000,
-        Some(0),
-        eval_time(None, Arc::clone(&parameter_grid)),
-        Arc::clone(&grid),
-    ))
-    .expect("the fixture is a legal tree");
-    let pool = Arc::new(GrowCallPool::new(1 << 20));
-    let watched: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
-    let mut execution = executor(&tree, Arc::clone(&watched));
-    execution
-        .push_raw(InputId::new(0), raw_chunk(&schema, &[0], &[1.0], true))
-        .unwrap();
-    let output = vec![execution.next_chunk().unwrap().expect("the fold answers")];
-    assert!(
-        parameter_grid.is_materialized(),
-        "the parameter did not materialize the grid it read"
-    );
-    assert!(
-        grid.is_materialized(),
-        "the window did not materialize the grid it is evaluated on"
-    );
-    // The node that materialized the parameter's array released its charge with the parameter; the
-    // window took the array over beside the one it is evaluated on.
-    let window = "native.window at root";
-    let grids = pool
-        .grows(window)
-        .into_iter()
-        .filter(|bytes| *bytes == array)
-        .count();
-    assert_eq!(
-        2,
-        grids,
-        "the window pays for {grids} of the two arrays its plan holds: {:?}",
-        pool.grows(window)
-    );
-    let held = execution.state().reserved_bytes();
-    assert!(
-        held >= 2 * array,
-        "the window kept {held} bytes for the two arrays its plan holds, {array} each"
-    );
-    assert_eq!(
-        held,
-        pool.reserved(),
-        "the nodes' reservations are not what the pool holds"
-    );
-    assert_eq!(
-        decided(&output).len(),
-        points as usize,
-        "the fold answered fewer points than its grid holds"
-    );
-    drop(execution);
-    assert_eq!(pool.reserved(), 0, "a grid's charge outlived its node");
-}
-
-/// The parameter of a dynamic `topk` materializes the shared grid before its values are read and is
-/// then dropped: the timestamps outlive that subtree, so the `topk` keeps their charge.
-#[test]
-fn a_parameterized_topk_keeps_the_grid_its_dropped_parameter_materialized() {
-    let points = 4u64;
-    let grid = deferred_grid(0, 60_000, points);
-    let array = grid_array_bytes(&grid);
-    let input = evaluated_input(Arc::clone(&grid));
-    // `quantile_over_time(time() - time(), m[5m])` folds a φ of zero at every point whose samples
-    // are all 1, so `scalar` answers 1 at each point and `topk` keeps its one series there.
-    let zero = scalar_binary(
-        eval_time(None, Arc::clone(&grid)),
-        eval_time(None, Arc::clone(&grid)),
-        binary_matching(BinaryOp::Sub),
-    );
-    let parameter = scalar_of(parameterized_window(
-        raw_input_with_source_index_and_ordering(1, SeriesOrdering::KeyThenTime),
-        RangeFunction::QuantileOverTime(0.5),
-        600_000,
-        None,
-        zero,
-        Arc::clone(&grid),
-    ));
-    let tree = NativeTree::try_new(NativeNode {
-        expr: NativeExpr::ParameterizedTopK {
-            input: Box::new(input.clone()),
-            op: BoundVectorOp::TopK {
-                k: 0.0,
-                top: true,
-                group: Grouping::By(Arc::from([])),
-            },
-            parameter: Box::new(parameter),
-        },
-        output: input.output.clone(),
-    })
-    .expect("the fixture is a legal tree");
-    let pool = pool();
-    let mut execution = executor(&tree, Arc::clone(&pool));
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(
-                &evaluated_schema(Arc::clone(&grid)),
-                named_metric("m", "a"),
-                0,
-                vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)],
-                true,
-            ),
-        )
-        .unwrap();
-    execution
-        .push_raw(
-            InputId::new(1),
-            raw_chunk(
-                &raw_schema(),
-                &[0, 60_000, 120_000, 180_000],
-                &[1.0; 4],
-                true,
-            ),
-        )
-        .unwrap();
-    execution.end_of_input().unwrap();
-    let output = vec![execution.next_chunk().unwrap().expect("the topk answers")];
-    assert!(
-        grid.is_materialized(),
-        "the parameter did not materialize the grid it read"
-    );
-    assert_eq!(
-        decided(&output),
-        vec![
-            (0, Some(1.0)),
-            (1, Some(2.0)),
-            (2, Some(3.0)),
-            (3, Some(4.0)),
-        ],
-        "the topk did not keep its one series at every point"
-    );
-    let values = points as usize * std::mem::size_of::<Option<f64>>();
-    let held = execution.state().reserved_bytes();
-    assert!(
-        held >= values + array,
-        "the topk gave the dropped parameter's grid back: {held} bytes held, {values} for the \
-         parameter values beside {array} for the grid"
-    );
-    assert_eq!(
-        held,
-        pool.reserved(),
-        "the nodes' reservations are not what the pool holds"
-    );
-    assert!(
-        execution.next_chunk().unwrap().is_none(),
-        "the topk answered more than its one output chunk"
-    );
-    assert_eq!(pool.reserved(), 0, "the grid's charge outlived its node");
-}
-
-/// The parameter of a dynamic `quantile` aggregate materializes the shared grid before its value
-/// is read and is then dropped: the timestamps outlive that subtree, so the aggregate keeps their
-/// charge.
-#[test]
-fn a_parameterized_aggregate_keeps_the_grid_its_dropped_parameter_materialized() {
-    let points = 4_096u64;
-    let grid = deferred_grid(0, 60_000, points);
-    let array = grid_array_bytes(&grid);
-    let zero = scalar_binary(
-        eval_time(None, Arc::clone(&grid)),
-        eval_time(None, Arc::clone(&grid)),
-        binary_matching(BinaryOp::Sub),
-    );
-    let tree = NativeTree::try_new(parameterized_aggregate(
-        evaluated_input(Arc::clone(&grid)),
-        per_point_quantile(Grouping::By(Arc::new([]))),
-        zero,
-    ))
-    .expect("the fixture is a legal tree");
-    let pool = pool();
-    let mut execution = executor(&tree, Arc::clone(&pool));
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(
-                &evaluated_schema(Arc::clone(&grid)),
-                metric(),
-                0,
-                vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)],
-                true,
-            ),
-        )
-        .unwrap();
-    execution.end_of_input().unwrap();
-    let output = vec![
-        execution
-            .next_chunk()
-            .unwrap()
-            .expect("the aggregate answers"),
-    ];
-    assert!(
-        grid.is_materialized(),
-        "the parameter did not materialize the grid it read"
-    );
-    assert_eq!(
-        decided(&output),
-        vec![
-            (0, Some(1.0)),
-            (1, Some(2.0)),
-            (2, Some(3.0)),
-            (3, Some(4.0)),
-        ],
-        "the aggregate did not answer from its one member"
-    );
-    let held = execution.state().reserved_bytes();
-    assert!(
-        held >= array,
-        "the aggregate gave the dropped parameter's grid back: {held} bytes held, {array} reserved \
-         for the grid"
-    );
-    assert_eq!(
-        held,
-        pool.reserved(),
-        "the nodes' reservations are not what the pool holds"
-    );
-    assert!(
-        execution.next_chunk().unwrap().is_none(),
-        "the aggregate answered more than its one output chunk"
-    );
-    assert_eq!(pool.reserved(), 0, "the grid's charge outlived its node");
 }
 
 /// The scalar a window reads its per-point φ from is still reserved when the values are built, so

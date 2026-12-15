@@ -450,17 +450,9 @@ impl MergeInput {
 pub(super) struct NodeBuffer {
     metrics: Arc<NodeMetrics>,
     reservation: MemoryReservation,
-    /// The grid timestamps this node pays for, one entry per grid instance: what
-    /// [`NodeBuffer::reserve_grid`] materialized and what [`NodeBuffer::assume_grids`] took over.
-    grids: Vec<GridCharge>,
-}
-
-/// A node's charge for one grid instance's timestamps. Two `Arc<EvalGrid>`s of the same spec are two
-/// arrays, so the instance the node materialized decides whose charge it is; the spec cannot.
-#[derive(Clone, Copy)]
-struct GridCharge {
-    instance: usize,
-    bytes: usize,
+    /// The bytes reserved for this node's grid timestamps, kept across every resize;
+    /// `None` until [`NodeBuffer::reserve_grid`] reserves them.
+    grid: Option<usize>,
 }
 
 impl NodeBuffer {
@@ -475,43 +467,19 @@ impl NodeBuffer {
         Self {
             metrics,
             reservation: consumer.register(pool),
-            grids: Vec::new(),
+            grid: None,
         }
     }
 
-    /// Reserves `grid`'s timestamps before this node first reads them, once per grid instance. An
+    /// Reserves `grid`'s timestamps before this node first reads them, once per node. An
     /// [`EvalGrid`] materializes them lazily and keeps them for the plan's lifetime, so the node
     /// that triggers materialization keeps the reservation; a grid already materialized was charged
-    /// by whoever did it. The `grids` record also short-circuits: a collecting window reserves on
+    /// by whoever did it. The `grid` record also short-circuits: a collecting window reserves on
     /// every chunk long before it materializes the grid at flush.
     pub(super) fn reserve_grid(&mut self, grid: &EvalGrid) -> Result<()> {
-        let instance = std::ptr::from_ref(grid).addr();
-        if grid.is_materialized() || self.grids.iter().any(|held| held.instance == instance) {
+        if self.grid.is_some() || grid.is_materialized() {
             return Ok(());
         }
-        self.charge_grid(grid)
-    }
-
-    /// Takes over the grid charges a caller has just dropped with the subtree that paid them: the
-    /// arrays they are for outlive that subtree, so their charge has to stay somewhere. A grid this
-    /// node already pays for is left alone, so an array two nodes of that subtree paid for is taken
-    /// over once.
-    fn assume_grids(&mut self, charges: &[GridCharge]) -> Result<()> {
-        for charge in charges {
-            if self
-                .grids
-                .iter()
-                .any(|held| held.instance == charge.instance)
-            {
-                continue;
-            }
-            self.grow(charge.bytes)?;
-            self.grids.push(*charge);
-        }
-        Ok(())
-    }
-
-    fn charge_grid(&mut self, grid: &EvalGrid) -> Result<()> {
         let len = usize::try_from(grid.spec().len).map_err(|_| {
             DataFusionError::Execution("grid length does not fit memory size".to_string())
         })?;
@@ -519,10 +487,7 @@ impl NodeBuffer {
             DataFusionError::Execution("grid timestamp size overflow".to_string())
         })?;
         self.grow(bytes)?;
-        self.grids.push(GridCharge {
-            instance: std::ptr::from_ref(grid).addr(),
-            bytes,
-        });
+        self.grid = Some(bytes);
         Ok(())
     }
 
@@ -533,17 +498,12 @@ impl NodeBuffer {
         Ok(())
     }
 
-    /// Sets the reservation to `bytes` plus the grid timestamps this node pays for.
+    /// Sets the reservation to `bytes` plus the grid timestamps reserved by [`Self::reserve_grid`].
     pub(super) fn resize(&mut self, bytes: usize) -> Result<()> {
         self.reservation
-            .try_resize(bytes.saturating_add(self.grid_bytes()))?;
+            .try_resize(bytes.saturating_add(self.grid.unwrap_or(0)))?;
         self.record();
         Ok(())
-    }
-
-    /// What of this node's reservation pays for grid timestamps, one array per instance.
-    fn grid_bytes(&self) -> usize {
-        self.grids.iter().map(|charge| charge.bytes).sum()
     }
 
     /// Gives `bytes` of what this node holds back to the pool.
@@ -3483,17 +3443,6 @@ impl RuntimeNode {
             total.saturating_add(child.reserved_bytes())
         })
     }
-
-    /// Appends every grid charge this subtree holds: the caller that takes them over after dropping
-    /// the subtree skips the instances it already pays for.
-    fn grid_charges(&self, charges: &mut Vec<GridCharge>) {
-        if let Some(state) = self.state() {
-            charges.extend_from_slice(&state.buffer.grids);
-        }
-        for (_, child) in self.children() {
-            child.grid_charges(charges);
-        }
-    }
 }
 
 impl RuntimeNode {
@@ -3838,17 +3787,7 @@ impl RuntimeNode {
                     // Run the parameter's evaluators' truncation check now: `unclosed` cannot
                     // reach this subtree once it is dropped.
                     parameter_node.finish_windows()?;
-                    // A grid's timestamps stay materialized for the plan's lifetime, so every charge
-                    // the parameter subtree keeps for one has to stay in the plan once that subtree
-                    // is gone. A plan decoded from the wire binds one grid instance per position, so
-                    // the parameter's array can be another of the same shape than the window's.
-                    let mut parameter_grids = Vec::new();
-                    parameter_node.grid_charges(&mut parameter_grids);
                     *parameter = None;
-                    state
-                        .buffer
-                        .assume_grids(&parameter_grids)
-                        .map_err(|error| state.context(error))?;
                 }
                 // Chunks queued by a flush of collected input go first.
                 if let Some(chunk) = state.take_output().map_err(|error| state.context(error))? {
@@ -4166,15 +4105,7 @@ impl RuntimeNode {
                     // Run the evaluators' truncation check now: `unclosed` cannot reach this
                     // subtree once it is dropped.
                     parameter_node.finish_windows()?;
-                    // A grid's timestamps outlive the parameter subtree, so this node keeps their
-                    // charge.
-                    let mut parameter_grids = Vec::new();
-                    parameter_node.grid_charges(&mut parameter_grids);
                     *parameter = None;
-                    state
-                        .buffer
-                        .assume_grids(&parameter_grids)
-                        .map_err(|error| state.context(error))?;
                 }
                 while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                     state
@@ -4258,15 +4189,7 @@ impl RuntimeNode {
                     // Run the evaluators' truncation check now: `unclosed` cannot reach this
                     // subtree once it is dropped.
                     parameter_node.finish_windows()?;
-                    // A grid's timestamps outlive the parameter subtree, so this node keeps their
-                    // charge.
-                    let mut parameter_grids = Vec::new();
-                    parameter_node.grid_charges(&mut parameter_grids);
                     *parameter = None;
-                    state
-                        .buffer
-                        .assume_grids(&parameter_grids)
-                        .map_err(|error| state.context(error))?;
                 }
                 while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                     state
