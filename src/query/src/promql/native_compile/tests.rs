@@ -5215,9 +5215,8 @@ fn zero_grid_anchored_window_keeps_the_multiple_it_holds_past_the_step() {
 fn zero_grid_nested_anchored_window_of_an_empty_parent_reads_no_point() {
     for body in [
         "vector(1)".to_string(),
-        format!(
-            "vector(1) - on() (vector(2) or label_replace(vector(3), \"k\", \"b\", \"src\", \".*\"))"
-        ),
+        "vector(1) - on() (vector(2) or label_replace(vector(3), \"k\", \"b\", \"src\", \".*\"))"
+            .to_string(),
     ] {
         let query =
             format!("sum_over_time(sum_over_time(({body})[2m:5m] @ 600)[1m:5m] @ 9223372036860)");
