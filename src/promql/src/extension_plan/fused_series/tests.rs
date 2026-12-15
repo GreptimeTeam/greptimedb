@@ -11499,8 +11499,13 @@ async fn a_round_tripped_parameterized_window_folds_each_point_with_its_own_para
         .iter()
         .map(|row| row.1.expect("every grid point answers"))
         .collect::<Vec<_>>();
+    let expected = [3.0, 3.4, 3.8, 4.2, 4.6];
+    assert_eq!(expected.len(), values.len(), "{values:?}");
     assert!(
-        values.windows(2).all(|pair| pair[0] < pair[1]),
-        "each point folds with its own φ, so the answers differ: {values:?}"
+        values
+            .iter()
+            .zip(expected)
+            .all(|(value, expected)| (expected - value).abs() < 1e-9),
+        "each point folds the five samples with its own φ: {values:?} is not {expected:?}"
     );
 }
