@@ -49,6 +49,7 @@ const SEGMENT_SIZE: usize = size_of::<u16>();
 impl Posting {
     /// Adds `start..=end` and returns the estimated memory growth.
     fn push(&mut self, start: u32, end: u32) -> usize {
+        debug_assert!(start >= self.last_segment);
         if end <= self.last_segment {
             return 0;
         }
@@ -221,6 +222,7 @@ impl ExternalSorter {
             *segment_index_range.start() as u32,
             *segment_index_range.end() as u32,
         );
+        debug_assert!(start <= end);
         match self.values_buffer.get_mut(value) {
             Some(posting) => posting.push(start, end),
             None => {
@@ -248,6 +250,7 @@ impl ExternalSorter {
             if posting.segments.is_empty() {
                 posting.segments.insert(posting.last_segment);
             }
+            debug_assert_eq!(posting.segments.max(), Some(posting.last_segment));
             (value, Bitmap::Roaring(posting.segments))
         })
     }
