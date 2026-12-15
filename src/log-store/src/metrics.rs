@@ -204,10 +204,10 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// How long an append of the object store logstore waits in the `durable`
-    /// mode, from its request until the store acknowledges it. The time until
-    /// the caller polls its ticket is not included, and an append whose caller
-    /// dropped the ticket before the acknowledgement is not observed.
+    /// How long the object store logstore takes to acknowledge an append in
+    /// the `durable` mode: from just before the append is queued until the
+    /// store answers it, whenever the caller polls its ticket. The store skips
+    /// the sample if it finds the ticket dropped just before it answers.
     ///
     /// The wait is one seal plus every earlier object plus one create, so with
     /// the default 100ms flush interval it sits in the tens of milliseconds;
