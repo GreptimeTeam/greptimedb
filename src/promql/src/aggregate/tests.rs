@@ -3167,6 +3167,42 @@ fn sum_by_job_does_not_collide_a_reset_in_one_job_with_none_in_another() {
     }
 }
 
+/// A point poisoned after an add drops its compensation, and the tracked state releases it too:
+/// otherwise the export of that point is charged for a compensation it no longer holds.
+#[test]
+fn a_point_poisoned_after_an_add_releases_its_compensation() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let custom = |sum| {
+        histogram_sample(
+            CUSTOM_BUCKETS,
+            &[(0, 1.0)],
+            &[1.0],
+            1.0,
+            sum,
+            CounterResetHint::Unknown,
+        )
+    };
+    let exponential = histogram_sample(0, &[(0, 1.0)], &[], 1.0, 2.0, CounterResetHint::Unknown);
+    let input = [
+        histogram_series(&schema, "a", vec![(0, custom(3.0))]),
+        histogram_series(&schema, "b", vec![(0, custom(5.0))]),
+        histogram_series(&schema, "c", vec![(0, exponential)]),
+    ];
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        for series in &input {
+            aggregator.update(series).unwrap();
+        }
+        let evidence = aggregator.histogram_evidence(0, 0, 0).expect("a state");
+        assert!(evidence.poisoned, "{op:?}: {evidence:?}");
+        assert_eq!(
+            aggregator.state_bytes(),
+            aggregator.recounted_state_bytes(),
+            "{op:?}"
+        );
+    }
+}
+
 /// A poisoned point answers nothing, so its hints neither contradict nor agree: like its
 /// reconciliation, the collision stays out of the summary -- and the point is removed anyway.
 #[test]
