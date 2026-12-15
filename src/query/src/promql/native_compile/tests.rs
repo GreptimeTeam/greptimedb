@@ -4977,30 +4977,38 @@ fn zero_grid_selector_body_reads_a_typed_empty_input() {
 }
 
 /// A subquery nested in a window that names no point has no point of its own either, even when its
-/// own window is `@`-anchored: an anchor cannot give a fold an instant its parent never names, so a
-/// literal body stays unevaluated and the answer is nothing. Where the parent does name the
-/// anchored instant, the same nested fold answers its body.
+/// own window is `@`-anchored: an anchor cannot give a fold an instant its parent never names, so
+/// the body is read as the typed empty input and no series is opened for it at all. Where the
+/// parent does name the anchored instant, the same nested fold opens one series and closes it once.
 #[test]
 fn zero_grid_anchored_subquery_of_an_empty_window_names_no_point() {
     let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 600)[1m:5m] offset 20s)";
     let empty = try_execute_compiled_at(query, 720, Vec::new())
         .unwrap_or_else(|error| panic!("`{query}` failed at an empty window: {error}"));
     assert!(
-        answered(&empty).is_empty(),
-        "`{query}` answered {empty:?} at an empty window"
+        empty.is_empty(),
+        "`{query}` handed over {empty:?} although its typed empty body opens no series"
     );
-    assert_eq!(empty.len(), 1, "`{query}` did not close its series once");
-    assert!(empty[0].is_last, "`{query}` lost the closing chunk");
 
     // At 620s the enclosing window names the 5m boundary at 600s, so the anchored fold reads its
     // literal there.
+    let named = try_execute_compiled_at(query, 620, Vec::new())
+        .unwrap_or_else(|error| panic!("`{query}` failed at a named point: {error}"));
     assert_eq!(
-        answered(
-            &try_execute_compiled_at(query, 620, Vec::new())
-                .unwrap_or_else(|error| panic!("`{query}` failed at a named point: {error}"))
-        ),
+        answered(&named),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "`{query}` lost the sample its named point reads"
+    );
+    let closing: Vec<&EvaluatedChunk> = named.iter().filter(|chunk| chunk.is_last).collect();
+    assert_eq!(
+        closing.len(),
+        1,
+        "`{query}` did not close its live series exactly once"
+    );
+    assert_eq!(
+        answered(std::slice::from_ref(closing[0])),
+        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
+        "`{query}` closed a series that answered nothing"
     );
 }
 
