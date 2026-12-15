@@ -1642,7 +1642,6 @@ impl PromPlanner {
             Arc::clone(&grid),
             // An aggregate's state depends on it: a `sum` over histograms is not a float sum.
             statement_kind,
-            reads_nothing,
         ) {
             Ok(v) => v,
             Err(DataFusionError::NotImplemented(_)) => {

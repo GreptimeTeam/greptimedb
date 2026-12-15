@@ -1977,11 +1977,10 @@ fn window_modifier_supported(input: &NativeNode, op: &BoundWindow) -> bool {
 /// through [`fold_offset`] so a query refused here keeps the plan it had instead of failing while
 /// the runtime is built.
 ///
-/// A window that names no point reads none, so it needs no representable fold offset: refusing it
-/// would decline a statement whose answer is nothing.
+/// A window that names no point reads none: [`fold_offset`] answers zero for it, so the check does
+/// not decline a statement whose answer is nothing.
 fn window_fold_offset_fits(op: &BoundWindow) -> bool {
-    let grid = op.output_grid.spec();
-    grid.len == 0 || fold_offset(grid, op.window).is_ok()
+    fold_offset(op.output_grid.spec(), op.window).is_ok()
 }
 
 /// Stack reserve before a tree walk grows its stack. Trees have no depth limit, and in a debug build

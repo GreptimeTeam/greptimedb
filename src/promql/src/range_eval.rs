@@ -747,13 +747,7 @@ impl RangeEvaluator {
         if let Some(modifier) = window.modifier {
             check_modifier(input, modifier, function)?;
         }
-        // A grid of no points runs no kernel, so the offset a kernel would apply to a sample is
-        // never needed: the placeholder only satisfies the kernel's signature.
-        let fold_offset = if grid.spec().len == 0 {
-            0
-        } else {
-            fold_offset(grid.spec(), window)?
-        };
+        let fold_offset = fold_offset(grid.spec(), window)?;
         let step_invariant = !parameterized && !matches!(function, RangeFunction::PredictLinear(_));
         // A modified window corrects counters over the samples it holds rather than through the
         // reset index, and has no batch form.
@@ -803,14 +797,7 @@ impl RangeEvaluator {
             (Some(_), true) => Replay::Once,
             (Some(_), false) => Replay::EveryPoint,
         };
-        // A grid of no points reads no window, so its fold offset is never applied to a sample: a
-        // window whose anchor and offset do not fit `i64` still names no instant, and the offset
-        // recorded here is not one a real point is read through.
-        window.offset_ms = if grid.spec().len == 0 {
-            0
-        } else {
-            fold_offset(grid.spec(), window)?
-        };
+        window.offset_ms = fold_offset(grid.spec(), window)?;
         let output_schema = Arc::new(SeriesSchema {
             fields: input.fields.clone(),
             eval_grid: Some(grid.clone()),
@@ -1893,8 +1880,13 @@ pub(crate) fn check_modifier(
 }
 
 /// The offset samples are shifted by: the selector offset, or for `@` the offset that places
-/// the anchored window at the first grid point. Shared with the native admission predicate.
+/// the anchored window at the first grid point. A grid of no points reads no sample and has no
+/// fold offset, so it answers zero rather than refusing a window nobody reads. Shared with the
+/// native admission predicate.
 pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
+    if grid.len == 0 {
+        return Ok(0);
+    }
     let Some(anchor) = window.anchor_ms else {
         return Ok(window.offset_ms);
     };
@@ -1924,9 +1916,8 @@ pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Resu
             "subquery step must be positive, got {step_ms} ms"
         )));
     }
-    // An empty parent names no instant, so no window of its is read and its fold offset is never
-    // needed: an anchor and an offset that do not fit `i64` describe a window nobody reads, and
-    // failing on it would refuse a statement whose answer is nothing.
+    // An empty parent names no instant, so no window of its is read: it derives no child point
+    // and keeps its own start, which the boundary arithmetic below cannot do without a last point.
     if outer.len == 0 {
         return GridSpec::try_new(outer.start_ms, step_ms, 0)
             .map_err(|error| DataFusionError::External(Box::new(error)));

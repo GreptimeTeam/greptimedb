@@ -5150,9 +5150,9 @@ fn an_anchored_window_over_a_grid_of_no_points_closes_without_a_row() {
     );
 }
 
-/// An empty parent grid names no instant, so it has no fold offset to derive a child point from:
-/// an anchor and an offset whose difference does not fit `i64` describe a window nobody reads, and
-/// the child grid stays empty instead of failing the statement.
+/// An empty parent grid names no instant, so it has no fold offset and no child point: an anchor
+/// and an offset whose difference does not fit `i64` describe a window nobody reads, and the child
+/// grid stays empty instead of failing the statement.
 #[test]
 fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
     let extreme_anchor = 9_223_372_036_854_775;
@@ -5169,9 +5169,18 @@ fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
             anchor_ms: Some(anchor),
             modifier: None,
         };
+        assert_eq!(
+            super::fold_offset(outer, window).expect("an empty grid names no fold offset"),
+            0,
+            "an empty parent grid named a fold offset"
+        );
         assert!(
-            super::fold_offset(outer, window).is_err(),
-            "the fixture does not overflow the fold offset"
+            super::fold_offset(
+                GridSpec::try_new(start, 300_000, 1).expect("a one-point parent grid"),
+                window
+            )
+            .is_err(),
+            "the fixture does not overflow a non-empty fold offset"
         );
         let derived = subquery_grid(outer, window, 300_000)
             .unwrap_or_else(|error| panic!("an empty parent failed on its fold offset: {error}"));
@@ -5180,7 +5189,7 @@ fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
     }
 }
 
-/// A grid of no points reads no window, so its fold offset is never applied to a sample: a window
+/// A grid of no points reads no window, so it has no fold offset to apply to a sample: a window
 /// whose anchor and offset do not fit `i64` still builds an evaluator that answers nothing and
 /// closes once. A grid that does name a point keeps refusing that window.
 #[test]
@@ -5193,9 +5202,10 @@ fn an_empty_grid_replays_no_window_without_a_representable_fold_offset() {
         modifier: None,
     };
     let empty = grid(i64::MAX, 300_000, 0);
-    assert!(
-        super::fold_offset(empty.spec(), window).is_err(),
-        "the fixture does not overflow the fold offset"
+    assert_eq!(
+        super::fold_offset(empty.spec(), window).expect("an empty grid names no fold offset"),
+        0,
+        "an empty grid named a fold offset"
     );
     let mut evaluator = RangeEvaluator::try_new(&schema, empty, window, RangeFunction::SumOverTime)
         .unwrap_or_else(|error| panic!("an empty grid failed on its fold offset: {error}"));
@@ -5212,6 +5222,10 @@ fn an_empty_grid_replays_no_window_without_a_representable_fold_offset() {
     );
 
     let one = grid(i64::MAX, 300_000, 1);
+    assert!(
+        super::fold_offset(one.spec(), window).is_err(),
+        "the fixture does not overflow a non-empty fold offset"
+    );
     assert!(
         RangeEvaluator::try_new(&schema, one, window, RangeFunction::SumOverTime).is_err(),
         "a grid that names a point admitted an unrepresentable fold offset"
