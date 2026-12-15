@@ -78,6 +78,13 @@ SELECT VARIABLE_VALUE
 FROM INFORMATION_SCHEMA.SESSION_VARIABLES
 WHERE VARIABLE_NAME = 'wait_timeout';
 
+-- MySQL compatibility variables are reported only on the MySQL channel.
+-- SQLNESS PROTOCOL POSTGRES
+SELECT VARIABLE_NAME, VARIABLE_VALUE
+FROM INFORMATION_SCHEMA.SESSION_VARIABLES
+WHERE VARIABLE_NAME IN ('transaction_isolation', 'sql_mode', 'max_execution_time')
+ORDER BY VARIABLE_NAME;
+
 -- `query.*` options report the engine's effective value, so an option the
 -- session never set shows its default instead of going missing.
 SELECT VARIABLE_NAME, VARIABLE_VALUE

@@ -33,7 +33,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter as DfRecordBatch
 use datatypes::schema::SchemaRef;
 use datatypes::value::Value;
 use datatypes::vectors::{StringVector, VectorRef};
-use session::context::QueryContextRef;
+use session::context::{Channel, QueryContextRef};
 use snafu::ResultExt;
 use store_api::storage::{ScanRequest, TableId};
 use table::TableRef;
@@ -134,10 +134,12 @@ impl InformationSchemaSessionVariables {
             ),
             (SKIP_WAL.to_string(), query_ctx.skip_wal().to_string()),
         ];
-        rows.extend(
-            session::mysql_variables::compatibility_variables()
-                .map(|(name, value)| (name.to_string(), value.to_string())),
-        );
+        if query_ctx.channel() == Channel::Mysql {
+            rows.extend(
+                session::mysql_variables::compatibility_variables()
+                    .map(|(name, value)| (name.to_string(), value.to_string())),
+            );
+        }
 
         // `query.*` options report the engine's effective value.
         if let Some(query_options) = self.query_options.as_ref() {
@@ -239,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reports_the_bound_session_values() {
-        let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        let query_ctx = QueryContext::with_channel(DEFAULT_CATALOG_NAME, "public", Channel::Mysql);
         query_ctx.set_query_timeout(std::time::Duration::from_millis(2000));
         query_ctx.set_timezone(parse_timezone(Some("Asia/Shanghai")));
         query_ctx.set_skip_wal(true);
@@ -267,6 +269,18 @@ mod tests {
 +-----------------------+-----------------------------------------------------------------------------------------------------------------------+",
             batches.pretty_print().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_postgres_session_omits_mysql_compatibility_values() {
+        let query_ctx =
+            QueryContext::with_channel(DEFAULT_CATALOG_NAME, "public", Channel::Postgres);
+        let table = InformationSchemaSessionVariables::new(Some(Arc::new(query_ctx)), None);
+        let text = collect(&table).await.pretty_print().unwrap();
+
+        assert!(text.contains("| max_execution_time"), "{text}");
+        assert!(!text.contains("| transaction_isolation"), "{text}");
+        assert!(!text.contains("| sql_mode"), "{text}");
     }
 
     #[tokio::test]
