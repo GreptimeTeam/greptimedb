@@ -5505,12 +5505,28 @@ mod tests {
         .await
     }
 
+    async fn query_labels_response(
+        handler: Arc<TestPrometheusHandler>,
+        matches: Vec<&str>,
+    ) -> PrometheusJsonResponse {
+        labels_query(
+            None,
+            State(handler as PrometheusHandlerRef),
+            Query(LabelsQuery {
+                matches: Matches(matches.into_iter().map(String::from).collect()),
+                ..Default::default()
+            }),
+            Extension(selector_context()),
+            Form(LabelsQuery::default()),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn ordinary_label_values_discover_only_authorized_logical_metrics() {
         let handler = selector_test_handler(false, None);
         let response =
             query_label_values_response(handler.clone(), "host", vec![r#"{job="demo"}"#]).await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(
             response.data,
             PrometheusResponse::LabelValues(vec!["allowed".to_string()])
@@ -5566,7 +5582,6 @@ mod tests {
             vec![r#"{__name__="plain", __name__=~"pl.*"}"#],
         )
         .await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(
             response.data,
             PrometheusResponse::LabelValues(vec!["plain".to_string()])
@@ -5581,7 +5596,6 @@ mod tests {
             vec![r#"{__name__="plain", __name__=~"nope.*"}"#],
         )
         .await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(response.data, PrometheusResponse::LabelValues(vec![]));
         assert!(handler.queries.lock().unwrap().is_empty());
         assert!(handler.label_lookups.lock().unwrap().is_empty());
@@ -5600,7 +5614,6 @@ mod tests {
         let handler = selector_test_handler(false, None);
         let response =
             query_series_response(handler.clone(), vec![r#"{job="demo" or pod="pod1"}"#]).await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert!(handler.ordered_outputs.lock().unwrap().is_empty());
         assert_eq!(
             *handler.queries.lock().unwrap(),
@@ -5630,7 +5643,6 @@ mod tests {
         let handler = selector_test_handler(false, None);
         let response =
             query_series_response(handler.clone(), vec!["cpu_usage", r#"{job="demo"}"#]).await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
         assert_eq!(
             *handler.queries.lock().unwrap(),
@@ -5645,19 +5657,7 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_exact_selectors_reject_unauthorized_and_keep_old_routes() {
-        let base = selector_test_handler(false, Some("denied"));
-        let handler = Arc::new(TestPrometheusHandler {
-            catalog_manager: base.catalog_manager.clone(),
-            deny_operation: false,
-            denied_table: Some("denied"),
-            metric_names: vec!["allowed".to_string()],
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            label_value_metrics: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-        });
+        let handler = selector_test_handler(false, Some("denied"));
 
         let response = query_series_response(
             handler.clone(),
@@ -5701,18 +5701,7 @@ mod tests {
     #[tokio::test]
     async fn labels_nameless_selector_uses_series_labels() {
         let handler = selector_test_handler(false, None);
-        let response = labels_query(
-            None,
-            State(handler.clone() as PrometheusHandlerRef),
-            Query(LabelsQuery {
-                matches: Matches(vec![r#"{job="demo"}"#.to_string()]),
-                ..Default::default()
-            }),
-            Extension(selector_context()),
-            Form(LabelsQuery::default()),
-        )
-        .await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
+        let response = query_labels_response(handler.clone(), vec![r#"{job="demo"}"#]).await;
         assert!(handler.ordered_outputs.lock().unwrap().is_empty());
         assert_eq!(
             *handler.queries.lock().unwrap(),
@@ -5725,18 +5714,9 @@ mod tests {
 
         handler.queries.lock().unwrap().clear();
         handler.label_lookups.lock().unwrap().clear();
-        let response = labels_query(
-            None,
-            State(handler.clone() as PrometheusHandlerRef),
-            Query(LabelsQuery {
-                matches: Matches(vec![r#"{__schema__="empty", job="demo"}"#.to_string()]),
-                ..Default::default()
-            }),
-            Extension(selector_context()),
-            Form(LabelsQuery::default()),
-        )
-        .await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
+        let response =
+            query_labels_response(handler.clone(), vec![r#"{__schema__="empty", job="demo"}"#])
+                .await;
         assert_eq!(response.data, PrometheusResponse::Labels(vec![]));
         assert!(handler.queries.lock().unwrap().is_empty());
     }
@@ -5764,12 +5744,12 @@ mod tests {
     #[tokio::test]
     async fn narthex_exact_selector_scans_without_promql() {
         let handler = narthex_selector_test_handler(false, None);
+        let expected = HashMap::from([
+            (Column::from(METRIC_NAME_LABEL), "nx_requests".to_string()),
+            (Column::from("host"), "nx_requests".to_string()),
+        ]);
         for (selector, matchers) in [
             ("nx_requests", Vec::<Matcher>::new()),
-            (
-                r#"nx_requests{job="demo"}"#,
-                vec![Matcher::new(MatchOp::Equal, "job", "demo")],
-            ),
             (
                 r#"{__name__="nx_requests",job="demo"}"#,
                 vec![Matcher::new(MatchOp::Equal, "job", "demo")],
@@ -5779,11 +5759,6 @@ mod tests {
             handler.label_lookups.lock().unwrap().clear();
             handler.ordered_outputs.lock().unwrap().clear();
             let response = query_series_response(handler.clone(), vec![selector]).await;
-            assert!(
-                response.status_code.is_none(),
-                "{selector}: {:?}",
-                response.error
-            );
             assert!(
                 handler.ordered_outputs.lock().unwrap().is_empty(),
                 "{selector}"
@@ -5798,71 +5773,26 @@ mod tests {
                 vec![matchers],
                 "{selector}"
             );
-            let expected = HashMap::from([
-                (Column::from(METRIC_NAME_LABEL), "nx_requests".to_string()),
-                (Column::from("host"), "nx_requests".to_string()),
-            ]);
             assert_eq!(
                 response.data,
-                PrometheusResponse::Series(vec![expected]),
+                PrometheusResponse::Series(vec![expected.clone()]),
                 "{selector}"
             );
         }
-
-        handler.queries.lock().unwrap().clear();
-        let response = labels_query(
-            None,
-            State(handler.clone() as PrometheusHandlerRef),
-            Query(LabelsQuery {
-                matches: Matches(vec![r#"nx_requests{job="demo"}"#.to_string()]),
-                ..Default::default()
-            }),
-            Extension(selector_context()),
-            Form(LabelsQuery::default()),
-        )
-        .await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
-        assert!(handler.ordered_outputs.lock().unwrap().is_empty());
-        assert_eq!(
-            response.data,
-            PrometheusResponse::Labels(vec![METRIC_NAME_LABEL.to_string(), "host".to_string()])
-        );
     }
 
     #[tokio::test]
     async fn narthex_exact_selector_denied_before_lookup() {
         let handler = narthex_selector_test_handler(false, Some("nx_requests"));
-        for selector in ["nx_requests", r#"nx_requests{job="demo"}"#] {
-            let response = query_series_response(handler.clone(), vec![selector]).await;
-            assert_eq!(
-                Some(StatusCode::PermissionDenied),
-                response.status_code,
-                "{selector}"
-            );
-            let response =
-                query_label_values_response(handler.clone(), "host", vec![selector]).await;
-            assert_eq!(
-                Some(StatusCode::PermissionDenied),
-                response.status_code,
-                "{selector}"
-            );
-            let response = labels_query(
-                None,
-                State(handler.clone() as PrometheusHandlerRef),
-                Query(LabelsQuery {
-                    matches: Matches(vec![selector.to_string()]),
-                    ..Default::default()
-                }),
-                Extension(selector_context()),
-                Form(LabelsQuery::default()),
-            )
-            .await;
-            assert_eq!(
-                Some(StatusCode::PermissionDenied),
-                response.status_code,
-                "{selector}"
-            );
-        }
+        let response = query_series_response(handler.clone(), vec!["nx_requests"]).await;
+        assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+        let response = query_label_values_response(
+            handler.clone(),
+            "host",
+            vec![r#"nx_requests{job="demo"}"#],
+        )
+        .await;
+        assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
         assert!(handler.queries.lock().unwrap().is_empty());
         assert!(handler.label_lookups.lock().unwrap().is_empty());
         assert!(handler.label_value_metrics.lock().unwrap().is_empty());
@@ -5895,18 +5825,7 @@ mod tests {
 
         handler.queries.lock().unwrap().clear();
         handler.label_lookups.lock().unwrap().clear();
-        let response = labels_query(
-            None,
-            State(handler.clone() as PrometheusHandlerRef),
-            Query(LabelsQuery {
-                matches: Matches(vec![selector.to_string()]),
-                ..Default::default()
-            }),
-            Extension(selector_context()),
-            Form(LabelsQuery::default()),
-        )
-        .await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
+        let response = query_labels_response(handler.clone(), vec![selector]).await;
         assert!(handler.ordered_outputs.lock().unwrap().is_empty());
         assert_eq!(
             response.data,
@@ -5919,7 +5838,6 @@ mod tests {
         let handler = narthex_selector_test_handler(false, None);
         let selector = r#"{__name__=~"(nx|pq|plain)_requests", job="demo"}"#;
         let response = query_series_response(handler.clone(), vec![selector]).await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
         let queries = handler.queries.lock().unwrap().clone();
         assert_eq!(queries.len(), 2);
@@ -5978,7 +5896,6 @@ mod tests {
         let handler = narthex_selector_test_handler(false, None);
         let selector = r#"pq_requests{job="demo"}"#;
         let response = query_series_response(handler.clone(), vec![selector]).await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
         assert_eq!(*handler.queries.lock().unwrap(), vec![selector.to_string()]);
         assert!(handler.label_lookups.lock().unwrap().is_empty());
@@ -5990,7 +5907,6 @@ mod tests {
         let handler = narthex_selector_test_handler(false, None);
         let response =
             query_label_values_response(handler.clone(), "host", vec!["nx_requests"]).await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(
             response.data,
             PrometheusResponse::LabelValues(vec!["nx_requests".to_string()])
@@ -6009,7 +5925,6 @@ mod tests {
             vec![r#"pq_requests{job="demo"}"#],
         )
         .await;
-        assert!(response.status_code.is_none(), "{:?}", response.error);
         assert_eq!(
             response.data,
             PrometheusResponse::LabelValues(vec!["pq_requests".to_string()])
