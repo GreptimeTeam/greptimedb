@@ -1490,12 +1490,7 @@ impl RangeEvaluator {
             )
         });
         let spec = self.grid.spec();
-        let ends = match self.replay {
-            Replay::PerPoint => i128::from(spec.len),
-            // An anchored or smoothing point is only ever the first one, and a grid of no points
-            // has none to take its window from.
-            Replay::Once | Replay::EveryPoint => i128::from(spec.len.min(1)),
-        };
+        let ends = i128::from(self.points_read());
         let (start, step) = (i128::from(spec.start_ms), i128::from(spec.step_ms));
         let lowest = i128::from(timestamp) - after;
         let highest = i128::from(timestamp) + i128::from(self.window.range_ms) + before;
@@ -1744,11 +1739,11 @@ impl RangeEvaluator {
     }
 
     /// The number of leading grid points whose windows are read; an anchored selector reads only
-    /// the first, and a grid of no points has none to read.
+    /// the first.
     fn points_read(&self) -> usize {
         match self.replay {
             Replay::PerPoint => self.grid.spec().len as usize,
-            Replay::Once | Replay::EveryPoint => usize::from(self.grid.spec().len > 0),
+            Replay::Once | Replay::EveryPoint => 1,
         }
     }
 }
@@ -1880,13 +1875,8 @@ pub(crate) fn check_modifier(
 }
 
 /// The offset samples are shifted by: the selector offset, or for `@` the offset that places
-/// the anchored window at the first grid point. A grid of no points reads no sample and has no
-/// fold offset, so it answers zero rather than refusing a window nobody reads. Shared with the
-/// native admission predicate.
+/// the anchored window at the first grid point. Shared with the native admission predicate.
 pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
-    if grid.len == 0 {
-        return Ok(0);
-    }
     let Some(anchor) = window.anchor_ms else {
         return Ok(window.offset_ms);
     };
@@ -1905,19 +1895,15 @@ pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
 /// `step_ms` after `start - F - range` up to the last window end, where `F` is the fold offset
 /// of `window`; with `@`, the only window end is `start - F`.
 ///
-/// The grid names no point -- [`GridSpec::len`] is zero and it is the one description of that
-/// state, so a caller never invents a point of its own -- when no multiple falls in the windows,
-/// and whenever `outer` itself names no point: nothing reads a grid whose parent is empty.
-/// A boundary past `i64` is not an error then: the grid names no point, so its start describes
-/// where the windows would resume and `outer.start_ms` is what says that.
+/// The grid names no point -- [`GridSpec::len`] is zero -- when no multiple falls in the windows,
+/// or when `outer` itself names no point. A boundary past `i64` is not an error then: `outer`'s
+/// start says where the windows would resume.
 pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Result<GridSpec> {
     if step_ms <= 0 {
         return Err(DataFusionError::Plan(format!(
             "subquery step must be positive, got {step_ms} ms"
         )));
     }
-    // An empty parent names no instant, so no window of its is read: it derives no child point
-    // and keeps its own start, which the boundary arithmetic below cannot do without a last point.
     if outer.len == 0 {
         return GridSpec::try_new(outer.start_ms, step_ms, 0)
             .map_err(|error| DataFusionError::External(Box::new(error)));
@@ -1932,8 +1918,6 @@ pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Resu
     let first = ((start - fold_offset - i128::from(window.range_ms)).div_euclid(step) + 1) * step;
     let last = last_eval - fold_offset;
     let (start_ms, len) = if first > last {
-        // No point is read, so a boundary past `i64` is not an error: it only says where the
-        // windows would resume, and the parent's start says that when the boundary cannot.
         (i64::try_from(first).unwrap_or(outer.start_ms), 0)
     } else {
         let len = u64::try_from((last - first) / step + 1)

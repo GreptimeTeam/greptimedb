@@ -25,15 +25,14 @@
 use std::sync::Arc;
 
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::series_frame::raw_series_frame_schema_with_ordering;
+use common_query::series_frame::frame_schema_with;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
 use datafusion::common::{DFSchema, DFSchemaRef};
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
+use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
 use datatypes::series::time::EvalGrid;
-use store_api::region_engine::RawLabelSource;
 
 use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
@@ -578,8 +577,9 @@ fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput
         .find(|input| input.source_index == source_index)
 }
 
-/// Whether `plan` is the typed empty input of a discovered selector that matched no table: an
-/// `EmptyRelation` declaring the raw explicit-label frame.
+/// Whether `plan` is a typed empty input: an `EmptyRelation` declaring an explicit-label series
+/// frame, raw for a discovered selector that matched no table or evaluated for a subquery body
+/// whose grid names no point.
 pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
     let LogicalPlan::EmptyRelation(relation) = plan else {
         return false;
@@ -590,14 +590,13 @@ pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
     let Ok(declaration) = SeriesFrameDeclaration::parse(relation.schema.as_arrow()) else {
         return false;
     };
-    if declaration.content() != FrameContent::Raw
-        || declaration.labels() != FrameLabelMode::Explicit
-    {
+    if declaration.labels() != FrameLabelMode::Explicit {
         return false;
     }
-    let Ok(frame) = raw_series_frame_schema_with_ordering(
+    let Ok(frame) = frame_schema_with(
         declaration.series(),
-        &RawLabelSource::Explicit,
+        FrameLabelMode::Explicit,
+        None,
         NATIVE_ORDERING,
     ) else {
         return false;

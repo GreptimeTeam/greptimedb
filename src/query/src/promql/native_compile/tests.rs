@@ -42,8 +42,8 @@ use promql_parser::parser::{
 };
 
 use super::{
-    CompiledInput, CompiledTree, SelectorRequirement, SelectorTiming, compile, compile_selectors,
-    compile_statement, validate_inputs,
+    CompiledInput, CompiledInputOrigin, CompiledTree, SelectorRequirement, SelectorTiming, compile,
+    compile_selectors, compile_statement, validate_inputs,
 };
 
 /// Whether a matching names its labels with `on` (`true`) or `ignoring` (`false`), and which.
@@ -3002,25 +3002,35 @@ fn a_subquery_grid_follows_its_range_step_and_offset() {
     }
 }
 
-/// The body of a subquery that names no evaluation point keeps its own fields and binds every
-/// selector to a read of nothing, which is what leaves the fold's answer to the kernel.
+/// The body of a subquery that names no evaluation point is replaced by one typed empty evaluated
+/// input with the body's fields; no body node and no selector read remains in the tree.
 #[test]
 fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
     let compiled = compile_float_selectors("rate(x[1ms:1m] @ 0.001)")
         .expect("a subquery that names no evaluation point compiles");
     let (body, op) = root_window(&compiled.tree);
     assert_eq!(compiled.inputs.len(), 1);
+    assert_eq!(
+        compiled.inputs[0].origin,
+        CompiledInputOrigin::TypedEmpty {
+            layout_binding: Some(0)
+        }
+    );
     assert!(
-        compiled
-            .inputs
-            .iter()
-            .all(|input| input.requirement.reads_nothing),
-        "a selector of the body still reads the table"
+        matches!(body.expr, NativeExpr::Input(_)),
+        "the window still runs a body: {:?}",
+        body.expr
+    );
+    let input_schema = evaluated(body);
+    assert_eq!(
+        input_schema.fields.as_ref(),
+        raw_schema().fields.as_ref(),
+        "the typed empty input lost the body's fields"
     );
     assert_eq!(
-        evaluated(body).fields.as_ref(),
-        raw_schema().fields.as_ref(),
-        "the body lost its own fields"
+        input_schema.eval_grid.as_ref().map(|grid| grid.spec().len),
+        Some(0),
+        "the typed empty input is not on the empty child grid"
     );
     let spec = op.output_grid.spec();
     assert_eq!(
@@ -3030,15 +3040,13 @@ fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
     );
 }
 
-/// The one point the body is evaluated at lies outside every window the fold reads, whatever the
-/// subquery's offset or anchor does to those windows. A body that publishes without reading any
-/// sample must therefore still answer nothing, and the enclosing expression answers exactly what an
-/// empty input means to it: `or` answers its other operand, `absent_over_time` answers 1.
+/// A zero-point subquery window answers nothing, whatever its offset or anchor does to the
+/// windows, and the enclosing expression answers what an empty fold means to it: `or` answers its
+/// other operand, `absent_over_time` answers 1.
 #[test]
 fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
     let chunks = || vec![a_raw_chunk(&[10_000, 55_000, 60_000], &[1.0, 7.0, 3.0])];
-    // `(52s, 58s]` holds no multiple of the 30s step, so the subquery names no evaluation point,
-    // and the point its body is evaluated at must not be shifted into that window either.
+    // `(52s, 58s]` holds no multiple of the 30s step, so the subquery names no evaluation point.
     for query in [
         "sum_over_time(vector(1)[6s:30s] offset 2s)",
         "sum_over_time(vector(1)[6s:30s] @ 58)",
@@ -3096,7 +3104,6 @@ fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
 /// answers 1 because its presence fold is empty, and `or` answers the operand that has samples.
 #[test]
 fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
-    let chunks = || vec![a_raw_chunk(&[10_000], &[3.0])];
     for function in [
         "avg_over_time",
         "count_over_time",
@@ -3108,7 +3115,7 @@ fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
         "sum_over_time",
     ] {
         let query = format!("{function}(a[1s:20s])");
-        let points = answered(&try_execute_compiled_at(&query, 10, chunks()).unwrap());
+        let points = answered(&try_execute_compiled_at(&query, 10, Vec::new()).unwrap());
         assert!(
             points.is_empty(),
             "`{query}` answered {points:?} although its subquery names no evaluation point"
@@ -3116,13 +3123,13 @@ fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
     }
 
     assert_eq!(
-        answered(&try_execute_compiled_at("absent_over_time(a[1s:20s])", 10, chunks()).unwrap()),
+        answered(&try_execute_compiled_at("absent_over_time(a[1s:20s])", 10, Vec::new()).unwrap()),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "absent_over_time answers 1, without the labels a subquery does not name"
     );
     assert_eq!(
         answered(
-            &try_execute_compiled_at("sum_over_time(a[1s:20s]) or vector(1)", 10, chunks())
+            &try_execute_compiled_at("sum_over_time(a[1s:20s]) or vector(1)", 10, Vec::new())
                 .unwrap()
         ),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
@@ -3130,19 +3137,18 @@ fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
     );
 }
 
-/// A body that publishes samples without reading any publishes only on the grid the fold does not
-/// read: no shape is refused, and none answers a sample the subquery cannot have.
+/// A body that reads nothing, or reads a selector, publishes nothing on a grid of no points: no
+/// body kernel runs to refuse a shape or answer a sample the subquery cannot have.
 #[test]
 fn empty_subquery_grid_publishes_nothing_for_a_body_that_reads_nothing() {
-    let chunks = || vec![a_raw_chunk(&[10_000], &[3.0])];
-    for (query, chunks) in [
-        ("sum_over_time(vector(1)[1s:20s])", Vec::new()),
-        ("sum_over_time(absent(a)[1s:20s])", chunks()),
-        ("sum_over_time((vector(1) or a)[1s:20s])", chunks()),
-        ("sum_over_time(vector(scalar(a))[1s:20s])", chunks()),
-        ("sum_over_time(sum_over_time(a[1s:20s])[1s:20s])", chunks()),
+    for query in [
+        "sum_over_time(vector(1)[1s:20s])",
+        "sum_over_time(absent(a)[1s:20s])",
+        "sum_over_time((vector(1) or a)[1s:20s])",
+        "sum_over_time(vector(scalar(a))[1s:20s])",
+        "sum_over_time(sum_over_time(a[1s:20s])[1s:20s])",
     ] {
-        let points = answered(&try_execute_compiled_at(query, 10, chunks).unwrap());
+        let points = answered(&try_execute_compiled_at(query, 10, Vec::new()).unwrap());
         assert!(
             points.is_empty(),
             "`{query}` answered {points:?} although its subquery names no evaluation point"
@@ -4490,7 +4496,6 @@ fn selector_requirement(
         at_ms,
         grid_start_ms,
         grid_end_ms,
-        reads_nothing: false,
         timing,
     }
 }
@@ -4750,6 +4755,9 @@ fn validate_inputs_accepts_distinct_occurrences_sharing_a_schema() {
     };
     let requirements = [0, 1].map(|source_index| CompiledInput {
         source_index,
+        origin: CompiledInputOrigin::Selector {
+            binding_index: source_index,
+        },
         requirement: compiled.inputs[0].requirement.clone(),
         schema: Arc::clone(&schema),
         ordering: SeriesOrdering::KeyThenTime,
@@ -4976,36 +4984,37 @@ fn zero_grid_nested_subquery_of_an_empty_window_names_no_point() {
     );
 }
 
-/// A selector in a subquery whose grid names no evaluation point reads a typed empty input, so the
-/// statement answers nothing. That holds for the shape the planner builds -- no chunk at all -- and
-/// for a source that does hand the selection one closed chunk to buffer: a grid of no points
-/// selects no instant either way, and nothing is invented at the point the series closes.
+/// A selector in a subquery whose grid names no evaluation point leaves no scan and no body node:
+/// the outer window reads the typed empty input, so no chunk or kernel can answer and the presence
+/// fold still answers 1.
 #[test]
-fn zero_grid_empty_selector_window_answers_nothing_with_or_without_a_chunk() {
-    let chunks = || vec![a_raw_chunk(&[10_000], &[3.0])];
+fn zero_grid_selector_body_reads_a_typed_empty_input() {
     for query in [
         "sum_over_time(a[1m:5m] offset 20s)",
         "min_over_time(a[1m:5m] offset 20s)",
     ] {
-        // The planner's own shape: `reads_nothing` inputs are empty relations and deliver nothing.
-        let no_chunk = try_execute_compiled_at(query, 720, Vec::new())
-            .unwrap_or_else(|error| panic!("`{query}` failed without a chunk: {error}"));
+        let compiled = compile_float_statement(&eval_stmt_between(
+            query,
+            Duration::from_secs(720),
+            Duration::from_secs(720),
+        ))
+        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+        assert_eq!(compiled.inputs.len(), 1, "`{query}` kept a body selector");
         assert!(
-            answered(&no_chunk).is_empty(),
-            "`{query}` answered {no_chunk:?} without a chunk"
+            matches!(
+                compiled.inputs[0].origin,
+                CompiledInputOrigin::TypedEmpty {
+                    layout_binding: Some(0)
+                }
+            ),
+            "`{query}` did not bind the body to a typed empty input"
         );
-        // A source that does deliver one closed chunk to the same, still empty, window.
-        let with_chunk = try_execute_compiled_at(query, 720, chunks()).unwrap_or_else(|error| {
-            panic!("`{query}` failed when a source closed a chunk: {error}")
-        });
-        assert!(
-            answered(&with_chunk).is_empty(),
-            "`{query}` answered {with_chunk:?} closed by a source chunk"
-        );
+        let out = try_execute_compiled_at(query, 720, Vec::new())
+            .unwrap_or_else(|error| panic!("`{query}` failed: {error}"));
+        assert!(answered(&out).is_empty(), "`{query}` answered {out:?}");
     }
-    // The presence fold over the same empty window answers 1 as well.
-    let absent = try_execute_compiled_at("absent_over_time(a[1m:5m] offset 20s)", 720, chunks())
-        .unwrap_or_else(|error| panic!("the presence fold over a closed chunk failed: {error}"));
+    let absent = try_execute_compiled_at("absent_over_time(a[1m:5m] offset 20s)", 720, Vec::new())
+        .unwrap_or_else(|error| panic!("the presence fold failed: {error}"));
     assert_eq!(
         answered(&absent),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
@@ -5139,4 +5148,31 @@ fn zero_grid_window_at_the_last_instant_skips_an_unrepresentable_fold_offset() {
         "`{query}` answered {:?} at the last instant",
         rows(&out)
     );
+}
+
+/// A zero-point subquery window hands its outer function a typed empty input, so a body kernel
+/// whose parameter would be refused never runs there and `or` answers its other operand. On a grid
+/// that does name a point the same body still refuses the parameter.
+#[test]
+fn zero_grid_subquery_body_parameters_run_only_where_a_point_is_named() {
+    for (body, message) in [
+        ("topk(1e30, a)", "overflows int64"),
+        ("limitk(1e30, a)", "overflows int64"),
+        ("limit_ratio(NaN, a)", "Ratio value is NaN"),
+    ] {
+        let empty = format!("sum_over_time({body}[5s:10s]) or vector(7)");
+        assert_eq!(
+            answered(&try_execute_compiled_at(&empty, 35, Vec::new()).unwrap()),
+            vec![(None, Vec::new(), vec![(0, Some(7.0))])],
+            "`{empty}` at 35s"
+        );
+        let named = format!("sum_over_time({body}[5s:10s])");
+        let error = try_execute_compiled_at(&named, 40, Vec::new())
+            .err()
+            .unwrap_or_else(|| panic!("`{named}` at 40s answered instead of refusing its body"));
+        assert!(
+            error.to_string().contains(message),
+            "`{named}` at 40s refused with another error: {error}"
+        );
+    }
 }

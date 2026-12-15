@@ -1976,9 +1976,6 @@ fn window_modifier_supported(input: &NativeNode, op: &BoundWindow) -> bool {
 /// Whether the window's fold offset fits in `i64`: the shift every sample it reads takes, asked
 /// through [`fold_offset`] so a query refused here keeps the plan it had instead of failing while
 /// the runtime is built.
-///
-/// A window that names no point reads none: [`fold_offset`] answers zero for it, so the check does
-/// not decline a statement whose answer is nothing.
 fn window_fold_offset_fits(op: &BoundWindow) -> bool {
     fold_offset(op.output_grid.spec(), op.window).is_ok()
 }

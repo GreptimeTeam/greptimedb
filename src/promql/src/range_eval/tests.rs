@@ -5033,22 +5033,6 @@ fn rate_over_gauge_histograms_records_the_flavor_warning() {
     );
 }
 
-/// Collects the chunks `evaluator` hands out over `pieces` and checks the series closed once
-/// without publishing a row.
-fn assert_empty_closing(evaluator: &mut RangeEvaluator, pieces: &[RawSeriesChunk], what: &str) {
-    let chunks = collect_chunks(evaluator, pieces);
-    assert_eq!(chunks.len(), 1, "{what}: the series did not close once");
-    assert!(
-        chunks[0].is_last,
-        "{what}: the closing chunk lost its finality"
-    );
-    assert_eq!(
-        chunks[0].series.time.len(),
-        0,
-        "{what}: a grid of no points published a row"
-    );
-}
-
 /// A parent grid of no points names no instant for a subquery to fold, so no child point is
 /// created out of it: without an anchor the windows end before the parent's (absent) first point,
 /// and with an `@` anchor the one window a subquery reads still belongs to a parent that has none.
@@ -5097,55 +5081,6 @@ fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
     );
 }
 
-/// A grid of no points has no window to replay: an anchored window evaluates no point, and the
-/// series still closes with one chunk that holds no row. Nothing indexes the absent point, and no
-/// sample is judged against a window that cannot exist -- a histogram is not refused by a modifier
-/// whose window is never opened.
-#[test]
-fn an_anchored_window_over_a_grid_of_no_points_closes_without_a_row() {
-    let schema = raw_schema(1);
-    let empty = grid(61_000, 1_000, 0);
-    let window = RangeWindow {
-        range_ms: 2_000,
-        offset_ms: 0,
-        anchor_ms: Some(61_000),
-        modifier: None,
-    };
-    for anchored_at_every_point in [true, false] {
-        let mut evaluator = RangeEvaluator::with_kernel(
-            &schema,
-            empty.clone(),
-            window,
-            Box::new(probe),
-            anchored_at_every_point,
-            true,
-        )
-        .unwrap();
-        let pieces = [
-            chunk(&[(59_000, vec![Some(1.0)])], 1, 0, false),
-            chunk(&[(61_000, vec![Some(2.0)])], 1, 0, true),
-        ];
-        assert_empty_closing(
-            &mut evaluator,
-            &pieces,
-            &format!("anchored at every point: {anchored_at_every_point}"),
-        );
-    }
-
-    // A smoothed window judges a histogram against the windows it reads; a grid of no points
-    // reads none, so the modifier never refuses one.
-    let window = RangeWindow {
-        modifier: Some(RangeModifier::Smoothed { lookback_ms: 3_000 }),
-        ..window
-    };
-    let mut evaluator =
-        RangeEvaluator::try_new(&schema, empty, window, RangeFunction::Delta).unwrap();
-    let mut closing = histogram_chunk(&schema, 1, 61_000);
-    closing.is_last = true;
-    let pieces = [histogram_chunk(&schema, 1, 59_000), closing];
-    assert_empty_closing(&mut evaluator, &pieces, "the smoothed window");
-}
-
 /// An empty parent grid names no instant, so it has no fold offset and no child point: an anchor
 /// and an offset whose difference does not fit `i64` describe a window nobody reads, and the child
 /// grid stays empty instead of failing the statement.
@@ -5165,11 +5100,6 @@ fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
             anchor_ms: Some(anchor),
             modifier: None,
         };
-        assert_eq!(
-            super::fold_offset(outer, window).expect("an empty grid names no fold offset"),
-            0,
-            "an empty parent grid named a fold offset"
-        );
         assert!(
             super::fold_offset(
                 GridSpec::try_new(start, 300_000, 1).expect("a one-point parent grid"),
@@ -5183,41 +5113,4 @@ fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
         assert_eq!(derived.len, 0, "an empty parent produced a child point");
         assert_eq!((derived.start_ms, derived.step_ms), (start, 300_000));
     }
-}
-
-/// A grid of no points reads no window, so it has no fold offset to apply to a sample: a window
-/// whose anchor and offset do not fit `i64` still builds an evaluator that answers nothing and
-/// closes once. A grid that does name a point keeps refusing that window.
-#[test]
-fn an_empty_grid_replays_no_window_without_a_representable_fold_offset() {
-    let schema = raw_schema(1);
-    let window = RangeWindow {
-        range_ms: 2_000,
-        offset_ms: 1,
-        anchor_ms: Some(0),
-        modifier: None,
-    };
-    let empty = grid(i64::MAX, 300_000, 0);
-    assert_eq!(
-        super::fold_offset(empty.spec(), window).expect("an empty grid names no fold offset"),
-        0,
-        "an empty grid named a fold offset"
-    );
-    let mut evaluator = RangeEvaluator::try_new(&schema, empty, window, RangeFunction::SumOverTime)
-        .unwrap_or_else(|error| panic!("an empty grid failed on its fold offset: {error}"));
-    assert_empty_closing(
-        &mut evaluator,
-        &[chunk(&[(i64::MAX, vec![Some(1.0)])], 1, 0, true)],
-        "an empty grid",
-    );
-
-    let one = grid(i64::MAX, 300_000, 1);
-    assert!(
-        super::fold_offset(one.spec(), window).is_err(),
-        "the fixture does not overflow a non-empty fold offset"
-    );
-    assert!(
-        RangeEvaluator::try_new(&schema, one, window, RangeFunction::SumOverTime).is_err(),
-        "a grid that names a point admitted an unrepresentable fold offset"
-    );
 }
