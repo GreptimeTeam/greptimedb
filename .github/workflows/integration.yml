@@ -481,6 +481,7 @@ jobs:
             fuzz_create_table
             fuzz_alter_table
             fuzz_insert
+            fuzz_delete
             fuzz_create_logical_table
             fuzz_alter_logical_table
             fuzz_insert_logical_table
@@ -556,6 +557,7 @@ jobs:
               fuzz_create_table
               fuzz_alter_table
               fuzz_insert
+              fuzz_delete
           - name: "Logical table"
             id: "logical-table"
             targets: |
