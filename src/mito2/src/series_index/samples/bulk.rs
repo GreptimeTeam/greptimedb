@@ -27,6 +27,7 @@ use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
+use crate::sst::file::FileMeta;
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
@@ -56,6 +57,22 @@ impl NarthexBulkPart {
                 .map(|f| f.name.capacity() + f.data_type.capacity())
                 .sum::<usize>();
         Self(Arc::new(artifact), retained_bytes)
+    }
+
+    pub(crate) fn flush_series_index(&self) -> Option<FileMeta> {
+        self.0
+            .flush_series_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_flush_series_index(&self, output: FileMeta) {
+        *self
+            .0
+            .flush_series_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(output);
     }
 
     pub(crate) async fn upload(

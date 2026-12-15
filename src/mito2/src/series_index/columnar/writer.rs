@@ -54,6 +54,14 @@ struct SeriesBlock {
     decoded_bytes: usize,
 }
 
+/// Final file statistics and layout for a columnar series index.
+#[derive(Debug)]
+pub(crate) struct ColumnarWriterOutput {
+    pub(crate) file_size: u64,
+    pub(crate) num_series: u64,
+    pub(crate) meta: NarthexSeriesIndexMeta,
+}
+
 pub(crate) struct ColumnarWriter {
     options: ColumnarSeriesFormat,
     prefix: String,
@@ -375,7 +383,7 @@ impl ColumnarWriter {
         Ok(trailer)
     }
 
-    async fn complete(&mut self) -> Result<(u64, NarthexSeriesIndexMeta)> {
+    async fn complete(&mut self) -> Result<ColumnarWriterOutput> {
         require(!self.failed, "series writer failed previously")?;
         if !self.block.counts.is_empty() {
             let (block, chunks) = self.block.encode(&self.tags, &self.options)?;
@@ -383,30 +391,35 @@ impl ColumnarWriter {
         }
         let trailer = self.finish_part(true).await?;
         let mut file_size = 0u64;
+        let mut num_series = 0u64;
         let mut parts = smallvec::SmallVec::with_capacity(self.parts.len());
         for part in &self.parts {
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("series artifact length overflow"))?;
+            num_series = num_series
+                .checked_add(part.num_series)
+                .ok_or_else(|| invalid("series count overflow"))?;
             parts.push(NarthexPartMeta {
                 file_size: part.file_size,
             });
         }
         let catalog_tail_size = trailer.file_length - trailer.catalog_start()?;
         self.outputs.commit().await;
-        Ok((
+        Ok(ColumnarWriterOutput {
             file_size,
-            NarthexSeriesIndexMeta {
+            num_series,
+            meta: NarthexSeriesIndexMeta {
                 parts,
                 catalog_tail_size,
             },
-        ))
+        })
     }
 }
 
 #[async_trait]
 impl FormatWriter for ColumnarWriter {
-    type Output = (u64, NarthexSeriesIndexMeta);
+    type Output = ColumnarWriterOutput;
 
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         require(!self.failed, "series writer failed previously")?;

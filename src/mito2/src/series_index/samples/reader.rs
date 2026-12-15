@@ -167,7 +167,7 @@ impl NarthexBulkPart {
         }
     }
 
-    #[cfg(test)]
+    /// Decodes the in-memory sample blocks one batch at a time.
     pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
         let mut blocks = self.blocks(schema);
         std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
