@@ -114,8 +114,11 @@ pub enum CompiledInputOrigin {
     Selector { binding_index: usize },
     /// The typed empty input standing in for a subquery body whose child grid names no evaluation
     /// point. `layout_binding` names the first selector of that body, whose layout the empty input
-    /// publishes.
-    TypedEmpty { layout_binding: Option<usize> },
+    /// publishes, and `output_kind` is the kind the body's root publishes.
+    TypedEmpty {
+        layout_binding: Option<usize>,
+        output_kind: Option<FieldKind>,
+    },
 }
 
 /// One compiled selector occurrence and the scan layout bound for it.
@@ -410,6 +413,18 @@ struct Context<'a> {
     value_field: Arc<str>,
     /// The field kind of the statement's sources; `None` for a statement without sources.
     source_kind: Option<FieldKind>,
+}
+
+impl Context<'_> {
+    /// The kind `node` publishes, with each typed empty input standing for the body it replaced.
+    fn output_field_kind(&self, node: &NativeNode) -> Option<FieldKind> {
+        let inputs = self.inputs.borrow();
+        node.output_field_kind_by_source(&|index| match inputs.get(index).map(|input| input.origin)
+        {
+            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => output_kind,
+            Some(CompiledInputOrigin::Selector { .. }) | None => self.source_kind,
+        })
+    }
 }
 
 fn compile_expr(context: &Context, expr: &PromExpr) -> Result<NativeNode> {
@@ -788,7 +803,7 @@ fn aggregate_expr(context: &Context, aggregate: &AggregateExpr) -> Result<Native
     // `sum(count_over_time(h[5m]))` folds floats built from histograms. An unnameable kind over
     // histogram sources is refused. Over float sources it is a float: a histogram sample can only
     // come from a histogram source.
-    let field_kind = match input.output_field_kind(context.source_kind) {
+    let field_kind = match context.output_field_kind(&input) {
         Some(kind) => kind,
         None if context.source_kind == Some(FieldKind::Histogram) => {
             return Err(not_implemented(&format!(
@@ -1860,19 +1875,18 @@ fn typed_empty_subquery_body(
 ) -> Result<NativeNode> {
     let layout_start = context.bindings_seen.get();
     let layout_inputs = RefCell::new(Vec::new());
-    let body = compile_expr(
-        &Context {
-            stmt: context.stmt,
-            bindings: context.bindings,
-            ordering: context.ordering,
-            inputs: &layout_inputs,
-            bindings_seen: context.bindings_seen,
-            grid: Arc::clone(child_grid),
-            value_field: Arc::clone(&context.value_field),
-            source_kind: context.source_kind,
-        },
-        expr,
-    )?;
+    let body_context = Context {
+        stmt: context.stmt,
+        bindings: context.bindings,
+        ordering: context.ordering,
+        inputs: &layout_inputs,
+        bindings_seen: context.bindings_seen,
+        grid: Arc::clone(child_grid),
+        value_field: Arc::clone(&context.value_field),
+        source_kind: context.source_kind,
+    };
+    let body = compile_expr(&body_context, expr)?;
+    let output_kind = body_context.output_field_kind(&body);
     let layout_end = context.bindings_seen.get();
     let body = NativeTree::try_new(body)?;
     let body_schema =
@@ -1889,6 +1903,7 @@ fn typed_empty_subquery_body(
         source_index,
         origin: CompiledInputOrigin::TypedEmpty {
             layout_binding: (layout_start < layout_end).then_some(layout_start),
+            output_kind,
         },
         requirement: SelectorRequirement {
             metric: None,

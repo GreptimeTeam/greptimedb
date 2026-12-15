@@ -15030,6 +15030,39 @@ async fn empty_subquery_grid_window_reads_a_typed_empty_input() {
     );
 }
 
+/// An empty subquery body keeps the output kind its compiled body answers with: a
+/// `histogram_count` fold declares a float at an empty child grid as at a named point, while a
+/// genuine histogram fold keeps the histogram column.
+#[tokio::test]
+async fn empty_subquery_grid_keeps_the_compiled_body_kind() {
+    // `(30s, 35s]` holds no multiple of the 10s step; `(35s, 40s]` holds 40s.
+    for (query, kind) in [
+        (
+            "sum_over_time(histogram_count(some_metric)[5s:10s])",
+            FieldKind::Float,
+        ),
+        ("sum_over_time(some_metric[5s:10s])", FieldKind::Histogram),
+    ] {
+        for at in [35, 40] {
+            let table_provider = build_test_native_histogram_table_provider("some_metric").await;
+            let plan = plan_native_at_instant_with_provider(query, at, table_provider)
+                .await
+                .unwrap_or_else(|error| panic!("`{query}` at {at}s was refused: {error}"));
+            let fused = find_fused_series(&plan)
+                .unwrap_or_else(|| panic!("`{query}` at {at}s left the native route: {plan:?}"));
+            let expected = match kind {
+                FieldKind::Float => ArrowDataType::Float64,
+                FieldKind::Histogram => native_histogram_value_type().as_arrow_type(),
+            };
+            assert_eq!(
+                &expected,
+                native_value_field(fused, query).data_type(),
+                "`{query}` at {at}s declared the wrong kind: {plan:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn subquery_child_window_is_the_child_grid_window() {
     let child_window = PromPlanner::subquery_child_window;

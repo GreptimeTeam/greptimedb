@@ -1670,7 +1670,7 @@ impl PromPlanner {
                     };
                     used_prepared.push(entry.clone());
                 }
-                CompiledInputOrigin::TypedEmpty { layout_binding } => {
+                CompiledInputOrigin::TypedEmpty { layout_binding, .. } => {
                     let (metric, time, tags) = layout_binding
                         .and_then(|binding| prepared.get(binding))
                         .map(|(_, _, metric, time, tags, ..)| {
@@ -1856,6 +1856,11 @@ impl PromPlanner {
                 .with_input_time_units(&input_time_units),
         )
         .context(DataFusionPlanningSnafu)?;
+        let source_kind = |index: usize| match compiled.inputs.get(index).map(|input| input.origin)
+        {
+            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => output_kind,
+            Some(CompiledInputOrigin::Selector { .. }) | None => statement_kind,
+        };
         // A `smoothed` window interpolates between the samples at its boundaries and an `anchored`
         // window picks them, on the payload milliseconds the window carries (`extended_rate`),
         // which samples finer than a millisecond share. `@` and `offset` are not affected: the
@@ -1880,7 +1885,8 @@ impl PromPlanner {
                         .output
                         .samples()
                         .is_some_and(|schema| schema.eval_grid.is_none())
-                        && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
+                        && input.output_field_kind_by_source(&source_kind)
+                            == Some(FieldKind::Histogram)
                         && input
                             .inputs()
                             .into_iter()
@@ -2020,6 +2026,7 @@ impl PromPlanner {
                 (metric.clone(), time_index.clone(), tags.clone())
             })
             .collect::<Vec<_>>();
+        let single_input = prepared.len() == 1;
         let children = prepared
             .into_iter()
             .map(|(scan, schema, metric, _, tags, _, split_series, _)| {
@@ -2050,12 +2057,10 @@ impl PromPlanner {
         // The root's kind, which every output column follows; it can differ from the inputs'
         // (`count_over_time(h[5m])` is a float).
         let root_kind = match statement_kind {
-            Some(FieldKind::Histogram) => {
-                match root.output_field_kind(Some(FieldKind::Histogram)) {
-                    Some(root_kind) => root_kind,
-                    None => return Ok(declined("root_declares_no_field_kind")),
-                }
-            }
+            Some(FieldKind::Histogram) => match root.output_field_kind_by_source(&source_kind) {
+                Some(root_kind) => root_kind,
+                None => return Ok(declined("root_declares_no_field_kind")),
+            },
             Some(FieldKind::Float) | None => FieldKind::Float,
         };
         let frame_metadata = if format == FusedOutputFormat::SeriesFrame {
@@ -2098,7 +2103,7 @@ impl PromPlanner {
         }
         // A root canonical merge keeps the scan width: each partition merges its pieces and a
         // canonical router collects each label set across partitions.
-        if prepared.len() == 1
+        if single_input
             && matches!(&tree.root().expr, NativeExpr::Merge { input } if pointwise_operand(input) && canonical_local_prefix(input) && !contains_global_consumer(input))
             && let Some((plan, _)) = canonical_boundary_stages(
                 Arc::from(expression.as_str()),
@@ -2203,7 +2208,7 @@ impl PromPlanner {
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation
             // below is the fallback.
-            let split = if prepared.len() == 1 {
+            let split = if single_input {
                 FusedSeries::split_aggregate(&tree, &time).context(DataFusionPlanningSnafu)?
             } else {
                 None
