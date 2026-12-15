@@ -46,9 +46,7 @@ FROM INFORMATION_SCHEMA.SESSION_VARIABLES
 WHERE VARIABLE_NAME = 'skip_wal';
 
 -- MySQL compatibility values come from the same definitions the protocol
--- answers `@@` from, so the table and the protocol agree. Before this shared
--- definition existed, `@@sql_mode` reported `0` while `SHOW VARIABLES` reported
--- the real mode; both now report the real mode.
+-- answers `@@` from, so the table and the protocol agree.
 -- SQLNESS PROTOCOL MYSQL
 SELECT @@sql_mode;
 
@@ -58,14 +56,13 @@ FROM INFORMATION_SCHEMA.SESSION_VARIABLES
 WHERE VARIABLE_NAME = 'sql_mode';
 
 -- `SHOW VARIABLES LIKE 'name'` must agree with the table too, not just `@@`.
--- Before the shared definitions reached this path it answered with a blank row.
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'wait_timeout';
 
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'sql_mode';
 
--- The lookup is case-insensitive, as MySQL's is.
+-- The lookup is case-insensitive and reports the name in lowercase, as MySQL's is.
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'WAIT_TIMEOUT';
 
@@ -103,10 +100,6 @@ FROM COLUMNS
 WHERE table_schema = 'information_schema' AND table_name = 'session_variables'
 ORDER BY column_name;
 
--- A prepared statement must not freeze the `query.*` values it reports. The
--- plan is built once at PREPARE time, but the table describes the session, so a
--- SET before EXECUTE has to be visible. MySQL keeps one session across these
--- statements, so the value set here is the one the EXECUTE must report.
 -- SQLNESS PROTOCOL MYSQL
 SET query.parallelism = 3;
 

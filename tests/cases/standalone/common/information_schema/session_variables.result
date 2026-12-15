@@ -37,7 +37,7 @@ ORDER BY VARIABLE_NAME;
 | query.parallelism                             | 4                                                                                                                     |
 | read_preference                               | LEADER                                                                                                                |
 | skip_wal                                      | false                                                                                                                 |
-| sql_mode                                      | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
+| sql_mode                                      | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |
 | time_zone                                     | UTC                                                                                                                   |
 | transaction_isolation                         | REPEATABLE-READ                                                                                                       |
 | transaction_read_only                         | 0                                                                                                                     |
@@ -106,16 +106,14 @@ WHERE VARIABLE_NAME = 'skip_wal';
 +----------------+
 
 -- MySQL compatibility values come from the same definitions the protocol
--- answers `@@` from, so the table and the protocol agree. Before this shared
--- definition existed, `@@sql_mode` reported `0` while `SHOW VARIABLES` reported
--- the real mode; both now report the real mode.
+-- answers `@@` from, so the table and the protocol agree.
 -- SQLNESS PROTOCOL MYSQL
 SELECT @@sql_mode;
 
 +-----------------------------------------------------------------------------------------------------------------------+
 | @@sql_mode                                                                                                            |
 +-----------------------------------------------------------------------------------------------------------------------+
-| ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
+| ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |
 +-----------------------------------------------------------------------------------------------------------------------+
 
 -- SQLNESS PROTOCOL MYSQL
@@ -126,11 +124,10 @@ WHERE VARIABLE_NAME = 'sql_mode';
 +-----------------------------------------------------------------------------------------------------------------------+
 | variable_value                                                                                                        |
 +-----------------------------------------------------------------------------------------------------------------------+
-| ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
+| ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |
 +-----------------------------------------------------------------------------------------------------------------------+
 
 -- `SHOW VARIABLES LIKE 'name'` must agree with the table too, not just `@@`.
--- Before the shared definitions reached this path it answered with a blank row.
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'wait_timeout';
 
@@ -146,17 +143,17 @@ SHOW VARIABLES LIKE 'sql_mode';
 +---------------+-----------------------------------------------------------------------------------------------------------------------+
 | Variable_name | Value                                                                                                                 |
 +---------------+-----------------------------------------------------------------------------------------------------------------------+
-| sql_mode      | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
+| sql_mode      | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |
 +---------------+-----------------------------------------------------------------------------------------------------------------------+
 
--- The lookup is case-insensitive, as MySQL's is.
+-- The lookup is case-insensitive and reports the name in lowercase, as MySQL's is.
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES LIKE 'WAIT_TIMEOUT';
 
 +---------------+----------+
 | Variable_name | Value    |
 +---------------+----------+
-| WAIT_TIMEOUT  | 31536000 |
+| wait_timeout  | 31536000 |
 +---------------+----------+
 
 -- A name the shared definitions do not cover keeps the blank compatibility row.
@@ -235,10 +232,6 @@ ORDER BY column_name;
 | variable_value | string    | NO          |
 +----------------+-----------+-------------+
 
--- A prepared statement must not freeze the `query.*` values it reports. The
--- plan is built once at PREPARE time, but the table describes the session, so a
--- SET before EXECUTE has to be visible. MySQL keeps one session across these
--- statements, so the value set here is the one the EXECUTE must report.
 -- SQLNESS PROTOCOL MYSQL
 SET query.parallelism = 3;
 

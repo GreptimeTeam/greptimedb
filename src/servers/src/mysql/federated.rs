@@ -274,16 +274,17 @@ fn check_show_variables(query: &str) -> Option<Output> {
         Some(show_variables("lower_case_table_names", "0"))
     } else if let Some(matched) = SHOW_VARIABLES_LIKE_NAME_PATTERN.captures(query) {
         // A single named variable, resolved from the same definitions
-        // `information_schema.session_variables` reports, so the two agree on
-        // `wait_timeout` and friends. A name this module does not define keeps
-        // the compatibility row it produced before this lookup existed.
+        // `information_schema.session_variables` reports. A name this module
+        // does not define keeps the empty compatibility row.
         // `VARIABLES_SCOPE` is itself a capture group, so the name is group 2.
         let name = matched
             .get(2)
             .expect("the name group always matches")
             .as_str();
         match session::mysql_variables::value_of(name) {
-            Some(value) => Some(show_variables(name, value)),
+            // MySQL reports the variable name in lowercase whatever case the
+            // client sent.
+            Some(value) => Some(show_variables(&name.to_ascii_lowercase(), value)),
             None => Some(show_variables("", "")),
         }
     } else if let Some(matched) = SHOW_VARIABLES_LIKE_PATTERN.find(query) {
@@ -679,7 +680,7 @@ mod test {
 +--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+-----------------------------------------------------------------------------------------------------------------------+------------------+---------------+-----------------------+--------------+
 | auto_increment_increment | character_set_client | character_set_connection | character_set_results | character_set_server | collation_server | collation_connection | init_connect | interactive_timeout | license | lower_case_table_names | max_allowed_packet | net_write_timeout | performance_schema | sql_mode                                                                                                              | system_time_zone | time_zone     | transaction_isolation | wait_timeout |
 +--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+-----------------------------------------------------------------------------------------------------------------------+------------------+---------------+-----------------------+--------------+
-| 0                        | 0                    | 0                        | 0                     | 0                    | 0                | 0                    | 0            | 31536000            | 0       | 0                      | 134217728          | 31536000          | 0                  | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION | Asia/Shanghai    | Asia/Shanghai | REPEATABLE-READ       | 31536000     |
+| 0                        | 0                    | 0                        | 0                     | 0                    | 0                | 0                    | 0            | 31536000            | 0       | 0                      | 134217728          | 31536000          | 0                  | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION | Asia/Shanghai    | Asia/Shanghai | REPEATABLE-READ       | 31536000     |
 +--------------------------+----------------------+--------------------------+-----------------------+----------------------+------------------+----------------------+--------------+---------------------+---------+------------------------+--------------------+-------------------+--------------------+-----------------------------------------------------------------------------------------------------------------------+------------------+---------------+-----------------------+--------------+";
         test(query, expected);
 
@@ -704,8 +705,18 @@ mod test {
 +---------------+----------+";
         test(query, expected);
 
-        // A name the shared definitions do not cover keeps the blank
-        // compatibility row it answered with before this lookup existed.
+        // MySQL reports the name in lowercase whatever case the client sent.
+        let query = "show variables like 'WAIT_TIMEOUT'";
+        let expected = "\
++---------------+----------+
+| Variable_name | Value    |
++---------------+----------+
+| wait_timeout  | 31536000 |
++---------------+----------+";
+        test(query, expected);
+
+        // A name the shared definitions do not cover keeps the empty
+        // compatibility row.
         let query = "show variables like 'not_a_variable'";
         let expected = "\
 +---------------+-------+

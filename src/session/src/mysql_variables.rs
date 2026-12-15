@@ -22,12 +22,12 @@
 //! (the dependency runs the other way), and duplicating the table in both would
 //! let the two drift apart.
 
-/// The `sql_mode` GreptimeDB reports.
+/// The `sql_mode` GreptimeDB reports, comma-separated as MySQL returns it.
 ///
 /// GreptimeDB does not implement MySQL's strict-mode semantics; this string
 /// exists so that clients which probe `sql_mode` to decide how to build their
-/// statements get a plausible, stable answer.
-pub const SQL_MODE: &str = "ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION";
+/// statements get a plausible, stable answer. Clients split it on commas.
+pub const SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 
 /// One variable this module defines.
 ///
@@ -134,7 +134,6 @@ mod tests {
 
     #[test]
     fn test_uppercase_names_resolve() {
-        // `SHOW VARIABLES LIKE` keeps the spelling the client sent.
         assert_eq!(Some("31536000"), value_of("WAIT_TIMEOUT"));
         assert_eq!(Some("31536000"), value_of("SESSION.WAIT_TIMEOUT"));
         assert_eq!(Some(SQL_MODE), value_of("SQL_MODE"));

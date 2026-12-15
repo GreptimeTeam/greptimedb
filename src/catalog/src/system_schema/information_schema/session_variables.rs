@@ -262,7 +262,7 @@ mod tests {
 | interactive_timeout   | 31536000                                                                                                              |
 | wait_timeout          | 31536000                                                                                                              |
 | net_write_timeout     | 31536000                                                                                                              |
-| sql_mode              | ONLY_FULL_GROUP_BY STRICT_TRANS_TABLES NO_ZERO_IN_DATE NO_ZERO_DATE ERROR_FOR_DIVISION_BY_ZERO NO_ENGINE_SUBSTITUTION |
+| sql_mode              | ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION |
 | version_comment       | GreptimeDB                                                                                                            |
 +-----------------------+-----------------------------------------------------------------------------------------------------------------------+",
             batches.pretty_print().unwrap()
