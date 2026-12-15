@@ -172,6 +172,12 @@ async fn wait_drain(drain: oneshot::Receiver<()>) {
         .unwrap();
 }
 
+/// Waits until a write that may stall finishes, and returns its affected rows.
+async fn wait_written(write: JoinHandle<Result<AffectedRows, BoxedError>>) -> AffectedRows {
+    let result = tokio::time::timeout(WAIT, write).await;
+    result.expect("the write never went on").unwrap().unwrap()
+}
+
 fn last_entry_id(region: &MitoRegionRef) -> u64 {
     region.version_control.current().last_entry_id
 }
@@ -999,10 +1005,7 @@ async fn test_inflight_writes_count_toward_region_write_buffer() {
 
     log_store.release_creates();
     assert_eq!(50, held.await.unwrap().unwrap());
-    let stalled = tokio::time::timeout(WAIT, stalled)
-        .await
-        .expect("the stalled write never went on");
-    assert_eq!(1, stalled.unwrap().unwrap());
+    assert_eq!(1, wait_written(stalled).await);
     assert_eq!(51, count_rows(&engine, region_id).await);
 }
 
@@ -1030,10 +1033,7 @@ async fn test_stalled_write_goes_on_when_applied_writes_stall_engine() {
 
     log_store.release_creates();
     assert_eq!(500, held.await.unwrap().unwrap());
-    let stalled = tokio::time::timeout(WAIT, stalled)
-        .await
-        .expect("the stalled write never went on");
-    assert_eq!(1, stalled.unwrap().unwrap());
+    assert_eq!(1, wait_written(stalled).await);
     assert_eq!(501, count_rows(&engine, region_id).await);
 }
 
@@ -1080,12 +1080,31 @@ async fn test_stalled_write_goes_on_when_a_retry_applies_its_region() {
     let (ticket, response) = tickets.pop().unwrap();
     ticket.send(Ok(response)).unwrap();
     for write in writes {
-        tokio::time::timeout(WAIT, write)
-            .await
-            .expect("the stalled write never went on")
-            .unwrap()
-            .unwrap();
+        wait_written(write).await;
     }
+}
+
+/// A write counts before its submission returns.
+#[tokio::test]
+async fn test_write_counts_while_its_submission_waits() {
+    let mut env = TestEnv::with_prefix("pipeline-held-submit").await;
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let stats = &engine.get_region(region_id).unwrap().region_stats;
+
+    let (release, held) = oneshot::channel();
+    *log_store.held_submit.lock().unwrap() = Some(held);
+    let write = put_range(&engine, region_id, &schema, 0, 3);
+    wait_until(|| log_store.held_submit.lock().unwrap().is_none()).await;
+    let size = estimated_size(build_rows(0, 3)) as usize;
+    assert_eq!(size, stats.inflight_write_bytes());
+    release.send(()).unwrap();
+    assert_eq!(3, write.await.unwrap().unwrap());
+    wait_until(|| stats.inflight_write_bytes() == 0).await;
 }
 
 /// The writes in flight of a region count toward the memtables staging regions may hold until

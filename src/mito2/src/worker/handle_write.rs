@@ -1315,6 +1315,8 @@ pub(crate) mod tests {
         failing_region: Option<RegionId>,
         fail_append: bool,
         refuse_submit: bool,
+        /// The next submission waits on this receiver first.
+        pub(crate) held_submit: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
         /// The next submission returns a ticket that waits on this receiver.
         pub(crate) pending_ticket:
             std::sync::Mutex<Option<oneshot::Receiver<LogStoreResult<AppendBatchResponse>>>>,
@@ -1352,6 +1354,10 @@ pub(crate) mod tests {
             entries: Vec<Entry>,
         ) -> LogStoreResult<AppendTicket<Self::Error>> {
             assert!(!entries.is_empty(), "submitted an empty batch");
+            let held = self.held_submit.lock().unwrap().take();
+            if let Some(held) = held {
+                held.await.unwrap();
+            }
             if self.refuse_submit {
                 return IllegalStateSnafu {}.fail();
             }
