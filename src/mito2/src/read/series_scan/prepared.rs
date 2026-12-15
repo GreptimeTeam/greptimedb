@@ -475,7 +475,9 @@ impl ColumnarPreparedSource {
                 && !candidates.is_empty()
             {
                 // Snapshot the selected keys when the index readers have finished. The
-                // snapshot shares key bytes with the candidates.
+                // snapshot shares key bytes with the candidates. Merge first so the merge
+                // buffer is released before the optional snapshot is charged.
+                candidates.collapse(&reservation)?;
                 let bytes = candidates
                     .len()
                     .saturating_mul(2 * std::mem::size_of::<ExactSeriesKey>());
@@ -483,7 +485,7 @@ impl ColumnarPreparedSource {
                     .try_grow(bytes.saturating_add(64))
                     .is_ok()
                 {
-                    discovered_keys = Some(candidates.keys(&reservation)?);
+                    discovered_keys = Some(candidates.keys());
                 }
             }
             let (prepared, mut head) = match prefetched.take() {
