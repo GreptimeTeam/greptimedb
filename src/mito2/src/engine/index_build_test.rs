@@ -3312,6 +3312,15 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
     let series = version.ssts.series_indexes();
     assert_eq!(series.len(), 1);
     let series_file = series.values().next().unwrap();
+    let snapshot = engine.build_index_snapshot(id).unwrap();
+    let mut candidates = snapshot.sketch_files(common_time::range::TimestampRange::min_to_max());
+    let candidate = candidates.next().unwrap().unwrap().file;
+    assert_eq!(candidate.file_id, series_file.meta_ref().file_id);
+    assert_eq!(
+        snapshot.index_file_key(&candidate).unwrap().handle(),
+        &candidate
+    );
+    assert!(candidates.next().is_none());
     if let [input] = encoded.as_slice() {
         assert_eq!(file.meta_ref().file_id, input.sst_info.file_id);
         let crate::memtable::EncodedData::Narthex(part) = &input.data else {

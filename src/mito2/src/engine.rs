@@ -328,6 +328,7 @@ impl MitoEngine {
             );
         Ok(MitoIndexSnapshot::new(
             version.metadata.clone(),
+            version.options.sst_format.unwrap_or_default(),
             version.ssts.clone(),
             manager,
         ))
