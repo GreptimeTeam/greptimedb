@@ -34,8 +34,7 @@ use crate::series_index::identity::ExactSeriesKey;
 /// reader's repeated fresh keys are materialized until then.
 ///
 /// The reservation covers each candidate's heap bytes and every allocated candidate slot,
-/// including spare capacity, so it tracks what the runs hold rather than how many keys are
-/// live.
+/// including spare capacity.
 #[derive(Default)]
 pub(crate) struct CandidateRuns {
     stack: Vec<(Vec<Candidate>, usize)>,
@@ -211,8 +210,8 @@ impl CandidateRuns {
         Ok(())
     }
 
-    /// Matches the slot charge to the capacity the runs hold. Growth was charged before it
-    /// was allocated; this releases freed or shrunk buffers.
+    /// Reconciles the slot charge with the capacity the runs hold. Growth was charged before
+    /// it was allocated, so this mostly releases freed or shrunk buffers.
     fn settle_slots(&mut self, reservation: &MemoryReservation) {
         let slots = self.run.capacity()
             + self

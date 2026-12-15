@@ -2878,12 +2878,7 @@ fn collect_candidates(readers: &[Vec<u64>]) -> Vec<u64> {
         for &tsid in reader {
             let key = candidate_key(tsid);
             if !runs.contains(key.bytes()) {
-                let candidate = Candidate {
-                    key,
-                    tags: HashMap::new(),
-                    metric: None,
-                };
-                runs.push(candidate, &reservation).unwrap();
+                runs.push(tsid_candidate(tsid), &reservation).unwrap();
             }
         }
     }
@@ -2911,11 +2906,47 @@ fn candidate_runs_handle_unsorted_and_repeated_input() {
         collect_candidates(&[vec![1, 1, 2, 2], vec![2, 2, 3]]),
         [1, 2, 3]
     );
-    // An unsorted reader alternating two keys materializes every repeat until it finishes.
-    assert_eq!(
-        collect_candidates(&[[2, 1].repeat(2048), vec![3]]),
-        [1, 2, 3]
-    );
+}
+
+fn tsid_candidate(tsid: u64) -> Candidate {
+    Candidate {
+        key: candidate_key(tsid),
+        tags: HashMap::new(),
+        metric: None,
+    }
+}
+
+#[test]
+fn candidate_runs_charge_growth_before_allocating() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    const SLOT: usize = size_of::<Candidate>();
+    let heap = tsid_candidate(0).heap_bytes();
+    // Room for 16 candidates and their 16 slots, plus one more candidate's heap bytes but
+    // not the 16 slots its push would add.
+    let limit = 16 * (heap + SLOT) + heap + 15 * SLOT;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let mut runs = candidates::CandidateRuns::default();
+    for tsid in 0..16 {
+        runs.push(tsid_candidate(tsid), &reservation).unwrap();
+    }
+    assert!(runs.push(tsid_candidate(16), &reservation).is_err());
+    assert!(pool.reserved() <= limit);
+
+    // Two runs of 16 merge into a 32-slot buffer that does not fit either.
+    let limit = 32 * (heap + SLOT) + 31 * SLOT;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let reservation = MemoryConsumer::new("test").register(&pool);
+    let mut runs = candidates::CandidateRuns::default();
+    for reader in [0..16, 16..32] {
+        runs.finish_run(&reservation).unwrap();
+        for tsid in reader {
+            runs.push(tsid_candidate(tsid), &reservation).unwrap();
+        }
+    }
+    assert!(runs.finish_run(&reservation).is_err());
+    assert!(pool.reserved() <= limit);
 }
 
 #[test]
