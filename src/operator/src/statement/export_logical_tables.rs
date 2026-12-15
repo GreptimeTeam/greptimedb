@@ -388,10 +388,13 @@ impl StatementExecutor {
 }
 
 /// Uses a per-unit backend for files or the request-owned packed destination.
-/// The packed counter receives the bytes this unit's streams hand to the pack.
+/// `written` receives the bytes this unit's streams hand to the pack.
 pub(crate) enum LogicalExportDestination {
     Object(ObjectStore),
-    Packed(PackedWriterRef, Arc<AtomicU64>),
+    Packed {
+        writer: PackedWriterRef,
+        written: Arc<AtomicU64>,
+    },
 }
 
 impl LogicalExportDestination {
@@ -404,8 +407,11 @@ impl LogicalExportDestination {
         packed: Option<PackedWriterRef>,
         written: &Arc<AtomicU64>,
     ) -> Result<Self> {
-        if let Some(packed) = packed {
-            return Ok(Self::Packed(packed, written.clone()));
+        if let Some(writer) = packed {
+            return Ok(Self::Packed {
+                writer,
+                written: written.clone(),
+            });
         }
         let store = build_backend_for_write(
             &format!("{}/", directory.trim_end_matches('/')),

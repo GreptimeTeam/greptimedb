@@ -686,9 +686,10 @@ async fn supported_metric_types_parquet_roundtrip() {
                     &unit,
                     stream(vec![input.clone()]),
                     match &writer {
-                        Some(writer) => {
-                            LogicalExportDestination::Packed(writer.clone(), Arc::default())
-                        }
+                        Some(writer) => LogicalExportDestination::Packed {
+                            writer: writer.clone(),
+                            written: Arc::default(),
+                        },
                         None => LogicalExportDestination::Object(store.clone()),
                     },
                     export_limits(),
@@ -875,7 +876,10 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
             &unit,
             stream(vec![input]),
             match &packed {
-                Some(packed) => LogicalExportDestination::Packed(packed.clone(), Arc::default()),
+                Some(packed) => LogicalExportDestination::Packed {
+                    writer: packed.clone(),
+                    written: Arc::default(),
+                },
                 None => LogicalExportDestination::Object(store.clone()),
             },
             limits,

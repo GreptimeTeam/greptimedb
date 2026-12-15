@@ -194,9 +194,7 @@ impl StatementExecutor {
             .context(ExecLogicalPlanSnafu)?;
         let data = match output.data {
             OutputData::Stream(stream) => OutputData::Stream(timer.wrap(stream)),
-            OutputData::RecordBatches(batches) => {
-                OutputData::Stream(timer.wrap(batches.as_stream()))
-            }
+            // In-memory batches have no scan to wait for.
             data => data,
         };
         let output = Output {

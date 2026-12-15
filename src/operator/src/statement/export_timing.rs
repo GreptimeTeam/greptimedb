@@ -37,6 +37,7 @@ const SLOWEST_JOBS: usize = 5;
 pub(crate) struct ExportJobStats {
     /// The table name, or `<physical> (<n> logical tables)` for a Metric group.
     pub(crate) name: String,
+    /// Rows written by the job.
     pub(crate) rows: usize,
     /// Bytes the job's writers accepted for its output files or pack streams.
     pub(crate) bytes: u64,
@@ -50,7 +51,7 @@ pub(crate) struct ExportJobStats {
 
 impl ExportJobStats {
     /// Time not spent waiting on the scan.
-    pub(crate) fn write(&self) -> Duration {
+    pub(crate) fn write_time(&self) -> Duration {
         self.elapsed.saturating_sub(self.scan_wait)
     }
 }
@@ -74,7 +75,7 @@ impl fmt::Display for ExportJobStats {
             f,
             ", scan_wait={:.3?}, write={:.3?}",
             self.scan_wait,
-            self.write()
+            self.write_time()
         )
     }
 }
@@ -162,7 +163,8 @@ pub(crate) fn idle_parallelism_warning(
 }
 
 /// Formats the one-line summary of an export request. `sum_*` values add up
-/// every job, so they can exceed `wall` when jobs run concurrently.
+/// every job, so they can exceed `wall` when jobs run concurrently. `wall`
+/// includes `pack_finish`; worker usage covers only `jobs_wall`, the time before it.
 pub(crate) fn format_export_summary(
     location: &str,
     jobs: &[ExportJobStats],
@@ -174,11 +176,15 @@ pub(crate) fn format_export_summary(
     let bytes = jobs.iter().map(|job| job.bytes).sum::<u64>();
     let elapsed = jobs.iter().map(|job| job.elapsed).sum::<Duration>();
     let scan_wait = jobs.iter().map(|job| job.scan_wait).sum::<Duration>();
-    let write = jobs.iter().map(ExportJobStats::write).sum::<Duration>();
-    let busy_workers = if wall.is_zero() {
+    let write = jobs
+        .iter()
+        .map(ExportJobStats::write_time)
+        .sum::<Duration>();
+    let jobs_wall = wall.saturating_sub(pack_finish.unwrap_or_default());
+    let busy_workers = if jobs_wall.is_zero() {
         0.0
     } else {
-        elapsed.as_secs_f64() / wall.as_secs_f64()
+        elapsed.as_secs_f64() / jobs_wall.as_secs_f64()
     };
     let mut summary = format!(
         "Export to {location} finished: jobs={}, parallelism={parallelism}, rows={rows}, bytes={}, wall={wall:.3?}, throughput={}/s, sum_elapsed={elapsed:.3?}, avg_busy_workers={busy_workers:.2}, utilization={:.1}%, sum_scan_wait={scan_wait:.3?}, sum_write={write:.3?}",
@@ -188,7 +194,9 @@ pub(crate) fn format_export_summary(
         busy_workers * 100.0 / parallelism as f64
     );
     if let Some(pack_finish) = pack_finish {
-        summary.push_str(&format!(", pack_finish={pack_finish:.3?}"));
+        summary.push_str(&format!(
+            ", jobs_wall={jobs_wall:.3?}, pack_finish={pack_finish:.3?}"
+        ));
     }
     let mut slowest = jobs.iter().collect::<Vec<_>>();
     slowest.sort_by_key(|job| std::cmp::Reverse(job.elapsed));
@@ -327,7 +335,7 @@ mod tests {
         assert_eq!(stats.first_batch, Some(Duration::from_secs(5 + 1 + 10 + 2)));
         assert_eq!(stats.scan_wait, Duration::from_secs(5 + 1 + 2 + 4));
         assert_eq!(stats.elapsed, Duration::from_secs(5 + 1 + 2 + 4 + 3 * 10));
-        assert_eq!(stats.write(), Duration::from_secs(3 * 10));
+        assert_eq!(stats.write_time(), Duration::from_secs(3 * 10));
     }
 
     #[test]
@@ -339,12 +347,13 @@ mod tests {
             "s3://bucket/dir/",
             &jobs,
             4,
-            Duration::from_secs(80),
-            Some(Duration::from_secs(2)),
+            Duration::from_secs(112),
+            Some(Duration::from_secs(32)),
         );
-        // 280s of job time over 80s is 3.5 busy workers out of 4.
+        // 280s of job time over the 80s before pack finish is 3.5 busy workers out of 4,
+        // while throughput covers the whole 112s.
         assert!(summary.starts_with(
-            "Export to s3://bucket/dir/ finished: jobs=7, parallelism=4, rows=28, bytes=28.0MiB, wall=80.000s, throughput=358.4KiB/s, sum_elapsed=280.000s, avg_busy_workers=3.50, utilization=87.5%, sum_scan_wait=28.000s, sum_write=252.000s, pack_finish=2.000s, slowest=["
+            "Export to s3://bucket/dir/ finished: jobs=7, parallelism=4, rows=28, bytes=28.0MiB, wall=112.000s, throughput=256.0KiB/s, sum_elapsed=280.000s, avg_busy_workers=3.50, utilization=87.5%, sum_scan_wait=28.000s, sum_write=252.000s, jobs_wall=80.000s, pack_finish=32.000s, slowest=["
         ));
         let slowest = summary.split_once("slowest=[").unwrap().1;
         let names = slowest

@@ -150,8 +150,8 @@ impl TableWriters {
         let permit = self.budget.writer(token).await?;
         self.reap_for_admission(token).await?;
         let writer = match destination {
-            LogicalExportDestination::Packed(packed, written) => {
-                ActiveWriter::open_packed(table, id, limits, packed.clone(), written.clone())?
+            LogicalExportDestination::Packed { writer, written } => {
+                ActiveWriter::open_packed(table, id, limits, writer.clone(), written.clone())?
             }
             LogicalExportDestination::Object(store) => {
                 ActiveWriter::open(table, store, limits).await?

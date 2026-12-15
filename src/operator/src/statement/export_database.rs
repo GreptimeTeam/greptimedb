@@ -297,7 +297,6 @@ impl StatementExecutor {
             }
         })
         .await;
-        let wall = started.elapsed();
         let (jobs, output_files, pack_finish) = if let Some(packed) = packed {
             let mut packed = packed.lock().await;
             let result =
@@ -330,7 +329,13 @@ impl StatementExecutor {
         };
         info!(
             "{}",
-            format_export_summary(&req.location, &jobs, parallelism, wall, pack_finish)
+            format_export_summary(
+                &req.location,
+                &jobs,
+                parallelism,
+                started.elapsed(),
+                pack_finish
+            )
         );
         Ok(DatabaseExportSummary {
             rows: jobs.iter().map(|job| job.rows).sum(),
