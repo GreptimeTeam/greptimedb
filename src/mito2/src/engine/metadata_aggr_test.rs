@@ -3104,6 +3104,7 @@ async fn test_legacy_sst_zero_num_rows_contract() {
     let mut legacy_file = old_handle.meta_ref().clone();
     legacy_file.file_id = store_api::storage::FileId::random();
     legacy_file.num_rows = 0;
+    legacy_file.num_row_groups = 0;
     store
         .write(&legacy_file.file_path(&table_dir, path_type), bytes)
         .await
@@ -3126,15 +3127,21 @@ async fn test_legacy_sst_zero_num_rows_contract() {
         0
     );
 
-    // Execute one scan to warm the decoded ParquetMetaData of `legacy_file` in cache.
-    let _ = common_recordbatch::RecordBatches::try_collect(
-        engine
-            .scan_to_stream(region_id, ScanRequest::default())
-            .await
-            .unwrap(),
-    )
-    .await
-    .unwrap();
+    // With an unknown row group count the whole file must still be read
+    // both before and after the first scan warms its decoded footer.
+    let legacy_id = RegionFileId::new(region_id, legacy_file_id);
+    for warm in [false, true] {
+        let footer = engine
+            .cache_manager()
+            .get_parquet_meta_data_from_mem_cache(legacy_id)
+            .await;
+        assert_eq!(footer.is_some(), warm);
+        assert_eq!(
+            plain_rows(&engine, region_id, ScanRequest::default()).await,
+            3,
+            "warm={warm}"
+        );
+    }
 
     reads.store(0, Ordering::SeqCst);
     // Retained legacy SST reports Absent even when a decoded footer is cached, with zero reads.

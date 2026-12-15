@@ -30,7 +30,8 @@ use futures::{Stream, StreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    MetadataAggrStats, PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef,
+    ScannerProperties, StatisticsSplit,
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
@@ -38,7 +39,7 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{self, StatisticsSplitPlan, StreamContext};
 use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
     scan_flat_mem_ranges,
@@ -62,6 +63,8 @@ use crate::read::{ScannerMetrics, scan_util};
 /// by position. `MitoEngine::scan_batch` keeps the full layout through
 /// `ScanRegion::keep_fixed_columns`.
 pub struct UnorderedScan {
+    /// Exact and residual sources prepared for a scalar aggregate, if any.
+    statistics_split: Option<StatisticsSplitPlan>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -77,9 +80,9 @@ pub struct UnorderedScan {
 
 impl UnorderedScan {
     /// Creates a new [UnorderedScan].
-    pub(crate) fn new(stream_ctx: StreamContext) -> Self {
-        let input = &stream_ctx.input;
-        let mut properties = input.scanner_properties();
+    pub(crate) fn new(mut stream_ctx: StreamContext) -> Self {
+        let statistics_split = stream_ctx.input.statistics_split.take();
+        let mut properties = stream_ctx.input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
@@ -88,12 +91,20 @@ impl UnorderedScan {
         let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
+            statistics_split,
             ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
             metrics_list: PartitionMetricsList::default(),
         }
+    }
+
+    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
+        let ctx = self.stream_ctx.residual_context(remaining_file_indices)?;
+        let mut part = Self::new(ctx);
+        part.properties = scan_region::residual_properties(part.properties, &self.properties);
+        Some(Box::new(part))
     }
 
     /// Scans the region and returns a stream.
@@ -337,6 +348,26 @@ impl RegionScanner for UnorderedScan {
         "UnorderedScan"
     }
 
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        self.statistics_split.as_ref().map(|plan| &plan.stats)
+    }
+
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        let residual =
+            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
+        let plan = self.statistics_split.take()?;
+        Some(StatisticsSplit {
+            stats: plan.stats,
+            residual,
+        })
+    }
+
     fn properties(&self) -> &ScannerProperties {
         &self.properties
     }
@@ -350,7 +381,10 @@ impl RegionScanner for UnorderedScan {
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.ranges_narrowed |= !self.properties.prepare(request);
+        if !self.properties.prepare(request) {
+            self.statistics_split = None;
+            self.ranges_narrowed = true;
+        }
 
         Ok(())
     }
@@ -392,6 +426,7 @@ impl RegionScanner for UnorderedScan {
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
         if matched.iter().copied().any(std::convert::identity) {
             self.properties.mask_for_dyn_filters();
+            self.statistics_split = None;
         }
         matched
     }
