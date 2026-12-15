@@ -59,13 +59,14 @@ use promql::native::plan::{
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
-    contains_canonical_merge, contains_global_consumer, region_local_segment, segment_tree,
-    with_row_name_column,
+    contains_canonical_merge, contains_global_consumer, evaluated_frame_stages,
+    region_local_segment, segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
     independent_scan_pair, is_empty_discovered_input, pointwise_operand,
 };
+use promql::range_eval::RangeFunction;
 use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
@@ -217,6 +218,27 @@ fn native_planned(
         }),
         None => NativePlanned::Rows(plan),
     }
+}
+
+/// Whether `tree` is one direct float `rate` over one raw scan input.
+fn direct_rate_window(tree: &NativeTree) -> bool {
+    let NativeType::Samples(schema) = &tree.root().output else {
+        return false;
+    };
+    if schema.eval_grid.is_none() {
+        return false;
+    }
+    matches!(
+        &tree.root().expr,
+        NativeExpr::Window { input, op }
+            if matches!(op.function, RangeFunction::Rate)
+                && op.input_grid.is_none()
+                && matches!(&input.expr, NativeExpr::Input(_))
+                && input
+                    .output
+                    .samples()
+                    .is_some_and(|schema| schema.eval_grid.is_none())
+    )
 }
 
 thread_local! {
@@ -1857,29 +1879,47 @@ impl PromPlanner {
         // selector too.
         let spans_regions = query_engine_state.with_dist_planner();
         let canonical_merge = contains_canonical_merge(root);
-        // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
-        // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
-        // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
-        // series split across regions, so the routes must prove none is; the table metadata
-        // cannot, as a logical metric table may miss physical partition columns. Histogram
-        // inputs stay above too: the infos a `Partial` records on skipped histogram samples go to
-        // the collector of the process that runs it.
-        let partial_on_regions = spans_regions
+        // A single bare scan can stay bare when the routes prove no series spans regions: the
+        // table metadata cannot, as a logical metric table may miss physical partition columns.
+        let single_bare_scan = spans_regions
             && !cross_table
             && selectors.len() == 1
-            && statement_kind != Some(FieldKind::Histogram)
             && !canonical_merge
-            && required_placement
             && !prepared
                 .iter()
                 .any(|(scan, ..)| is_sourced_plan(scan) || is_empty_discovered_input(scan))
-            && native_tree_supported(&tree)
-            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)))
-            && self
-                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
-                .await?;
+            && native_tree_supported(&tree);
+        // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
+        // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
+        // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
+        // series split across regions, so the routes must prove none is. Histogram inputs stay
+        // above too: the infos a `Partial` records on skipped histogram samples go to the
+        // collector of the process that runs it.
+        let partial_candidate = single_bare_scan
+            && statement_kind != Some(FieldKind::Histogram)
+            && required_placement
+            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
+        // A direct float `rate` over one bare scan evaluates the window on the regions: each
+        // region's `SeriesScan` holds whole series, so the window answers them and the frontend
+        // consumer publishes rows. Split series and an unproved route keep the raw reassembly.
+        let rate_candidate = single_bare_scan
+            && statement_kind == Some(FieldKind::Float)
+            && !required_placement
+            && prepared.len() == 1
+            && prepared[0].2.is_some()
+            && !prepared[0].6
+            && matches!(prepared[0].0, LogicalPlan::TableScan(_))
+            && direct_rate_window(&tree);
+        let routes_keep_whole_series = if partial_candidate || rate_candidate {
+            self.routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
+                .await?
+        } else {
+            false
+        };
+        let partial_on_regions = partial_candidate && routes_keep_whole_series;
+        let rate_on_regions = rate_candidate && routes_keep_whole_series;
         let per_source_inputs = cross_table
-            || (spans_regions && !partial_on_regions)
+            || (spans_regions && !partial_on_regions && !rate_on_regions)
             || (any_partitioned && canonical_merge)
             || (multi_input
                 && (any_partitioned
@@ -2134,6 +2174,37 @@ impl PromPlanner {
                 )
             }
         };
+        if rate_on_regions {
+            let Some(frame_tags) = fused_output_tags(root, &source_tags) else {
+                return Ok(declined("root_has_no_output_labels"));
+            };
+            let Some(child) = children.into_iter().next() else {
+                return Ok(declined("rate_pushdown_has_no_scan"));
+            };
+            let Some(plan) = evaluated_frame_stages(
+                Arc::from(expression.as_str()),
+                tree,
+                child,
+                FusedSeriesBinding {
+                    grid: Arc::clone(&grid),
+                    time_index: time.clone(),
+                    tags,
+                    metric_name: metric,
+                },
+                format,
+                output_schema,
+                &frame_tags,
+            ) else {
+                return Ok(declined("evaluated_frame_stages_unavailable"));
+            };
+            return Ok(Some(native_planned(
+                plan,
+                frame_metadata,
+                root_kind,
+                time,
+                grid,
+            )));
+        }
         // `RawSeriesSource` children carry their own metric and labels.
         let (tags, metric) = if per_source_inputs {
             (Vec::new(), None)
