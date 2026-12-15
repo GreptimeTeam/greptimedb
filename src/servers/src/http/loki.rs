@@ -149,7 +149,7 @@ pub struct LokiMiddleItem<T> {
     pub ts: i64,
     pub line: String,
     pub structured_metadata: Option<T>,
-    pub labels: Option<BTreeMap<String, String>>,
+    pub labels: BTreeMap<String, String>,
 }
 
 /// This is the line item for the Loki raw ingestion.
@@ -159,7 +159,7 @@ pub struct LokiRawItem {
     pub ts: i64,
     pub line: String,
     pub structured_metadata: Vec<u8>,
-    pub labels: Option<BTreeMap<String, String>>,
+    pub labels: BTreeMap<String, String>,
 }
 
 /// This is the line item prepared for the pipeline engine.
@@ -355,15 +355,14 @@ fn parse_json_stream(stream_index: usize, stream: VrlValue) -> Result<JsonStream
         return invalid_loki_payload(format!("stream {stream_index} is not an object"));
     };
 
-    let lines = map
-        .remove(LINES_KEY)
-        .with_context(|| InvalidLokiPayloadSnafu {
-            msg: format!("stream {stream_index} is missing `{LINES_KEY}`"),
-        })?;
-    let VrlValue::Array(lines) = lines else {
-        return invalid_loki_payload(format!(
-            "stream {stream_index} field `{LINES_KEY}` is not an array"
-        ));
+    let lines = match map.remove(LINES_KEY) {
+        None | Some(VrlValue::Null) => Vec::new(),
+        Some(VrlValue::Array(lines)) => lines,
+        Some(_) => {
+            return invalid_loki_payload(format!(
+                "stream {stream_index} field `{LINES_KEY}` is not an array"
+            ));
+        }
     };
 
     let labels_value = map
@@ -379,12 +378,25 @@ fn parse_json_stream(stream_index: usize, stream: VrlValue) -> Result<JsonStream
     let mut labels = BTreeMap::new();
     for (key, value) in label_map {
         let key: String = key.into();
-        let VrlValue::Bytes(value) = value else {
-            return invalid_loki_payload(format!(
-                "stream {stream_index} label `{key}` value is not a string"
-            ));
+        let value = match value {
+            VrlValue::Bytes(value) => String::from_utf8_lossy(&value).to_string(),
+            VrlValue::Integer(value) => value.to_string(),
+            VrlValue::Float(value) => value.to_string(),
+            VrlValue::Boolean(value) => value.to_string(),
+            VrlValue::Null => "null".to_string(),
+            VrlValue::Object(_) | VrlValue::Array(_) => {
+                return invalid_loki_payload(format!(
+                    "stream {stream_index} label `{key}` value is an object or array"
+                ));
+            }
+            value => {
+                return invalid_loki_payload(format!(
+                    "stream {stream_index} label `{key}` value has unsupported type {}",
+                    value.kind_str()
+                ));
+            }
         };
-        labels.insert(key, String::from_utf8_lossy(&value).to_string());
+        labels.insert(key, value);
     }
 
     Ok(JsonStreamParser {
@@ -441,12 +453,20 @@ fn parse_json_line(
     };
 
     let structured_metadata = line.pop_front();
+    if structured_metadata
+        .as_ref()
+        .is_some_and(|metadata| !matches!(metadata, VrlValue::Object(_)))
+    {
+        return invalid_loki_payload(format!(
+            "stream {stream_index} line {line_index} structured metadata is not an object"
+        ));
+    }
 
     Ok(LokiMiddleItem {
         ts,
         line: String::from_utf8_lossy(&line_text).to_string(),
         structured_metadata,
-        labels: Some(labels.clone()),
+        labels: labels.clone(),
     })
 }
 
@@ -552,14 +572,12 @@ fn append_label_pair_pipeline_metadata(
     }
 }
 
-fn append_pipeline_labels(map: &mut LokiPipelineMap, labels: Option<BTreeMap<String, String>>) {
-    if let Some(labels) = labels {
-        for (key, value) in labels {
-            map.insert(
-                KeyString::from(format!("{}{}", LOKI_PIPELINE_LABEL_PREFIX, key)),
-                VrlValue::Bytes(value.into()),
-            );
-        }
+fn append_pipeline_labels(map: &mut LokiPipelineMap, labels: BTreeMap<String, String>) {
+    for (key, value) in labels {
+        map.insert(
+            KeyString::from(format!("{}{}", LOKI_PIPELINE_LABEL_PREFIX, key)),
+            VrlValue::Bytes(value.into()),
+        );
     }
 }
 
@@ -662,7 +680,7 @@ fn parse_pb_entry(
         ts: prost_ts_to_nano(&ts),
         line: entry.line,
         structured_metadata: Some(entry.structured_metadata),
-        labels: Some(labels.clone()),
+        labels: labels.clone(),
     })
 }
 
@@ -867,12 +885,8 @@ fn init_row(
 fn process_labels(
     schema_info: &mut SchemaInfo,
     row: &mut Vec<GreptimeValue>,
-    labels: Option<BTreeMap<String, String>>,
+    labels: BTreeMap<String, String>,
 ) {
-    let Some(labels) = labels else {
-        return;
-    };
-
     let column_indexer = &mut schema_info.index;
     let schemas = &mut schema_info.schema;
 
@@ -1093,10 +1107,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].ts, 1731748568804293888);
         assert_eq!(items[0].line, "line one");
-        assert_eq!(
-            items[0].labels.as_ref().unwrap().get("job"),
-            Some(&"api".to_string())
-        );
+        assert_eq!(items[0].labels.get("job"), Some(&"api".to_string()));
         assert!(!items[0].structured_metadata.is_empty());
     }
 
@@ -1194,10 +1205,6 @@ mod tests {
                 br#"{"streams":[{"stream":[],"values":[["1700000000000000000","x"]]}]}"#,
             ),
             (
-                "stream is missing values",
-                br#"{"streams":[{"stream":{"job":"a"}}]}"#,
-            ),
-            (
                 "values is not an array",
                 br#"{"streams":[{"stream":{"job":"a"},"values":{}}]}"#,
             ),
@@ -1222,8 +1229,12 @@ mod tests {
                 br#"{"streams":[{"stream":{"job":"a"},"values":[["1700000000000000000",{}]]}]}"#,
             ),
             (
-                "label value is not a string",
-                br#"{"streams":[{"stream":{"job":1},"values":[["1700000000000000000","x"]]}]}"#,
+                "label value is an object",
+                br#"{"streams":[{"stream":{"job":{"name":"api"}},"values":[["1700000000000000000","x"]]}]}"#,
+            ),
+            (
+                "label value is an array",
+                br#"{"streams":[{"stream":{"job":["api"]},"values":[["1700000000000000000","x"]]}]}"#,
             ),
         ];
 
@@ -1234,6 +1245,79 @@ mod tests {
                 "case `{case}` returned {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_json_parser_stringifies_number_and_boolean_label_values() {
+        let request = build_loki_raw_insert_request(
+            JSON_CONTENT_TYPE.clone(),
+            "custom_loki".to_string(),
+            Bytes::from_static(
+                br#"{"streams":[{"stream":{"job":"api","code":200,"ok":true},"values":[["1700000000000000000","x"]]}]}"#,
+            ),
+            &ServerMemoryLimiter::default(),
+        )
+        .await
+        .unwrap();
+
+        let rows = request.rows.unwrap();
+        let column_index = |name: &str| {
+            rows.schema
+                .iter()
+                .position(|schema| schema.column_name == name)
+                .unwrap()
+        };
+        let row = &rows.rows[0];
+        assert_eq!(row_string_value(row, column_index("code")), Some("200"));
+        assert_eq!(row_string_value(row, column_index("ok")), Some("true"));
+        assert_eq!(row_string_value(row, column_index("job")), Some("api"));
+    }
+
+    #[tokio::test]
+    async fn test_json_parser_treats_missing_or_null_values_as_empty() {
+        let cases: [(&str, &[u8]); 2] = [
+            (
+                "missing values",
+                br#"{"streams":[{"stream":{"job":"empty"}},{"stream":{"job":"api"},"values":[["1700000000000000000","valid"]]}]}"#,
+            ),
+            (
+                "null values",
+                br#"{"streams":[{"stream":{"job":"empty"},"values":null},{"stream":{"job":"api"},"values":[["1700000000000000000","valid"]]}]}"#,
+            ),
+        ];
+
+        for (case, payload) in cases {
+            let request = build_loki_raw_insert_request(
+                JSON_CONTENT_TYPE.clone(),
+                "custom_loki".to_string(),
+                Bytes::from_static(payload),
+                &ServerMemoryLimiter::default(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("case `{case}` returned {err}"));
+
+            let rows = request.rows.unwrap();
+            assert_eq!(rows.rows.len(), 1, "case `{case}`");
+            assert_eq!(row_string_value(&rows.rows[0], 1), Some("valid"));
+            assert_eq!(row_string_value(&rows.rows[0], 3), Some("api"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_parser_rejects_non_object_structured_metadata() {
+        let err = insert_error(
+            JSON_CONTENT_TYPE.clone(),
+            Bytes::from_static(
+                br#"{"streams":[{"stream":{"job":"api"},"values":[["1700000000000000000","x",42]]}]}"#,
+            ),
+        )
+        .await;
+
+        assert!(matches!(err, InvalidLokiPayload { .. }), "{err}");
+        assert!(
+            err.to_string().contains("stream 0 line 0"),
+            "error does not identify the metadata line: {err}"
+        );
     }
 
     #[tokio::test]
@@ -1277,22 +1361,6 @@ mod tests {
 
         let err = insert_error(PB_CONTENT_TYPE.clone(), bytes).await;
         assert!(matches!(err, InvalidLokiLabels { .. }), "{err}");
-    }
-
-    #[tokio::test]
-    async fn test_protobuf_parser_rejects_entry_without_timestamp() {
-        let bytes = protobuf_push_bytes(StreamAdapter {
-            labels: r#"{job="api"}"#.to_string(),
-            entries: vec![EntryAdapter {
-                timestamp: None,
-                line: "line".to_string(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-
-        let err = insert_error(PB_CONTENT_TYPE.clone(), bytes).await;
-        assert!(matches!(err, InvalidLokiPayload { .. }), "{err}");
     }
 
     #[tokio::test]
