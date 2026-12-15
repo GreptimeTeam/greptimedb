@@ -12,23 +12,57 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Translates a DataFusion [`Expr`] into the dialect-agnostic
-//! [`common_relational::filter::SqlPred`].
+//! Dialect-agnostic predicate IR for relational external-table pushdown, plus
+//! the single DataFusion-coupled entry point ([`translate`]) that produces it.
 //!
-//! This is the single place that decides whether a filter can be pushed down to
-//! a relational external table: the execution side calls it once per filter,
-//! and `None` means "skip, let the local filter handle it".
+//! [`translate`] is the one place that decides whether a filter can be pushed
+//! down to a relational external table; the dialect renderers (for example
+//! [`crate::mysql::filter`]) consume its [`SqlPred`] output and never re-decide.
 
-use common_relational::filter::{CmpOp, SqlPred};
 use datafusion_common::Column;
 use datafusion_expr::expr::InList;
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 use datatypes::prelude::{ConcreteDataType, Value};
 use datatypes::schema::Schema;
 
+/// A dialect-agnostic predicate, produced by the translator and consumed by the
+/// dialect renderer.
+///
+/// `Cmp` and `In` carry the column type so the renderer can encode the literal
+/// as a bound parameter without a second schema lookup.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SqlPred {
+    And(Vec<SqlPred>),
+    Or(Vec<SqlPred>),
+    Cmp {
+        column: String,
+        data_type: ConcreteDataType,
+        op: CmpOp,
+        literal: Value,
+    },
+    IsNull(String),
+    IsNotNull(String),
+    In {
+        column: String,
+        data_type: ConcreteDataType,
+        literals: Vec<Value>,
+    },
+}
+
+/// Comparison operators supported by [`SqlPred::Cmp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
 /// Translates `expr` into a pushable [`SqlPred`], or `None` if it cannot be
 /// translated safely.
-pub fn translate(expr: &Expr, schema: &Schema) -> Option<SqlPred> {
+pub(crate) fn translate(expr: &Expr, schema: &Schema) -> Option<SqlPred> {
     match expr {
         Expr::BinaryExpr(bin) => translate_binary(bin, schema),
         Expr::IsNull(inner) => translate_null_test(inner.as_ref(), schema, false),
@@ -75,7 +109,8 @@ fn translate_cmp(left: &Expr, op: Operator, right: &Expr, schema: &Schema) -> Op
     };
 
     let data_type = column_data_type(column, schema)?;
-    let cmp_op = match if flipped { flip(op) } else { op } {
+    let op = if flipped { op.swap()? } else { op };
+    let cmp_op = match op {
         Operator::Eq => CmpOp::Eq,
         Operator::NotEq => CmpOp::NotEq,
         Operator::Lt => CmpOp::Lt,
@@ -85,10 +120,14 @@ fn translate_cmp(left: &Expr, op: Operator, right: &Expr, schema: &Schema) -> Op
         _ => return None,
     };
 
-    // `= NULL` is never rewritten to `IS NULL`: three-valued logic means the
-    // remote comparison would not match a superset, so it is left to the local
+    // `= NULL` is never rewritten to `IS NULL`. Rejecting it is a conservative
+    // restriction rather than a superset violation, so it is left to the local
     // filter.
     if matches!(literal, Value::Null) {
+        return None;
+    }
+
+    if is_non_finite_float(&literal) {
         return None;
     }
 
@@ -108,8 +147,8 @@ fn translate_null_test(inner: &Expr, schema: &Schema, is_not: bool) -> Option<Sq
     let Expr::Column(column) = inner else {
         return None;
     };
-    // Existence check: a column not in the remote schema (e.g. the synthetic
-    // `greptime_timestamp`) is structurally rejected here.
+    // Existence check: the synthetic time index (`greptime_timestamp`) is
+    // excluded by `column_data_type`, so a filter on it is rejected here.
     column_data_type(column, schema)?;
     Some(if is_not {
         SqlPred::IsNotNull(column.name.clone())
@@ -140,9 +179,12 @@ fn translate_in_list(list: &InList, schema: &Schema) -> Option<SqlPred> {
             return None;
         };
         let literal = Value::try_from(scalar.clone()).ok()?;
-        // `col IN (1, NULL)` breaks the superset invariant via three-valued
-        // logic, so reject it defensively.
+        // A NULL in the IN list is a conservative restriction rather than a
+        // superset violation, so reject it defensively.
         if matches!(literal, Value::Null) {
+            return None;
+        }
+        if is_non_finite_float(&literal) {
             return None;
         }
         literals.push(literal);
@@ -156,8 +198,11 @@ fn translate_in_list(list: &InList, schema: &Schema) -> Option<SqlPred> {
 }
 
 fn column_data_type(column: &Column, schema: &Schema) -> Option<ConcreteDataType> {
+    // The synthetic time index is filled locally, so a filter on it is not
+    // pushable and must fail the existence check here.
     schema
         .column_schema_by_name(&column.name)
+        .filter(|column_schema| !column_schema.is_time_index())
         .map(|column_schema| column_schema.data_type.clone())
 }
 
@@ -174,15 +219,11 @@ fn cmp_op_allowed(op: CmpOp, data_type: &ConcreteDataType) -> bool {
     }
 }
 
-/// Flips a comparison so the column is always on the left: `literal < col`
-/// becomes `col > literal`.
-fn flip(op: Operator) -> Operator {
-    match op {
-        Operator::Lt => Operator::Gt,
-        Operator::LtEq => Operator::GtEq,
-        Operator::Gt => Operator::Lt,
-        Operator::GtEq => Operator::LtEq,
-        other => other,
+fn is_non_finite_float(literal: &Value) -> bool {
+    match literal {
+        Value::Float32(v) => !v.0.is_finite(),
+        Value::Float64(v) => !v.0.is_finite(),
+        _ => false,
     }
 }
 
@@ -420,6 +461,34 @@ mod tests {
             None
         );
         assert_eq!(translate(&col("id").in_list(vec![], false), &schema), None);
+    }
+
+    #[test]
+    fn test_translate_non_finite_float_is_rejected() {
+        let schema = Schema::new(vec![
+            ColumnSchema::new("f64", ConcreteDataType::float64_datatype(), false),
+            ColumnSchema::new("f32", ConcreteDataType::float32_datatype(), false),
+        ]);
+
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(translate(&col("f64").lt(lit(v)), &schema), None);
+            assert_eq!(translate(&lit(v).lt(col("f64")), &schema), None);
+            assert_eq!(
+                translate(&col("f64").in_list(vec![lit(v)], false), &schema),
+                None
+            );
+        }
+
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(translate(&col("f32").lt(lit(v)), &schema), None);
+            assert_eq!(
+                translate(&col("f32").in_list(vec![lit(v)], false), &schema),
+                None
+            );
+        }
+
+        assert!(translate(&col("f64").lt(lit(1.5f64)), &schema).is_some());
+        assert!(translate(&col("f32").lt(lit(1.5f32)), &schema).is_some());
     }
 
     #[test]

@@ -15,18 +15,20 @@
 //! Renders a translated [`SqlPred`] into a MySQL `WHERE` clause with bound
 //! parameters.
 //!
-//! The translator ([`common_query::filter::translate`]) is the single source of
+//! The translator ([`crate::filter::translate`]) is the single source of
 //! truth for "can this filter be pushed down?"; this module only renders its
 //! output and never re-decides.
 
-use common_query::filter::translate;
-use common_relational::filter::{CmpOp, SqlPred};
 use datafusion_expr::expr::Expr;
 use datatypes::prelude::{ConcreteDataType, Value};
 use datatypes::schema::Schema;
 use mysql_async::Value as MySqlValue;
 
+use crate::filter::{CmpOp, SqlPred, translate};
 use crate::mysql::connection::quote_ident;
+
+/// MySQL rejects a single statement with more than 65,535 bound parameters.
+const MAX_BOUND_PARAMS: usize = 65_535;
 
 /// Translates `filters` into a MySQL `WHERE` clause (without the `WHERE`
 /// keyword) plus the bound parameters, in placeholder order.
@@ -47,6 +49,9 @@ pub(crate) fn build_where(filters: &[Expr], schema: &Schema) -> (Option<String>,
         let mut clause = String::new();
         let mut local_params = Vec::new();
         if render(&pred, &mut clause, &mut local_params) {
+            if params.len() + local_params.len() > MAX_BOUND_PARAMS {
+                continue;
+            }
             // A top-level `OR` joined with `AND` must keep its parentheses:
             // `A AND B OR C` would otherwise parse as `(A AND B) OR C` and
             // return a much larger superset than intended. DataFusion splits
@@ -162,64 +167,24 @@ fn scalar_to_param(literal: &Value, data_type: &ConcreteDataType) -> Option<MySq
         UInt16, UInt32, UInt64,
     };
 
-    match data_type {
-        Boolean(_) => match literal {
-            Value::Boolean(v) => Some(MySqlValue::Int(*v as i64)),
-            _ => None,
-        },
-        Int8(_) => match literal {
-            Value::Int8(v) => Some(MySqlValue::Int(*v as i64)),
-            _ => None,
-        },
-        Int16(_) => match literal {
-            Value::Int16(v) => Some(MySqlValue::Int(*v as i64)),
-            _ => None,
-        },
-        Int32(_) => match literal {
-            Value::Int32(v) => Some(MySqlValue::Int(*v as i64)),
-            _ => None,
-        },
-        Int64(_) => match literal {
-            Value::Int64(v) => Some(MySqlValue::Int(*v)),
-            _ => None,
-        },
-        UInt8(_) => match literal {
-            Value::UInt8(v) => Some(MySqlValue::UInt(*v as u64)),
-            _ => None,
-        },
-        UInt16(_) => match literal {
-            Value::UInt16(v) => Some(MySqlValue::UInt(*v as u64)),
-            _ => None,
-        },
-        UInt32(_) => match literal {
-            Value::UInt32(v) => Some(MySqlValue::UInt(*v as u64)),
-            _ => None,
-        },
-        UInt64(_) => match literal {
-            Value::UInt64(v) => Some(MySqlValue::UInt(*v)),
-            _ => None,
-        },
-        Float32(_) => match literal {
-            Value::Float32(v) => Some(MySqlValue::Float(v.0)),
-            _ => None,
-        },
-        Float64(_) => match literal {
-            Value::Float64(v) => Some(MySqlValue::Double(v.0)),
-            _ => None,
-        },
-        Decimal128(_) => match literal {
-            // The binary protocol transports a DECIMAL as its string bytes.
-            Value::Decimal128(v) => Some(MySqlValue::Bytes(v.to_string().into_bytes())),
-            _ => None,
-        },
-        String(_) => match literal {
-            Value::String(v) => Some(MySqlValue::Bytes(v.as_utf8().as_bytes().to_vec())),
-            _ => None,
-        },
-        Binary(_) => match literal {
-            Value::Binary(v) => Some(MySqlValue::Bytes(v.to_vec())),
-            _ => None,
-        },
+    match (data_type, literal) {
+        (Boolean(_), Value::Boolean(v)) => Some(MySqlValue::Int(*v as i64)),
+        (Int8(_), Value::Int8(v)) => Some(MySqlValue::Int(*v as i64)),
+        (Int16(_), Value::Int16(v)) => Some(MySqlValue::Int(*v as i64)),
+        (Int32(_), Value::Int32(v)) => Some(MySqlValue::Int(*v as i64)),
+        (Int64(_), Value::Int64(v)) => Some(MySqlValue::Int(*v)),
+        (UInt8(_), Value::UInt8(v)) => Some(MySqlValue::UInt(*v as u64)),
+        (UInt16(_), Value::UInt16(v)) => Some(MySqlValue::UInt(*v as u64)),
+        (UInt32(_), Value::UInt32(v)) => Some(MySqlValue::UInt(*v as u64)),
+        (UInt64(_), Value::UInt64(v)) => Some(MySqlValue::UInt(*v)),
+        (Float32(_), Value::Float32(v)) => Some(MySqlValue::Float(v.0)),
+        (Float64(_), Value::Float64(v)) => Some(MySqlValue::Double(v.0)),
+        // The binary protocol transports a DECIMAL as its string bytes.
+        (Decimal128(_), Value::Decimal128(v)) => {
+            Some(MySqlValue::Bytes(v.to_string().into_bytes()))
+        }
+        (String(_), Value::String(v)) => Some(MySqlValue::Bytes(v.as_utf8().as_bytes().to_vec())),
+        (Binary(_), Value::Binary(v)) => Some(MySqlValue::Bytes(v.to_vec())),
         _ => None,
     }
 }
@@ -361,5 +326,38 @@ mod tests {
             Some("`user_id` = ? AND (`status` = ? OR `status` = ?)")
         );
         assert_eq!(params.len(), 3);
+    }
+
+    #[test]
+    fn test_build_where_skips_predicate_over_param_limit() {
+        use datafusion_expr::{col, lit};
+        use datatypes::schema::{ColumnSchema, Schema};
+
+        let schema = Schema::new(vec![ColumnSchema::new(
+            "id",
+            ConcreteDataType::int64_datatype(),
+            false,
+        )]);
+
+        // A single IN list over the limit is dropped entirely.
+        let over: Vec<_> = (0..=MAX_BOUND_PARAMS).map(|i| lit(i as i64)).collect();
+        let (where_clause, params) = build_where(&[col("id").in_list(over, false)], &schema);
+        assert_eq!(where_clause, None);
+        assert!(params.is_empty());
+
+        // Two individually valid IN lists that together exceed the limit: the
+        // first is pushed, the second is skipped.
+        let first: Vec<_> = (0..40_000).map(|i| lit(i as i64)).collect();
+        let second: Vec<_> = (40_000..80_000).map(|i| lit(i as i64)).collect();
+        let (where_clause, params) = build_where(
+            &[
+                col("id").in_list(first, false),
+                col("id").in_list(second, false),
+            ],
+            &schema,
+        );
+        let clause = where_clause.expect("the first IN list must be pushed");
+        assert!(clause.starts_with("`id` IN ("));
+        assert_eq!(params.len(), 40_000);
     }
 }

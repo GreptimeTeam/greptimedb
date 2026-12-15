@@ -14,7 +14,6 @@
 
 pub mod columnar_value;
 pub mod error;
-pub mod filter;
 pub mod logical_plan;
 pub mod native_histogram;
 pub mod prelude;

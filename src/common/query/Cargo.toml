@@ -22,7 +22,6 @@ common-base.workspace = true
 common-error.workspace = true
 common-macro.workspace = true
 common-recordbatch.workspace = true
-common-relational.workspace = true
 common-time.workspace = true
 datafusion.workspace = true
 datafusion-common.workspace = true

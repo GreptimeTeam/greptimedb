@@ -80,14 +80,7 @@ pub(crate) fn create_stream(
             ))?,
         }
 
-        // Empty parameters keep the text protocol (and its current behavior);
-        // non-empty parameters switch to a prepared statement over the binary
-        // protocol.
-        let exec = if params.is_empty() {
-            conn.exec_iter(sql.as_str(), ())
-        } else {
-            conn.exec_iter(sql.as_str(), mysql_async::Params::from(params))
-        };
+        let exec = conn.exec_iter(sql.as_str(), params);
         let mut result = match tokio::time::timeout(QUERY_TIMEOUT, exec).await {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => Err(external(

@@ -154,7 +154,7 @@ async fn test_relational_external_table_filter_pushdown() {
     let mut source = mysql_async::Conn::new(opts).await.unwrap();
     source
         .query_drop(format!(
-            "CREATE TABLE `{remote_table}` (id INT NOT NULL, name VARCHAR(50), val INT)"
+            "CREATE TABLE `{remote_table}` (id INT NOT NULL, name VARCHAR(50) COLLATE utf8mb4_general_ci, val INT)"
         ))
         .await
         .unwrap();
@@ -163,7 +163,8 @@ async fn test_relational_external_table_filter_pushdown() {
             "INSERT INTO `{remote_table}` VALUES \
                 (1, 'alice', 10), \
                 (2, 'bob', 20), \
-                (3, 'carol', 30)"
+                (3, 'carol', 30), \
+                (4, 'Bob', 40)"
         ))
         .await
         .unwrap();
@@ -202,7 +203,10 @@ async fn test_relational_external_table_filter_pushdown() {
     }
 
     // Pushable: `id = 2`, `id >= 2`, `id IN (1, 3)`, and `name = 'bob'` all
-    // become a remote WHERE and must still return exact rows.
+    // become a remote WHERE and must still return exact rows. The `name`
+    // column is case-insensitive and holds both 'bob' and 'Bob', so
+    // `name = 'bob'` returning only `bob` proves the local (case-sensitive)
+    // filter still re-applies on top of the pushed remote filter.
     assert_eq!(
         ids(
             &mut conn,
@@ -217,7 +221,7 @@ async fn test_relational_external_table_filter_pushdown() {
             "SELECT id FROM ext_pushdown WHERE id >= 2 ORDER BY id"
         )
         .await,
-        vec![2, 3]
+        vec![2, 3, 4]
     );
     assert_eq!(
         ids(
@@ -244,7 +248,7 @@ async fn test_relational_external_table_filter_pushdown() {
             "SELECT id FROM ext_pushdown WHERE name <> 'bob' ORDER BY id"
         )
         .await,
-        vec![1, 3]
+        vec![1, 3, 4]
     );
     assert!(
         ids(&mut conn, "SELECT id FROM ext_pushdown WHERE id = NULL")
@@ -259,7 +263,7 @@ async fn test_relational_external_table_filter_pushdown() {
             "SELECT id FROM ext_pushdown WHERE id >= 2 AND name <> 'carol' ORDER BY id"
         )
         .await,
-        vec![2]
+        vec![2, 4]
     );
 
     let _ = server.shutdown().await;

@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use common_recordbatch::SendableRecordBatchStream;
-use datatypes::schema::{Schema, SchemaRef};
+use datatypes::schema::SchemaRef;
 use snafu::{ResultExt, ensure};
 use store_api::storage::ScanRequest;
 
@@ -38,15 +38,15 @@ pub(crate) struct RelationalScanPlan {
 }
 
 impl RelationalScanPlan {
-    pub(crate) fn create_stream(&self) -> SendableRecordBatchStream {
+    pub(crate) fn into_stream(self) -> SendableRecordBatchStream {
         stream::create_stream(
-            self.opts.clone(),
-            self.connection.clone(),
-            self.remote_table.clone(),
-            self.sql.clone(),
-            self.params.clone(),
-            self.schema.clone(),
-            self.scan_to_remote.clone(),
+            self.opts,
+            self.connection,
+            self.remote_table,
+            self.sql,
+            self.params,
+            self.schema,
+            self.scan_to_remote,
         )
     }
 }
@@ -106,20 +106,7 @@ impl RelationalRegion {
             })
             .collect();
 
-        // The predicate translator must see only the real remote columns: a
-        // filter on the synthetic time index (`greptime_timestamp`, filled
-        // locally) must fail the existence check rather than be pushed as a
-        // remote `WHERE` against a column the remote table does not have.
-        let remote_schema = Schema::new(
-            self.metadata
-                .schema
-                .column_schemas()
-                .iter()
-                .filter(|column| !column.is_time_index())
-                .cloned()
-                .collect(),
-        );
-        let (where_clause, params) = filter::build_where(&request.filters, &remote_schema);
+        let (where_clause, params) = filter::build_where(&request.filters, &self.metadata.schema);
         let sql = connection::build_select_sql(
             &options.remote_table,
             &opts,
