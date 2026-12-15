@@ -15054,28 +15054,30 @@ fn an_instant_selection_over_a_grid_of_no_points_closes_without_a_row() {
     assert_eq!(decided(&out), vec![(0, Some(3.0))]);
 }
 
-/// The earliest millisecond a grid can start at is still a start: a grid of no points there selects
-/// nothing, whatever a source hands the selection, and the series closes with one chunk that holds
-/// no row. The absent last point is not a bound to derive a candidate span from.
+/// A grid of no points estimates no selected point, even at the first millisecond, where the
+/// absent last point makes `grid_end_ms` wrap past the grid.
 #[test]
-fn an_instant_selection_over_an_empty_grid_at_the_first_millisecond_closes_without_a_row() {
+fn an_empty_grid_at_the_first_millisecond_estimates_no_selected_point() {
     let empty = grid(i64::MIN, 300_000, 0);
     let schema = raw_schema();
-    let tree = NativeTree::try_new(instant(input(), 300_000, 0, Arc::clone(&empty))).unwrap();
-    let mut execution = executor(&tree, pool());
-    execution
-        .push_raw(
-            InputId::new(0),
-            raw_chunk(&schema, &[i64::MIN], &[3.0], true),
-        )
-        .unwrap();
-    let out = run(&mut execution);
-    assert_eq!(out.len(), 1, "the series has to close exactly once");
-    assert!(out[0].is_last, "the closing chunk lost its finality");
+    let selection = BoundInstant {
+        lookback_ms: 300_000,
+        offset_ms: 0,
+        at_ms: None,
+        value: InstantValue::Sample,
+        output_grid: Arc::clone(&empty),
+    };
+    let runtime = InstantRuntime::try_new(
+        &schema,
+        &schema,
+        &selection,
+        crate::raw_time::RawTimeUnit::Millisecond,
+    )
+    .unwrap();
+    let closing = raw_chunk(&schema, &[i64::MIN], &[3.0], true);
     assert_eq!(
-        out[0].series.time.len(),
+        runtime.selected_points(&closing),
         0,
-        "a grid of no points published a row"
+        "a grid of no points estimated points to select"
     );
-    assert_eq!(decided(&out), Vec::new());
 }

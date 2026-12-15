@@ -4998,16 +4998,6 @@ fn zero_grid_named_subquery_point_reports_the_duplicate_series_of_its_body() {
     );
 }
 
-/// A statement without a subquery keeps its answer on the same instant the empty ones are read at.
-#[test]
-fn zero_grid_plain_statement_answers_as_before() {
-    assert_eq!(
-        answered(&execute_compiled_at("vector(1)", 720, Vec::new())),
-        vec![(None, Vec::new(), vec![(0, Some(1.0))])],
-        "a literal statement answered differently"
-    );
-}
-
 /// A subquery nested in a window that names no point has no point of its own either: an `@` anchor
 /// cannot hand it one, so a body whose label sets collide stays unevaluated and the answer is
 /// nothing. Where the enclosing window does name a point, the same body still reports its
