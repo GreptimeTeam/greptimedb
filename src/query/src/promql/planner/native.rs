@@ -1857,8 +1857,14 @@ impl PromPlanner {
                             .map_or(stored, |redeclare| redeclare.published_time_unit(stored)),
                         None => stored,
                     };
-                    if *union_unit.get_or_insert(published) != published {
-                        return Ok(declined("discovered_metrics_disagree_on_time_unit"));
+                    let union_published = *union_unit.get_or_insert(published);
+                    if union_published != published {
+                        return Err(DataFusionError::Internal(format!(
+                            "discovered Union child at {index} publishes {} timestamps, not the {} the union states",
+                            published.as_str(),
+                            union_published.as_str()
+                        )))
+                        .context(DataFusionPlanningSnafu);
                     }
                     let source_filter = scan_time_filter(start, end, inclusive, &source_time, unit);
                     table_scan.filters.push(source_filter);

@@ -4281,9 +4281,10 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
     assert_eq!(legacy, expected, "{sql}");
 }
 
-/// Discovery across physical tables whose time indexes differ in unit answers in the finest one:
-/// each source's scan is bounded in its own unit, its frame is widened above that scan, and the
-/// union and the node above it read one unit.
+/// Discovery across physical tables whose time indexes differ in unit and whose value columns carry
+/// different names answers in the finest unit under one field layout: each source's scan is bounded
+/// in its own unit, its frame is re-declared and widened above that scan, and the union and the node
+/// above it read one layout in one unit.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_over_mixed_time_units() {
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
@@ -4291,23 +4292,24 @@ async fn native_promql_discovery_over_mixed_time_units() {
     ))
     .await;
     let instance = standalone.fe_instance().clone();
-    // `sensor_a` stores its time index in milliseconds and `sensor_b` in microseconds. 1s + 999us
-    // is a sample of its own, not one rounded into 1s.
+    // `sensor_a` stores its time index in milliseconds and its value in `v`; `sensor_b` stores its
+    // time index in microseconds and its value in `w`. 1s + 999us is a sample of its own, not one
+    // rounded into 1s.
     execute_all(
         &instance,
         "CREATE TABLE mixed_phy_ms (ts TIMESTAMP(3) TIME INDEX, v DOUBLE) \
              ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
-         CREATE TABLE mixed_phy_us (ts TIMESTAMP(6) TIME INDEX, v DOUBLE) \
+         CREATE TABLE mixed_phy_us (ts TIMESTAMP(6) TIME INDEX, w DOUBLE) \
              ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
          CREATE TABLE sensor_a (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, \
              TIME INDEX (ts), PRIMARY KEY (host)) \
              ENGINE=metric WITH (on_physical_table = 'mixed_phy_ms'); \
-         CREATE TABLE sensor_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, v DOUBLE NULL, \
+         CREATE TABLE sensor_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, w DOUBLE NULL, \
              TIME INDEX (ts), PRIMARY KEY (host)) \
              ENGINE=metric WITH (on_physical_table = 'mixed_phy_us'); \
          INSERT INTO sensor_a (host, ts, v) VALUES ('a', 1000, 2), ('a', 2000, 4), \
              ('a', -2000, 3), ('a', -1000, 6); \
-         INSERT INTO sensor_b (host, ts, v) VALUES ('b', 1000000, 20), ('b', 2000000, 40), \
+         INSERT INTO sensor_b (host, ts, w) VALUES ('b', 1000000, 20), ('b', 2000000, 40), \
              ('b', 1000999, 41), ('b', -2000000, 30), ('b', -1000000, 60)",
         QueryContext::arc(),
     )
