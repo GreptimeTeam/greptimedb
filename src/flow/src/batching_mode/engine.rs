@@ -704,9 +704,12 @@ impl BatchingEngine {
 
         // The route this flow plans on is the one chosen when it was created, persisted in
         // `flow_options`; a later session's query options cannot change what an existing flow
-        // writes. A flow created before that key existed is read from the sink it already has (the
-        // same `__name__` marker the write path uses), so an older native-shaped sink keeps
-        // planning the way it was created.
+        // writes. A flow created before that key existed - one made by an older frontend during a
+        // rolling upgrade, or left from an earlier build - is read from the sink it already has
+        // (the same `__name__` marker the write path uses), so an older native-shaped sink keeps
+        // planning the way it was created. A failed lookup is reported rather than read as
+        // "legacy": guessing would either fail a native-shaped sink on its columns or silently
+        // create a legacy sink for a flow that asked for the other route.
         let pinned_native = match flow_options.get(NATIVE_PROMQL_OPTION_KEY) {
             Some(value) => value.eq_ignore_ascii_case("true"),
             None => self
@@ -718,8 +721,8 @@ impl BatchingEngine {
                     None,
                 )
                 .await
-                .ok()
-                .flatten()
+                .map_err(BoxedError::new)
+                .context(ExternalSnafu)?
                 .is_some_and(|sink| {
                     sink.schema()
                         .column_schema_by_name(METRIC_NAME_COLUMN)

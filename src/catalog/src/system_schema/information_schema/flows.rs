@@ -72,8 +72,8 @@ pub const SINK_TABLE_NAME: &str = "sink_table_name";
 pub const FLOWNODE_IDS: &str = "flownode_ids";
 pub const OPTIONS: &str = "options";
 
-/// The options a user wrote and may read back: the flow type and the recorded route are left out,
-/// because the user wrote neither.
+/// The options a user may read back, minus the route the flow was created on: the user wrote
+/// neither that key nor the flow type, but only the route is internal, so the flow type stays.
 fn user_visible_flow_options(
     options: &std::collections::HashMap<String, String>,
 ) -> std::collections::HashMap<String, String> {

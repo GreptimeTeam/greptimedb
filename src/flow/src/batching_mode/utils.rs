@@ -1060,9 +1060,9 @@ async fn plan_flow_statement(
     let query_stmt = parse_flow_query(&query_ctx, sql)?;
     let planner = engine.planner();
     let plan = if native {
-        planner
-            .plan_new_relation(&query_stmt, query_ctx.clone())
-            .await
+        // The relation is created from this plan, so a flow created on the native route gets
+        // the sink that route describes rather than a projection of it.
+        planner.plan(&query_stmt, query_ctx.clone()).await
     } else {
         // The plan's columns are matched against the sink table, so a TQL query must publish the
         // same columns whichever PromQL route plans it.

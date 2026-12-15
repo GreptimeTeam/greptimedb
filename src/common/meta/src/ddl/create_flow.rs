@@ -1066,7 +1066,8 @@ impl From<&CreateFlowData> for (FlowInfoValue, Vec<(FlowPartitionId, FlowRouteVa
 
         // Start with a clean options map. The transient schedule/offset payloads
         // are only for the meta→flownode / frontend→meta boundaries and must not
-        // be persisted in FlowInfoValue.options.
+        // be persisted in FlowInfoValue.options. Everything else is, including the
+        // route the flow was created on, which the flownode reads back to plan with.
         let mut options: HashMap<String, String> = value
             .task
             .flow_options
@@ -1077,7 +1078,7 @@ impl From<&CreateFlowData> for (FlowInfoValue, Vec<(FlowPartitionId, FlowRouteVa
                     INTERNAL_EVAL_SCHEDULE_KEY
                         | INTERNAL_EVAL_OFFSET_KEY
                         | INTERNAL_ALLOW_SINK_CREATE_KEY
-                ) || k.as_str() == NATIVE_PROMQL_OPTION_KEY
+                )
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();

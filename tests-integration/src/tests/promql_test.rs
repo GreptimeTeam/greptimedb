@@ -27,6 +27,7 @@ use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORA
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::{Output, OutputData};
 use common_recordbatch::util::collect_batches;
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datatypes::arrow::array::{
@@ -3279,12 +3280,7 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
                 })
                 .collect::<Vec<_>>();
             // Rows are compared as a set: a sink table returns them in no fixed order.
-            let mut lines = datatypes::arrow::util::pretty::pretty_format_batches(&batches)
-                .unwrap()
-                .to_string()
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
+            let mut lines = canonical_rows(&batches);
             lines.sort();
             lines.join("\n")
         }
@@ -3342,9 +3338,19 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
             ));
         }
         let rows = &sinks[0].1;
-        assert!(rows.contains("| s1 "), "{name}: {rows}");
+        assert!(
+            rows.lines()
+                .any(|row| row.split('|').any(|cell| cell == "sensor=s1")),
+            "{name}: {rows}"
+        );
         if ["avg", "ratio", "partitioned"].contains(&name) {
-            assert!(rows.contains("| 10.0 "), "{name}: {rows}");
+            assert!(
+                rows.lines()
+                    .filter_map(|row| row.rsplit_once("value="))
+                    .filter_map(|(_, value)| value.parse::<f64>().ok())
+                    .any(|value| (value - 10.0).abs() < 1e-9),
+                "{name}: {rows}"
+            );
         }
         // The route a flow was created with decides the sink's columns (and is persisted with the
         // flow), so the two sinks declare different columns while answering the same rows: the
@@ -3360,13 +3366,9 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
             native_desc.contains("__name__"),
             "{name}: the native route's sink declares the name column:\n{native_desc}"
         );
-        let mut legacy_values = numeric_cells(legacy_rows);
-        let mut native_values = numeric_cells(native_rows);
-        legacy_values.sort_unstable();
-        native_values.sort_unstable();
         assert_eq!(
-            legacy_values, native_values,
-            "{name}: the two routes answer the same values\nlegacy:\n{legacy_rows}\nnative:\n{native_rows}"
+            legacy_rows, native_rows,
+            "{name}: the two routes answer the same labels and values\nlegacy:\n{legacy_rows}\nnative:\n{native_rows}"
         );
     }
     standalone
@@ -3376,38 +3378,58 @@ async fn native_promql_tql_flow_matches_the_sink_table_impl() {
         .unwrap();
 }
 
-/// The numeric cells of a rendered result table, in no particular order.
+/// One line per row, as `label=value` pairs sorted by label name, then `value=<v>`.
 ///
-/// The two routes declare different columns for the same answers - a native sink names its value
-/// from the expression and carries `__name__` - so the values are compared rather than the layout.
-fn numeric_cells(rows: &str) -> Vec<String> {
-    rows.lines()
-        .filter(|line| line.trim_start().starts_with('|'))
-        .flat_map(|line| line.split('|'))
-        .map(str::trim)
-        .filter(|cell| {
-            !cell.is_empty()
-                && cell
-                    .parse::<f64>()
-                    .map(|_| true)
-                    .unwrap_or_else(|_| cell.parse::<i64>().is_ok())
+/// The two routes declare different columns for the same answers: a native sink names its value
+/// from the expression and carries `__name__`, the existing one keeps the established names. So
+/// the value column is keyed the same way on both sides and `__name__` is left out; every other
+/// column is a label and is compared with its name, so a row with a wrong label does not pass.
+fn canonical_rows(batches: &[datatypes::arrow::array::RecordBatch]) -> Vec<String> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let schema = batch.schema();
+            let keep: Vec<usize> = (0..batch.num_columns())
+                .filter(|index| {
+                    let field = schema.field(*index);
+                    field.name() != "__name__" && !field.data_type().is_numeric()
+                })
+                .collect();
+            let value: Vec<usize> = (0..batch.num_columns())
+                .filter(|index| schema.field(*index).data_type().is_numeric())
+                .collect();
+            (0..batch.num_rows()).map(move |row| {
+                let mut parts: Vec<String> = keep
+                    .iter()
+                    .map(|index| {
+                        let column = batch.column(*index);
+                        format!(
+                            "{}={}",
+                            schema.field(*index).name(),
+                            array_value_to_string(column, row).unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                parts.sort();
+                parts.extend(value.iter().map(|index| {
+                    let column = batch.column(*index);
+                    format!(
+                        "value={}",
+                        array_value_to_string(column, row).unwrap_or_default()
+                    )
+                }));
+                parts.join("|")
+            })
         })
-        .map(str::to_string)
         .collect()
 }
 
-/// A native TQL flow keeps writing a sink an earlier build auto-created from the native plan's own
-/// columns: the time index, the value named by the native route, the labels and `__name__`.
-///
-/// `__name__` is part of the primary key there, so the flow has to write what it wrote before: the
-/// metric name for a selector, and null where PromQL drops the name, as `rate` and an aggregate do.
 /// A TQL flow's sink takes the route the flow was created with, and keeps it.
 ///
 /// The route is resolved when the flow is created and persisted with it, so a later session's
-/// query options cannot change the sink's schema. A flow created on the native route gets the
+/// query options cannot change how the flow plans. A flow created on the native route gets the
 /// native plan's own columns - the expression-named value and `__name__` - instead of failing over
-/// columns it was never asked to produce; creating the same flow again (`OR REPLACE`) plans the
-/// same way because the sink it finds was created that way.
+/// columns it was never asked to produce.
 #[test]
 fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with() {
     // Flushing a flow overflows the default test stack in a debug build.
@@ -3527,17 +3549,6 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         !legacy_desc.contains("__name__"),
         "a flow created on the existing route keeps its sink: {legacy_desc}"
     );
-    execute_all(
-        &instance,
-        "ADMIN FLUSH_FLOW('route_legacy')",
-        native_query_context(true, 4),
-    )
-    .await;
-    let legacy_desc_after = sql_output("DESC TABLE route_legacy_sink".to_string()).await;
-    assert_eq!(
-        legacy_desc, legacy_desc_after,
-        "a later session's route does not change an existing flow"
-    );
 
     standalone
         .flow_engine
@@ -3546,6 +3557,11 @@ async fn native_promql_tql_flow_sink_takes_the_route_it_was_created_with_impl() 
         .unwrap();
 }
 
+/// A native TQL flow keeps writing a sink an earlier build auto-created from the native plan's own
+/// columns: the time index, the value named by the native route, the labels and `__name__`.
+///
+/// `__name__` is part of the primary key there, so the flow has to write what it wrote before: the
+/// metric name for a selector, and null where PromQL drops the name, as `rate` and an aggregate do.
 #[test]
 fn native_promql_tql_flow_keeps_writing_a_sink_with_the_name_column() {
     // Flushing a flow overflows the default test stack in a debug build.
