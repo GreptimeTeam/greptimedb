@@ -113,10 +113,7 @@ impl EtcdStore {
             .context(error::EtcdFailedSnafu)
     }
 
-    /// Reads `keys` in a single etcd txn.
-    ///
-    /// Returns the key-values in the order of `keys`; missing keys are skipped.
-    /// Callers pass at most `max_txn_ops` keys, so `do_multi_txn` issues one txn.
+    /// Reads `keys` in one txn; callers pass at most `max_txn_ops` keys.
     async fn txn_get(
         &self,
         keys: &[Vec<u8>],
@@ -221,8 +218,6 @@ impl KvBackend for EtcdStore {
     async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
         let BatchGet { keys, options } = req.try_into()?;
 
-        // Each chunk fits in one txn. A chunk whose values together exceed the
-        // response size limit is split further by `get_with_split`.
         let groups = keys
             .chunks(self.max_txn_ops)
             .map(|chunk| get_with_split(chunk, |keys| self.txn_get(keys, &options)));
@@ -545,21 +540,9 @@ pub fn create_etcd_tls_options(tls_config: &TlsOption) -> Result<Option<TlsOptio
     Ok(Some(etcd_tls_opts))
 }
 
-/// Reads `keys` with `fetch`, splitting a group in half and retrying both halves
-/// when its response exceeds the size limit.
+/// Reads `keys` with `fetch`, halving any group whose response exceeds the size limit.
 ///
-/// The returned key-values keep the order of `keys`. Errors that are not about
-/// the response size are returned as is, and so is a size error for a single key,
-/// since that value can't be read by splitting further.
-///
-/// Every split makes the group strictly smaller, so for `n` keys there are at
-/// most `2n - 1` calls to `fetch`.
-///
-/// Consistency: a group that fits is read in one txn, so at one revision. Once a
-/// group is split, its halves are separate txns and can observe different
-/// revisions. A batch get was already not one snapshot across `max_txn_ops`
-/// chunks, which run as separate txns; splitting extends that to within a chunk,
-/// and only for a chunk that would otherwise fail with the size error.
+/// The halves of a split group are separate txns and may see different revisions.
 async fn get_with_split<'a, F, Fut>(keys: &'a [Vec<u8>], fetch: F) -> Result<Vec<KeyValue>>
 where
     F: Fn(&'a [Vec<u8>]) -> Fut,
@@ -699,9 +682,7 @@ mod tests {
             .unwrap_err()
     }
 
-    /// Returns a fetch fn that reads from `store` and fails with a size error when
-    /// the values of a group add up to more than `limit` bytes. Every call records
-    /// the group size in `calls`.
+    /// Fails with a size error when a group's values exceed `limit`; records each group size.
     fn fake_fetch<'a>(
         store: &'a HashMap<Vec<u8>, Vec<u8>>,
         limit: usize,
@@ -899,7 +880,6 @@ mod tests {
         let got = resp.kvs.into_iter().map(|kv| kv.key).collect::<Vec<_>>();
         assert_eq!(keys, got);
 
-        // A single value over the limit can't be split, the error is returned.
         let big = key("big");
         kv_backend
             .put(PutRequest {
