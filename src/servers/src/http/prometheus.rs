@@ -3282,14 +3282,16 @@ mod tests {
             EmptyTable::from_table_info(&table_info),
         ));
 
-        // The URL wins over the form and over the hint; an absent parameter
-        // leaves the hint alone.
+        // The URL wins over the form and the form over the hint; when all are
+        // absent the option stays unset.
         for (url, form, hint, expected) in [
-            (Some(true), None, None, "true"),
-            (None, Some(true), None, "true"),
-            (Some(false), None, Some("true"), "false"),
-            (Some(false), Some(true), None, "false"),
-            (None, None, Some("true"), "true"),
+            (Some(true), None, None, Some("true")),
+            (None, Some(true), None, Some("true")),
+            (Some(false), None, Some("true"), Some("false")),
+            (Some(false), Some(true), None, Some("false")),
+            (None, Some(false), Some("true"), Some("false")),
+            (None, None, Some("true"), Some("true")),
+            (None, None, None, None),
         ] {
             let query_ctx = || {
                 let mut query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -3321,7 +3323,7 @@ mod tests {
                 response.error
             );
             assert_eq!(
-                vec![Some(expected.to_string())],
+                vec![expected.map(str::to_string)],
                 *handler.executed.lock().unwrap(),
                 "labels {case}"
             );
@@ -3348,7 +3350,7 @@ mod tests {
                 response.error
             );
             assert_eq!(
-                vec![Some(expected.to_string())],
+                vec![expected.map(str::to_string)],
                 *handler.executed.lock().unwrap(),
                 "series {case}"
             );
