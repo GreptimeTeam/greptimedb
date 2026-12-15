@@ -2483,67 +2483,9 @@ fn samples_at_every_grid_point() -> (Vec<i64>, Vec<Option<f64>>) {
 /// Compiles `query`, runs it over one raw series pushed as `chunks`, and returns every chunk the
 /// root handed over.
 fn execute_compiled(query: &str, chunks: Vec<RawSeriesChunk>) -> Vec<EvaluatedChunk> {
-    execute_compiled_statement(
-        query,
-        Duration::ZERO,
-        Duration::from_secs(100),
-        Duration::from_secs(5),
-        chunks,
-    )
-}
-
-/// [`execute_compiled`] at one instant `at` seconds after the epoch.
-fn execute_compiled_at(query: &str, at: u64, chunks: Vec<RawSeriesChunk>) -> Vec<EvaluatedChunk> {
-    let at = Duration::from_secs(at);
-    execute_compiled_statement(query, at, at, Duration::from_secs(5), chunks)
-}
-
-/// Compiles `query`, runs it over `UNIX_EPOCH + start..=UNIX_EPOCH + end` in 5s steps over one raw
-/// series pushed as `chunks`, and returns every chunk the root handed over.
-fn execute_compiled_statement(
-    query: &str,
-    start: Duration,
-    end: Duration,
-    step: Duration,
-    chunks: Vec<RawSeriesChunk>,
-) -> Vec<EvaluatedChunk> {
-    let mut stmt = eval_stmt_between(query, start, end);
-    stmt.interval = step;
-    let tree = compile_selectors(
-        &stmt,
-        &|_| Ok(raw_schema()),
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )
-    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"))
-    .tree;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-    let mut execution = NativeExecutor::new(
-        NativeExecutionState::try_new(&tree, pool, None)
-            .unwrap_or_else(|error| panic!("`{query}` was not executable: {error}")),
-    );
-    // A tree whose selectors all sit under a subquery that names no evaluation point still declares
-    // them as inputs; one that names none at all has nothing to push into.
-    if !tree.root().inputs().is_empty() {
-        for chunk in chunks {
-            execution
-                .push_raw(InputId::new(0), chunk)
-                .unwrap_or_else(|error| panic!("`{query}` refused its input: {error}"));
-        }
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = execution
-        .next_chunk()
-        .unwrap_or_else(|error| panic!("`{query}` failed while running: {error}"))
-    {
-        out.push(chunk);
-    }
-    out.extend(
-        execution
-            .finish()
-            .unwrap_or_else(|error| panic!("`{query}` failed while closing: {error}")),
-    );
-    out
+    let stmt = eval_stmt_between(query, Duration::ZERO, Duration::from_secs(100));
+    try_execute_compiled_statement(&stmt, chunks)
+        .unwrap_or_else(|error| panic!("`{query}` failed: {error}"))
 }
 
 /// The `(timestamp, value)` rows `chunks` hold on a grid starting at `start_ms` with `step_ms`
@@ -3071,7 +3013,7 @@ fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
         "sum_over_time(vector(1)[6s:30s] @ 58)",
         "sum_over_time(vector(1)[6s:30s] offset 2s @ 58)",
     ] {
-        let points = answered(&execute_compiled_at(query, 60, chunks()));
+        let points = answered(&try_execute_compiled_at(query, 60, Vec::new()).unwrap());
         assert!(
             points.is_empty(),
             "`{query}` answered {points:?} although its subquery names no evaluation point"
@@ -3080,37 +3022,39 @@ fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
     // `(41s, 47s]` holds no multiple of the 30s step either; a negative offset moves the windows
     // the other way and must stay empty too.
     let negative = "sum_over_time(vector(1)[6s:30s] offset -2s)";
-    let points = answered(&execute_compiled_at(negative, 45, chunks()));
+    let points = answered(&try_execute_compiled_at(negative, 45, Vec::new()).unwrap());
     assert!(
         points.is_empty(),
         "`{negative}` answered {points:?} although its subquery names no evaluation point"
     );
     assert_eq!(
-        answered(&execute_compiled_at(
-            "sum_over_time(vector(1)[6s:30s] offset 2s) or vector(2)",
-            60,
-            chunks()
-        )),
+        answered(
+            &try_execute_compiled_at(
+                "sum_over_time(vector(1)[6s:30s] offset 2s) or vector(2)",
+                60,
+                Vec::new()
+            )
+            .unwrap()
+        ),
         vec![(None, Vec::new(), vec![(0, Some(2.0))])],
         "`or` answers vector(2) where the shifted fold answers nothing"
     );
     assert_eq!(
-        answered(&execute_compiled_at(
-            "absent_over_time(vector(1)[6s:30s] offset 2s)",
-            60,
-            chunks()
-        )),
+        answered(
+            &try_execute_compiled_at(
+                "absent_over_time(vector(1)[6s:30s] offset 2s)",
+                60,
+                Vec::new()
+            )
+            .unwrap()
+        ),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "absent_over_time answers 1 where its shifted presence fold is empty"
     );
     // The control: `(59s, 60s]` does hold the 1m step boundary at 60s, so this fold answers its
     // sample and the offset above does not hide a real window.
     assert_eq!(
-        rows(&execute_compiled_at(
-            "min_over_time(a[1s:1m])",
-            60,
-            chunks()
-        )),
+        rows(&try_execute_compiled_at("min_over_time(a[1s:1m])", 60, chunks()).unwrap()),
         vec![(0, 3.0)],
         "a window that holds a step boundary lost its sample"
     );
@@ -3142,7 +3086,7 @@ fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
         "sum_over_time",
     ] {
         let query = format!("{function}(a[1s:20s])");
-        let points = answered(&execute_compiled_at(&query, 10, chunks()));
+        let points = answered(&try_execute_compiled_at(&query, 10, chunks()).unwrap());
         assert!(
             points.is_empty(),
             "`{query}` answered {points:?} although its subquery names no evaluation point"
@@ -3150,20 +3094,15 @@ fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
     }
 
     assert_eq!(
-        answered(&execute_compiled_at(
-            "absent_over_time(a[1s:20s])",
-            10,
-            chunks()
-        )),
+        answered(&try_execute_compiled_at("absent_over_time(a[1s:20s])", 10, chunks()).unwrap()),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "absent_over_time answers 1, without the labels a subquery does not name"
     );
     assert_eq!(
-        answered(&execute_compiled_at(
-            "sum_over_time(a[1s:20s]) or vector(1)",
-            10,
-            chunks()
-        )),
+        answered(
+            &try_execute_compiled_at("sum_over_time(a[1s:20s]) or vector(1)", 10, chunks())
+                .unwrap()
+        ),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "`or` answers vector(1) where the fold answers nothing"
     );
@@ -3173,33 +3112,34 @@ fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
 /// read: no shape is refused, and none answers a sample the subquery cannot have.
 #[test]
 fn empty_subquery_grid_publishes_nothing_for_a_body_that_reads_nothing() {
-    for query in [
-        "sum_over_time(vector(1)[1s:20s])",
-        "sum_over_time(absent(a)[1s:20s])",
-        "sum_over_time((vector(1) or a)[1s:20s])",
-        "sum_over_time(vector(scalar(a))[1s:20s])",
-        "sum_over_time(sum_over_time(a[1s:20s])[1s:20s])",
-    ] {
-        let schema = raw_schema();
-        let chunks = vec![agg_raw_chunk(
+    let schema = raw_schema();
+    let chunks = || {
+        vec![agg_raw_chunk(
             &schema,
             b"a",
             agg_metric("a", &[("job", "api")]),
             &[10_000],
             &[3.0],
-        )];
-        let points = answered(&execute_compiled_at(query, 10, chunks));
+        )]
+    };
+    for (query, chunks) in [
+        ("sum_over_time(vector(1)[1s:20s])", Vec::new()),
+        ("sum_over_time(absent(a)[1s:20s])", chunks()),
+        ("sum_over_time((vector(1) or a)[1s:20s])", chunks()),
+        ("sum_over_time(vector(scalar(a))[1s:20s])", chunks()),
+        ("sum_over_time(sum_over_time(a[1s:20s])[1s:20s])", chunks()),
+    ] {
+        let points = answered(&try_execute_compiled_at(query, 10, chunks).unwrap());
         assert!(
             points.is_empty(),
             "`{query}` answered {points:?} although its subquery names no evaluation point"
         );
     }
     assert_eq!(
-        answered(&execute_compiled_at(
-            "absent_over_time(vector(1)[1s:20s])",
-            10,
-            Vec::new()
-        )),
+        answered(
+            &try_execute_compiled_at("absent_over_time(vector(1)[1s:20s])", 10, Vec::new())
+                .unwrap()
+        ),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "the presence fold over a body that publishes nothing is empty"
     );
@@ -3226,33 +3166,19 @@ fn empty_subquery_grid_mixed_outer_points_fall_back_at_the_empty_ones() {
                 .collect::<Vec<_>>(),
         )]
     };
+    let execute = |query: &str| {
+        let mut stmt = eval_stmt_between(query, Duration::ZERO, Duration::from_secs(60));
+        stmt.interval = Duration::from_secs(15);
+        try_execute_compiled_statement(&stmt, chunks())
+            .unwrap_or_else(|error| panic!("`{query}` failed: {error}"))
+    };
     assert_eq!(
-        grid_rows(
-            &execute_compiled_statement(
-                "sum_over_time(a[5s:20s])",
-                Duration::ZERO,
-                Duration::from_secs(60),
-                Duration::from_secs(15),
-                chunks()
-            ),
-            0,
-            15_000
-        ),
+        grid_rows(&execute("sum_over_time(a[5s:20s])"), 0, 15_000),
         vec![(0, 1.0), (60_000, 61.0)],
         "the empty outer points answered a sample"
     );
     assert_eq!(
-        grid_rows(
-            &execute_compiled_statement(
-                "sum_over_time(a[5s:20s]) or vector(1)",
-                Duration::ZERO,
-                Duration::from_secs(60),
-                Duration::from_secs(15),
-                chunks()
-            ),
-            0,
-            15_000
-        ),
+        grid_rows(&execute("sum_over_time(a[5s:20s]) or vector(1)"), 0, 15_000),
         vec![
             (0, 1.0),
             (15_000, 1.0),
@@ -4896,8 +4822,8 @@ fn an_aggregate_binds_the_kind_its_direct_input_answers_with() {
 const LITERAL_BODY: &str =
     r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
 
-/// [`execute_compiled_statement`] without the panics, so a test can read the error a run reports,
-/// and with the source chunks it pushes into the tree's only input.
+/// Compiles `stmt`, runs it over one raw series pushed as `chunks`, and returns every chunk the
+/// root handed over or the error the run reports.
 fn try_execute_compiled_statement(
     stmt: &EvalStmt,
     chunks: Vec<RawSeriesChunk>,
@@ -4955,7 +4881,7 @@ fn zero_grid_empty_subquery_window_answers_absent_and_or_from_a_literal_body() {
 
     for function in ["sum_over_time", "count_over_time"] {
         let query = format!("{function}(({LITERAL_BODY})[1m:5m] offset 20s)");
-        let points = answered(&execute_compiled_at(&query, 720, Vec::new()));
+        let points = answered(&try_execute_compiled_at(&query, 720, Vec::new()).unwrap());
         assert!(
             points.is_empty(),
             "`{query}` answered {points:?} although its subquery names no evaluation point"
@@ -4963,13 +4889,13 @@ fn zero_grid_empty_subquery_window_answers_absent_and_or_from_a_literal_body() {
     }
     let query = format!("absent_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
     assert_eq!(
-        answered(&execute_compiled_at(&query, 720, Vec::new())),
+        answered(&try_execute_compiled_at(&query, 720, Vec::new()).unwrap()),
         vec![(None, Vec::new(), vec![(0, Some(1.0))])],
         "`{query}` did not answer 1 from its empty presence fold"
     );
     let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s) or vector(2)");
     assert_eq!(
-        answered(&execute_compiled_at(&query, 720, Vec::new())),
+        answered(&try_execute_compiled_at(&query, 720, Vec::new()).unwrap()),
         vec![(None, Vec::new(), vec![(0, Some(2.0))])],
         "`{query}` did not fall back to its other operand"
     );

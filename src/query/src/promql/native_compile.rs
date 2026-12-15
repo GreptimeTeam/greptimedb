@@ -77,9 +77,10 @@ pub struct SelectorRequirement {
     pub at_ms: Option<i64>,
     pub grid_start_ms: i64,
     pub grid_end_ms: i64,
-    /// Whether the selector sits in a subquery whose grid names no evaluation point, so no sample
-    /// reaches it: the planner plans the typed empty input in place of a scan, and the bounds above
-    /// describe the grid the enclosing expression is declared on rather than a read.
+    /// Whether the selector's grid names no evaluation point, so no sample reaches it: the planner
+    /// plans the typed empty input in place of a scan, and the bounds above describe the grid the
+    /// enclosing expression is declared on rather than a read. A one-point grid has the same
+    /// endpoints, so this cannot be read from them.
     pub reads_nothing: bool,
     pub timing: SelectorTiming,
 }
@@ -293,8 +294,6 @@ pub(crate) fn compile_statement_with_grid(
         output_field,
         Some(grid),
         None,
-        // A selector is refused here, so no binding can read nothing.
-        false,
     )?;
     Ok(compiled.tree)
 }
@@ -318,17 +317,12 @@ pub fn compile_selectors(
 }
 
 /// Compiles `stmt` with an explicit evaluation grid. See [`compile_statement_with_grid`].
-///
-/// `reads_nothing` compiles `stmt` as the body of a subquery whose grid names no evaluation point,
-/// on `grid`: every selector then binds a scan of nothing, and the tree is the type of the answer
-/// rather than its samples.
 pub(crate) fn compile_selectors_with_grid(
     stmt: &EvalStmt,
     bindings: &dyn Fn(&SelectorRequirement) -> Result<Arc<SeriesSchema>>,
     ordering: SeriesOrdering,
     grid: Arc<EvalGrid>,
     source_kind: Option<FieldKind>,
-    reads_nothing: bool,
 ) -> Result<CompiledTree> {
     compile_selectors_with_grid_and_value_field(
         stmt,
@@ -337,7 +331,6 @@ pub(crate) fn compile_selectors_with_grid(
         Arc::from(VECTOR_FIELD),
         Some(grid),
         source_kind,
-        reads_nothing,
     )
 }
 
@@ -355,7 +348,6 @@ fn compile_selectors_with_value_field(
         value_field,
         None,
         source_kind,
-        false,
     )
 }
 
@@ -366,7 +358,6 @@ fn compile_selectors_with_grid_and_value_field(
     value_field: Arc<str>,
     grid: Option<Arc<EvalGrid>>,
     source_kind: Option<FieldKind>,
-    reads_nothing: bool,
 ) -> Result<CompiledTree> {
     if ordering == SeriesOrdering::Interleaved {
         return Err(not_implemented(
@@ -396,7 +387,6 @@ fn compile_selectors_with_grid_and_value_field(
             Some(grid) => grid,
             None => statement_grid(stmt)?,
         },
-        reads_nothing,
         value_field,
         source_kind,
     };
@@ -442,9 +432,6 @@ struct Context<'a> {
     ordering: SeriesOrdering,
     inputs: &'a RefCell<Vec<CompiledInput>>,
     grid: Arc<EvalGrid>,
-    /// Whether the expression is the body of a subquery whose grid names no evaluation point: it is
-    /// compiled for its fields only, and every selector under it binds a scan of nothing.
-    reads_nothing: bool,
     value_field: Arc<str>,
     /// The field kind of the statement's sources; `None` for a statement without sources.
     source_kind: Option<FieldKind>,
@@ -1789,7 +1776,7 @@ fn window_selection(
             at_ms: anchor_ms,
             grid_start_ms,
             grid_end_ms,
-            reads_nothing: context.reads_nothing,
+            reads_nothing: output_grid.spec().len == 0,
             timing: SelectorTiming::Window { range_ms },
         },
     )?;
@@ -1920,7 +1907,6 @@ fn subquery_window(
         window,
         grid: child_grid,
     } = subquery_child_grid(context.stmt, &context.grid, subquery)?;
-    let reads_nothing = context.reads_nothing || child_grid.spec().len == 0;
     let inner = compile_expr(
         &Context {
             stmt: context.stmt,
@@ -1928,7 +1914,6 @@ fn subquery_window(
             inputs: context.inputs,
             ordering: context.ordering,
             grid: Arc::clone(&child_grid),
-            reads_nothing,
             value_field: Arc::clone(&context.value_field),
             source_kind: context.source_kind,
         },
@@ -1983,7 +1968,7 @@ fn instant_selection_of(
             at_ms,
             grid_start_ms,
             grid_end_ms,
-            reads_nothing: context.reads_nothing,
+            reads_nothing: output_grid.spec().len == 0,
             timing: SelectorTiming::Instant { lookback_ms },
         },
     )?;
@@ -2039,7 +2024,8 @@ fn bind_selector(
 ///
 /// A grid of no points has no last point: both endpoints are its start, which names no instant of
 /// its own and is read as a scan bound only where [`SelectorRequirement::reads_nothing`] already
-/// says no sample reaches the selector.
+/// says no sample reaches the selector. A one-point grid shares those endpoints, which is why the
+/// requirement records the empty grid separately.
 fn grid_endpoints(grid: &EvalGrid) -> Result<(i64, i64)> {
     let spec = grid.spec();
     if spec.len == 0 {
