@@ -26,12 +26,12 @@ use common_meta::cache::{
     LayeredCacheRegistryRef, TableInfoCacheRef, TableNameCacheRef, TableRoute, TableRouteCacheRef,
     ViewInfoCacheRef,
 };
-use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::catalog_name::CatalogNameKey;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_name::TableNameKey;
+use common_meta::key::{MetadataKey, TableMetadataManagerRef};
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureManagerRef;
 use futures_util::stream::BoxStream;
@@ -425,11 +425,17 @@ impl CatalogManager for KvBackendCatalogManager {
             return Ok(true);
         }
 
+        // Use `kv_backend().get` rather than `schema_manager().exists` so distributed
+        // frontends hit `CachedKvBackend::get` instead of forwarding an uncached
+        // `RangeRequest` RPC to metasrv on every call. Checking raw key presence also
+        // avoids deserializing `SchemaNameValue` and tolerates legacy `b"null"` entries.
+        let key = SchemaNameKey::new(catalog, schema).to_bytes();
         self.table_metadata_manager
-            .schema_manager()
-            .exists(SchemaNameKey::new(catalog, schema))
+            .kv_backend()
+            .get(&key)
             .await
             .context(TableMetadataManagerSnafu)
+            .map(|kv| kv.is_some())
     }
 
     async fn table_exists(
@@ -1344,5 +1350,165 @@ mod tests {
             assert_eq!(table.table_info().meta.partition_key_indices, vec![1]);
         }
         assert_eq!(load_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_schema_exists_uses_cached_get_and_invalidates() {
+        use std::sync::RwLock;
+
+        use common_meta::cache_invalidator::{CacheInvalidator, Context};
+        use common_meta::key::schema_name::SchemaName;
+        use common_meta::kv_backend::{KvBackend, TxnService};
+        use common_meta::rpc::KeyValue;
+        use common_meta::rpc::store::{
+            BatchDeleteRequest, BatchDeleteResponse, BatchGetRequest, BatchGetResponse,
+            BatchPutRequest, BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest,
+            PutResponse, RangeRequest, RangeResponse,
+        };
+
+        #[derive(Default)]
+        struct CountingGetOnlyKv {
+            entries: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
+            get_count: AtomicUsize,
+        }
+
+        impl TxnService for CountingGetOnlyKv {
+            type Error = common_meta::error::Error;
+        }
+
+        #[async_trait::async_trait]
+        impl KvBackend for CountingGetOnlyKv {
+            fn name(&self) -> &str {
+                "CountingGetOnlyKv"
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            async fn range(
+                &self,
+                _req: RangeRequest,
+            ) -> std::result::Result<RangeResponse, Self::Error> {
+                unreachable!("schema_exists must use cached get, not uncached range")
+            }
+
+            async fn get(&self, key: &[u8]) -> std::result::Result<Option<KeyValue>, Self::Error> {
+                self.get_count.fetch_add(1, Ordering::SeqCst);
+                Ok(self.entries.read().unwrap().get(key).map(|value| KeyValue {
+                    key: key.to_vec(),
+                    value: value.clone(),
+                }))
+            }
+
+            async fn put(&self, req: PutRequest) -> std::result::Result<PutResponse, Self::Error> {
+                self.entries.write().unwrap().insert(req.key, req.value);
+                Ok(PutResponse { prev_kv: None })
+            }
+
+            async fn batch_put(
+                &self,
+                _req: BatchPutRequest,
+            ) -> std::result::Result<BatchPutResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn batch_get(
+                &self,
+                _req: BatchGetRequest,
+            ) -> std::result::Result<BatchGetResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn delete_range(
+                &self,
+                _req: DeleteRangeRequest,
+            ) -> std::result::Result<DeleteRangeResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn batch_delete(
+                &self,
+                _req: BatchDeleteRequest,
+            ) -> std::result::Result<BatchDeleteResponse, Self::Error> {
+                unimplemented!()
+            }
+        }
+
+        let inner = Arc::new(CountingGetOnlyKv::default());
+        let public_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME).to_bytes();
+        // Store legacy `b"null"` bytes to ensure existence checks do not fail JSON decoding.
+        inner
+            .entries
+            .write()
+            .unwrap()
+            .insert(public_key.clone(), b"null".to_vec());
+
+        let cached_kv =
+            Arc::new(crate::kvbackend::CachedKvBackendBuilder::new(inner.clone()).build());
+        let registry = cache::build_datanode_layered_cache_registry(cached_kv.clone());
+        let manager = batch_lookup_manager(cached_kv.clone(), Arc::new(registry));
+
+        // 1. System schemas short-circuit without touching KV.
+        assert!(
+            manager
+                .schema_exists(DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 0);
+
+        // 2. Cold miss performs 1 remote `get`; warm hits perform 0 remote `get`s.
+        for _ in 0..5 {
+            assert!(
+                manager
+                    .schema_exists(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 1);
+
+        // 3. Missing schemas are not negative-cached, so creation becomes visible immediately.
+        let analytics_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, "analytics").to_bytes();
+        assert!(
+            !manager
+                .schema_exists(DEFAULT_CATALOG_NAME, "analytics", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 2);
+        inner
+            .entries
+            .write()
+            .unwrap()
+            .insert(analytics_key, br#"{}"#.to_vec());
+        assert!(
+            manager
+                .schema_exists(DEFAULT_CATALOG_NAME, "analytics", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 3);
+
+        // 4. SchemaName invalidation evicts dropped schemas from `CachedKvBackend`.
+        inner.entries.write().unwrap().remove(&public_key);
+        CacheInvalidator::invalidate(
+            cached_kv.as_ref(),
+            &Context::default(),
+            &[CacheIdent::SchemaName(SchemaName {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            })],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !manager
+                .schema_exists(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 4);
     }
 }
