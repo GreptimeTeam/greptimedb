@@ -32,7 +32,9 @@ use common_recordbatch::{
 };
 use common_time::Timestamp;
 use datafusion_common::ScalarValue;
-use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datatypes::schema::SchemaRef;
@@ -642,6 +644,65 @@ impl Default for QueryScanContext {
     }
 }
 
+/// A materialized live-series tag batch and the bytes charged for it.
+#[derive(Debug)]
+pub struct LiveSeriesTagBatch {
+    /// The materialized batch.
+    pub batch: DfRecordBatch,
+    /// Bytes charged for this batch, released once the batch is consumed.
+    pub charged_bytes: usize,
+}
+
+/// Memory reservation of one live-series tag materialization.
+#[derive(Debug)]
+pub struct LiveSeriesTagReservation {
+    reservation: MemoryReservation,
+    max_bytes: usize,
+}
+
+impl LiveSeriesTagReservation {
+    /// Creates an empty reservation charged to `pool` and capped at `max_bytes`.
+    pub fn new(pool: &Arc<dyn MemoryPool>, max_bytes: usize) -> Self {
+        Self {
+            reservation: MemoryConsumer::new("LiveSeriesTags").register(pool),
+            max_bytes,
+        }
+    }
+
+    /// Charges `bytes` before retaining work, returning `false` when the pool or
+    /// the per-scan cap refuses; a refusal leaves the reservation unchanged.
+    pub fn try_charge(&self, bytes: usize) -> bool {
+        let Some(next) = self.reservation.size().checked_add(bytes) else {
+            return false;
+        };
+        if next > self.max_bytes {
+            return false;
+        }
+        self.reservation.try_grow(bytes).is_ok()
+    }
+
+    /// Releases bytes charged for a consumed batch.
+    pub fn release(&self, bytes: usize) {
+        if bytes != 0 {
+            self.reservation.shrink(bytes);
+        }
+    }
+
+    /// Returns the currently charged bytes.
+    pub fn size(&self) -> usize {
+        self.reservation.size()
+    }
+}
+
+/// Batches read from live series indexes together with their memory reservation.
+#[derive(Debug)]
+pub struct LiveSeriesTagBatches {
+    /// Raw batches in scan order; each carries the bytes charged for it.
+    pub batches: Vec<LiveSeriesTagBatch>,
+    /// The reservation charged for the raw batches and any converted output.
+    pub reservation: LiveSeriesTagReservation,
+}
+
 /// A tag bound to a physical column in the scan's metadata snapshot.
 #[derive(Clone, Debug)]
 pub struct BoundTag {
@@ -962,15 +1023,18 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// The scan must belong to one logical metric region whose request carries
     /// the exact injected `__table_id == table_id` restriction. Returned batches
     /// contain the `__table_id` column followed by `tag_ids` in request order;
-    /// callers must validate the table id and must not expose it. `None` means
-    /// unsupported before execution and leaves the scanner available for an
-    /// ordinary scan; errors propagate without replay. This is a non-consuming
-    /// preflight: it must not mutate scanner execution state.
+    /// callers must validate the table id and must not expose it. Retained bytes
+    /// are charged to `memory_pool` before retention and capped at `max_bytes`.
+    /// `None` means unsupported or refused before execution and leaves the scanner
+    /// available for an ordinary scan; errors propagate without replay. This is a
+    /// non-consuming preflight: it must not mutate scanner execution state.
     fn read_live_series_tags(
         &self,
         _tag_ids: &[ColumnId],
         _table_id: TableId,
-    ) -> BoxFuture<'static, Result<Option<Vec<DfRecordBatch>>, BoxedError>> {
+        _memory_pool: &Arc<dyn MemoryPool>,
+        _max_bytes: usize,
+    ) -> BoxFuture<'static, Result<Option<LiveSeriesTagBatches>, BoxedError>> {
         Box::pin(async { Ok(None) })
     }
 

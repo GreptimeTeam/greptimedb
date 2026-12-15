@@ -372,6 +372,7 @@ mod test {
     use api::v1::{ColumnSchema, Row, Rows, Value};
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::physical_plan::DisplayFormatType;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datatypes::series::samples::SampleRef;
@@ -871,21 +872,34 @@ mod test {
             job_id,
             logical_metadata.column_by_name("job").unwrap().column_id
         );
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let max_bytes = 1024 * 1024;
         let wrong_table = scanner
-            .read_live_series_tags(&[job_id], logical_region_id.table_id() + 1)
+            .read_live_series_tags(
+                &[job_id],
+                logical_region_id.table_id() + 1,
+                &pool,
+                max_bytes,
+            )
             .await
             .unwrap();
         assert!(
             wrong_table.is_none(),
             "the injected table id restriction must match exactly"
         );
-        let batches = scanner
-            .read_live_series_tags(&[job_id], logical_region_id.table_id())
+        assert_eq!(0, pool.reserved());
+        let materialized = scanner
+            .read_live_series_tags(&[job_id], logical_region_id.table_id(), &pool, max_bytes)
             .await
             .unwrap()
             .expect("live narthex series indexes answer the metadata-only scan");
+        let store_api::region_engine::LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
         assert_eq!(batches.len(), 1);
-        let batch = &batches[0];
+        let batch = &batches[0].batch;
         assert_eq!(batch.num_rows(), 1);
         let table_ids = batch
             .column(0)
@@ -899,6 +913,9 @@ mod test {
             .unwrap();
         assert_eq!(table_ids.value(0), logical_region_id.table_id());
         assert_eq!(jobs.value(0), "a");
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
     }
 
     /// Writes the same rows to every logical region in four flushes, then

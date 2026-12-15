@@ -30,7 +30,9 @@ use futures::{TryStreamExt, stream::BoxStream};
 use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
-use store_api::region_engine::PartitionRange;
+use store_api::region_engine::{
+    LiveSeriesTagBatch, LiveSeriesTagBatches, LiveSeriesTagReservation, PartitionRange,
+};
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
 use store_api::storage::{ColumnId, TableId};
 
@@ -128,7 +130,7 @@ fn file_indices(context: &StreamContext, ranges: &[PartitionRange]) -> Result<BT
 /// implies them; intersecting index windows then act as the Prometheus-compatible
 /// approximate superset. Accepted tag and `__table_id` predicates are evaluated exactly
 /// by the index reader. Every returned batch contains the actual `__table_id` followed
-/// by `tag_ids` in request order; `Some(vec![])` is a proven empty result. A caller that
+/// by `tag_ids` in request order; an empty batch list is a proven empty result. A caller that
 /// replays residual predicates itself must keep `__table_id` and request the predicate's
 /// tag columns in `tag_ids`. Accepting the index-window superset for time-only conjuncts
 /// requires the caller's trusted opt-in; ordinary SQL and PromQL must not call this path.
@@ -136,7 +138,9 @@ pub(crate) async fn read_live_series_tags(
     context: &StreamContext,
     ranges: &[PartitionRange],
     tag_ids: &[ColumnId],
-) -> Result<Option<Vec<RecordBatch>>> {
+    memory_pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    max_bytes: usize,
+) -> Result<Option<LiveSeriesTagBatches>> {
     let input = &context.input;
     if !input.narthex_format || input.compaction {
         return Ok(None);
@@ -204,8 +208,12 @@ pub(crate) async fn read_live_series_tags(
             indices.insert(index.index - input.num_memtables());
         }
     }
+    let reservation = LiveSeriesTagReservation::new(memory_pool, max_bytes);
     if indices.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(LiveSeriesTagBatches {
+            batches: Vec::new(),
+            reservation,
+        }));
     }
 
     // Prepared scans assume live series files contain all live sample keys and read the
@@ -290,10 +298,20 @@ pub(crate) async fn read_live_series_tags(
         request.projection = projection.clone();
         let mut stream = reader.read(request)?;
         while let Some(batch) = stream.try_next().await? {
-            batches.push(batch);
+            let charged_bytes = batch.get_array_memory_size();
+            if !reservation.try_charge(charged_bytes) {
+                return Ok(None);
+            }
+            batches.push(LiveSeriesTagBatch {
+                batch,
+                charged_bytes,
+            });
         }
     }
-    Ok(Some(batches))
+    Ok(Some(LiveSeriesTagBatches {
+        batches,
+        reservation,
+    }))
 }
 
 impl SeriesDiscovery {
@@ -744,6 +762,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use api::v1::value::ValueData;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datatypes::arrow::array::AsArray;
     use datatypes::arrow::datatypes::UInt64Type;
     use object_store::layers::mock::{self, MockLayerBuilder, oio};
@@ -966,9 +985,10 @@ mod tests {
                 .build();
             StreamContext::seq_scan_ctx(input)
         };
-        let tag_rows = |batches: &[RecordBatch]| {
+        let tag_rows = |batches: &[LiveSeriesTagBatch]| {
             let mut rows = Vec::new();
-            for batch in batches {
+            for materialized in batches {
+                let batch = &materialized.batch;
                 let tables = batch
                     .column(0)
                     .as_any()
@@ -985,6 +1005,8 @@ mod tests {
             }
             rows
         };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let max_bytes = 1024 * 1024;
 
         let context = make_context(
             vec![
@@ -995,11 +1017,37 @@ mod tests {
             indexes.clone(),
         );
         let ranges = context.partition_ranges();
-        let batches = read_live_series_tags(&context, &ranges, &[tag_id])
+        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
             .await
             .unwrap()
             .expect("both windows are covered by live indexes");
+        assert_eq!(pool.reserved(), materialized.reservation.size());
+        assert!(materialized.reservation.size() > 0);
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
         assert_eq!(vec![(10, "a".to_string())], tag_rows(&batches));
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+        assert!(
+            read_live_series_tags(&context, &ranges, &[tag_id], &pool, 1)
+                .await
+                .unwrap()
+                .is_none(),
+            "the materialization cap must refuse before retaining"
+        );
+        assert_eq!(0, pool.reserved());
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        assert!(
+            read_live_series_tags(&context, &ranges, &[tag_id], &tiny, max_bytes)
+                .await
+                .unwrap()
+                .is_none(),
+            "a bounded pool must refuse before retaining"
+        );
+        assert_eq!(0, tiny.reserved());
 
         let context = make_context(
             vec![
@@ -1010,13 +1058,21 @@ mod tests {
             indexes.clone(),
         );
         let ranges = context.partition_ranges();
-        let batches = read_live_series_tags(&context, &ranges, &[tag_id])
+        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
             .await
             .unwrap()
             .expect("table filter is evaluated from the index");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
         let mut rows = tag_rows(&batches);
         rows.sort_unstable();
         assert_eq!(vec![(10, "a".to_string()), (10, "c".to_string())], rows);
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
 
         let context = make_context(
             vec![
@@ -1028,11 +1084,12 @@ mod tests {
         );
         let ranges = context.partition_ranges();
         assert!(
-            read_live_series_tags(&context, &ranges, &[tag_id])
+            read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
                 .await
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(0, pool.reserved());
 
         let context = make_context(
             vec![
@@ -1043,12 +1100,13 @@ mod tests {
         );
         let ranges = context.partition_ranges();
         assert!(
-            read_live_series_tags(&context, &ranges, &[tag_id])
+            read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
                 .await
                 .unwrap()
                 .is_none(),
             "an uncovered sample window must fall back"
         );
+        assert_eq!(0, pool.reserved());
 
         {
             let paths = reads.lock().unwrap();

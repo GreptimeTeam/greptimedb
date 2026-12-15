@@ -48,7 +48,8 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
 use store_api::region_engine::{
-    PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
+    LiveSeriesTagBatches, PartitionRange, PreparedSeriesSource, RawLabelSource,
+    SendableRawSeriesStream, SeriesInfo,
 };
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
 use store_api::storage::{ColumnId, SequenceRange, TableId};
@@ -86,8 +87,10 @@ pub(crate) async fn read_live_series_tags(
     context: &StreamContext,
     ranges: &[PartitionRange],
     tag_ids: &[ColumnId],
-) -> Result<Option<Vec<RecordBatch>>> {
-    narthex::read_live_series_tags(context, ranges, tag_ids).await
+    memory_pool: &Arc<dyn MemoryPool>,
+    max_bytes: usize,
+) -> Result<Option<LiveSeriesTagBatches>> {
+    narthex::read_live_series_tags(context, ranges, tag_ids, memory_pool, max_bytes).await
 }
 
 pub(crate) fn has_exact_table_id_filter(context: &StreamContext, table_id: TableId) -> bool {
