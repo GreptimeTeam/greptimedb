@@ -26,6 +26,9 @@ use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
+use common_function::function::FunctionRef;
+use common_function::function_factory::ScalarFunctionFactory;
+use common_function::scalars::matches_term::MatchesTermFunction;
 use common_recordbatch::RecordBatches;
 use datafusion_expr::expr::InList;
 use datafusion_expr::{Expr, col, lit};
@@ -33,13 +36,17 @@ use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::TimestampMillisecondType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{ColumnSchema, FulltextOptions, SkippingIndexOptions, SkippingIndexType};
+use datatypes::schema::{
+    ColumnSchema, FulltextBackend, FulltextOptions, SkippingIndexOptions, SkippingIndexType,
+};
 use puffin::puffin_manager::{PuffinManager, PuffinReader, PuffinWriter};
+use store_api::index_snapshot::RegionIndexSnapshot;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{RegionEngine, SetRegionRoleStateResponse, SettableRegionRoleState};
 use store_api::region_request::{
     AddColumn, AlterKind, RegionAlterRequest, RegionBuildIndexRequest, RegionCloseRequest,
-    RegionCompactRequest, RegionFlushRequest, RegionRequest, RegionTruncateRequest, SetIndexOption,
+    RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionRequest,
+    RegionTruncateRequest, SetIndexOption,
 };
 use store_api::storage::{RegionId, ScanRequest};
 use tokio::sync::{Notify, Semaphore};
@@ -127,6 +134,48 @@ fn bloom_filter_test_cache() -> Arc<CacheManager> {
             .puffin_metadata_size(CACHE_SIZE)
             .build(),
     )
+}
+
+async fn scan_with_fulltext_index(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    request: ScanRequest,
+    cache_manager: Arc<CacheManager>,
+    ignore_fulltext_index: bool,
+) -> RecordBatches {
+    let region = engine.get_region(region_id).unwrap();
+    let scanner = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        request,
+        CacheStrategy::EnableAll(cache_manager),
+    )
+    .with_ignore_fulltext_index(ignore_fulltext_index)
+    .scanner()
+    .await
+    .unwrap();
+
+    RecordBatches::try_collect(scanner.scan().await.unwrap())
+        .await
+        .unwrap()
+}
+
+/// Collects the values of a string column from all batches, sorted.
+fn sorted_string_column(batches: &RecordBatches, name: &str) -> Vec<String> {
+    let mut values = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .map(|value| value.unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    values.sort();
+    values
 }
 
 async fn scan_with_bloom_filter(
@@ -323,6 +372,171 @@ async fn bloom_mixed_in_index_on_off_equivalent() {
         indexed_rows, unindexed_rows,
         "Bloom filtering must not prune rows matched by a nonliteral IN member"
     );
+}
+
+#[tokio::test]
+async fn bloom_fulltext_or_in_index_on_off_equivalent() {
+    let mut env = TestEnv::with_prefix("bloom_fulltext_or_in_index_on_off_equivalent_").await;
+    let listener = Arc::new(IndexBuildListener::default());
+    let engine = env
+        .create_engine_with(
+            async_build_mode_config(true),
+            None,
+            Some(listener.clone()),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+
+    let mut request = CreateRequestBuilder::new().build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Bloom,
+            granularity: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let column_schemas = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    // Only rows 0, 2, 4 and 6 match `alpha OR beta`.
+    let texts = [
+        "alpha probe",
+        "gamma probe",
+        "beta probe",
+        "delta probe",
+        "alpha beta probe",
+        "epsilon probe",
+        "beta gamma probe",
+        "nothing here",
+    ];
+    let rows = |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(api::v1::value::ValueData::StringValue((*text).into())),
+            };
+        }
+        rows
+    };
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas.clone(),
+            rows: rows(0, 4),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    listener.wait_finish(1).await;
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: rows(4, 8),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    listener.wait_finish(2).await;
+
+    let filter = Expr::ScalarFunction(datafusion_expr::expr::ScalarFunction {
+        args: vec![col("field_0"), lit("alpha")],
+        func: Arc::new(
+            ScalarFunctionFactory::from(Arc::new(MatchesTermFunction::default()) as FunctionRef)
+                .provide(Default::default()),
+        ),
+    })
+    .or(Expr::ScalarFunction(
+        datafusion_expr::expr::ScalarFunction {
+            args: vec![col("field_0"), lit("beta")],
+            func:
+                Arc::new(
+                    ScalarFunctionFactory::from(
+                        Arc::new(MatchesTermFunction::default()) as FunctionRef
+                    )
+                    .provide(Default::default()),
+                ),
+        },
+    ));
+    let filtered_request = ScanRequest {
+        filters: vec![filter],
+        ..Default::default()
+    };
+    let cache_manager = bloom_filter_test_cache();
+
+    let indexed = scan_with_fulltext_index(
+        &engine,
+        region_id,
+        filtered_request.clone(),
+        cache_manager.clone(),
+        false,
+    )
+    .await;
+    let unindexed =
+        scan_with_fulltext_index(&engine, region_id, filtered_request, cache_manager, true).await;
+    let full_scan = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let expected = [
+        "alpha beta probe",
+        "alpha probe",
+        "beta gamma probe",
+        "beta probe",
+    ]
+    .map(String::from)
+    .to_vec();
+    let all_rows = [
+        "alpha beta probe",
+        "alpha probe",
+        "beta gamma probe",
+        "beta probe",
+        "delta probe",
+        "epsilon probe",
+        "gamma probe",
+        "nothing here",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(sorted_string_column(&full_scan, "field_0"), all_rows);
+    assert_eq!(
+        sorted_string_column(&indexed, "field_0"),
+        expected,
+        "the `OR` index must keep the rows of both branches and prune the rest"
+    );
+    assert_eq!(
+        sorted_string_column(&unindexed, "field_0"),
+        all_rows,
+        "the fulltext index is the only row filter here, so disabling it keeps every row"
+    );
+    engine.stop().await.unwrap();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2291,7 +2505,6 @@ async fn test_build_series_index_rejects_non_metric_region() {
     let mut env = TestEnv::with_prefix("series-unsupported-schema").await;
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: true,
             ..Default::default()
         })
         .await;
@@ -2641,6 +2854,7 @@ async fn test_truncate_while_indexing_encoded_bulk_part_removes_uploaded_sst() {
 #[derive(Debug, Default, Clone)]
 struct RebuildSketchProvider {
     fail_manual_plan: bool,
+    build_on_flush: Arc<AtomicBool>,
     memory_limit: Option<usize>,
     manual_build: bool,
     manual_finished: Arc<AtomicBool>,
@@ -2678,7 +2892,9 @@ impl IndexKindHandler for RebuildSketchProvider {
                 )));
             }
         }
-        if context.build_type == IndexBuildType::Flush {
+        if context.build_type == IndexBuildType::Flush
+            && !self.build_on_flush.load(Ordering::Relaxed)
+        {
             return Ok(None);
         }
         if matches!(
@@ -2736,6 +2952,7 @@ impl PlannedIndex for RebuildSketchProvider {
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let mut imported_rows = 0;
         for input in context.inputs.iter() {
             // Initial compaction may read flush files that have no sketches yet.
             if !input.meta_ref().indexes.iter().any(|column| {
@@ -2760,6 +2977,22 @@ impl PlannedIndex for RebuildSketchProvider {
                     .iter()
                     .any(|blob| blob.blob_type == "test.sketch")
             );
+            if matches!(
+                input.meta_ref().format,
+                crate::sst::file::FileFormat::NarthexSeriesIndex(_)
+            ) {
+                use common_base::range_read::RangeReader;
+                assert!(context.can_merge_inputs);
+                let blob = reader.blob("test.sketch").await.unwrap();
+                let data = blob
+                    .reader()
+                    .await
+                    .unwrap()
+                    .read(0..std::mem::size_of::<usize>() as u64)
+                    .await
+                    .unwrap();
+                imported_rows += usize::from_le_bytes(data.as_ref().try_into().unwrap());
+            }
             self.readable_inputs
                 .lock()
                 .unwrap()
@@ -2767,7 +3000,7 @@ impl PlannedIndex for RebuildSketchProvider {
         }
         self.creates.fetch_add(1, Ordering::Relaxed);
         Ok(Some(Box::new(RebuildSketchCreator {
-            rows: 0,
+            rows: imported_rows,
             manual_finished: self.manual_build.then(|| self.manual_finished.clone()),
         })))
     }
@@ -2808,7 +3041,7 @@ impl IndexCreator for RebuildSketchCreator {
             finished.store(true, Ordering::Relaxed);
         }
         Ok(vec![CompletedEntry {
-            column_id: Some(0),
+            target: index::target::IndexTarget::ColumnId(0),
             kind: IndexKind::Extension(ExtensionIndexKind::Hll),
             format_version: 1,
         }])
@@ -3003,6 +3236,236 @@ async fn assert_sketch_rows(
     assert_eq!(bytes.as_ref(), expected_rows.to_le_bytes().as_slice());
 }
 
+fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
+    use crate::test_util::sparse_metric_create_request;
+
+    let plugins = Plugins::new();
+    let build_on_flush = Arc::new(AtomicBool::new(true));
+    plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
+        build_on_flush: build_on_flush.clone(),
+        ..Default::default()
+    }));
+    let mut request = sparse_metric_create_request("narthex");
+    request.column_metadatas[0]
+        .column_schema
+        .mut_metadata()
+        .insert(
+            datatypes::schema::HLL_KEY.into(),
+            r#"{"precision":10}"#.into(),
+        );
+    (request, plugins, build_on_flush)
+}
+
+#[rstest::rstest]
+#[case::streamed(false)]
+#[case::encoded(true)]
+#[tokio::test]
+async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
+    use crate::memtable::RangesOptions;
+    use crate::test_util::sparse_metric_put;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+
+    let mut env = TestEnv::new().await;
+    let (mut request, plugins, _) = narthex_sketch_setup();
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    if !direct {
+        request
+            .options
+            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+        request.options.insert(
+            "memtable.bulk.encode_bytes_threshold".into(),
+            "1000000".into(),
+        );
+    }
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for ts in [1000, 2000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    let memtables = region.version().memtables.list_memtables();
+    let mem = &memtables[0];
+    mem.compact(false).unwrap();
+    let ranges = mem.ranges(None, RangesOptions::for_flush()).unwrap();
+    let encoded = ranges
+        .ranges
+        .values()
+        .filter_map(|range| range.encoded())
+        .collect::<Vec<_>>();
+    assert_eq!(encoded.len(), usize::from(direct));
+
+    flush_region(&engine, id, None).await;
+    let version = region.version();
+    let files = &version.ssts.levels()[0].files;
+    assert_eq!(files.len(), 1);
+    let file = files.values().next().unwrap();
+    assert!(!file.meta_ref().exists_index());
+    let series = version.ssts.series_indexes();
+    assert_eq!(series.len(), 1);
+    let series_file = series.values().next().unwrap();
+    assert_eq!(series_file.meta_ref().num_rows, 1);
+    assert_eq!(series_file.meta_ref().num_series, 1);
+    let snapshot = engine.build_index_snapshot(id).unwrap();
+    let mut candidates = snapshot.sketch_files(common_time::range::TimestampRange::min_to_max());
+    let candidate = candidates.next().unwrap().unwrap().file;
+    assert_eq!(candidate.file_id, series_file.meta_ref().file_id);
+    assert_eq!(
+        snapshot.index_file_key(&candidate).unwrap().handle(),
+        &candidate
+    );
+    assert!(candidates.next().is_none());
+    if let [input] = encoded.as_slice() {
+        assert_eq!(file.meta_ref().file_id, input.sst_info.file_id);
+        let crate::memtable::EncodedData::Narthex(part) = &input.data else {
+            panic!("expected encoded samples");
+        };
+        assert_eq!(
+            &part.flush_series_index().unwrap().file_id,
+            &series_file.meta_ref().file_id
+        );
+    }
+    let file = series_file;
+    assert_eq!(
+        file.meta_ref().available_indexes.as_slice(),
+        &[IndexType::HllIndex]
+    );
+    assert_sketch_rows(&region.access_layer, file.index_id(), 2).await;
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_sample_compaction_preserves_series_sketches() {
+    use crate::engine::compaction_test::compact;
+    use crate::test_util::sparse_metric_put;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+
+    let mut env = TestEnv::new().await;
+    let config = async_build_mode_config(false);
+    let (mut request, plugins, _) = narthex_sketch_setup();
+    request.column_metadatas[0]
+        .column_schema
+        .set_inverted_index(true);
+    let mut engine = env
+        .create_engine_with_plugins(config.clone(), plugins.clone())
+        .await;
+    let id = RegionId::new(1024, 0);
+    let table_dir = request.table_dir.clone();
+    let options = request.options.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let key = new_sparse_primary_key(&["api"], &engine.get_region(id).unwrap().metadata(), 42, 7);
+    // Timestamp 2000 survives only once in the compaction output.
+    for times in [[1000, 2000], [2000, 3000]] {
+        for ts in times {
+            engine
+                .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, id, None).await;
+    }
+
+    for (level, file_count, rows) in [(0, 2, 2), (1, 1, 3)] {
+        if level == 1 {
+            compact(&engine, id).await;
+        }
+        // Shutdown drains the background index scheduler before we read the persisted manifest.
+        engine.stop().await.unwrap();
+        engine = env
+            .new_mito_engine_with_plugins(config.clone(), plugins.clone())
+            .await;
+        reopen_region(&engine, id, table_dir.clone(), true, options.clone()).await;
+        let region = engine.get_region(id).unwrap();
+        let files = current_file_metas(&engine, id).await;
+        assert_eq!(files.len(), file_count);
+        for file in files {
+            assert_eq!(file.level, level);
+            assert_eq!(file.num_rows, rows as u64);
+            assert_eq!(file.index_version, 0);
+            assert!(!file.exists_index());
+        }
+        let version = region.version();
+        let series = version.ssts.series_indexes();
+        assert_eq!(series.len(), 2);
+        for index in series.values() {
+            assert_sketch_rows(&region.access_layer, index.index_id(), 2).await;
+        }
+    }
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::all_indexed(true)]
+#[case::first_unindexed(false)]
+#[tokio::test]
+async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) {
+    use crate::test_util::sparse_metric_put;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    let mut env = TestEnv::new().await;
+    let (request, plugins, build_on_flush) = narthex_sketch_setup();
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for ts in 0..4 {
+        build_on_flush.store(ts > 0 || first_indexed, Ordering::Relaxed);
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+        flush_region(&engine, id, None).await;
+        if ts < 3 {
+            let version = region.version();
+            let files = version.ssts.series_indexes();
+            assert_eq!(files.len(), ts as usize + 1);
+            assert_eq!(
+                files
+                    .values()
+                    .filter(|file| file.meta_ref().exists_index())
+                    .count(),
+                ts as usize + usize::from(first_indexed)
+            );
+        }
+    }
+    let index = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let version = region.version();
+            let indexes = version.ssts.series_indexes();
+            if indexes.len() == 1 {
+                break indexes.values().next().unwrap().clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(index.meta_ref().num_rows, 1);
+    assert_eq!(index.meta_ref().num_series, 1);
+    if first_indexed {
+        assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
+    } else {
+        assert_eq!(index.meta_ref().index_version(), None);
+    }
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
     use common_base::Plugins;
@@ -3061,6 +3524,13 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
         provider.creates.load(Ordering::Relaxed),
         "manual rebuild must not introduce sketches on flush files"
     );
+    let all = common_time::range::TimestampRange::min_to_max();
+    let flush_snapshot = engine.build_index_snapshot(region_id).unwrap();
+    let inputs: Vec<_> = flush_snapshot
+        .files(all, Some(0))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(inputs.len(), 2);
     engine
         .handle_request(
             region_id,
@@ -3095,6 +3565,43 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
     assert_eq!(before.index_version, 0);
     assert_tag_inverted_index(&region.access_layer, before.index_id()).await;
     assert_sketch_rows(&region.access_layer, before.index_id(), 4).await;
+    let compact_snapshot = engine.build_index_snapshot(region_id).unwrap();
+    let only_file = |snapshot: &dyn RegionIndexSnapshot| {
+        let mut files = snapshot.files(all, None);
+        let file = files.next().unwrap().unwrap().file;
+        assert!(files.next().is_none());
+        file
+    };
+    let compact_file = only_file(&compact_snapshot);
+    for input in &inputs {
+        let key = crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
+        assert!(
+            flush_snapshot
+                .blob_metadata(&input.file, key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !flush_snapshot
+                .read_blob(&input.file, key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let original_key = compact_snapshot.index_file_key(&compact_file).unwrap();
+    let other_snapshot = engine.build_index_snapshot(region_id).unwrap();
+    assert_eq!(
+        original_key,
+        other_snapshot.index_file_key(&compact_file).unwrap()
+    );
+    let blob = compact_snapshot
+        .blob_metadata(&compact_file, "test.sketch")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!blob.is_compressed);
     let before_inputs = provider.readable_inputs.lock().unwrap().len();
     let before_creates = provider.creates.load(Ordering::Relaxed);
     engine
@@ -3107,6 +3614,25 @@ async fn test_async_compaction_builds_and_manual_rebuild_maintains_sketch() {
     let files = region.all_manifest_files().await.0;
     assert_eq!(before_creates + 1, provider.creates.load(Ordering::Relaxed));
     assert!(files[0].index_version > before.index_version);
+    assert_eq!(compact_file.index_version, Some(before.index_version));
+    assert_eq!(
+        compact_snapshot
+            .read_blob(&compact_file, "test.sketch")
+            .await
+            .unwrap()
+            .as_ref(),
+        &4usize.to_le_bytes()
+    );
+    let rebuilt = engine.build_index_snapshot(region_id).unwrap();
+    let rebuilt_file = only_file(&rebuilt);
+    assert_ne!(original_key, rebuilt.index_file_key(&rebuilt_file).unwrap());
+    assert!(rebuilt.index_file_key(&compact_file).is_err());
+    assert!(
+        rebuilt
+            .read_blob(&compact_file, "test.sketch")
+            .await
+            .is_err()
+    );
     assert_eq!(
         &provider.readable_inputs.lock().unwrap()[before_inputs..],
         &[(before.index_id(), true)],

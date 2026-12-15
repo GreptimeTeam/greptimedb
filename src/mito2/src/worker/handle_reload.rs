@@ -122,9 +122,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.fail_region_stalled_requests_as_not_found(&region_id);
         self.reject_region_requests_as_not_found(region_id);
         self.register_region(region);
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
         info!("Region {region_id} is reloaded");
     }
 }

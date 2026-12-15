@@ -58,12 +58,40 @@ cargo nextest run -p common-meta -E 'test(test_has_pending_tails_wire)'
 ```
 
 The [downgrade region reply fixture](wire/downgrade_region_skip_wal_writes/README.md) checks
-that a downgrade reply that reports `has_skip_wal_writes` as false decodes and encodes as before
-the flag existed, and that a reply with the flag decodes in the layout before it:
+that a downgrade reply that reports `has_skip_wal_writes` and `write_fence_unconfirmed` as false
+decodes and encodes as before the flags existed, and that a reply with the flags decodes in the
+layout before them:
 
 ```shell
-cargo nextest run -p common-meta -E 'test(test_has_skip_wal_writes_wire)'
+cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
+
+### Schema mismatch status metadata
+
+The status encoder test checks that a schema mismatch sends code 1011 in
+`x-greptime-err-code`. The Flight test checks that the client receives code
+1011 and the column diagnostic after reading the first result batch.
+
+```shell
+cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
+```
+
+During a rolling upgrade, an older metasrv that does not recognize code 1011
+can forward the error as Internal (1003) and mask the column diagnostic.
+
+### Procedure lookup status metadata
+
+During a rolling upgrade, a new metasrv returns gRPC `NotFound` with Greptime
+code `1013` when it has no state for a valid procedure ID. An older frontend
+running `procedure_state` does not recognize `1013` and reports
+`Internal error: 1003` instead of the procedure-not-found message. This does
+not affect HTTP clients querying the upgraded metasrv directly.
+
+## Region option fixtures
+
+The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's
+`test_legacy_twcs_options_default_to_one_group`: an absent per-window group limit
+keeps the previous one-group behavior and encoding.
 
 ## Object store WAL fixtures
 
@@ -75,6 +103,10 @@ Frozen objects of the object store WAL are checked byte for byte by the format t
 
 [Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
 They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
+
+`test_json_path_index_manifest_compatibility` checks legacy whole-column descriptors
+and round-trips the [JSON path index fixture](manifest/json_path_indexes/file-meta.json),
+including built and skipped index kinds on the same path.
 
 The inline sketch-index fixtures in `src/mito2/src/manifest/action.rs` cover both
 file-level and column-level descriptors and mixed builtin/sketch indexes. They run without the enterprise feature:
@@ -88,6 +120,12 @@ that predate the new index types. Upgrade all manifest readers before enabling a
 writer that emits these descriptors; downgrade only to readers that recognize them.
 The OSS build does not generate sketch payloads, so SQL restart cases cannot create
 these descriptors through an OSS writer.
+
+The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
+series JSON written by mito2. The samples tests also verify descriptor ownership.
+`legacy_narthex_sample_tail_keeps_physical_sequences` opens a sample SST with the
+frozen legacy descriptor. Without an explicit `use_file_sequence` opt-in, local
+reads retain the physical sequences even when they are all zero.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).

@@ -1,0 +1,56 @@
+CREATE TABLE sketch_alter (ts TIMESTAMP TIME INDEX, host STRING, PRIMARY KEY (host));
+
+Affected Rows: 0
+
+ALTER TABLE sketch_alter MODIFY COLUMN host SET HLL INDEX WITH (precision=12);
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected FULLTEXT OR INVERTED OR SKIPPING INDEX, found: HLL
+
+ALTER TABLE sketch_alter MODIFY COLUMN host SET KLL INDEX WITH (capacity=128);
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected FULLTEXT OR INVERTED OR SKIPPING INDEX, found: KLL
+
+ALTER TABLE sketch_alter MODIFY COLUMN host SET MG INDEX WITH (capacity=32);
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected FULLTEXT OR INVERTED OR SKIPPING INDEX, found: MG
+
+ALTER TABLE sketch_alter MODIFY COLUMN host UNSET HLL INDEX;
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected FULLTEXT OR INVERTED INDEX OR SKIPPING INDEX, found: INDEX
+
+ALTER TABLE sketch_alter MODIFY COLUMN host UNSET KLL INDEX;
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected FULLTEXT OR INVERTED INDEX OR SKIPPING INDEX, found: INDEX
+
+ALTER TABLE sketch_alter MODIFY COLUMN host UNSET MG INDEX;
+
+Error: 2000(InvalidSyntax), Invalid SQL syntax: sql parser error: Expected FULLTEXT OR INVERTED INDEX OR SKIPPING INDEX, found: INDEX
+
+ALTER TABLE sketch_alter SET 'index.sketch.time_window' = '10m';
+
+Error: 1004(InvalidArguments), Invalid set table option request: Invalid set region option request, key: index.sketch.time_window, value: 10m
+
+ALTER TABLE sketch_alter UNSET 'index.sketch.time_window';
+
+Error: 1004(InvalidArguments), Invalid unset table option request: Invalid set region option request, key: index.sketch.time_window
+
+SHOW CREATE TABLE sketch_alter;
+
++--------------+---------------------------------------------+
+| Table        | Create Table                                |
++--------------+---------------------------------------------+
+| sketch_alter | CREATE TABLE IF NOT EXISTS "sketch_alter" ( |
+|              |   "ts" TIMESTAMP(3) NOT NULL,               |
+|              |   "host" STRING NULL,                       |
+|              |   TIME INDEX ("ts"),                        |
+|              |   PRIMARY KEY ("host")                      |
+|              | )                                           |
+|              |                                             |
+|              | ENGINE=mito                                 |
+|              |                                             |
++--------------+---------------------------------------------+
+
+DROP TABLE sketch_alter;
+
+Affected Rows: 0
+

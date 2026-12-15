@@ -27,11 +27,13 @@ provided through handler traits, mostly implemented by `frontend`.
 - Auth or `QueryContext` changes must cover HTTP, gRPC, MySQL, and PostgreSQL
   entry points. Admin HTTP authentication uses `http/authorize.rs` and requires
   the `metasrv.admin` permission action independently of database authorization.
-- A protocol handler that changes the `QueryContext` catalog or schema after
-  authentication (HTTP `db` query/form parameters, MySQL `COM_INIT_DB`) calls
-  `UserProvider::authorize` for the new scope before mutating the context. The
-  HTTP middleware authorizes only the scope it extracts itself
-  (`extract_catalog_and_schema` in `http/authorize.rs`).
+- HTTP authentication (`check_http_auth` in `http/authorize.rs`) verifies
+  credentials only without authorizing a schema. Single-schema routes enforce
+  schema admission via `bind_schema_scope` or `select_database` (before mutating
+  the context for query/form `db` parameters), while SQL endpoints authorize
+  explicit schemas strictly and fall back to unselected `""` on omitted schema
+  when `"public"` is denied or absent. MySQL `COM_INIT_DB` likewise calls
+  `UserProvider::authorize` before mutating the session context.
 - HTTP TLS lives in `http/listener.rs`, uses the shared `TlsOption` and gRPC
   enablement semantics, and applies to both frontend HTTP listeners.
 - Internal frontend gRPC listeners set `Channel::Internal` in server-owned request

@@ -25,9 +25,8 @@ use store_api::logstore::LogStore;
 use store_api::storage::RegionId;
 
 use crate::error::{
-    InvalidRequestSnafu, PartitionExprVersionMismatchSnafu, RegionLeaseExpiredSnafu,
-    RegionNotFoundSnafu, RegionStateSnafu, RejectWriteInStagingSnafu, RejectWriteSnafu, Result,
-    UnacknowledgedWriteSnafu,
+    InvalidRequestSnafu, RegionLeaseExpiredSnafu, RegionNotFoundSnafu, RegionStateSnafu,
+    RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
 };
 use crate::metrics;
 use crate::metrics::{
@@ -431,12 +430,9 @@ impl<S> RegionWorkerLoop<S> {
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
-            let expected_version = region.expected_partition_expr_version();
-            if let Err(e) = check_partition_expr_version(
-                region_id,
-                expected_version,
-                sender_req.request.partition_expr_version,
-            ) {
+            if let Err(e) =
+                region.check_partition_expr_version(sender_req.request.partition_expr_version)
+            {
                 sender_req.sender.send(Err(e));
                 continue;
             }
@@ -603,12 +599,7 @@ impl<S> RegionWorkerLoop<S> {
                     .send(RejectWriteInStagingSnafu { region_id }.fail());
                 continue;
             }
-            let expected_version = region.expected_partition_expr_version();
-            if let Err(e) = check_partition_expr_version(
-                region_id,
-                expected_version,
-                bulk_req.partition_expr_version,
-            ) {
+            if let Err(e) = region.check_partition_expr_version(bulk_req.partition_expr_version) {
                 bulk_req.sender.send(Err(e));
                 continue;
             }
@@ -830,26 +821,6 @@ fn check_op_type(append_mode: bool, request: &WriteRequest) -> Result<()> {
         );
     }
 
-    Ok(())
-}
-
-fn check_partition_expr_version(
-    region_id: RegionId,
-    expected_version: u64,
-    request_version: Option<u64>,
-) -> Result<()> {
-    let request_version = match request_version {
-        None => return Ok(()),
-        Some(value) => value,
-    };
-    if request_version != expected_version {
-        return PartitionExprVersionMismatchSnafu {
-            region_id,
-            request_version,
-            expected_version,
-        }
-        .fail();
-    }
     Ok(())
 }
 

@@ -243,12 +243,6 @@ pub enum Error {
         server: String,
     },
 
-    #[snafu(display("Empty key is not allowed"))]
-    EmptyKey {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to connect to Etcd"))]
     ConnectEtcd {
         #[snafu(source)]
@@ -383,6 +377,18 @@ pub enum Error {
         region_id
     ))]
     LeaderHoldsSkipWalWrites {
+        region_id: RegionId,
+        peer_id: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Leader {} of region {} did not confirm that it stopped accepting writes",
+        peer_id,
+        region_id
+    ))]
+    LeaderWriteFenceUnconfirmed {
         region_id: RegionId,
         peer_id: u64,
         #[snafu(implicit)]
@@ -1071,8 +1077,8 @@ impl ErrorExt for Error {
             | Error::CreateChannel { .. }
             | Error::BatchGet { .. }
             | Error::Range { .. }
-            | Error::ResponseHeaderNotFound { .. }
             | Error::InvalidHttpBody { .. }
+            | Error::ResponseHeaderNotFound { .. }
             | Error::ExceededRetryLimit { .. }
             | Error::SendShutdownSignal { .. }
             | Error::PushMessage { .. }
@@ -1091,33 +1097,34 @@ impl ErrorExt for Error {
             | Error::PeerUnavailable { .. }
             | Error::PusherNotFound { .. } => StatusCode::Unexpected,
             Error::MailboxTimeout { .. } | Error::ExceededDeadline { .. } => StatusCode::Cancelled,
-            Error::RepartitionPendingTails { .. } | Error::LeaderHoldsSkipWalWrites { .. } => {
-                StatusCode::RegionNotReady
-            }
+            Error::RepartitionPendingTails { .. }
+            | Error::LeaderHoldsSkipWalWrites { .. }
+            | Error::LeaderWriteFenceUnconfirmed { .. } => StatusCode::RegionNotReady,
             Error::PruneTaskAlreadyRunning { .. }
             | Error::DrainDatanodeRunning { .. }
             | Error::RetryLater { .. }
-            | Error::MailboxChannelClosed { .. }
-            | Error::IsNotLeader { .. } => StatusCode::IllegalState,
+            | Error::MailboxChannelClosed { .. } => StatusCode::IllegalState,
+            // A transient rejection from an HA follower; clients should retry
+            // against the current leader instead of treating it as a conflict.
+            Error::IsNotLeader { .. } => StatusCode::NotLeader,
             Error::RetryLaterWithSource { source, .. } => source.status_code(),
             Error::SerializePartitionExpr { source, .. }
             | Error::DeserializePartitionExpr { source, .. } => source.status_code(),
 
             Error::Unsupported { .. } => StatusCode::Unsupported,
+            Error::ProcedureNotFound { .. } => StatusCode::ResourceNotFound,
 
-            Error::EmptyKey { .. }
-            | Error::MissingRequiredParameter { .. }
+            Error::MissingRequiredParameter { .. }
             | Error::MissingRequestHeader { .. }
             | Error::InvalidLeaseKey { .. }
             | Error::InvalidInactiveRegionKey { .. }
             | Error::InvalidNodeSchedulingKey { .. }
-            | Error::ParseNum { .. }
             | Error::ParseBool { .. }
+            | Error::ParseNum { .. }
             | Error::ParseAddr { .. }
             | Error::UnsupportedSelectorType { .. }
             | Error::InvalidArguments { .. }
             | Error::ManualGcRejectedByMaintenanceMode { .. }
-            | Error::ProcedureNotFound { .. }
             | Error::TooManyPartitions { .. }
             | Error::TomlFormat { .. }
             | Error::HandlerNotFound { .. }
@@ -1214,6 +1221,7 @@ impl ErrorExt for Error {
             | Error::MailboxTimeout { .. }
             | Error::NoEnoughAvailableNode { .. }
             | Error::NoLeader { .. }
+            | Error::IsNotLeader { .. }
             | Error::PeerUnavailable { .. } => RetryHint::Retryable,
 
             Error::ConnectEtcd { error, .. } => {

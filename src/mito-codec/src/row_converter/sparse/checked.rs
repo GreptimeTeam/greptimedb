@@ -69,11 +69,7 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
     /// Visits every ordinary label id in encoded order, validating the complete tail.
     /// Resets offset discovery for this key before traversing it.
     pub fn visit_label_ids(&mut self, mut visit: impl FnMut(ColumnId) -> Result<()>) -> Result<()> {
-        self.cache.clear();
-        while let Some((id, _)) = self.next_label()? {
-            visit(id)?;
-        }
-        Ok(())
+        self.visit_labels(|id, _| visit(id))
     }
 
     /// Parses and caches the next ordinary label, advancing the per-key cursor.
@@ -126,12 +122,46 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
         let Some(encoded) = self.encoded_value(column_id)? else {
             return Ok(None);
         };
+        SparseLabel(encoded).decode(buffer)
+    }
+
+    /// Visits the present labels in encoded order, checking framing and duplicate IDs.
+    /// Callers can skip decoding values for columns outside their schema.
+    pub fn visit_labels(
+        &mut self,
+        mut visit: impl FnMut(ColumnId, SparseLabel<'a>) -> Result<()>,
+    ) -> Result<()> {
+        self.cache.clear();
+        while let Some((id, encoded)) = self.next_label()? {
+            visit(id, SparseLabel(encoded))?;
+        }
+        Ok(())
+    }
+
+    /// Returns the table id from the non-null prefix validated by [`Self::new`].
+    pub fn table_id(&self) -> u32 {
+        (&self.pk[TABLE_ID_VALUE_OFFSET + 1..]).get_u32()
+    }
+
+    /// Returns the series id from the non-null prefix validated by [`Self::new`].
+    pub fn tsid(&self) -> u64 {
+        (&self.pk[TSID_VALUE_OFFSET + 1..]).get_u64()
+    }
+}
+
+/// An encoded label with checked framing, borrowed from a sparse key.
+pub struct SparseLabel<'a>(&'a [u8]);
+
+impl SparseLabel<'_> {
+    /// Decodes the label into reusable scratch space, preserving null and empty strings.
+    pub fn decode(self, buffer: &mut Vec<u8>) -> Result<Option<&str>> {
+        let encoded = self.0;
         if encoded[0] == 0 {
             return Ok(None);
         }
 
         buffer.clear();
-        // encoded_value checked the markers and every chunk length. Reserve once
+        // The parser checked the markers and every chunk length. Reserve once
         // before unchunking so the buffer does not grow for each 8-byte chunk.
         buffer.reserve(encoded.len() - 2);
         for chunk in encoded[2..].as_chunks::<9>().0 {
@@ -144,16 +174,6 @@ impl<'a, 'b> SparsePrimaryKeyView<'a, 'b> {
             }
             .build()
         })
-    }
-
-    /// Returns the table id from the non-null prefix validated by [`Self::new`].
-    pub fn table_id(&self) -> u32 {
-        (&self.pk[TABLE_ID_VALUE_OFFSET + 1..]).get_u32()
-    }
-
-    /// Returns the series id from the non-null prefix validated by [`Self::new`].
-    pub fn tsid(&self) -> u64 {
-        (&self.pk[TSID_VALUE_OFFSET + 1..]).get_u64()
     }
 }
 
@@ -243,6 +263,15 @@ mod tests {
                         IndexValueCodec::encode_sparse_value(&mut view, id, &mut buffer).unwrap();
                     assert_eq!(actual, expected.as_deref(), "len={len}, column={id}");
                 }
+                let mut labels = Vec::new();
+                view.visit_labels(|id, value| {
+                    labels.push((id, value.decode(&mut buffer)?.map(str::to_owned)));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(labels[0], (90, Some(label.clone())));
+                assert_eq!(labels[1], (7, Some(String::new())));
+                assert_eq!(labels.last(), Some(&(2, None)));
                 assert!(view.encoded_value(999).unwrap().is_none());
             }
         }

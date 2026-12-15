@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use api::helper::{
-    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, proto_value_type,
-    proto_value_type_match,
+    ColumnDataTypeWrapper, is_column_type_value_eq, is_semantic_type_eq, pb_value_to_value_ref,
+    proto_value_type, proto_value_type_match,
 };
 use api::v1::column_def::options_from_column_schema;
 use api::v1::value::ValueData;
@@ -29,7 +29,7 @@ use common_telemetry::info;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::prelude::DataType;
+use datatypes::prelude::{ConcreteDataType, DataType};
 use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use partition::expr::PartitionExpr;
 use prometheus::HistogramTimer;
@@ -116,6 +116,17 @@ impl WriteRequest {
                     reason: format!("duplicate column {}", column.column_name),
                 }
             );
+            // Converting the type checks its extensions (e.g. decimal precision and scale) on
+            // every path, including sparse writes that skip `check_schema`.
+            ColumnDataTypeWrapper::try_new(column.datatype, column.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
+                .map_err(|err| {
+                    InvalidRequestSnafu {
+                        region_id,
+                        reason: format!("invalid type for column {}: {err}", column.column_name),
+                    }
+                    .build()
+                })?;
         }
 
         let mut has_null = vec![false; rows.schema.len()];
@@ -721,6 +732,24 @@ pub(crate) fn validate_proto_value(
         );
     }
 
+    // List and struct values carry nested type extensions; decoding them here
+    // lets `KeyValues` decode the stored rows without failing later.
+    if matches!(
+        value.value_data,
+        Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+    ) {
+        pb_value_to_value_ref(value, column_schema.datatype_extension.as_ref()).map_err(|err| {
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "invalid value for column {}: {err}",
+                    column_schema.column_name
+                ),
+            }
+            .build()
+        })?;
+    }
+
     Ok(())
 }
 
@@ -738,6 +767,11 @@ impl OutputTx {
     pub(crate) fn send(self, result: Result<AffectedRows>) {
         // Ignores send result.
         let _ = self.0.send(result);
+    }
+
+    /// Returns whether nobody waits for the result any more.
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
     }
 }
 
@@ -773,6 +807,11 @@ impl OptionOutputTx {
     /// Takes the inner sender.
     pub(crate) fn take_inner(&mut self) -> Option<OutputTx> {
         self.0.take()
+    }
+
+    /// Returns whether there is a sender and nobody waits for its result any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.as_ref().is_some_and(|sender| sender.is_closed())
     }
 }
 
@@ -878,6 +917,12 @@ pub(crate) enum WorkerRequest {
         region_role_state: SettableRegionRoleState,
         /// The sender of [SetReadonlyResponse].
         sender: Sender<SetRegionRoleStateResponse>,
+    },
+
+    /// Finalizes a promotion by a Leader lease without changing the role.
+    FinalizeLeasePromotion {
+        region_id: RegionId,
+        sender: Sender<()>,
     },
 
     /// Stops admitting compactions and reports when the active cycle ends.
@@ -1437,12 +1482,13 @@ pub(crate) struct IndexBuildStopped {
     pub(crate) file_id: FileId,
 }
 
-/// A local unit event carries only identity, never an input reservation lease.
+/// A batch unit event carries only identity, never an input reservation lease.
 #[derive(Debug)]
 pub(crate) enum CompactionUnitNotification {
     /// A persisted edit or error awaits worker apply or failure acknowledgement.
     Finished {
         plan_id: u64,
+        remote: bool,
         result: std::result::Result<RegionEdit, Arc<Error>>,
         applied: tokio::sync::oneshot::Sender<()>,
     },
@@ -1453,7 +1499,7 @@ pub(crate) enum CompactionUnitNotification {
     },
 }
 
-/// Notifies a compaction job has finished.
+/// Whole-plan remote completion from the remote job notifier. Local tasks use unit notifications.
 #[derive(Debug)]
 pub(crate) struct CompactionFinished {
     /// Region id.
@@ -1511,8 +1557,8 @@ pub(crate) struct TruncateResult {
     pub(crate) region_id: RegionId,
     /// Result sender.
     pub(crate) sender: OptionOutputTx,
-    /// Truncate result.
-    pub(crate) result: Result<()>,
+    /// Series indexes retired by a successful partial truncate.
+    pub(crate) result: Result<Vec<crate::sst::file::RegionFileId>>,
     pub(crate) kind: TruncateKind,
 }
 
@@ -1597,8 +1643,9 @@ impl Waiters {
 }
 
 /// Transient execution semantics; this is never serialized into the manifest.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionEditKind {
+    Ingest { partition_expr_version: u64 },
     Import { external: bool },
 }
 
@@ -1767,6 +1814,16 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::test_util::ts_ms_value;
+
+    #[test]
+    fn test_output_tx_is_closed() {
+        assert!(!OptionOutputTx::none().is_closed());
+        let (sender, receiver) = oneshot::channel();
+        let sender = OptionOutputTx::from(sender);
+        assert!(!sender.is_closed());
+        drop(receiver);
+        assert!(sender.is_closed());
+    }
 
     #[test]
     fn test_sparse_write_requires_encoded_keys() {
@@ -1938,6 +1995,56 @@ mod tests {
 
         let err = WriteRequest::new(RegionId::new(1, 1), OpType::Put, rows, None).unwrap_err();
         check_invalid_request(&err, "duplicate column c0");
+    }
+
+    #[test]
+    fn test_write_request_invalid_nested_decimal_value() {
+        let list_rows = |datatype_extension| Rows {
+            schema: vec![ColumnSchema {
+                column_name: "c0".to_string(),
+                datatype: ColumnDataType::List as i32,
+                semantic_type: SemanticType::Field as i32,
+                datatype_extension,
+                ..Default::default()
+            }],
+            rows: vec![Row {
+                values: vec![Value {
+                    value_data: Some(ValueData::ListValue(api::v1::ListValue {
+                        items: vec![Value {
+                            value_data: Some(ValueData::Decimal128Value(api::v1::Decimal128 {
+                                hi: 0,
+                                lo: 1,
+                            })),
+                        }],
+                    })),
+                }],
+            }],
+        };
+
+        // The column type itself is invalid.
+        let (_, invalid_extension) = ColumnDataTypeWrapper::list_datatype(
+            ColumnDataTypeWrapper::decimal128_datatype(65, 30),
+        )
+        .to_parts();
+        let err = WriteRequest::new(
+            RegionId::new(1, 1),
+            OpType::Put,
+            list_rows(invalid_extension),
+            None,
+        )
+        .unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid type for column c0: Invalid decimal precision 65 or scale 30",
+        );
+
+        // The column type converts, but the list value can't be decoded without its extension.
+        let err =
+            WriteRequest::new(RegionId::new(1, 1), OpType::Put, list_rows(None), None).unwrap_err();
+        check_invalid_request(
+            &err,
+            "invalid value for column c0: Missing type extension for list value",
+        );
     }
 
     #[test]

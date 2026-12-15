@@ -17,8 +17,8 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, histogram, invalid,
-    require, unsupported, valid_rows,
+    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
+    invalid, require, unsupported, valid_rows,
 };
 
 pub(super) const HEADER_SIZE: u64 = 16;
@@ -428,6 +428,25 @@ impl BlockOrder {
 }
 
 impl Block {
+    /// Finds a value column using the projection's position in the validated manifest.
+    pub(super) fn field_column(
+        &self,
+        field_index: usize,
+        manifest_fields: &[ValueColumn],
+    ) -> Option<&Column> {
+        let fields = &self.columns[3..];
+        if fields.len() == manifest_fields.len() {
+            return fields.get(field_index);
+        }
+        let id = manifest_fields.get(field_index)?.column_id;
+        // Descriptors preserve manifest order and omit all-null fields. At most this many
+        // omitted columns can shift the target to an earlier position.
+        let omitted = manifest_fields.len() - fields.len();
+        let start = field_index.saturating_sub(omitted);
+        let end = (field_index + 1).min(fields.len());
+        fields[start..end].iter().find(|column| column.id == id)
+    }
+
     /// The ordering boundary this block contributes, scoped to its group.
     pub(crate) fn order(&self, group: u64) -> BlockOrder {
         BlockOrder {
@@ -500,11 +519,11 @@ impl Block {
         let rows = c.u32()?;
         let count = c.u32()? as usize;
         require(
-            min <= max && valid_rows(rows as usize, manifest.fields.len()),
+            min <= max && valid_rows(rows as usize, manifest.schema.fields.len()),
             "invalid sample block bounds/count",
         )?;
         require(
-            count >= 3 && count <= manifest.fields.len() + 3 && count <= c.remaining() / 36,
+            count >= 3 && count <= manifest.schema.fields.len() + 3 && count <= c.remaining() / 36,
             "invalid sample column count",
         )?;
         let mut columns = Vec::with_capacity(count);
@@ -521,7 +540,7 @@ impl Block {
                     role == index as u32 + 1
                         && column_id
                             == if index == 0 {
-                                manifest.timestamp.column_id
+                                manifest.schema.timestamp.column_id
                             } else {
                                 0
                             }
@@ -533,7 +552,7 @@ impl Block {
                     role == 4 && nulls < rows,
                     "invalid sample field role/null count",
                 )?;
-                let position = manifest.fields[next_field..]
+                let position = manifest.schema.fields[next_field..]
                     .iter()
                     .position(|f| f.column_id == column_id)
                     .ok_or_else(|| invalid("unknown or unordered sample field"))?
@@ -542,7 +561,7 @@ impl Block {
                 // A known value encoding must be the one its field's type is stored with, so a
                 // chunk is never decoded as another kind of value.
                 if known_encoding {
-                    let field_encoding = manifest.fields[position].encoding()?;
+                    let field_encoding = manifest.schema.fields[position].encoding()?;
                     require(
                         payload.encoding == field_encoding
                             || (payload.encoding == SHUFFLED_FLOAT64_ENCODING

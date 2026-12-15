@@ -147,6 +147,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_one(value: &usize) -> bool {
+    *value == 1
+}
+
 impl RegionOptions {
     /// Validates options.
     pub fn validate(&self) -> Result<()> {
@@ -194,6 +198,12 @@ impl RegionOptions {
             );
         }
         let CompactionOptions::Twcs(options) = &self.compaction;
+        ensure!(
+            options.experimental_max_groups_per_window > 0,
+            InvalidRegionOptionsSnafu {
+                reason: "compaction.twcs.experimental_max_groups_per_window must be greater than 0",
+            }
+        );
         ensure!(
             options.active_window_l1_merge_trigger >= 2,
             InvalidRegionOptionsSnafu {
@@ -514,6 +524,12 @@ pub struct TwcsOptions {
     #[serde_as(as = "DisplayFromStr")]
     #[serde(rename = "inactive_window.l1_merge_trigger")]
     pub inactive_window_l1_merge_trigger: usize,
+    /// Maximum independent input groups picked per window in one regular TWCS plan.
+    /// Defaults to one. Additional groups use spare output slots, never split a
+    /// LastNonNull closure, and do not apply to strict-window compaction.
+    #[serde_as(as = "DisplayFromStr")]
+    #[serde(skip_serializing_if = "is_one")]
+    pub experimental_max_groups_per_window: usize,
     /// Compaction time window defined when creating tables.
     #[serde(with = "humantime_serde")]
     pub time_window: Option<Duration>,
@@ -552,6 +568,7 @@ impl Default for TwcsOptions {
             active_window_l1_merge_trigger: 16,
             inactive_window_trigger_file_num: 2,
             inactive_window_l1_merge_trigger: 8,
+            experimental_max_groups_per_window: 1,
             time_window: None,
             max_output_file_size: Some(ReadableSize::mb(512)),
             remote_compaction: false,
@@ -895,6 +912,7 @@ mod tests {
             ("compaction.twcs.active_window.l1_merge_trigger", "16"),
             ("compaction.twcs.inactive_window.trigger_file_num", "2"),
             ("compaction.twcs.inactive_window.l1_merge_trigger", "12"),
+            ("compaction.twcs.experimental_max_groups_per_window", "3"),
             ("compaction.twcs.time_window", "2h"),
             ("compaction.type", "twcs"),
         ]);
@@ -905,6 +923,7 @@ mod tests {
                 active_window_l1_merge_trigger: 16,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 12,
+                experimental_max_groups_per_window: 3,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 ..Default::default()
             }),
@@ -933,6 +952,30 @@ mod tests {
         let options = RegionOptions::try_from_options(RegionId::new(0, 0), &map).unwrap();
         let CompactionOptions::Twcs(twcs) = &options.compaction;
         assert_eq!(1, twcs.inactive_window_trigger_file_num);
+    }
+
+    #[test]
+    fn test_legacy_twcs_options_default_to_one_group() {
+        let legacy: Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/meta/twcs_options/compaction.json"
+        ))
+        .unwrap();
+        let options: CompactionOptions = serde_json::from_value(legacy.clone()).unwrap();
+        let CompactionOptions::Twcs(twcs) = &options;
+        assert_eq!(1, twcs.experimental_max_groups_per_window);
+        assert_eq!(legacy, serde_json::to_value(&options).unwrap());
+    }
+
+    #[test]
+    fn test_twcs_max_groups_per_window_requires_positive_integer() {
+        for value in ["0", "-1", "1.5", "not a number", "18446744073709551616"] {
+            let map = make_map(&[
+                ("compaction.type", "twcs"),
+                ("compaction.twcs.experimental_max_groups_per_window", value),
+            ]);
+            let err = RegionOptions::try_from_options(RegionId::new(0, 0), &map).unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{value}");
+        }
     }
 
     #[test]
@@ -1248,6 +1291,7 @@ mod tests {
                 active_window_l1_merge_trigger: 16,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 8,
+                experimental_max_groups_per_window: 1,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 max_output_file_size: Some(ReadableSize::gb(1)),
                 remote_compaction: false,
@@ -1313,6 +1357,7 @@ mod tests {
                 active_window_l1_merge_trigger: 8,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 8,
+                experimental_max_groups_per_window: 3,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 max_output_file_size: None,
                 remote_compaction: false,
@@ -1395,6 +1440,7 @@ mod tests {
                 active_window_l1_merge_trigger: 16,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 8,
+                experimental_max_groups_per_window: 1,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 max_output_file_size: Some(ReadableSize::mb(7)),
                 remote_compaction: false,

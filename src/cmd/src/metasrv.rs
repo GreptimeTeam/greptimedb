@@ -20,7 +20,6 @@ use async_trait::async_trait;
 use clap::Parser;
 use common_base::Plugins;
 use common_base::secrets::SecretString;
-use common_config::Configurable;
 use common_meta::distributed_time_constants::init_distributed_time_constants;
 use common_telemetry::logging::{DEFAULT_LOGGING_DIR, TracingOptions};
 use common_telemetry::{info, warn};
@@ -30,7 +29,8 @@ use meta_srv::metasrv::BackendImpl;
 use snafu::ResultExt;
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::error::{self, LoadLayeredConfigSnafu, Result, StartMetaServerSnafu};
+use crate::config::load_server_options;
+use crate::error::{self, Result, StartMetaServerSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
 
@@ -207,11 +207,11 @@ impl Debug for StartCommand {
 
 impl StartCommand {
     pub fn load_options(&self, global_options: &GlobalOptions) -> Result<MetasrvOptions> {
-        let mut opts = MetasrvOptions::load_layered_options(
+        let mut opts = load_server_options(
             self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(LoadLayeredConfigSnafu)?;
+            &self.env_prefix,
+            global_options.strict,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
 
@@ -338,7 +338,7 @@ impl StartCommand {
 
         common_runtime::init_global_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
@@ -413,7 +413,7 @@ mod tests {
         let toml_str = r#"
             bind_addr = "127.0.0.1:3002"
             server_addr = "127.0.0.1:3002"
-            store_addr = "127.0.0.1:2379"
+            store_addrs = ["127.0.0.1:12379"]
             selector = "LeaseBased"
 
             [logging]
@@ -435,7 +435,7 @@ mod tests {
         let options = cmd.load_options(&Default::default()).unwrap().component;
         assert_eq!("127.0.0.1:3002".to_string(), options.grpc.bind_addr);
         assert_eq!("127.0.0.1:3002".to_string(), options.grpc.server_addr);
-        assert_eq!(vec!["127.0.0.1:2379".to_string()], options.store_addrs);
+        assert_eq!(vec!["127.0.0.1:12379".to_string()], options.store_addrs);
         assert_eq!(SelectorType::LeaseBased, options.selector);
         assert_eq!("debug", options.logging.level.as_ref().unwrap());
         assert_eq!(
@@ -506,6 +506,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
+                strict: false,
             })
             .unwrap()
             .component;
@@ -520,7 +521,6 @@ mod tests {
         let mut file = create_named_temp_file();
         let toml_str = r#"
             server_addr = "127.0.0.1:3002"
-            datanode_lease_secs = 15
             selector = "LeaseBased"
 
             [http]

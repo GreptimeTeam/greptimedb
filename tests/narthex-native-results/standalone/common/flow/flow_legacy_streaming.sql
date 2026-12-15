@@ -1,0 +1,1 @@
+../../../../cases/standalone/common/flow/flow_legacy_streaming.sql

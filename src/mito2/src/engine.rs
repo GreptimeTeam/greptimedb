@@ -15,6 +15,8 @@
 //! Mito region engine.
 
 #[cfg(test)]
+mod abandoned_catchup_test;
+#[cfg(test)]
 mod alter_test;
 #[cfg(test)]
 mod append_mode_test;
@@ -91,6 +93,8 @@ mod sync_test;
 mod tail_replay_test;
 #[cfg(test)]
 mod truncate_test;
+#[cfg(test)]
+mod wal_replay_test;
 
 #[cfg(test)]
 mod copy_region_from_test;
@@ -99,9 +103,11 @@ mod remap_manifests_test;
 
 #[cfg(test)]
 mod apply_staging_manifest_test;
+mod index_snapshot;
 #[cfg(test)]
 mod partition_filter_test;
 mod puffin_index;
+mod sketch;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -146,6 +152,7 @@ use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
     AffectedRows, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
+use store_api::sketch::SketchReader;
 use store_api::sst_entry::{self, ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
 use store_api::storage::{FileId, FileRefsManifest, RegionId, ScanRequest, SequenceNumber};
 use tokio::sync::{Notify, Semaphore, oneshot};
@@ -154,6 +161,7 @@ use crate::access_layer::RegionFilePathFactory;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::CompactionState;
 use crate::config::{MitoConfig, ScanMemoryMode};
+use crate::engine::index_snapshot::MitoIndexSnapshot;
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
     EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
@@ -175,12 +183,14 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegionRef, RegionMetadataLoader, RegionRoleState};
-use crate::request::{RegionEditRequest, WorkerRequest};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+use crate::sst::FormatType;
 use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
+use crate::sst::index::sketch_reader::SketchReadHandlerRef;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
@@ -248,6 +258,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         // Extract the region hook before `plugins` is moved into the WorkerGroup,
         // so the engine (and thus the GC worker) can fire `on_region_gc`.
         let region_hook = self.plugins.get::<RegionHookRef>();
+        let sketch_read_handler = self.plugins.get::<SketchReadHandlerRef>();
         let workers = WorkerGroup::start(
             self.data_home,
             config.clone(),
@@ -263,6 +274,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -280,6 +292,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
             scan_memory_tracker,
             region_hook,
+            sketch_read_handler,
             heartbeat_request: Arc::new(Notify::new()),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
@@ -302,6 +315,27 @@ pub struct MitoEngine {
 }
 
 impl MitoEngine {
+    fn build_index_snapshot(&self, region_id: RegionId) -> Result<MitoIndexSnapshot, BoxedError> {
+        let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
+        let version = region.version();
+        let manager = region
+            .access_layer
+            .build_puffin_manager()
+            .with_puffin_metadata_cache(
+                self.inner
+                    .workers
+                    .cache_manager()
+                    .puffin_metadata_cache()
+                    .cloned(),
+            );
+        Ok(MitoIndexSnapshot::new(
+            version.metadata.clone(),
+            version.options.sst_format.unwrap_or_default(),
+            version.ssts.clone(),
+            manager,
+        ))
+    }
+
     /// Returns a new [MitoEngine] with specific `config`, `log_store` and `object_store`.
     #[allow(clippy::too_many_arguments)]
     pub async fn new<S: LogStore>(
@@ -556,10 +590,32 @@ impl MitoEngine {
             .map(|region| region.region_statistic())
     }
 
+    /// Refreshes each live region's heartbeat sample while the caller is running.
+    /// Returns false if the refresh was interrupted.
+    pub fn refresh_region_storage_stats_while(&self, running: impl Fn() -> bool) -> bool {
+        for region in self.inner.workers.region_weak_refs() {
+            if !running() {
+                return false;
+            }
+            MitoRegion::refresh_storage_stats(&region);
+        }
+        running()
+    }
+
     /// Returns primary key encoding of the region.
     pub fn get_primary_key_encoding(&self, region_id: RegionId) -> Option<PrimaryKeyEncoding> {
         self.find_region(region_id)
             .map(|r| r.primary_key_encoding())
+    }
+
+    /// Returns the SST format the opened region actually stores.
+    ///
+    /// The manifest owns the format of an existing region, so an open request's options do
+    /// not decide it: ask here instead of re-deriving it from the request that opened the
+    /// region.
+    pub fn get_sst_format(&self, region_id: RegionId) -> Option<FormatType> {
+        self.find_region(region_id)
+            .map(|r| r.version().options.sst_format.unwrap_or_default())
     }
 
     /// Handle substrait query and return a stream of record batches
@@ -588,6 +644,7 @@ impl MitoEngine {
     ) -> Result<ScanBatchStream> {
         let mut scan_region = self.scan_region(region_id, request)?;
         scan_region.set_filter_deleted(filter_deleted);
+        scan_region.keep_fixed_columns();
         scan_region.scanner().await?.scan_batch()
     }
 
@@ -611,6 +668,85 @@ impl MitoEngine {
     /// Other region editing intention will result in an "invalid request" error.
     /// Also note that if a region is to be edited directly, we MUST not write data to it thereafter.
     pub async fn edit_region(&self, region_id: RegionId, edit: RegionEdit) -> Result<()> {
+        self.edit_region_with_kind(region_id, edit, RegionEditKind::Import { external: true })
+            .await
+    }
+
+    /// Publishes newly written, region-local SSTs and counts their Parquet bytes as write load.
+    /// The region remains writable. The worker assigns the files a new sequence and clears
+    /// caller-supplied dedup trust. Newly visible files do not inherit sequence provenance
+    /// from the caller. Already-visible files retain their sequence and metadata. Retrying a batch
+    /// containing only visible files leaves the manifest and write-load counter unchanged.
+    ///
+    /// A stale routing version returns `PartitionExprVersionMismatch` with status
+    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
+    pub async fn ingest_ssts(
+        &self,
+        region_id: RegionId,
+        files: Vec<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let edit = RegionEdit {
+            files_to_add: files,
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Publishes a region-local samples file and its series index in a single manifest edit.
+    /// Pass the descriptors returned by the writer and the partition expression version used to
+    /// route the rows. After an ambiguous response, retry with the same pair. While the sample
+    /// remains visible, a retry leaves its current series index intact, including after an index merge.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_samples_with_series_index(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        ensure!(
+            samples.region_id == region_id && series_index.region_id == region_id,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "Region-local samples and series index must belong to the target region, got {} and {}",
+                    samples.region_id, series_index.region_id
+                ),
+            }
+        );
+        let edit = RegionEdit {
+            files_to_add: vec![samples],
+            series_indexes_to_add: vec![series_index],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    async fn ingest_edit(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        self.edit_region_with_kind(
+            region_id,
+            edit,
+            RegionEditKind::Ingest {
+                partition_expr_version,
+            },
+        )
+        .await
+    }
+
+    async fn edit_region_with_kind(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        kind: RegionEditKind,
+    ) -> Result<()> {
         let _timer = HANDLE_REQUEST_ELAPSED
             .with_label_values(&["edit_region"])
             .start_timer();
@@ -624,7 +760,9 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let request = WorkerRequest::EditRegion(RegionEditRequest::new(region_id, edit, true, tx));
+        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        request.kind = kind;
+        let request = WorkerRequest::EditRegion(request);
         self.inner
             .workers
             .submit_to_worker(region_id, request)
@@ -668,11 +806,8 @@ impl MitoEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_pending_series_index_wake(&self, region_id: RegionId) -> bool {
-        self.inner
-            .workers
-            .worker(region_id)
-            .has_pending_series_index_wake(region_id)
+    pub(crate) fn stalling_count(&self, region_id: RegionId) -> i64 {
+        self.inner.workers.stalling_count(region_id)
     }
 
     pub fn find_region(&self, region_id: RegionId) -> Option<MitoRegionRef> {
@@ -1008,6 +1143,7 @@ struct EngineInner {
     /// The region hook (if any) registered via plugins; exposed for the GC worker
     /// to fire [`RegionHook::on_region_gc`].
     region_hook: Option<RegionHookRef>,
+    sketch_read_handler: Option<SketchReadHandlerRef>,
     /// Asks the heartbeat task of the node to send a heartbeat now, see
     /// [MitoEngine::heartbeat_request].
     heartbeat_request: Arc<Notify>,
@@ -1794,6 +1930,10 @@ fn map_batch_responses(responses: Vec<(RegionId, Result<AffectedRows>)>) -> Batc
 
 #[async_trait]
 impl RegionEngine for MitoEngine {
+    fn sketch_reader(&self) -> Option<&dyn SketchReader> {
+        self.inner.sketch_read_handler.as_ref().map(|_| self as _)
+    }
+
     fn name(&self) -> &str {
         MITO_ENGINE_NAME
     }
@@ -1943,6 +2083,11 @@ impl RegionEngine for MitoEngine {
         self.get_region_statistic(region_id)
     }
 
+    fn heartbeat_statistic(&self, region_id: RegionId) -> Option<RegionStatistic> {
+        self.find_region(region_id)
+            .map(|region| region.heartbeat_statistic())
+    }
+
     fn set_region_role(&self, region_id: RegionId, role: RegionRole) -> Result<(), BoxedError> {
         self.inner
             .set_region_role(region_id, role)
@@ -1992,6 +2137,19 @@ impl RegionEngine for MitoEngine {
         };
         self.inner.notify_if_can_no_longer_replay(&region, previous);
         Ok(true)
+    }
+
+    async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {
+        let (sender, receiver) = oneshot::channel();
+        self.inner
+            .workers
+            .submit_to_worker(
+                region_id,
+                WorkerRequest::FinalizeLeasePromotion { region_id, sender },
+            )
+            .await
+            .map_err(BoxedError::new)?;
+        receiver.await.context(RecvSnafu).map_err(BoxedError::new)
     }
 
     async fn set_region_role_state_gracefully(
@@ -2142,6 +2300,7 @@ impl MitoEngine {
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
         let scan_memory_tracker = QueryMemoryTracker::builder(scan_memory_limit)
+            .optional_percent(crate::read::read_ahead::MEMORY_PERCENT)
             .on_update(|usage| {
                 SCAN_MEMORY_USAGE_BYTES.set(usage as i64);
             })
@@ -2171,6 +2330,7 @@ impl MitoEngine {
                 wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
                 scan_memory_tracker,
                 region_hook: None,
+                sketch_read_handler: None,
                 heartbeat_request: Arc::new(Notify::new()),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,
