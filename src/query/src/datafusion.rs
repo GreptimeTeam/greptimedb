@@ -284,10 +284,10 @@ impl DatafusionQueryEngine {
     /// decision below).
     ///
     /// `FULL`, the mark variants and null-aware joins stay on the frontend: `FULL` keeps the
-    /// unmatched rows of both sides, the mark variants do not survive the round trip, and the
-    /// Substrait payload drops the null-aware flag. A semi/anti join returns one side only, so
-    /// only the side it does not return may be materialized; the regions run it as `RIGHT SEMI`
-    /// or `RIGHT ANTI` over the broadcast build and the probe side.
+    /// unmatched rows of both sides, the mark variants are out of scope of this rewrite, and the
+    /// Substrait payload drops only the null-aware flag. A semi/anti join returns one side only,
+    /// so only the side it does not return may be materialized; the regions run it as
+    /// `RIGHT SEMI` or `RIGHT ANTI` over the broadcast build and the probe side.
     async fn maybe_materialize_broadcast(
         &self,
         optimized_plan: LogicalPlan,
@@ -713,15 +713,21 @@ impl DatafusionQueryEngine {
                 original_join.null_equality,
                 original_join.null_aware,
             )?;
-            let restored_plan = if swapped_join.schema.as_ref() == original_join.schema.as_ref() {
-                Some(LogicalPlan::Join(swapped_join))
-            } else if matches!(
+            let schemas_match = swapped_join.schema.as_ref() == original_join.schema.as_ref();
+            let restored_plan = if matches!(
                 original_join.join_type,
                 JoinType::LeftSemi | JoinType::RightSemi | JoinType::LeftAnti | JoinType::RightAnti
             ) {
-                // A semi/anti join returns one side only, so `restore_join_schema` would treat
-                // the one-sided output as a swapped two-sided schema and decline.
-                None
+                // A semi/anti join returns one side only, so `restore_join_schema` would read
+                // the one-sided output as a swapped two-sided schema. Only a natural schema that
+                // already matches is accepted; a mismatch keeps the frontend join.
+                schemas_match.then(|| LogicalPlan::Join(swapped_join))
+            } else if materialize_right {
+                restore_join_schema(swapped_join, original_join.schema.clone())
+            } else if schemas_match {
+                // The inputs keep their original order, so the join's natural schema already
+                // matches; only a no-op projection (or the join itself) is needed.
+                Some(LogicalPlan::Join(swapped_join))
             } else {
                 restore_join_schema(swapped_join, original_join.schema.clone())
             };
