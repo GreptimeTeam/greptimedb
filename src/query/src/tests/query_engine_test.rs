@@ -229,7 +229,7 @@ async fn test_catalog_table_function_binding() {
     use datafusion_common::{Result as DfResult, ScalarValue};
     use session::context::QueryContextRef;
 
-    use crate::query_engine::{TableFunctionBinder, TableFunctionBinderRef};
+    use crate::query_engine::{TableFunctionArg, TableFunctionBinder, TableFunctionBinderRef};
     use crate::tests::exec_selection;
 
     #[derive(Debug)]
@@ -269,14 +269,20 @@ async fn test_catalog_table_function_binding() {
         async fn bind(
             &self,
             _: &str,
-            args: Vec<(Option<String>, ScalarValue)>,
+            args: Vec<TableFunctionArg>,
             _: QueryContextRef,
             _: i64,
         ) -> DfResult<Arc<dyn TableProvider>> {
             self.binds.fetch_add(1, Ordering::Relaxed);
             let [
-                (None, ScalarValue::Utf8(Some(column))),
-                (Some(option), ScalarValue::Int64(Some(value))),
+                TableFunctionArg {
+                    name: None,
+                    value: ScalarValue::Utf8(Some(column)),
+                },
+                TableFunctionArg {
+                    name: Some(option),
+                    value: ScalarValue::Int64(Some(value)),
+                },
             ] = args.as_slice()
             else {
                 return datafusion_common::plan_err!(

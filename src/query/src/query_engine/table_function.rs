@@ -40,6 +40,15 @@ use sqlparser::ast::{
 
 use crate::DfContextProviderAdapter;
 
+/// A literal argument passed to a catalog table function.
+#[derive(Debug, Clone)]
+pub struct TableFunctionArg {
+    /// Normalized argument name, or `None` for a positional argument.
+    pub name: Option<String>,
+    /// Value after literal folding.
+    pub value: ScalarValue,
+}
+
 /// Table functions whose output schema requires asynchronous catalog lookup. Binding may
 /// resolve and authorize inputs, but must defer all data reads to the returned provider.
 /// Function names must be registered with [`sql::util::register_table_literal_functions`].
@@ -53,7 +62,7 @@ pub trait TableFunctionBinder: Send + Sync {
     async fn bind(
         &self,
         name: &str,
-        args: Vec<(Option<String>, ScalarValue)>,
+        args: Vec<TableFunctionArg>,
         query_ctx: QueryContextRef,
         statement_time_ms: i64,
     ) -> Result<Arc<dyn TableProvider>>;
@@ -62,67 +71,9 @@ pub trait TableFunctionBinder: Send + Sync {
 /// Frontend plugin for binding registered catalog-dependent table functions.
 pub type TableFunctionBinderRef = Arc<dyn TableFunctionBinder>;
 
-struct Calls<'a> {
-    binder: &'a dyn TableFunctionBinder,
-    calls: Vec<(&'static str, TableFunctionArgs)>,
-}
-
-impl Visitor for Calls<'_> {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        if let Some((name, _)) = table_literal_function(factor)
-            && self.binder.supports(name)
-        {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-impl VisitorMut for Calls<'_> {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
-        if let Some((name, _)) = table_literal_function(factor)
-            && self.binder.supports(name)
-            && let TableFactor::Table {
-                args: Some(call), ..
-            } = std::mem::replace(
-                factor,
-                TableFactor::TableFunction {
-                    expr: SqlExpr::Value(Value::Null.into()),
-                    alias: None,
-                },
-            )
-        {
-            self.calls.push((name, call));
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-/// Restrict eager folding to literal constructors: do not execute a user function or
-/// plan a subquery merely to discover the result schema (including under EXPLAIN).
-struct LiteralArgs;
-
-impl Visitor for LiteralArgs {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
-        match expr {
-            SqlExpr::Value(_)
-            | SqlExpr::TypedString(_)
-            | SqlExpr::Interval(_)
-            | SqlExpr::Array(_)
-            | SqlExpr::Cast { .. }
-            | SqlExpr::UnaryOp { .. }
-            | SqlExpr::Nested(_) => ControlFlow::Continue(()),
-            _ => ControlFlow::Break(()),
-        }
-    }
-}
-
+/// Binds supported calls and returns the remaining catalog references and a
+/// statement-local relation planner. If no calls match, returns `None` so the
+/// caller can use ordinary table-reference discovery.
 pub(crate) async fn bound_relation_planners(
     stmt: &Statement,
     binder: &dyn TableFunctionBinder,
@@ -192,12 +143,73 @@ pub(crate) async fn bound_relation_planners(
             else {
                 return plan_err!("Arguments to {name} must be literals: {expr}");
             };
-            args.push((key, value));
+            args.push(TableFunctionArg { name: key, value });
         }
         let source = binder.bind(name, args, query_ctx.clone(), now).await?;
         overloads.insert(call, Arc::new(BoundTableProvider(source)));
     }
     Ok(Some((tables, Arc::new(BoundFunctions(sources)))))
+}
+
+struct Calls<'a> {
+    binder: &'a dyn TableFunctionBinder,
+    calls: Vec<(&'static str, TableFunctionArgs)>,
+}
+
+impl Visitor for Calls<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let Some((name, _)) = table_literal_function(factor)
+            && self.binder.supports(name)
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl VisitorMut for Calls<'_> {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        if let Some((name, _)) = table_literal_function(factor)
+            && self.binder.supports(name)
+            && let TableFactor::Table {
+                args: Some(call), ..
+            } = std::mem::replace(
+                factor,
+                TableFactor::TableFunction {
+                    expr: SqlExpr::Value(Value::Null.into()),
+                    alias: None,
+                },
+            )
+        {
+            self.calls.push((name, call));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Restrict eager folding to literal constructors: do not execute a user function or
+/// plan a subquery merely to discover the result schema (including under EXPLAIN).
+struct LiteralArgs;
+
+impl Visitor for LiteralArgs {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &SqlExpr) -> ControlFlow<()> {
+        match expr {
+            SqlExpr::Value(_)
+            | SqlExpr::TypedString(_)
+            | SqlExpr::Interval(_)
+            | SqlExpr::Array(_)
+            | SqlExpr::Cast { .. }
+            | SqlExpr::UnaryOp { .. }
+            | SqlExpr::Nested(_) => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        }
+    }
 }
 
 #[derive(Debug)]

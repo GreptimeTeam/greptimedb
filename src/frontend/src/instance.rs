@@ -8268,9 +8268,9 @@ mod tests {
     #[tokio::test]
     async fn test_catalog_table_function_view_rejected_before_persistence() -> TestResult<()> {
         use datafusion::catalog::TableProvider;
-        use datafusion::common::{Result as DfResult, ScalarValue};
+        use datafusion::common::Result as DfResult;
         use datafusion::datasource::empty::EmptyTable;
-        use query::query_engine::{TableFunctionBinder, TableFunctionBinderRef};
+        use query::query_engine::{TableFunctionArg, TableFunctionBinder, TableFunctionBinderRef};
 
         struct ViewProbe;
 
@@ -8283,7 +8283,7 @@ mod tests {
             async fn bind(
                 &self,
                 _: &str,
-                _: Vec<(Option<String>, ScalarValue)>,
+                _: Vec<TableFunctionArg>,
                 _: QueryContextRef,
                 _: i64,
             ) -> DfResult<Arc<dyn TableProvider>> {

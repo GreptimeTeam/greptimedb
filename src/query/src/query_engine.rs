@@ -50,7 +50,9 @@ pub use crate::query_engine::runtime::{
 pub use crate::query_engine::state::QueryEngineState;
 pub(crate) use crate::query_engine::state::bounded_memory_pool;
 pub(crate) use crate::query_engine::table_function::{BoundTableProvider, bound_relation_planners};
-pub use crate::query_engine::table_function::{TableFunctionBinder, TableFunctionBinderRef};
+pub use crate::query_engine::table_function::{
+    TableFunctionArg, TableFunctionBinder, TableFunctionBinderRef,
+};
 use crate::region_query::RegionQueryHandlerRef;
 
 /// Describe statement result
