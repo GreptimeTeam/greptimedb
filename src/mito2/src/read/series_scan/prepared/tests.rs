@@ -66,27 +66,6 @@ fn narthex_partition_filter_ignores_empty_and_matching_rules() {
     assert!(narthex_partition_filter(Some("invalid"), None).is_err());
 }
 
-#[test]
-fn column_positions_keep_first_match() {
-    use datatypes::arrow::datatypes::{DataType, Field};
-    let schema = Arc::new(Schema::new(vec![
-        Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
-        Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
-        Field::new("tag_b", DataType::Utf8, true),
-        Field::new("tag_a", DataType::Utf8, true),
-        Field::new("tag_b", DataType::Utf8, true),
-    ]));
-    let positions = format::column_positions(&schema);
-    for field in schema.fields() {
-        assert_eq!(
-            positions.get(field.name().as_str()),
-            schema.index_of(field.name()).ok().as_ref(),
-            "{}",
-            field.name()
-        );
-    }
-}
-
 async fn fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
     indexed_fixture("last_row").await
 }

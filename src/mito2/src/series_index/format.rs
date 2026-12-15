@@ -400,9 +400,32 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType, Schema};
     use datatypes::prelude::DataType as _;
     use store_api::codec::PrimaryKeyEncoding;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
 
     use super::*;
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    #[test]
+    fn column_positions_keep_first_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
+            Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
+            Field::new("tag_b", DataType::Utf8, true),
+            Field::new("tag_a", DataType::Utf8, true),
+            Field::new("tag_b", DataType::Utf8, true),
+        ]));
+        let positions = column_positions(&schema);
+        for field in schema.fields() {
+            assert_eq!(
+                positions.get(field.name().as_str()),
+                schema.index_of(field.name()).ok().as_ref(),
+                "{}",
+                field.name()
+            );
+        }
+    }
 
     #[test]
     fn series_schema_requires_current_tags() {
