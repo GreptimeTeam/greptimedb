@@ -370,9 +370,6 @@ impl FrontendBuilder {
             ));
             kv_catalog.set_entity_graph_provider(provider);
 
-            // Same late binding for the `query.*` options that
-            // `information_schema.session_variables` reports: their effective
-            // values live in the engine, above the catalog crate.
             kv_catalog.set_query_option_value_provider(build_query_option_value_provider(
                 query_engine.clone(),
             ));

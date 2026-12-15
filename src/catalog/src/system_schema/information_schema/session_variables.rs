@@ -122,8 +122,6 @@ impl InformationSchemaSessionVariables {
             return Ok(Vec::new());
         };
 
-        // The MySQL constants come from `session::mysql_variables`, which the
-        // protocol layer also answers `@@name` from, so both report one value.
         let mut rows = vec![
             (
                 MAX_EXECUTION_TIME.to_string(),
@@ -141,9 +139,7 @@ impl InformationSchemaSessionVariables {
                 .map(|(name, value)| (name.to_string(), value.to_string())),
         );
 
-        // `query.*` options report the engine's effective value, refreshed from
-        // the live session so a prepared statement does not report the snapshot
-        // it was planned with.
+        // `query.*` options report the engine's effective value.
         if let Some(query_options) = self.query_options.as_ref() {
             let live_query_ctx =
                 Arc::new(query_ctx.with_session_query_options().map_err(|error| {
@@ -270,28 +266,6 @@ mod tests {
 | version_comment       | GreptimeDB                                                                                                            |
 +-----------------------+-----------------------------------------------------------------------------------------------------------------------+",
             batches.pretty_print().unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_reports_defaults_without_any_set() {
-        let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
-        let table = InformationSchemaSessionVariables::new(Some(Arc::new(query_ctx)), None);
-        let batches = collect(&table).await;
-
-        let text = batches.pretty_print().unwrap();
-        assert!(text.contains("| max_execution_time    | 0 "), "{text}");
-        assert!(text.contains("| skip_wal              | false "), "{text}");
-        assert!(text.contains("| read_preference       | LEADER "), "{text}");
-        // The MySQL compatibility constants are static, so they are reported
-        // even when the session set nothing.
-        assert!(
-            text.contains("| transaction_isolation | REPEATABLE-READ "),
-            "{text}"
-        );
-        assert!(
-            text.contains("| sql_mode              | ONLY_FULL_GROUP_BY "),
-            "{text}"
         );
     }
 

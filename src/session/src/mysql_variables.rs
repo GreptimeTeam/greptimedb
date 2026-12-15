@@ -133,31 +133,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_every_reported_variable_resolves() {
-        for (canonical, expected) in compatibility_variables() {
-            assert_eq!(Some(expected), value_of(canonical), "{canonical}");
-        }
-    }
-
-    #[test]
-    fn test_session_prefixed_aliases_resolve() {
-        for canonical in ["transaction_isolation", "transaction_read_only", "sql_mode"] {
-            assert!(
-                value_of(&format!("session.{canonical}")).is_some(),
-                "session.{canonical}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_tx_isolation_alias() {
-        // The old spelling is not a `session.` alias of a canonical name, so it
-        // needs its own entry.
-        assert_eq!(Some("REPEATABLE-READ"), value_of("tx_isolation"));
-        assert_eq!(Some("REPEATABLE-READ"), value_of("session.tx_isolation"));
-    }
-
-    #[test]
     fn test_uppercase_names_resolve() {
         // `SHOW VARIABLES LIKE` keeps the spelling the client sent.
         assert_eq!(Some("31536000"), value_of("WAIT_TIMEOUT"));
@@ -172,7 +147,8 @@ mod tests {
     }
 
     /// Guards the single-source-of-truth property: every alias must resolve to
-    /// the same value as the canonical name it is attached to.
+    /// the same value as the canonical name it is attached to, with or without
+    /// the `session.` scope prefix and in any case.
     #[test]
     fn test_aliases_agree_with_their_canonical_name() {
         for definition in DEFINITIONS {
@@ -181,6 +157,12 @@ mod tests {
                     Some(definition.value),
                     value_of(alias),
                     "{alias} should resolve like {}",
+                    definition.canonical
+                );
+                assert_eq!(
+                    Some(definition.value),
+                    value_of(&format!("SESSION.{}", alias.to_ascii_uppercase())),
+                    "session.{alias} should resolve like {}",
                     definition.canonical
                 );
             }

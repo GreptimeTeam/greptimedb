@@ -81,9 +81,8 @@ pub struct KvBackendCatalogManager {
     /// fork on clone).
     pub(super) entity_graph_provider: Arc<OnceLock<EntityGraphProviderRef>>,
     /// Resolves `query.*` options to their effective values for
-    /// `information_schema.session_variables`. Set once, after the query engine
-    /// is built, for the same `catalog -> query` cycle reason as
-    /// `entity_graph_provider`; the table omits those options until then.
+    /// `information_schema.session_variables`; set once the query engine
+    /// exists, until when the table omits those options.
     pub(crate) query_option_value_provider: Arc<OnceLock<QueryOptionValueProviderRef>>,
     /// Manages partition rules.
     pub(super) partition_manager: PartitionRuleManagerRef,

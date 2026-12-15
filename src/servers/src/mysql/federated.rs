@@ -138,11 +138,6 @@ static OTHER_NOT_SUPPORTED_STMT: Lazy<RegexSet> = Lazy::new(|| {
     ]).unwrap()
 });
 
-// `@@name` lookups for variables GreptimeDB reports but does not implement.
-// The definitions live in `session::mysql_variables` so that
-// `information_schema.session_variables` reports the same values; see that
-// module for why they cannot live here.
-
 // Recordbatches for select function.
 // Format:
 // |function_name|

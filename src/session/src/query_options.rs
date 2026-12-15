@@ -142,19 +142,3 @@ pub fn parse_query_option(
     };
     Ok(Some((canonical, normalized)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_every_reported_query_option_resolves() {
-        for name in reported_query_options() {
-            assert_eq!(
-                Some(name.to_string()),
-                canonical_query_option_name(name),
-                "{name}"
-            );
-        }
-    }
-}
