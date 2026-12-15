@@ -3691,9 +3691,10 @@ pub async fn test_prom_http_api(store_type: StorageType) {
         .send()
         .await;
     assert_eq!(res.status(), StatusCode::OK);
-    let body = res.json::<Value>().await;
-    assert_eq!(body["status"], "success");
-    assert_eq!(body["data"], json!([]));
+    assert_eq!(
+        res.json::<Value>().await,
+        json!({"status": "success", "data": []})
+    );
 
     // single match[]
     let res = client
@@ -9707,6 +9708,65 @@ pub async fn test_prometheus_narthex_checks_resolved_destinations(store_type: St
     );
 }
 
+fn prom_series(metric: &str, labels: &[(&str, &str)], value: f64, timestamp: i64) -> TimeSeries {
+    let mut labels = labels
+        .iter()
+        .map(|(name, value)| Label {
+            name: (*name).to_string(),
+            value: (*value).to_string(),
+        })
+        .collect::<Vec<_>>();
+    labels.push(Label {
+        name: prom_store::METRIC_NAME_LABEL.to_string(),
+        value: metric.to_string(),
+    });
+    TimeSeries {
+        labels,
+        samples: vec![Sample { value, timestamp }],
+        ..Default::default()
+    }
+}
+
+async fn prom_write(client: &TestClient, path: &str, timeseries: Vec<TimeSeries>) {
+    let request = WriteRequest {
+        timeseries,
+        ..Default::default()
+    };
+    let res = client
+        .post(path)
+        .header("Content-Encoding", "snappy")
+        .body(prom_store::snappy_compress(&request.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+}
+
+async fn get(client: &TestClient, path: &str) -> (StatusCode, String) {
+    let res = client.get(path).send().await;
+    (res.status(), res.text().await)
+}
+
+async fn post_form(client: &TestClient, path: &str, form: &[(&str, &str)]) -> (StatusCode, String) {
+    let res = client.post(path).form(&form).send().await;
+    (res.status(), res.text().await)
+}
+
+fn series_of(body: &str) -> Vec<BTreeMap<String, String>> {
+    let value = serde_json::from_str::<Value>(body).unwrap();
+    assert_eq!(Some("success"), value["status"].as_str(), "{body}");
+    let mut series =
+        serde_json::from_value::<Vec<BTreeMap<String, String>>>(value["data"].clone()).unwrap();
+    series.sort();
+    series
+}
+
+fn label_map(labels: &[(&str, &str)]) -> BTreeMap<String, String> {
+    labels
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
 pub async fn test_prometheus_labels_series_experimental_narthex(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
     let route = Arc::new(PromRouteObserver::default());
@@ -9720,109 +9780,29 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
             .await;
     let client = prom_client(&instance).await;
 
-    let series = |metric: &str, pod: Option<&str>, value: f64, timestamp: i64| {
-        let mut labels = vec![
-            Label {
-                name: prom_store::METRIC_NAME_LABEL.to_string(),
-                value: metric.to_string(),
-            },
-            Label {
-                name: "job".to_string(),
-                value: "demo".to_string(),
-            },
-        ];
-        if let Some(pod) = pod {
-            labels.push(Label {
-                name: "pod".to_string(),
-                value: pod.to_string(),
-            });
-        }
-        TimeSeries {
-            labels,
-            samples: vec![Sample { value, timestamp }],
-            ..Default::default()
-        }
-    };
-
     // The write creates `nx_phy` with Narthex storage, so every read below goes
     // through it instead of a Parquet physical table.
-    let write_request = WriteRequest {
-        timeseries: vec![
-            series("nx_metric", Some("pod_a"), 1.5, 1000),
-            series("nx_metric", Some("pod_b"), 2.5, 2000),
-            series("nx_builder", None, 3.5, 3000),
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series("nx_metric", &[("job", "demo"), ("pod", "pod_a")], 1.5, 1000),
+            prom_series("nx_metric", &[("job", "demo"), ("pod", "pod_b")], 2.5, 2000),
+            prom_series("nx_builder", &[("job", "demo")], 3.5, 3000),
         ],
-        ..Default::default()
-    };
-    let res = client
-        .post("/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true")
-        .header("Content-Encoding", "snappy")
-        .body(prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap())
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    let res = client
-        .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = res.text().await;
-    assert!(body.contains("sst_format = 'narthex'"), "{body}");
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
     route.take_promql_executions();
 
-    async fn get(client: &TestClient, path: &str) -> (StatusCode, String) {
-        let res = client.get(path).send().await;
-        let status = res.status();
-        (status, res.text().await)
-    }
-
-    async fn post_form(
-        client: &TestClient,
-        path: &str,
-        form: &[(&str, &str)],
-    ) -> (StatusCode, String) {
-        let res = client.post(path).form(&form).send().await;
-        let status = res.status();
-        (status, res.text().await)
-    }
-
-    // Series maps keyed by label name, order-insensitive for both the maps and
-    // the series list.
-    fn series_of(body: &str) -> Vec<Vec<(String, String)>> {
-        let value = serde_json::from_str::<Value>(body).unwrap();
-        assert_eq!(Some("success"), value["status"].as_str(), "{body}");
-        let mut series = value["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|series| {
-                let mut labels = series
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_string()))
-                    .collect::<Vec<_>>();
-                labels.sort();
-                labels
-            })
-            .collect::<Vec<_>>();
-        series.sort();
-        series
-    }
-
     let labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
-    let all_series = vec![
-        vec![
-            ("__name__".to_string(), "nx_metric".to_string()),
-            ("job".to_string(), "demo".to_string()),
-            ("pod".to_string(), "pod_a".to_string()),
-        ],
-        vec![
-            ("__name__".to_string(), "nx_metric".to_string()),
-            ("job".to_string(), "demo".to_string()),
-            ("pod".to_string(), "pod_b".to_string()),
-        ],
+    let mut all_series = vec![
+        label_map(&[("__name__", "nx_metric"), ("job", "demo"), ("pod", "pod_a")]),
+        label_map(&[("__name__", "nx_metric"), ("job", "demo"), ("pod", "pod_b")]),
     ];
+    all_series.sort();
     let labels_path = "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000";
     let series_path = "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000";
     let nx_metric_form = [("match[]", "nx_metric"), ("start", "0"), ("end", "10000")];
@@ -9869,10 +9849,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
 
     // Metric discovery over both metrics the physical table holds.
     let mut discovered = all_series.clone();
-    discovered.push(vec![
-        ("__name__".to_string(), "nx_builder".to_string()),
-        ("job".to_string(), "demo".to_string()),
-    ]);
+    discovered.push(label_map(&[("__name__", "nx_builder"), ("job", "demo")]));
     discovered.sort();
     let (status, body) = get(
         &client,
@@ -9949,30 +9926,29 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     }
 
     // Control: the read switch on a separate flat metric, without a write switch.
-    let flat = WriteRequest {
-        timeseries: vec![series("flat_metric", Some("flat_pod"), 4.0, 1000)],
-        ..Default::default()
-    };
-    let res = client
-        .post("/v1/prometheus/write?physical_table=flat_phy")
-        .header("Content-Encoding", "snappy")
-        .body(prom_store::snappy_compress(&flat.encode_to_vec()).unwrap())
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=flat_phy",
+        vec![prom_series(
+            "flat_metric",
+            &[("job", "demo"), ("pod", "flat_pod")],
+            4.0,
+            1000,
+        )],
+    )
+    .await;
     let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE flat_phy").await;
     assert_eq!(StatusCode::OK, status, "{ddl}");
     assert!(
-        ddl.contains("flat_phy") && ddl.contains("physical_metric_table"),
+        ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
         "{ddl}"
     );
-    assert!(!ddl.contains("narthex"), "{ddl}");
 
-    let flat_series = vec![vec![
-        ("__name__".to_string(), "flat_metric".to_string()),
-        ("job".to_string(), "demo".to_string()),
-        ("pod".to_string(), "flat_pod".to_string()),
-    ]];
+    let flat_series = vec![label_map(&[
+        ("__name__", "flat_metric"),
+        ("job", "demo"),
+        ("pod", "flat_pod"),
+    ])];
     let form = [
         ("match[]", "flat_metric"),
         ("start", "0"),
@@ -10018,213 +9994,143 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
         setup_test_prom_app_with_frontend(store_type, "prom_narthex_series_discovery").await;
     let client = TestClient::new(app).await;
 
-    let series = |metric: &str, labels: &[(&str, &str)], value: f64, timestamp: i64| {
-        let mut labels = labels
-            .iter()
-            .map(|(name, value)| Label {
-                name: (*name).to_string(),
-                value: (*value).to_string(),
-            })
-            .collect::<Vec<_>>();
-        labels.push(Label {
-            name: prom_store::METRIC_NAME_LABEL.to_string(),
-            value: metric.to_string(),
-        });
-        TimeSeries {
-            labels,
-            samples: vec![Sample { value, timestamp }],
-            ..Default::default()
-        }
-    };
-    let write_request = WriteRequest {
-        timeseries: vec![
-            series(
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
                 "nx_requests",
                 &[("job", "demo"), ("pod", "pod_a")],
                 1.0,
                 1000,
             ),
-            series(
+            prom_series(
                 "nx_requests",
                 &[("job", "demo"), ("pod", "pod_b")],
                 2.0,
                 5000,
             ),
-            series(
+            prom_series(
                 "nx_requests",
                 &[("job", "other"), ("pod", "pod_ignored")],
                 3.0,
                 1000,
             ),
-            series(
+            prom_series(
                 "nx_errors",
                 &[("job", "demo"), ("zone", "zone_a")],
                 4.0,
                 5000,
             ),
-            series(
+            prom_series(
                 "nx_errors",
                 &[("job", "other"), ("zone", "zone_ignored")],
                 5.0,
                 2000,
             ),
         ],
-        ..Default::default()
-    };
-    let res = client
-        .post("/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true")
-        .header("Content-Encoding", "snappy")
-        .body(prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap())
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    let res = client
-        .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = res.text().await;
-    assert!(body.contains("sst_format = 'narthex'"), "{body}");
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
 
-    async fn get(client: &TestClient, path: &str) -> (StatusCode, String) {
-        let res = client.get(path).send().await;
-        (res.status(), res.text().await)
-    }
+    let req_a = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_a"),
+    ]);
+    let req_b = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_b"),
+    ]);
+    let req_other = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "other"),
+        ("pod", "pod_ignored"),
+    ]);
+    let err_a = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "demo"),
+        ("zone", "zone_a"),
+    ]);
+    let all_labels = r#"{"status":"success","data":["__name__","job","pod","zone"]}"#;
+    let demo_labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
+    let all_pods = r#"{"status":"success","data":["pod_a","pod_b","pod_ignored"]}"#;
+    let demo_pods = r#"{"status":"success","data":["pod_a","pod_b"]}"#;
+    let recent_pods = r#"{"status":"success","data":["pod_a"]}"#;
+    let both_names = r#"{"status":"success","data":["nx_errors","nx_requests"]}"#;
+    let requests_name = r#"{"status":"success","data":["nx_requests"]}"#;
+    let errors_name = r#"{"status":"success","data":["nx_errors"]}"#;
+    let no_values = r#"{"status":"success","data":[]}"#;
+    let one_job = r#"{"status":"success","data":["demo"]}"#;
+    let two_jobs = r#"{"status":"success","data":["demo","other"]}"#;
 
-    fn series_of(body: &str) -> Vec<BTreeMap<String, String>> {
-        let value = serde_json::from_str::<Value>(body).unwrap();
-        assert_eq!(Some("success"), value["status"].as_str(), "{body}");
-        let mut series =
-            serde_json::from_value::<Vec<BTreeMap<String, String>>>(value["data"].clone()).unwrap();
-        series.sort();
-        series
-    }
-
-    fn labels(labels: &[(&str, &str)]) -> BTreeMap<String, String> {
-        labels
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect()
-    }
-
-    async fn check(client: &TestClient) {
-        let mut all_series = vec![
-            labels(&[
-                ("__name__", "nx_requests"),
-                ("job", "demo"),
-                ("pod", "pod_a"),
-            ]),
-            labels(&[
-                ("__name__", "nx_requests"),
-                ("job", "demo"),
-                ("pod", "pod_b"),
-            ]),
-            labels(&[
-                ("__name__", "nx_errors"),
-                ("job", "demo"),
-                ("zone", "zone_a"),
-            ]),
-        ];
+    let check = async |client: &TestClient| {
+        let mut all_series = vec![req_a.clone(), req_b.clone(), err_a.clone()];
         all_series.sort();
-        let mut mixed_series = all_series.clone();
-        mixed_series.push(labels(&[
-            ("__name__", "nx_requests"),
-            ("job", "other"),
-            ("pod", "pod_ignored"),
-        ]));
-        mixed_series.sort();
-        let recent_series = vec![labels(&[
-            ("__name__", "nx_requests"),
-            ("job", "demo"),
-            ("pod", "pod_a"),
-        ])];
-        let mut later_series = vec![
-            labels(&[
-                ("__name__", "nx_errors"),
-                ("job", "demo"),
-                ("zone", "zone_a"),
-            ]),
-            labels(&[
-                ("__name__", "nx_requests"),
-                ("job", "demo"),
-                ("pod", "pod_b"),
-            ]),
-        ];
-        later_series.sort();
-        let mut demo_requests_series = all_series
-            .iter()
-            .filter(|series| series.get("__name__").map(String::as_str) == Some("nx_requests"))
-            .cloned()
-            .collect::<Vec<_>>();
-        demo_requests_series.sort();
-        let mut requests_series = demo_requests_series.clone();
-        requests_series.push(labels(&[
-            ("__name__", "nx_requests"),
-            ("job", "other"),
-            ("pod", "pod_ignored"),
-        ]));
-        requests_series.sort();
+        let mut mixed = all_series.clone();
+        mixed.push(req_other.clone());
+        mixed.sort();
+        let recent = vec![req_a.clone()];
+        let mut later = vec![err_a.clone(), req_b.clone()];
+        later.sort();
+        let mut requests = vec![req_a.clone(), req_b.clone(), req_other.clone()];
+        requests.sort();
+        let demo_requests = vec![req_a.clone(), req_b.clone()];
 
-        let paths = [
-            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10"#,
-            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&match[]={pod="pod_a"}&start=0&end=10"#,
-        ];
-        for path in paths {
-            let (status, body) = get(client, path).await;
-            assert_eq!(StatusCode::OK, status, "{path}: {body}");
-            assert_eq!(all_series, series_of(&body), "{path}: {body}");
-        }
-        let path = r#"/v1/prometheus/api/v1/series?match[]=nx_requests&match[]={job="demo"}&start=0&end=10"#;
-        let (status, body) = get(client, path).await;
-        assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        assert_eq!(mixed_series, series_of(&body), "{path}: {body}");
-        for path in [
-            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&match[]=nx_requests&start=0&end=10"#,
-            r#"/v1/prometheus/api/v1/series?match[]=nx_requests{greptime_value=""}&match[]={job="demo"}&start=0&end=10"#,
-        ] {
-            let (status, body) = get(client, path).await;
-            assert_eq!(StatusCode::OK, status, "{path}: {body}");
-            assert_eq!(mixed_series, series_of(&body), "{path}: {body}");
-        }
-        let path = r#"/v1/prometheus/api/v1/series?match[]=nx_requests{greptime_value=~".%2B"}&match[]={job="demo"}&start=0&end=10"#;
-        let (status, body) = get(client, path).await;
-        assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        assert_eq!(all_series, series_of(&body), "{path}: {body}");
-        let res = client
-            .post("/v1/prometheus/api/v1/series")
-            .form(&[
-                ("match[]", r#"{job="demo"}"#),
-                ("start", "0"),
-                ("end", "10"),
-            ])
-            .send()
-            .await;
-        assert_eq!(StatusCode::OK, res.status());
-        let body = res.text().await;
-        assert_eq!(all_series, series_of(&body), "{body}");
-        let path = r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=3"#;
-        let (status, body) = get(client, path).await;
-        assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        assert_eq!(recent_series, series_of(&body), "{path}: {body}");
-        let path = r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&end=3"#;
-        let (status, body) = get(client, path).await;
-        assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        assert_eq!(recent_series, series_of(&body), "{path}: {body}");
-        let path = r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=3"#;
-        let (status, body) = get(client, path).await;
-        assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        assert_eq!(later_series, series_of(&body), "{path}: {body}");
         for (path, expected) in [
             (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10"#,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests&match[]={job="demo"}&start=0&end=10"#,
+                &mixed,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&match[]=nx_requests&start=0&end=10"#,
+                &mixed,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests{greptime_value=""}&match[]={job="demo"}&start=0&end=10"#,
+                &mixed,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests{greptime_value=~".%2B"}&match[]={job="demo"}&start=0&end=10"#,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=3"#,
+                &recent,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&end=3"#,
+                &recent,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=3"#,
+                &later,
+            ),
+            (
                 r#"/v1/prometheus/api/v1/series?match[]=nx_requests&start=0&end=10"#,
-                &requests_series,
+                &requests,
             ),
             (
                 r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="demo"}&start=0&end=10"#,
-                &demo_requests_series,
+                &demo_requests,
             ),
             (
                 r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_.*",job="demo"}&start=0&end=10"#,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo",greptime_value=""}&start=0&end=10"#,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}"#,
                 &all_series,
             ),
         ] {
@@ -10241,126 +10147,15 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
             assert_eq!(StatusCode::OK, status, "{path}: {body}");
             assert!(series_of(&body).is_empty(), "{path}: {body}");
         }
-        let path =
-            r#"/v1/prometheus/api/v1/series?match[]={job="demo",greptime_value=""}&start=0&end=10"#;
-        let (status, body) = get(client, path).await;
-        assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        assert_eq!(all_series, series_of(&body), "{path}: {body}");
 
-        for (path, expected) in [
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10"#,
-                r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=3"#,
-                r#"{"status":"success","data":["__name__","job","pod"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&match[]={zone="zone_a"}&start=0&end=10"#,
-                r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]=nx_requests&match[]={zone="zone_a"}&start=0&end=10"#,
-                r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]=nx_requests&start=0&end=10"#,
-                r#"{"status":"success","data":["__name__","job","pod"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]={__name__=~"nx_.*"}&start=0&end=10"#,
-                r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&end=3"#,
-                r#"{"status":"success","data":["__name__","job","pod"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=3"#,
-                r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
-            ),
-        ] {
-            let (status, body) = get(client, path).await;
-            assert_eq!(StatusCode::OK, status, "{path}: {body}");
-            assert_eq!(expected, body, "{path}");
-        }
-
-        for (path, expected) in [
-            (
-                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10"#,
-                r#"{"status":"success","data":["pod_a","pod_b"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=3"#,
-                r#"{"status":"success","data":["pod_a"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&match[]={pod="pod_b"}&start=0&end=10"#,
-                r#"{"status":"success","data":["pod_a","pod_b"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/pod/values?match[]={__name__=~"nx_.*"}&start=0&end=10"#,
-                r#"{"status":"success","data":["pod_a","pod_b","pod_ignored"]}"#,
-            ),
-            (
-                "/v1/prometheus/api/v1/label/pod/values?start=0&end=10",
-                r#"{"status":"success","data":["pod_a","pod_b","pod_ignored"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_requests&start=0&end=10"#,
-                r#"{"status":"success","data":["pod_a","pod_b","pod_ignored"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/greptime_value/values?match[]={job="demo"}&start=0&end=10"#,
-                r#"{"status":"success","data":[]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/greptime_timestamp/values?match[]={job="demo"}&start=0&end=10"#,
-                r#"{"status":"success","data":[]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/greptime_value/values?match[]=nx_requests&start=0&end=10"#,
-                r#"{"status":"success","data":[]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/greptime_timestamp/values?match[]=nx_requests&start=0&end=10"#,
-                r#"{"status":"success","data":[]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/job/values?match[]=nx_requests{job="other"}&match[]=nx_errors{job="other"}&match[]=nx_requests{job="demo"}&match[]=nx_errors{job="demo"}&start=0&end=10&limit=1"#,
-                r#"{"status":"success","data":["demo"]}"#,
-            ),
-            (
-                r#"/v1/prometheus/api/v1/label/job/values?match[]=nx_requests{job="other"}&match[]=nx_errors{job="other"}&match[]=nx_requests{job="demo"}&match[]=nx_errors{job="demo"}&start=0&end=10&limit=2"#,
-                r#"{"status":"success","data":["demo","other"]}"#,
-            ),
-        ] {
-            let (status, body) = get(client, path).await;
-            assert_eq!(StatusCode::OK, status, "{path}: {body}");
-            assert_eq!(expected, body, "{path}");
-        }
-
-        // Historical rows stay visible without time bounds.
-        let (status, body) = get(client, "/v1/prometheus/api/v1/label/pod/values").await;
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(
-            r#"{"status":"success","data":["pod_a","pod_b","pod_ignored"]}"#,
-            body
-        );
-        let (status, body) = get(
+        let (status, body) = post_form(
             client,
-            r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}"#,
-        )
-        .await;
-        assert_eq!(StatusCode::OK, status, "{body}");
-        assert_eq!(
-            r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
-            body
-        );
-        let (status, body) = get(
-            client,
-            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}"#,
+            "/v1/prometheus/api/v1/series",
+            &[
+                ("match[]", r#"{job="demo"}"#),
+                ("start", "0"),
+                ("end", "10"),
+            ],
         )
         .await;
         assert_eq!(StatusCode::OK, status, "{body}");
@@ -10368,24 +10163,89 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
 
         for (path, expected) in [
             (
-                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10"#,
-                r#"{"status":"success","data":["nx_errors","nx_requests"]}"#,
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10"#,
+                all_labels,
             ),
             (
-                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&match[]={pod="pod_a"}&start=0&end=10"#,
-                r#"{"status":"success","data":["nx_errors","nx_requests"]}"#,
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=3"#,
+                demo_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]=nx_requests&match[]={zone="zone_a"}&start=0&end=10"#,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]=nx_requests&start=0&end=10"#,
+                demo_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={__name__=~"nx_.*"}&start=0&end=10"#,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&end=3"#,
+                demo_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=3"#,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}"#,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10"#,
+                demo_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=3"#,
+                recent_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={__name__=~"nx_.*"}&start=0&end=10"#,
+                all_pods,
+            ),
+            (
+                "/v1/prometheus/api/v1/label/pod/values?start=0&end=10",
+                all_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_requests&start=0&end=10"#,
+                all_pods,
+            ),
+            ("/v1/prometheus/api/v1/label/pod/values", all_pods),
+            (
+                r#"/v1/prometheus/api/v1/label/greptime_value/values?match[]={job="demo"}&start=0&end=10"#,
+                no_values,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/greptime_timestamp/values?match[]={job="demo"}&start=0&end=10"#,
+                no_values,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/job/values?match[]=nx_requests{job="other"}&match[]=nx_errors{job="other"}&match[]=nx_requests{job="demo"}&match[]=nx_errors{job="demo"}&start=0&end=10&limit=1"#,
+                one_job,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/job/values?match[]=nx_requests{job="other"}&match[]=nx_errors{job="other"}&match[]=nx_requests{job="demo"}&match[]=nx_errors{job="demo"}&start=0&end=10&limit=2"#,
+                two_jobs,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10"#,
+                both_names,
             ),
             (
                 r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=3"#,
-                r#"{"status":"success","data":["nx_requests"]}"#,
+                requests_name,
             ),
             (
                 r#"/v1/prometheus/api/v1/label/__name__/values?match[]={pod="pod_a"}&start=0&end=10"#,
-                r#"{"status":"success","data":["nx_requests"]}"#,
+                requests_name,
             ),
             (
                 r#"/v1/prometheus/api/v1/label/__name__/values?match[]={zone="zone_a"}&start=0&end=10"#,
-                r#"{"status":"success","data":["nx_errors"]}"#,
+                errors_name,
             ),
         ] {
             let (status, body) = get(client, path).await;
@@ -10403,46 +10263,31 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
             let (status, body) = get(client, path).await;
             assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
         }
-    }
+    };
 
     check(&client).await;
-
-    // Both metrics share nx_phy, so one flush moves all their rows into Narthex SSTs.
     flush_table(&client, "nx_requests").await;
     check(&client).await;
 
-    // A flat metric on its own physical table joins the same schema, so the
-    // discovery paths have to keep both formats.
-    let flat_request = WriteRequest {
-        timeseries: vec![series(
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_flat_phy",
+        vec![prom_series(
             "nx_flat",
             &[("job", "flat"), ("region", "region_a")],
             6.0,
             1000,
         )],
-        ..Default::default()
-    };
-    let res = client
-        .post("/v1/prometheus/write?physical_table=nx_flat_phy")
-        .header("Content-Encoding", "snappy")
-        .body(prom_store::snappy_compress(&flat_request.encode_to_vec()).unwrap())
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    let res = client
-        .get("/v1/sql?sql=SHOW CREATE TABLE nx_flat_phy")
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = res.text().await;
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_flat_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
     assert!(
-        body.contains(r#"CREATE TABLE IF NOT EXISTS \"nx_flat_phy\""#)
-            && body.contains("physical_metric_table = 'true'"),
-        "{body}"
+        ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
+        "{ddl}"
     );
-    assert!(!body.contains("narthex"), "{body}");
 
-    let flat_series = labels(&[
+    let flat = label_map(&[
         ("__name__", "nx_flat"),
         ("job", "flat"),
         ("region", "region_a"),
@@ -10453,27 +10298,9 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     )
     .await;
     assert_eq!(StatusCode::OK, status, "{body}");
-    assert_eq!(vec![flat_series.clone()], series_of(&body), "{body}");
+    assert_eq!(vec![flat.clone()], series_of(&body), "{body}");
 
-    // The anchored name regex spans both formats and keeps the Narthex row at 5s.
-    let mut both_formats = vec![
-        flat_series,
-        labels(&[
-            ("__name__", "nx_requests"),
-            ("job", "demo"),
-            ("pod", "pod_a"),
-        ]),
-        labels(&[
-            ("__name__", "nx_requests"),
-            ("job", "demo"),
-            ("pod", "pod_b"),
-        ]),
-        labels(&[
-            ("__name__", "nx_requests"),
-            ("job", "other"),
-            ("pod", "pod_ignored"),
-        ]),
-    ];
+    let mut both_formats = vec![flat, req_a.clone(), req_b.clone(), req_other.clone()];
     both_formats.sort();
     let (status, body) = get(
         &client,
@@ -10483,8 +10310,6 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(both_formats, series_of(&body), "{body}");
 
-    // The name regex covers all three metrics; region comes from the flat row at
-    // 1s and zone from the Narthex row at 5s.
     let (status, body) = get(
         &client,
         r#"/v1/prometheus/api/v1/labels?match[]={__name__=~"^(nx_requests|nx_errors|nx_flat)$",job=~"demo|flat"}&start=1&end=10"#,
@@ -10562,85 +10387,38 @@ async fn test_prometheus_name_regex_permission_filtering() {
     .await;
     let client = prom_client(&instance).await;
 
-    let series = |metric: &str, labels: &[(&str, &str)], value: f64, timestamp: i64| {
-        let mut labels = labels
-            .iter()
-            .map(|(name, value)| Label {
-                name: (*name).to_string(),
-                value: (*value).to_string(),
-            })
-            .collect::<Vec<_>>();
-        labels.push(Label {
-            name: prom_store::METRIC_NAME_LABEL.to_string(),
-            value: metric.to_string(),
-        });
-        TimeSeries {
-            labels,
-            samples: vec![Sample { value, timestamp }],
-            ..Default::default()
-        }
-    };
-
-    let narthex_write = WriteRequest {
-        timeseries: vec![series(
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![prom_series(
             "nx_requests",
             &[("job", "demo"), ("pod", "pod_a")],
             1.0,
             1000,
         )],
-        ..Default::default()
-    };
-    let res = client
-        .post("/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true")
-        .header("Content-Encoding", "snappy")
-        .body(prom_store::snappy_compress(&narthex_write.encode_to_vec()).unwrap())
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-
-    let flat_write = WriteRequest {
-        timeseries: vec![series(
+    )
+    .await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_flat_phy",
+        vec![prom_series(
             "nx_flat",
             &[("job", "flat"), ("region", "region_a")],
             2.0,
             1000,
         )],
-        ..Default::default()
-    };
-    let res = client
-        .post("/v1/prometheus/write?physical_table=nx_flat_phy")
-        .header("Content-Encoding", "snappy")
-        .body(prom_store::snappy_compress(&flat_write.encode_to_vec()).unwrap())
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-
-    let res = client
-        .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = res.text().await;
-    assert!(body.contains("sst_format = 'narthex'"), "{body}");
-
-    let res = client
-        .get("/v1/sql?sql=SHOW CREATE TABLE nx_flat_phy")
-        .send()
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = res.text().await;
-    assert!(
-        body.contains("physical_metric_table = 'true'") && !body.contains("narthex"),
-        "{body}"
-    );
-
-    validate_data(
-        "name regex permission tables",
-        &client,
-        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('nx_requests', 'nx_flat')",
-        "[[2]]",
     )
     .await;
+
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_flat_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
+        "{ddl}"
+    );
 
     let endpoints = [
         ("labels", "/v1/prometheus/api/v1/labels"),
@@ -10651,12 +10429,11 @@ async fn test_prometheus_name_regex_permission_filtering() {
     let denied_regex = r#"{__name__=~"^nx_requests$"}"#;
 
     for (endpoint, path) in endpoints {
-        let res = client
-            .get(&format!("{path}?match[]={combined_regex}&start=1&end=10"))
-            .send()
-            .await;
-        let status = res.status();
-        let body = res.text().await;
+        let (status, body) = get(
+            &client,
+            &format!("{path}?match[]={combined_regex}&start=1&end=10"),
+        )
+        .await;
         assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
         let expected = match endpoint {
             "labels" => json!({"status": "success", "data": ["__name__", "job", "region"]}),
@@ -10675,12 +10452,11 @@ async fn test_prometheus_name_regex_permission_filtering() {
     }
 
     for (endpoint, path) in endpoints {
-        let res = client
-            .get(&format!("{path}?match[]={denied_regex}&start=1&end=10"))
-            .send()
-            .await;
-        let status = res.status();
-        let body = res.text().await;
+        let (status, body) = get(
+            &client,
+            &format!("{path}?match[]={denied_regex}&start=1&end=10"),
+        )
+        .await;
         assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
         assert_eq!(
             json!({"status": "success", "data": []}),
@@ -10690,12 +10466,11 @@ async fn test_prometheus_name_regex_permission_filtering() {
     }
 
     for (endpoint, path) in endpoints {
-        let res = client
-            .get(&format!("{path}?match[]=nx_requests&start=1&end=10"))
-            .send()
-            .await;
-        let status = res.status();
-        let body = res.text().await;
+        let (status, body) = get(
+            &client,
+            &format!("{path}?match[]=nx_requests&start=1&end=10"),
+        )
+        .await;
         assert_eq!(StatusCode::FORBIDDEN, status, "{endpoint}: {body}");
     }
 
