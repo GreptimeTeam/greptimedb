@@ -16,7 +16,7 @@ mod copy;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use api::v1::helper::row;
@@ -45,16 +45,14 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
 use store_api::storage::{RegionId, ScanRequest};
-use tokio::sync::{
-    OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use crate::error::{
     CacheGetSnafu, CollectRecordBatchStreamSnafu, DecodeColumnValueSnafu,
     DeserializeColumnMetadataSnafu, LogicalRegionNotFoundSnafu, MitoReadOperationSnafu,
     MitoWriteOperationSnafu, ParseRegionIdSnafu, Result,
 };
-use crate::utils;
+use crate::utils::{self, RegionLockLease, RegionLockRegistry};
 
 const REGION_PREFIX: &str = "__region_";
 const COLUMN_PREFIX: &str = "__column_";
@@ -80,11 +78,11 @@ pub struct MetadataRegion {
     cache: Cache<RegionId, RegionMetadataCacheEntry>,
     /// Serializes cache fills with metadata writes and invalidation per metadata region.
     ///
-    /// Holds weak references only; strong references live in [`CacheAccessLockLease`]s
+    /// Holds weak references only; strong references live in [`RegionLockLease`]s
     /// returned by [`Self::cache_access_lock`]. The last lease dropped for a region
     /// removes its entry, so the map self-cleans on success, error, or cancellation
     /// without coupling cleanup to region drop.
-    cache_access_locks: CacheAccessLockRegistry,
+    cache_access_locks: RegionLockRegistry<RwLock<()>>,
     /// Logical lock for operations that need to be serialized. Like update & read region columns.
     ///
     /// Region entry will be registered on creating and opening logical region, and deregistered on
@@ -96,66 +94,6 @@ pub struct MetadataRegion {
 struct RegionMetadataCacheEntry {
     key_values: Arc<BTreeMap<String, String>>,
     size: usize,
-}
-
-/// Weak index of per-region cache access locks.
-///
-/// The mutex is never held across `.await`.
-type CacheAccessLockRegistry = Arc<Mutex<HashMap<RegionId, Weak<RwLock<()>>>>>;
-
-/// Lease that keeps a per-region cache access lock alive.
-///
-/// Dropping the last lease for a region removes the matching registry entry.
-struct CacheAccessLockLease {
-    registry: CacheAccessLockRegistry,
-    region_id: RegionId,
-    /// Always `Some` while the lease is alive.
-    ///
-    /// `Option` lets `Drop` release the strong `Arc` before pruning the weak entry.
-    lock: Option<Arc<RwLock<()>>>,
-}
-
-impl CacheAccessLockLease {
-    async fn read(&self) -> RwLockReadGuard<'_, ()> {
-        self.lock().read().await
-    }
-
-    async fn write(&self) -> RwLockWriteGuard<'_, ()> {
-        self.lock().write().await
-    }
-
-    fn lock(&self) -> &RwLock<()> {
-        self.lock
-            .as_deref()
-            // Safety: `lock` is initialized when the lease is created and is taken only
-            // by `Drop`. `read` and `write` borrow `self`, so `Drop` cannot run while
-            // this reference is in use.
-            .expect("cache access lock lease must hold a lock")
-    }
-}
-
-impl Drop for CacheAccessLockLease {
-    fn drop(&mut self) {
-        let Some(lock) = self.lock.take() else {
-            return;
-        };
-        let weak = Arc::downgrade(&lock);
-        // Release this lease before pruning; concurrent drops must not observe
-        // each other's strong refs.
-        drop(lock);
-
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(current) = registry.get(&self.region_id) else {
-            return;
-        };
-        // `ptr_eq` protects a newer lock for the same region; `upgrade` ensures it is dead.
-        if current.ptr_eq(&weak) && current.upgrade().is_none() {
-            registry.remove(&self.region_id);
-        }
-    }
 }
 
 /// The max size of the region metadata cache.
@@ -176,7 +114,7 @@ impl MetadataRegion {
         Self {
             mito,
             cache,
-            cache_access_locks: CacheAccessLockRegistry::default(),
+            cache_access_locks: RegionLockRegistry::default(),
             logical_region_lock: RwLock::new(HashMap::new()),
         }
     }
@@ -514,32 +452,15 @@ impl MetadataRegion {
         f: impl Future<Output = ()>,
     ) {
         let lease = self.cache_access_lock(metadata_region_id);
-        let _guard = lease.read().await;
+        let _guard = lease.lock().read().await;
         f.await;
     }
 
     /// Acquires the cache access lock lease for `metadata_region_id`.
     ///
     /// The lease must be kept alive for as long as any guard taken from it.
-    fn cache_access_lock(&self, metadata_region_id: RegionId) -> CacheAccessLockLease {
-        let mut registry = self
-            .cache_access_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let lock = match registry.get(&metadata_region_id).and_then(Weak::upgrade) {
-            Some(lock) => lock,
-            None => {
-                let lock = Arc::new(RwLock::new(()));
-                registry.insert(metadata_region_id, Arc::downgrade(&lock));
-                lock
-            }
-        };
-
-        CacheAccessLockLease {
-            registry: Arc::clone(&self.cache_access_locks),
-            region_id: metadata_region_id,
-            lock: Some(lock),
-        }
+    fn cache_access_lock(&self, metadata_region_id: RegionId) -> RegionLockLease<RwLock<()>> {
+        self.cache_access_locks.lease(metadata_region_id)
     }
 
     async fn get_all_with_prefix(
@@ -548,7 +469,7 @@ impl MetadataRegion {
         prefix: &str,
     ) -> Result<HashMap<String, String>> {
         let cache_access_lock = self.cache_access_lock(metadata_region_id);
-        let _cache_guard = cache_access_lock.read().await;
+        let _cache_guard = cache_access_lock.lock().read().await;
         let region_metadata = self
             .cache
             .try_get_with(metadata_region_id, self.load_all(metadata_region_id))
@@ -630,7 +551,7 @@ impl MetadataRegion {
     pub(crate) async fn invalidate_cache(&self, physical_region_id: RegionId) {
         let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
         let cache_access_lock = self.cache_access_lock(metadata_region_id);
-        let _cache_guard = cache_access_lock.write().await;
+        let _cache_guard = cache_access_lock.lock().write().await;
         self.cache.invalidate(&metadata_region_id).await;
     }
 
@@ -641,7 +562,7 @@ impl MetadataRegion {
         request: RegionRequest,
     ) -> Result<()> {
         let cache_access_lock = self.cache_access_lock(metadata_region_id);
-        let _cache_guard = cache_access_lock.write().await;
+        let _cache_guard = cache_access_lock.lock().write().await;
         let result = self
             .mito
             .handle_request(metadata_region_id, request)
@@ -1069,7 +990,7 @@ mod test {
             let metadata_region = Arc::clone(&metadata_region);
             tokio::spawn(async move {
                 let cache_access_lock = metadata_region.cache_access_lock(metadata_region_id);
-                let _cache_guard = cache_access_lock.read().await;
+                let _cache_guard = cache_access_lock.lock().read().await;
                 metadata_region
                     .cache
                     .try_get_with(metadata_region_id, async {
@@ -1121,13 +1042,7 @@ mod test {
             .await
             .unwrap();
         assert_eq!(logical_columns.len(), 2);
-        assert!(
-            metadata_region
-                .cache_access_locks
-                .lock()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(metadata_region.cache_access_locks.is_empty());
     }
 
     #[tokio::test]
@@ -1137,7 +1052,7 @@ mod test {
         let metadata_region = env.metadata_region();
         let physical_region_id = env.default_physical_region_id();
         let metadata_region_id = to_metadata_region_id(physical_region_id);
-        let registry_len = || metadata_region.cache_access_locks.lock().unwrap().len();
+        let registry_len = || metadata_region.cache_access_locks.len();
 
         // Metadata reads and writes leave no lock entries behind.
         let logical_region_id = RegionId::new(1024, 1);
@@ -1153,10 +1068,7 @@ mod test {
         // Concurrent leases share one lock; the entry lives until the last lease drops.
         let first = metadata_region.cache_access_lock(metadata_region_id);
         let second = metadata_region.cache_access_lock(metadata_region_id);
-        assert!(Arc::ptr_eq(
-            first.lock.as_ref().unwrap(),
-            second.lock.as_ref().unwrap()
-        ));
+        assert!(std::ptr::eq(first.lock(), second.lock()));
         drop(first);
         assert_eq!(registry_len(), 1);
         drop(second);

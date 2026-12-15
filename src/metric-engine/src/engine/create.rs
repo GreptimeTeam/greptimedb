@@ -203,16 +203,13 @@ impl MetricEngineInner {
                     .unwrap()
                     .exist_physical_region(data_region_id)
                 {
-                    self.close_mito_subregions(
-                        region_id,
-                        self.mito
-                            .is_region_exists(data_region_id)
-                            .then_some(data_region_id),
-                        self.mito
-                            .is_region_exists(metadata_region_id)
-                            .then_some(metadata_region_id),
-                    )
-                    .await;
+                    if self.mito.is_region_exists(data_region_id) {
+                        self.close_mito_subregion(region_id, data_region_id).await;
+                    }
+                    if self.mito.is_region_exists(metadata_region_id) {
+                        self.close_mito_subregion(region_id, metadata_region_id)
+                            .await;
+                    }
                 }
                 return Err(err);
             }
@@ -1329,17 +1326,26 @@ mod test {
     #[derive(Default)]
     struct FaultGate {
         armed: AtomicBool,
+        fail: AtomicBool,
         entered: Notify,
         release: Notify,
     }
 
     impl FaultGate {
-        fn arm(&self) {
+        fn arm_fail(&self) {
+            self.fail.store(true, Ordering::SeqCst);
             self.armed.store(true, Ordering::SeqCst);
         }
 
-        fn take(&self) -> bool {
-            self.armed.swap(false, Ordering::SeqCst)
+        fn arm_pause(&self) {
+            self.fail.store(false, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn take(&self) -> Option<bool> {
+            self.armed
+                .swap(false, Ordering::SeqCst)
+                .then(|| self.fail.load(Ordering::SeqCst))
         }
 
         async fn wait_entered(&self) {
@@ -1353,27 +1359,45 @@ mod test {
         }
     }
 
-    struct GatedFailWriter(Arc<FaultGate>);
+    struct GatedWriter {
+        inner: Writer,
+        gate: Option<Arc<FaultGate>>,
+        fail: bool,
+    }
 
-    impl oio::Write for GatedFailWriter {
-        async fn write(&mut self, _bs: Buffer) -> MockResult<()> {
-            self.0.entered.notify_one();
-            self.0.release.notified().await;
-            Err(MockError::new(
-                ErrorKind::Unexpected,
-                "injected data-region create failure",
-            ))
+    impl oio::Write for GatedWriter {
+        async fn write(&mut self, bs: Buffer) -> MockResult<()> {
+            if let Some(gate) = self.gate.take() {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            if self.fail {
+                Err(MockError::new(
+                    ErrorKind::Unexpected,
+                    "injected data-region create failure",
+                ))
+            } else {
+                self.inner.write(bs).await
+            }
         }
 
         async fn close(&mut self) -> MockResult<Metadata> {
-            Err(MockError::new(
-                ErrorKind::Unexpected,
-                "injected data-region create failure",
-            ))
+            if self.fail {
+                Err(MockError::new(
+                    ErrorKind::Unexpected,
+                    "injected data-region create failure",
+                ))
+            } else {
+                self.inner.close().await
+            }
         }
 
         async fn abort(&mut self) -> MockResult<()> {
-            Ok(())
+            if self.fail {
+                Ok(())
+            } else {
+                self.inner.abort().await
+            }
         }
     }
 
@@ -1424,14 +1448,20 @@ mod test {
     ) -> object_store::layers::mock::MockLayer {
         MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _args, inner: Writer| {
-                if path.contains("/data/") && write_gate.take() {
-                    Box::new(GatedFailWriter(write_gate.clone()))
+                if path.contains("/data/")
+                    && let Some(fail) = write_gate.take()
+                {
+                    Box::new(GatedWriter {
+                        inner,
+                        gate: Some(write_gate.clone()),
+                        fail,
+                    })
                 } else {
                     inner
                 }
             }))
             .lister_factory(Arc::new(move |path, _args, inner: Lister| {
-                if path.contains("/data/") && list_gate.take() {
+                if path.contains("/data/") && list_gate.take().is_some() {
                     Box::new(GatedLister {
                         inner,
                         gate: Some(list_gate.clone()),
@@ -1485,7 +1515,7 @@ mod test {
 
         // Failing data-region create after metadata-region create succeeds must close the
         // metadata region handle and serialize a racing offline cleanup until rollback finishes.
-        write_gate.arm();
+        write_gate.arm_fail();
         let create = tokio::spawn({
             let engine = engine.clone();
             let req = physical_create_request(&table_dir, &[]);
@@ -1534,7 +1564,7 @@ mod test {
 
         // Partial create leaves metadata persisted on disk; a subsequent failed batch open
         // (metadata opens, data missing) must also close metadata so close + cleanup succeeds.
-        write_gate.arm();
+        write_gate.arm_fail();
         write_gate.release();
         let err = engine
             .handle_request(
@@ -1612,7 +1642,7 @@ mod test {
         let table_dir = TestEnv::default_table_dir();
 
         // Failing create paused after opening metadata region racing a concurrent create.
-        write_gate.arm();
+        write_gate.arm_fail();
         let create_a = tokio::spawn({
             let engine = engine.clone();
             let req = physical_create_request(&table_dir, &[]);
@@ -1659,7 +1689,7 @@ mod test {
             .unwrap();
         assert_physical_region_open(&engine, physical_id, false);
 
-        list_gate.arm();
+        list_gate.arm_pause();
         let failing_create = tokio::spawn({
             let engine = engine.clone();
             let req = physical_create_request(&table_dir, &["mismatch_tag"]);
@@ -1695,13 +1725,139 @@ mod test {
         assert_data_create_error(failing_create.await.unwrap().unwrap_err());
         concurrent_open.await.unwrap().unwrap();
         assert_physical_region_open(&engine, physical_id, true);
+        assert!(engine.inner.physical_region_lifecycle_locks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_create_physical_region_without_timestamp_never_opens_metadata_region() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let table_dir = TestEnv::default_table_dir();
+        let object_store = env.get_object_store().unwrap();
+
+        // Public `handle_request` path: `RegionCreateRequest::validate` only checks for
+        // `SemanticType::Timestamp`, so a non-timestamp `data_type` reaches
+        // `create_physical_region`'s time-index extraction.
+        let physical_id_non_ts = RegionId::new(1024, 0);
+        let mut non_ts_req = physical_create_request(&table_dir, &[]);
+        for col in &mut non_ts_req.column_metadatas {
+            if col.semantic_type == SemanticType::Timestamp {
+                col.column_schema.data_type = ConcreteDataType::int64_datatype();
+            }
+        }
+        let err = engine
+            .handle_request(physical_id_non_ts, RegionRequest::Create(non_ts_req))
+            .await
+            .unwrap_err();
+        let engine_err = err
+            .as_any()
+            .downcast_ref::<Error>()
+            .unwrap_or_else(|| panic!("expected metric engine error, got: {err:?}"));
+        assert!(
+            matches!(
+                engine_err,
+                Error::UnexpectedRequest { reason, .. } if reason == "No time index column found"
+            ),
+            "expected missing time index error, got: {engine_err:?}"
+        );
+        assert_physical_region_open(&engine, physical_id_non_ts, false);
+        let non_ts_metadata_dir = region_dir_from_table_dir(
+            &table_dir,
+            to_metadata_region_id(physical_id_non_ts),
+            PathType::Metadata,
+        );
+        assert!(!object_store.exists(&non_ts_metadata_dir).await.unwrap());
+
+        // Direct `create_physical_region` call with no `SemanticType::Timestamp` column at all
+        // also fails before creating or opening the metadata region.
+        let physical_id_missing = RegionId::new(1024, 1);
+        let mut missing_ts_req = physical_create_request(&table_dir, &[]);
+        missing_ts_req
+            .column_metadatas
+            .retain(|col| col.semantic_type != SemanticType::Timestamp);
+        let err = engine
+            .inner
+            .create_physical_region(physical_id_missing, missing_ts_req, &mut HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::UnexpectedRequest { ref reason, .. } if reason == "No time index column found"
+            ),
+            "expected missing time index error, got: {err:?}"
+        );
+        assert_physical_region_open(&engine, physical_id_missing, false);
+        let missing_metadata_dir = region_dir_from_table_dir(
+            &table_dir,
+            to_metadata_region_id(physical_id_missing),
+            PathType::Metadata,
+        );
+        assert!(!object_store.exists(&missing_metadata_dir).await.unwrap());
+        assert!(engine.inner.physical_region_lifecycle_locks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_close_waits_for_in_flight_physical_create() {
+        let write_gate = Arc::new(FaultGate::default());
+        let list_gate = Arc::new(FaultGate::default());
+        let mito_env = MitoTestEnv::with_prefix("concurrent-create-close")
+            .await
+            .with_mock_layer(build_data_fault_layer(write_gate.clone(), list_gate));
+        let env = TestEnv::with_mito_env(mito_env).await;
+        let engine = env.metric();
+        let physical_id = RegionId::new(1024, 0);
+        let table_dir = TestEnv::default_table_dir();
+
+        // Pause a succeeding physical create after the metadata region is open and before
+        // the physical region is registered in state.
+        write_gate.arm_pause();
+        let create = tokio::spawn({
+            let engine = engine.clone();
+            let req = physical_create_request(&table_dir, &[]);
+            async move {
+                engine
+                    .handle_request(physical_id, RegionRequest::Create(req))
+                    .await
+            }
+        });
+        write_gate.wait_entered().await;
         assert!(
             engine
-                .inner
-                .physical_region_lifecycle_locks
-                .lock()
-                .unwrap()
-                .is_empty()
+                .mito()
+                .is_region_exists(to_metadata_region_id(physical_id))
         );
+        assert!(
+            !engine
+                .inner
+                .state
+                .read()
+                .unwrap()
+                .exist_physical_region(to_data_region_id(physical_id))
+        );
+
+        let mut concurrent_close = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .handle_request(
+                        physical_id,
+                        RegionRequest::Close(RegionCloseRequest::default()),
+                    )
+                    .await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut concurrent_close)
+                .await
+                .is_err(),
+            "concurrent close must wait for in-flight physical create"
+        );
+
+        write_gate.release();
+        create.await.unwrap().unwrap();
+        concurrent_close.await.unwrap().unwrap();
+        assert_physical_region_open(&engine, physical_id, false);
+        assert!(engine.inner.physical_region_lifecycle_locks.is_empty());
     }
 }

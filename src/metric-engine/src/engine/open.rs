@@ -157,7 +157,7 @@ impl MetricEngineInner {
             });
         if let Err(err) = metadata_res {
             if data_ok && rollback_if_unowned() {
-                self.close_mito_subregions(physical_region_id, Some(data_region_id), None)
+                self.close_mito_subregion(physical_region_id, data_region_id)
                     .await;
             }
             return Err(err);
@@ -175,7 +175,7 @@ impl MetricEngineInner {
             Ok(resp) => resp,
             Err(err) => {
                 if metadata_ok && rollback_if_unowned() {
-                    self.close_mito_subregions(physical_region_id, None, Some(metadata_region_id))
+                    self.close_mito_subregion(physical_region_id, metadata_region_id)
                         .await;
                 }
                 return Err(err);
