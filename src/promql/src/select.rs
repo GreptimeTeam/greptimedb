@@ -659,7 +659,7 @@ fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
 }
 
 /// The label pairs of `metric` in name order, its `__name__` where it sorts.
-fn labels_in_name_order<'a>(metric: &'a SeriesLabels) -> impl Iterator<Item = (&'a str, &'a str)> {
+fn labels_in_name_order(metric: &SeriesLabels) -> impl Iterator<Item = (&str, &str)> {
     let tags = metric.tags();
     let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
     tags[..at]
