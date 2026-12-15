@@ -2106,7 +2106,11 @@ mod tests {
             &query_ctx,
         )
         .unwrap();
-        let topk_plan = engine.planner().plan(&topk_stmt, query_ctx).await.unwrap();
+        let topk_plan = engine
+            .planner()
+            .plan(&topk_stmt, query_ctx.clone())
+            .await
+            .unwrap();
         let sql_stmt = QueryLanguageParser::parse_sql(
             "SELECT tag_0, timestamp, field_0 FROM rerouted_metric",
             &query_ctx,
