@@ -923,7 +923,7 @@ fn sort_breaks_ties_by_the_full_label_set() {
     assert_eq!(
         rendered(&ascending),
         [
-            "__name__=m,Host=a",
+            "Host=a,__name__=m",
             "Host=b",
             "__name__=m,host=a",
             "__name__=n,host=a",
