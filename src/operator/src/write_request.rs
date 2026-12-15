@@ -94,8 +94,9 @@ mod tests {
         InsertRequests, bulk_insert_request,
     };
     use api::v1::{ArrowIpc, Row, Rows};
+    use common_grpc::flight::{FlightEncoder, FlightMessage};
     use common_meta::error::Error;
-    use datatypes::arrow::array::Int32Array;
+    use datatypes::arrow::array::{DictionaryArray, Int32Array, StringArray, UInt32Array};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
     use datatypes::arrow::record_batch::RecordBatch;
 
@@ -336,6 +337,39 @@ mod tests {
             unreachable!()
         };
         ipc.data_header = "invalid".into();
+
+        assert_eq!(write_row_count(&request), 0);
+    }
+
+    #[test]
+    fn test_write_row_count_is_zero_for_non_record_batch_ipc_header() {
+        let schema = Arc::new(Schema::new(vec![Field::new_dictionary(
+            "a",
+            DataType::UInt32,
+            DataType::Utf8,
+            false,
+        )]));
+        let dictionary = DictionaryArray::new(
+            UInt32Array::from_value(0, 3),
+            Arc::new(StringArray::from_iter_values(["x"])),
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(dictionary)]).unwrap();
+        let mut encoder = FlightEncoder::default();
+        let _ = encoder.encode_schema(schema.as_ref());
+        let encoded = encoder.encode(FlightMessage::RecordBatch(batch));
+        let header = encoded.first().data_header.clone();
+        let message = ipc::root_as_message(&header).unwrap();
+        assert_eq!(message.header_type(), ipc::MessageHeader::DictionaryBatch);
+        assert!(message.header_as_record_batch().is_none());
+
+        let mut request = bulk_request_with_ipc(region(1), 3);
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            unreachable!()
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            unreachable!()
+        };
+        ipc.data_header = header;
 
         assert_eq!(write_row_count(&request), 0);
     }

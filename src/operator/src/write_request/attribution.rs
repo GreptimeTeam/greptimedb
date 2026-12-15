@@ -239,6 +239,22 @@ mod tests {
     }
 
     #[test]
+    fn test_for_rows_preserves_untracked_ownership() {
+        let attribution = WriteAttribution::default();
+        let rebuilt = attribution.for_rows(3).unwrap();
+        assert_eq!(rebuilt.row_count(), 3);
+        assert!(!rebuilt.is_tracked());
+        rebuilt.record(3).unwrap();
+
+        let attribution = WriteAttribution::new(5, None);
+        let rebuilt = attribution.for_rows(3).unwrap();
+        assert_eq!(rebuilt.row_count(), 3);
+        assert!(!rebuilt.is_tracked());
+        rebuilt.record(3).unwrap();
+        assert_eq!(attribution.row_count(), 5);
+    }
+
+    #[test]
     fn test_untracked_record_accepts_any_row_count() {
         let attribution = WriteAttribution::new(5, None);
 
