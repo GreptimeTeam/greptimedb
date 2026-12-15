@@ -691,7 +691,7 @@ fn math_drops_reserved_metadata_and_empty_labels_with_the_name() {
 /// Time-varying scalars pair by absolute position; a point either one lacks has no result. Not
 /// reachable from a compiled tree, whose scalars cover the whole grid.
 #[test]
-fn drop_empty_labels_reuses_clean_labels() {
+fn rebuild_labels_reuses_clean_labels() {
     type Tags<'a> = &'a [(&'a str, &'a str)];
     // metric name, input labels, expected name, expected labels
     let cases: &[(Option<&str>, Tags<'_>, Option<&str>, Tags<'_>)] = &[
@@ -720,7 +720,8 @@ fn drop_empty_labels_reuses_clean_labels() {
     for &(name, tags, expected_name, expected_tags) in cases {
         let input = labels(name, tags);
         let before = input.clone();
-        let output = drop_empty_labels(&input).unwrap();
+        let name_to_keep = input.name().filter(|name| !name.is_empty()).map(Arc::from);
+        let output = rebuild_labels(&input, name_to_keep, |_| true).unwrap();
         // The pre-early-return rebuild, as the reference for both branches.
         let reference = SeriesLabels::try_new(
             input.name().filter(|name| !name.is_empty()).map(Arc::from),
