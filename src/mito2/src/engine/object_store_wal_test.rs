@@ -1085,7 +1085,7 @@ async fn stage_file_edit(engine: &MitoEngine, region: &MitoRegionRef) {
 }
 
 /// Fences the region as a version conflict does, without notifying its worker.
-async fn fence(region: &MitoRegionRef) {
+pub(crate) async fn fence(region: &MitoRegionRef) {
     let mut manager = region.manifest_ctx.manifest_manager.write().await;
     region
         .manifest_ctx

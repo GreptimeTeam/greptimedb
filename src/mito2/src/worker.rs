@@ -1846,7 +1846,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
         // A reload reads the region's last entry id, which must cover every acknowledged write.
         let mut reloads = self.regions.list_regions();
-        reloads.retain(|region| self.can_start_reload(region));
+        reloads.retain(|region| region.is_follower() && self.can_start_reload(region));
         if !reloads.is_empty() {
             self.drain_writes(DrainReason::Periodical).await;
         }

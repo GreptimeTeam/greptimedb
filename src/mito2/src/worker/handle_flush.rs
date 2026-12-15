@@ -658,8 +658,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) fn update_topic_latest_entry_id(&mut self, region: &MitoRegionRef) {
         // The WAL's latest entry may be a write in flight.
         if region.provider.is_remote_wal()
-            && region.version().memtables.is_empty()
             && region.region_stats.inflight_write_bytes() == 0
+            && region.version().memtables.is_empty()
         {
             let latest_offset = self
                 .wal

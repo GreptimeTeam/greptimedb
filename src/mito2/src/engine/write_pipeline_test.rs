@@ -47,8 +47,8 @@ use crate::engine::flush_test::set_write_buffer_size_to_current_usage;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::listener::{EventListener, FlushCancellationListener, FlushListener};
 use crate::engine::object_store_wal_test::{
-    count_rows, create_region, new_log_store, scan_rows, stored_entry_ids, wait_until, wal_config,
-    wal_options,
+    count_rows, create_region, fence, new_log_store, scan_rows, stored_entry_ids, wait_until,
+    wal_config, wal_options,
 };
 use crate::engine::staging_test::enter_staging;
 use crate::region::MitoRegionRef;
@@ -853,10 +853,10 @@ async fn check_nothing_in_flight(engine: &MitoEngine) {
     assert_eq!(8, count_rows(engine, region_id).await);
 }
 
-/// The latest entry id of a region's topic, which a region with empty memtables raises to the
-/// WAL's latest entry, does not pass a write whose append completed but which is not applied.
+/// The periodic check does not raise the latest entry id of a region's topic past a write whose
+/// append completed but which is not applied. It waits for an append only to reload a region.
 #[tokio::test]
-async fn test_topic_latest_entry_id_waits_for_inflight_write() {
+async fn test_periodic_check_while_a_write_is_in_flight() {
     let mut env = TestEnv::with_prefix("pipeline-topic-latest").await;
     let time_provider = Arc::new(MockTimeProvider::new(current_time_millis()));
     let log_store = new_log_store().await;
@@ -872,8 +872,9 @@ async fn test_topic_latest_entry_id_waits_for_inflight_write() {
             None,
         )
         .await;
-    let region_id = RegionId::new(1, 1);
+    let (region_id, fenced) = (RegionId::new(1, 1), RegionId::new(1, 2));
     let (_, schema) = create_region(&engine, region_id).await;
+    create_region(&engine, fenced).await;
     let region = engine.get_region(region_id).unwrap();
 
     let (paused, resume) = test_hooks::pause_after_round(&region);
@@ -909,6 +910,20 @@ async fn test_topic_latest_entry_id_waits_for_inflight_write() {
     log_store.release_creates();
     assert_eq!(1, held.await.unwrap().unwrap());
     assert_eq!(1, next.await.unwrap().unwrap());
+
+    // The next check reloads a fenced region, so it waits for the append.
+    time_provider.set_elapsed(0);
+    fence(&engine.get_region(fenced).unwrap()).await;
+    log_store.hold_creates();
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let held = put_range(&engine, region_id, &schema, 5, 6);
+    assert_eq!(1, wait_paused(paused).await);
+    let drain = test_hooks::drain_started(&region);
+    time_provider.set_elapsed(CHECK_REGION_INTERVAL.as_millis() as i64);
+    resume.send(()).unwrap();
+    wait_drain(drain).await;
+    log_store.release_creates();
+    assert_eq!(1, held.await.unwrap().unwrap());
 }
 
 /// A finished flush retries the writes its region stalled and waits for them before it ends, as a
