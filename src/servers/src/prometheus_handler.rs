@@ -159,6 +159,17 @@ pub trait PrometheusHandler {
         Ok(())
     }
 
+    /// Whether the query engine will plan `query_ctx`'s statement on the fused-series route, the
+    /// one that reads every table a `__name__` matcher selects in a single plan.
+    ///
+    /// The engine-wide default belongs to the query engine, so only the handler can answer, and it
+    /// must answer what planning reaches: the value the query states over that default. The answer
+    /// decides whether a statement naming no single metric can be planned as written or has to be
+    /// evaluated once per metric. A handler that does not answer uses the per-metric evaluation.
+    async fn uses_fused_series_planner(&self, _query_ctx: &QueryContextRef) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Checks access to every table referenced by a batch of PromQL queries.
     ///
     /// An empty batch still checks the operation privilege.

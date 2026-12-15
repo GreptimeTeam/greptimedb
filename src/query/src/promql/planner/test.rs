@@ -51,12 +51,13 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::SeriesFrameDeclaration;
 use promql::extension_plan::FieldKind;
 use promql::extension_plan::{
-    FusedSeries, HistogramFold, InputLocality, RawSeriesSource, input_locality,
+    FrameRedeclare, FusedSeries, HistogramFold, InputLocality, RawSeriesSource, input_locality,
 };
 use promql::native::plan::{
     AggregateKind, AggregateStage, BoundVectorOp, Grouping, NativeExpr, NativeNode, NativeType,
     ParameterizedOp, unifies_its_own_contributions,
 };
+use promql::raw_time::RawTimeUnit;
 use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
@@ -68,6 +69,7 @@ use table::test_util::{EmptyTable, MemTable as GreptimeMemTable};
 
 use super::*;
 use crate::QueryEngineContext;
+use crate::dist_plan::MergeScanLogicalPlan;
 use crate::options::QueryOptions;
 use crate::parser::QueryLanguageParser;
 use crate::query_engine::DefaultSerializer;
@@ -2615,6 +2617,766 @@ async fn native_metric_discovery_prepares_one_source_per_metric() {
         vec!["alpha_total".to_string(), "beta_total".to_string()],
         "{plan:?}"
     );
+}
+
+/// Two metric-engine metrics, each a logical table over its **own** physical table, whose single
+/// `Float64` value field the two physical tables name differently: `sensor_a` stores `temperature`,
+/// `sensor_b` stores `humidity`.
+///
+/// Nothing else lines the two tables up. Discovery finds them because they are logical metric
+/// tables, and each reads through its own physical table, which is what lets the value field be
+/// named per metric.
+async fn distinctly_named_value_fields_provider(
+    tables: &[(&str, &[&str])],
+) -> DfTableSourceProvider {
+    let tables = tables
+        .iter()
+        .map(|(name, fields)| {
+            (
+                *name,
+                *fields,
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            )
+        })
+        .collect::<Vec<_>>();
+    value_fields_provider_with_units(&tables).await
+}
+
+/// [`distinctly_named_value_fields_provider`] with the unit each pair of tables stores its time
+/// index in.
+async fn value_fields_provider_with_units(
+    tables: &[(&str, &[&str], ConcreteDataType)],
+) -> DfTableSourceProvider {
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    for (index, (name, fields, time_index)) in tables.iter().enumerate() {
+        let physical = format!("{name}_phy");
+        let physical_table_id = 512 + index as u32;
+        let table_id = 1024 + index as u32;
+        {
+            let mut columns = vec![
+                ColumnSchema::new(
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
+                    ConcreteDataType::uint32_datatype(),
+                    false,
+                ),
+                ColumnSchema::new(
+                    DATA_SCHEMA_TSID_COLUMN_NAME.to_string(),
+                    ConcreteDataType::uint64_datatype(),
+                    false,
+                ),
+                ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
+            ];
+            for field in fields.iter() {
+                columns.push(ColumnSchema::new(
+                    (*field).to_string(),
+                    ConcreteDataType::float64_datatype(),
+                    true,
+                ));
+            }
+            let schema = Arc::new(Schema::new(columns));
+            let mut options = table::requests::TableOptions::default();
+            options
+                .extra_options
+                .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+            let table_meta = TableMetaBuilder::empty()
+                .schema(schema)
+                .options(options)
+                .primary_key_indices(vec![0, 1, 2])
+                .value_indices((4..4 + fields.len()).collect())
+                .engine(METRIC_ENGINE_NAME.to_string())
+                .next_column_id(1024)
+                .build()
+                .unwrap();
+            let table_info = TableInfoBuilder::default()
+                .table_id(physical_table_id)
+                .name(physical.clone())
+                .meta(table_meta)
+                .build()
+                .unwrap();
+            assert!(
+                catalog_list
+                    .register_table_sync(RegisterTableRequest {
+                        catalog: DEFAULT_CATALOG_NAME.to_string(),
+                        schema: DEFAULT_SCHEMA_NAME.to_string(),
+                        table_name: physical.clone(),
+                        table_id: physical_table_id,
+                        table: EmptyTable::from_table_info(&table_info),
+                    })
+                    .is_ok()
+            );
+        }
+        {
+            let mut columns = vec![
+                ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
+            ];
+            for field in fields.iter() {
+                columns.push(ColumnSchema::new(
+                    (*field).to_string(),
+                    ConcreteDataType::float64_datatype(),
+                    true,
+                ));
+            }
+            let schema = Arc::new(Schema::new(columns));
+            let mut options = table::requests::TableOptions::default();
+            options
+                .extra_options
+                .insert(LOGICAL_TABLE_METADATA_KEY.to_string(), physical);
+            let table_meta = TableMetaBuilder::empty()
+                .schema(schema)
+                .options(options)
+                .primary_key_indices(vec![0])
+                .value_indices((2..2 + fields.len()).collect())
+                .engine(METRIC_ENGINE_NAME.to_string())
+                .next_column_id(1024)
+                .build()
+                .unwrap();
+            let table_info = TableInfoBuilder::default()
+                .table_id(table_id)
+                .name((*name).to_string())
+                .meta(table_meta)
+                .build()
+                .unwrap();
+            assert!(
+                catalog_list
+                    .register_table_sync(RegisterTableRequest {
+                        catalog: DEFAULT_CATALOG_NAME.to_string(),
+                        schema: DEFAULT_SCHEMA_NAME.to_string(),
+                        table_name: (*name).to_string(),
+                        table_id,
+                        table: EmptyTable::from_table_info(&table_info),
+                    })
+                    .is_ok()
+            );
+        }
+    }
+    let mut context = (*QueryContext::arc()).clone();
+    context.set_metric_discovery_scope(SCOPE.with(|scope| {
+        scope
+            .borrow()
+            .clone()
+            .unwrap_or(MetricDiscoveryScope::Unrestricted)
+    }));
+    DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        Arc::new(context),
+        DummyDecoder::arc(),
+        false,
+    )
+}
+
+/// The value field names a raw frame plan declares, in frame order.
+fn frame_value_fields(plan: &LogicalPlan) -> Vec<String> {
+    let field = plan
+        .schema()
+        .fields()
+        .iter()
+        .find(|field| field.name() == "fields")
+        .unwrap_or_else(|| panic!("no fields column in {plan:?}"))
+        .clone();
+    let datafusion::arrow::datatypes::DataType::Struct(members) = field.data_type() else {
+        panic!("the fields column is not a struct: {plan:?}");
+    };
+    members.iter().map(|member| member.name().clone()).collect()
+}
+
+/// The metric name and the value fields every discovered source of `plan` binds physically.
+fn discovered_bindings(plan: &LogicalPlan, out: &mut Vec<(String, Vec<String>)>) {
+    if let LogicalPlan::Extension(extension) = plan
+        && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
+    {
+        out.push((source.metric_name().to_string(), source.fields().to_vec()));
+    }
+    for input in plan.inputs() {
+        discovered_bindings(input, out);
+    }
+}
+
+/// The union that holds the sources of the one selector `plan` reads.
+fn discovered_union(plan: &LogicalPlan) -> Option<&datafusion::logical_expr::Union> {
+    if let LogicalPlan::Union(union) = plan {
+        return Some(union);
+    }
+    plan.inputs().into_iter().find_map(discovered_union)
+}
+
+/// A discovered selector reads one `Float64` value field per metric, and two metrics may name it
+/// for themselves: the answer is two series distinguished by `__name__`, each carrying its own
+/// table's samples.
+///
+/// The union states one frame layout for every source, so a source whose table names its one value
+/// field otherwise re-declares only that name, above the read and below the union, while it keeps
+/// reading its own table's column.
+#[tokio::test]
+async fn native_metric_discovery_redeclares_the_value_field_two_tables_name_differently() {
+    let plan = distinctly_named_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert!(display.contains("FusedSeries"), "{display}");
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    assert_eq!(2, union.inputs.len(), "{display}");
+
+    // Each source still binds its own table's column, so the physical read is unchanged.
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    bindings.sort();
+    assert_eq!(
+        vec![
+            ("sensor_a".to_string(), vec!["temperature".to_string()]),
+            ("sensor_b".to_string(), vec!["humidity".to_string()]),
+        ],
+        bindings,
+        "{display}"
+    );
+
+    // The frames the union combines all name the same one field, which is what the fused node
+    // decodes them by.
+    assert_eq!(
+        vec![vec!["temperature".to_string()]; 2],
+        union
+            .inputs
+            .iter()
+            .map(|child| frame_value_fields(child))
+            .collect::<Vec<_>>(),
+        "{display}"
+    );
+
+    // The metric that already names its field that way is read as it is: only the other one is
+    // re-declared, directly over its own source.
+    assert!(
+        matches!(union.inputs[0].as_ref(), LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<RawSeriesSource>()),
+        "the first metric needs no re-declaration: {display}"
+    );
+    let LogicalPlan::Extension(extension) = union.inputs[1].as_ref() else {
+        panic!("the second metric is not re-declared: {display}");
+    };
+    let redeclare = extension
+        .node
+        .as_any()
+        .downcast_ref::<FrameRedeclare>()
+        .unwrap_or_else(|| panic!("the second metric has no re-declaration: {display}"));
+    assert_eq!(redeclare.fields(), ["temperature"], "{display}");
+    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
+        panic!("the re-declaration does not sit on one source: {display}");
+    };
+    assert!(
+        source.node.as_any().is::<RawSeriesSource>(),
+        "the re-declaration does not sit on the source: {display}"
+    );
+}
+
+/// A discovered metric whose table names its one value field the way its neighbour does needs no
+/// re-declaration: the sources already publish the same layout, and nothing is inserted.
+#[tokio::test]
+async fn native_metric_discovery_leaves_a_shared_value_field_name_alone() {
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["value"]),
+            ("sensor_b", &["value"]),
+        ])
+        .await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    // Every source is its own union child, with no node between it and the union.
+    for child in &union.inputs {
+        assert!(
+            matches!(child.as_ref(), LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<RawSeriesSource>()),
+            "a shared field name needs no re-declaration: {display}"
+        );
+    }
+    assert_eq!(
+        vec![vec!["value".to_string()]; 2],
+        union
+            .inputs
+            .iter()
+            .map(|child| frame_value_fields(child))
+            .collect::<Vec<_>>(),
+        "{display}"
+    );
+}
+
+/// Plans `{__name__=~"sensor_a|sensor_b", host="h"}` over the two metrics whose tables name their
+/// one `Float64` value field differently.
+async fn distinctly_named_discovery_plan() -> LogicalPlan {
+    build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["temperature"]),
+            ("sensor_b", &["humidity"]),
+        ])
+        .await,
+    )
+    .await
+}
+
+/// A `__field__` matcher that names a column only some of the discovered tables carry selects the
+/// metrics that carry it, so `sensor_a`'s `temperature` is read and `sensor_b`, whose table stores
+/// `humidity`, is not one of this selector's sources.
+///
+/// The name matchers are a regex, so the answer is the same in either order the alternatives are
+/// stated in: discovery sorts the candidates, and a metric that cannot satisfy the field matcher is
+/// dropped rather than refusing the statement.
+#[tokio::test]
+async fn native_metric_discovery_selects_the_field_the_metric_carries() {
+    for (query, expected) in [
+        (
+            r#"{__name__=~"sensor_a|sensor_b", __field__="temperature"}"#,
+            ("sensor_a", "temperature"),
+        ),
+        (
+            r#"{__name__=~"sensor_b|sensor_a", __field__="temperature"}"#,
+            ("sensor_a", "temperature"),
+        ),
+        (
+            r#"{__name__=~"sensor_b|sensor_a", __field__="humidity"}"#,
+            ("sensor_b", "humidity"),
+        ),
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
+            distinctly_named_value_fields_provider(&[
+                ("sensor_a", &["temperature"]),
+                ("sensor_b", &["humidity"]),
+            ])
+            .await,
+        )
+        .await;
+        let display = plan.display_indent().to_string();
+        let mut bindings = Vec::new();
+        discovered_bindings(&plan, &mut bindings);
+        assert_eq!(
+            vec![(expected.0.to_string(), vec![expected.1.to_string()])],
+            bindings,
+            "`{query}`: only the metric carrying the named field is read: {display}"
+        );
+        assert!(
+            discovered_union(&plan).is_none(),
+            "`{query}`: one metric is left, so there is nothing to union: {display}"
+        );
+    }
+}
+
+/// A `__field__` matcher no discovered metric table can satisfy is refused, with the same cause one
+/// table alone produces: the statement names a column none of the candidates carry.
+#[tokio::test]
+async fn native_metric_discovery_refuses_a_named_field_no_metric_carries() {
+    assert_eq!(
+        "field_selector_names_a_column_the_table_lacks",
+        native_decline_reason(
+            r#"{__name__=~"sensor_a|sensor_b", __field__="pressure"}"#,
+            distinctly_named_value_fields_provider(&[
+                ("sensor_a", &["temperature"]),
+                ("sensor_b", &["humidity"]),
+            ])
+            .await,
+        )
+        .await,
+        "no candidate carries `pressure`, so the refusal is unchanged"
+    );
+
+    // A selection that matches no metric table is still the empty input: the field a matcher names
+    // decides what a candidate reads, not whether a table is a candidate.
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_c|sensor_d", __field__="pressure"}"#,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["temperature"]),
+            ("sensor_b", &["humidity"]),
+        ])
+        .await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert!(
+        bindings.is_empty(),
+        "a selection that matches no metric reads no table: {display}"
+    );
+}
+
+/// A named metric whose table lacks the field the selector names is refused: only discovery selects
+/// among the metrics that carry the column, and one table has nothing to choose between.
+#[tokio::test]
+async fn native_named_metric_missing_the_selected_field_is_still_refused() {
+    assert_eq!(
+        "field_selector_names_a_column_the_table_lacks",
+        native_decline_reason(
+            r#"sensor_b{__field__="temperature"}"#,
+            distinctly_named_value_fields_provider(&[
+                ("sensor_a", &["temperature"]),
+                ("sensor_b", &["humidity"]),
+            ])
+            .await,
+        )
+        .await,
+        "a named table that lacks the column is an error, not an empty selection"
+    );
+}
+
+/// The scope is what decides which candidates discovery may consider, so a `__field__` matcher is
+/// resolved over the tables the caller may see: `sensor_b` carries no `temperature`, and neither
+/// the plan nor the refusal may name `sensor_a`, which this caller may not read.
+#[tokio::test]
+async fn native_metric_discovery_selects_the_named_field_within_the_scope() {
+    SCOPE.with(|scope| {
+        *scope.borrow_mut() = Some(MetricDiscoveryScope::allowed([(
+            DEFAULT_CATALOG_NAME.to_string(),
+            DEFAULT_SCHEMA_NAME.to_string(),
+            "sensor_b".to_string(),
+        )]))
+    });
+    let provider = distinctly_named_value_fields_provider(&[
+        ("sensor_a", &["temperature"]),
+        ("sensor_b", &["humidity"]),
+    ])
+    .await;
+    let planned = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(r#"{__name__=~"sensor_a|sensor_b", __field__="temperature"}"#),
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await;
+    SCOPE.with(|scope| *scope.borrow_mut() = None);
+
+    let error = planned.expect_err("a metric the caller may not see cannot answer for it");
+    let message = error.to_string();
+    assert!(
+        !message.contains("sensor_a"),
+        "the refusal names a table outside the scope: {message}"
+    );
+    assert_eq!(
+        "field_selector_names_a_column_the_table_lacks",
+        decline_reason(&error),
+        "{message}"
+    );
+}
+
+/// Only one `=` matcher names the one column a candidate reads. A selection stating more is a
+/// condition over the table's own columns, so a candidate that does not carry a column it names
+/// states the refusal one table alone states instead of being dropped from the selector.
+#[tokio::test]
+async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_resolve() {
+    for query in [
+        r#"{__name__=~"sensor_a|sensor_b", __field__="temperature", __field__!="pressure"}"#,
+        r#"{__name__=~"sensor_a|sensor_b", __field__="temperature", __field__="pressure"}"#,
+        r#"{__name__=~"sensor_a|sensor_b", __field__!="pressure"}"#,
+    ] {
+        assert_eq!(
+            "field_selector_names_a_column_the_table_lacks",
+            native_decline_reason(
+                query,
+                distinctly_named_value_fields_provider(&[
+                    ("sensor_a", &["temperature", "pressure"]),
+                    ("sensor_b", &["temperature"]),
+                ])
+                .await,
+            )
+            .await,
+            "`{query}`: `sensor_b` lacks `pressure`, which the selection names"
+        );
+    }
+}
+
+/// A selection every candidate can resolve reads the same field from each of them, and a `=~` that
+/// matches nothing on a table keeps that table's own columns: the selection is resolved per table.
+#[tokio::test]
+async fn native_metric_discovery_resolves_a_field_selection_per_table() {
+    let query =
+        r#"{__name__=~"sensor_a|sensor_b", __field__="temperature", __field__!="pressure"}"#;
+    let plan = build_native_fused_plan_with_provider(
+        query,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["temperature", "pressure"]),
+            ("sensor_b", &["temperature", "pressure"]),
+        ])
+        .await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert_eq!(
+        vec![
+            ("sensor_a".to_string(), vec!["temperature".to_string()]),
+            ("sensor_b".to_string(), vec!["temperature".to_string()]),
+        ],
+        bindings,
+        "`{query}`: both metrics read the selected field: {display}"
+    );
+
+    let query = r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure|humidity"}"#;
+    let plan = build_native_fused_plan_with_provider(
+        query,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["temperature", "pressure"]),
+            ("sensor_b", &["temperature"]),
+        ])
+        .await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert_eq!(
+        vec![
+            ("sensor_a".to_string(), vec!["pressure".to_string()]),
+            ("sensor_b".to_string(), vec!["temperature".to_string()]),
+        ],
+        bindings,
+        "`{query}`: a regex that matches nothing on `sensor_b` keeps its columns: {display}"
+    );
+}
+
+/// `plan` counted by merge scan and by frame re-declaration. A re-declaration must be answered by
+/// a merge scan: one shipped inside a merge scan would be a re-declaration a region runs.
+fn merge_scans_and_redeclarations(plan: &LogicalPlan) -> (usize, usize) {
+    fn walk(plan: &LogicalPlan, merges: &mut usize, redeclarations: &mut usize) {
+        if let LogicalPlan::Extension(extension) = plan {
+            if extension.node.as_any().is::<MergeScanLogicalPlan>() {
+                *merges += 1;
+                return;
+            }
+            if extension.node.as_any().is::<FrameRedeclare>() {
+                *redeclarations += 1;
+                // A re-declaration is answered by a merge scan, never carried into one.
+                let inputs = plan.inputs();
+                let [input] = inputs.as_slice() else {
+                    panic!("a re-declaration has one input: {plan:?}");
+                };
+                assert!(
+                    matches!(input, LogicalPlan::Extension(extension)
+                        if extension.node.as_any().is::<MergeScanLogicalPlan>()),
+                    "the re-declaration was shipped to a region: {plan:?}"
+                );
+            }
+        }
+        for input in plan.inputs() {
+            walk(input, merges, redeclarations);
+        }
+    }
+    let (mut merges, mut redeclarations) = (0, 0);
+    walk(plan, &mut merges, &mut redeclarations);
+    (merges, redeclarations)
+}
+
+/// The metrics the merge scans of `plan` read in their own region, through the source itself.
+fn remote_source_metrics(plan: &LogicalPlan) -> Vec<String> {
+    fn collect(plan: &LogicalPlan, out: &mut Vec<String>) {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(merge) = extension
+                .node
+                .as_any()
+                .downcast_ref::<MergeScanLogicalPlan>()
+        {
+            let LogicalPlan::Extension(remote) = merge.input() else {
+                panic!("a merge scan reads one plan: {plan:?}");
+            };
+            let source = remote
+                .node
+                .as_any()
+                .downcast_ref::<RawSeriesSource>()
+                .unwrap_or_else(|| panic!("the region reads a source: {plan:?}"));
+            out.push(source.metric_name().to_string());
+            return;
+        }
+        for input in plan.inputs() {
+            collect(input, out);
+        }
+    }
+    let mut sources = Vec::new();
+    collect(plan, &mut sources);
+    sources.sort();
+    sources
+}
+
+/// The re-declaration stays on the frontend: the distributed planner ships the source alone to its
+/// region, so the frame a region returns is still exactly the one its source declares.
+#[tokio::test]
+async fn native_metric_discovery_keeps_the_value_field_redeclaration_on_the_frontend() {
+    let plan = distinctly_named_discovery_plan().await;
+    let state = build_dist_query_engine_state();
+    let config = state.session_state().config_options().clone();
+    let analyzed = state
+        .session_state()
+        .analyzer()
+        .rules
+        .iter()
+        .find(|rule| rule.name() == "DistPlannerAnalyzer")
+        .expect("the distributed planner is an analyzer rule of this state")
+        .analyze(plan, &config)
+        .unwrap();
+    let display = analyzed.display_indent().to_string();
+
+    let (merges, redeclarations) = merge_scans_and_redeclarations(&analyzed);
+    assert_eq!(2, merges, "one merge scan per discovered metric: {display}");
+    assert_eq!(
+        1, redeclarations,
+        "one metric needed re-declaring: {display}"
+    );
+    // The remote fragment of each merge scan is the source itself, which is what declares the
+    // frame its region answers under.
+    assert_eq!(
+        vec!["sensor_a".to_string(), "sensor_b".to_string()],
+        remote_source_metrics(&analyzed),
+        "{display}"
+    );
+}
+
+/// The two discovered metrics whose tables store their time index in different units: `sensor_a`
+/// in milliseconds and `sensor_b` in microseconds, under the same value field name, so only the
+/// unit differs.
+async fn mixed_time_unit_discovery_plan() -> LogicalPlan {
+    build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        value_fields_provider_with_units(&[
+            (
+                "sensor_a",
+                &["value"],
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+            (
+                "sensor_b",
+                &["value"],
+                ConcreteDataType::timestamp_microsecond_datatype(),
+            ),
+        ])
+        .await,
+    )
+    .await
+}
+
+/// A discovered union hands the node above it one unit, so the planner states the finest one the
+/// discovered tables use and widens the coarser source into it above its own scan.
+#[tokio::test]
+async fn native_metric_discovery_widens_the_coarser_source_to_the_finest_time_unit() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
+    // The node above the union reads the finest unit, which is what its sources publish.
+    for input in fused.tree().root().inputs() {
+        assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
+    }
+
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    assert_eq!(2, union.inputs.len(), "{display}");
+    // One value field name needs no second declaration; the unit does need converting.
+    let LogicalPlan::Extension(extension) = union.inputs[0].as_ref() else {
+        panic!("the millisecond source is not re-declared: {display}");
+    };
+    let redeclare = extension
+        .node
+        .as_any()
+        .downcast_ref::<FrameRedeclare>()
+        .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
+    assert_eq!(vec!["value".to_string()], redeclare.fields(), "{display}");
+    assert_eq!(
+        RawTimeUnit::Microsecond,
+        redeclare.published_time_unit(RawTimeUnit::Millisecond),
+        "{display}"
+    );
+    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
+        panic!("the widening does not sit on one source: {display}");
+    };
+    assert!(
+        source.node.as_any().is::<RawSeriesSource>(),
+        "the widening does not sit on the source: {display}"
+    );
+    // The finest source keeps its own ticks: nothing is inserted above it.
+    assert!(
+        matches!(union.inputs[1].as_ref(), LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<RawSeriesSource>()),
+        "the microsecond source needs no conversion: {display}"
+    );
+    assert!(
+        display.contains("time_unit=millisecond->microsecond"),
+        "{display}"
+    );
+}
+
+/// The widening stays on the frontend, beside the value-field re-declaration: the distributed
+/// planner ships the source alone to its region, so a region converts no ticks and needs no other
+/// source's unit.
+#[tokio::test]
+async fn native_metric_discovery_keeps_the_time_unit_widening_on_the_frontend() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let state = build_dist_query_engine_state();
+    let config = state.session_state().config_options().clone();
+    let analyzed = state
+        .session_state()
+        .analyzer()
+        .rules
+        .iter()
+        .find(|rule| rule.name() == "DistPlannerAnalyzer")
+        .expect("the distributed planner is an analyzer rule of this state")
+        .analyze(plan, &config)
+        .unwrap();
+    let display = analyzed.display_indent().to_string();
+
+    let (merges, redeclarations) = merge_scans_and_redeclarations(&analyzed);
+    assert_eq!(2, merges, "one merge scan per discovered metric: {display}");
+    assert_eq!(
+        1, redeclarations,
+        "only the coarser metric is widened: {display}"
+    );
+    assert_eq!(
+        vec!["sensor_a".to_string(), "sensor_b".to_string()],
+        remote_source_metrics(&analyzed),
+        "{display}"
+    );
+}
+
+/// Discovered metrics whose value layouts differ by more than a name still refuse the statement:
+/// the union answers one frame layout, and one selector reads one value per timestamp.
+///
+/// The refusal is the route's, not this test's shape: the statement either fails to plan or is
+/// planned by the existing route, and in neither case does a native fused node answer it.
+#[tokio::test]
+async fn native_metric_discovery_refuses_layouts_that_differ_by_more_than_a_name() {
+    for tables in [
+        // Two value fields against one.
+        vec![
+            ("sensor_a", &["temperature", "pressure"][..]),
+            ("sensor_b", &["humidity"][..]),
+        ],
+        // One value field against two.
+        vec![
+            ("sensor_a", &["temperature"][..]),
+            ("sensor_b", &["humidity", "pressure"][..]),
+        ],
+    ] {
+        let result = PromPlanner::stmt_to_plan_with_annotations(
+            distinctly_named_value_fields_provider(&tables).await,
+            &build_eval_stmt(r#"{__name__=~"sensor_a|sensor_b", host="h"}"#),
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await;
+        match result {
+            // A planning failure refuses it as well, in this route or below it.
+            Err(_) => {}
+            Ok(plan) => assert!(
+                find_fused_series(&plan).is_none(),
+                "the native route answered layouts that differ by a field count: {plan:?}"
+            ),
+        }
+    }
 }
 
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.

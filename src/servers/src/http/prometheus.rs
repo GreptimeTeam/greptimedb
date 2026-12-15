@@ -544,6 +544,15 @@ pub async fn instant_query(
             return do_instant_query(&handler, prom_query, query_ctx).await;
         }
 
+        // A selector that names several metrics is one expression. Asking each of them the same
+        // expression answers a `scalar(...)` or an aggregation over all of them once per metric,
+        // reporting series no single evaluation would: a scalar over two metrics is one value per
+        // step, not one series each. The plan that reads the tables a name matcher selects answers
+        // the expression as written, and it authorizes the tables it discovers itself.
+        if try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await) {
+            return do_instant_query(&handler, prom_query, query_ctx).await;
+        }
+
         let schema = discovery
             .schema
             .unwrap_or_else(|| query_ctx.current_schema());
@@ -743,6 +752,15 @@ pub async fn range_query(
                     .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx,)
                     .await
             );
+            return do_range_query(&handler, prom_query, query_ctx).await;
+        }
+
+        // A selector that names several metrics is one expression. Asking each of them the same
+        // expression answers a `scalar(...)` or an aggregation over all of them once per metric,
+        // reporting series no single evaluation would: a scalar over two metrics is one value per
+        // step, not one series each. The plan that reads the tables a name matcher selects answers
+        // the expression as written, and it authorizes the tables it discovers itself.
+        if try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await) {
             return do_range_query(&handler, prom_query, query_ctx).await;
         }
 
@@ -1655,7 +1673,13 @@ fn collect_metric_names(expr: &PromqlExpr, metric_names: &mut HashSet<String>) {
         PromqlExpr::VectorSelector(VectorSelector { name, matchers, .. }) => {
             if let Some(name) = name {
                 metric_names.insert(name.clone());
-            } else if let Some(matcher) = matchers.find_matchers(METRIC_NAME).into_iter().next() {
+            } else if let Some(matcher) = matchers
+                .find_matchers(METRIC_NAME)
+                .into_iter()
+                .find(|matcher| matcher.op == MatchOp::Equal)
+            {
+                // A matcher that is not an equality selects several metrics, so the statement names
+                // none of them: each series is named by the plan instead.
                 metric_names.insert(matcher.value);
             }
         }
@@ -1663,7 +1687,11 @@ fn collect_metric_names(expr: &PromqlExpr, metric_names: &mut HashSet<String>) {
             let VectorSelector { name, matchers, .. } = vs;
             if let Some(name) = name {
                 metric_names.insert(name.clone());
-            } else if let Some(matcher) = matchers.find_matchers(METRIC_NAME).into_iter().next() {
+            } else if let Some(matcher) = matchers
+                .find_matchers(METRIC_NAME)
+                .into_iter()
+                .find(|matcher| matcher.op == MatchOp::Equal)
+            {
                 metric_names.insert(matcher.value);
             }
         }
@@ -2795,6 +2823,9 @@ mod tests {
 
     struct TestPrometheusHandler {
         catalog_manager: CatalogManagerRef,
+        /// Which planner the query engine will run a statement on: what planning reaches for a
+        /// query that states no route, which is the engine-wide default the frontend resolves.
+        fused_series_planner: bool,
         deny_operation: bool,
         denied_table: Option<&'static str>,
         metric_names: Vec<String>,
@@ -2810,6 +2841,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PrometheusHandler for TestPrometheusHandler {
+        async fn uses_fused_series_planner(&self, _: &QueryContextRef) -> Result<bool> {
+            Ok(self.fused_series_planner)
+        }
+
         async fn query_exemplars(
             &self,
             _: crate::exemplar::query::Query,
@@ -3019,6 +3054,7 @@ mod tests {
                 ("/v1/prometheus/api/v1/query", false, true),
             ] {
                 let handler = Arc::new(TestPrometheusHandler {
+                    fused_series_planner: false,
                     catalog_manager: MemoryCatalogManager::new(),
                     deny_operation: false,
                     denied_table: None,
@@ -3148,6 +3184,7 @@ mod tests {
             })
             .unwrap();
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager,
             deny_operation: false,
             denied_table: None,
@@ -3260,6 +3297,7 @@ mod tests {
     async fn test_exemplar_timeout_cancels_scan() {
         for explicit in [false, true] {
             let handler = Arc::new(TestPrometheusHandler {
+                fused_series_planner: false,
                 catalog_manager: MemoryCatalogManager::new(),
                 deny_operation: false,
                 denied_table: None,
@@ -3296,6 +3334,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_honors_nocache_from_the_url_and_from_the_post_form() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -3351,6 +3390,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_does_not_require_execution_output_ordering() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -3409,6 +3449,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_rejects_range_vector_with_equal_endpoints() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -3449,6 +3490,7 @@ mod tests {
 
     fn string_query_handler(deny_operation: bool) -> Arc<TestPrometheusHandler> {
         Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation,
             denied_table: None,
@@ -3590,6 +3632,7 @@ mod tests {
     #[tokio::test]
     async fn range_query_rejects_reversed_range() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -3628,9 +3671,427 @@ mod tests {
         assert!(handler.queries.lock().unwrap().is_empty());
     }
 
+    /// A handler that records the statement of every query it evaluates and answers with an empty
+    /// result, naming the metrics the schema holds. `fused_series_planner` is the planner its query
+    /// engine reports for these statements.
+    fn recording_handler(
+        metric_names: &[&str],
+        fused_series_planner: bool,
+    ) -> Arc<TestPrometheusHandler> {
+        Arc::new(TestPrometheusHandler {
+            fused_series_planner,
+            catalog_manager: MemoryCatalogManager::new(),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: metric_names.iter().map(|name| name.to_string()).collect(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The statements a test handler was asked to evaluate.
+    trait EvaluatedQueries {
+        fn evaluated_queries(&self) -> &Mutex<Vec<String>>;
+    }
+
+    impl EvaluatedQueries for TestPrometheusHandler {
+        fn evaluated_queries(&self) -> &Mutex<Vec<String>> {
+            &self.queries
+        }
+    }
+
+    /// Runs a range query over the grid 0s, 15s, 30s, 45s as a client states the route, and returns
+    /// its response with the statement of every query the handler evaluated.
+    async fn evaluated_range_query<H>(
+        handler: Arc<H>,
+        query: &str,
+        narthex: Option<bool>,
+    ) -> (PrometheusJsonResponse, Vec<String>)
+    where
+        H: PrometheusHandler + EvaluatedQueries + Send + Sync + 'static,
+    {
+        let response = range_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(RangeQuery {
+                query: Some(query.to_string()),
+                start: Some("0".to_string()),
+                end: Some("45".to_string()),
+                step: Some("15s".to_string()),
+                experimental_narthex: narthex,
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            Form(RangeQuery::default()),
+        )
+        .await;
+        let queries = handler.evaluated_queries().lock().unwrap().clone();
+        (response, queries)
+    }
+
+    /// Runs an instant query as a client states the route and returns its response with the
+    /// statement of every query the handler evaluated.
+    async fn evaluated_instant_query<H>(
+        handler: Arc<H>,
+        query: &str,
+        narthex: Option<bool>,
+    ) -> (PrometheusJsonResponse, Vec<String>)
+    where
+        H: PrometheusHandler + EvaluatedQueries + Send + Sync + 'static,
+    {
+        let response = instant_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(InstantQuery {
+                query: Some(query.to_string()),
+                time: Some("15".to_string()),
+                experimental_narthex: narthex,
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            Form(InstantQuery::default()),
+        )
+        .await;
+        let queries = handler.evaluated_queries().lock().unwrap().clone();
+        (response, queries)
+    }
+
+    /// Answers every query with the samples of one series: the timestamp column and the float
+    /// column a PromQL range plan publishes for a scalar.
+    struct FixedScalarHandler {
+        values: Vec<(i64, f64)>,
+        queries: Mutex<Vec<String>>,
+    }
+
+    impl FixedScalarHandler {
+        fn output(&self) -> Output {
+            let schema = Arc::new(Schema::new(vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                ColumnSchema::new("scalar(val)", ConcreteDataType::float64_datatype(), false),
+            ]));
+            let batch = RecordBatch::new(
+                schema.clone(),
+                vec![
+                    Arc::new(datatypes::vectors::TimestampMillisecondVector::from_values(
+                        self.values.iter().map(|(timestamp, _)| *timestamp),
+                    )) as _,
+                    Arc::new(datatypes::vectors::Float64Vector::from_values(
+                        self.values.iter().map(|(_, value)| *value),
+                    )) as _,
+                ],
+            )
+            .unwrap();
+            Output::new_with_record_batches(RecordBatches::try_new(schema, vec![batch]).unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PrometheusHandler for FixedScalarHandler {
+        async fn uses_fused_series_planner(&self, _: &QueryContextRef) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn do_query(&self, _: &PromQuery, _: QueryContextRef) -> Result<Output> {
+            unreachable!("HTTP handlers should execute the parsed query")
+        }
+
+        async fn do_query_parsed(
+            &self,
+            query: ParsedPromQuery,
+            _: QueryContextRef,
+        ) -> Result<Output> {
+            self.queries
+                .lock()
+                .unwrap()
+                .push(query.query().query.clone());
+            Ok(self.output())
+        }
+
+        async fn check_query_permission(&self, _: &[PromQuery], _: &QueryContextRef) -> Result<()> {
+            Ok(())
+        }
+
+        async fn check_query_target_permission(
+            &self,
+            _: PermissionTableTargets,
+            _: &QueryContextRef,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn filter_metadata_metric_names(
+            &self,
+            _: Vec<String>,
+            _: &str,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn filter_metadata_schema_names(
+            &self,
+            _: Vec<String>,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn query_metric_names(
+            &self,
+            _: Vec<Matcher>,
+            _: &str,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn query_metric_names_by_labels(
+            &self,
+            _: Vec<Matcher>,
+            _: &str,
+            _: std::time::SystemTime,
+            _: std::time::SystemTime,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn query_label_values(
+            &self,
+            _: String,
+            _: String,
+            _: Vec<Matcher>,
+            _: std::time::SystemTime,
+            _: std::time::SystemTime,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        fn catalog_manager(&self) -> CatalogManagerRef {
+            unreachable!()
+        }
+    }
+
+    impl EvaluatedQueries for FixedScalarHandler {
+        fn evaluated_queries(&self) -> &Mutex<Vec<String>> {
+            &self.queries
+        }
+    }
+
+    /// The scalar a selector over several metrics produces is one value per step, so it is one
+    /// unlabeled series - not one series per metric, which is what evaluating the expression once
+    /// per metric and concatenating the answers reports.
+    #[tokio::test]
+    async fn range_query_reports_a_multi_metric_scalar_as_one_series() {
+        // cpu_user holds 10 at 0s and 11 at 15s, cpu_system 20 at 0s and 21 at 30s, with a 10s
+        // lookback: one sample at 15s and at 30s, none at 0s or 45s because both or neither metric
+        // holds one there.
+        for (query, expected) in [
+            (
+                r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
+                [f64::NAN, 11.0, 21.0, f64::NAN],
+            ),
+            (
+                r#"scalar(sum({__name__=~"cpu_user|cpu_system"}))"#,
+                [30.0, 11.0, 21.0, f64::NAN],
+            ),
+        ] {
+            let values = expected
+                .iter()
+                .enumerate()
+                .map(|(step, value)| (step as i64 * 15_000, *value))
+                .collect::<Vec<_>>();
+            let handler = Arc::new(FixedScalarHandler {
+                values,
+                queries: Mutex::new(Vec::new()),
+            });
+            let (response, queries) = evaluated_range_query(handler, query, Some(true)).await;
+
+            assert_eq!(vec![query.to_string()], queries, "{query}");
+            assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+
+            let json = serde_json::to_value(&response).unwrap();
+            assert_eq!("matrix", json["data"]["resultType"], "{query}");
+            let series = json["data"]["result"].as_array().unwrap();
+            assert_eq!(1, series.len(), "{query}: {series:?}");
+            assert_eq!(serde_json::json!({}), series[0]["metric"], "{query}");
+
+            let reported = series[0]["values"].as_array().unwrap();
+            assert_eq!(expected.len(), reported.len(), "{query}: {reported:?}");
+            for (index, expected) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    index as f64 * 15.0,
+                    reported[index][0].as_f64().unwrap(),
+                    "{query}"
+                );
+                let value = reported[index][1].as_str().unwrap().parse::<f64>().unwrap();
+                assert_eq!(expected.to_bits(), value.to_bits(), "{query}");
+            }
+        }
+    }
+
+    /// A selector that names several metrics is one expression: the plan that reads them together
+    /// evaluates it once, including what one table per evaluation cannot answer - the aggregate
+    /// over both, the scalar over both, and a function whose result must not carry one label set
+    /// twice.
+    #[tokio::test]
+    async fn range_query_evaluates_a_multi_metric_expression_as_written() {
+        for query in [
+            r#"{__name__=~"cpu_user|cpu_system"}"#,
+            r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
+            r#"sum({__name__=~"cpu_user|cpu_system"})"#,
+            r#"ceil({__name__=~"testmetric1|testmetric2"})"#,
+            r#"changes({__name__=~"testmetric1|testmetric2"}[1m])"#,
+            r#"-{__name__=~"testmetric1|testmetric2"}"#,
+        ] {
+            let handler = recording_handler(&["cpu_user", "cpu_system"], true);
+            let (response, queries) = evaluated_range_query(handler, query, Some(true)).await;
+            assert_eq!(vec![query.to_string()], queries, "{query}");
+            assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        }
+
+        // A selector that matches nothing is still one expression: the scalar over it is a series
+        // of NaN, not the empty result an enumeration of no metric names would answer.
+        let query = r#"scalar({__name__=~"no_such_metric_.+"})"#;
+        let (response, queries) =
+            evaluated_range_query(recording_handler(&[], true), query, Some(true)).await;
+        assert_eq!(vec![query.to_string()], queries, "{query}");
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+    }
+
+    /// The instant endpoint answers a selector over several metrics once as well.
+    #[tokio::test]
+    async fn instant_query_evaluates_a_multi_metric_expression_as_written() {
+        for (metric_names, query) in [
+            (
+                &["cpu_user", "cpu_system"][..],
+                r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
+            ),
+            (&[][..], r#"scalar({__name__=~"no_such_metric_.+"})"#),
+            (
+                &["cpu_user", "cpu_system"][..],
+                r#"{__name__=~"cpu_user|cpu_system"}"#,
+            ),
+        ] {
+            let handler = recording_handler(metric_names, true);
+            let (response, queries) = evaluated_instant_query(handler, query, Some(true)).await;
+            assert_eq!(vec![query.to_string()], queries, "{query}");
+            assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        }
+    }
+
+    /// Whether the statement is answered as written is the handler's answer, which is where the
+    /// engine-wide default lives: the HTTP layer keeps no route of its own.
+    #[tokio::test]
+    async fn query_dispatch_follows_the_planner_the_handler_reports() {
+        let query = r#"scalar({__name__=~"cpu_user|cpu_system"})"#;
+
+        // The request states the existing route, and the handler reports the fused-series one.
+        let handler = recording_handler(&["cpu_user", "cpu_system"], true);
+        let (_, queries) = evaluated_range_query(handler, query, Some(false)).await;
+        assert_eq!(vec![query.to_string()], queries, "{query}");
+
+        // The request asks for the fused-series route, and the handler reports the existing one.
+        let handler = recording_handler(&["cpu_user", "cpu_system"], false);
+        let (_, queries) = evaluated_range_query(handler, query, Some(true)).await;
+        assert_eq!(
+            vec![
+                r#"scalar({__name__="cpu_user"})"#.to_string(),
+                r#"scalar({__name__="cpu_system"})"#.to_string(),
+            ],
+            queries,
+            "{query}"
+        );
+    }
+
+    /// The existing planner needs one concrete `__name__` per query, so each metric is asked the
+    /// same expression, with the matcher narrowed to that metric.
+    #[tokio::test]
+    async fn legacy_planner_evaluates_one_metric_at_a_time() {
+        for (query, per_metric) in [
+            (
+                r#"{__name__=~"cpu_user|cpu_system"}"#,
+                [r#"{__name__="cpu_user"}"#, r#"{__name__="cpu_system"}"#],
+            ),
+            (
+                r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
+                [
+                    r#"scalar({__name__="cpu_user"})"#,
+                    r#"scalar({__name__="cpu_system"})"#,
+                ],
+            ),
+        ] {
+            let expected = per_metric
+                .iter()
+                .map(|query| query.to_string())
+                .collect::<Vec<_>>();
+            let (_, queries) = evaluated_range_query(
+                recording_handler(&["cpu_user", "cpu_system"], false),
+                query,
+                None,
+            )
+            .await;
+            assert_eq!(expected, queries, "range {query}");
+
+            let (_, queries) = evaluated_instant_query(
+                recording_handler(&["cpu_user", "cpu_system"], false),
+                query,
+                None,
+            )
+            .await;
+            assert_eq!(expected, queries, "instant {query}");
+        }
+    }
+
+    /// A query evaluated as written still needs the operation privilege and every table it names.
+    /// The tables it only discovers are the handler's to authorize, which is what a handler that
+    /// rejects an unresolved target list says nothing about.
+    #[tokio::test]
+    async fn query_evaluated_as_written_still_checks_its_permissions() {
+        for (query, deny_operation, denied_table) in [
+            (r#"scalar({__name__=~"cpu_user|cpu_system"})"#, true, None),
+            (r#"denied + {__name__=~"cpu.*"}"#, false, Some("denied")),
+        ] {
+            let handler = Arc::new(TestPrometheusHandler {
+                fused_series_planner: false,
+                catalog_manager: MemoryCatalogManager::new(),
+                deny_operation,
+                denied_table,
+                metric_names: vec!["cpu_user".to_string(), "cpu_system".to_string()],
+                label_metric_names: Vec::new(),
+                label_lookups: Mutex::new(Vec::new()),
+                queries: Mutex::new(Vec::new()),
+                ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
+            });
+            let (response, queries) = evaluated_range_query(handler, query, Some(true)).await;
+            assert_eq!(
+                Some(StatusCode::PermissionDenied),
+                response.status_code,
+                "{query}"
+            );
+            assert!(queries.is_empty(), "{query}: {queries:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_promql_timer_records_parse_errors() {
         let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: None,
@@ -3684,6 +4145,7 @@ mod tests {
 
     fn metadata_test_handler(manager: CatalogManagerRef) -> PrometheusHandlerRef {
         Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager,
             deny_operation: false,
             denied_table: Some("denied"),
@@ -3837,6 +4299,7 @@ mod tests {
             .unwrap();
 
         Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager,
             deny_operation: false,
             denied_table: None,
@@ -3980,6 +4443,7 @@ mod tests {
             .unwrap();
 
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager,
             deny_operation: false,
             denied_table: None,
@@ -4066,6 +4530,22 @@ mod tests {
                 promql: r#"{__name__="cpu_usage"}"#,
                 expected_metric: Some("cpu_usage"),
                 expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                // A matcher that is not an equality selects several metrics, so the statement
+                // names none of them and the plan names each series instead.
+                name: "metric with __name__ regex matcher",
+                promql: r#"{__name__=~"cpu.*"}"#,
+                expected_metric: None,
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "scalar over a __name__ regex matcher",
+                promql: r#"scalar({__name__=~"cpu.*"})"#,
+                expected_metric: None,
+                expected_type: ValueType::Scalar,
                 should_error: false,
             },
             TestCase {
@@ -4701,6 +5181,7 @@ mod tests {
         }
         let manager: CatalogManagerRef = manager;
         let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager.clone(),
             deny_operation: false,
             denied_table: Some(METRICS_EXEMPLARS_TABLE),
@@ -5253,6 +5734,7 @@ mod tests {
         let response = metadata_query(
             None,
             State(Arc::new(TestPrometheusHandler {
+                fused_series_planner: false,
                 catalog_manager: manager.clone(),
                 deny_operation: true,
                 denied_table: None,
@@ -5270,6 +5752,7 @@ mod tests {
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
 
         let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: manager,
             deny_operation: false,
             denied_table: Some("denied"),
