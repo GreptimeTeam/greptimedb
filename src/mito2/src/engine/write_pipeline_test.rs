@@ -52,9 +52,7 @@ use crate::engine::object_store_wal_test::{
 };
 use crate::engine::staging_test::enter_staging;
 use crate::region::MitoRegionRef;
-use crate::request::{
-    BackgroundNotify, OptionOutputTx, SenderWriteRequest, WorkerRequest, WriteRequest,
-};
+use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, put_rows, reopen_region,
     rows_schema,
@@ -98,13 +96,22 @@ fn put(
     rows: Rows,
     skip_wal: bool,
 ) -> JoinHandle<Result<AffectedRows, BoxedError>> {
-    let request = RegionPutRequest {
+    send_request(engine, region_id, put_request(rows, skip_wal))
+}
+
+fn put_request(rows: Rows, skip_wal: bool) -> RegionRequest {
+    RegionRequest::Put(RegionPutRequest {
         skip_wal,
         rows,
         hint: None,
         partition_expr_version: None,
-    };
-    send_request(engine, region_id, RegionRequest::Put(request))
+    })
+}
+
+/// Sends a request to the region's worker and returns once it is in the worker's channel.
+async fn submit_to_worker(engine: &MitoEngine, region_id: RegionId, request: WorkerRequest) {
+    let workers = &engine.inner.workers;
+    workers.submit_to_worker(region_id, request).await.unwrap();
 }
 
 fn flush(engine: &MitoEngine, region_id: RegionId) -> JoinHandle<Result<AffectedRows, BoxedError>> {
@@ -210,24 +217,11 @@ async fn test_inflight_write_is_invisible_until_durable() {
 
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
-    let (tx, mut write) = oneshot::channel();
-    let request = WriteRequest::new(
-        region_id,
-        OpType::Put,
-        rows_of(&schema, build_rows(0, 3)),
-        Some(region.metadata()),
-    )
-    .unwrap();
-    let request = WorkerRequest::Write(SenderWriteRequest {
-        sender: OptionOutputTx::from(tx),
-        request,
-    });
-    engine
-        .inner
-        .workers
-        .submit_to_worker(region_id, request)
-        .await
-        .unwrap();
+    let request = put_request(rows_of(&schema, build_rows(0, 3)), false);
+    let (request, mut write) =
+        WorkerRequest::try_from_region_request(region_id, request, Some(region.metadata()))
+            .unwrap();
+    submit_to_worker(&engine, region_id, request).await;
     assert_eq!(1, wait_paused(paused).await);
     assert!(write.try_recv().is_err());
     assert_eq!(0, count_rows(&engine, region_id).await);
@@ -1161,7 +1155,6 @@ async fn test_deferred_lease_work_waits_for_inflight_write() {
     promote_to_await_leader_lease(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
     *listener.region.lock().unwrap() = Some(region.clone());
-    let worker = engine.inner.workers.worker(region_id);
 
     // A write that skips the WAL pauses the worker with nothing in flight.
     log_store.hold_creates();
@@ -1179,14 +1172,12 @@ async fn test_deferred_lease_work_waits_for_inflight_write() {
         region_id,
         notify: BackgroundNotify::LeaderLeaseWaitEnded,
     };
-    engine
-        .inner
-        .workers
-        .submit_to_worker(region_id, notify)
-        .await
-        .unwrap();
-    let write = put_range(&engine, region_id, &schema, 1, 4);
-    wait_until(|| worker.queued_requests() == 2).await;
+    submit_to_worker(&engine, region_id, notify).await;
+    let request = put_request(rows_of(&schema, build_rows(1, 4)), false);
+    let (request, write) =
+        WorkerRequest::try_from_region_request(region_id, request, Some(region.metadata()))
+            .unwrap();
+    submit_to_worker(&engine, region_id, request).await;
     resume.send(()).unwrap();
     wait_parked(&log_store, 1).await;
 
