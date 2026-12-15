@@ -6622,6 +6622,9 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
                 }
                 | NativeExpr::ParameterizedAggregate {
                     input, parameter, ..
+                }
+                | NativeExpr::ParameterizedWindow {
+                    input, parameter, ..
                 } => {
                     sources(input, out);
                     sources(parameter, out);
@@ -7399,6 +7402,9 @@ async fn native_fused_three_selector_trees_bind_every_occurrence() {
                 }
                 | NativeExpr::ParameterizedAggregate {
                     input, parameter, ..
+                }
+                | NativeExpr::ParameterizedWindow {
+                    input, parameter, ..
                 } => {
                     child(input);
                     child(parameter);
@@ -7707,6 +7713,277 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
             find_fused_series(&plan).is_some(),
             "`{query}` reads whole series at a point, so it must stay native: {plan}"
         );
+    }
+}
+
+/// A window folding a parameter that reads no data needs no gather, so it reads the bare scan like
+/// the plain window it is: `quantile_over_time(time() / 120, some_metric[2m1s] @ 120)` answers each
+/// series where its input is read and no segment stands between them.
+#[tokio::test]
+async fn native_fused_data_free_parameter_window_plans_region_local() {
+    let query = "quantile_over_time(time() / 120, some_metric[2m1s] @ 120)";
+    let plan = build_native_fused_plan(query, true).await;
+    let display = plan.display_indent().to_string();
+    let fused = find_fused_series(&plan)
+        .unwrap_or_else(|| panic!("`{query}` left the native route: {display}"));
+    let NativeExpr::ParameterizedWindow { parameter, .. } = &fused.tree().root().expr else {
+        panic!("`{query}` is not a per-point fold: {display}");
+    };
+    assert!(parameter.is_data_free(), "`{query}`: {parameter:?}");
+    assert!(
+        matches!(
+            input_locality(fused.tree().root()),
+            InputLocality::PartitionLocal
+        ),
+        "`{query}` answers each series on its own: {display}"
+    );
+    let [LogicalPlan::TableScan(scan)] = fused.children() else {
+        panic!("`{query}` must read the bare scan: {display}");
+    };
+    assert_eq!("some_metric", scan.table_name.table());
+}
+
+/// Whether a per-point fold sits anywhere in `plan`, including inside a native tree.
+fn holds_parameterized_window(plan: &LogicalPlan) -> bool {
+    let own = match plan {
+        LogicalPlan::Extension(Extension { node }) => node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .is_some_and(|fused| {
+                fused
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(node.expr, NativeExpr::ParameterizedWindow { .. }))
+            }),
+        _ => false,
+    };
+    own || plan.inputs().into_iter().any(holds_parameterized_window)
+}
+
+/// The plans a `MergeScan` sends to a region, in the order the plan holds them.
+fn merge_scan_remote_inputs<'a>(plan: &'a LogicalPlan, inputs: &mut Vec<&'a LogicalPlan>) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(merge_scan) = node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+    {
+        inputs.push(merge_scan.input());
+    }
+    for input in plan.inputs() {
+        merge_scan_remote_inputs(input, inputs);
+    }
+}
+
+/// The native nodes of a plan, outermost first.
+fn fused_nodes<'a>(plan: &'a LogicalPlan, nodes: &mut Vec<&'a FusedSeries>) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+    {
+        nodes.push(fused);
+    }
+    for input in plan.inputs() {
+        fused_nodes(input, nodes);
+    }
+}
+
+/// The schema of the one table a region payload reads, which the payload's scans are resolved by.
+fn payload_table_schema(plan: &LogicalPlan) -> Option<datatypes::arrow::datatypes::SchemaRef> {
+    if let LogicalPlan::TableScan(scan) = plan {
+        return Some(Arc::new(scan.projected_schema.as_arrow().clone()));
+    }
+    plan.inputs().into_iter().find_map(payload_table_schema)
+}
+
+/// Encodes the region payload of `plan` the way a datanode receives it, and decodes it back.
+async fn round_trip_region_payload(plan: &LogicalPlan, query: &str) {
+    let bytes = DefaultSerializer::encoder()
+        .encode(plan)
+        .unwrap_or_else(|error| panic!("`{query}`: the region payload encodes: {error}"));
+    let schema = payload_table_schema(plan).unwrap_or_else(|| {
+        panic!(
+            "`{query}`: the payload reads a table: {}",
+            plan.display_indent()
+        )
+    });
+    let provider: Arc<dyn datafusion::datasource::TableProvider> = Arc::new(
+        MemTable::try_new(schema, vec![vec![]])
+            .unwrap_or_else(|error| panic!("`{query}`: the payload's table: {error}")),
+    );
+    let decoder = crate::QueryEngineContext::mock()
+        .new_plan_decoder()
+        .unwrap_or_else(|error| panic!("`{query}`: a plan decoder: {error}"));
+    let decoded = decoder
+        .decode(
+            bytes,
+            Arc::new(crate::dummy_catalog::DummyCatalogList::with_table_provider(
+                provider,
+            )),
+            false,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}`: the region payload decodes: {error}"));
+    // `RawSeriesSource` re-reads a decoded scan's filters through its own qualifier, so the nodes
+    // are compared by their payloads rather than by their display.
+    let mut encoded_nodes = Vec::new();
+    fused_nodes(plan, &mut encoded_nodes);
+    let mut decoded_nodes = Vec::new();
+    fused_nodes(&decoded, &mut decoded_nodes);
+    assert_eq!(
+        encoded_nodes.len(),
+        decoded_nodes.len(),
+        "`{query}`: the payload's native nodes"
+    );
+    for (encoded, decoded) in encoded_nodes.iter().zip(decoded_nodes) {
+        assert_eq!(
+            encoded.tree(),
+            decoded.tree(),
+            "`{query}`: the decoded tree is the encoded one"
+        );
+        assert_eq!(
+            (encoded.promql(), encoded.format()),
+            (decoded.promql(), decoded.format()),
+            "`{query}`: the decoded node keeps its text and format"
+        );
+    }
+}
+
+/// Asserts the payload carries a per-point fold's own node encoding: its envelope version and the
+/// variant index its postcard body starts with.
+fn assert_payload_carries_the_fold(plan: &LogicalPlan, query: &str) {
+    let mut nodes = Vec::new();
+    fused_nodes(plan, &mut nodes);
+    let folded = nodes
+        .into_iter()
+        .find(|fused| {
+            fused
+                .tree()
+                .root()
+                .any(&|node| matches!(node.expr, NativeExpr::ParameterizedWindow { .. }))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "`{query}`: the payload holds the fold: {}",
+                plan.display_indent()
+            )
+        });
+    let payload = folded
+        .serialize()
+        .unwrap_or_else(|error| panic!("`{query}`: the fold node encodes: {error}"));
+    assert!(payload.len() > 8, "`{query}`: the envelope and a body");
+    assert_eq!(
+        2,
+        u32::from_le_bytes(payload[..4].try_into().unwrap()),
+        "`{query}`: the payload's envelope version"
+    );
+    // `NativeExpr::ParameterizedWindow` is variant 19 (`native_tree_variants_are_positional`), so
+    // the body starts with it while a build that knows only variants up to 18 cannot read it.
+    assert_eq!(19, payload[8], "`{query}`: the body starts with the fold");
+    let plan_bytes = DefaultSerializer::encoder()
+        .encode(plan)
+        .unwrap_or_else(|error| panic!("`{query}`: the region payload encodes: {error}"));
+    assert!(
+        plan_bytes
+            .windows(payload.len())
+            .any(|window| window == payload.as_slice()),
+        "`{query}`: the region plan carries the node's own encoding"
+    );
+    let decoded = FusedSeries::deserialize(&payload)
+        .unwrap_or_else(|error| panic!("`{query}`: the fold node decodes: {error}"));
+    assert_eq!(
+        folded.tree().root().expr,
+        decoded.tree().root().expr,
+        "`{query}`: the fold node round-trips"
+    );
+}
+
+/// Where the dist analyzer leaves a per-point fold, and what it then sends to a region.
+///
+/// A parameter that reads no data needs no gather, so the fold reads its input where it is read: a
+/// statement that is only the fold - with or without a pointwise wrapper - keeps it above the merge
+/// scan, over whole series from the raw source. A gather above the fold cuts the fold out as a
+/// segment of its own, which the analyzer places in the region, so each region answers the folds of
+/// the series it holds and the frontend ranks their union. A parameter read from a whole vector keeps
+/// the fold above the merge scan, where the gather it needs already runs.
+#[tokio::test]
+async fn native_fused_data_free_parameter_window_placement_across_the_merge_scan() {
+    // The fixture engine, additionally planning distributed statements: each occurrence binds a raw
+    // series source, which is what the region boundary reads.
+    let state = QueryEngineState::new(
+        new_memory_catalog_manager().unwrap(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Plugins::default(),
+        QueryOptions::default(),
+    );
+    let analyze = |plan: LogicalPlan| {
+        datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+            &crate::dist_plan::DistPlannerAnalyzer::default(),
+            plan,
+            &datafusion_common::config::ConfigOptions::default(),
+        )
+        .unwrap()
+    };
+    for (query, remote) in [
+        (
+            "quantile_over_time(time() / 120, some_metric[2m1s] @ 120)",
+            false,
+        ),
+        (
+            "abs(quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+            false,
+        ),
+        (
+            "topk(1, quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+            true,
+        ),
+        (
+            "quantile_over_time(scalar(some_metric), some_metric[2m1s] @ 120)",
+            false,
+        ),
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            build_native_fused_table_provider().await,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let analyzed = analyze(plan);
+        // `MergeScanLogicalPlan::inputs` hides the payload, so the fold is only visible above the
+        // boundary when no region was handed it.
+        let above = holds_parameterized_window(&analyzed);
+        assert_eq!(
+            !remote,
+            above,
+            "`{query}` keeps the fold {} the merge scan: {}",
+            if above { "above" } else { "inside" },
+            analyzed.display_indent()
+        );
+        let mut inputs = Vec::new();
+        merge_scan_remote_inputs(&analyzed, &mut inputs);
+        assert!(
+            !inputs.is_empty(),
+            "`{query}` reads a region: {}",
+            analyzed.display_indent()
+        );
+        for input in inputs {
+            assert_eq!(
+                remote,
+                holds_parameterized_window(input),
+                "`{query}`: the fold's placement in a region payload: {}",
+                input.display_indent()
+            );
+            if remote {
+                assert_payload_carries_the_fold(input, query);
+            }
+            round_trip_region_payload(input, query).await;
+        }
     }
 }
 

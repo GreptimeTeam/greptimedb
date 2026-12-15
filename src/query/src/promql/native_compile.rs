@@ -156,10 +156,12 @@ const SUPPORTED: &str = "a selector — `x`, optionally with an `offset` — a r
                          `histogram_fraction` over any of them (`sort_desc(x)`, \
                          `absent(x{job=\"a\"})`, `absent_over_time(x{job=\"a\"}[5m])`, \
                          `histogram_quantile(0.9, rate(x[5m]))`); a range function's own \
-                         constants sit where that function takes them, before \
+                         arguments sit where that function takes them, before \
                          the matrix for `quantile_over_time(0.9, x[5m])` and after it for \
                          `predict_linear(x[5m], 300)` and \
-                         `double_exponential_smoothing(x[5m], 0.5, 0.1)`";
+                         `double_exponential_smoothing(x[5m], 0.5, 0.1)`, and a \
+                         `quantile_over_time` also takes a scalar read at each point, as in \
+                         `quantile_over_time(scalar(a), x[5m])`";
 
 /// Compiles a single-selector `stmt` into a tree that reads `input`, bound as floats.
 ///
@@ -1477,17 +1479,60 @@ fn window_call(
     }
     let selector_index = signature.selector_index();
     let argument = &args[selector_index];
-    let function = signature.bind(name, args)?;
-    match unparen(argument) {
+    // Whether the fold reads its number at every output point, as
+    // `quantile_over_time(scalar(a), m[5m])` does. Decided before anything is bound: the compiler
+    // records one input per selector in binding order, and the matrix comes before the φ.
+    let per_point = signature.reads_a_parameter(name, args)?;
+    let function = match per_point {
+        // Unused: the fold reads φ from its parameter, as a per-point `topk` carries an unused `k`.
+        true => RangeFunction::QuantileOverTime(0.0),
+        false => signature.bind(name, args)?,
+    };
+    let node = match unparen(argument) {
         PromExpr::MatrixSelector(MatrixSelector { vs, range }) => {
-            window_selection(context, function, vs, range)
+            window_selection(context, function, vs, range)?
         }
-        PromExpr::Subquery(subquery) => subquery_window(context, name, function, subquery),
-        other => Err(not_implemented(&format!(
-            "a call to `{name}` whose matrix is `{other}`, where it has to be a range \
-             selector like `x[5m]` or a subquery like `x[5m:1m]`"
-        ))),
+        PromExpr::Subquery(subquery) => subquery_window(context, name, function, subquery)?,
+        other => {
+            return Err(not_implemented(&format!(
+                "a call to `{name}` whose matrix is `{other}`, where it has to be a range \
+                 selector like `x[5m]` or a subquery like `x[5m:1m]`"
+            )));
+        }
+    };
+    if !per_point {
+        return Ok(node);
     }
+    parameterized_window(node, compile_expr(context, unparen(&args[0]))?)
+}
+
+/// Rebinds the window `node` to read `parameter` at every output grid point instead of a constant
+/// fold argument, as `quantile_over_time(scalar(a), m[5m])` does.
+fn parameterized_window(node: NativeNode, parameter: NativeNode) -> Result<NativeNode> {
+    let NativeExpr::Window { input, op } = node.expr else {
+        return Err(DataFusionError::Internal(
+            "a range function's argument did not compile to a window".to_string(),
+        ));
+    };
+    let NativeType::Scalar(grid) = &parameter.output else {
+        return Err(not_implemented(&format!(
+            "a range function whose parameter `{parameter:?}` does not evaluate to a scalar"
+        )));
+    };
+    if grid.spec() != op.output_grid.spec() {
+        return Err(not_implemented(
+            "a range function whose parameter is evaluated on a grid other than its own",
+        ));
+    }
+    let output = node.output;
+    Ok(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter: Box::new(parameter),
+        },
+        output,
+    })
 }
 
 /// Wraps the pointwise `op` (math, native histogram or label function) over `vector`; the output
@@ -2145,6 +2190,35 @@ impl RangeSignature {
         }
     }
 
+    /// Whether this signature reads its number at every output grid point rather than binding it as
+    /// a constant, as `quantile_over_time(scalar(a), m[5m])` does. Prometheus reads a function's
+    /// arguments at every step, so such a fold takes the φ of the point it answers.
+    ///
+    /// Errors on an argument no fold can read: a vector where a scalar is written, or a modifier on
+    /// a scalar operand, which the constant fold refuses too.
+    fn reads_a_parameter(self, name: &str, args: &[Box<PromExpr>]) -> Result<bool> {
+        if !matches!(self, Self::ConstantBeforeSelector(_)) {
+            return Ok(false);
+        }
+        let argument = unparen(&args[0]);
+        if constant_value(argument).is_some() {
+            return Ok(false);
+        }
+        if argument.value_type() != ValueType::Scalar {
+            return Err(not_implemented(&format!(
+                "`{name}`, whose first argument is `{argument}`, which is a {}, where the function \
+                 takes a scalar",
+                argument.value_type()
+            )));
+        }
+        // A modifier on a scalar operand has no meaning; the fold refuses it and names the position.
+        if matches!(argument, PromExpr::Binary(binary) if refuses_modifier(binary.modifier.as_ref()))
+        {
+            return Err(constant_argument_error(name, argument, 0));
+        }
+        Ok(true)
+    }
+
     /// Binds the function from arguments that already passed the arity check.
     fn bind(self, name: &str, args: &[Box<PromExpr>]) -> Result<RangeFunction> {
         Ok(match self {
@@ -2376,13 +2450,16 @@ fn arity_error(name: &str, signature: MathSignature, given: usize) -> DataFusion
 ///
 /// A quantile outside `[0, 1]` is not refused: Prometheus answers it with `-Inf` or `+Inf`.
 fn constant_argument(name: &str, argument: &PromExpr, position: usize) -> Result<f64> {
-    constant_value(argument).ok_or_else(|| {
-        not_implemented(&format!(
-            "`{name}`, whose {} is `{argument}`, where it has to be a constant expression this \
-             compiler folds to a number literal",
-            argument_position(position)
-        ))
-    })
+    constant_value(argument).ok_or_else(|| constant_argument_error(name, argument, position))
+}
+
+/// The refusal of an argument a function can only take as the number it folds to.
+fn constant_argument_error(name: &str, argument: &PromExpr, position: usize) -> DataFusionError {
+    not_implemented(&format!(
+        "`{name}`, whose {} is `{argument}`, where it has to be a constant expression this \
+         compiler folds to a number literal",
+        argument_position(position)
+    ))
 }
 
 /// Callers pass a literal position below three.

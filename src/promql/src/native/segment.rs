@@ -87,6 +87,7 @@ pub fn pointwise_operand(node: &NativeNode) -> bool {
         | NativeExpr::ParameterizedTopK { .. }
         | NativeExpr::ParameterizedHistogram { .. }
         | NativeExpr::ParameterizedAggregate { .. }
+        | NativeExpr::ParameterizedWindow { .. }
         | NativeExpr::Aggregate { .. }
         | NativeExpr::Vector { .. }
         | NativeExpr::Set { .. }

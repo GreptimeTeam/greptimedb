@@ -7309,6 +7309,215 @@ async fn distributed_native_promql_canonical_merge_over_partitioned_table() {
     );
 }
 
+/// `rows` ordered by timestamp and then by host, the order the expectations are written in.
+fn sorted_rows(mut rows: Vec<(i64, String, f64)>) -> Vec<(i64, String, f64)> {
+    rows.sort_by(|left, right| (left.0, left.1.as_str()).cmp(&(right.0, right.1.as_str())));
+    rows
+}
+
+/// Real two-datanode TCP acceptance for a per-point fold whose parameter reads no data.
+///
+/// Two hosts sit in different partitions of a host-partitioned metric table, so no region holds both.
+/// The fold is per series and runs where its input is read, and the ranking above it gathers the
+/// union on the frontend: the answer is the global first series of each step, and a region-local
+/// ranking would report one winner per region instead (as a second fused node in the plan). `abs`
+/// around the fold keeps the per-series answer, and a fragmenting time partition shows the fold
+/// reading whole series above the regions rather than one region's share of each.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_data_free_parameter_window_answers_globally() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_data_free_window")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    let rows_fixture = "('a',5,0),('a',4,60000),('a',3,120000),('a',2,180000),('a',1,240000), \
+         ('z',1,0),('z',2,60000),('z',4,120000),('z',6,180000),('z',8,240000)";
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE dist_dfw_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric \
+             WITH ('physical_metric_table'='true');
+             CREATE TABLE dist_dfw (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             ENGINE=metric WITH ('on_physical_table'='dist_dfw_phy');
+             CREATE TABLE dist_dfw_arg (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             ENGINE=metric WITH ('on_physical_table'='dist_dfw_phy');
+             CREATE TABLE dist_dfw_frag_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00') \
+             ENGINE=metric WITH ('physical_metric_table'='true');
+             CREATE TABLE dist_dfw_frag (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             ENGINE=metric WITH ('on_physical_table'='dist_dfw_frag_phy');
+             CREATE TABLE dist_dfw_frag_ctl_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             ENGINE=metric WITH ('physical_metric_table'='true');
+             CREATE TABLE dist_dfw_frag_ctl (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             ENGINE=metric WITH ('on_physical_table'='dist_dfw_frag_ctl_phy');
+             CREATE TABLE dist_dfw_solo_phy (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             ENGINE=metric WITH ('physical_metric_table'='true');
+             CREATE TABLE dist_dfw_solo (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host)) \
+             ENGINE=metric WITH ('on_physical_table'='dist_dfw_solo_phy');
+             INSERT INTO dist_dfw (host, val, ts) VALUES {rows_fixture};
+             INSERT INTO dist_dfw_solo (host, val, ts) VALUES {rows_fixture};
+             INSERT INTO dist_dfw_arg (host, val, ts) VALUES \
+             ('a',0,0),('a',0.25,60000),('a',0.5,120000),('a',0.75,180000),('a',1,240000);
+             INSERT INTO dist_dfw_frag (host, val, ts) VALUES {rows_fixture};
+             INSERT INTO dist_dfw_frag_ctl (host, val, ts) VALUES {rows_fixture}"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+
+    // `time() / 240` is 0, 0.25, 0.5, 0.75 and 1 at 0s..240s, and the 121 s window holds the samples
+    // the step reaches without an anchor. `a` falls while `z` rises, so the first series of a step
+    // changes from the series one region holds to the series the other one holds.
+    let query = |expression: &str| PromQuery {
+        query: expression.to_string(),
+        start: "0".to_string(),
+        end: "240".to_string(),
+        step: "60s".to_string(),
+        ..PromQuery::default()
+    };
+    let per_step = |values: [(f64, f64); 5]| {
+        let mut rows = Vec::with_capacity(10);
+        for (index, (a, z)) in values.into_iter().enumerate() {
+            rows.push((60_000 * index as i64, "a".to_string(), a));
+            rows.push((60_000 * index as i64, "z".to_string(), z));
+        }
+        rows
+    };
+    let winner = |values: [(i64, &str, f64); 5]| {
+        values
+            .iter()
+            .map(|(ts, host, value)| (*ts, (*host).to_string(), *value))
+            .collect::<Vec<_>>()
+    };
+    let folded = per_step([(5.0, 1.0), (4.25, 1.25), (4.0, 2.0), (3.5, 5.0), (3.0, 8.0)]);
+    let ranked = winner([
+        (0, "a", 5.0),
+        (60_000, "a", 4.25),
+        (120_000, "a", 4.0),
+        (180_000, "z", 5.0),
+        (240_000, "z", 8.0),
+    ]);
+
+    // The fold alone, and the same fold under `abs`: one native node above the merge scan, because
+    // the fold answers each series on its own, and every series of both regions comes back whole.
+    let fold = "quantile_over_time(time() / 240, dist_dfw[2m1s])";
+    for expression in [fold.to_string(), format!("abs({fold})")] {
+        let output = instance
+            .do_promql_query(&query(&expression), native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap();
+        let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+        let shape = native_plan_shape(plan);
+        assert_eq!(
+            (1, vec![2]),
+            (shape.fused, shape.regions_per_scan.clone()),
+            "the per-series fold is the statement's one native node over both regions: {expression}: \
+             {}",
+            datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(true)
+                .to_string()
+        );
+        assert_eq!(
+            folded,
+            sorted_rows(native_result_rows(output).await),
+            "{expression}"
+        );
+    }
+
+    // A ranking above the fold gathers, so the step's global first series answers it: one winner per
+    // step, which a region-local ranking could not give. Where the fold then runs depends on what a
+    // region may hold: a partitioned table's regions hold disjoint or partial series, so the cut reads
+    // the raw source above them; an unpartitioned table holds its series whole in one region, so the
+    // cut is the bare-scan segment that region receives.
+    for (expression, fused, regions) in [
+        (format!("topk(1, {fold})"), 2, vec![2]),
+        (
+            "topk(1, quantile_over_time(time() / 240, dist_dfw_solo[2m1s]))".to_string(),
+            1,
+            vec![1],
+        ),
+        // A parameter read from a whole vector needs its own gather, so the fold and the ranking stay
+        // in one frontend node over the two selectors' merge scans, and only the parameter's own
+        // selector is cut into a segment.
+        (
+            "topk(1, quantile_over_time(scalar(dist_dfw_arg), dist_dfw[2m1s]))".to_string(),
+            2,
+            vec![2, 2],
+        ),
+    ] {
+        let output = instance
+            .do_promql_query(&query(&expression), native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap();
+        let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+        let shape = native_plan_shape(plan);
+        assert_eq!(
+            (fused, regions),
+            (shape.fused, shape.regions_per_scan.clone()),
+            "the ranking gathers every region's fold: {expression}: {}",
+            datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(true)
+                .to_string()
+        );
+        assert_eq!(
+            ranked,
+            sorted_rows(native_result_rows(output).await),
+            "{expression}"
+        );
+    }
+
+    // Fragmented series: the time partition splits both series, so no region holds one whole. The
+    // fold reads them above the merge scan, which reconciles the fragments, and the answer is the
+    // control's over one region.
+    let fragmented = "abs(quantile_over_time(time() / 240, dist_dfw_frag[2m1s]))";
+    let control = "abs(quantile_over_time(time() / 240, dist_dfw_frag_ctl[2m1s]))";
+    let expected = sorted_rows(
+        native_result_rows(
+            instance
+                .do_promql_query(&query(control), native_query_context(true, 2))
+                .await
+                .remove(0)
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(
+        per_step([(5.0, 1.0), (4.25, 1.25), (4.0, 2.0), (3.5, 5.0), (3.0, 8.0)]),
+        expected,
+        "the control over one region defines every row: {control}"
+    );
+    let output = instance
+        .do_promql_query(&query(fragmented), native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap();
+    let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+    let shape = native_plan_shape(plan);
+    assert!(
+        shape.fused >= 1 && shape.routers >= 1,
+        "the fold reads whole series above the fragment router: {fragmented}: {}",
+        datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string()
+    );
+    assert_eq!(
+        expected,
+        sorted_rows(native_result_rows(output).await),
+        "{fragmented}"
+    );
+}
+
 /// The rows of the disjoint fixture, inserted into the logical tables `{prefix}_a` and
 /// `{prefix}_b`. Both hosts carry the same shape and land in different partitions.
 fn disjoint_fixture_inserts(prefix: &str) -> String {
@@ -18083,6 +18292,143 @@ async fn native_promql_dynamic_quantile() {
             .collect::<Vec<_>>(),
         vec![(0, 5.5), (600_000, 5.5), (1_200_000, 5.5)],
         "{folded}"
+    );
+}
+
+/// The values of a native `TQL EVAL` answer over series without labels, with the fused-route check
+/// every native case makes.
+async fn native_float_values(
+    instance: &Arc<Instance>,
+    observer: &NativePlanObserver,
+    sql: &str,
+) -> Vec<(i64, f64)> {
+    observer.clear();
+    let (columns, rows) = native_labelled_rows(native_tql_output(instance, sql, true).await).await;
+    assert!(
+        observer.fused().is_some(),
+        "the statement did not run natively: {sql}: {columns:?} {rows:?}"
+    );
+    assert!(
+        rows.iter().all(|(_, labels, _)| labels.is_empty()),
+        "`{sql}` reported labels: {rows:?}"
+    );
+    rows.into_iter().map(|(ts, _, value)| (ts, value)).collect()
+}
+
+/// A `quantile_over_time` whose φ is not a constant reads it at each TQL evaluation timestamp and
+/// folds the window its matrix anchored with that step's φ, as Prometheus does.
+///
+/// The fixtures are the upstream `at_modifier.test` block: `arg` holds 0, 0.5, 1 and 0.75 at 0s,
+/// 30s, 60s and 90s, and `metric` holds 1 to 5 at 0s..120s. Anchored at 2m the window holds all
+/// five samples at every step, so only that step's φ decides the answer - 1, 3, 5 and 4 for
+/// φ = 0, 0.5, 1 and 0.75 - and the subquery form folds the same window. Without the anchor the
+/// window follows the step and its answers interpolate as the window grows. A constant φ keeps the
+/// constant fold, and a φ that no sample answers still folds with the answer the window has.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_dynamic_quantile_over_time() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_dynamic_quantile_over_time",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE dyn_qot_arg (ts TIMESTAMP TIME INDEX, val DOUBLE);
+         INSERT INTO dyn_qot_arg (ts, val) VALUES (0, 0), (30000, 0.5), (60000, 1), (90000, 0.75);
+         CREATE TABLE dyn_qot_metric (ts TIMESTAMP TIME INDEX, val DOUBLE);
+         INSERT INTO dyn_qot_metric (ts, val) VALUES
+         (0, 1), (30000, 2), (60000, 3), (90000, 4), (120000, 5);
+         CREATE TABLE dyn_qot_up (ts TIMESTAMP TIME INDEX, val DOUBLE);
+         INSERT INTO dyn_qot_up (ts, val) VALUES (0, 1), (10000, 2), (20000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // `eval range from 0 to 1m30s step 30s`, and the same statement as an instant query at 0s.
+    let range = |query: &str| format!("TQL EVAL (0, 90, '30s') {query}");
+    let instant = |query: &str| format!("TQL EVAL (0, 0, '30s') {query}");
+    let steps = |values: [f64; 4]| {
+        vec![
+            (0, values[0]),
+            (30_000, values[1]),
+            (60_000, values[2]),
+            (90_000, values[3]),
+        ]
+    };
+
+    // The anchored selector: one window, folded once per step with that step's φ.
+    let anchored = "quantile_over_time(scalar(dyn_qot_arg), dyn_qot_metric[2m1s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(anchored)).await,
+        steps([1.0, 3.0, 5.0, 4.0]),
+        "{anchored}"
+    );
+    assert_eq!(
+        native_float_values(&instance, &observer, &instant(anchored)).await,
+        vec![(0, 1.0)],
+        "{anchored}"
+    );
+
+    // The anchored subquery: the same inner samples, on the subquery's own grid.
+    let anchored_subquery =
+        "quantile_over_time(scalar(dyn_qot_arg), dyn_qot_metric[2m1s:30s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(anchored_subquery)).await,
+        steps([1.0, 3.0, 5.0, 4.0]),
+        "{anchored_subquery}"
+    );
+    assert_eq!(
+        native_float_values(&instance, &observer, &instant(anchored_subquery)).await,
+        vec![(0, 1.0)],
+        "{anchored_subquery}"
+    );
+
+    // A φ that reads no data answers every partition alike, so the fold needs no gather:
+    // `time() / 120` is 0, 0.25, 0.5 and 0.75 at 0s, 30s, 60s and 90s, and the anchored window
+    // holds all five samples.
+    let data_free = "quantile_over_time(time() / 120, dyn_qot_metric[2m1s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(data_free)).await,
+        steps([1.0, 2.0, 3.0, 4.0]),
+        "{data_free}"
+    );
+
+    // A constant φ is the constant fold, which reads no parameter chunk.
+    let constant = "quantile_over_time(0.5, dyn_qot_metric[2m1s:30s] @ 2m)";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(constant)).await,
+        steps([3.0, 3.0, 3.0, 3.0]),
+        "{constant}"
+    );
+
+    // Without the anchor the window ends at each step, so it grows and the φ of that step picks
+    // from it: the median of 1; 1,2; 1,2,3; then the 0.75-quantile of 1,2,3,4.
+    let unanchored = "quantile_over_time(scalar(dyn_qot_arg), dyn_qot_metric[2m1s:30s])";
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(unanchored)).await,
+        steps([1.0, 1.5, 3.0, 3.25]),
+        "{unanchored}"
+    );
+
+    // A pointwise wrapper does not change the answer, and the tree still runs natively.
+    let wrapped = format!("abs({anchored})");
+    assert_eq!(
+        native_float_values(&instance, &observer, &range(&wrapped)).await,
+        steps([1.0, 3.0, 5.0, 4.0]),
+        "{wrapped}"
+    );
+
+    // The window anchored here holds no sample of `up`, which ends at 20s: the statement answers
+    // no row rather than a row per step.
+    let empty = "TQL EVAL (1111111, 1111111, '30s') \
+                 quantile_over_time(scalar(dyn_qot_up) + 1, {__name__=\"dyn_qot_up\"}[1h:1m] @ 1111111)";
+    observer.clear();
+    let (columns, rows) =
+        native_labelled_rows(native_tql_output(&instance, empty, true).await).await;
+    assert!(
+        rows.is_empty(),
+        "the empty window answered rows: {columns:?} {rows:?}"
     );
 }
 

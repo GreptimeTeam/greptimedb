@@ -168,6 +168,10 @@ fn describe(node: &NativeNode) -> String {
             text
         }
         NativeExpr::Window { op, .. } => window(op),
+        // The bound `φ` is unused, so it is left out.
+        NativeExpr::ParameterizedWindow { op, .. } => {
+            format!("{}, parameter per point", unbound_window(op))
+        }
         NativeExpr::Merge { .. } => "canonical label-set merge".to_string(),
         NativeExpr::Timestamp { .. } => "evaluation time".to_string(),
         NativeExpr::Map { op, .. } => {
@@ -319,9 +323,13 @@ fn aggregate_name(kind: AggregateKind) -> &'static str {
 
 /// A window: what it runs, over which range, and where it lands.
 fn window(op: &BoundWindow) -> String {
+    format!("{} {}", function(op.function), unbound_window(op))
+}
+
+/// The window's range, offset, anchor and output grid, without the function folded over it.
+fn unbound_window(op: &BoundWindow) -> String {
     format!(
-        "{} [{}ms]{} offset {} anchor {} on grid {}",
-        function(op.function),
+        "[{}ms]{} offset {} anchor {} on grid {}",
         op.window.range_ms,
         match op.window.modifier {
             Some(modifier) => format!(" {} lookback {}ms", modifier.name(), modifier.before_ms()),
@@ -442,6 +450,7 @@ fn kind(expr: &NativeExpr) -> &'static str {
         NativeExpr::Scalar(_) => "Scalar",
         NativeExpr::Instant { .. } => "Instant",
         NativeExpr::Window { .. } => "Window",
+        NativeExpr::ParameterizedWindow { .. } => "ParameterizedWindow",
         NativeExpr::Merge { .. } => "Merge",
         NativeExpr::Map { .. } => "Map",
         NativeExpr::Timestamp { .. } => "Timestamp",
@@ -489,6 +498,9 @@ fn child_segments(node: &NativeNode) -> Vec<(&NativeNode, Cow<'static, str>)> {
             child(&mut children, "parameter", parameter);
         }
         NativeExpr::ParameterizedAggregate {
+            input, parameter, ..
+        }
+        | NativeExpr::ParameterizedWindow {
             input, parameter, ..
         } => {
             child(&mut children, "input", input);

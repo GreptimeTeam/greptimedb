@@ -3037,6 +3037,16 @@ fn collect_selectors_with_set_operations<'a>(
                     collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
                 });
         }
+        // The compiler binds the matrix before a `quantile_over_time` φ, which it reads per point.
+        PromExpr::Call(call) if call.func.name == "quantile_over_time" => {
+            let Some((matrix, parameters)) = call.args.args.split_last() else {
+                return false;
+            };
+            return collect_selectors_with_set_operations(stmt, matrix, out, set_operations)
+                && parameters.iter().all(|parameter| {
+                    collect_selectors_with_set_operations(stmt, parameter, out, set_operations)
+                });
+        }
         PromExpr::Call(call) => {
             if matches!(call.func.name, "label_replace" | "label_join") {
                 let arity_valid = if call.func.name == "label_replace" {

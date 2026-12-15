@@ -29,7 +29,7 @@
 //! second per second, so the value it has to produce is exactly 1 (or 2) at every grid point and
 //! any position or finalization mistake shows up as a wrong, missing or duplicated row.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Display, Formatter};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -61,7 +61,9 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::TaskContext;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -653,6 +655,9 @@ fn declaring_orderings(tree: &NativeTree, orderings: &[SeriesOrdering]) -> Nativ
                 input, parameter, ..
             }
             | NativeExpr::ParameterizedAggregate {
+                input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
                 input, parameter, ..
             } => {
                 **input = rewrite(input, orderings, seen);
@@ -11386,4 +11391,563 @@ async fn the_two_entry_points_cannot_be_mixed_on_one_execution() {
     let message = error.to_string();
     assert!(message.contains("already read as frames"), "{message}");
     assert!(message.contains("cannot read it as chunks"), "{message}");
+}
+
+/// The points every parameterized-window experiment below evaluates on.
+const EXPERIMENT_POINTS: u64 = 4_096;
+/// What the timestamps of [`EXPERIMENT_POINTS`] take, which is what materializing that grid
+/// allocates.
+const EXPERIMENT_GRID_BYTES: usize = EXPERIMENT_POINTS as usize * std::mem::size_of::<i64>();
+/// The runtime consumer of the window every experiment here reads its charges off.
+const WINDOW_CHARGE: &str = "native.window at root";
+/// The runtime consumer of the `scalar(vector(0.5))` parameter.
+const SCALAR_PARAMETER_CHARGE: &str = "native.scalar_of at root.parameter";
+/// The runtime consumer of the `time()` inside the `time() / 120` parameter.
+const TIME_PARAMETER_CHARGE: &str = "native.time at root.parameter.left";
+
+/// A pool that records every reservation call against the consumer that made it, so a test can
+/// follow one node's charge across the run instead of only the running total.
+#[derive(Debug)]
+struct ChargeLogPool {
+    inner: GreedyMemoryPool,
+    calls: Mutex<Vec<(String, bool, usize)>>,
+    peak: AtomicUsize,
+}
+
+impl Display for ChargeLogPool {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "charge-log test pool")
+    }
+}
+
+impl ChargeLogPool {
+    fn new(bytes: usize) -> Self {
+        Self {
+            inner: GreedyMemoryPool::new(bytes),
+            calls: Mutex::new(Vec::new()),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    fn record(&self, reservation: &MemoryReservation, grew: bool, bytes: usize) {
+        if grew {
+            self.peak.fetch_max(
+                self.inner.reserved().saturating_add(bytes),
+                Ordering::SeqCst,
+            );
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push((reservation.consumer().name().to_string(), grew, bytes));
+    }
+
+    /// The most this pool was asked to hold at once.
+    fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    /// What the consumer called `name` holds now, from the charges and releases it made.
+    fn held(&self, name: &str) -> usize {
+        self.balances()
+            .into_iter()
+            .find(|(consumer, _)| consumer == name)
+            .map_or(0, |(_, bytes)| bytes)
+    }
+
+    /// Every amount the consumer called `name` was charged, in order.
+    fn charges(&self, name: &str) -> Vec<usize> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(consumer, grew, _)| consumer == name && *grew)
+            .map(|(_, _, bytes)| *bytes)
+            .collect()
+    }
+
+    fn balances(&self) -> Vec<(String, usize)> {
+        let calls = self.calls.lock().unwrap();
+        let mut balances: BTreeMap<&str, usize> = BTreeMap::new();
+        for (name, grew, bytes) in calls.iter() {
+            let balance = balances.entry(name.as_str()).or_default();
+            *balance = if *grew {
+                balance.saturating_add(*bytes)
+            } else {
+                balance.saturating_sub(*bytes)
+            };
+        }
+        balances
+            .into_iter()
+            .map(|(name, bytes)| (name.to_string(), bytes))
+            .collect()
+    }
+}
+
+impl MemoryPool for ChargeLogPool {
+    fn name(&self) -> &str {
+        "charge-log test pool"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.record(reservation, true, additional);
+        self.inner.grow(reservation, additional);
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
+        self.record(reservation, true, additional);
+        self.inner.try_grow(reservation, additional)
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.record(reservation, false, shrink);
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+}
+
+/// [`task_context`] over any pool, so an experiment can watch one.
+fn watched_task_context(pool: Arc<dyn MemoryPool>) -> Arc<TaskContext> {
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .build()
+        .expect("the runtime environment builds");
+    Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)))
+}
+
+/// The tree the region runs for `quantile_over_time(<parameter>, m[5m])` over `points` positions,
+/// every evaluated node on the one grid the compiler binds for the statement.
+fn parameterized_window_tree(
+    points: u64,
+    parameter: impl FnOnce(&Arc<EvalGrid>) -> NativeNode,
+) -> (NativeTree, Arc<EvalGrid>) {
+    let grid = Arc::new(
+        EvalGrid::try_deferred(
+            GridSpec::try_new(GRID_START, GRID_STEP, points).expect("the grid spec is legal"),
+        )
+        .expect("the grid is legal"),
+    );
+    let raw = NativeType::Samples(raw_schema());
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    }));
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: raw.clone(),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: raw,
+            }),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: RANGE_MS,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                // The input is raw samples, so it has no grid of its own.
+                input_grid: None,
+                output_grid: Arc::clone(&grid),
+            },
+            parameter: Box::new(parameter(&grid)),
+        },
+        output,
+    })
+    .expect("a parameterized window is a legal tree");
+    (tree, grid)
+}
+
+/// `scalar(vector(0.5))`: a scalar series on `grid` that reads no data, as the compiler binds the
+/// per-point φ of `quantile_over_time(scalar(vector(0.5)), m[5m])`.
+fn scalar_of_vector_of(grid: &Arc<EvalGrid>, value: f64) -> NativeNode {
+    NativeNode {
+        expr: NativeExpr::ScalarOf {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::VectorOf {
+                    input: Box::new(NativeNode {
+                        expr: NativeExpr::Scalar(BoundScalar { value }),
+                        output: NativeType::Scalar(Arc::clone(grid)),
+                    }),
+                },
+                output: NativeType::Samples(Arc::new(SeriesSchema {
+                    fields: Arc::from([FieldSpec { name: VALUE.into() }]),
+                    eval_grid: Some(Arc::clone(grid)),
+                })),
+            }),
+        },
+        output: NativeType::Scalar(Arc::clone(grid)),
+    }
+}
+
+/// `time() / 120`, as the compiler binds a composite per-point φ: the `time()` descendant
+/// materializes the grid it reads, and the binary above it carries a grid of its own.
+fn eval_time_over_minutes(grid: &Arc<EvalGrid>) -> NativeNode {
+    let constant = |value: f64| NativeNode {
+        expr: NativeExpr::Scalar(BoundScalar { value }),
+        output: NativeType::Scalar(Arc::clone(grid)),
+    };
+    NativeNode {
+        expr: NativeExpr::Binary {
+            left: Box::new(NativeNode {
+                expr: NativeExpr::EvalTime { date: None },
+                output: NativeType::Scalar(Arc::clone(grid)),
+            }),
+            right: Box::new(constant(120.0)),
+            matching: BinaryMatching {
+                op: BinaryOp::Div,
+                return_bool: false,
+                labels: MatchingLabels::Ignoring(Vec::new()),
+                cardinality: Cardinality::OneToOne,
+                fill: FillValues::default(),
+            },
+        },
+        output: NativeType::Scalar(Arc::clone(grid)),
+    }
+}
+
+/// The grid the fixture's window is evaluated on.
+fn window_grid(tree: &NativeTree) -> Arc<EvalGrid> {
+    let NativeExpr::ParameterizedWindow { op, .. } = &tree.root().expr else {
+        panic!("the root of the fixture is the parameterized window");
+    };
+    Arc::clone(&op.output_grid)
+}
+
+/// The grid the fixture's `time()` reads, which pays for the array it materializes.
+fn parameter_time_grid(tree: &NativeTree) -> Arc<EvalGrid> {
+    let NativeExpr::ParameterizedWindow { parameter, .. } = &tree.root().expr else {
+        panic!("the root of the fixture is the parameterized window");
+    };
+    let NativeExpr::Binary { left, .. } = &parameter.expr else {
+        panic!("the fixture's parameter is `time()` over another scalar");
+    };
+    match left.output.grid() {
+        Some(grid) => Arc::clone(grid),
+        None => panic!("the fixture's `time()` is evaluated on a grid"),
+    }
+}
+
+/// `tree` through the wire a distributed plan travels: the node's own envelope, decoded again.
+fn round_tripped(tree: NativeTree) -> FusedSeries {
+    let node = fused(tree);
+    let bytes = node.serialize().expect("the node encodes");
+    FusedSeries::deserialize(&bytes).expect("the node decodes")
+}
+
+/// One series with a sample at every one of `EXPERIMENT_POINTS` positions, in frames small enough
+/// that one poll of the node reads only a part of them.
+fn experiment_frames() -> Arc<dyn ExecutionPlan> {
+    let samples = (0..EXPERIMENT_POINTS as i64)
+        .map(|index| (GRID_START + index * GRID_STEP, index as f64 + 1.0))
+        .collect::<Vec<_>>();
+    let frames = samples
+        .chunks(32)
+        .enumerate()
+        .map(|(index, rows)| {
+            let last = (index + 1) * 32 >= EXPERIMENT_POINTS as usize;
+            frame(&series_chunk("web-1", rows, last))
+        })
+        .collect::<Vec<_>>();
+    memory_exec(frames)
+}
+
+/// The evaluation timestamps of the experiment's grid.
+fn experiment_timestamps() -> Vec<i64> {
+    (0..EXPERIMENT_POINTS as i64)
+        .map(|index| GRID_START + index * GRID_STEP)
+        .collect()
+}
+
+/// Runs `node`'s region over [`experiment_frames`] to its end, keeping the plan alive so the grids
+/// the tree carries can be read afterwards.
+async fn try_run_region(
+    node: FusedSeries,
+    pool: &Arc<ChargeLogPool>,
+) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<Row>)> {
+    let exec = plan_of(node, experiment_frames())?;
+    let context = watched_task_context(Arc::clone(pool) as Arc<dyn MemoryPool>);
+    let stream = exec.execute(0, context)?;
+    let batches = stream.try_collect::<Vec<_>>().await?;
+    Ok((exec, rows(&batches)))
+}
+
+/// [`try_run_region`] for a pool the run is known to fit.
+async fn run_region(
+    node: FusedSeries,
+    pool: &Arc<ChargeLogPool>,
+) -> (Arc<dyn ExecutionPlan>, Vec<Row>) {
+    try_run_region(node, pool)
+        .await
+        .expect("the region answers")
+}
+
+/// A materialized grid's timestamps hold [`EXPERIMENT_GRID_BYTES`], so a charge of exactly that
+/// many bytes is a grid charge rather than a chunk of one.
+fn grid_charges(pool: &ChargeLogPool, name: &str) -> usize {
+    pool.charges(name)
+        .into_iter()
+        .filter(|bytes| *bytes == EXPERIMENT_GRID_BYTES)
+        .count()
+}
+
+/// The decoded `quantile_over_time(scalar(vector(0.5)), m[5m])` keeps every grid of the plan apart,
+/// and the parameter's grid is never materialized: the charge its node releases when the parameter
+/// is dropped pays for the scalar chunk, which the window had already reserved a copy of, and for no
+/// array. Nothing materialized outlives the release, so nothing is missed.
+#[tokio::test]
+async fn parameter_grid_charge_of_a_round_tripped_scalar_parameter() {
+    let (tree, statement_grid) =
+        parameterized_window_tree(EXPERIMENT_POINTS, |grid| scalar_of_vector_of(grid, 0.5));
+    // The compiler binds one grid for the whole statement, so every evaluated node shares it.
+    assert!(Arc::ptr_eq(&window_grid(&tree), &statement_grid));
+
+    let decoded = round_tripped(tree);
+    let window = window_grid(decoded.tree());
+    assert_eq!(window.spec(), statement_grid.spec());
+    assert!(!window.is_materialized(), "a decoded grid starts deferred");
+    let window_weak = Arc::downgrade(&window);
+    drop(window);
+    drop(statement_grid);
+
+    let pool = Arc::new(ChargeLogPool::new(1 << 30));
+    let (exec, rows) = run_region(decoded, &pool).await;
+    assert_eq!(
+        0,
+        pool.held(SCALAR_PARAMETER_CHARGE),
+        "the dropped parameter kept a charge"
+    );
+    assert_eq!(
+        0,
+        grid_charges(&pool, SCALAR_PARAMETER_CHARGE),
+        "the scalar parameter paid for a grid array: {:?}",
+        pool.charges(SCALAR_PARAMETER_CHARGE)
+    );
+    // The one array the plan materializes is the window's, and the window pays for it.
+    assert_eq!(
+        1,
+        grid_charges(&pool, WINDOW_CHARGE),
+        "the window charged {} grid arrays: {:?}",
+        grid_charges(&pool, WINDOW_CHARGE),
+        pool.charges(WINDOW_CHARGE)
+    );
+    assert!(
+        window_weak
+            .upgrade()
+            .expect("the plan holds the window's grid")
+            .is_materialized(),
+        "the window's grid never materialized"
+    );
+    assert_eq!(
+        0,
+        pool.reserved(),
+        "a finished execution kept a reservation"
+    );
+    drop(exec);
+    assert!(
+        window_weak.upgrade().is_none(),
+        "the window's grid outlived the plan"
+    );
+    assert_eq!(
+        EXPERIMENT_POINTS as usize,
+        rows.len(),
+        "the fold answered {} points",
+        rows.len()
+    );
+    assert_eq!(
+        experiment_timestamps(),
+        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        "the fold answered at other times"
+    );
+}
+
+/// `quantile_over_time(time() / 120, m[5m])`: the `time()` descendant materializes the grid it is
+/// evaluated on, and the wire encodes a grid by its spec, so the decoded parameter's array is one of
+/// its own. The plan keeps that array alive after the parameter is dropped, and the window takes its
+/// charge over beside the one for the grid it is evaluated on.
+#[tokio::test]
+async fn parameter_grid_charge_of_a_round_tripped_composite_time_parameter() {
+    let (tree, statement_grid) =
+        parameterized_window_tree(EXPERIMENT_POINTS, eval_time_over_minutes);
+    assert!(Arc::ptr_eq(&window_grid(&tree), &statement_grid));
+    assert!(Arc::ptr_eq(&parameter_time_grid(&tree), &statement_grid));
+
+    let decoded = round_tripped(tree);
+    let window = window_grid(decoded.tree());
+    let paid = parameter_time_grid(decoded.tree());
+    assert!(
+        !Arc::ptr_eq(&window, &paid),
+        "the round trip kept one grid instance for both the window and its parameter"
+    );
+    assert_eq!(window.spec(), paid.spec());
+    let window_weak = Arc::downgrade(&window);
+    let paid_weak = Arc::downgrade(&paid);
+    drop(window);
+    drop(paid);
+    drop(statement_grid);
+
+    let pool = Arc::new(ChargeLogPool::new(1 << 30));
+    let (exec, answer) = run_region(decoded, &pool).await;
+    assert!(
+        grid_charges(&pool, TIME_PARAMETER_CHARGE) == 1,
+        "the parameter never paid for the grid it materialized: {:?}",
+        pool.charges(TIME_PARAMETER_CHARGE)
+    );
+    assert_eq!(
+        0,
+        pool.held(TIME_PARAMETER_CHARGE),
+        "the dropped parameter kept its charge"
+    );
+    // The window pays for both arrays the plan holds: the one it is evaluated on, and the one the
+    // dropped parameter's `time()` materialized.
+    assert_eq!(
+        2,
+        grid_charges(&pool, WINDOW_CHARGE),
+        "the window pays for {} of the two arrays its plan holds",
+        grid_charges(&pool, WINDOW_CHARGE)
+    );
+    assert!(
+        pool.peak() >= 2 * EXPERIMENT_GRID_BYTES,
+        "the region never held both arrays at once: it peaked at {} bytes",
+        pool.peak()
+    );
+    assert_eq!(
+        0,
+        pool.reserved(),
+        "a finished execution kept a reservation"
+    );
+    assert!(
+        paid_weak
+            .upgrade()
+            .expect("the plan holds the parameter's grid")
+            .is_materialized(),
+        "the parameter's grid was dropped with its node"
+    );
+    drop(exec);
+    assert!(
+        paid_weak.upgrade().is_none(),
+        "the parameter's grid outlived the plan"
+    );
+    assert!(
+        window_weak.upgrade().is_none(),
+        "the window's grid outlived the plan"
+    );
+    assert_eq!(
+        EXPERIMENT_POINTS as usize,
+        answer.len(),
+        "the fold answered {} points",
+        answer.len()
+    );
+    assert_eq!(
+        experiment_timestamps(),
+        answer.iter().map(|row| row.0).collect::<Vec<_>>(),
+        "the fold answered at other times"
+    );
+}
+
+/// A region's budget covers both arrays. The peak this run asks for is what the node admits, and a
+/// byte less is refused instead of letting an array nothing pays for through.
+#[tokio::test]
+async fn a_region_budget_covers_the_array_a_dropped_parameter_materialized() {
+    let probe = Arc::new(ChargeLogPool::new(1 << 30));
+    let (probe_exec, answer) = run_region(
+        round_tripped(parameterized_window_tree(EXPERIMENT_POINTS, eval_time_over_minutes).0),
+        &probe,
+    )
+    .await;
+    drop(probe_exec);
+    let peak = probe.peak();
+
+    let fits = Arc::new(ChargeLogPool::new(peak));
+    let (fitted, fitted_rows) = run_region(
+        round_tripped(parameterized_window_tree(EXPERIMENT_POINTS, eval_time_over_minutes).0),
+        &fits,
+    )
+    .await;
+    assert_eq!(answer, fitted_rows, "the budgeted run answered differently");
+    assert_eq!(0, fits.reserved(), "a complete run kept a reservation");
+    drop(fitted);
+
+    let short = Arc::new(ChargeLogPool::new(peak - 1));
+    let error = try_run_region(
+        round_tripped(parameterized_window_tree(EXPERIMENT_POINTS, eval_time_over_minutes).0),
+        &short,
+    )
+    .await
+    .expect_err("the run asks for more than it holds at once");
+    let message = error_chain(&error).to_lowercase();
+    assert!(
+        message.contains("memory")
+            || message.contains("reservation")
+            || message.contains("resource"),
+        "the run was refused for another reason: {message}"
+    );
+    assert_eq!(short.reserved(), 0, "a refused run kept its reservation");
+}
+
+/// The same tree bound in-process, as the compiler binds it: the parameter's `time()` reads the
+/// grid the window is evaluated on, which already materialized it, so the window takes that one
+/// charge over before the subtree is dropped and no array is counted twice.
+#[tokio::test]
+async fn parameter_grid_charge_of_an_in_process_composite_time_parameter() {
+    let (tree, statement_grid) =
+        parameterized_window_tree(EXPERIMENT_POINTS, eval_time_over_minutes);
+    let window = window_grid(&tree);
+    let paid = parameter_time_grid(&tree);
+    assert!(Arc::ptr_eq(&window, &paid));
+    assert!(Arc::ptr_eq(&window, &statement_grid));
+    let window_weak = Arc::downgrade(&window);
+    drop(window);
+    drop(paid);
+    drop(statement_grid);
+
+    let pool = Arc::new(ChargeLogPool::new(1 << 30));
+    let (exec, answer) = run_region(fused(tree), &pool).await;
+    assert_eq!(
+        0,
+        pool.held(TIME_PARAMETER_CHARGE),
+        "the dropped parameter kept its charge"
+    );
+    assert!(
+        window_weak
+            .upgrade()
+            .expect("the plan holds the shared grid")
+            .is_materialized(),
+        "the one grid the two sides name was not materialized by the run"
+    );
+    assert_eq!(
+        1,
+        grid_charges(&pool, WINDOW_CHARGE),
+        "the window did not take the dropped parameter's grid over once: {:?}",
+        pool.charges(WINDOW_CHARGE)
+    );
+    assert_eq!(
+        0,
+        pool.reserved(),
+        "a finished execution kept a reservation"
+    );
+    drop(exec);
+    assert!(
+        window_weak.upgrade().is_none(),
+        "the shared grid outlived the plan"
+    );
+    assert_eq!(
+        EXPERIMENT_POINTS as usize,
+        answer.len(),
+        "the fold answered {} points",
+        answer.len()
+    );
+    assert_eq!(
+        experiment_timestamps(),
+        answer.iter().map(|row| row.0).collect::<Vec<_>>(),
+        "the fold answered at other times"
+    );
 }

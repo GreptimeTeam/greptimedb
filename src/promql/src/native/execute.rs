@@ -450,9 +450,17 @@ impl MergeInput {
 pub(super) struct NodeBuffer {
     metrics: Arc<NodeMetrics>,
     reservation: MemoryReservation,
-    /// The bytes reserved for this node's grid timestamps, kept across every resize;
-    /// `None` until [`NodeBuffer::reserve_grid`] reserves them.
-    grid: Option<usize>,
+    /// The grid timestamps this node pays for, one entry per grid instance: what
+    /// [`NodeBuffer::reserve_grid`] materialized and what [`NodeBuffer::assume_grids`] took over.
+    grids: Vec<GridCharge>,
+}
+
+/// A node's charge for one grid instance's timestamps. Two `Arc<EvalGrid>`s of the same spec are two
+/// arrays, so the instance the node materialized decides whose charge it is; the spec cannot.
+#[derive(Clone, Copy)]
+struct GridCharge {
+    instance: usize,
+    bytes: usize,
 }
 
 impl NodeBuffer {
@@ -467,19 +475,43 @@ impl NodeBuffer {
         Self {
             metrics,
             reservation: consumer.register(pool),
-            grid: None,
+            grids: Vec::new(),
         }
     }
 
-    /// Reserves `grid`'s timestamps before this node first reads them, once per node. An
+    /// Reserves `grid`'s timestamps before this node first reads them, once per grid instance. An
     /// [`EvalGrid`] materializes them lazily and keeps them for the plan's lifetime, so the node
     /// that triggers materialization keeps the reservation; a grid already materialized was charged
-    /// by whoever did it. The `grid` record also short-circuits: a collecting window reserves on
+    /// by whoever did it. The `grids` record also short-circuits: a collecting window reserves on
     /// every chunk long before it materializes the grid at flush.
     pub(super) fn reserve_grid(&mut self, grid: &EvalGrid) -> Result<()> {
-        if self.grid.is_some() || grid.is_materialized() {
+        let instance = std::ptr::from_ref(grid).addr();
+        if grid.is_materialized() || self.grids.iter().any(|held| held.instance == instance) {
             return Ok(());
         }
+        self.charge_grid(grid)
+    }
+
+    /// Takes over the grid charges a caller has just dropped with the subtree that paid them: the
+    /// arrays they are for outlive that subtree, so their charge has to stay somewhere. A grid this
+    /// node already pays for is left alone, so an array two nodes of that subtree paid for is taken
+    /// over once.
+    fn assume_grids(&mut self, charges: &[GridCharge]) -> Result<()> {
+        for charge in charges {
+            if self
+                .grids
+                .iter()
+                .any(|held| held.instance == charge.instance)
+            {
+                continue;
+            }
+            self.grow(charge.bytes)?;
+            self.grids.push(*charge);
+        }
+        Ok(())
+    }
+
+    fn charge_grid(&mut self, grid: &EvalGrid) -> Result<()> {
         let len = usize::try_from(grid.spec().len).map_err(|_| {
             DataFusionError::Execution("grid length does not fit memory size".to_string())
         })?;
@@ -487,7 +519,10 @@ impl NodeBuffer {
             DataFusionError::Execution("grid timestamp size overflow".to_string())
         })?;
         self.grow(bytes)?;
-        self.grid = Some(bytes);
+        self.grids.push(GridCharge {
+            instance: std::ptr::from_ref(grid).addr(),
+            bytes,
+        });
         Ok(())
     }
 
@@ -498,12 +533,17 @@ impl NodeBuffer {
         Ok(())
     }
 
-    /// Sets the reservation to `bytes` plus the grid timestamps reserved by [`Self::reserve_grid`].
+    /// Sets the reservation to `bytes` plus the grid timestamps this node pays for.
     pub(super) fn resize(&mut self, bytes: usize) -> Result<()> {
         self.reservation
-            .try_resize(bytes.saturating_add(self.grid.unwrap_or(0)))?;
+            .try_resize(bytes.saturating_add(self.grid_bytes()))?;
         self.record();
         Ok(())
+    }
+
+    /// What of this node's reservation pays for grid timestamps, one array per instance.
+    fn grid_bytes(&self) -> usize {
+        self.grids.iter().map(|charge| charge.bytes).sum()
     }
 
     /// Gives `bytes` of what this node holds back to the pool.
@@ -2278,6 +2318,13 @@ fn scalar_schema(grid: Arc<EvalGrid>) -> SeriesSchema {
     }
 }
 
+/// The bytes one parameter value per point of a grid of `len` points takes, reserved before it
+/// exists.
+fn per_point_values_bytes(len: usize) -> Result<usize> {
+    len.checked_mul(std::mem::size_of::<Option<f64>>())
+        .ok_or_else(|| DataFusionError::Execution("per-point parameter size overflow".into()))
+}
+
 /// The bytes one value per point of `grid` takes in a chunk of its own, reserved before it exists.
 fn grid_chunk_bytes(grid: &EvalGrid) -> Result<usize> {
     let len = usize::try_from(grid.spec().len).map_err(|_| {
@@ -2642,6 +2689,21 @@ enum RuntimeOp {
         aggregate: AggregateRuntime,
         state: NodeState,
     },
+    ParameterizedWindow {
+        input: Box<RuntimeNode>,
+        // Taken and dropped once the evaluator holds the parameter it folds with.
+        parameter: Option<Box<RuntimeNode>>,
+        // `None` once `finish_windows` has consumed the evaluator.
+        window: Option<RangeEvaluator>,
+        merge: Option<MergeInput>,
+        // Raw chunks read before the parameter was installed, with the bytes each holds. The
+        // parameter is answered only once the input ended, so the folds wait for it here.
+        held: VecDeque<(NativeChunk, usize)>,
+        // What `held` is charged for, kept beside the queue so handing one chunk to a fold costs
+        // the same whichever chunk it is.
+        held_bytes: usize,
+        state: NodeState,
+    },
     ParameterizedHistogram {
         input: Box<RuntimeNode>,
         // Each parameter is taken and dropped after its scalar values are installed.
@@ -2925,6 +2987,37 @@ impl<'a> TreeBuilder<'a> {
                     input: Box::new(child),
                     window: Some(
                         RangeEvaluator::try_new(
+                            &input_schema,
+                            Arc::clone(&op.output_grid),
+                            op.window,
+                            op.function,
+                        )?
+                        .with_raw_time_unit(input_time_unit(input)),
+                    ),
+                    merge,
+                    state: new_state("window"),
+                }
+            }
+            NativeExpr::ParameterizedWindow {
+                input,
+                op,
+                parameter,
+            } => {
+                let child = self.build(input, at("input"))?;
+                let input_schema = samples_of(&input.output, "window consumes non-sample input")?;
+                let unification =
+                    unifies_its_own_contributions(input, &self.sources.tags, &self.sources.metrics);
+                let merge = matches!(unification, Some(false))
+                    .then(|| MergeInput::new(Arc::clone(&input_schema)));
+                // Input before parameter: the order the selector walk binds the two sources in.
+                let parameter = self.build(parameter, at("parameter"))?;
+                RuntimeOp::ParameterizedWindow {
+                    input: Box::new(child),
+                    parameter: Some(Box::new(parameter)),
+                    held: VecDeque::new(),
+                    held_bytes: 0,
+                    window: Some(
+                        RangeEvaluator::try_new_parameterized(
                             &input_schema,
                             Arc::clone(&op.output_grid),
                             op.window,
@@ -3247,16 +3340,21 @@ impl RuntimeNode {
             }
             RuntimeOp::ParameterizedTopK {
                 input,
-                parameter: topk_or_quantile,
+                parameter: per_point,
                 ..
             }
             | RuntimeOp::ParameterizedAggregate {
                 input,
-                parameter: topk_or_quantile,
+                parameter: per_point,
+                ..
+            }
+            | RuntimeOp::ParameterizedWindow {
+                input,
+                parameter: per_point,
                 ..
             } => {
                 operands[0] = Some((ChildRole::Input, input));
-                parameter = topk_or_quantile.as_deref();
+                parameter = per_point.as_deref();
             }
             RuntimeOp::ParameterizedHistogram {
                 input, parameters, ..
@@ -3313,16 +3411,21 @@ impl RuntimeNode {
             }
             RuntimeOp::ParameterizedTopK {
                 input,
-                parameter: topk_or_quantile,
+                parameter: per_point,
                 ..
             }
             | RuntimeOp::ParameterizedAggregate {
                 input,
-                parameter: topk_or_quantile,
+                parameter: per_point,
+                ..
+            }
+            | RuntimeOp::ParameterizedWindow {
+                input,
+                parameter: per_point,
                 ..
             } => {
                 operands[0] = Some(input);
-                parameter = topk_or_quantile.as_deref_mut();
+                parameter = per_point.as_deref_mut();
             }
             RuntimeOp::ParameterizedHistogram {
                 input, parameters, ..
@@ -3351,6 +3454,7 @@ impl RuntimeNode {
             | RuntimeOp::Instant { state, .. }
             | RuntimeOp::Merge { state, .. }
             | RuntimeOp::Window { state, .. }
+            | RuntimeOp::ParameterizedWindow { state, .. }
             | RuntimeOp::Map { state, .. }
             | RuntimeOp::ParameterizedMap { state, .. }
             | RuntimeOp::Timestamp { state, .. }
@@ -3379,12 +3483,23 @@ impl RuntimeNode {
             total.saturating_add(child.reserved_bytes())
         })
     }
+
+    /// Appends every grid charge this subtree holds: the caller that takes them over after dropping
+    /// the subtree skips the instances it already pays for.
+    fn grid_charges(&self, charges: &mut Vec<GridCharge>) {
+        if let Some(state) = self.state() {
+            charges.extend_from_slice(&state.buffer.grids);
+        }
+        for (_, child) in self.children() {
+            child.grid_charges(charges);
+        }
+    }
 }
 
 impl RuntimeNode {
     fn set_annotations(&mut self, collector: PromqlAnnotationCollector) {
         match &mut self.op {
-            RuntimeOp::Window { window, .. } => {
+            RuntimeOp::Window { window, .. } | RuntimeOp::ParameterizedWindow { window, .. } => {
                 if let Some(window) = window {
                     window.set_annotations(Some(collector.clone()));
                 }
@@ -3635,9 +3750,130 @@ impl RuntimeNode {
                         return Ok(None);
                     };
                     if let Some(output) = state
-                        .window(evaluator, merge, chunk)
+                        .window(evaluator, merge, chunk, 0)
                         .map_err(|error| state.context(error))?
                     {
+                        return Ok(Some(NativeChunk::Evaluated(output)));
+                    }
+                }
+            }
+            RuntimeOp::ParameterizedWindow {
+                input,
+                parameter,
+                window,
+                merge,
+                held,
+                held_bytes,
+                state,
+            } => {
+                let Some(evaluator) = window.as_mut() else {
+                    return Err(no_window());
+                };
+                if let Some(parameter_node) = parameter.as_mut() {
+                    // A whole grid of scalars is answered only once every input ended, so the folds
+                    // wait for it while this node drains its own input into `held`.
+                    let mut slot = None;
+                    let mut scalar_bytes = 0usize;
+                    while let Some(chunk) = parameter_node.pull(inputs, inputs_finished)? {
+                        state
+                            .hold_scalar(&mut scalar_bytes, &mut slot, chunk)
+                            .map_err(|error| state.context(error))?;
+                    }
+                    if !parameter_node.settled(inputs) {
+                        while let Some(chunk) = input.pull(inputs, inputs_finished)? {
+                            state
+                                .hold_raw(held, held_bytes, chunk)
+                                .map_err(|error| state.context(error))?;
+                        }
+                        return Ok(None);
+                    }
+                    let series = slot.ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "a window parameter produced no scalar".to_string(),
+                        )
+                    })?;
+                    let len = usize::try_from(evaluator.grid().spec().len).map_err(|_| {
+                        DataFusionError::Execution(
+                            "the window parameter's grid does not fit memory size".to_string(),
+                        )
+                    })?;
+                    if series.time.len() != len {
+                        return Err(DataFusionError::Execution(format!(
+                            "the window parameter covers {} point(s) of a grid of {len}",
+                            series.time.len()
+                        )));
+                    }
+                    // The series the values are read from is still charged, so the values are
+                    // reserved beside it before they are built.
+                    let values_bytes =
+                        per_point_values_bytes(len).map_err(|error| state.context(error))?;
+                    state
+                        .buffer
+                        .grow(values_bytes)
+                        .map_err(|error| state.context(error))?;
+                    let values = {
+                        let mut cursor = series.fields.as_slice()[0].cursor();
+                        let mut values = Vec::with_capacity(len);
+                        for row in 0..len {
+                            values.push(match cursor.try_at(row) {
+                                Some(SampleRef::Float(value)) => Some(value),
+                                _ => None,
+                            });
+                        }
+                        values
+                    };
+                    drop(series);
+                    state
+                        .buffer
+                        .reserve_grid(evaluator.grid())
+                        .map_err(|error| state.context(error))?;
+                    evaluator
+                        .set_point_parameters(values)
+                        .map_err(|error| state.context(error))?;
+                    // The values moved into the evaluator, which charges for them from here on.
+                    state
+                        .buffer
+                        .resize(evaluator.retained_bytes().saturating_add(*held_bytes))
+                        .map_err(|error| state.context(error))?;
+                    // Run the parameter's evaluators' truncation check now: `unclosed` cannot
+                    // reach this subtree once it is dropped.
+                    parameter_node.finish_windows()?;
+                    // A grid's timestamps stay materialized for the plan's lifetime, so every charge
+                    // the parameter subtree keeps for one has to stay in the plan once that subtree
+                    // is gone. A plan decoded from the wire binds one grid instance per position, so
+                    // the parameter's array can be another of the same shape than the window's.
+                    let mut parameter_grids = Vec::new();
+                    parameter_node.grid_charges(&mut parameter_grids);
+                    *parameter = None;
+                    state
+                        .buffer
+                        .assume_grids(&parameter_grids)
+                        .map_err(|error| state.context(error))?;
+                }
+                // Chunks queued by a flush of collected input go first.
+                if let Some(chunk) = state.take_output().map_err(|error| state.context(error))? {
+                    return Ok(Some(chunk));
+                }
+                loop {
+                    // A chunk read before the parameter arrived is folded first, in arrival order.
+                    let chunk = match held.pop_front() {
+                        Some((chunk, bytes)) => {
+                            *held_bytes = (*held_bytes).saturating_sub(bytes);
+                            state
+                                .buffer
+                                .shrink(bytes)
+                                .map_err(|error| state.context(error))?;
+                            chunk
+                        }
+                        None => match input.pull(inputs, inputs_finished)? {
+                            Some(chunk) => chunk,
+                            None => return Ok(None),
+                        },
+                    };
+                    // Every fold settles the reservation on what the evaluator retains, so the
+                    // chunks still held stay charged beside it through the fold.
+                    let folded = state.window(evaluator, merge, chunk, *held_bytes);
+                    if let Some(output) = folded.map_err(|error| state.context(error))? {
                         return Ok(Some(NativeChunk::Evaluated(output)));
                     }
                 }
@@ -3930,7 +4166,15 @@ impl RuntimeNode {
                     // Run the evaluators' truncation check now: `unclosed` cannot reach this
                     // subtree once it is dropped.
                     parameter_node.finish_windows()?;
+                    // A grid's timestamps outlive the parameter subtree, so this node keeps their
+                    // charge.
+                    let mut parameter_grids = Vec::new();
+                    parameter_node.grid_charges(&mut parameter_grids);
                     *parameter = None;
+                    state
+                        .buffer
+                        .assume_grids(&parameter_grids)
+                        .map_err(|error| state.context(error))?;
                 }
                 while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                     state
@@ -4014,7 +4258,15 @@ impl RuntimeNode {
                     // Run the evaluators' truncation check now: `unclosed` cannot reach this
                     // subtree once it is dropped.
                     parameter_node.finish_windows()?;
+                    // A grid's timestamps outlive the parameter subtree, so this node keeps their
+                    // charge.
+                    let mut parameter_grids = Vec::new();
+                    parameter_node.grid_charges(&mut parameter_grids);
                     *parameter = None;
+                    state
+                        .buffer
+                        .assume_grids(&parameter_grids)
+                        .map_err(|error| state.context(error))?;
                 }
                 while let Some(chunk) = input.pull(inputs, inputs_finished)? {
                     state
@@ -4182,9 +4434,9 @@ impl RuntimeNode {
                 ..
             } => state.queued.is_empty() && (*produced || literal.is_none()),
             // A collecting window still holding its merge input owes output.
-            RuntimeOp::Window { merge, state, .. } | RuntimeOp::Merge { merge, state, .. } => {
-                state.queued.is_empty() && merge.is_none()
-            }
+            RuntimeOp::Window { merge, state, .. }
+            | RuntimeOp::ParameterizedWindow { merge, state, .. }
+            | RuntimeOp::Merge { merge, state, .. } => state.queued.is_empty() && merge.is_none(),
             // Settled children are not enough: a whole-input kernel must also have run.
             RuntimeOp::Aggregate {
                 aggregate, state, ..
@@ -4213,7 +4465,9 @@ impl RuntimeNode {
     }
 
     /// Flushes every collecting window and merge whose input has settled, deepest first, so an
-    /// outer one never merges input still held below it. Returns whether anything was flushed.
+    /// outer one never merges input still held below it. A parameterized window flushes only after
+    /// its parameter is installed and the chunks it held are replayed into its merge. Returns
+    /// whether anything was flushed.
     fn flush_ready_merges(&mut self, inputs: &[InputSlot]) -> Result<bool> {
         let mut flushed = false;
         for child in self.children_mut() {
@@ -4242,6 +4496,27 @@ impl RuntimeNode {
                     .map_err(|error| state.context(error))?;
                 flushed = true;
             }
+            RuntimeOp::ParameterizedWindow {
+                input,
+                parameter,
+                window,
+                merge,
+                held,
+                state,
+                ..
+            } if merge.is_some()
+                && parameter.is_none()
+                && held.is_empty()
+                && input.settled(inputs) =>
+            {
+                let Some(evaluator) = window.as_mut() else {
+                    return Err(no_window());
+                };
+                state
+                    .flush_merge(evaluator, merge)
+                    .map_err(|error| state.context(error))?;
+                flushed = true;
+            }
             _ => {}
         }
         Ok(flushed)
@@ -4251,7 +4526,9 @@ impl RuntimeNode {
     fn any_merge_pending(&self) -> bool {
         matches!(
             &self.op,
-            RuntimeOp::Window { merge: Some(_), .. } | RuntimeOp::Merge { merge: Some(_), .. }
+            RuntimeOp::Window { merge: Some(_), .. }
+                | RuntimeOp::ParameterizedWindow { merge: Some(_), .. }
+                | RuntimeOp::Merge { merge: Some(_), .. }
         ) || self.children().any(|(_, child)| child.any_merge_pending())
     }
 
@@ -4282,6 +4559,7 @@ impl RuntimeNode {
             | RuntimeOp::Instant { .. }
             | RuntimeOp::Merge { .. }
             | RuntimeOp::Window { .. }
+            | RuntimeOp::ParameterizedWindow { .. }
             | RuntimeOp::Map { .. }
             | RuntimeOp::ParameterizedMap { .. }
             | RuntimeOp::Timestamp { .. }
@@ -4298,7 +4576,8 @@ impl RuntimeNode {
             .map(RuntimeNode::finish_windows)
             .fold(Ok(()), Result::and);
         let own = match &mut self.op {
-            RuntimeOp::Window { window, state, .. } => window
+            RuntimeOp::Window { window, state, .. }
+            | RuntimeOp::ParameterizedWindow { window, state, .. } => window
                 .take()
                 .map_or(Ok(()), |evaluator| {
                     state.buffer.reserve_grid(evaluator.grid())?;
@@ -4705,6 +4984,21 @@ impl NodeState {
         Ok(output)
     }
 
+    /// Keeps one input chunk in `held` until the node can fold it, charging its bytes first and
+    /// adding them to `held_bytes`.
+    fn hold_raw(
+        &mut self,
+        held: &mut VecDeque<(NativeChunk, usize)>,
+        held_bytes: &mut usize,
+        chunk: NativeChunk,
+    ) -> Result<()> {
+        let bytes = chunk.bytes();
+        self.buffer.grow(bytes)?;
+        *held_bytes = (*held_bytes).saturating_add(bytes);
+        held.push_back((chunk, bytes));
+        Ok(())
+    }
+
     /// Keeps a dynamic scalar operand's single closed chunk in `slot`, adding its bytes to `held`.
     fn hold_scalar(
         &mut self,
@@ -4755,13 +5049,16 @@ impl NodeState {
         Ok(())
     }
 
-    /// Feeds one chunk to this node's window. A collecting window only retains it until its input
-    /// ends; any other window evaluates it now.
+    /// Feeds one chunk to this node's window, keeping `beside` bytes — what the node holds
+    /// outside the evaluator, such as chunks still waiting in a queue — charged through the fold. A
+    /// collecting window only retains the chunk until its input ends; any other window evaluates it
+    /// now.
     fn window(
         &mut self,
         window: &mut RangeEvaluator,
         merge: &mut Option<MergeInput>,
         chunk: NativeChunk,
+        beside: usize,
     ) -> Result<Option<EvaluatedChunk>> {
         self.buffer.reserve_grid(window.grid())?;
         if let Some(merge) = merge.as_mut() {
@@ -4771,7 +5068,7 @@ impl NodeState {
                         .to_string(),
                 ));
             };
-            return self.collect(merge, window, chunk);
+            return self.collect(merge, window, chunk, beside);
         }
         let (positions, closing) = (chunk.positions(), chunk.is_last());
         let (fields, metric) = match &chunk {
@@ -4815,7 +5112,8 @@ impl NodeState {
         let output = match outcome {
             Ok(output) => output,
             Err(error) => {
-                self.buffer.resize(window.retained_bytes())?;
+                self.buffer
+                    .resize(window.retained_bytes().saturating_add(beside))?;
                 return Err(error);
             }
         };
@@ -4824,7 +5122,8 @@ impl NodeState {
             metrics.record_output(1, valid_values(output));
         }
         // Settle on what the evaluator retains, not on a per-chunk sum.
-        self.buffer.resize(window.retained_bytes())?;
+        self.buffer
+            .resize(window.retained_bytes().saturating_add(beside))?;
         Ok(output)
     }
 
@@ -5159,10 +5458,12 @@ impl NodeState {
         merge: &mut MergeInput,
         window: &RangeEvaluator,
         chunk: EvaluatedChunk,
+        beside: usize,
     ) -> Result<Option<EvaluatedChunk>> {
         self.collect_merge(merge, chunk)?;
         let retained = window.retained_bytes();
-        self.buffer.resize(retained.saturating_add(merge.bytes))?;
+        self.buffer
+            .resize(retained.saturating_add(merge.bytes).saturating_add(beside))?;
         Ok(None)
     }
 
