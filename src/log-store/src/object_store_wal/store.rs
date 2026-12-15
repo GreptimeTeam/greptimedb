@@ -1438,8 +1438,8 @@ async fn append_outcome(
     }
 }
 
-/// Answers an append and keeps when it was requested, which times its
-/// acknowledgement.
+/// Holds the sender of an append's answer and when the append was requested,
+/// which times the acknowledgement.
 struct AppendResponse {
     sender: oneshot::Sender<Result<AppendBatchResponse>>,
     requested_at: Instant,

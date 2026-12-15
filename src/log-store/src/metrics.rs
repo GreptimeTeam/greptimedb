@@ -204,9 +204,10 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// How long an append of the object store logstore waits for its
-    /// acknowledgement in the `durable` mode, which is the write latency a
-    /// caller sees.
+    /// How long an append of the object store logstore waits in the `durable`
+    /// mode, from its request until the store acknowledges it. The time until
+    /// the caller polls its ticket is not included, and an append whose caller
+    /// dropped the ticket before the acknowledgement is not observed.
     ///
     /// The wait is one seal plus every earlier object plus one create, so with
     /// the default 100ms flush interval it sits in the tens of milliseconds;

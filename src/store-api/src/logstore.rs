@@ -28,6 +28,8 @@ use futures::Stream;
 pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>, E>> + Send + 'a>>;
 
 /// Completes with the outcome of a batch submitted through [`LogStore::submit_batch`].
+/// It is `Sync` so that a task can keep pending tickets in its state and borrow
+/// that state across an await while staying `Send`.
 pub type AppendTicket<E> =
     Pin<Box<dyn Future<Output = Result<AppendBatchResponse, E>> + Send + Sync>>;
 
@@ -87,8 +89,10 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// ticket of a batch with entries succeeds only after every earlier ticket
     /// of the caller has completed, while it may fail before earlier ones
     /// complete.
-    /// A batch without entries completes at once, even while earlier tickets
-    /// are pending, so it is no barrier.
+    ///
+    /// The ticket of a batch without entries, once the store accepts the
+    /// submission, completes at once even while earlier tickets are pending,
+    /// so it is no barrier. A stopped store may still refuse such a batch.
     ///
     /// An implementation that returns a ticket before the append completes
     /// must assign entry ids itself: the caller may submit its next batch
