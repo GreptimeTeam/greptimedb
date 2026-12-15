@@ -688,8 +688,6 @@ fn math_drops_reserved_metadata_and_empty_labels_with_the_name() {
     assert_eq!(names, ["__other__", "host"]);
 }
 
-/// Time-varying scalars pair by absolute position; a point either one lacks has no result. Not
-/// reachable from a compiled tree, whose scalars cover the whole grid.
 #[test]
 fn rebuild_labels_reuses_clean_labels() {
     type Tags<'a> = &'a [(&'a str, &'a str)];
