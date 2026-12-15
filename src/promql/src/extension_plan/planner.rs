@@ -33,9 +33,9 @@ use store_api::region_engine::RawLabelSource;
 use table::table::scan::{RegionScanExec, SeriesScanExec};
 
 use crate::extension_plan::{
-    Absent, EmptyMetric, FrameRedeclare, FusedSeries, HistogramFold, InstantManipulate,
-    RangeManipulate, RawSeriesSource, RowSeriesSource, ScalarCalculate, SeriesDivide,
-    SeriesNormalize, UnionDistinctOn,
+    Absent, EmptyMetric, FusedSeries, HistogramFold, InstantManipulate, RangeManipulate,
+    RawSeriesSource, RowSeriesSource, ScalarCalculate, SeriesDivide, SeriesNormalize,
+    UnionDistinctOn,
 };
 
 pub struct PromExtensionPlanner;
@@ -82,8 +82,6 @@ impl ExtensionPlanner for PromExtensionPlanner {
                 physical_inputs,
                 session.config_options().execution.target_partitions,
             )
-        } else if let Some(node) = node.as_any().downcast_ref::<FrameRedeclare>() {
-            node.to_execution_plan(physical_inputs[0].clone()).map(Some)
         } else if let Some(node) = node.as_any().downcast_ref::<RawSeriesSource>() {
             plan_raw_series_source(
                 node,

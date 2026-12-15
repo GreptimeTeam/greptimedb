@@ -4276,118 +4276,58 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
     assert_eq!(legacy, expected, "{sql}");
 }
 
-/// Discovery across physical tables whose time indexes differ in unit answers in the finest one:
-/// each source's scan is bounded in its own unit, its frame is widened above that scan, and the
-/// union and the node above it read one unit.
+/// Discovery across physical tables whose time indexes differ in unit is deliberately unsupported:
+/// a native input carries one time unit, so answering would read one source's ticks in the other's.
+/// Fixing it needs a per-source rescale, and the planned one changes the `RawSeriesSource` wire
+/// format (#10767).
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_discovery_over_mixed_time_units() {
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+async fn native_promql_discovery_over_mixed_time_units_is_unsupported() {
+    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_discovery_mixed_units",
     ))
     .await;
     let instance = standalone.fe_instance().clone();
-    // `sensor_a` stores its time index in milliseconds and `sensor_b` in microseconds. 1s + 999us
-    // is a sample of its own, not one rounded into 1s.
     execute_all(
         &instance,
-        "CREATE TABLE mixed_phy_ms (ts TIMESTAMP(3) TIME INDEX, v DOUBLE) \
+        "CREATE TABLE mixed_phy_ms (ts TIMESTAMP TIME INDEX, v DOUBLE) \
              ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
          CREATE TABLE mixed_phy_us (ts TIMESTAMP(6) TIME INDEX, v DOUBLE) \
              ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
-         CREATE TABLE sensor_a (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, \
+         CREATE TABLE mixed_a (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
              TIME INDEX (ts), PRIMARY KEY (host)) \
              ENGINE=metric WITH (on_physical_table = 'mixed_phy_ms'); \
-         CREATE TABLE sensor_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, v DOUBLE NULL, \
+         CREATE TABLE mixed_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, v DOUBLE NULL, \
              TIME INDEX (ts), PRIMARY KEY (host)) \
              ENGINE=metric WITH (on_physical_table = 'mixed_phy_us'); \
-         INSERT INTO sensor_a (host, ts, v) VALUES ('a', 1000, 2), ('a', 2000, 4), \
-             ('a', -2000, 3), ('a', -1000, 6); \
-         INSERT INTO sensor_b (host, ts, v) VALUES ('b', 1000000, 20), ('b', 2000000, 40), \
-             ('b', 1000999, 41), ('b', -2000000, 30), ('b', -1000000, 60)",
+         INSERT INTO mixed_a (host, ts, v) VALUES ('a', 1000, 2); \
+         INSERT INTO mixed_b (host, ts, v) VALUES ('b', 1000000, 8)",
         QueryContext::arc(),
     )
     .await;
-
-    // A bare selector keeps every series' name and labels, whichever unit it came from.
-    observer.clear();
-    let rows = native_rows(
-        native_tql_output(
-            &instance,
-            r#"TQL EVAL (1, 2, '1s') {__name__=~"sensor_a|sensor_b"}"#,
-            true,
+    let mut ctx = QueryContext::with_db_name(None);
+    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
+    let declined = || {
+        query::metrics::NATIVE_PROMQL_DECLINED_TOTAL
+            .with_label_values(&["discovered_metrics_disagree_on_time_unit"])
+            .get()
+    };
+    let declined_before = declined();
+    let result = instance
+        .do_query(
+            r#"TQL EVAL (2, 2, '1s') count_over_time({host=~"a|b"}[2s])"#,
+            Arc::new(ctx),
         )
-        .await,
-        None,
-    )
-    .await;
-    assert_native_rows_plan(&observer);
+        .await
+        .remove(0);
     assert_eq!(
-        vec![
-            (1000, "host=a,__name__=sensor_a".to_string(), 2.0),
-            (1000, "host=b,__name__=sensor_b".to_string(), 20.0),
-            (2000, "host=a,__name__=sensor_a".to_string(), 4.0),
-            (2000, "host=b,__name__=sensor_b".to_string(), 40.0),
-        ],
-        rows
+        declined() - declined_before,
+        1,
+        "the native route must decline for the mixed units, not for another cause"
     );
-
-    // The aggregate crosses the two units at every step. A step of 500ms shows the microsecond
-    // source's sub-millisecond sample: at 1500ms it selects `41` at 1.000999s, so that sample is
-    // neither rounded into the 1s point nor dropped.
-    for (step, expected) in [
-        ("1s", vec![(1000, 22.0), (2000, 44.0)]),
-        ("500ms", vec![(1000, 22.0), (1500, 43.0), (2000, 44.0)]),
-    ] {
-        observer.clear();
-        let sum = native_scalar_rows(
-            native_tql_output(
-                &instance,
-                &format!(r#"TQL EVAL (1, 2, '{step}') sum({{__name__=~"sensor_a|sensor_b"}})"#),
-                true,
-            )
-            .await,
-        )
-        .await;
-        assert_native_rows_plan(&observer);
-        assert_eq!(expected, sum, "sum at {step}");
+    // The existing plan, which the statement keeps, refuses a nameless selector.
+    if let Ok(output) = result {
+        panic!("answered natively: {:?}", native_rows(output, None).await);
     }
-
-    // `scalar` of that sum reports the one element it folds.
-    observer.clear();
-    let scalar = native_scalar_rows(
-        native_tql_output(
-            &instance,
-            r#"TQL EVAL (1, 2, '1s') scalar(sum({__name__=~"sensor_a|sensor_b"}))"#,
-            true,
-        )
-        .await,
-    )
-    .await;
-    assert_native_rows_plan(&observer);
-    assert_eq!(vec![(1000, 22.0), (2000, 44.0)], scalar);
-
-    // A time before the epoch is placed on the same timeline as one after it.
-    observer.clear();
-    let rows = native_rows(
-        native_tql_output(
-            &instance,
-            r#"TQL EVAL ('-2', '-1', '1s') {__name__=~"sensor_a|sensor_b"}"#,
-            true,
-        )
-        .await,
-        None,
-    )
-    .await;
-    assert_native_rows_plan(&observer);
-    assert_eq!(
-        vec![
-            (-2000, "host=a,__name__=sensor_a".to_string(), 3.0),
-            (-2000, "host=b,__name__=sensor_b".to_string(), 30.0),
-            (-1000, "host=a,__name__=sensor_a".to_string(), 6.0),
-            (-1000, "host=b,__name__=sensor_b".to_string(), 60.0),
-        ],
-        rows
-    );
 }
 
 /// `output` with its stream read here: [`eval_text_rows`] blocks on the stream, which inside this
