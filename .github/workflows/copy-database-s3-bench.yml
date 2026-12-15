@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - bench/copy-database-s3-bench
+      - bench/copy-database-s3-bench-smoke
   workflow_dispatch:
     inputs:
       smoke:
@@ -109,7 +110,7 @@ permissions:
   contents: read
 
 env:
-  SMOKE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.smoke) || 'false' }}
+  SMOKE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.smoke) || format('{0}', endsWith(github.ref_name, '-smoke')) }}
   TOPOLOGY: ${{ inputs.topology || 'distributed' }}
   DATANODES: ${{ inputs.datanodes || '2' }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag || 'v1.4.0-beta.1' }}
