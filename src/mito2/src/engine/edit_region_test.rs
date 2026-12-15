@@ -2503,6 +2503,24 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
     samples.region_id = region_id;
     index.region_id = region_id;
     let region = engine.get_region(region_id).unwrap();
+    let other = RegionId::new(1, 2);
+    let before = region.manifest_ctx.manifest().await;
+    for (sample_region, index_region) in [(other, region_id), (region_id, other), (other, other)] {
+        let mut foreign_samples = samples.clone();
+        foreign_samples.region_id = sample_region;
+        let mut foreign_index = index.clone();
+        foreign_index.region_id = index_region;
+        let error = engine
+            .ingest_samples_with_series_index(region_id, foreign_samples, foreign_index, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+    }
+    let unchanged = region.manifest_ctx.manifest().await;
+    assert_eq!(before.manifest_version, unchanged.manifest_version);
+    assert!(unchanged.files.is_empty());
+    assert!(unchanged.series_indexes.is_empty());
+
     engine
         .ingest_samples_with_series_index(region_id, samples.clone(), index.clone(), 0)
         .await

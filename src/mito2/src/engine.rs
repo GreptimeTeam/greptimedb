@@ -704,6 +704,16 @@ impl MitoEngine {
         series_index: FileMeta,
         partition_expr_version: u64,
     ) -> Result<()> {
+        ensure!(
+            samples.region_id == region_id && series_index.region_id == region_id,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "Region-local samples and series index must belong to the target region, got {} and {}",
+                    samples.region_id, series_index.region_id
+                ),
+            }
+        );
         let edit = RegionEdit {
             files_to_add: vec![samples],
             series_indexes_to_add: vec![series_index],
