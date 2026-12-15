@@ -490,6 +490,16 @@ mod tests {
     }
 
     #[test]
+    fn test_partitioned_fst_config() {
+        let config: MitoConfig = toml::from_str("[inverted_index]").unwrap();
+        assert!(!config.inverted_index.experimental_partitioned_fst);
+        let config: MitoConfig =
+            toml::from_str("[inverted_index]\nexperimental_partitioned_fst = true").unwrap();
+        let restored: MitoConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(restored.inverted_index.experimental_partitioned_fst);
+    }
+
+    #[test]
     fn test_series_index_config() {
         assert_eq!(
             MitoConfig::default().experimental_series_index_maintenance_interval,
@@ -671,6 +681,8 @@ pub enum MemoryThreshold {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct InvertedIndexConfig {
+    /// Write partitioned FSTs for new inverted indexes. Readers always accept both formats.
+    pub experimental_partitioned_fst: bool,
     /// Whether to create the index on flush: automatically or never.
     pub create_on_flush: Mode,
     /// Whether to create the index on compaction: automatically or never.
@@ -694,6 +706,7 @@ impl Default for InvertedIndexConfig {
     #[allow(deprecated)]
     fn default() -> Self {
         Self {
+            experimental_partitioned_fst: false,
             create_on_flush: Mode::Auto,
             create_on_compaction: Mode::Auto,
             apply_on_query: Mode::Auto,

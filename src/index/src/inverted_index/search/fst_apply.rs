@@ -18,7 +18,25 @@ mod keys_apply;
 pub use intersection_apply::IntersectionFstApplier;
 pub use keys_apply::KeysFstApplier;
 
+use crate::Bytes;
 use crate::inverted_index::FstMap;
+
+pub(crate) enum BlockSearch<'a> {
+    Keys(&'a [Bytes]),
+    Scan(&'a IntersectionFstApplier),
+}
+
+/// Each block covers (previous, upper], including the empty key in the first block.
+pub(crate) trait BlockApplier: FstApplier {
+    fn select(&self, previous: Option<&[u8]>, upper: &[u8]) -> Option<BlockSearch<'_>>;
+}
+
+#[cfg(test)]
+impl BlockApplier for MockFstApplier {
+    fn select(&self, _: Option<&[u8]>, _: &[u8]) -> Option<BlockSearch<'_>> {
+        unreachable!()
+    }
+}
 
 /// A trait for objects that can process a finite state transducer (FstMap) and return
 /// associated values.

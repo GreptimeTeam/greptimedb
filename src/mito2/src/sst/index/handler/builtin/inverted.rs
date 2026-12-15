@@ -133,14 +133,17 @@ impl PlannedIndex for InvertedPlan {
             return Ok(None);
         }
         // Segments may span row groups; readers split them at row group boundaries.
-        Ok(Some(Box::new(InvertedIndexer::new(
-            context.output.file_id(),
-            context.metadata,
-            context.intermediate_manager.clone(),
-            self.config.mem_threshold_on_create(),
-            self.segment_row_count,
-            targets,
-        ))))
+        Ok(Some(Box::new(
+            InvertedIndexer::new(
+                context.output.file_id(),
+                context.metadata,
+                context.intermediate_manager.clone(),
+                self.config.mem_threshold_on_create(),
+                self.segment_row_count,
+                targets,
+            )
+            .with_partitioned_fst(self.config.experimental_partitioned_fst),
+        )))
     }
 
     fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {

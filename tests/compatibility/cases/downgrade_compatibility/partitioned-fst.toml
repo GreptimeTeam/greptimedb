@@ -1,0 +1,3 @@
+[[region_engine]]
+[region_engine.mito.inverted_index]
+experimental_partitioned_fst = true

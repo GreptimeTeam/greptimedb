@@ -23,7 +23,7 @@ use datatypes::vectors::Helper;
 use index::inverted_index::create::InvertedIndexCreator;
 use index::inverted_index::create::sort::external_sort::ExternalSorter;
 use index::inverted_index::create::sort_create::SortIndexCreator;
-use index::inverted_index::format::writer::InvertedIndexBlobWriter;
+use index::inverted_index::format::writer::{InvertedIndexBlobWriter, InvertedIndexWriter};
 use index::target::IndexTarget;
 use mito_codec::index::{IndexValueCodec, IndexValuesCodec};
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
@@ -48,7 +48,7 @@ use crate::sst::index::column::{column_index_rows, extract_json_type_hint_values
 use crate::sst::index::intermediate::{
     IntermediateLocation, IntermediateManager, TempFileProvider,
 };
-use crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
+use crate::sst::index::inverted_index::{INDEX_BLOB_TYPE, INDEX_BLOB_TYPE_V2};
 use crate::sst::index::primary_key::PrimaryKeyRuns;
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::{ByteCount, RowCount, Statistics};
@@ -61,6 +61,9 @@ const PIPE_BUFFER_SIZE_FOR_SENDING_BLOB: usize = 8192;
 
 /// `InvertedIndexer` creates inverted index for SST files.
 pub struct InvertedIndexer {
+    segment_row_count: NonZeroUsize,
+    fst_block_size: Option<NonZeroUsize>,
+
     /// The index creator.
     index_creator: Box<dyn InvertedIndexCreator>,
     /// The provider of intermediate files.
@@ -126,6 +129,8 @@ impl InvertedIndexer {
             .collect();
         Self {
             codec,
+            segment_row_count,
+            fst_block_size: None,
             index_creator,
             temp_file_provider,
             value_buf: vec![],
@@ -136,6 +141,12 @@ impl InvertedIndexer {
             index_targets,
             metadata: metadata.clone(),
         }
+    }
+
+    pub(crate) fn with_partitioned_fst(mut self, enabled: bool) -> Self {
+        const BLOCK_SIZE: NonZeroUsize = NonZeroUsize::new(512 * 1024).unwrap();
+        self.fst_block_size = enabled.then_some(BLOCK_SIZE);
+        self
     }
 
     /// Updates index with a batch of rows.
@@ -412,17 +423,22 @@ impl InvertedIndexer {
 
         let (tx, rx) = duplex(PIPE_BUFFER_SIZE_FOR_SENDING_BLOB);
         let mut index_writer = InvertedIndexBlobWriter::new(tx.compat_write());
+        let key = if let Some(size) = self.fst_block_size {
+            index_writer = index_writer.with_fst_block_size(size);
+            INDEX_BLOB_TYPE_V2
+        } else {
+            INDEX_BLOB_TYPE
+        };
+        let creator = &mut self.index_creator;
 
         let (index_finish, puffin_add_blob) = futures::join!(
             // TODO(zhongzc): config bitmap type
-            self.index_creator
-                .finish(&mut index_writer, index::bitmap::BitmapType::Roaring),
-            puffin_writer.put_blob(
-                INDEX_BLOB_TYPE,
-                rx.compat(),
-                PutOptions::default(),
-                Default::default(),
-            )
+            async move {
+                creator
+                    .finish(&mut index_writer, index::bitmap::BitmapType::Roaring)
+                    .await
+            },
+            puffin_writer.put_blob(key, rx.compat(), PutOptions::default(), Default::default(),)
         );
 
         match (
@@ -442,6 +458,26 @@ impl InvertedIndexer {
             }
         }
 
+        if self.fst_block_size.is_some() {
+            // V1 covers zero rows. The legacy Parquet reader rejects this selection
+            // for any non-empty SST before pruning or caching it. Reporting the SST
+            // row count here would let v1.2.x treat missing columns as no matches.
+            let mut empty = Vec::new();
+            InvertedIndexBlobWriter::new(&mut empty)
+                .finish(0, self.segment_row_count)
+                .await
+                .context(IndexFinishSnafu)?;
+            let bytes = puffin_writer
+                .put_blob(
+                    INDEX_BLOB_TYPE,
+                    futures::io::Cursor::new(empty),
+                    PutOptions::default(),
+                    Default::default(),
+                )
+                .await
+                .context(PuffinAddBlobSnafu)?;
+            guard.inc_byte_count(bytes);
+        }
         Ok(())
     }
 
@@ -587,6 +623,7 @@ mod tests {
         prefix: &str,
         rows: BTreeSet<(&'static str, i32, [u64; 2])>,
         sst_indexed_column_ids: HashSet<ColumnId>,
+        block_size: Option<NonZeroUsize>,
     ) -> impl Fn(DfExpr) -> BoxFuture<'static, Vec<usize>> {
         let (d, factory) = PuffinManagerFactory::new_for_test_async(prefix).await;
         let table_dir = "table0".to_string();
@@ -611,6 +648,7 @@ mod tests {
                 .collect(),
         );
 
+        creator.fst_block_size = block_size;
         for (str_tag, i32_tag, u64_field) in &rows {
             let mut batch = new_batch(str_tag, *i32_tag, u64_field.iter().copied());
             creator.update(&mut batch).await.unwrap();
@@ -627,6 +665,45 @@ mod tests {
         let (row_count, _) = creator.finish(&mut writer).await.unwrap();
         assert_eq!(row_count, rows.len() * segment_row_count);
         writer.finish().await.unwrap();
+
+        if block_size.is_some() {
+            use index::inverted_index::search::index_apply::{
+                IndexApplier, IndexNotFoundStrategy, PredicatesIndexApplier, SearchContext,
+            };
+            let reader = puffin_manager.reader(&index_id).await.unwrap();
+            let v1 = reader
+                .blob(INDEX_BLOB_TYPE)
+                .await
+                .unwrap()
+                .reader()
+                .await
+                .unwrap();
+            let mut legacy = InvertedIndexBlobReader::new(v1);
+            let predicate = Predicate::InList(InListPredicate {
+                list: BTreeSet::from([b"a".to_vec()]),
+            });
+            let query =
+                PredicatesIndexApplier::try_from(vec![("1".into(), vec![predicate])]).unwrap();
+            for index_not_found_strategy in [
+                IndexNotFoundStrategy::ReturnEmpty,
+                IndexNotFoundStrategy::Ignore,
+            ] {
+                let output = query
+                    .apply(
+                        SearchContext {
+                            index_not_found_strategy,
+                        },
+                        &mut legacy,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let selection = crate::sst::parquet::row_selection::RowGroupSelection::from_inverted_index_apply_output(
+                    3, row_count.div_ceil(3), row_count, output,
+                );
+                assert!(selection.is_none());
+            }
+        }
 
         move |expr| {
             let _d = &d;
@@ -660,6 +737,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_partitioned_fst_and_legacy_scan() {
+        let apply = build_applier_factory(
+            "partitioned_fst_and_legacy_scan",
+            BTreeSet::from([("a", 1, [1, 2]), ("b", 2, [3, 4]), ("c", 3, [5, 6])]),
+            HashSet::from([1, 2, 4]),
+            NonZeroUsize::new(1),
+        )
+        .await;
+        assert_eq!(apply(col("tag_i32").eq(lit(2))).await, vec![1]);
+        assert_eq!(apply(col("field_u64").gt(lit(3u64))).await, vec![1, 2]);
+    }
+
+    #[tokio::test]
     async fn test_create_and_query_missing_index() {
         let rows = BTreeSet::from_iter([("aaa", 1, [1, 2]), ("bbb", 2, [3, 4])]);
         // The SST predates enabling indexes on tag_i32 and field_u64.
@@ -667,6 +757,7 @@ mod tests {
             "test_create_and_query_missing_index_",
             rows,
             HashSet::from([1]),
+            None,
         )
         .await;
 
@@ -864,6 +955,7 @@ mod tests {
             "test_create_and_query_get_key_",
             rows,
             HashSet::from([1, 2, 4]),
+            None,
         )
         .await;
 
@@ -912,6 +1004,7 @@ mod tests {
             "test_create_and_query_range_",
             rows,
             HashSet::from([1, 2, 4]),
+            None,
         )
         .await;
 
@@ -954,6 +1047,7 @@ mod tests {
             "test_create_and_query_comparison_",
             rows,
             HashSet::from([1, 2, 4]),
+            None,
         )
         .await;
 
@@ -1040,6 +1134,7 @@ mod tests {
             "test_create_and_query_regex_",
             rows,
             HashSet::from([1, 2, 4]),
+            None,
         )
         .await;
 

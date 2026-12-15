@@ -27,7 +27,7 @@ use crate::inverted_index::FstMap;
 use crate::inverted_index::error::{
     EmptyPredicatesSnafu, IntersectionApplierWithInListSnafu, ParseDFASnafu, Result,
 };
-use crate::inverted_index::search::fst_apply::FstApplier;
+use crate::inverted_index::search::fst_apply::{BlockApplier, BlockSearch, FstApplier};
 use crate::inverted_index::search::predicate::{Predicate, Range};
 
 /// `IntersectionFstApplier` applies intersection operations on an FstMap using specified ranges and regex patterns.
@@ -37,6 +37,7 @@ pub struct IntersectionFstApplier {
 
     /// A list of `Dfa` compiled from regular expression patterns.
     dfas: Vec<DfaFstAutomaton>,
+    prefix: Option<String>,
 }
 
 #[derive(Debug)]
@@ -81,12 +82,40 @@ impl fst::Automaton for DfaFstAutomaton {
 impl IntersectionFstApplier {
     fn new(ranges: Vec<Range>, dfas: Vec<DFA<Vec<u32>>>) -> Self {
         let dfas = dfas.into_iter().map(DfaFstAutomaton).collect();
-        Self { ranges, dfas }
+        Self {
+            ranges,
+            dfas,
+            prefix: None,
+        }
     }
 }
 
-impl FstApplier for IntersectionFstApplier {
-    fn apply(&self, fst: &FstMap) -> Vec<u64> {
+impl BlockApplier for IntersectionFstApplier {
+    fn select(&self, previous: Option<&[u8]>, upper: &[u8]) -> Option<BlockSearch<'_>> {
+        // A previous fence inside the prefix still leaves possible matches in this block.
+        if let Some(prefix) = self.prefix.as_deref().map(str::as_bytes)
+            && (upper < prefix || previous.is_some_and(|p| p > prefix && !p.starts_with(prefix)))
+        {
+            return None;
+        }
+        for range in &self.ranges {
+            if let Some(lo) = &range.lower
+                && (lo.value.as_slice() > upper || (!lo.inclusive && lo.value.as_slice() == upper))
+            {
+                return None;
+            }
+            if let (Some(hi), Some(prev)) = (&range.upper, previous)
+                && hi.value.as_slice() <= prev
+            {
+                return None;
+            }
+        }
+        Some(BlockSearch::Scan(self))
+    }
+}
+
+impl IntersectionFstApplier {
+    pub(crate) fn scan(&self, fst: &fst::Map<impl AsRef<[u8]>>) -> Vec<u64> {
         let mut op = OpBuilder::new();
 
         for range in &self.ranges {
@@ -120,6 +149,12 @@ impl FstApplier for IntersectionFstApplier {
         }
         values
     }
+}
+
+impl FstApplier for IntersectionFstApplier {
+    fn apply(&self, fst: &FstMap) -> Vec<u64> {
+        self.scan(fst)
+    }
 
     fn memory_usage(&self) -> usize {
         let mut size = self.ranges.capacity() * size_of::<Range>();
@@ -134,6 +169,7 @@ impl FstApplier for IntersectionFstApplier {
                 .map_or(0, |bound| bound.value.capacity());
         }
 
+        size += self.prefix.as_ref().map_or(0, String::capacity);
         size += self.dfas.capacity() * size_of::<DFA<Vec<u32>>>();
         for dfa in &self.dfas {
             size += dfa.0.memory_usage();
@@ -151,6 +187,7 @@ impl IntersectionFstApplier {
     pub fn try_from(predicates: Vec<Predicate>) -> Result<Self> {
         ensure!(!predicates.is_empty(), EmptyPredicatesSnafu);
 
+        let mut prefix = None;
         let mut dfas = Vec::with_capacity(predicates.len());
         let mut ranges = Vec::with_capacity(predicates.len());
 
@@ -160,6 +197,14 @@ impl IntersectionFstApplier {
                 Predicate::RegexMatch(regex) => {
                     let dfa = DFA::new(&regex.pattern);
                     let dfa = dfa.map_err(Box::new).context(ParseDFASnafu)?;
+                    if let Some(literal) =
+                        common_base::term_token::extract_anchored_prefix(&regex.pattern)
+                        && prefix
+                            .as_ref()
+                            .is_none_or(|p: &String| p.len() < literal.len())
+                    {
+                        prefix = Some(literal);
+                    }
                     dfas.push(dfa);
                 }
                 // Rejection of `InList` predicates is enforced here.
@@ -169,7 +214,9 @@ impl IntersectionFstApplier {
             }
         }
 
-        Ok(Self::new(ranges, dfas))
+        let mut applier = Self::new(ranges, dfas);
+        applier.prefix = prefix;
+        Ok(applier)
     }
 }
 
@@ -199,6 +246,20 @@ mod tests {
         IntersectionFstApplier::try_from(vec![Predicate::RegexMatch(RegexMatchPredicate {
             pattern: pattern.to_string(),
         })])
+    }
+
+    #[test]
+    fn test_regex_block_fences() {
+        let applier = create_applier_from_pattern("^ab.*").unwrap();
+        assert!(applier.select(None, b"aa").is_none());
+        assert!(applier.select(None, b"ab").is_some());
+        assert!(applier.select(Some(b"ab"), b"aba").is_some());
+        assert!(applier.select(Some(b"aba"), b"ac").is_some());
+        assert!(applier.select(Some(b"ac"), b"z").is_none());
+        for pattern in ["ab", "(?m)^ab", "^ab|z"] {
+            let applier = create_applier_from_pattern(pattern).unwrap();
+            assert!(applier.select(Some(b"ac"), b"z").is_some());
+        }
     }
 
     #[test]
