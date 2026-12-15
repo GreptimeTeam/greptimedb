@@ -286,6 +286,18 @@ struct Candidate {
     metric: Option<SeriesLabels>,
 }
 
+impl Candidate {
+    /// The bytes preparation charges for this candidate, released again if it is dropped as
+    /// a duplicate.
+    fn reserved_bytes(&self) -> usize {
+        self.key.bytes().len()
+            + self.tags.values().flatten().map(String::len).sum::<usize>()
+            + self.tags.capacity() * (size_of::<(u32, Option<String>)>() + 16)
+            + size_of::<Candidate>()
+            + 64
+    }
+}
+
 pub(crate) struct ColumnarPreparedSource {
     context: Arc<StreamContext>,
     labels: RawLabelSource,
@@ -714,14 +726,6 @@ impl ColumnarPreparedSource {
                         }
                     }
                     tag_values += values.len() as u64;
-                    let bytes = exact.bytes().len()
-                        + values.values().flatten().map(String::len).sum::<usize>()
-                        + values.capacity() * (std::mem::size_of::<(u32, Option<String>)>() + 16)
-                        + std::mem::size_of::<Candidate>()
-                        + 64;
-                    reservation
-                        .try_grow(bytes)
-                        .context(crate::error::ScanMemoryExhaustedSnafu)?;
                     let metric = if let Some(label_batch) = &label_batch {
                         batch_series += 1;
                         let RawLabelSource::PrimaryKey { metric_name, .. } = &labels else {
@@ -738,11 +742,15 @@ impl ColumnarPreparedSource {
                     } else {
                         None
                     };
-                    candidates.push(Candidate {
+                    let candidate = Candidate {
                         key: exact,
                         tags: values,
                         metric,
-                    });
+                    };
+                    reservation
+                        .try_grow(candidate.reserved_bytes())
+                        .context(crate::error::ScanMemoryExhaustedSnafu)?;
+                    candidates.push(candidate);
                 }
                 *preparation_metrics
                     .bytes
