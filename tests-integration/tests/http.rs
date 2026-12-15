@@ -9562,11 +9562,10 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(all_series, series_of(&body), "{body}");
 
-    // A value the parameter cannot parse is rejected rather than ignored: the
-    // endpoints read it themselves.
+    // Axum's bool extractor rejects an invalid value rather than ignoring it.
     for path in [
-        "/v1/prometheus/api/v1/labels?match[]=nx_metric&experimental_narthex=ture",
-        "/v1/prometheus/api/v1/series?match[]=nx_metric&experimental_narthex=ture",
+        "/v1/prometheus/api/v1/labels?match[]=nx_metric&experimental_narthex=invalid",
+        "/v1/prometheus/api/v1/series?match[]=nx_metric&experimental_narthex=invalid",
     ] {
         let (status, body) = get(&client, path).await;
         assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
