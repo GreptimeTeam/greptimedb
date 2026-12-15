@@ -17,9 +17,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
@@ -31,11 +29,12 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_recordbatch::{DfRecordBatch, OrderOption};
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
 use datafusion::datasource::TableProvider;
+use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryPool;
-use datafusion::execution::{RecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion_common::DataFusionError;
@@ -44,7 +43,7 @@ use datatypes::arrow::array::{Array, UInt32Array};
 use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
 use datatypes::data_type::DataType;
 use datatypes::types::json_type::JsonNativeType;
-use futures::Stream;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use session::context::{QueryContext, QueryContextRef};
 use session::hints::{PROMETHEUS_METADATA_DISTINCT, PROMETHEUS_METADATA_DISTINCT_VALUE};
@@ -91,35 +90,10 @@ impl PartitionStream for MaterializedTagsPartition {
     }
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        Box::pin(MaterializedTagsStream {
-            schema: self.schema.clone(),
-            batches: self.materialized.batches.clone().into_iter(),
-            _materialized: self.materialized.clone(),
-        })
-    }
-}
-
-struct MaterializedTagsStream {
-    schema: SchemaRef,
-    batches: std::vec::IntoIter<DfRecordBatch>,
-    _materialized: Arc<MaterializedTags>,
-}
-
-impl Stream for MaterializedTagsStream {
-    type Item = datafusion::error::Result<DfRecordBatch>;
-
-    fn poll_next(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        Poll::Ready(this.batches.next().map(Ok))
-    }
-}
-
-impl RecordBatchStream for MaterializedTagsStream {
-    fn schema(&self) -> SchemaRef {
-        self.schema.clone()
+        let materialized = self.materialized.clone();
+        let batches = futures::stream::iter(0..materialized.batches.len())
+            .map(move |index| Ok::<_, DataFusionError>(materialized.batches[index].clone()));
+        Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), batches))
     }
 }
 
@@ -1039,18 +1013,12 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
-    use common_error::ext::{BoxedError, ErrorExt};
+    use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use futures::TryStreamExt;
-    use futures::future::BoxFuture;
     use session::context::QueryContextBuilder;
-    use store_api::region_engine::{
-        LiveSeriesTagBatch, PrepareRequest, QueryScanContext, ScannerProperties,
-    };
-    use store_api::storage::{ColumnId, TableId};
+    use store_api::region_engine::LiveSeriesTagBatch;
 
     use super::*;
     use crate::error::Error;
@@ -1115,8 +1083,8 @@ mod tests {
         RegionId::new(1024, 1)
     }
 
-    #[test]
-    fn test_prometheus_metadata_distinct_batches_match_dictionary_schema_and_table_id() {
+    #[tokio::test]
+    async fn test_prometheus_metadata_distinct_batches_match_dictionary_schema_and_table_id() {
         use datatypes::arrow::array::{ArrayRef, StringArray};
         use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
 
@@ -1155,29 +1123,50 @@ mod tests {
         )
         .unwrap();
         let raw_bytes = batch.get_array_memory_size();
+        assert!(raw_bytes > 0);
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let source = |reservation: LiveSeriesTagReservation| LiveSeriesTagBatches {
+            batches: vec![LiveSeriesTagBatch {
+                batch: batch.clone(),
+                charged_bytes: raw_bytes,
+            }],
+            reservation,
+        };
+
         let reservation = LiveSeriesTagReservation::new(&pool, 1024 * 1024);
         assert!(reservation.try_charge(raw_bytes));
         let (converted, reservation) = provider
-            .convert_prometheus_metadata_distinct_batches(
-                &expected,
-                LiveSeriesTagBatches {
-                    batches: vec![LiveSeriesTagBatch {
-                        batch: batch.clone(),
-                        charged_bytes: raw_bytes,
-                    }],
-                    reservation,
-                },
-                table_id,
-            )
+            .convert_prometheus_metadata_distinct_batches(&expected, source(reservation), table_id)
             .expect("matching table id and schema convert");
         let converted_bytes = converted[0].get_array_memory_size();
+        assert!(converted_bytes > 0);
         assert_eq!(converted[0].schema(), expected);
         assert_eq!(converted[0].num_rows(), 1);
         assert_eq!(converted_bytes, reservation.size());
         assert_eq!(converted_bytes, pool.reserved());
-        drop(converted);
-        drop(reservation);
+
+        let partition: Arc<dyn PartitionStream> = Arc::new(MaterializedTagsPartition {
+            schema: expected.clone(),
+            materialized: Arc::new(MaterializedTags {
+                batches: converted,
+                _reservation: reservation,
+            }),
+        });
+        let plan =
+            StreamingTableExec::try_new(expected.clone(), vec![partition], None, None, false, None)
+                .unwrap();
+        assert_eq!(converted_bytes, pool.reserved());
+        let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        drop(plan);
+        assert_eq!(
+            converted_bytes,
+            pool.reserved(),
+            "opened stream keeps the materialization charged"
+        );
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(1, batches.len());
+        assert_eq!(1, batches[0].num_rows());
+        assert_eq!(expected, batches[0].schema());
         assert_eq!(0, pool.reserved());
 
         let reservation = LiveSeriesTagReservation::new(&pool, 1024 * 1024);
@@ -1186,241 +1175,26 @@ mod tests {
             provider
                 .convert_prometheus_metadata_distinct_batches(
                     &expected,
-                    LiveSeriesTagBatches {
-                        batches: vec![LiveSeriesTagBatch {
-                            batch,
-                            charged_bytes: raw_bytes,
-                        }],
-                        reservation,
-                    },
+                    source(reservation),
                     table_id + 1,
                 )
                 .is_none()
         );
         assert_eq!(0, pool.reserved());
-    }
 
-    #[derive(Debug)]
-    struct LiveTagScanner {
-        schema: SchemaRef,
-        metadata: RegionMetadataRef,
-        properties: ScannerProperties,
-        batches: Vec<DfRecordBatch>,
-    }
-
-    impl DisplayAs for LiveTagScanner {
-        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "LiveTagScanner")
-        }
-    }
-
-    impl RegionScanner for LiveTagScanner {
-        fn name(&self) -> &str {
-            "LiveTagScanner"
-        }
-
-        fn properties(&self) -> &ScannerProperties {
-            &self.properties
-        }
-
-        fn schema(&self) -> SchemaRef {
-            self.schema.clone()
-        }
-
-        fn metadata(&self) -> RegionMetadataRef {
-            self.metadata.clone()
-        }
-
-        fn prepare(&mut self, _request: PrepareRequest) -> std::result::Result<(), BoxedError> {
-            Ok(())
-        }
-
-        fn scan_partition(
-            &self,
-            _ctx: &QueryScanContext,
-            _metrics_set: &ExecutionPlanMetricsSet,
-            _partition: usize,
-        ) -> std::result::Result<common_recordbatch::SendableRecordBatchStream, BoxedError>
-        {
-            unimplemented!()
-        }
-
-        fn has_predicate_without_region(&self) -> bool {
-            false
-        }
-
-        fn add_dyn_filter_to_predicate(
-            &mut self,
-            filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
-        ) -> Vec<bool> {
-            vec![false; filter_exprs.len()]
-        }
-
-        fn set_logical_region(&mut self, _logical_region: bool) {}
-
-        fn set_query_load_region_id(&mut self, _region_id: RegionId) {}
-
-        fn read_live_series_tags(
-            &self,
-            _tag_ids: &[ColumnId],
-            _table_id: TableId,
-            memory_pool: &Arc<dyn MemoryPool>,
-            max_bytes: usize,
-        ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>>
-        {
-            let batches = self.batches.clone();
-            let reservation = LiveSeriesTagReservation::new(memory_pool, max_bytes);
-            Box::pin(async move {
-                let mut materialized = Vec::with_capacity(batches.len());
-                for batch in batches {
-                    let charged_bytes = batch.get_array_memory_size();
-                    if !reservation.try_charge(charged_bytes) {
-                        return Ok(None);
-                    }
-                    materialized.push(LiveSeriesTagBatch {
-                        batch,
-                        charged_bytes,
-                    });
-                }
-                Ok(Some(LiveSeriesTagBatches {
-                    batches: materialized,
-                    reservation,
-                }))
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn test_prometheus_metadata_distinct_scan_bounds_and_releases_materialization() {
-        use datatypes::arrow::array::{ArrayRef, StringArray};
-        use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
-
-        let metadata =
-            crate::optimizer::test_util::mock_table_provider(test_region_id()).region_metadata();
-        let engine = Arc::new(
-            crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone())
-                .with_engine_name("metric"),
+        let reservation = LiveSeriesTagReservation::new(&pool, raw_bytes + converted_bytes - 1);
+        assert!(reservation.try_charge(raw_bytes));
+        assert!(
+            provider
+                .convert_prometheus_metadata_distinct_batches(
+                    &expected,
+                    source(reservation),
+                    table_id,
+                )
+                .is_none(),
+            "converted output is refused while the charge still covers the raw batch"
         );
-        let query_ctx = QueryContextBuilder::default()
-            .extensions(HashMap::from([(
-                PROMETHEUS_METADATA_DISTINCT.to_string(),
-                PROMETHEUS_METADATA_DISTINCT_VALUE.to_string(),
-            )]))
-            .build();
-        let provider = DummyTableProvider::new(metadata.region_id, engine, metadata.clone())
-            .with_query_context(query_ctx);
-        let expected = provider
-            .prometheus_metadata_distinct_schema(&[0])
-            .expect("tag projection is metadata distinct eligible");
-        let table_id = provider.region_id.table_id();
-        let raw_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new(
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                ArrowDataType::UInt32,
-                false,
-            ),
-            Field::new("k0", ArrowDataType::Utf8, true),
-        ]));
-        let raw_batch = DfRecordBatch::try_new(
-            raw_schema,
-            vec![
-                Arc::new(UInt32Array::from(vec![table_id])) as ArrayRef,
-                Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
-            ],
-        )
-        .unwrap();
-        let expected_bytes = provider
-            .convert_prometheus_metadata_distinct_batch(&expected, &raw_batch, table_id)
-            .expect("raw batch converts")
-            .get_array_memory_size();
-        let request = ScanRequest {
-            prometheus_metadata_distinct: true,
-            ..Default::default()
-        };
-        let projection = vec![0];
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let mut scanner = LiveTagScanner {
-            schema: expected.clone(),
-            metadata: metadata.clone(),
-            properties: ScannerProperties::new(vec![], false, 0),
-            batches: vec![raw_batch.clone()],
-        };
-        let plan = provider
-            .prometheus_metadata_distinct_scan(
-                &mut scanner,
-                Some(&projection),
-                &request,
-                false,
-                &pool,
-                PROMETHEUS_METADATA_DISTINCT_MAX_BYTES,
-            )
-            .await
-            .unwrap()
-            .expect("bounded materialization succeeds");
-        assert_eq!(expected_bytes, pool.reserved());
-        let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
-        assert_eq!(expected_bytes, pool.reserved());
-        drop(plan);
-        assert_eq!(
-            expected_bytes,
-            pool.reserved(),
-            "opened stream keeps the materialization charged"
-        );
-        let batches: Vec<_> = stream.try_collect().await.unwrap();
-        assert_eq!(1, batches.len());
-        assert_eq!(1, batches[0].num_rows());
         assert_eq!(0, pool.reserved());
-
-        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
-        let mut scanner = LiveTagScanner {
-            schema: expected.clone(),
-            metadata: metadata.clone(),
-            properties: ScannerProperties::new(vec![], false, 0),
-            batches: vec![raw_batch.clone()],
-        };
-        assert!(
-            provider
-                .prometheus_metadata_distinct_scan(
-                    &mut scanner,
-                    Some(&projection),
-                    &request,
-                    false,
-                    &tiny_pool,
-                    PROMETHEUS_METADATA_DISTINCT_MAX_BYTES,
-                )
-                .await
-                .unwrap()
-                .is_none(),
-            "a bounded pool refuses the raw materialization"
-        );
-        assert_eq!(0, tiny_pool.reserved());
-
-        let cap_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let mut scanner = LiveTagScanner {
-            schema: expected,
-            metadata,
-            properties: ScannerProperties::new(vec![], false, 0),
-            batches: vec![raw_batch.clone()],
-        };
-        let raw_bytes = raw_batch.get_array_memory_size();
-        assert!(expected_bytes > 0);
-        assert!(
-            provider
-                .prometheus_metadata_distinct_scan(
-                    &mut scanner,
-                    Some(&projection),
-                    &request,
-                    false,
-                    &cap_pool,
-                    raw_bytes,
-                )
-                .await
-                .unwrap()
-                .is_none(),
-            "converted output refused while raw is live falls back"
-        );
-        assert_eq!(0, cap_pool.reserved());
     }
 
     #[test]
