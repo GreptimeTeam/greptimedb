@@ -822,6 +822,7 @@ pub struct LabelsQuery {
     #[serde(flatten)]
     matches: Matches,
     db: Option<String>,
+    experimental_narthex: Option<bool>,
 }
 
 // Custom Deserialize method to support parsing repeated match[]
@@ -901,12 +902,21 @@ pub async fn labels_query(
     {
         return PrometheusJsonResponse::error(error.status_code(), error.output_msg());
     }
-    let query_ctx = Arc::new(query_ctx);
-
     let mut queries = params.matches.0;
     if queries.is_empty() {
         queries = form_params.matches.0;
     }
+    // Only `match[]` reaches the query engine here; listing every tag column of
+    // the schema reads the catalog, so it keeps the route its engine default names.
+    if !queries.is_empty() {
+        request_native_promql(
+            &mut query_ctx,
+            params
+                .experimental_narthex
+                .or(form_params.experimental_narthex),
+        );
+    }
+    let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
         .with_label_values(&[query_ctx.get_db_string().as_str(), "labels_query"])
@@ -2583,6 +2593,7 @@ pub struct SeriesQuery {
     #[serde(flatten)]
     matches: Matches,
     db: Option<String>,
+    experimental_narthex: Option<bool>,
 }
 
 #[axum_macros::debug_handler]
@@ -2627,6 +2638,12 @@ pub async fn series_query(
     {
         return PrometheusJsonResponse::error(error.status_code(), error.output_msg());
     }
+    request_native_promql(
+        &mut query_ctx,
+        params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
     let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
@@ -3346,6 +3363,242 @@ mod tests {
                 "url {url_nocache:?} against form {form_nocache:?}"
             );
         }
+    }
+
+    /// Minimal handler for the label metadata tests: records the native PromQL
+    /// option each request hands to the permission check and to query execution.
+    struct NarthexProbe {
+        catalog_manager: CatalogManagerRef,
+        /// Option seen by `check_query_permission`, once per request.
+        checked: Mutex<Vec<Option<String>>>,
+        /// Option seen by each executed query.
+        executed: Mutex<Vec<Option<String>>>,
+    }
+
+    impl NarthexProbe {
+        fn new(catalog_manager: CatalogManagerRef) -> Arc<Self> {
+            Arc::new(Self {
+                catalog_manager,
+                checked: Mutex::new(Vec::new()),
+                executed: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PrometheusHandler for NarthexProbe {
+        async fn do_query(&self, _: &PromQuery, _: QueryContextRef) -> Result<Output> {
+            unreachable!("HTTP handlers execute parsed queries")
+        }
+
+        async fn do_query_parsed(
+            &self,
+            _: ParsedPromQuery,
+            query_ctx: QueryContextRef,
+        ) -> Result<Output> {
+            self.executed.lock().unwrap().push(
+                query_ctx
+                    .extension(NATIVE_PROMQL_EXTENSION_KEY)
+                    .map(str::to_string),
+            );
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "value",
+                ConcreteDataType::float64_datatype(),
+                true,
+            )]));
+            Ok(Output::new_with_record_batches(
+                RecordBatches::try_new(schema, Vec::new()).unwrap(),
+            ))
+        }
+
+        async fn check_query_permission(
+            &self,
+            _: &[PromQuery],
+            query_ctx: &QueryContextRef,
+        ) -> Result<()> {
+            self.checked.lock().unwrap().push(
+                query_ctx
+                    .extension(NATIVE_PROMQL_EXTENSION_KEY)
+                    .map(str::to_string),
+            );
+            Ok(())
+        }
+
+        async fn check_query_target_permission(
+            &self,
+            _: PermissionTableTargets,
+            _: &QueryContextRef,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn filter_metadata_metric_names(
+            &self,
+            _: Vec<String>,
+            _: &str,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn filter_metadata_schema_names(
+            &self,
+            _: Vec<String>,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn query_metric_names(
+            &self,
+            _: Vec<Matcher>,
+            _: &str,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn query_metric_names_by_labels(
+            &self,
+            _: Vec<Matcher>,
+            _: &str,
+            _: std::time::SystemTime,
+            _: std::time::SystemTime,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn query_label_values(
+            &self,
+            _: String,
+            _: String,
+            _: Vec<Matcher>,
+            _: std::time::SystemTime,
+            _: std::time::SystemTime,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        fn catalog_manager(&self) -> CatalogManagerRef {
+            self.catalog_manager.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_queries_forward_experimental_narthex_to_their_queries() {
+        let table_info = prometheus_metric_table_info(1024, "cpu_usage");
+        let handler = NarthexProbe::new(MemoryCatalogManager::new_with_table(
+            EmptyTable::from_table_info(&table_info),
+        ));
+
+        // The URL wins over the form and the form over the hint; when all are
+        // absent the option stays unset.
+        for (url, form, hint, expected) in [
+            (Some(true), None, None, Some("true")),
+            (None, Some(true), None, Some("true")),
+            (Some(false), None, Some("true"), Some("false")),
+            (Some(false), Some(true), None, Some("false")),
+            (None, Some(false), Some("true"), Some("false")),
+            (None, None, Some("true"), Some("true")),
+            (None, None, None, None),
+        ] {
+            let query_ctx = || {
+                let mut query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+                if let Some(hint) = hint {
+                    query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, hint);
+                }
+                query_ctx
+            };
+            let case = format!("url {url:?}, form {form:?}, hint {hint:?}");
+
+            let response = labels_query(
+                None,
+                State(handler.clone() as PrometheusHandlerRef),
+                Query(LabelsQuery {
+                    matches: Matches(vec!["cpu_usage".to_string()]),
+                    experimental_narthex: url,
+                    ..Default::default()
+                }),
+                Extension(query_ctx()),
+                Form(LabelsQuery {
+                    experimental_narthex: form,
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(
+                None, response.status_code,
+                "labels {case}: {:?}",
+                response.error
+            );
+            assert_eq!(
+                vec![expected.map(str::to_string)],
+                *handler.executed.lock().unwrap(),
+                "labels {case}"
+            );
+
+            handler.executed.lock().unwrap().clear();
+            let response = series_query(
+                None,
+                State(handler.clone() as PrometheusHandlerRef),
+                Query(SeriesQuery {
+                    matches: Matches(vec!["cpu_usage".to_string()]),
+                    experimental_narthex: url,
+                    ..Default::default()
+                }),
+                Extension(query_ctx()),
+                Form(SeriesQuery {
+                    experimental_narthex: form,
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(
+                None, response.status_code,
+                "series {case}: {:?}",
+                response.error
+            );
+            assert_eq!(
+                vec![expected.map(str::to_string)],
+                *handler.executed.lock().unwrap(),
+                "series {case}"
+            );
+            handler.executed.lock().unwrap().clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn labels_query_without_matchers_keeps_the_configured_route() {
+        let handler = NarthexProbe::new(MemoryCatalogManager::with_default_setup());
+        let mut query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true");
+
+        // Only `match[]` reads the option, so an explicit `false` here keeps the
+        // hint and enumerates labels without running a query.
+        let response = labels_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(LabelsQuery {
+                experimental_narthex: Some(false),
+                ..Default::default()
+            }),
+            Extension(query_ctx),
+            Form(LabelsQuery {
+                experimental_narthex: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        assert_eq!(None, response.status_code, "{:?}", response.error);
+        assert_eq!("success", response.status);
+        assert!(handler.executed.lock().unwrap().is_empty());
+        assert_eq!(
+            vec![Some("true".to_string())],
+            *handler.checked.lock().unwrap()
+        );
     }
 
     #[tokio::test]
