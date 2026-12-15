@@ -15,7 +15,7 @@
 //! Dummy catalog for region server.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -25,24 +25,32 @@ use catalog_api::error::Result as CatalogResult;
 use catalog_api::{CatalogManager, CatalogManagerRef};
 use common_catalog::consts::FILE_ENGINE;
 use common_catalog::consts::RELATIONAL_ENGINE;
-use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use common_recordbatch::{DfRecordBatch, OrderOption};
+use common_telemetry::warn;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
 use datafusion::datasource::TableProvider;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_common::DataFusionError;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::arrow::array::{Array, UInt32Array};
+use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
 use datatypes::data_type::DataType;
 use datatypes::types::json_type::JsonNativeType;
 use futures::stream::BoxStream;
 use session::context::{QueryContext, QueryContextRef};
+use session::hints::{PROMETHEUS_METADATA_DISTINCT, PROMETHEUS_METADATA_DISTINCT_VALUE};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
-use store_api::region_engine::RegionEngineRef;
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, is_metric_engine,
+};
+use store_api::region_engine::{RegionEngineRef, RegionScanner};
+use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use store_api::storage::{
     MetadataAggrHint, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
@@ -179,6 +187,135 @@ impl DummyTableProvider {
         projection.push(ts_index);
         Some(original)
     }
+
+    async fn prometheus_metadata_distinct_scan(
+        &self,
+        scanner: &dyn RegionScanner,
+        projection: Option<&Vec<usize>>,
+        request: &ScanRequest,
+        sliced: bool,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        if !request.prometheus_metadata_distinct
+            || !self.has_prometheus_metadata_distinct_marker()
+            || !self.is_logical_metric_provider()
+            || sliced
+            || request.limit.is_some()
+            || request.metadata_aggr_hint.is_some()
+            || request.memtable_max_sequence.is_some()
+            || request.memtable_min_sequence.is_some()
+            || request.sst_min_sequence.is_some()
+            || request.skip_sst_files
+            || request.snapshot_on_scan
+            || request.exact_sequence_range
+            || request.series_row_selector.is_some()
+            || request.distribution.is_some()
+            || request.output_ordering.is_some()
+        {
+            return None;
+        }
+        let projection = projection?;
+        let expected_schema = self.prometheus_metadata_distinct_schema(projection)?;
+        let scanner_schema = scanner.schema();
+        let scanner_arrow_schema = scanner_schema.arrow_schema();
+        if scanner_arrow_schema.fields().len() != expected_schema.fields().len() {
+            return None;
+        }
+        let scanner_metadata = scanner.metadata();
+        let mut tag_ids = Vec::with_capacity(expected_schema.fields().len());
+        for (expected, actual) in expected_schema
+            .fields()
+            .iter()
+            .zip(scanner_arrow_schema.fields().iter())
+        {
+            if expected.name() != actual.name() || expected.data_type() != actual.data_type() {
+                return None;
+            }
+            let column = scanner_metadata.column_by_name(expected.name())?;
+            if column.semantic_type != SemanticType::Tag {
+                return None;
+            }
+            tag_ids.push(column.column_id);
+        }
+        let table_id = self.region_id.table_id();
+        let batches = match scanner.read_live_series_tags(&tag_ids, table_id).await {
+            Ok(Some(batches)) => batches,
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(
+                    ?error,
+                    "Failed to read live series tags for metadata distinct scan"
+                );
+                return None;
+            }
+        };
+        let batches =
+            self.convert_prometheus_metadata_distinct_batches(&expected_schema, batches, table_id)?;
+        let partitions = vec![batches];
+        let exec: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&partitions, expected_schema, None).ok()?;
+        Some(exec)
+    }
+
+    fn prometheus_metadata_distinct_schema(&self, projection: &[usize]) -> Option<SchemaRef> {
+        let schema = self.schema();
+        let mut seen = HashSet::with_capacity(projection.len());
+        let mut fields = Vec::with_capacity(projection.len());
+        for &index in projection {
+            if !seen.insert(index) {
+                return None;
+            }
+            let column = self.metadata.column_metadatas.get(index)?;
+            if column.semantic_type != SemanticType::Tag
+                || ReservedColumnId::is_reserved(column.column_id)
+                || is_internal_column(&column.column_schema.name)
+            {
+                return None;
+            }
+            fields.push(schema.fields().get(index)?.clone());
+        }
+        Some(Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        )))
+    }
+
+    fn convert_prometheus_metadata_distinct_batches(
+        &self,
+        expected_schema: &SchemaRef,
+        batches: Vec<DfRecordBatch>,
+        table_id: u32,
+    ) -> Option<Vec<DfRecordBatch>> {
+        let expected_columns = expected_schema.fields().len();
+        let mut output = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let schema = batch.schema();
+            if schema.fields().len() != expected_columns + 1 {
+                return None;
+            }
+            let table_ids = batch.column(0).as_any().downcast_ref::<UInt32Array>()?;
+            if table_ids.null_count() != 0
+                || table_ids.values().iter().any(|&value| value != table_id)
+            {
+                return None;
+            }
+            let mut columns = Vec::with_capacity(expected_columns);
+            for (column_index, field) in expected_schema.fields().iter().enumerate() {
+                let batch_index = column_index + 1;
+                if schema.field(batch_index).name() != field.name() {
+                    return None;
+                }
+                let array = batch.column(batch_index);
+                let array = if array.data_type() == field.data_type() {
+                    array.clone()
+                } else {
+                    datatypes::arrow::compute::cast(array.as_ref(), field.data_type()).ok()?
+                };
+                columns.push(array);
+            }
+            output.push(DfRecordBatch::try_new(expected_schema.clone(), columns).ok()?);
+        }
+        Some(output)
+    }
 }
 
 #[async_trait]
@@ -227,6 +364,18 @@ impl TableProvider for DummyTableProvider {
         {
             bind_snapshot_bound_region_seq(query_ctx, self.region_id, snapshot_sequence)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+
+        if let Some(exec) = self
+            .prometheus_metadata_distinct_scan(
+                scanner.as_ref(),
+                projection,
+                &request,
+                sliced_projection.is_some(),
+            )
+            .await
+        {
+            return Ok(exec);
         }
 
         let query_memory_tracker = self.engine.query_memory_tracker();
@@ -335,6 +484,29 @@ impl DummyTableProvider {
         self.engine.name() == RELATIONAL_ENGINE
     }
 
+    /// Whether this provider scans a logical metric-engine region. A physical
+    /// metric stream carries the engine's reserved internal tag columns.
+    pub(crate) fn is_logical_metric_provider(&self) -> bool {
+        is_metric_engine(self.engine.name())
+            && self
+                .metadata
+                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .is_none()
+            && self
+                .metadata
+                .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                .is_none()
+    }
+
+    /// Whether this scan's query context carries the v1 Prometheus metadata
+    /// distinct marker.
+    pub(crate) fn has_prometheus_metadata_distinct_marker(&self) -> bool {
+        self.query_ctx.as_ref().is_some_and(|query_ctx| {
+            query_ctx.extension(PROMETHEUS_METADATA_DISTINCT)
+                == Some(PROMETHEUS_METADATA_DISTINCT_VALUE)
+        })
+    }
+
     /// Sets the ordering hint of the query to the provider.
     pub fn with_ordering_hint(&self, order_opts: &[OrderOption]) {
         self.scan_request.lock().unwrap().output_ordering = Some(order_opts.to_vec());
@@ -361,8 +533,28 @@ impl DummyTableProvider {
         }
     }
 
+    pub(crate) fn has_prometheus_metadata_distinct_hint(&self) -> bool {
+        self.scan_request
+            .lock()
+            .unwrap()
+            .prometheus_metadata_distinct
+    }
+
+    pub(crate) fn set_prometheus_metadata_distinct_hint(&self, enabled: bool) {
+        self.scan_request
+            .lock()
+            .unwrap()
+            .prometheus_metadata_distinct = enabled;
+    }
+
     pub fn with_sequence(&self, sequence: u64) {
         self.scan_request.lock().unwrap().memtable_max_sequence = Some(sequence);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_query_context(mut self, query_ctx: QueryContextRef) -> Self {
+        self.query_ctx = Some(query_ctx);
+        self
     }
 
     pub(crate) fn with_json_type_hint(&self, hint: HashMap<String, JsonNativeType>) {
@@ -892,6 +1084,58 @@ mod tests {
                 "with_bulk_once_scans with invalid remote_query_id={invalid_id:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_prometheus_metadata_distinct_batches_match_dictionary_schema_and_table_id() {
+        use datatypes::arrow::array::{ArrayRef, StringArray};
+        use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
+
+        let metadata =
+            crate::optimizer::test_util::mock_table_provider(test_region_id()).region_metadata();
+        let engine = Arc::new(
+            crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone())
+                .with_engine_name("metric"),
+        );
+        let provider = DummyTableProvider::new(metadata.region_id, engine, metadata);
+        let expected = provider
+            .prometheus_metadata_distinct_schema(&[0])
+            .expect("tag projection is metadata distinct eligible");
+        assert_eq!(
+            expected.field(0).data_type(),
+            &ArrowDataType::Dictionary(
+                Box::new(ArrowDataType::UInt32),
+                Box::new(ArrowDataType::Utf8)
+            )
+        );
+        let batch_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ArrowDataType::UInt32,
+                false,
+            ),
+            Field::new("k0", ArrowDataType::Utf8, true),
+        ]));
+        let table_id = provider.region_id.table_id();
+        let batch = DfRecordBatch::try_new(
+            batch_schema,
+            vec![
+                Arc::new(UInt32Array::from(vec![table_id])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["a"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let converted = provider
+            .convert_prometheus_metadata_distinct_batches(&expected, vec![batch.clone()], table_id)
+            .expect("matching table id and schema convert");
+        assert_eq!(converted[0].schema(), expected);
+        assert_eq!(converted[0].num_rows(), 1);
+        assert!(
+            provider
+                .convert_prometheus_metadata_distinct_batches(&expected, vec![batch], table_id + 1)
+                .is_none()
+        );
     }
 
     #[test]

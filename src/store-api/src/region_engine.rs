@@ -28,7 +28,9 @@ use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
 use common_recordbatch::adapter::RegionQueryStatCounters;
-use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
+use common_recordbatch::{
+    DfRecordBatch, EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream,
+};
 use common_time::Timestamp;
 use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
@@ -51,7 +53,7 @@ use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
 };
 use crate::sketch::SketchReader;
-use crate::storage::{ColumnId, FileId, RegionId, ScanRequest, SequenceNumber};
+use crate::storage::{ColumnId, FileId, RegionId, ScanRequest, SequenceNumber, TableId};
 
 /// The settable region role state.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -1018,6 +1020,24 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         'static,
         Result<Option<Arc<dyn PreparedSeriesSource>>, BoxedError>,
     > {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Reads a metadata-only tag projection from live series indexes when this
+    /// scanner can answer the scan completely and exactly.
+    ///
+    /// The scan must belong to one logical metric region whose request carries
+    /// the exact injected `__table_id == table_id` restriction. Returned batches
+    /// contain the `__table_id` column followed by `tag_ids` in request order;
+    /// callers must validate the table id and must not expose it. `None` means
+    /// unsupported before execution and leaves the scanner available for an
+    /// ordinary scan; errors propagate without replay. This is a non-consuming
+    /// preflight: it must not mutate scanner execution state.
+    fn read_live_series_tags(
+        &self,
+        _tag_ids: &[ColumnId],
+        _table_id: TableId,
+    ) -> BoxFuture<'static, Result<Option<Vec<DfRecordBatch>>, BoxedError>> {
         Box::pin(async { Ok(None) })
     }
 

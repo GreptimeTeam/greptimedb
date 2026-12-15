@@ -17,10 +17,14 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use api::v1::SemanticType;
+use datafusion_common::ScalarValue;
+use datafusion_expr::{Expr, Operator};
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::prelude::ConcreteDataType;
 use datatypes::value::Value;
 use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
@@ -28,11 +32,13 @@ use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::{ColumnId, TableId};
 
 use crate::error::{ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result};
 use crate::read::scan_region::StreamContext;
 use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
+use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::format::{
     FormatReader, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
     SeriesReadRequest,
@@ -44,6 +50,43 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
 };
+
+/// Whether the scanner predicate constrains `__table_id` to exactly `table_id`.
+pub(crate) fn has_exact_table_id_filter(context: &StreamContext, table_id: TableId) -> bool {
+    let Some(predicate) = context.input.predicate_group().predicate() else {
+        return false;
+    };
+    let mut matches = 0;
+    for expr in super::predicate_conjuncts(Some(predicate)) {
+        let references_table_id = expr
+            .column_refs()
+            .iter()
+            .any(|column| column.name.as_str() == TABLE_ID_COLUMN);
+        if !references_table_id {
+            continue;
+        }
+        let Expr::BinaryExpr(binary) = expr else {
+            return false;
+        };
+        if binary.op != Operator::Eq {
+            return false;
+        }
+        let exact = match (binary.left.as_ref(), binary.right.as_ref()) {
+            (Expr::Column(column), Expr::Literal(ScalarValue::UInt32(Some(value)), _)) => {
+                column.name.as_str() == TABLE_ID_COLUMN && *value == table_id
+            }
+            (Expr::Literal(ScalarValue::UInt32(Some(value)), _), Expr::Column(column)) => {
+                column.name.as_str() == TABLE_ID_COLUMN && *value == table_id
+            }
+            _ => false,
+        };
+        if !exact {
+            return false;
+        }
+        matches += 1;
+    }
+    matches == 1
+}
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
 /// error, never permission to read narthex files through the legacy adapter.
@@ -76,6 +119,203 @@ pub(crate) fn file_indices(
         }
     }
     Ok(files)
+}
+
+/// Reads a metadata-only tag projection from the live Narthex series indexes assigned
+/// to `ranges`, without opening sample readers.
+///
+/// Returns `None` when the indexes cannot answer the scan completely and exactly:
+/// missing or unreadable coverage, selected memtable ranges, partial file assignments,
+/// unmodeled predicates, or requested tags outside the indexed primary-key strings.
+/// Time-only conjuncts are accepted only when the scan's proven `input.time_range`
+/// implies them; intersecting index windows then act as the Prometheus-compatible
+/// approximate superset. Accepted tag and `__table_id` predicates are evaluated exactly
+/// by the index reader. Every returned batch contains the actual `__table_id` followed
+/// by `tag_ids` in request order; `Some(vec![])` is a proven empty result. A caller that
+/// replays residual predicates itself must keep `__table_id` and request the predicate's
+/// tag columns in `tag_ids`. Accepting the index-window superset for time-only conjuncts
+/// requires the caller's trusted opt-in; ordinary SQL and PromQL must not call this path.
+pub(crate) async fn read_live_series_tags(
+    context: &StreamContext,
+    ranges: &[PartitionRange],
+    tag_ids: &[ColumnId],
+) -> Result<Option<Vec<RecordBatch>>> {
+    let input = &context.input;
+    if !input.narthex_format || input.compaction {
+        return Ok(None);
+    }
+    if !input.memtables.is_empty()
+        || input.snapshot_sequence.is_some()
+        || input.sequence_range.is_some()
+        || input.has_extension_ranges()
+        || !input.filter_deleted
+        || input.series_row_selector.is_some()
+        || input.predicate_group().region_partition_expr().is_some()
+        || input
+            .predicate_group()
+            .predicate()
+            .is_some_and(|predicate| !predicate.dyn_filters().is_empty())
+    {
+        return Ok(None);
+    }
+    let metadata = input.region_metadata();
+    let mut names = Vec::with_capacity(tag_ids.len());
+    let mut seen = BTreeSet::new();
+    let mut fields = vec![Field::new(TABLE_ID_COLUMN, DataType::UInt32, false)];
+    for &id in tag_ids {
+        if !seen.insert(id) || ReservedColumnId::is_reserved(id) {
+            return Ok(None);
+        }
+        let Some(column) = metadata.column_by_id(id) else {
+            return Ok(None);
+        };
+        if column.semantic_type != SemanticType::Tag
+            || column.column_schema.data_type != ConcreteDataType::string_datatype()
+            || !metadata.primary_key.contains(&id)
+        {
+            return Ok(None);
+        }
+        names.push(column.column_schema.name.clone());
+        fields.push(crate::sst::with_field_id(
+            Field::new(&column.column_schema.name, DataType::Utf8, true),
+            id,
+        ));
+    }
+    let expected_schema = Arc::new(Schema::new(fields));
+    let mut projection = Vec::with_capacity(names.len() + 1);
+    projection.push(TABLE_ID_COLUMN.to_string());
+    projection.extend(names);
+
+    let mut indices = BTreeSet::new();
+    for range in ranges {
+        let range = context
+            .ranges
+            .get(range.identifier)
+            .ok_or_else(|| invalid("invalid narthex metadata scan range"))?;
+        for index in &range.row_group_indices {
+            if context.is_mem_range_index(*index) {
+                return Ok(None);
+            }
+            if !context.is_file_range_index(*index) {
+                return Err(invalid(
+                    "Narthex metadata scans support only SST and memtable ranges",
+                ));
+            }
+            if index.row_group_index != -1 {
+                return Ok(None);
+            }
+            indices.insert(index.index - input.num_memtables());
+        }
+    }
+    if indices.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+
+    // Prepared scans assume live series files contain all live sample keys and read the
+    // union of series files whose time bounds overlap the assigned sample SSTs. Open every
+    // live index overlapping a selected SST, then require each selected SST to be covered
+    // by at least one opened index; a gap in any window must fall back.
+    let mut readers = Vec::new();
+    for file in &input.narthex_series_indexes {
+        let index_range = file.time_range();
+        if !indices
+            .iter()
+            .any(|i| overlaps(&index_range, &input.files[*i].time_range()))
+        {
+            continue;
+        }
+        let opened = ColumnarReader::open_cached(
+            input.access_layer.object_store().clone(),
+            file.clone(),
+            &input.access_layer.build_region_dir(file.region_id()),
+            input.cache_strategy.columnar_metadata(),
+        )
+        .await
+        .and_then(|mut reader| {
+            reader.adapt_tags(metadata)?;
+            Ok(reader)
+        });
+        match opened {
+            Ok(reader) => readers.push((index_range, reader)),
+            Err(error) => {
+                common_telemetry::warn!(
+                    ?error,
+                    index = ?file.file_id(),
+                    "Failed to open live series index for metadata-only scan"
+                );
+                return Ok(None);
+            }
+        }
+    }
+    for i in &indices {
+        let sample_range = input.files[*i].time_range();
+        if !readers
+            .iter()
+            .any(|(index_range, _)| overlaps(index_range, &sample_range))
+        {
+            return Ok(None);
+        }
+    }
+
+    let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
+    let time_index_name = metadata.time_index_column().column_schema.name.clone();
+    let mut batches = Vec::new();
+    for (_, reader) in &readers {
+        let reader_schema = reader.schema();
+        let mut projection_indices = Vec::with_capacity(projection.len());
+        for name in &projection {
+            let Ok(index) = reader_schema.index_of(name) else {
+                return Ok(None);
+            };
+            projection_indices.push(index);
+        }
+        let Ok(projected) = reader_schema.project(&projection_indices) else {
+            return Ok(None);
+        };
+        if &projected != expected_schema.as_ref() {
+            return Ok(None);
+        }
+        let (mut request, accepted) = super::series_read_request(&reader_schema, &conjuncts);
+        let mut time_only = Vec::new();
+        for (expr, accepted) in conjuncts.iter().zip(&accepted) {
+            if *accepted {
+                continue;
+            }
+            let columns = expr.column_refs();
+            if columns.is_empty() || !columns.iter().all(|column| column.name == time_index_name) {
+                return Ok(None);
+            }
+            time_only.push(*expr);
+        }
+        if !time_only.is_empty() && !super::scan_range_implies_time_conjuncts(context, &time_only) {
+            return Ok(None);
+        }
+        request.projection = projection.clone();
+        let mut stream = match reader.read(request) {
+            Ok(stream) => stream,
+            Err(error) => {
+                common_telemetry::warn!(
+                    ?error,
+                    "Failed to read live series index for metadata-only scan"
+                );
+                return Ok(None);
+            }
+        };
+        loop {
+            match stream.try_next().await {
+                Ok(Some(batch)) => batches.push(batch),
+                Ok(None) => break,
+                Err(error) => {
+                    common_telemetry::warn!(
+                        ?error,
+                        "Failed to read live series index for metadata-only scan"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(batches))
 }
 
 pub(crate) async fn open_sources(
@@ -524,9 +764,13 @@ impl SamplesFormatReader for NarthexMemtableReader {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
     use api::v1::value::ValueData;
     use datatypes::arrow::array::AsArray;
     use datatypes::arrow::datatypes::UInt64Type;
+    use object_store::layers::mock::{self, MockLayerBuilder, oio};
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::RegionRequest;
     use store_api::storage::RegionId;
@@ -680,5 +924,261 @@ mod tests {
         );
         assert!(generic.try_next().await.unwrap().is_none());
         engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_only_tags_evaluate_live_indexes_and_fall_back_incompletely() {
+        use common_time::Timestamp;
+        use common_time::range::TimestampRange;
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{col, lit};
+        use datatypes::arrow::array::StringArray;
+        use store_api::storage::ColumnId;
+
+        use crate::read::flat_projection::FlatProjectionMapper;
+        use crate::read::scan_region::{PredicateGroup, ScanInput};
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let deny_samples = Arc::new(AtomicBool::new(false));
+        let observed = reads.clone();
+        let deny = deny_samples.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                observed.lock().unwrap().push(path.to_owned());
+                if deny.load(Ordering::SeqCst) && path.ends_with(".samples") {
+                    Box::new(DeniedRead)
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: std::time::Duration::from_secs(
+                    3600,
+                ),
+                min_compaction_interval: std::time::Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(10836, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+        create.options.insert(
+            "memtable.bulk.encode_bytes_threshold".into(),
+            "1000000".into(),
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let metadata = region.version().metadata.clone();
+        let write = |table: u32, tsid: u64, tag: &str, ts: i64| {
+            let key = new_sparse_primary_key(&[tag], &metadata, table, tsid);
+            let RegionRequest::Put(put) = sparse_metric_put(key, ts, Some(1.0)) else {
+                unreachable!();
+            };
+            put
+        };
+        for (table, tsid, tag, ts) in [(10u32, 1u64, "a", 1000i64), (11, 2, "b", 1000)] {
+            let put = write(table, tsid, tag, ts);
+            engine
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, region_id, None).await;
+        let put = write(10, 3, "c", 5000);
+        engine
+            .handle_request(region_id, RegionRequest::Put(put))
+            .await
+            .unwrap();
+        flush_region(&engine, region_id, None).await;
+        let version = region.version();
+        let files = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(2, files.len());
+        let indexes = version
+            .ssts
+            .series_indexes()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(2, indexes.len());
+        deny_samples.store(true, Ordering::SeqCst);
+        reads.lock().unwrap().clear();
+        let time_name = metadata.time_index_column().column_schema.name.clone();
+        let time_lit = |value: i64| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+        let time_range = TimestampRange::new_inclusive(
+            Some(Timestamp::new_millisecond(1000)),
+            Some(Timestamp::new_millisecond(5000)),
+        );
+        let tag_id: ColumnId = metadata.column_by_name("tag_0").unwrap().column_id;
+        let make_context = |predicates: Vec<datafusion_expr::Expr>,
+                            indexes: Vec<crate::sst::file::FileHandle>| {
+            let mapper = FlatProjectionMapper::new(&metadata, vec![]).unwrap();
+            let input = ScanInput::builder(region.access_layer.clone(), mapper)
+                .with_files(files.clone())
+                .with_merge_mode(version.options.merge_mode())
+                .with_narthex_format(true)
+                .with_narthex_series_indexes(indexes)
+                .with_time_range(Some(time_range))
+                .with_predicate(PredicateGroup::new(&metadata, &predicates).unwrap())
+                .build();
+            StreamContext::seq_scan_ctx(input)
+        };
+        let tag_rows = |batches: &[RecordBatch]| {
+            let mut rows = Vec::new();
+            for batch in batches {
+                let tables = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .unwrap();
+                let tags = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                for row in 0..batch.num_rows() {
+                    rows.push((tables.value(row), tags.value(row).to_string()));
+                }
+            }
+            rows
+        };
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col("tag_0").eq(lit("a")),
+            ],
+            indexes.clone(),
+        );
+        let ranges = context.partition_ranges();
+        let batches = read_live_series_tags(&context, &ranges, &[tag_id])
+            .await
+            .unwrap()
+            .expect("both windows are covered by live indexes");
+        assert_eq!(vec![(10, "a".to_string())], tag_rows(&batches));
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col(TABLE_ID_COLUMN).eq(lit(10u32)),
+            ],
+            indexes.clone(),
+        );
+        let ranges = context.partition_ranges();
+        let batches = read_live_series_tags(&context, &ranges, &[tag_id])
+            .await
+            .unwrap()
+            .expect("table filter is evaluated from the index");
+        let mut rows = tag_rows(&batches);
+        rows.sort_unstable();
+        assert_eq!(vec![(10, "a".to_string()), (10, "c".to_string())], rows);
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col("field_0").gt(lit(0.0)),
+            ],
+            indexes.clone(),
+        );
+        let ranges = context.partition_ranges();
+        assert!(
+            read_live_series_tags(&context, &ranges, &[tag_id])
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+            ],
+            vec![indexes[0].clone()],
+        );
+        let ranges = context.partition_ranges();
+        assert!(
+            read_live_series_tags(&context, &ranges, &[tag_id])
+                .await
+                .unwrap()
+                .is_none(),
+            "an uncovered sample window must fall back"
+        );
+
+        {
+            let paths = reads.lock().unwrap();
+            assert!(
+                paths.iter().any(|path| path.ends_with(".series")),
+                "the metadata-only read must reach the live series index: {paths:?}"
+            );
+            assert!(
+                paths.iter().all(|path| !path.ends_with(".samples")),
+                "metadata-only tag evaluation must not read samples: {paths:?}"
+            );
+        }
+        let store = region.access_layer.object_store().clone();
+        let region_dir = region.access_layer.build_region_dir(region_id);
+        let error = SamplesReader::open(store.clone(), files[0].clone(), &region_dir)
+            .await
+            .err()
+            .expect("the guard must reject a sample open");
+        assert!(
+            matches!(
+                &error,
+                crate::error::Error::OpenDal { error, .. }
+                    if error.kind() == object_store::ErrorKind::PermissionDenied
+            ),
+            "unexpected sample open error: {error:?}"
+        );
+        assert!(
+            reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.ends_with(".samples")),
+            "the guard must observe the rejected sample open"
+        );
+        deny_samples.store(false, Ordering::SeqCst);
+        SamplesReader::open(store, files[0].clone(), &region_dir)
+            .await
+            .expect("the flushed sample artifact is readable once the guard is lifted");
+        engine.stop().await.unwrap();
+    }
+
+    struct DeniedRead;
+
+    impl mock::Read for DeniedRead {
+        async fn open(
+            &self,
+            _: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            Err(mock::Error::new(
+                mock::ErrorKind::PermissionDenied,
+                "test guard denies .samples reads",
+            ))
+        }
+
+        async fn read(&self, _: mock::BytesRange) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+            Err(mock::Error::new(
+                mock::ErrorKind::PermissionDenied,
+                "test guard denies .samples reads",
+            ))
+        }
     }
 }

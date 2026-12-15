@@ -43,6 +43,7 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -53,6 +54,7 @@ use store_api::region_engine::{
     ScannerProperties, SendableRawSeriesStream,
 };
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
+use store_api::storage::{ColumnId, TableId};
 use table::predicate::Predicate;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TrySendError;
@@ -874,6 +876,36 @@ impl RegionScanner for SeriesScan {
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
         self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation)
+    }
+
+    fn read_live_series_tags(
+        &self,
+        tag_ids: &[ColumnId],
+        table_id: TableId,
+    ) -> BoxFuture<'static, std::result::Result<Option<Vec<RecordBatch>>, BoxedError>> {
+        let tag_ids = tag_ids.to_vec();
+        let stream_ctx = self.stream_ctx.clone();
+        let ranges = self
+            .properties
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let logical_region = self.properties.is_logical_region();
+        let ranges_narrowed = self.ranges_narrowed;
+        Box::pin(async move {
+            if !logical_region || ranges_narrowed {
+                return Ok(None);
+            }
+            if !prepared::has_exact_table_id_filter(&stream_ctx, table_id) {
+                return Ok(None);
+            }
+            match prepared::read_live_series_tags(&stream_ctx, &ranges, &tag_ids).await {
+                Ok(batches) => Ok(batches),
+                Err(error) => Err(BoxedError::new(error)),
+            }
+        })
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {

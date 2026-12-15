@@ -25,9 +25,10 @@ use datafusion::datasource::DefaultTableSource;
 use datafusion_common::tree_node::{Transformed, TreeNodeRewriter};
 use datafusion_common::{Column, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
-use datafusion_expr::{Expr, LogicalPlan, utils};
+use datafusion_expr::{Expr, LogicalPlan, Operator, utils};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
+use datatypes::data_type::DataType as _;
 use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
@@ -382,6 +383,153 @@ impl ScanHintRule {
     }
 }
 
+/// Whether the plan is the distinct-only shape answered from logical metric series metadata.
+pub fn prometheus_metadata_distinct_eligible(plan: &LogicalPlan) -> bool {
+    let mut plan = plan;
+    if let LogicalPlan::Projection(projection) = plan {
+        if !plain_column_projection(projection) {
+            return false;
+        }
+        plan = &projection.input;
+    }
+    let LogicalPlan::Aggregate(aggregate) = plan else {
+        return false;
+    };
+    if !aggregate.aggr_expr.is_empty()
+        || aggregate.group_expr.is_empty()
+        || !aggregate
+            .group_expr
+            .iter()
+            .all(|expr| matches!(expr, Expr::Column(_)))
+    {
+        return false;
+    }
+    let mut input = aggregate.input.as_ref();
+    while let LogicalPlan::Projection(projection) = input {
+        if !plain_column_projection(projection) {
+            return false;
+        }
+        input = &projection.input;
+    }
+    let LogicalPlan::TableScan(scan) = input else {
+        return false;
+    };
+    if scan.fetch.is_some() {
+        return false;
+    }
+    let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+        return false;
+    };
+    let Some(provider) = source.table_provider.downcast_ref::<DummyTableProvider>() else {
+        return false;
+    };
+    if !provider.is_logical_metric_provider() || !provider.has_prometheus_metadata_distinct_marker()
+    {
+        return false;
+    }
+    let metadata = provider.region_metadata();
+    let Some(projection) = scan.projection.as_ref() else {
+        return false;
+    };
+    if projection.is_empty()
+        || !projection.iter().all(|&index| {
+            metadata
+                .column_metadatas
+                .get(index)
+                .is_some_and(|column| column.semantic_type == SemanticType::Tag)
+        })
+    {
+        return false;
+    }
+    let time_index = metadata.time_index_column();
+    let ts_name = time_index.column_schema.name.as_str();
+    let ts_type = time_index.column_schema.data_type.as_arrow_type();
+    matches!(&ts_type, DataType::Timestamp(_, None))
+        && scan.filters.iter().all(|filter| {
+            let Some(simple) = SimpleFilterEvaluator::try_new_with_column_type(filter, &|name| {
+                metadata
+                    .column_by_name(name)
+                    .map(|column| column.column_schema.data_type.as_arrow_type())
+            }) else {
+                return false;
+            };
+            let Some(column) = metadata.column_by_name(simple.column_name()) else {
+                return false;
+            };
+            match column.semantic_type {
+                SemanticType::Tag => true,
+                SemanticType::Timestamp if column.column_schema.name == ts_name => {
+                    canonical_time_bound(filter, ts_name, &ts_type)
+                }
+                _ => false,
+            }
+        })
+}
+
+/// Applies the distinct-tag metadata hint to the scan of an eligible whole plan.
+#[derive(Debug)]
+pub struct PrometheusMetadataDistinctRule;
+
+impl OptimizerRule for PrometheusMetadataDistinctRule {
+    fn name(&self) -> &str {
+        "PrometheusMetadataDistinctRule"
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        let enable = prometheus_metadata_distinct_eligible(&plan);
+        let mut rewriter = PrometheusMetadataDistinctRewriter { enable };
+        plan.rewrite_with_subqueries(&mut rewriter)
+    }
+}
+
+struct PrometheusMetadataDistinctRewriter {
+    enable: bool,
+}
+
+impl TreeNodeRewriter for PrometheusMetadataDistinctRewriter {
+    type Node = LogicalPlan;
+
+    fn f_up(&mut self, node: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::TableScan(mut scan) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+        };
+        let Some(original) = source.table_provider.downcast_ref::<DummyTableProvider>() else {
+            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+        };
+        if original.has_prometheus_metadata_distinct_hint() == self.enable {
+            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+        }
+        let adapter = original.clone_for_scan();
+        adapter.set_prometheus_metadata_distinct_hint(self.enable);
+        scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(adapter)));
+        Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+    }
+}
+
+fn plain_column_projection(projection: &datafusion_expr::logical_plan::Projection) -> bool {
+    !projection.expr.is_empty() && projection.expr.iter().all(|e| matches!(e, Expr::Column(_)))
+}
+
+fn canonical_time_bound(expr: &Expr, ts_name: &str, ts_type: &DataType) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    matches!(
+        (binary.op, binary.left.as_ref(), binary.right.as_ref()),
+        (Operator::GtEq | Operator::LtEq, Expr::Column(column), Expr::Literal(value, _))
+            if column.name.as_str() == ts_name
+                && !value.is_null()
+                && &value.data_type() == ts_type
+    )
+}
+
 /// Traverse and apply hints with state scoped to the current logical-plan path.
 ///
 /// Rewriting the scan while walking down the tree is important: the state then
@@ -601,7 +749,7 @@ mod test {
     use datafusion::logical_expr::{WindowFrame, WindowFunctionDefinition};
     use datafusion::prelude::JoinType;
     use datafusion_common::tree_node::TreeNodeRecursion;
-    use datafusion_common::{DFSchema, DFSchemaRef};
+    use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
     use datafusion_expr::expr::{
         AggregateFunction, AggregateFunctionParams, Cast, NullTreatment, WindowFunctionParams,
     };
@@ -615,7 +763,9 @@ mod test {
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use promql::extension_plan::{FusedSeries, FusedSeriesBinding, RangeManipulate};
     use promql_parser::parser;
-    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use session::context::QueryContextBuilder;
+    use session::hints::{PROMETHEUS_METADATA_DISTINCT, PROMETHEUS_METADATA_DISTINCT_VALUE};
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
     use store_api::storage::{RegionId, TimeSeriesRowSelector};
 
@@ -644,6 +794,21 @@ mod test {
         })
         .unwrap();
         requests
+    }
+
+    fn scan_prometheus_metadata_distinct_hints(plan: &LogicalPlan) -> Vec<bool> {
+        let mut hints = Vec::new();
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Some(source) = scan.source.downcast_ref::<DefaultTableSource>()
+                && let Some(provider) = source.table_provider.downcast_ref::<DummyTableProvider>()
+            {
+                hints.push(provider.has_prometheus_metadata_distinct_hint());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        hints
     }
 
     fn instant_plan(provider: Arc<DummyTableProvider>, end: i64) -> LogicalPlan {
@@ -1019,6 +1184,173 @@ mod test {
             let rewritten = ScanHintRule::optimize(plan).unwrap().data;
             assert!(scan_requests(&rewritten)[0].metadata_aggr_hint.is_none());
         }
+    }
+
+    fn metric_provider(
+        metadata: Option<RegionMetadataRef>,
+        engine: &'static str,
+        marker: Option<&str>,
+    ) -> Arc<DummyTableProvider> {
+        let metadata =
+            metadata.unwrap_or_else(|| mock_table_provider(RegionId::new(1, 1)).region_metadata());
+        let engine =
+            Arc::new(MetaRegionEngine::with_metadata(metadata.clone()).with_engine_name(engine));
+        let provider = DummyTableProvider::new(metadata.region_id, engine, metadata);
+        let Some(marker) = marker else {
+            return Arc::new(provider);
+        };
+        let query_ctx = QueryContextBuilder::default()
+            .set_extension(PROMETHEUS_METADATA_DISTINCT.to_string(), marker.to_string())
+            .build();
+        Arc::new(provider.with_query_context(Arc::new(query_ctx)))
+    }
+
+    fn tag_scan(
+        provider: Arc<DummyTableProvider>,
+        projection: Vec<usize>,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        let LogicalPlan::TableScan(mut scan) = LogicalPlanBuilder::scan(
+            "t",
+            Arc::new(DefaultTableSource::new(provider)),
+            Some(projection),
+        )
+        .unwrap()
+        .build()
+        .unwrap() else {
+            unreachable!();
+        };
+        scan.filters = filters;
+        LogicalPlan::TableScan(scan)
+    }
+
+    fn group_over(scan: LogicalPlan) -> LogicalPlan {
+        LogicalPlanBuilder::from(scan)
+            .project(vec![col("k0")])
+            .unwrap()
+            .aggregate(vec![col("k0")], Vec::<Expr>::new())
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    fn tag_filters() -> Vec<Expr> {
+        vec![
+            col("k0").eq(lit("tag")),
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(1), None))),
+            col("ts").lt_eq(lit(ScalarValue::TimestampMillisecond(Some(2), None))),
+        ]
+    }
+
+    #[test]
+    fn prometheus_metadata_distinct_accepts_marked_distinct_shapes() {
+        let marked = || metric_provider(None, "metric", Some(PROMETHEUS_METADATA_DISTINCT_VALUE));
+        let eligible = || group_over(tag_scan(marked(), vec![0], tag_filters()));
+        let direct = LogicalPlanBuilder::from(tag_scan(marked(), vec![0], tag_filters()))
+            .aggregate(vec![col("k0")], Vec::<Expr>::new())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(prometheus_metadata_distinct_eligible(&direct));
+        assert!(prometheus_metadata_distinct_eligible(&eligible()));
+        let wrapped = LogicalPlanBuilder::from(eligible())
+            .project(vec![col("k0")])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(prometheus_metadata_distinct_eligible(&wrapped));
+    }
+
+    #[test]
+    fn prometheus_metadata_distinct_rule_isolates_eligible_scan_and_clears_stale_hint() {
+        let provider = metric_provider(None, "metric", Some(PROMETHEUS_METADATA_DISTINCT_VALUE));
+        let plan = group_over(tag_scan(provider.clone(), vec![0], tag_filters()));
+        let rewritten = PrometheusMetadataDistinctRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap();
+        assert!(rewritten.transformed);
+        assert!(!provider.has_prometheus_metadata_distinct_hint());
+        assert_eq!(
+            scan_prometheus_metadata_distinct_hints(&rewritten.data),
+            vec![true]
+        );
+
+        let again = PrometheusMetadataDistinctRule
+            .rewrite(rewritten.data, &OptimizerContext::default())
+            .unwrap();
+        assert!(!again.transformed);
+        assert_eq!(
+            scan_prometheus_metadata_distinct_hints(&again.data),
+            vec![true]
+        );
+
+        let limited = LogicalPlanBuilder::from(again.data)
+            .limit(0, Some(1))
+            .unwrap()
+            .build()
+            .unwrap();
+        let cleared = PrometheusMetadataDistinctRule
+            .rewrite(limited, &OptimizerContext::default())
+            .unwrap();
+        assert!(cleared.transformed);
+        assert_eq!(
+            scan_prometheus_metadata_distinct_hints(&cleared.data),
+            vec![false]
+        );
+    }
+
+    #[test]
+    fn prometheus_metadata_distinct_rejects_untrusted_and_unsafe_shapes() {
+        use datafusion::functions_aggregate::expr_fn::count;
+
+        let trusted = Some(PROMETHEUS_METADATA_DISTINCT_VALUE);
+        let tsid = mock_table_provider_with_tsid(RegionId::new(1, 1)).region_metadata();
+        for (provider, projection) in [
+            (metric_provider(None, "metric", None), vec![0]),
+            (metric_provider(None, "metric", Some("v0")), vec![0]),
+            (metric_provider(Some(tsid), "metric", trusted), vec![1]),
+            (metric_provider(None, "mito", trusted), vec![0]),
+        ] {
+            let plan = group_over(tag_scan(provider, projection, tag_filters()));
+            assert!(!prometheus_metadata_distinct_eligible(&plan));
+        }
+        let marked = || metric_provider(None, "metric", trusted);
+        let eligible = || group_over(tag_scan(marked(), vec![0], tag_filters()));
+        let plan = group_over(tag_scan(marked(), vec![0, 2], tag_filters()));
+        assert!(!prometheus_metadata_distinct_eligible(&plan));
+        for filter in [
+            col("v0").gt(lit(1.0_f64)),
+            col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(1), None))),
+            col("ts").lt_eq(lit(ScalarValue::TimestampSecond(Some(2), None))),
+        ] {
+            let plan = group_over(tag_scan(marked(), vec![0], vec![filter.clone()]));
+            assert!(!prometheus_metadata_distinct_eligible(&plan), "{filter}");
+        }
+        let counted = LogicalPlanBuilder::from(tag_scan(marked(), vec![0], tag_filters()))
+            .aggregate(vec![col("k0")], vec![count(col("k0"))])
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!prometheus_metadata_distinct_eligible(&counted));
+        let residual = LogicalPlanBuilder::from(tag_scan(marked(), vec![0], vec![]))
+            .filter(col("k0").eq(lit("tag")))
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = group_over(residual);
+        assert!(!prometheus_metadata_distinct_eligible(&plan));
+        let plan = LogicalPlanBuilder::from(eligible())
+            .limit(0, Some(1))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert!(!prometheus_metadata_distinct_eligible(&plan));
+        let LogicalPlan::TableScan(mut scan) = tag_scan(marked(), vec![0], tag_filters()) else {
+            unreachable!()
+        };
+        scan.fetch = Some(1);
+        let plan = group_over(LogicalPlan::TableScan(scan));
+        assert!(!prometheus_metadata_distinct_eligible(&plan));
     }
 
     #[test]

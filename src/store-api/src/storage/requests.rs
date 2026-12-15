@@ -155,6 +155,9 @@ impl MetadataAggrHint {
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
+    /// Whether this scan may answer a distinct-only tag plan from live logical
+    /// metric series metadata. Unsupported scans retain normal execution.
+    pub prometheus_metadata_distinct: bool,
     /// Requests bounded asynchronous statistics preparation for metadata
     /// aggregation. Unsupported scans retain normal execution.
     pub metadata_aggr_hint: Option<MetadataAggrHint>,
