@@ -27,7 +27,6 @@ use common_catalog::consts::FILE_ENGINE;
 use common_catalog::consts::RELATIONAL_ENGINE;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_recordbatch::{DfRecordBatch, OrderOption};
-use common_telemetry::warn;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -190,11 +189,11 @@ impl DummyTableProvider {
 
     async fn prometheus_metadata_distinct_scan(
         &self,
-        scanner: &dyn RegionScanner,
+        scanner: &mut dyn RegionScanner,
         projection: Option<&Vec<usize>>,
         request: &ScanRequest,
         sliced: bool,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
+    ) -> datafusion::error::Result<Option<Arc<dyn ExecutionPlan>>> {
         if !request.prometheus_metadata_distinct
             || !self.has_prometheus_metadata_distinct_marker()
             || !self.is_logical_metric_provider()
@@ -211,14 +210,18 @@ impl DummyTableProvider {
             || request.distribution.is_some()
             || request.output_ordering.is_some()
         {
-            return None;
+            return Ok(None);
         }
-        let projection = projection?;
-        let expected_schema = self.prometheus_metadata_distinct_schema(projection)?;
+        let Some(projection) = projection else {
+            return Ok(None);
+        };
+        let Some(expected_schema) = self.prometheus_metadata_distinct_schema(projection) else {
+            return Ok(None);
+        };
         let scanner_schema = scanner.schema();
         let scanner_arrow_schema = scanner_schema.arrow_schema();
         if scanner_arrow_schema.fields().len() != expected_schema.fields().len() {
-            return None;
+            return Ok(None);
         }
         let scanner_metadata = scanner.metadata();
         let mut tag_ids = Vec::with_capacity(expected_schema.fields().len());
@@ -228,32 +231,36 @@ impl DummyTableProvider {
             .zip(scanner_arrow_schema.fields().iter())
         {
             if expected.name() != actual.name() || expected.data_type() != actual.data_type() {
-                return None;
+                return Ok(None);
             }
-            let column = scanner_metadata.column_by_name(expected.name())?;
+            let Some(column) = scanner_metadata.column_by_name(expected.name()) else {
+                return Ok(None);
+            };
             if column.semantic_type != SemanticType::Tag {
-                return None;
+                return Ok(None);
             }
             tag_ids.push(column.column_id);
         }
         let table_id = self.region_id.table_id();
-        let batches = match scanner.read_live_series_tags(&tag_ids, table_id).await {
-            Ok(Some(batches)) => batches,
-            Ok(None) => return None,
-            Err(error) => {
-                warn!(
-                    ?error,
-                    "Failed to read live series tags for metadata distinct scan"
-                );
-                return None;
-            }
+        let batches = match scanner
+            .read_live_series_tags(&tag_ids, table_id)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        {
+            Some(batches) => batches,
+            None => return Ok(None),
         };
-        let batches =
-            self.convert_prometheus_metadata_distinct_batches(&expected_schema, batches, table_id)?;
+        let Some(batches) =
+            self.convert_prometheus_metadata_distinct_batches(&expected_schema, batches, table_id)
+        else {
+            return Ok(None);
+        };
         let partitions = vec![batches];
-        let exec: Arc<dyn ExecutionPlan> =
-            MemorySourceConfig::try_new_exec(&partitions, expected_schema, None).ok()?;
-        Some(exec)
+        let Ok(exec) = MemorySourceConfig::try_new_exec(&partitions, expected_schema, None) else {
+            return Ok(None);
+        };
+        let exec: Arc<dyn ExecutionPlan> = exec;
+        Ok(Some(exec))
     }
 
     fn prometheus_metadata_distinct_schema(&self, projection: &[usize]) -> Option<SchemaRef> {
@@ -352,7 +359,7 @@ impl TableProvider for DummyTableProvider {
             apply_cached_snapshot_to_request(query_ctx, self.region_id, is_sink_scan, &mut request);
         }
 
-        let scanner = self
+        let mut scanner = self
             .engine
             .handle_query(self.region_id, request.clone())
             .await
@@ -368,12 +375,12 @@ impl TableProvider for DummyTableProvider {
 
         if let Some(exec) = self
             .prometheus_metadata_distinct_scan(
-                scanner.as_ref(),
+                scanner.as_mut(),
                 projection,
                 &request,
                 sliced_projection.is_some(),
             )
-            .await
+            .await?
         {
             return Ok(exec);
         }

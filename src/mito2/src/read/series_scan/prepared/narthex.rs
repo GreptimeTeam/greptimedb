@@ -288,28 +288,9 @@ pub(crate) async fn read_live_series_tags(
             return Ok(None);
         }
         request.projection = projection.clone();
-        let mut stream = match reader.read(request) {
-            Ok(stream) => stream,
-            Err(error) => {
-                common_telemetry::warn!(
-                    ?error,
-                    "Failed to read live series index for metadata-only scan"
-                );
-                return Ok(None);
-            }
-        };
-        loop {
-            match stream.try_next().await {
-                Ok(Some(batch)) => batches.push(batch),
-                Ok(None) => break,
-                Err(error) => {
-                    common_telemetry::warn!(
-                        ?error,
-                        "Failed to read live series index for metadata-only scan"
-                    );
-                    return Ok(None);
-                }
-            }
+        let mut stream = reader.read(request)?;
+        while let Some(batch) = stream.try_next().await? {
+            batches.push(batch);
         }
     }
     Ok(Some(batches))
