@@ -2487,3 +2487,156 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
         "{error}"
     );
 }
+
+/// A merge consumes every chunk of every part, and a part's chunks are contiguous, so the
+/// exact-key stream reads payload windows: store reads must track the payload size, not
+/// the number of column chunks.
+#[tokio::test]
+async fn full_key_reader_reads_payload_windows_not_column_chunks() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    // 40 single-row blocks with six chunks each: TSID, row count, both time bounds and
+    // both tags. Reading per chunk would cost 40 x 6 store reads.
+    let keys: Vec<_> = (0..40)
+        .map(|i| new_sparse_primary_key(&[&format!("host-{i:03}"), "west"], &meta, 1, i))
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+        .await
+        .unwrap();
+    let exact = reader
+        .read_full_keys(entry().time_range)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count, _, _), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
+    // One payload window plus the part's framing and root page.
+    let reads = reads.lock().unwrap();
+    assert!(
+        reads.len() <= 6,
+        "expected payload windows instead of per-chunk reads, got {} reads for {} blocks",
+        reads.len(),
+        keys.len()
+    );
+}
+
+/// A chunk that straddles a read window must be transferred once: the resident prefix is
+/// reused and only the missing tail is read.
+#[tokio::test]
+async fn full_key_reader_reads_a_straddling_chunk_once() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let store = store();
+    let meta = metadata();
+    // One block whose tag chunk is larger than the read window, stored uncompressed so the
+    // chunk size is predictable.
+    let format = ColumnarSeriesFormat {
+        block_rows: 8192,
+        compression: codec::Compression::None,
+        ..Default::default()
+    };
+    let keys: Vec<_> = (0..8192)
+        .map(|i| {
+            let label = format!("{i:08}{}", "y".repeat(192));
+            new_sparse_primary_key(&[&label, ""], &meta, 1, i)
+        })
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let catalog = manifest(&store, &handle).await;
+    let payload = catalog.final_trailer.payload_end - super::metadata::HEADER_SIZE;
+    // Well past the read window, so the tag chunk cannot fit in one fetch.
+    assert!(payload > 1536 * 1024, "fixture payload is only {payload}");
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+        .await
+        .unwrap();
+    let exact = reader
+        .read_full_keys(entry().time_range)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    for ((key, count, _, _), expected) in exact.iter().zip(&keys) {
+        assert_eq!(key.bytes(), expected.as_slice());
+        assert_eq!(*count, 1);
+    }
+    let end = catalog.final_trailer.payload_end;
+    assert_payload_reads_tile(reads.lock().unwrap().as_slice(), end);
+}
+
+/// Asserts the window reads of one part cover its payload area exactly once.
+///
+/// Reads starting at offset zero are the framing fetch, which opens the part and, for a part
+/// smaller than the merge gap, may span the whole object; window reads always start at or
+/// after `HEADER_SIZE`. The remaining reads are clipped to `[HEADER_SIZE, payload_end)` and
+/// must tile the area: a single overlapped byte fails the adjacency check on the following
+/// range, a single missing byte leaves the final cursor short.
+fn assert_payload_reads_tile(
+    reads: &[(String, object_store::layers::mock::BytesRange)],
+    payload_end: u64,
+) {
+    let mut ranges: Vec<std::ops::Range<u64>> = reads
+        .iter()
+        .filter(|(_, range)| range.offset() > 0)
+        .map(|(_, range)| {
+            let size = range
+                .size()
+                .unwrap_or_else(|| panic!("payload read without an explicit size: {range:?}"));
+            let start = range.offset().max(super::metadata::HEADER_SIZE);
+            start..(range.offset() + size).min(payload_end)
+        })
+        .filter(|range| !range.is_empty())
+        .collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut cursor = super::metadata::HEADER_SIZE;
+    for range in &ranges {
+        assert_eq!(
+            range.start, cursor,
+            "payload ranges overlap or skip bytes at {cursor}: {ranges:?}"
+        );
+        cursor = range.end;
+    }
+    assert_eq!(
+        cursor, payload_end,
+        "payload ranges end at {cursor}, not {payload_end}: {ranges:?}"
+    );
+}
