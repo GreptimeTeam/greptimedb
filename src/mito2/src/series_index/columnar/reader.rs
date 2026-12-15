@@ -686,10 +686,11 @@ impl PayloadWindow {
         }
     }
 
-    /// Returns one chunk's stored bytes, reading the window that starts at it on a miss.
+    /// Returns one chunk's stored bytes, reading the window that covers it on a miss.
     ///
-    /// A chunk larger than the window is fetched on its own: a chunk is never split, so
-    /// every decoded chunk still comes from one validated, contiguous range.
+    /// A chunk never spans two fetches: bytes of this chunk that the resident window
+    /// already holds are reused, and only the missing tail is fetched, so no payload byte
+    /// is transferred twice.
     async fn chunk(
         &mut self,
         column: &Column,
@@ -703,10 +704,19 @@ impl PayloadWindow {
             range.end <= self.end,
             "series chunk outside its payload area",
         )?;
-        let length = (range.end - range.start).max(MERGE_READ_WINDOW);
-        let window = range.start..(range.start + length).min(self.end);
+        // Chunk offsets only move forward, so a resident window can overlap this chunk
+        // only at its start. Reuse that prefix and fetch from where it ends.
+        let from = if range.start < self.buffered.end {
+            self.buffered.end.min(range.end)
+        } else {
+            range.start
+        };
+        let prefix = (from > range.start).then(|| self.slice(&(range.start..from)));
+        // A chunk larger than the window is fetched in one go; it is never split.
+        let length = (range.end - from).max(MERGE_READ_WINDOW);
+        let window = from..(from + length).min(self.end);
         let timer = metrics.timer("columnar_series_fetch_wall");
-        let bytes = self
+        let fetched = self
             .area
             .reader
             .read(window.clone())
@@ -714,14 +724,32 @@ impl PayloadWindow {
             .context(OpenDalSnafu)?;
         drop(timer);
         require(
-            bytes.len() as u64 == window.end - window.start,
+            fetched.len() as u64 == window.end - window.start,
             "series payload window length mismatch",
         )?;
         *metrics.counts.entry("series_payload_reads").or_default() += 1;
-        *metrics.bytes.entry("series_payload_fetched").or_default() += bytes.len() as u64;
-        self.buffered = window;
-        self.bytes = bytes;
-        Ok(self.slice(&range))
+        *metrics.bytes.entry("series_payload_fetched").or_default() += fetched.len() as u64;
+        // A fetch that ends with the chunk cannot serve the next one. Hand its bytes to
+        // the decoder without keeping them: the format allows a chunk far larger than the
+        // window, and the next chunk starts where this one ends.
+        let reusable = window.end > range.end;
+        if reusable {
+            self.buffered = window;
+            self.bytes = fetched.clone();
+        } else {
+            self.buffered = 0..0;
+            self.bytes = bytes::Bytes::new();
+        }
+        match prefix {
+            None if reusable => Ok(self.slice(&range)),
+            None => Ok(fetched),
+            Some(prefix) => {
+                let mut joined = bytes::BytesMut::with_capacity((range.end - range.start) as usize);
+                joined.extend_from_slice(&prefix);
+                joined.extend_from_slice(&fetched[..(range.end - from) as usize]);
+                Ok(joined.freeze())
+            }
+        }
     }
 
     async fn decode(

@@ -2242,3 +2242,68 @@ async fn full_key_reader_reads_payload_windows_not_column_chunks() {
         reads.len()
     );
 }
+
+/// A chunk that straddles a read window must be transferred once: the resident prefix is
+/// reused and only the missing tail is read.
+#[tokio::test]
+async fn full_key_reader_reads_a_straddling_chunk_once() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let store = store();
+    let meta = metadata();
+    // One block whose tag chunk is larger than the read window, stored uncompressed so the
+    // chunk size is predictable.
+    let format = ColumnarSeriesFormat {
+        block_rows: 8192,
+        compression: codec::Compression::None,
+        ..Default::default()
+    };
+    let keys: Vec<_> = (0..8192)
+        .map(|i| {
+            let label = format!("{i:08}{}", "y".repeat(192));
+            new_sparse_primary_key(&[&label, ""], &meta, 1, i)
+        })
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let catalog = manifest(&store, &handle).await;
+    let payload = catalog.final_trailer.payload_end - super::metadata::HEADER_SIZE;
+    // Well past the read window, so the tag chunk cannot fit in one fetch.
+    assert!(payload > 1536 * 1024, "fixture payload is only {payload}");
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+        .await
+        .unwrap();
+    let exact = reader
+        .read_full_keys()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), keys.len());
+    let reads = reads.lock().unwrap();
+    let total: u64 = reads
+        .iter()
+        .map(|(_, range)| range.size().unwrap_or(0))
+        .sum();
+    // Only the part's framing pages sit outside the payload area, so reading more than the
+    // payload means some byte crossed the wire twice.
+    let framing = 8 * 1024;
+    assert!(
+        total <= payload + framing,
+        "read {total} bytes for a {payload} byte payload ({} requests)",
+        reads.len()
+    );
+}
