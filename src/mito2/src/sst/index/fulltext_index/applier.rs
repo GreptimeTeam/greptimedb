@@ -160,15 +160,33 @@ struct PatternProbes {
 impl PatternProbes {
     fn new<'a>(requests: impl IntoIterator<Item = &'a FulltextRequest>) -> Self {
         let mut probes = Self::default();
+        probes.insert_requests(requests);
+        probes
+    }
+
+    fn insert_requests<'a>(
+        &mut self,
+        requests: impl IntoIterator<Item = &'a FulltextRequest>,
+    ) -> [usize; 3] {
+        let mut missing = [0; 3];
         for request in requests {
             for term in &request.terms {
-                probes.insert_term(&term.term);
+                if !self.terms.contains_key(term.term.as_str()) {
+                    missing[0] += 1;
+                }
+                self.insert_term(&term.term);
             }
             for like in &request.likes {
-                probes.insert_like(&like.pattern);
+                if !self.likes.contains_key(like.pattern.as_str()) {
+                    missing[1] += 1;
+                }
+                self.insert_like(&like.pattern);
             }
             for regex in &request.regexes {
-                probes.insert_regex(&regex.pattern);
+                if !self.regexes.contains_key(regex.pattern.as_str()) {
+                    missing[2] += 1;
+                }
+                self.insert_regex(&regex.pattern);
             }
             for leaf in request
                 .or_groups
@@ -177,31 +195,49 @@ impl PatternProbes {
                 .flat_map(|branch| &branch.leaves)
             {
                 match leaf {
-                    OrBranchLeaf::Term(term) => probes.insert_term(&term.term),
-                    OrBranchLeaf::Like(like) => probes.insert_like(&like.pattern),
-                    OrBranchLeaf::Regex(regex) => probes.insert_regex(&regex.pattern),
+                    OrBranchLeaf::Term(term) => {
+                        if !self.terms.contains_key(term.term.as_str()) {
+                            missing[0] += 1;
+                        }
+                        self.insert_term(&term.term);
+                    }
+                    OrBranchLeaf::Like(like) => {
+                        if !self.likes.contains_key(like.pattern.as_str()) {
+                            missing[1] += 1;
+                        }
+                        self.insert_like(&like.pattern);
+                    }
+                    OrBranchLeaf::Regex(regex) => {
+                        if !self.regexes.contains_key(regex.pattern.as_str()) {
+                            missing[2] += 1;
+                        }
+                        self.insert_regex(&regex.pattern);
+                    }
                 }
             }
         }
-        probes
+        missing
     }
 
-    fn insert_term(&mut self, term: &str) {
+    fn insert_term(&mut self, term: &str) -> &[String] {
         self.terms
             .entry(term.to_owned())
-            .or_insert_with(|| extract_term_probes(term));
+            .or_insert_with(|| extract_term_probes(term))
+            .as_slice()
     }
 
-    fn insert_like(&mut self, pattern: &str) {
+    fn insert_like(&mut self, pattern: &str) -> &[String] {
         self.likes
             .entry(pattern.to_owned())
-            .or_insert_with(|| extract_like_probes(pattern));
+            .or_insert_with(|| extract_like_probes(pattern))
+            .as_slice()
     }
 
-    fn insert_regex(&mut self, pattern: &str) {
+    fn insert_regex(&mut self, pattern: &str) -> &[String] {
         self.regexes
             .entry(pattern.to_owned())
-            .or_insert_with(|| extract_regex_probes(pattern));
+            .or_insert_with(|| extract_regex_probes(pattern))
+            .as_slice()
     }
 
     fn term(&self, term: &str) -> &[String] {
@@ -234,6 +270,11 @@ pub struct FulltextIndexApplier {
     /// Probes of every pattern in `requests`.
     probes: PatternProbes,
 
+    /// Patterns whose probes `new_with_probes` had to insert after the builder's
+    /// extraction.
+    #[cfg(test)]
+    missing_probes: [usize; 3],
+
     /// The source of the index.
     index_source: IndexSource,
 
@@ -253,6 +294,30 @@ impl FulltextIndexApplier {
         puffin_manager_factory: PuffinManagerFactory,
         metadata: &RegionMetadata,
     ) -> Self {
+        let probes = PatternProbes::new(requests.values());
+        Self::new_with_probes(
+            table_dir,
+            path_type,
+            store,
+            requests,
+            probes,
+            puffin_manager_factory,
+            metadata,
+        )
+    }
+
+    /// Creates a new `FulltextIndexApplier`, extracting only the probes `probes`
+    /// does not hold yet.
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_probes(
+        table_dir: String,
+        path_type: PathType,
+        store: ObjectStore,
+        requests: BTreeMap<IndexTarget, FulltextRequest>,
+        mut probes: PatternProbes,
+        puffin_manager_factory: PuffinManagerFactory,
+        metadata: &RegionMetadata,
+    ) -> Self {
         let expected_options = requests
             .keys()
             .filter_map(|target| {
@@ -263,7 +328,10 @@ impl FulltextIndexApplier {
                     .map(|options| (target.clone(), options))
             })
             .collect();
-        let probes = PatternProbes::new(requests.values());
+        #[cfg(test)]
+        let missing_probes = probes.insert_requests(requests.values());
+        #[cfg(not(test))]
+        probes.insert_requests(requests.values());
         let requests = Arc::new(requests);
         let index_source = IndexSource::new(table_dir, path_type, puffin_manager_factory, store);
 
@@ -271,6 +339,8 @@ impl FulltextIndexApplier {
             requests,
             expected_options,
             probes,
+            #[cfg(test)]
+            missing_probes,
             index_source,
             bloom_filter_index_cache: None,
         }
