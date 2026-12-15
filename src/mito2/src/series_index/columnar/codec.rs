@@ -313,6 +313,15 @@ pub(crate) struct Dictionary {
     pub(crate) codes: Vec<u32>,
 }
 
+/// What one [`DictionaryBuilder::append`] added to its column.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Staged {
+    /// The column held no value before this call.
+    pub(super) first: bool,
+    /// The value was not in the dictionary yet, so a reader allocates an entry for it.
+    pub(super) new_entry: bool,
+}
+
 /// A tag dictionary for one series block. Codes are emitted in row order.
 /// Missing values consume a single zero byte and need no per-row lookup.
 #[derive(Default)]
@@ -325,26 +334,25 @@ pub(super) struct DictionaryBuilder {
 }
 
 impl DictionaryBuilder {
-    /// The writer visits each tag at most once per row. Returns whether this is the
-    /// first value of the column, so a caller can count the columns a block carries
-    /// without looking the column up a second time.
-    pub(super) fn append(&mut self, row: usize, value: &str) -> bool {
+    /// The writer visits each tag at most once per row. Reports what the call added, so a
+    /// caller can size the block without looking the column up a second time.
+    pub(super) fn append(&mut self, row: usize, value: &str) -> Staged {
         debug_assert!(row >= self.rows);
         let first = self.present == 0;
         self.codes.resize(self.codes.len() + row - self.rows, 0);
-        let code = if let Some(&code) = self.lookup.get(value) {
-            code
+        let (code, new_entry) = if let Some(&code) = self.lookup.get(value) {
+            (code, false)
         } else {
             let code = self.lookup.len() as u32 + 1;
             self.lookup.insert(value.into(), code);
             self.entries.push(1);
             put_string(&mut self.entries, value);
-            code
+            (code, true)
         };
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
         self.present += 1;
-        first
+        Staged { first, new_entry }
     }
 
     pub(super) fn null_count(&self, rows: usize) -> usize {

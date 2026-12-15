@@ -823,7 +823,7 @@ async fn block_rows_survive_a_wide_table() {
         )
         .unwrap();
     let mut keys = vec![wide];
-    for series in 0..200u64 {
+    for series in 0..1_025u64 {
         let mut key = Vec::new();
         codec.encode_internal(2, series, &mut key).unwrap();
         codec
@@ -831,15 +831,43 @@ async fn block_rows_survive_a_wide_table() {
             .unwrap();
         keys.push(key);
     }
+    // Every column the wide series activated still owes a code per row if the block does
+    // not forget them, which would split these blocks long before they fill.
     let format = ColumnarSeriesFormat {
-        block_rows: 32,
+        block_rows: 512,
         ..Default::default()
     };
     let handle = build_with(&format, meta, &store, &[batch(&keys, false, 0)]).await;
+    assert_eq!(block_rows(&format, &store, handle).await, [1, 512, 512, 1]);
+}
+
+/// A block also pays for the slot a reader allocates per distinct label, so a block of
+/// high-cardinality labels holds fewer rows than `block_rows`.
+#[tokio::test]
+async fn distinct_labels_bound_a_block() {
+    let store = store();
+    let columns = 40usize;
+    let series = 8_192u64;
+    let meta = wide_metadata(columns as u32);
+    let format = ColumnarSeriesFormat::default();
+    let keys: Vec<_> = (0..series)
+        .map(|row| {
+            let labels: Vec<String> = (0..columns)
+                .map(|column| format!("{:04x}", (row * columns as u64 + column as u64) % 0x10000))
+                .collect();
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            new_sparse_primary_key(&refs, &meta, 1, row)
+        })
+        .collect();
+    let handle = build_with(&format, meta, &store, &[batch(&keys, false, 0)]).await;
     let rows = block_rows(&format, &store, handle).await;
-    assert_eq!(rows[0], 1);
+    assert!(rows[0] < series as usize, "{rows:?}");
+    // Every value in the block is distinct, so a reader pays one code and one dictionary
+    // slot per column and row, and stores each four-byte value once.
+    let per_row =
+        size_of::<[u64; 4]>() + columns * (size_of::<u32>() + size_of::<Option<String>>() + 4);
     assert!(
-        rows[1..rows.len() - 1].iter().all(|&rows| rows == 32),
+        rows[0] * per_row <= super::writer::BLOCK_BYTE_BUDGET,
         "{rows:?}"
     );
 }
@@ -871,7 +899,7 @@ async fn rotating_tags_bound_a_block() {
     let rows = block_rows(&format, &store, handle).await;
     assert!(rows[0] > 1_000, "{rows:?}");
     assert!(
-        rows[0] * rows[0] * std::mem::size_of::<u32>() <= 8 * 1024 * 1024,
+        rows[0] * rows[0] * size_of::<u32>() <= super::writer::BLOCK_BYTE_BUDGET,
         "{rows:?}"
     );
     assert_eq!(rows.iter().sum::<usize>(), keys.len());

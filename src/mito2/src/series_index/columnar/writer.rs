@@ -47,8 +47,17 @@ use crate::series_index::{
 };
 use crate::sst::file::{NarthexPartMeta, NarthexSeriesIndexMeta};
 
-/// Bound decoded block size, allowing one oversized series on its own.
-const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+/// Bound on what one block decodes to, allowing one oversized series on its own.
+///
+/// The charge covers the columns a reader materializes for the block: the four
+/// positional columns, one `u32` code per tag column and row, one slot per dictionary
+/// entry, and the label bytes. The writer holds the same dictionaries again while it
+/// builds the block, so its own memory stays within a small factor of this number
+/// rather than under it.
+pub(super) const BLOCK_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+
+/// Bytes a reader allocates for one dictionary entry, on top of the value itself.
+const DICTIONARY_ENTRY_BYTES: usize = size_of::<Option<String>>();
 
 /// What one row costs a reader: its four positional columns, one `u32` code per tag
 /// column the block carries, and the label bytes it stages, which the key length bounds.
@@ -208,12 +217,14 @@ impl ColumnarWriter {
         // Size the incoming series before staging it, so a block never holds more than it
         // may and an oversized series still starts a block of its own. `key.len()` bounds
         // both the label bytes and the labels the series can carry, so neither bound
-        // depends on the width of the region's tag schema. Activating a column also owes
-        // a code for every row staged before it.
-        let added = max_key_labels(key.len()).min(self.tags.len());
+        // depends on the width of the region's tag schema. Activating a column owes a code
+        // for every row staged before it, and a value not carried yet owes an entry.
+        let added =
+            max_key_labels(key.len()).min(self.tags.len().saturating_sub(block.active_columns));
         let rows = block.counts.len();
         let bytes = decoded_row_bytes(block.active_columns + added, key.len())
-            + added.saturating_mul(rows).saturating_mul(size_of::<u32>());
+            + added.saturating_mul(rows).saturating_mul(size_of::<u32>())
+            + added.saturating_mul(DICTIONARY_ENTRY_BYTES);
         let pending = if rows > 0
             && (block.table_id != view.table_id()
                 || rows >= self.options.block_rows
@@ -231,10 +242,14 @@ impl ColumnarWriter {
             &mut self.buffer,
             |ordinal, value| {
                 let column = block.columns[ordinal].get_or_insert_with(Default::default);
-                if column.append(row, value) {
+                let staged = column.append(row, value);
+                if staged.first {
                     // The column now carries a code in every row staged so far.
                     block.active_columns += 1;
                     block.decoded_bytes += row * size_of::<u32>();
+                }
+                if staged.new_entry {
+                    block.decoded_bytes += DICTIONARY_ENTRY_BYTES;
                 }
             },
         )?;
