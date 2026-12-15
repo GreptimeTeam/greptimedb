@@ -405,28 +405,37 @@ impl ColumnarPreparedSource {
             let started = Instant::now();
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
-            let mut tags = schema
-                .fields()
-                .iter()
-                .skip(3)
-                .map(|field| {
-                    let id = format::field_id(field)?;
-                    Ok((id, field.name().clone()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.discovered_keys = discovered_keys;
+            let positions = format::column_positions(&schema);
             let projection = request
                 .projection
                 .iter()
-                .map(|name| schema.index_of(name).map_err(|e| invalid(e.to_string())))
+                .map(|name| {
+                    positions
+                        .get(name.as_str())
+                        .copied()
+                        .ok_or_else(|| invalid(format!("unknown series projection {name}")))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let projected_schema = Arc::new(
                 schema
                     .project(&projection)
                     .map_err(|e| invalid(e.to_string()))?,
             );
+            let projected_positions = format::column_positions(&projected_schema);
+            let mut tag_fields = schema.fields().iter().skip(3).collect::<Vec<_>>();
+            tag_fields.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+            let tags = tag_fields
+                .into_iter()
+                .map(|field| {
+                    let index = projected_positions
+                        .get(field.name().as_str())
+                        .copied()
+                        .ok_or_else(|| invalid("missing series tag column"))?;
+                    Ok((format::field_id(field)?, index))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let mut filters = Vec::new();
             for (expr, accepted) in conjuncts.iter().zip(&accepted) {
                 // The reader already applied accepted conjuncts exactly.
@@ -587,9 +596,10 @@ impl ColumnarPreparedSource {
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let tag_arrays = tags
                     .iter()
-                    .map(|(id, name)| {
+                    .map(|(id, index)| {
                         let strings = batch
-                            .column_by_name(name)
+                            .columns()
+                            .get(*index)
                             .ok_or_else(|| invalid("missing series tag column"))?
                             .as_any()
                             .downcast_ref::<StringArray>()
@@ -658,17 +668,11 @@ impl ColumnarPreparedSource {
                     let columns = logical_tags
                         .iter()
                         .map(|tag| {
-                            let name = tags
+                            let (_, index) = tags
                                 .iter()
                                 .find(|(id, _)| *id == tag.column_id)
                                 .ok_or_else(|| invalid("missing bound tag"))?;
-                            Ok((
-                                tag.name.clone(),
-                                retained
-                                    .schema()
-                                    .index_of(&name.1)
-                                    .map_err(|e| invalid(e.to_string()))?,
-                            ))
+                            Ok((tag.name.clone(), *index))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let owner = Arc::new(

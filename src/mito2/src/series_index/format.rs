@@ -14,7 +14,7 @@
 
 //! Reader and writer interfaces for native series and samples files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::arrow::buffer::ScalarBuffer;
-use datatypes::arrow::datatypes::{Field, SchemaRef};
+use datatypes::arrow::datatypes::{Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
@@ -347,6 +347,15 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     }
 }
 
+/// Keeps the first position per name to avoid quadratic schema lookups.
+pub(crate) fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
+    let mut positions = HashMap::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        positions.entry(field.name().as_str()).or_insert(index);
+    }
+    positions
+}
+
 /// Reads a column ID from an artifact schema field.
 pub(crate) fn field_id(field: &Field) -> Result<u32> {
     field
@@ -392,9 +401,32 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType, Schema};
     use datatypes::prelude::DataType as _;
     use store_api::codec::PrimaryKeyEncoding;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
 
     use super::*;
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    #[test]
+    fn column_positions_keep_first_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
+            Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
+            Field::new("tag_b", DataType::Utf8, true),
+            Field::new("tag_a", DataType::Utf8, true),
+            Field::new("tag_b", DataType::Utf8, true),
+        ]));
+        let positions = column_positions(&schema);
+        for field in schema.fields() {
+            assert_eq!(
+                positions.get(field.name().as_str()),
+                schema.index_of(field.name()).ok().as_ref(),
+                "{}",
+                field.name()
+            );
+        }
+    }
 
     #[test]
     fn series_schema_requires_current_tags() {
