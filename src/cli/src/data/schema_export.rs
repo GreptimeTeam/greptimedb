@@ -51,7 +51,7 @@ pub(crate) fn append_schema_ddl<'a>(
                     }
                     .build()
                 })?;
-            append_results(&batch, &response, ddl)?;
+            append_results(&batch, &response.body, ddl)?;
         }
     }
 }
@@ -463,7 +463,8 @@ mod tests {
             let error = client
                 .sql_response(&sql, "public")
                 .await
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .to_string();
             assert!(error.contains("SQL"), "{error}");
             assert!(!error.contains(secret), "{error}");
