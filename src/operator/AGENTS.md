@@ -15,7 +15,7 @@ insert/delete routing.
 | Inserts | `src/operator/src/insert.rs`, `src/operator/src/bulk_insert.rs` | Insert, auto-create/alter, routing, dispatch |
 | Deletes | `src/operator/src/delete.rs` | Delete conversion and dispatch |
 | Write dispatch | `src/operator/src/write_dispatcher.rs` | Shared insert/delete/bulk dispatch, bounded retries, route refresh and write request rebuilding |
-| Write request model | `src/operator/src/write_request.rs`, `src/operator/src/write_request/` | Shared target extraction, row counts and process-local row attribution used by partitioning, dispatch and write queue |
+| Write request model | `src/operator/src/write_request.rs`, `src/operator/src/write_request/` | Shared target extraction, row counts and process-local row attribution used by partitioning and dispatch |
 | Request conversion | `src/operator/src/req_convert.rs`, `src/operator/src/req_convert/` | Table/row/column requests to region requests |
 | Region requests | `src/operator/src/region_req_factory.rs` | Region-level DDL/DML request construction |
 | Procedures | `src/operator/src/procedure.rs` | Metasrv procedure administration |
@@ -24,8 +24,8 @@ insert/delete routing.
 
 ## Shared write request model
 
-`write_request` contains request primitives shared by partitioning, dispatch and
-write queue. It must not depend on `write_dispatcher` or `write_queue`.
+`write_request` contains request primitives shared by partitioning and dispatch.
+It must not depend on `write_dispatcher` or `write_queue`.
 
 ## Write queue foundation
 

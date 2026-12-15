@@ -106,10 +106,10 @@ impl WriteAttribution {
         Ok(())
     }
 
-    /// Rebuilds ownership for a refreshed route with `rows` rows.
+    /// Creates an attribution with one ownership span for `rows` rows, preserving
+    /// the owner of the single ownership span in `self`, if any.
     ///
-    /// Returns an error when more than one ownership span exists. Otherwise,
-    /// preserves the single owner, if any.
+    /// Returns an error when `self` has more than one ownership span.
     pub(crate) fn for_rows(&self, rows: usize) -> Result<Self> {
         ensure!(
             self.spans.len() <= 1,

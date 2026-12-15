@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared write request primitives used by request partitioning,
-//! dispatch, and write-queue layers.
+//! Shared write request primitives used by request partitioning and dispatch.
 
 mod attribution;
 
