@@ -18,6 +18,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{
@@ -48,7 +49,6 @@ use datatypes::schema::{ColumnSchema, SchemaRef};
 use datatypes::types::jsonb_to_string;
 use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt};
-use itertools::Itertools;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::token::{self, TokenType};
 use promql_parser::parser::value::ValueType;
@@ -87,7 +87,7 @@ use crate::http::header::collect_plan_metrics;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
-    ParsedPromQuery, PrometheusHandlerRef, resolve_schema_from_matchers,
+    LabelValueMetric, ParsedPromQuery, PrometheusHandlerRef, resolve_schema_from_matchers,
 };
 
 /// For [ValueType::Vector] result type
@@ -901,20 +901,46 @@ pub async fn labels_query(
         .with_label_values(&[query_ctx.get_db_string().as_str(), "labels_query"])
         .start_timer();
 
-    let prom_queries = if queries.is_empty() {
+    let start_arg = params.start.or(form_params.start);
+    let end_arg = params.end.or(form_params.end);
+    let catalog = query_ctx.current_catalog();
+    let schema = query_ctx.current_schema();
+
+    // Fetch all columns if no query matcher is provided
+    if queries.is_empty() {
         try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
+        let (mut labels, table_names) =
+            match get_all_column_names(catalog, &schema, &handler.catalog_manager()).await {
+                Ok(result) => result,
+                Err(e) => return PrometheusJsonResponse::error(e.status_code(), e.output_msg()),
+            };
+        try_call_return_response!(
+            handler
+                .check_query_target_permission(
+                    current_schema_metric_targets(&query_ctx, &table_names),
+                    &query_ctx,
+                )
+                .await
+        );
+        let _ = labels.insert(METRIC_NAME.to_string());
+        let mut labels_vec = labels.into_iter().collect::<Vec<_>>();
+        labels_vec.sort_unstable();
+        return PrometheusJsonResponse::success(PrometheusResponse::Labels(labels_vec));
+    }
+
+    let RoutedSelectors {
+        old_queries,
+        ordinary_selectors,
+        exact_scans,
+    } = try_call_return_response!(route_selector_queries(&handler, &query_ctx, queries).await);
+
+    let prom_queries = if old_queries.is_empty() {
         Vec::new()
     } else {
-        let start = params
-            .start
-            .or(form_params.start)
-            .unwrap_or_else(yesterday_rfc3339);
-        let end = params
-            .end
-            .or(form_params.end)
-            .unwrap_or_else(current_time_rfc3339);
+        let start = start_arg.clone().unwrap_or_else(yesterday_rfc3339);
+        let end = end_arg.clone().unwrap_or_else(current_time_rfc3339);
         let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
-        let prom_queries = queries
+        let prom_queries = old_queries
             .into_iter()
             .map(|query| PromQuery {
                 query,
@@ -939,61 +965,78 @@ pub async fn labels_query(
         prom_queries
     };
 
-    let catalog = query_ctx.current_catalog();
-    let schema = query_ctx.current_schema();
-
-    // Fetch all columns if no query matcher is provided
-    if prom_queries.is_empty() {
-        let (mut labels, table_names) =
-            match get_all_column_names(catalog, &schema, &handler.catalog_manager()).await {
-                Ok(result) => result,
-                Err(e) => return PrometheusJsonResponse::error(e.status_code(), e.output_msg()),
-            };
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(
-                    current_schema_metric_targets(&query_ctx, &table_names),
-                    &query_ctx,
-                )
-                .await
-        );
+    let mut merge_map = HashMap::new();
+    let mut sorted_labels: Vec<String> = Vec::new();
+    if !prom_queries.is_empty() {
+        // Fetch tag columns only from the tables checked above.
+        let mut labels = match resolved_promql_targets(&prom_queries, &query_ctx) {
+            Some(targets) => {
+                match get_target_column_names(&targets, &handler.catalog_manager(), &query_ctx)
+                    .await
+                {
+                    Ok(labels) => labels,
+                    Err(e) => {
+                        return PrometheusJsonResponse::error(e.status_code(), e.output_msg());
+                    }
+                }
+            }
+            None => {
+                match get_all_column_names(catalog, &schema, &handler.catalog_manager()).await {
+                    Ok((labels, _)) => labels,
+                    Err(e) => {
+                        return PrometheusJsonResponse::error(e.status_code(), e.output_msg());
+                    }
+                }
+            }
+        };
         let _ = labels.insert(METRIC_NAME.to_string());
-        let mut labels_vec = labels.into_iter().collect::<Vec<_>>();
-        labels_vec.sort_unstable();
-        return PrometheusJsonResponse::success(PrometheusResponse::Labels(labels_vec));
+
+        let mut fetched_labels = HashSet::new();
+        let _ = fetched_labels.insert(METRIC_NAME.to_string());
+
+        for prom_query in prom_queries {
+            let result = handler.do_query_parsed(prom_query, query_ctx.clone()).await;
+            handle_schema_err!(
+                retrieve_labels_name_from_query_result(result, &mut fetched_labels, &mut merge_map)
+                    .await
+            );
+        }
+
+        // intersect `fetched_labels` with `labels` to filter out non-tag columns
+        fetched_labels.retain(|l| labels.contains(l));
+        sorted_labels = fetched_labels.into_iter().collect();
     }
 
-    // Fetch tag columns only from the tables checked above.
-    let mut labels = match resolved_promql_targets(&prom_queries, &query_ctx) {
-        Some(targets) => {
-            match get_target_column_names(&targets, &handler.catalog_manager(), &query_ctx).await {
-                Ok(labels) => labels,
-                Err(e) => return PrometheusJsonResponse::error(e.status_code(), e.output_msg()),
+    if !ordinary_selectors.is_empty() || !exact_scans.is_empty() {
+        let start =
+            try_call_return_response!(parse_optional_promql_timestamp(start_arg.as_deref()));
+        let end = try_call_return_response!(parse_optional_promql_timestamp(end_arg.as_deref()));
+        let results = try_call_return_response!(
+            query_ordinary_selector_rows(
+                &handler,
+                &query_ctx,
+                &ordinary_selectors,
+                exact_scans,
+                start,
+                end,
+            )
+            .await
+        );
+        let mut new_labels = HashSet::new();
+        for (_, rows) in results {
+            if rows.is_empty() {
+                continue;
+            }
+            let _ = new_labels.insert(METRIC_NAME_LABEL.to_string());
+            for row in rows {
+                new_labels.extend(row.into_keys());
             }
         }
-        None => match get_all_column_names(catalog, &schema, &handler.catalog_manager()).await {
-            Ok((labels, _)) => labels,
-            Err(e) => return PrometheusJsonResponse::error(e.status_code(), e.output_msg()),
-        },
-    };
-    let _ = labels.insert(METRIC_NAME.to_string());
-
-    let mut fetched_labels = HashSet::new();
-    let _ = fetched_labels.insert(METRIC_NAME.to_string());
-
-    let mut merge_map = HashMap::new();
-    for prom_query in prom_queries {
-        let result = handler.do_query_parsed(prom_query, query_ctx.clone()).await;
-        handle_schema_err!(
-            retrieve_labels_name_from_query_result(result, &mut fetched_labels, &mut merge_map)
-                .await
-        );
+        sorted_labels.extend(new_labels);
     }
 
-    // intersect `fetched_labels` with `labels` to filter out non-tag columns
-    fetched_labels.retain(|l| labels.contains(l));
-    let mut sorted_labels: Vec<String> = fetched_labels.into_iter().collect();
-    sorted_labels.sort();
+    sorted_labels.sort_unstable();
+    sorted_labels.dedup();
     let merge_map = merge_map
         .into_iter()
         .map(|(k, v)| (k, Value::from(v)))
@@ -1160,6 +1203,30 @@ fn record_batches_to_series(
         writer.write(batch, series)?;
     }
     Ok(())
+}
+
+fn series_labels_with_metric(
+    metric: &str,
+    labels: BTreeMap<String, String>,
+) -> HashMap<Column, String> {
+    let mut series = labels
+        .into_iter()
+        .map(|(name, value)| (Column::from(name.as_str()), value))
+        .collect::<HashMap<_, _>>();
+    series.insert(Column::from(METRIC_NAME_LABEL), metric.to_string());
+    series
+}
+
+fn deduplicate_series(series: &mut Vec<HashMap<Column, String>>) {
+    let mut seen = HashSet::new();
+    series.retain(|labels| {
+        let mut key = labels
+            .iter()
+            .map(|(column, value)| (column.0.as_ref().clone(), value.clone()))
+            .collect::<Vec<_>>();
+        key.sort_unstable();
+        seen.insert(key)
+    });
 }
 
 /// Writer from a row in the record batch to a Prometheus time series:
@@ -2030,76 +2097,100 @@ pub async fn label_values_query(
         return PrometheusJsonResponse::success(PrometheusResponse::LabelValues(schema_names));
     }
 
-    let queries = matches;
-    if queries.is_empty() {
-        return PrometheusJsonResponse::error(
-            StatusCode::InvalidArguments,
-            "match[] parameter is required",
+    let groups = if matches.is_empty() {
+        vec![LabelValueSelectorGroup::default()]
+    } else {
+        let mut groups = Vec::new();
+        for selector in &matches {
+            groups.extend(try_call_return_response!(
+                parse_label_value_selector_groups(selector)
+            ));
+        }
+        groups
+    };
+
+    let start = try_call_return_response!(parse_optional_promql_timestamp(params.start.as_deref()));
+    let end = try_call_return_response!(parse_optional_promql_timestamp(params.end.as_deref()));
+
+    try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
+
+    let mut planned_groups = Vec::with_capacity(groups.len());
+    let mut exact_targets = Vec::new();
+    for group in groups {
+        let schema = try_call_return_response!(resolve_schema_from_matchers(&group.matchers));
+        let exact_metric = try_call_return_response!(exact_metric_name(&group.name_matchers));
+        if let Some(metric) = &exact_metric {
+            let target_schema = schema.clone().unwrap_or_else(|| query_ctx.current_schema());
+            let target = PermissionTableTarget::new(
+                query_ctx.current_catalog(),
+                target_schema.as_str(),
+                metric.as_str(),
+            );
+            if !exact_targets.contains(&target) {
+                exact_targets.push(target);
+            }
+        }
+        planned_groups.push((group, schema, exact_metric));
+    }
+    if !exact_targets.is_empty() {
+        try_call_return_response!(
+            handler
+                .check_query_target_permission(
+                    PermissionTableTargets::resolved(exact_targets),
+                    &query_ctx,
+                )
+                .await
         );
     }
 
-    let start = params.start.unwrap_or_else(yesterday_rfc3339);
-    let end = params.end.unwrap_or_else(current_time_rfc3339);
-    let lookback = lookback_or_default(params.lookback);
-    let prom_queries = queries
-        .into_iter()
-        .map(|query| PromQuery {
-            query,
-            start: start.clone(),
-            end: end.clone(),
-            step: DEFAULT_LOOKBACK_STRING.to_string(),
-            lookback: lookback.clone(),
-            alias: None,
-        })
-        .collect::<Vec<_>>();
-    let prom_queries = try_call_return_response!(
-        prom_queries
-            .into_iter()
-            .map(|query| ParsedPromQuery::parse(query, &query_ctx))
-            .collect::<Result<Vec<_>>>()
-    );
-    try_call_return_response!(
-        handler
-            .check_query_permission_parsed(&prom_queries, &query_ctx)
-            .await
-    );
-
     let mut label_values = HashSet::new();
+    for (group, schema, exact_metric) in planned_groups {
+        if let Some(metric) = exact_metric {
+            if !metric_name_matches(&metric, &group.name_matchers) {
+                continue;
+            }
+            if let Some(result) = handle_schema_err!(
+                handler
+                    .query_label_values(
+                        LabelValueMetric::Exact(metric),
+                        label_name.clone(),
+                        group.matchers,
+                        start,
+                        end,
+                        &query_ctx,
+                    )
+                    .await
+            ) {
+                label_values.extend(result);
+            }
+            continue;
+        }
 
-    let Some(first_query) = prom_queries.first() else {
-        unreachable!("empty match[] is rejected above")
-    };
-    let QueryStatement::Promql(eval_stmt, _) = first_query.statement() else {
-        unreachable!("query is parsed from PromQL")
-    };
-    let start = eval_stmt.start;
-    let end = eval_stmt.end;
-
-    for prom_query in prom_queries {
-        let (_, statement) = prom_query.into_parts();
-        let QueryStatement::Promql(eval_stmt, _) = statement else {
-            unreachable!("query is parsed from PromQL")
-        };
-        let PromqlExpr::VectorSelector(mut vector_selector) = eval_stmt.expr else {
-            return PrometheusJsonResponse::error(
-                StatusCode::InvalidArguments,
-                "expected vector selector",
-            );
-        };
-        let Some(name) = take_metric_name(&mut vector_selector) else {
-            return PrometheusJsonResponse::error(
-                StatusCode::InvalidArguments,
-                "expected metric name",
-            );
-        };
-        let VectorSelector { matchers, .. } = vector_selector;
-        // Only use and filter matchers.
-        let matchers = matchers.matchers;
-        let result = handler
-            .query_label_values(name, label_name.clone(), matchers, start, end, &query_ctx)
-            .await;
-        if let Some(result) = handle_schema_err!(result) {
-            label_values.extend(result.into_iter());
+        let schema = schema.unwrap_or_else(|| query_ctx.current_schema());
+        let candidates = try_call_return_response!(
+            readable_logical_metric_names(
+                &query_ctx,
+                &handler,
+                &schema,
+                std::slice::from_ref(&group.name_matchers),
+            )
+            .await
+        );
+        for metric in candidates {
+            if let Some(result) = handle_schema_err!(
+                handler
+                    .query_label_values(
+                        LabelValueMetric::Discovered(metric),
+                        label_name.clone(),
+                        group.matchers.clone(),
+                        start,
+                        end,
+                        &query_ctx,
+                    )
+                    .await
+            ) {
+                label_values.extend(result);
+            }
         }
     }
 
@@ -2119,23 +2210,396 @@ fn truncate_results(label_values: &mut Vec<String>, limit: Option<usize>) {
     }
 }
 
-/// Take metric name from the [VectorSelector].
-/// It takes the name in the selector or removes the name matcher.
-fn take_metric_name(selector: &mut VectorSelector) -> Option<String> {
-    if let Some(name) = selector.name.take() {
-        return Some(name);
+#[derive(Debug, Clone, Default)]
+struct LabelValueSelectorGroup {
+    name_matchers: Vec<Matcher>,
+    matchers: Vec<Matcher>,
+}
+
+/// Parses one `match[]` selector into its OR groups.
+///
+/// The endpoint only evaluates plain vector selectors: `__field__`, `offset`
+/// and `@` change what a selector means and are rejected instead of dropped.
+fn parse_label_value_selector_groups(query: &str) -> Result<Vec<LabelValueSelectorGroup>> {
+    let expr = promql_parser::parser::parse(query)
+        .map_err(|reason| InvalidQuerySnafu { reason }.build())?;
+    let PromqlExpr::VectorSelector(selector) = expr else {
+        return InvalidQuerySnafu {
+            reason: "expected vector selector".to_string(),
+        }
+        .fail();
+    };
+    selector_groups(selector)
+}
+
+/// Splits a plain vector selector into its OR groups, rejecting selector
+/// conditions the metadata path cannot evaluate.
+fn selector_groups(selector: VectorSelector) -> Result<Vec<LabelValueSelectorGroup>> {
+    ensure!(
+        selector.offset.is_none(),
+        InvalidQuerySnafu {
+            reason: "offset modifier is not supported".to_string(),
+        }
+    );
+    ensure!(
+        selector.at.is_none(),
+        InvalidQuerySnafu {
+            reason: "@ modifier is not supported".to_string(),
+        }
+    );
+
+    let name_matcher = selector
+        .name
+        .map(|name| Matcher::new(MatchOp::Equal, METRIC_NAME, &name));
+    let Matchers {
+        matchers,
+        or_matchers,
+    } = selector.matchers;
+    ensure!(
+        or_matchers.is_empty() || matchers.is_empty(),
+        InvalidQuerySnafu {
+            reason: "unsupported selector matcher shape".to_string(),
+        }
+    );
+    let groups = if or_matchers.is_empty() {
+        vec![matchers]
+    } else {
+        or_matchers
+    };
+
+    groups
+        .into_iter()
+        .map(|mut matchers| {
+            if let Some(name_matcher) = &name_matcher {
+                matchers.push(name_matcher.clone());
+            }
+            ensure!(
+                !matchers
+                    .iter()
+                    .any(|matcher| matcher.name == FIELD_NAME_LABEL),
+                InvalidQuerySnafu {
+                    reason: "__field__ matcher is not supported".to_string(),
+                }
+            );
+            ensure!(
+                matchers.iter().any(|matcher| !matcher.is_match("")),
+                InvalidQuerySnafu {
+                    reason: "each selector group must contain at least one matcher that does not match the empty string".to_string(),
+                }
+            );
+            let (name_matchers, matchers) = matchers
+                .into_iter()
+                .partition(|matcher| matcher.name == METRIC_NAME);
+            Ok(LabelValueSelectorGroup {
+                name_matchers,
+                matchers,
+            })
+        })
+        .collect()
+}
+
+/// Returns the exact metric named by any non-empty equality `__name__` matcher.
+/// Conflicting equality values are rejected rather than silently choosing one.
+fn exact_metric_name(name_matchers: &[Matcher]) -> Result<Option<String>> {
+    let mut exact = None;
+    for matcher in name_matchers {
+        if matcher.op != MatchOp::Equal || matcher.value.is_empty() {
+            continue;
+        }
+        if let Some(existing) = &exact
+            && existing != &matcher.value
+        {
+            return InvalidQuerySnafu {
+                reason: "conflicting metric name matchers".to_string(),
+            }
+            .fail();
+        }
+        exact = Some(matcher.value.clone());
+    }
+    Ok(exact)
+}
+
+fn parse_optional_promql_timestamp(timestamp: Option<&str>) -> Result<Option<SystemTime>> {
+    timestamp
+        .map(|timestamp| {
+            QueryLanguageParser::parse_promql_timestamp(timestamp).with_context(|_| {
+                ParseTimestampSnafu {
+                    timestamp: timestamp.to_string(),
+                }
+            })
+        })
+        .transpose()
+}
+
+/// Resolves the authorized logical metric table names matching `name_matchers`
+/// in `schema`.
+///
+/// `name_matchers` holds one `__name__` matcher list per selector alternative.
+/// A selector matches when all matchers in any one of its lists are satisfied.
+/// An empty list (or an empty inner list) matches every metric name. Candidates
+/// are authorized by [`readable_metadata_tables`], then reduced to logical
+/// metric tables so non-metric and internal tables are never scanned.
+async fn readable_logical_metric_names(
+    query_ctx: &QueryContextRef,
+    handler: &PrometheusHandlerRef,
+    schema: &str,
+    name_matchers: &[Vec<Matcher>],
+) -> Result<Vec<String>> {
+    let tables = readable_metadata_tables(query_ctx, handler, schema, name_matchers).await?;
+    let mut names = tables
+        .into_iter()
+        .filter(|table| {
+            !is_internal_metric_table(table)
+                && is_prometheus_metric_table(table.table_info().as_ref())
+        })
+        .map(|table| table.table_info().name.clone())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
+/// A simple exact-metric selector that can share a request's metadata scan.
+struct ExactMetricSelector {
+    query: String,
+    schema: String,
+    metric: String,
+    matchers: Vec<Matcher>,
+}
+
+/// One `match[]` selector assigned to the path that answers it.
+enum SelectorQuery {
+    Ordinary(Vec<LabelValueSelectorGroup>),
+    Exact(ExactMetricSelector),
+    Promql(String),
+}
+
+fn classify_selector_query(query: String, query_ctx: &QueryContext) -> Result<SelectorQuery> {
+    let Ok(expr) = promql_parser::parser::parse(&query) else {
+        return Ok(SelectorQuery::Promql(query));
+    };
+    let PromqlExpr::VectorSelector(selector) = expr else {
+        return Ok(SelectorQuery::Promql(query));
+    };
+    if selector.name.is_none() && selector.matchers.find_matchers(METRIC_NAME).is_empty() {
+        return selector_groups(selector).map(SelectorQuery::Ordinary);
+    }
+    let Some((schema, metric)) = exact_metric_selector(&selector, query_ctx) else {
+        return Ok(SelectorQuery::Promql(query));
+    };
+    let matchers = selector
+        .matchers
+        .matchers
+        .into_iter()
+        .filter(is_ordinary_label_matcher)
+        .collect();
+    Ok(SelectorQuery::Exact(ExactMetricSelector {
+        query,
+        schema,
+        metric,
+        matchers,
+    }))
+}
+
+/// Returns the target schema and unique exact metric name of a simple,
+/// unmodified selector. Anything a metadata scan would answer differently stays
+/// on the PromQL path.
+fn exact_metric_selector(
+    selector: &VectorSelector,
+    query_ctx: &QueryContext,
+) -> Option<(String, String)> {
+    if selector.offset.is_some()
+        || selector.at.is_some()
+        || !selector.matchers.or_matchers.is_empty()
+        || selector
+            .matchers
+            .matchers
+            .iter()
+            .any(|matcher| matcher.name == FIELD_NAME_LABEL)
+    {
+        return None;
+    }
+    let metric = match &selector.name {
+        Some(name) => {
+            if name.is_empty() || !selector.matchers.find_matchers(METRIC_NAME).is_empty() {
+                return None;
+            }
+            name.clone()
+        }
+        None => {
+            let mut name_matchers = selector.matchers.find_matchers(METRIC_NAME);
+            if name_matchers.len() != 1 {
+                return None;
+            }
+            let matcher = name_matchers.pop()?;
+            if matcher.op != MatchOp::Equal || matcher.value.is_empty() {
+                return None;
+            }
+            matcher.value.clone()
+        }
+    };
+    let schema = resolve_schema_from_matchers(&selector.matchers.matchers)
+        .ok()?
+        .unwrap_or_else(|| query_ctx.current_schema());
+    Some((schema, metric))
+}
+
+struct RoutedSelectors {
+    old_queries: Vec<String>,
+    ordinary_selectors: Vec<LabelValueSelectorGroup>,
+    exact_scans: Vec<OrdinarySelectorScan>,
+}
+
+/// Splits `match[]` queries between the metadata scan path and the PromQL path.
+///
+/// Exact metric selectors only join the scan path when the same request also
+/// carries a nameless ordinary selector. Their explicit targets are authorized
+/// before the table is looked up, and selectors naming anything but a logical
+/// metric table keep the PromQL path.
+async fn route_selector_queries(
+    handler: &PrometheusHandlerRef,
+    query_ctx: &QueryContextRef,
+    queries: Vec<String>,
+) -> Result<RoutedSelectors> {
+    let mut classified = Vec::with_capacity(queries.len());
+    let mut has_exact = false;
+    let mut has_ordinary = false;
+    for query in queries {
+        let selector = classify_selector_query(query, query_ctx)?;
+        has_exact |= matches!(selector, SelectorQuery::Exact(_));
+        has_ordinary |= matches!(selector, SelectorQuery::Ordinary(_));
+        classified.push(selector);
     }
 
-    let (pos, matcher) = selector
-        .matchers
-        .matchers
-        .iter()
-        .find_position(|matcher| matcher.name == "__name__" && matcher.op == MatchOp::Equal)?;
-    let name = matcher.value.clone();
-    // We need to remove the name matcher to avoid using it as a filter in query.
-    selector.matchers.matchers.remove(pos);
+    let mixed = has_exact && has_ordinary;
+    if mixed {
+        handler.check_query_permission(&[], query_ctx).await?;
+        let mut targets = Vec::new();
+        for selector in &classified {
+            if let SelectorQuery::Exact(exact) = selector {
+                let target = PermissionTableTarget::new(
+                    query_ctx.current_catalog(),
+                    exact.schema.as_str(),
+                    exact.metric.as_str(),
+                );
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        handler
+            .check_query_target_permission(PermissionTableTargets::resolved(targets), query_ctx)
+            .await?;
+    }
 
-    Some(name)
+    let mut routed = RoutedSelectors {
+        old_queries: Vec::new(),
+        ordinary_selectors: Vec::new(),
+        exact_scans: Vec::new(),
+    };
+    for selector in classified {
+        match selector {
+            SelectorQuery::Ordinary(groups) => routed.ordinary_selectors.extend(groups),
+            SelectorQuery::Exact(exact) if mixed => {
+                let manager = handler.catalog_manager();
+                let eligible = manager
+                    .table(
+                        query_ctx.current_catalog(),
+                        &exact.schema,
+                        &exact.metric,
+                        Some(query_ctx),
+                    )
+                    .await?
+                    .is_some_and(|table| {
+                        !is_internal_metric_table(&table)
+                            && is_prometheus_metric_table(table.table_info().as_ref())
+                    });
+                if eligible {
+                    routed.exact_scans.push(OrdinarySelectorScan {
+                        target: PermissionTableTarget::new(
+                            query_ctx.current_catalog(),
+                            exact.schema.as_str(),
+                            exact.metric.as_str(),
+                        ),
+                        matchers: exact.matchers,
+                    });
+                } else {
+                    routed.old_queries.push(exact.query);
+                }
+            }
+            SelectorQuery::Exact(exact) => routed.old_queries.push(exact.query),
+            SelectorQuery::Promql(query) => routed.old_queries.push(query),
+        }
+    }
+    Ok(routed)
+}
+
+struct OrdinarySelectorScan {
+    target: PermissionTableTarget,
+    matchers: Vec<Matcher>,
+}
+
+/// Resolves the authorized logical metric tables and ordinary matchers an
+/// ordinary selector scans, one schema at a time.
+async fn ordinary_selector_scans(
+    handler: &PrometheusHandlerRef,
+    query_ctx: &QueryContextRef,
+    selectors: &[LabelValueSelectorGroup],
+) -> Result<Vec<OrdinarySelectorScan>> {
+    let mut scans = Vec::new();
+    for group in selectors {
+        let schema = resolve_schema_from_matchers(&group.matchers)?
+            .unwrap_or_else(|| query_ctx.current_schema());
+        let matchers = group
+            .matchers
+            .iter()
+            .filter(|matcher| is_ordinary_label_matcher(matcher))
+            .cloned()
+            .collect::<Vec<_>>();
+        for name in readable_logical_metric_names(
+            query_ctx,
+            handler,
+            &schema,
+            std::slice::from_ref(&group.name_matchers),
+        )
+        .await?
+        {
+            scans.push(OrdinarySelectorScan {
+                target: PermissionTableTarget::new(
+                    query_ctx.current_catalog(),
+                    schema.as_str(),
+                    name.as_str(),
+                ),
+                matchers: matchers.clone(),
+            });
+        }
+    }
+    Ok(scans)
+}
+
+/// Authorizes and queries ordinary selectors, and queries the exact scans
+/// `route_selector_queries` already authorized, through the per-table scan
+/// handler. The operation privilege is checked before any candidate is
+/// enumerated.
+async fn query_ordinary_selector_rows(
+    handler: &PrometheusHandlerRef,
+    query_ctx: &QueryContextRef,
+    selectors: &[LabelValueSelectorGroup],
+    exact_scans: Vec<OrdinarySelectorScan>,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
+) -> Result<Vec<(PermissionTableTarget, Vec<BTreeMap<String, String>>)>> {
+    handler.check_query_permission(&[], query_ctx).await?;
+    let mut scans = ordinary_selector_scans(handler, query_ctx, selectors).await?;
+    scans.extend(exact_scans);
+    let mut results = Vec::with_capacity(scans.len());
+    for scan in scans {
+        let rows = handler
+            .query_series_labels(scan.target.clone(), scan.matchers, start, end, query_ctx)
+            .await?;
+        results.push((scan.target, rows));
+    }
+    Ok(results)
 }
 
 /// Removes every `__name__` matcher from the selector and returns them, so the
@@ -2618,14 +3082,10 @@ pub async fn series_query(
             "match[] parameter is required",
         );
     }
-    let start = params
-        .start
-        .or(form_params.start)
-        .unwrap_or_else(yesterday_rfc3339);
-    let end = params
-        .end
-        .or(form_params.end)
-        .unwrap_or_else(current_time_rfc3339);
+    let start_arg = params.start.or(form_params.start);
+    let end_arg = params.end.or(form_params.end);
+    let start = start_arg.clone().unwrap_or_else(yesterday_rfc3339);
+    let end = end_arg.clone().unwrap_or_else(current_time_rfc3339);
     let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
 
     // update catalog and schema in query context if necessary
@@ -2650,95 +3110,131 @@ pub async fn series_query(
         .with_label_values(&[query_ctx.get_db_string().as_str(), "series_query"])
         .start_timer();
 
-    let prom_queries = queries
-        .into_iter()
-        .map(|query| PromQuery {
-            query,
-            start: start.clone(),
-            end: end.clone(),
-            // TODO: find a better value for step
-            step: DEFAULT_LOOKBACK_STRING.to_string(),
-            lookback: lookback.clone(),
-            alias: None,
-        })
-        .collect::<Vec<_>>();
-    let mut expanded_queries = Vec::new();
-    for prom_query in prom_queries {
-        let prom_query = try_call_return_response!(
-            @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
-            StatusCode::InvalidArguments
-        );
-        let promql_expr = prom_query.expr();
-        let Some(discovery) =
-            try_call_return_response!(find_metric_name_not_equal_matchers(promql_expr))
-        else {
-            expanded_queries.push(prom_query);
-            continue;
-        };
-
-        try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
-        let (static_targets, unresolved_selectors) =
-            try_call_return_response!(static_promql_targets(promql_expr, &query_ctx));
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(static_targets, &query_ctx)
-                .await
-        );
-        if unresolved_selectors != 1 {
-            try_call_return_response!(
-                handler
-                    .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx)
-                    .await
-            );
-            expanded_queries.push(prom_query);
-            continue;
-        }
-
-        let schema = discovery
-            .schema
-            .unwrap_or_else(|| query_ctx.current_schema());
-        let metric_names = try_call_return_response!(
-            handler
-                .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
-                .await
-        );
-        expanded_queries.extend(expand_metric_name_queries(&prom_query, metric_names));
-    }
-    let prom_queries = expanded_queries;
-    try_call_return_response!(
-        handler
-            .check_query_permission_parsed(&prom_queries, &query_ctx)
-            .await
-    );
+    let RoutedSelectors {
+        old_queries,
+        ordinary_selectors,
+        exact_scans,
+    } = try_call_return_response!(route_selector_queries(&handler, &query_ctx, queries).await);
 
     let mut series = Vec::new();
     let mut merge_map = HashMap::new();
-    for prom_query in prom_queries {
-        let Some(target) = resolved_promql_targets(std::slice::from_ref(&prom_query), &query_ctx)
-            .and_then(|targets| match targets.as_slice() {
-                [target] => Some(target.clone()),
-                _ => None,
+    if !old_queries.is_empty() {
+        let prom_queries = old_queries
+            .into_iter()
+            .map(|query| PromQuery {
+                query,
+                start: start.clone(),
+                end: end.clone(),
+                // TODO: find a better value for step
+                step: DEFAULT_LOOKBACK_STRING.to_string(),
+                lookback: lookback.clone(),
+                alias: None,
             })
-        else {
-            return PrometheusJsonResponse::error(
-                StatusCode::InvalidArguments,
-                "series selector must resolve exactly one metric table",
+            .collect::<Vec<_>>();
+        let mut expanded_queries = Vec::new();
+        for prom_query in prom_queries {
+            let prom_query = try_call_return_response!(
+                @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
+                StatusCode::InvalidArguments
             );
-        };
-        let result = handler.do_query_parsed(prom_query, query_ctx.clone()).await;
+            let promql_expr = prom_query.expr();
+            let Some(discovery) =
+                try_call_return_response!(find_metric_name_not_equal_matchers(promql_expr))
+            else {
+                expanded_queries.push(prom_query);
+                continue;
+            };
 
-        handle_schema_err!(
-            retrieve_series_from_query_result(
-                result,
-                &mut series,
+            try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
+            let (static_targets, unresolved_selectors) =
+                try_call_return_response!(static_promql_targets(promql_expr, &query_ctx));
+            try_call_return_response!(
+                handler
+                    .check_query_target_permission(static_targets, &query_ctx)
+                    .await
+            );
+            if unresolved_selectors != 1 {
+                try_call_return_response!(
+                    handler
+                        .check_query_target_permission(
+                            PermissionTableTargets::Unresolved,
+                            &query_ctx
+                        )
+                        .await
+                );
+                expanded_queries.push(prom_query);
+                continue;
+            }
+
+            let schema = discovery
+                .schema
+                .unwrap_or_else(|| query_ctx.current_schema());
+            let metric_names = try_call_return_response!(
+                handler
+                    .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
+                    .await
+            );
+            expanded_queries.extend(expand_metric_name_queries(&prom_query, metric_names));
+        }
+        let prom_queries = expanded_queries;
+        try_call_return_response!(
+            handler
+                .check_query_permission_parsed(&prom_queries, &query_ctx)
+                .await
+        );
+
+        for prom_query in prom_queries {
+            let Some(target) =
+                resolved_promql_targets(std::slice::from_ref(&prom_query), &query_ctx).and_then(
+                    |targets| match targets.as_slice() {
+                        [target] => Some(target.clone()),
+                        _ => None,
+                    },
+                )
+            else {
+                return PrometheusJsonResponse::error(
+                    StatusCode::InvalidArguments,
+                    "series selector must resolve exactly one metric table",
+                );
+            };
+            let result = handler.do_query_parsed(prom_query, query_ctx.clone()).await;
+
+            handle_schema_err!(
+                retrieve_series_from_query_result(
+                    result,
+                    &mut series,
+                    &query_ctx,
+                    &target,
+                    &handler.catalog_manager(),
+                    &mut merge_map,
+                )
+                .await
+            );
+        }
+    }
+
+    if !ordinary_selectors.is_empty() || !exact_scans.is_empty() {
+        let start =
+            try_call_return_response!(parse_optional_promql_timestamp(start_arg.as_deref()));
+        let end = try_call_return_response!(parse_optional_promql_timestamp(end_arg.as_deref()));
+        let results = try_call_return_response!(
+            query_ordinary_selector_rows(
+                &handler,
                 &query_ctx,
-                &target,
-                &handler.catalog_manager(),
-                &mut merge_map,
+                &ordinary_selectors,
+                exact_scans,
+                start,
+                end,
             )
             .await
         );
+        for (target, rows) in results {
+            for row in rows {
+                series.push(series_labels_with_metric(&target.table, row));
+            }
+        }
     }
+    deduplicate_series(&mut series);
     let merge_map = merge_map
         .into_iter()
         .map(|(k, v)| (k, Value::from(v)))
@@ -2778,7 +3274,7 @@ pub async fn parse_query(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex};
 
     use catalog::memory::MemoryCatalogManager;
@@ -2791,6 +3287,7 @@ mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use datatypes::vectors::{StringVector, StructVector};
+    use itertools::Itertools;
     use promql_parser::parser::value::ValueType;
     use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType, TableVersion};
     use table::requests::{
@@ -2964,14 +3461,32 @@ mod tests {
 
         async fn query_label_values(
             &self,
+            metric: LabelValueMetric,
             _: String,
-            _: String,
-            _: Vec<Matcher>,
-            _: std::time::SystemTime,
-            _: std::time::SystemTime,
+            matchers: Vec<Matcher>,
+            _: Option<SystemTime>,
+            _: Option<SystemTime>,
             _: &QueryContextRef,
         ) -> Result<Vec<String>> {
-            unreachable!()
+            let metric = match metric {
+                LabelValueMetric::Exact(metric) | LabelValueMetric::Discovered(metric) => metric,
+            };
+            self.queries.lock().unwrap().push(metric.clone());
+            self.label_lookups.lock().unwrap().push(matchers);
+            Ok(vec![metric])
+        }
+
+        async fn query_series_labels(
+            &self,
+            target: PermissionTableTarget,
+            matchers: Vec<Matcher>,
+            _: Option<SystemTime>,
+            _: Option<SystemTime>,
+            _: &QueryContextRef,
+        ) -> Result<Vec<BTreeMap<String, String>>> {
+            self.queries.lock().unwrap().push(target.table.clone());
+            self.label_lookups.lock().unwrap().push(matchers);
+            Ok(vec![BTreeMap::from([("host".to_string(), target.table)])])
         }
 
         fn catalog_manager(&self) -> CatalogManagerRef {
@@ -3513,13 +4028,24 @@ mod tests {
 
         async fn query_label_values(
             &self,
-            _: String,
+            _: LabelValueMetric,
             _: String,
             _: Vec<Matcher>,
-            _: std::time::SystemTime,
-            _: std::time::SystemTime,
+            _: Option<std::time::SystemTime>,
+            _: Option<std::time::SystemTime>,
             _: &QueryContextRef,
         ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
+        async fn query_series_labels(
+            &self,
+            _: PermissionTableTarget,
+            _: Vec<Matcher>,
+            _: Option<std::time::SystemTime>,
+            _: Option<std::time::SystemTime>,
+            _: &QueryContextRef,
+        ) -> Result<Vec<BTreeMap<String, String>>> {
             unreachable!()
         }
 
@@ -4527,6 +5053,352 @@ mod tests {
             vec!["cpu_system".to_string(), "cpu_user".to_string()],
             values
         );
+    }
+
+    fn selector_test_handler(
+        deny_operation: bool,
+        denied_table: Option<&'static str>,
+    ) -> Arc<TestPrometheusHandler> {
+        let manager = MemoryCatalogManager::with_default_setup();
+        manager
+            .register_schema_sync(RegisterSchemaRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: "empty".to_string(),
+            })
+            .unwrap();
+        for (id, name, logical) in [
+            (1024, "allowed", true),
+            (1025, "denied", true),
+            (1026, "plain", false),
+        ] {
+            let mut info = test_table_info(
+                id,
+                name,
+                DEFAULT_SCHEMA_NAME,
+                DEFAULT_CATALOG_NAME,
+                Arc::new(Schema::new(vec![])),
+            );
+            if logical {
+                info.meta.options.extra_options.insert(
+                    LOGICAL_TABLE_METADATA_KEY.to_string(),
+                    "physical_metric_table".to_string(),
+                );
+            }
+            manager
+                .register_table_sync(RegisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.to_string(),
+                    schema: DEFAULT_SCHEMA_NAME.to_string(),
+                    table_name: name.to_string(),
+                    table_id: id,
+                    table: EmptyTable::from_table_info(&info),
+                })
+                .unwrap();
+        }
+        Arc::new(TestPrometheusHandler {
+            catalog_manager: manager,
+            deny_operation,
+            denied_table,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn selector_context() -> QueryContext {
+        QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME)
+    }
+
+    async fn query_label_values_response(
+        handler: Arc<TestPrometheusHandler>,
+        label_name: &str,
+        matches: Vec<&str>,
+    ) -> PrometheusJsonResponse {
+        label_values_query(
+            None,
+            State(handler as PrometheusHandlerRef),
+            Path(label_name.to_string()),
+            Extension(selector_context()),
+            Query(LabelValueQuery {
+                matches: Matches(matches.into_iter().map(String::from).collect()),
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    async fn query_series_response(
+        handler: Arc<TestPrometheusHandler>,
+        matches: Vec<&str>,
+    ) -> PrometheusJsonResponse {
+        series_query(
+            None,
+            State(handler as PrometheusHandlerRef),
+            Query(SeriesQuery {
+                matches: Matches(matches.into_iter().map(String::from).collect()),
+                ..Default::default()
+            }),
+            Extension(selector_context()),
+            Form(SeriesQuery::default()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn ordinary_label_values_discover_only_authorized_logical_metrics() {
+        let handler = selector_test_handler(false, None);
+        let response =
+            query_label_values_response(handler.clone(), "host", vec![r#"{job="demo"}"#]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(
+            response.data,
+            PrometheusResponse::LabelValues(vec!["allowed".to_string()])
+        );
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["allowed".to_string()]
+        );
+        assert_eq!(
+            *handler.label_lookups.lock().unwrap(),
+            vec![vec![Matcher::new(MatchOp::Equal, "job", "demo")]]
+        );
+        assert!(handler.ordered_outputs.lock().unwrap().is_empty());
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_lookups.lock().unwrap().clear();
+        let response = query_label_values_response(handler.clone(), "host", vec![]).await;
+        assert_eq!(
+            response.data,
+            PrometheusResponse::LabelValues(vec!["allowed".to_string()])
+        );
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["allowed".to_string()]
+        );
+        assert_eq!(
+            *handler.label_lookups.lock().unwrap(),
+            vec![Vec::<Matcher>::new()]
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_metric_authorizes_every_equality_before_name_filters() {
+        let handler = selector_test_handler(false, Some("denied"));
+        for selector in [
+            r#"{__name__="denied", __name__=~"den.*"}"#,
+            r#"{__name__="denied", __name__=~"other.*"}"#,
+        ] {
+            let response =
+                query_label_values_response(handler.clone(), "host", vec![selector]).await;
+            assert_eq!(
+                Some(StatusCode::PermissionDenied),
+                response.status_code,
+                "{selector}"
+            );
+        }
+        assert!(handler.queries.lock().unwrap().is_empty());
+        assert!(handler.label_lookups.lock().unwrap().is_empty());
+
+        let response = query_label_values_response(
+            handler.clone(),
+            "host",
+            vec![r#"{__name__="plain", __name__=~"pl.*"}"#],
+        )
+        .await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(
+            response.data,
+            PrometheusResponse::LabelValues(vec!["plain".to_string()])
+        );
+        assert_eq!(*handler.queries.lock().unwrap(), vec!["plain".to_string()]);
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_lookups.lock().unwrap().clear();
+        let response = query_label_values_response(
+            handler.clone(),
+            "host",
+            vec![r#"{__name__="plain", __name__=~"nope.*"}"#],
+        )
+        .await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(response.data, PrometheusResponse::LabelValues(vec![]));
+        assert!(handler.queries.lock().unwrap().is_empty());
+        assert!(handler.label_lookups.lock().unwrap().is_empty());
+
+        let response = query_label_values_response(
+            handler,
+            "host",
+            vec![r#"{__name__="plain", __name__="allowed"}"#],
+        )
+        .await;
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+    }
+
+    #[tokio::test]
+    async fn series_nameless_selector_skips_promql_and_denied_tables() {
+        let handler = selector_test_handler(false, None);
+        let response =
+            query_series_response(handler.clone(), vec![r#"{job="demo" or pod="pod1"}"#]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert!(handler.ordered_outputs.lock().unwrap().is_empty());
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["allowed".to_string(), "allowed".to_string()]
+        );
+        assert_eq!(
+            *handler.label_lookups.lock().unwrap(),
+            vec![
+                vec![Matcher::new(MatchOp::Equal, "job", "demo")],
+                vec![Matcher::new(MatchOp::Equal, "pod", "pod1")],
+            ]
+        );
+        let expected = HashMap::from([
+            (Column::from(METRIC_NAME_LABEL), "allowed".to_string()),
+            (Column::from("host"), "allowed".to_string()),
+        ]);
+        assert_eq!(response.data, PrometheusResponse::Series(vec![expected]));
+
+        let denied_handler = selector_test_handler(true, None);
+        let response = query_series_response(denied_handler.clone(), vec![r#"{job="demo"}"#]).await;
+        assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+        assert!(denied_handler.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn series_mixed_old_and_new_selectors_keep_results() {
+        let handler = selector_test_handler(false, None);
+        let response =
+            query_series_response(handler.clone(), vec!["cpu_usage", r#"{job="demo"}"#]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["cpu_usage".to_string(), "allowed".to_string()]
+        );
+        let expected = HashMap::from([
+            (Column::from(METRIC_NAME_LABEL), "allowed".to_string()),
+            (Column::from("host"), "allowed".to_string()),
+        ]);
+        assert_eq!(response.data, PrometheusResponse::Series(vec![expected]));
+    }
+
+    #[tokio::test]
+    async fn mixed_exact_selectors_reject_unauthorized_and_keep_old_routes() {
+        let base = selector_test_handler(false, Some("denied"));
+        let handler = Arc::new(TestPrometheusHandler {
+            catalog_manager: base.catalog_manager.clone(),
+            deny_operation: false,
+            denied_table: Some("denied"),
+            metric_names: vec!["allowed".to_string()],
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+        });
+
+        let response = query_series_response(
+            handler.clone(),
+            vec![
+                r#"denied{__schema__="empty", job="demo"}"#,
+                r#"{job="demo"}"#,
+            ],
+        )
+        .await;
+        assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+        assert!(handler.queries.lock().unwrap().is_empty());
+        assert!(handler.label_lookups.lock().unwrap().is_empty());
+
+        let response =
+            query_series_response(handler.clone(), vec!["plain", r#"{job="demo"}"#]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["plain".to_string(), "allowed".to_string()]
+        );
+        assert_eq!(
+            *handler.label_lookups.lock().unwrap(),
+            vec![vec![Matcher::new(MatchOp::Equal, "job", "demo")]]
+        );
+        assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_lookups.lock().unwrap().clear();
+        handler.ordered_outputs.lock().unwrap().clear();
+        let regex = r#"{__name__=~"allowed"}"#;
+        let response = query_series_response(handler.clone(), vec![regex, r#"{job="demo"}"#]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(handler.queries.lock().unwrap().len(), 2);
+        assert_eq!(
+            *handler.label_lookups.lock().unwrap(),
+            vec![vec![Matcher::new(MatchOp::Equal, "job", "demo")]]
+        );
+        assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn labels_nameless_selector_uses_series_labels() {
+        let handler = selector_test_handler(false, None);
+        let response = labels_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(LabelsQuery {
+                matches: Matches(vec![r#"{job="demo"}"#.to_string()]),
+                ..Default::default()
+            }),
+            Extension(selector_context()),
+            Form(LabelsQuery::default()),
+        )
+        .await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert!(handler.ordered_outputs.lock().unwrap().is_empty());
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["allowed".to_string()]
+        );
+        assert_eq!(
+            response.data,
+            PrometheusResponse::Labels(vec![METRIC_NAME_LABEL.to_string(), "host".to_string()])
+        );
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_lookups.lock().unwrap().clear();
+        let response = labels_query(
+            None,
+            State(handler.clone() as PrometheusHandlerRef),
+            Query(LabelsQuery {
+                matches: Matches(vec![r#"{__schema__="empty", job="demo"}"#.to_string()]),
+                ..Default::default()
+            }),
+            Extension(selector_context()),
+            Form(LabelsQuery::default()),
+        )
+        .await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(response.data, PrometheusResponse::Labels(vec![]));
+        assert!(handler.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_selectors_reject_unsupported_conditions() {
+        let handler = selector_test_handler(false, None);
+        for selector in [
+            r#"{__field__="value", job="demo"}"#,
+            r#"{job="demo"} offset 5m"#,
+            r#"{job="demo"} @ 100"#,
+            r#"{job="demo" or pod=~".*"}"#,
+        ] {
+            let response = query_series_response(handler.clone(), vec![selector]).await;
+            assert_eq!(
+                Some(StatusCode::InvalidArguments),
+                response.status_code,
+                "{selector}"
+            );
+        }
+        assert!(handler.queries.lock().unwrap().is_empty());
+        assert!(handler.label_lookups.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
