@@ -2344,19 +2344,21 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     ))
     .unwrap();
     let edit: RegionEdit = serde_json::from_value(fixture["actions"][0]["Edit"].clone()).unwrap();
-    for _ in 0..2 {
-        tracker.track(&[SstInfo {
-            file_id: FileId::random(),
-            format: edit.files_to_add[0].format.clone(),
-            ..Default::default()
-        }]);
-    }
+    let sample = &edit.files_to_add[0];
+    tracker.track(&[SstInfo {
+        file_id: sample.file_id,
+        format: sample.format.clone(),
+        ..Default::default()
+    }]);
+    let series = &edit.series_indexes_to_add[0];
+    tracker.track_series_index(series);
     fail.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(tracker.cleanup_for_test().await.is_err());
     assert_eq!(0, tracker.num_tracked_files());
     let paths = std::mem::take(&mut *attempts.lock().unwrap());
-    assert_eq!(paths.len(), 4);
-    assert_eq!(paths.iter().filter(|p| p.ends_with(".puffin")).count(), 2);
+    assert_eq!(paths.len(), 3);
+    let puffin = paths.iter().find(|path| path.ends_with(".puffin")).unwrap();
+    assert!(puffin.contains(&series.file_id.to_string()));
     assert_eq!(
         paths
             .iter()
