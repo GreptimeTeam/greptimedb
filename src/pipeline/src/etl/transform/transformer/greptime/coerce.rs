@@ -284,6 +284,19 @@ fn integer_out_of_range<T: std::fmt::Display>(
     )
 }
 
+fn unrepresentable_nan(transform: &Transform) -> Result<Option<ValueData>> {
+    handle_coercion_failure(
+        transform,
+        CoerceIncompatibleTypesSnafu {
+            msg: format!(
+                "NaN cannot be represented as {}",
+                transform.type_.as_str_name()
+            ),
+        }
+        .build(),
+    )
+}
+
 fn coerce_i64_value(n: i64, transform: &Transform) -> Result<Option<ValueData>> {
     let val = match transform.type_ {
         ColumnDataType::Int8 => match i8::try_from(n) {
@@ -411,6 +424,15 @@ fn coerce_u64_value(n: u64, transform: &Transform) -> Result<Option<ValueData>> 
 }
 
 pub(crate) fn coerce_f64_value(n: f64, transform: &Transform) -> Result<Option<ValueData>> {
+    if n.is_nan()
+        && !matches!(
+            transform.type_,
+            ColumnDataType::Float64 | ColumnDataType::String
+        )
+    {
+        return unrepresentable_nan(transform);
+    }
+
     let val = match transform.type_ {
         ColumnDataType::Int8 => ValueData::I8Value(n as i32),
         ColumnDataType::Int16 => ValueData::I16Value(n as i32),
@@ -643,6 +665,73 @@ mod tests {
             error,
             crate::error::Error::CoerceIncompatibleTypes { .. }
         ));
+    }
+
+    #[test]
+    fn test_coerce_f64_rejects_nan_for_non_representing_types() {
+        let cases = [
+            ColumnDataType::Int8,
+            ColumnDataType::Int16,
+            ColumnDataType::Int32,
+            ColumnDataType::Int64,
+            ColumnDataType::Uint8,
+            ColumnDataType::Uint16,
+            ColumnDataType::Uint32,
+            ColumnDataType::Uint64,
+            ColumnDataType::Float32,
+            ColumnDataType::Boolean,
+        ];
+
+        for type_ in cases {
+            let error = coerce_f64_value(f64::NAN, &transform(type_)).unwrap_err();
+            assert!(
+                matches!(error, crate::error::Error::CoerceIncompatibleTypes { .. }),
+                "{type_:?} should reject NaN"
+            );
+        }
+    }
+
+    #[test]
+    fn test_coerce_f64_nan_allowed_types_and_finite_values() {
+        let Some(ValueData::F64Value(value)) =
+            coerce_f64_value(f64::NAN, &transform(ColumnDataType::Float64)).unwrap()
+        else {
+            panic!("expected float64 NaN");
+        };
+        assert_eq!(value.to_bits(), f64::NAN.to_bits());
+        assert_eq!(
+            coerce_f64_value(f64::NAN, &transform(ColumnDataType::String)).unwrap(),
+            Some(ValueData::StringValue("NaN".to_string()))
+        );
+
+        assert_eq!(
+            coerce_f64_value(2.75, &transform(ColumnDataType::Float32)).unwrap(),
+            Some(ValueData::F32Value(2.75))
+        );
+        assert_eq!(
+            coerce_f64_value(2.75, &transform(ColumnDataType::Float64)).unwrap(),
+            Some(ValueData::F64Value(2.75))
+        );
+        assert_eq!(
+            coerce_f64_value(2.75, &transform(ColumnDataType::String)).unwrap(),
+            Some(ValueData::StringValue("2.75".to_string()))
+        );
+        assert_eq!(
+            coerce_f64_value(2.75, &transform(ColumnDataType::Int64)).unwrap(),
+            Some(ValueData::I64Value(2))
+        );
+        assert_eq!(
+            coerce_f64_value(2.75, &transform(ColumnDataType::Uint32)).unwrap(),
+            Some(ValueData::U32Value(2))
+        );
+        assert_eq!(
+            coerce_f64_value(2.0, &transform(ColumnDataType::Boolean)).unwrap(),
+            Some(ValueData::BoolValue(true))
+        );
+        assert_eq!(
+            coerce_f64_value(0.0, &transform(ColumnDataType::Boolean)).unwrap(),
+            Some(ValueData::BoolValue(false))
+        );
     }
 
     #[test]

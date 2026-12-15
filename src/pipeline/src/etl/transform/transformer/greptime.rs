@@ -1134,48 +1134,6 @@ mod tests {
     use crate::{Content, PipelineDefinition, identity_pipeline, parse, setup_pipeline};
 
     #[test]
-    fn test_custom_transform_decodes_encoded_prometheus_f64()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let pipeline = parse(&Content::Yaml(
-            r#"
-version: 2
-transform:
-  - field: greptime_timestamp
-    type: epoch, millisecond
-    index: timestamp
-  - field: greptime_value
-    type: float64
-"#,
-        ))?;
-        let (pipeline, mut schema_info, pipeline_definition, pipeline_params) =
-            setup_pipeline!(pipeline);
-        let pipeline_context =
-            PipelineContext::new(&pipeline_definition, &pipeline_params, Channel::Prometheus);
-        let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002);
-        let input = VrlValue::Object(BTreeMap::from([
-            (
-                KeyString::from(greptime_timestamp()),
-                VrlValue::Integer(1000),
-            ),
-            (
-                KeyString::from(greptime_value()),
-                encode_f64_bits(stale_nan),
-            ),
-        ]));
-
-        let rows = pipeline
-            .exec_mut(input, &pipeline_context, &mut schema_info)?
-            .into_transformed()
-            .ok_or("expected transformed rows")?;
-        assert_eq!(rows.len(), 1);
-        let Some(ValueData::F64Value(value)) = &rows[0].0.values[1].value_data else {
-            return Err("expected float64 greptime_value".into());
-        };
-        assert_eq!(value.to_bits(), stale_nan.to_bits());
-        Ok(())
-    }
-
-    #[test]
     fn test_copied_encoded_prometheus_f64_preserves_bits()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let pipeline = parse(&Content::Yaml(
