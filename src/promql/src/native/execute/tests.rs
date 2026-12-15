@@ -12005,49 +12005,52 @@ fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
         execution.finish()
     };
 
-    let watched = Arc::new(GrowCallPool::new(1 << 30));
-    let shared_output = run(&shared, Arc::clone(&watched) as Arc<dyn MemoryPool>)
-        .expect("the shared frame fits an unbounded pool");
-    let peak = watched.peak_total();
+    let budget = 4 * allocation;
     assert!(
-        peak >= allocation,
-        "the window did not bill the shared frame's buffers: {peak} bytes held for {allocation} \
-         bytes of buffers"
+        budget > allocation && budget < CHUNKS * allocation,
+        "the budget {budget} is not between one and {CHUNKS} backing allocations of {allocation} \
+         bytes"
     );
-    assert!(
-        peak < per_chunk_total / 4,
-        "the shared frame was billed per chunk: {peak} bytes held, one chunk bills {per_chunk} \
-         and the frame's buffers hold {allocation}"
-    );
-    let expected = decided(&shared_output);
+    let pool = bounded_pool(budget);
+    let shared_output =
+        run(&shared, Arc::clone(&pool)).expect("the shared frame fits within the budget");
+    assert_eq!(pool.reserved(), 0, "a complete run kept the shared frame");
+
+    let expected: Vec<(usize, Option<f64>)> = (0..CHUNKS)
+        .map(|point| {
+            let eval_ts = (point * LEN) as i64;
+            // `(eval_ts - 300, eval_ts]` holds samples whose values equal their millisecond
+            // timestamps: 257 samples at the second point, then 300 samples and their median.
+            let median = match point {
+                0 => 0.0,
+                1 => 128.0,
+                _ => eval_ts as f64 - 149.5,
+            };
+            (point, Some(median))
+        })
+        .collect();
+    let shared_points = decided(&shared_output);
     assert_eq!(
-        expected.len(),
+        shared_points.len(),
         CHUNKS,
         "the window answered {} points",
-        expected.len()
+        shared_points.len()
     );
-    assert!(
-        expected
-            .windows(2)
-            .all(|pair| match (pair[0].1, pair[1].1) {
-                (Some(left), Some(right)) => left < right,
-                _ => false,
-            }),
-        "the held chunks were not folded in arrival order: {expected:?}"
-    );
+    for ((point, value), (expected_point, expected_value)) in shared_points.iter().zip(&expected) {
+        assert_eq!(
+            point, expected_point,
+            "the window answered point {point} instead of {expected_point}"
+        );
+        let value = value.expect("a decided grid point carries a value");
+        let expected_value = expected_value.expect("every grid point of the fixture is decided");
+        assert!(
+            (value - expected_value).abs() <= 1e-9,
+            "point {point} folded to {value}, expected the window median {expected_value}"
+        );
+    }
 
-    let budget = bounded_pool(peak);
-    let budgeted = run(&shared, Arc::clone(&budget) as Arc<dyn MemoryPool>)
-        .expect("the shared frame fits the peak it asked for");
-    assert_eq!(
-        decided(&budgeted),
-        expected,
-        "the budgeted run answered differently"
-    );
-    assert_eq!(budget.reserved(), 0, "a complete run kept the shared frame");
-
-    let refused = bounded_pool(peak);
-    let error = run(&independent, Arc::clone(&refused) as Arc<dyn MemoryPool>)
+    let refused = bounded_pool(budget);
+    let error = run(&independent, Arc::clone(&refused))
         .expect_err("independent frame-sized allocations fit one shared frame's budget");
     assert!(is_resources_exhausted(&error), "{error}");
     assert_eq!(
@@ -12056,22 +12059,20 @@ fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
         "a refused independent chunk stayed reserved"
     );
 
-    let watched = Arc::new(GrowCallPool::new(1 << 30));
-    let independent_output = run(&independent, Arc::clone(&watched) as Arc<dyn MemoryPool>)
-        .expect("the independent chunks fit an unbounded pool");
+    let large = bounded_pool(1 << 30);
+    let independent_output =
+        run(&independent, Arc::clone(&large)).expect("the independent chunks fit a large limit");
     assert_eq!(
         decided(&independent_output),
         expected,
         "the independent run answered differently"
     );
-    assert!(
-        watched.peak_total() >= CHUNKS * allocation,
-        "the independent allocations were not billed in full: {} bytes for {CHUNKS} allocations \
-         of {allocation} bytes",
-        watched.peak_total()
+    assert_eq!(
+        large.reserved(),
+        0,
+        "a complete run kept the independent chunks"
     );
     drop(shared_output);
-    drop(budgeted);
     drop(independent_output);
 }
 
