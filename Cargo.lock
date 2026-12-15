@@ -8767,6 +8767,7 @@ dependencies = [
  "futures",
  "humantime-serde",
  "meta-srv",
+ "prometheus",
  "rand 0.9.4",
  "serde",
  "serde_json",

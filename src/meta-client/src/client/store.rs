@@ -23,7 +23,7 @@ use api::v1::meta::{
 };
 use common_grpc::channel_manager::ChannelManager;
 use common_telemetry::tracing_context::TracingContext;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{ResultExt, ensure};
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
@@ -250,13 +250,7 @@ impl Inner {
     }
 
     fn random_client(&self) -> Result<StoreClient<Channel>> {
-        let len = self.peers.len();
-        let peer = lb::random_get(len, |i| Some(&self.peers[i])).context(
-            error::IllegalGrpcClientStateSnafu {
-                err_msg: "Empty peers, store client may not start yet",
-            },
-        )?;
-
+        let peer = &self.peers[lb::random_peer(&self.peers)?];
         let channel = self
             .channel_manager
             .get(peer)

@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::LazyLock;
+
 use common_grpc::channel_manager::ChannelManager;
+use common_telemetry::debug;
+use prometheus::IntCounter;
 use rand::Rng;
 use snafu::{OptionExt, ResultExt};
 use tokio::time::{Instant, timeout_at};
@@ -21,6 +25,21 @@ use tonic::{Response, Status};
 
 use crate::client::util;
 use crate::error::{CreateChannelSnafu, IllegalGrpcClientStateSnafu, Result};
+
+static METASRV_READ_RETRIES: LazyLock<IntCounter> = LazyLock::new(|| {
+    prometheus::register_int_counter!(
+        "greptime_meta_client_read_retries_total",
+        "Number of Metasrv reads retried after a connection failure"
+    )
+    .unwrap()
+});
+
+/// Returns the index of a randomly selected peer.
+pub(crate) fn random_peer(peers: &[String]) -> Result<usize> {
+    random_get(peers.len(), Some).context(IllegalGrpcClientStateSnafu {
+        err_msg: "Empty peers, store client may not start yet",
+    })
+}
 
 /// Runs an idempotent read against any configured peer. A single address may
 /// be a VIP, so a fresh connection to that address is also a valid fallback.
@@ -33,9 +52,7 @@ where
     F: Fn(Channel) -> Fut,
     Fut: Future<Output = std::result::Result<Response<T>, Status>>,
 {
-    let first = random_get(peers.len(), Some).context(IllegalGrpcClientStateSnafu {
-        err_msg: "Empty peers, store client may not start yet",
-    })?;
+    let first = random_peer(peers)?;
     let deadline = manager
         .config()
         .timeout
@@ -46,6 +63,9 @@ where
         let (channel, invalidate) = manager
             .get_with_invalidator(&peers[index])
             .context(CreateChannelSnafu)?;
+        if retry {
+            METASRV_READ_RETRIES.inc();
+        }
         // Preserve the transport's timeout semantics on the initial request.
         let response = match (retry, deadline) {
             (true, Some(deadline)) => timeout_at(deadline, call(channel))
@@ -60,6 +80,11 @@ where
                 if retry || deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(status.into());
                 }
+                debug!(
+                    "Retrying Metasrv read after failure on {}: {}",
+                    peers[first],
+                    status.message()
+                );
                 // Pick uniformly from the other peers, or reconnect to the sole address.
                 index = random_get(peers.len() - 1, |i| Some(if i < first { i } else { i + 1 }))
                     .unwrap_or(first);
@@ -88,8 +113,9 @@ where
 mod tests {
     use std::cell::Cell;
 
-    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
+    use common_error::status_code::StatusCode;
     use common_grpc::channel_manager::ChannelConfig;
+    use tonic::metadata::MetadataValue;
 
     use super::*;
 
@@ -116,9 +142,10 @@ mod tests {
     #[tokio::test]
     async fn test_read_retry_limit_and_application_errors() {
         let mut application = Status::unavailable("storage unavailable");
-        application
-            .metadata_mut()
-            .insert(GREPTIME_DB_HEADER_ERROR_CODE, "1003".parse().unwrap());
+        application.metadata_mut().insert(
+            common_error::GREPTIME_DB_HEADER_ERROR_CODE,
+            MetadataValue::from(StatusCode::StorageUnavailable as u32),
+        );
         for (status, expected) in [
             (Status::unavailable("connection failed"), 2),
             (application, 1),
