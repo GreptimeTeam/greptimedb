@@ -112,8 +112,8 @@ impl Default for ResourceStatImpl {
 }
 
 impl ResourceStatImpl {
-    /// Start collecting CPU usage periodically. It will calculate the CPU usage in millicores based on rate of change of CPU usage usage_usec in `/sys/fs/cgroup/cpu.stat`.
-    /// It ONLY works in cgroup v2 environment.
+    /// Start collecting CPU usage periodically. It will calculate the CPU usage in millicores based on rate of change of the CPU usage
+    /// (`usage_usec` in cgroup v2's `/sys/fs/cgroup/cpu.stat`, or `cpuacct.usage` in cgroup v1).
     pub fn start_collect_cpu_usage(&mut self) {
         if self.handler.is_some() {
             return;
@@ -169,7 +169,6 @@ impl ResourceStat for ResourceStatImpl {
     }
 
     /// Get the memory usage in bytes.
-    /// It ONLY works in cgroup v2 environment.
     fn get_memory_usage_bytes(&self) -> i64 {
         get_memory_usage_from_cgroups().unwrap_or_default()
     }
