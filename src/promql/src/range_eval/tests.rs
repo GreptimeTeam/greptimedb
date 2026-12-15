@@ -5033,6 +5033,22 @@ fn rate_over_gauge_histograms_records_the_flavor_warning() {
     );
 }
 
+/// Collects the chunks `evaluator` hands out over `pieces` and checks the series closed once
+/// without publishing a row.
+fn assert_empty_closing(evaluator: &mut RangeEvaluator, pieces: &[RawSeriesChunk], what: &str) {
+    let chunks = collect_chunks(evaluator, pieces);
+    assert_eq!(chunks.len(), 1, "{what}: the series did not close once");
+    assert!(
+        chunks[0].is_last,
+        "{what}: the closing chunk lost its finality"
+    );
+    assert_eq!(
+        chunks[0].series.time.len(),
+        0,
+        "{what}: a grid of no points published a row"
+    );
+}
+
 /// A parent grid of no points names no instant for a subquery to fold, so no child point is
 /// created out of it: without an anchor the windows end before the parent's (absent) first point,
 /// and with an `@` anchor the one window a subquery reads still belongs to a parent that has none.
@@ -5088,16 +5104,17 @@ fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
 #[test]
 fn an_anchored_window_over_a_grid_of_no_points_closes_without_a_row() {
     let schema = raw_schema(1);
+    let empty = grid(61_000, 1_000, 0);
+    let window = RangeWindow {
+        range_ms: 2_000,
+        offset_ms: 0,
+        anchor_ms: Some(61_000),
+        modifier: None,
+    };
     for anchored_at_every_point in [true, false] {
-        let window = RangeWindow {
-            range_ms: 2_000,
-            offset_ms: 0,
-            anchor_ms: Some(61_000),
-            modifier: None,
-        };
         let mut evaluator = RangeEvaluator::with_kernel(
             &schema,
-            grid(61_000, 1_000, 0),
+            empty.clone(),
             window,
             Box::new(probe),
             anchored_at_every_point,
@@ -5108,46 +5125,25 @@ fn an_anchored_window_over_a_grid_of_no_points_closes_without_a_row() {
             chunk(&[(59_000, vec![Some(1.0)])], 1, 0, false),
             chunk(&[(61_000, vec![Some(2.0)])], 1, 0, true),
         ];
-        let chunks = collect_chunks(&mut evaluator, &pieces);
-        assert_eq!(
-            chunks.len(),
-            1,
-            "anchored at every point: {anchored_at_every_point}: the series did not close once"
-        );
-        assert!(chunks[0].is_last, "the closing chunk lost its finality");
-        assert_eq!(
-            chunks[0].series.time.len(),
-            0,
-            "a grid of no points published a row"
+        assert_empty_closing(
+            &mut evaluator,
+            &pieces,
+            &format!("anchored at every point: {anchored_at_every_point}"),
         );
     }
 
     // A smoothed window judges a histogram against the windows it reads; a grid of no points
     // reads none, so the modifier never refuses one.
     let window = RangeWindow {
-        range_ms: 2_000,
-        offset_ms: 0,
-        anchor_ms: Some(61_000),
         modifier: Some(RangeModifier::Smoothed { lookback_ms: 3_000 }),
+        ..window
     };
-    let mut evaluator = RangeEvaluator::try_new(
-        &schema,
-        grid(61_000, 1_000, 0),
-        window,
-        RangeFunction::Delta,
-    )
-    .unwrap();
+    let mut evaluator =
+        RangeEvaluator::try_new(&schema, empty, window, RangeFunction::Delta).unwrap();
     let mut closing = histogram_chunk(&schema, 1, 61_000);
     closing.is_last = true;
     let pieces = [histogram_chunk(&schema, 1, 59_000), closing];
-    let chunks = collect_chunks(&mut evaluator, &pieces);
-    assert_eq!(chunks.len(), 1, "the smoothed series did not close once");
-    assert!(chunks[0].is_last, "the closing chunk lost its finality");
-    assert_eq!(
-        chunks[0].series.time.len(),
-        0,
-        "a smoothed window over no points published a row"
-    );
+    assert_empty_closing(&mut evaluator, &pieces, "the smoothed window");
 }
 
 /// An empty parent grid names no instant, so it has no fold offset and no child point: an anchor
@@ -5209,16 +5205,10 @@ fn an_empty_grid_replays_no_window_without_a_representable_fold_offset() {
     );
     let mut evaluator = RangeEvaluator::try_new(&schema, empty, window, RangeFunction::SumOverTime)
         .unwrap_or_else(|error| panic!("an empty grid failed on its fold offset: {error}"));
-    let chunks = collect_chunks(
+    assert_empty_closing(
         &mut evaluator,
         &[chunk(&[(i64::MAX, vec![Some(1.0)])], 1, 0, true)],
-    );
-    assert_eq!(chunks.len(), 1, "the series did not close once");
-    assert!(chunks[0].is_last, "the closing chunk lost its finality");
-    assert_eq!(
-        chunks[0].series.time.len(),
-        0,
-        "a grid of no points published a row"
+        "an empty grid",
     );
 
     let one = grid(i64::MAX, 300_000, 1);

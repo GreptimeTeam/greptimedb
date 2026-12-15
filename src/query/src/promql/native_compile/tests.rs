@@ -3006,13 +3006,8 @@ fn a_subquery_grid_follows_its_range_step_and_offset() {
 /// selector to a read of nothing, which is what leaves the fold's answer to the kernel.
 #[test]
 fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
-    let compiled = compile_selectors(
-        &eval_stmt("rate(x[1ms:1m] @ 0.001)"),
-        &|_| Ok(raw_schema()),
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )
-    .expect("a subquery that names no evaluation point compiles");
+    let compiled = compile_float_selectors("rate(x[1ms:1m] @ 0.001)")
+        .expect("a subquery that names no evaluation point compiles");
     let (body, op) = root_window(&compiled.tree);
     assert_eq!(compiled.inputs.len(), 1);
     assert!(
@@ -3041,16 +3036,7 @@ fn empty_subquery_grid_binds_its_body_to_a_typed_empty_input() {
 /// empty input means to it: `or` answers its other operand, `absent_over_time` answers 1.
 #[test]
 fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
-    let schema = raw_schema();
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[("job", "api")]),
-            &[10_000, 55_000, 60_000],
-            &[1.0, 7.0, 3.0],
-        )]
-    };
+    let chunks = || vec![a_raw_chunk(&[10_000, 55_000, 60_000], &[1.0, 7.0, 3.0])];
     // `(52s, 58s]` holds no multiple of the 30s step, so the subquery names no evaluation point,
     // and the point its body is evaluated at must not be shifted into that window either.
     for query in [
@@ -3110,16 +3096,7 @@ fn empty_subquery_grid_stays_out_of_offset_and_anchored_windows() {
 /// answers 1 because its presence fold is empty, and `or` answers the operand that has samples.
 #[test]
 fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
-    let schema = raw_schema();
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[("job", "api")]),
-            &[10_000],
-            &[3.0],
-        )]
-    };
+    let chunks = || vec![a_raw_chunk(&[10_000], &[3.0])];
     for function in [
         "avg_over_time",
         "count_over_time",
@@ -3157,16 +3134,7 @@ fn empty_subquery_grid_answers_every_outer_function_from_the_empty_fold() {
 /// read: no shape is refused, and none answers a sample the subquery cannot have.
 #[test]
 fn empty_subquery_grid_publishes_nothing_for_a_body_that_reads_nothing() {
-    let schema = raw_schema();
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[("job", "api")]),
-            &[10_000],
-            &[3.0],
-        )]
-    };
+    let chunks = || vec![a_raw_chunk(&[10_000], &[3.0])];
     for (query, chunks) in [
         ("sum_over_time(vector(1)[1s:20s])", Vec::new()),
         ("sum_over_time(absent(a)[1s:20s])", chunks()),
@@ -4870,19 +4838,34 @@ fn an_aggregate_binds_the_kind_its_direct_input_answers_with() {
 const LITERAL_BODY: &str =
     r#"vector(1) - on() (vector(2) or label_replace(vector(3), "k", "b", "src", ".*"))"#;
 
+/// One closed raw chunk of `a{job="api"}` holding `timestamps` with `values`.
+fn a_raw_chunk(timestamps: &[i64], values: &[f64]) -> RawSeriesChunk {
+    agg_raw_chunk(
+        &raw_schema(),
+        b"a",
+        agg_metric("a", &[("job", "api")]),
+        timestamps,
+        values,
+    )
+}
+
+/// Compiles `stmt` with every selector bound to [`raw_schema`] and read as floats.
+fn compile_float_statement(stmt: &EvalStmt) -> datafusion::error::Result<CompiledTree> {
+    compile_selectors(
+        stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+}
+
 /// Compiles `stmt`, runs it over one raw series pushed as `chunks`, and returns every chunk the
 /// root handed over or the error the run reports.
 fn try_execute_compiled_statement(
     stmt: &EvalStmt,
     chunks: Vec<RawSeriesChunk>,
 ) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
-    let tree = compile_selectors(
-        stmt,
-        &|_| Ok(raw_schema()),
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )?
-    .tree;
+    let tree = compile_float_statement(stmt)?.tree;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let mut execution = NativeExecutor::new(NativeExecutionState::try_new(&tree, pool, None)?);
     for chunk in chunks {
@@ -4913,13 +4896,8 @@ fn try_execute_compiled_at(
 fn zero_grid_empty_subquery_window_answers_absent_and_or_from_a_literal_body() {
     let query = format!("sum_over_time(({LITERAL_BODY})[1m:5m] offset 20s)");
     let stmt = eval_stmt_between(&query, Duration::from_secs(720), Duration::from_secs(720));
-    let compiled = compile_selectors(
-        &stmt,
-        &|_| Ok(raw_schema()),
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )
-    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    let compiled = compile_float_statement(&stmt)
+        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
     let (_, op) = root_window(&compiled.tree);
     assert_eq!(
         child_grid(op),
@@ -5004,16 +4982,7 @@ fn zero_grid_nested_subquery_of_an_empty_window_names_no_point() {
 /// selects no instant either way, and nothing is invented at the point the series closes.
 #[test]
 fn zero_grid_empty_selector_window_answers_nothing_with_or_without_a_chunk() {
-    let schema = raw_schema();
-    let chunks = || {
-        vec![agg_raw_chunk(
-            &schema,
-            b"a",
-            agg_metric("a", &[("job", "api")]),
-            &[10_000],
-            &[3.0],
-        )]
-    };
+    let chunks = || vec![a_raw_chunk(&[10_000], &[3.0])];
     for query in [
         "sum_over_time(a[1m:5m] offset 20s)",
         "min_over_time(a[1m:5m] offset 20s)",
@@ -5077,14 +5046,8 @@ fn zero_grid_anchored_subquery_of_an_empty_window_names_no_point() {
 /// `i64` that the window does not reach is not an instant to fail on.
 #[test]
 fn zero_grid_statement_at_the_last_instant_answers_nothing() {
-    let max_ms = i64::MAX as u64;
-    let stmt = EvalStmt {
-        expr: promql_parser::parser::parse("sum_over_time(vector(1)[1m:5m])").unwrap(),
-        start: UNIX_EPOCH + Duration::from_millis(max_ms),
-        end: UNIX_EPOCH + Duration::from_millis(max_ms),
-        interval: Duration::from_secs(5),
-        lookback_delta: Duration::from_secs(5),
-    };
+    let at = Duration::from_millis(i64::MAX as u64);
+    let stmt = eval_stmt_between("sum_over_time(vector(1)[1m:5m])", at, at);
     let out = try_execute_compiled_statement(&stmt, Vec::new())
         .unwrap_or_else(|error| panic!("the last instant failed to answer: {error}"));
     assert!(
@@ -5110,13 +5073,8 @@ fn zero_grid_statement_at_the_last_instant_answers_nothing() {
 fn zero_grid_anchored_window_keeps_the_multiple_it_holds_past_the_step() {
     let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 600)[1m:5m] @ 9223372036854.775 offset -1ms)";
     let stmt = eval_stmt_between(query, Duration::ZERO, Duration::ZERO);
-    let compiled = compile_selectors(
-        &stmt,
-        &|_| Ok(raw_schema()),
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )
-    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    let compiled = compile_float_statement(&stmt)
+        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
     let (_, op) = root_window(&compiled.tree);
     assert_eq!(
         child_grid(op),
@@ -5165,22 +5123,11 @@ fn zero_grid_nested_anchored_window_of_an_empty_parent_reads_no_point() {
 /// refusing that offset.
 #[test]
 fn zero_grid_window_at_the_last_instant_skips_an_unrepresentable_fold_offset() {
-    let max_ms = i64::MAX as u64;
     let query = "sum_over_time(sum_over_time(vector(1)[2m:5m] @ 0 offset 1ms)[1m:5m])";
-    let stmt = EvalStmt {
-        expr: promql_parser::parser::parse(query).unwrap(),
-        start: UNIX_EPOCH + Duration::from_millis(max_ms),
-        end: UNIX_EPOCH + Duration::from_millis(max_ms),
-        interval: Duration::from_secs(5),
-        lookback_delta: Duration::from_secs(5),
-    };
-    let compiled = compile_selectors(
-        &stmt,
-        &|_| Ok(raw_schema()),
-        SeriesOrdering::KeyThenTime,
-        Some(FieldKind::Float),
-    )
-    .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
+    let at = Duration::from_millis(i64::MAX as u64);
+    let stmt = eval_stmt_between(query, at, at);
+    let compiled = compile_float_statement(&stmt)
+        .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"));
     assert!(
         promql::native::plan::native_tree_supported(&compiled.tree),
         "`{query}` was not admitted although its grid names no point"
