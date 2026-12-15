@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod remote_publication;
+
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -26,8 +28,9 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use object_store::manager::ObjectStoreManagerRef;
 use partition::expr::PartitionExpr;
+pub(crate) use remote_publication::RemotePublication;
 use serde::{Deserialize, Serialize};
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
@@ -56,7 +59,7 @@ use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::sst::FormatType;
 use crate::sst::file::{
-    self, FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+    FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
 };
 use crate::sst::file_metadata::{FileMetadataInterner, FileMetadataInternerRef};
 use crate::sst::file_purger::LocalFilePurger;
@@ -125,6 +128,8 @@ pub struct CompactionRegion {
     pub(crate) current_version: CompactionVersion,
     pub(crate) file_purger: Option<Arc<LocalFilePurger>>,
     pub(crate) ttl: Option<TimeToLive>,
+    /// Datanode-side publication permit for an independently submitted remote unit.
+    pub(crate) remote_publication: Option<RemotePublication>,
 
     /// Controls the parallelism of this compaction task. Default is 1.
     ///
@@ -193,10 +198,19 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
 #[cfg(test)]
 pub(crate) async fn new_test_compaction_region() -> CompactionRegion {
     let env = crate::test_util::scheduler_util::SchedulerEnv::new().await;
-    let metadata = crate::test_util::memtable_util::metadata_for_test();
+    test_compaction_region_in(&env).await
+}
+
+/// Keeps the manifest's backing store alive for tests that also publish an edit.
+#[cfg(test)]
+pub(crate) async fn test_compaction_region_in(
+    env: &crate::test_util::scheduler_util::SchedulerEnv,
+) -> CompactionRegion {
+    let mut metadata = crate::test_util::memtable_util::metadata_for_test();
+    Arc::make_mut(&mut metadata).region_id = RegionId::new(1, 1);
     let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
     CompactionRegion {
-        region_id: RegionId::new(1, 1),
+        region_id: metadata.region_id,
         region_options: RegionOptions::default(),
         engine_config: Arc::new(MitoConfig::default()),
         region_metadata: metadata.clone(),
@@ -212,6 +226,7 @@ pub(crate) async fn new_test_compaction_region() -> CompactionRegion {
         },
         file_purger: None,
         ttl: None,
+        remote_publication: None,
         max_parallelism: 1,
         plugins: Plugins::new(),
     }
@@ -391,6 +406,7 @@ impl CompactionRegionOpener {
             current_version,
             file_purger: Some(file_purger),
             ttl: Some(ttl),
+            remote_publication: None,
             max_parallelism: req.max_parallelism,
             plugins: req.plugins.clone(),
         })
@@ -422,13 +438,15 @@ impl CompactionRegion {
         }
     }
 
-    /// Fires [`RegionHook::on_sst_files_written`] for the freshly-merged SST
-    /// files in `merge_output`. Shared by both compaction paths, it must run
-    /// before this unit's [`Compactor::update_manifest`] so its committed edit
-    /// can be associated with the SST metadata reported here.
+    /// Reports newly written SSTs before publication. For an independently submitted
+    /// remote unit, [`Compactor::update_manifest`] does this after validating and
+    /// claiming the result, rather than trusting this preliminary callback.
     pub async fn invoke_sst_hook(&self, merge_output: &MergeOutput) {
+        if self.remote_publication.is_some() {
+            return;
+        }
         invoke_sst_hook(
-            &self.plugins,
+            self.plugins.get(),
             self.region_id,
             &self.region_metadata,
             merge_output,
@@ -438,12 +456,12 @@ impl CompactionRegion {
 }
 
 async fn invoke_sst_hook(
-    plugins: &Plugins,
+    hook: Option<RegionHookRef>,
     region_id: RegionId,
     metadata: &RegionMetadataRef,
     merge_output: &MergeOutput,
 ) {
-    let Some(hook) = plugins.get::<RegionHookRef>() else {
+    let Some(hook) = hook else {
         return;
     };
 
@@ -495,8 +513,9 @@ impl CompactionContext {
         );
     }
 
-    /// Checks each physical input once before output tasks begin. Missing inputs
-    /// disable imported summaries without changing the reader's tolerant behavior.
+    /// Checks each physical input once before output tasks begin. A missing input only skips
+    /// reusing its imported summaries; the reader still fails the merge when it cannot read that
+    /// input, unless the shared emergency switch allows skipping it.
     async fn prepare_index_inputs<'a>(
         &mut self,
         inputs: impl Iterator<Item = &'a FileHandle>,
@@ -533,7 +552,7 @@ impl CompactionContext {
     /// Reports this unit's output metadata before publishing its manifest edit.
     pub(crate) async fn invoke_sst_hook(&self, merge_output: &MergeOutput) {
         invoke_sst_hook(
-            &self.plugins,
+            self.plugins.get(),
             self.region_id,
             &self.region_metadata,
             merge_output,
@@ -546,26 +565,13 @@ impl CompactionContext {
         &self,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
-        let edit = RegionEdit {
-            files_to_add: merge_output.files_to_add,
-            files_to_remove: merge_output.files_to_remove,
-            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
-            compaction_time_window: merge_output
-                .compaction_time_window
-                .map(|seconds| Duration::from_secs(seconds as u64)),
-            flushed_entry_id: None,
-            flushed_sequence: None,
-            committed_sequence: None,
-            ..Default::default()
-        };
-
-        let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        let manifest_version = self
+        let edit = merge_output.into_region_edit();
+        let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
+        let version = self
             .manifest_ctx
-            .update_manifest_for_compaction(action_list)
+            .update_manifest_for_compaction(actions)
             .await?;
-
-        Ok((edit, manifest_version))
+        Ok((edit, version))
     }
 }
 
@@ -628,6 +634,18 @@ pub struct MergeOutput {
 }
 
 impl MergeOutput {
+    fn into_region_edit(self) -> RegionEdit {
+        RegionEdit {
+            files_to_add: self.files_to_add,
+            files_to_remove: self.files_to_remove,
+            timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
+            compaction_time_window: self
+                .compaction_time_window
+                .map(|seconds| Duration::from_secs(seconds as u64)),
+            ..Default::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files_to_add.is_empty() && self.files_to_remove.is_empty()
     }
@@ -645,6 +663,21 @@ impl MergeOutput {
 #[async_trait::async_trait]
 pub trait Compactor: Send + Sync + 'static {
     /// Merge SST files for a region.
+    ///
+    /// A successful result removes every selected input and every expired SST, and adds the
+    /// merged outputs. A merge that filters or deletes all of its rows still removes its inputs,
+    /// so only an expiration-only plan returns no additions at all.
+    ///
+    /// Fails the whole plan if any selected input cannot be merged. Independent outputs may
+    /// share an input SST, so publishing the outputs that did succeed would remove a file whose
+    /// remaining rows were never rewritten. Outputs already written by the failing plan are
+    /// unreferenced; the manifest-aware GC reclaims them, this call does not. The emergency
+    /// switch shared with the query path, `GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND`, turns a missing
+    /// input into an empty one instead, which drops its rows when the edit is published.
+    ///
+    /// A cancelled plan returns the outputs that completed before cancellation, together with
+    /// the expired SSTs. Callers decide from the task state whether such a partial result may be
+    /// published, because the inputs of the skipped outputs are not in `files_to_remove`.
     async fn merge_ssts(
         &self,
         compaction_region: &CompactionRegion,
@@ -755,21 +788,6 @@ fn reusable_index_inputs(
         .flat_map(|output| output.inputs.iter())
 }
 
-fn validate_region_compaction_output(region_id: RegionId, output: &CompactionOutput) -> Result<()> {
-    ensure!(
-        output.output_level < file::LEVEL_SHARED
-            && output
-                .inputs
-                .iter()
-                .all(|file| file.level() < file::LEVEL_SHARED),
-        error::InvalidRequestSnafu {
-            region_id,
-            reason: "Region compaction cannot consume or produce shared SSTs",
-        }
-    );
-    Ok(())
-}
-
 #[async_trait::async_trait]
 impl SstMerger for DefaultSstMerger {
     async fn merge_single_output(
@@ -810,7 +828,6 @@ impl DefaultSstMerger {
         cancellation: CancellationToken,
     ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
         let region_id = context.region_id;
-        validate_region_compaction_output(region_id, &output)?;
         let index_options = context.version_options.index_options.clone();
         let append_mode = context.version_options.append_mode;
         let merge_mode = context.version_options.merge_mode();
@@ -842,6 +859,9 @@ impl DefaultSstMerger {
             time_range: output.output_time_range,
             merge_mode,
             read_parallelism: write_opts.encode_parallelism,
+            // Shared with the query path: an operator who enables it accepts that the missing
+            // input's rows are dropped by the edit this merge publishes.
+            ignore_file_not_found: crate::read::scan_region::ignore_file_not_found(),
         };
         // Matching file scopes need no additional region filtering. Rollover and
         // time slicing still require output-scoped accumulation.
@@ -925,7 +945,6 @@ impl DefaultSstMerger {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
                 },
             )
             .await?;
@@ -951,6 +970,7 @@ impl DefaultSstMerger {
                     max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
                     available_indexes: sst_info.index_metadata.build_available_indexes(),
                     indexes: sst_info.index_metadata.build_indexes()?,
+                    json_path_index_skips: Vec::new(),
                     index_file_size: sst_info.index_metadata.file_size,
                     index_version: 0,
                     num_rows: sst_info.num_rows as u64,
@@ -1106,19 +1126,6 @@ where
         compaction_region: &CompactionRegion,
         mut picker_output: PickerOutput,
     ) -> Result<MergeOutput> {
-        for output in &picker_output.outputs {
-            validate_region_compaction_output(compaction_region.region_id, output)?;
-        }
-        ensure!(
-            picker_output
-                .expired_ssts
-                .iter()
-                .all(|file| file.level() < file::LEVEL_SHARED),
-            error::InvalidRequestSnafu {
-                region_id: compaction_region.region_id,
-                reason: "Region compaction cannot expire shared SSTs",
-            }
-        );
         let internal_parallelism = compaction_region.max_parallelism.max(1);
         let compaction_time_window = picker_output.time_window_size;
         let region_id = compaction_region.region_id;
@@ -1200,6 +1207,7 @@ where
             // Each merger cancels cooperatively and owns its incomplete outputs.
             // Join every sibling before returning so writers and cleanup cannot race.
             let mut join_error = None;
+            let mut merge_error = None;
             while let Some((inputs, handle)) = spawned.pop() {
                 match handle.await {
                     Ok(Ok((files, infos))) => {
@@ -1216,6 +1224,10 @@ where
                             region_id,
                             inputs.iter().map(|f| f.file_id.to_string()).join(",")
                         );
+                        // Outputs of one plan may share an input SST. Removing that input
+                        // while another slice of it failed would drop the failed slice's rows,
+                        // so no partial result of this plan may be published.
+                        merge_error.get_or_insert(e);
                     }
                     Err(e) => {
                         warn!(
@@ -1231,6 +1243,10 @@ where
             }
             if let Some(e) = join_error {
                 return Err(e).context(error::JoinSnafu);
+            }
+            if let Some(e) = merge_error {
+                // Drop every output collected so far together with the inputs they replaced.
+                return Err(e);
             }
 
             if self.cancel_token.is_cancelled() {
@@ -1260,6 +1276,9 @@ where
         compaction_region: &CompactionRegion,
         merge_output: MergeOutput,
     ) -> Result<(RegionEdit, ManifestVersion)> {
+        if let Some(publication) = &compaction_region.remote_publication {
+            return publication.publish(compaction_region, merge_output).await;
+        }
         CompactionContext::try_from(compaction_region)?
             .update_manifest(merge_output)
             .await
@@ -1951,6 +1970,7 @@ mod tests {
             current_version: version.into(),
             file_purger: None,
             ttl: None,
+            remote_publication: None,
             max_parallelism: 2,
             plugins: common_base::Plugins::new(),
         };
@@ -2028,6 +2048,7 @@ mod tests {
                 time_range: None,
                 merge_mode: MergeMode::LastRow,
                 read_parallelism: 1,
+                ignore_file_not_found: false,
             }
             .build_flat_sst_reader()
             .await
@@ -2056,9 +2077,7 @@ mod tests {
     #[case::primary_key(false)]
     #[case::flat(true)]
     #[tokio::test]
-    async fn test_compaction_skips_missing_input(#[case] flat_format: bool) {
-        use datatypes::arrow::array::AsArray;
-        use datatypes::arrow::datatypes::TimestampMillisecondType;
+    async fn test_compaction_fails_on_missing_input(#[case] flat_format: bool) {
         use store_api::region_engine::RegionEngine;
         use store_api::region_request::RegionRequest;
 
@@ -2128,7 +2147,9 @@ mod tests {
             ))
             .await
             .unwrap();
-        let (files, _) = DefaultSstMerger
+        // The merge must fail instead of skipping the unreadable input. Its caller publishes an
+        // edit that removes every input, so a skipped input would lose its rows permanently.
+        let err = DefaultSstMerger
             .merge_single_output(
                 context,
                 output,
@@ -2136,39 +2157,8 @@ mod tests {
                 CancellationToken::new(),
             )
             .await
-            .unwrap();
-        assert_eq!(1, files.len());
-        let outputs: Vec<_> = files.into_iter().map(new_file_handle).collect();
-        let mut reader = CompactionSstReaderBuilder {
-            narthex_format: false,
-            metadata: version.metadata.clone(),
-            sst_layer: region.access_layer.clone(),
-            cache: Arc::new(CacheManager::default()),
-            inputs: &outputs,
-            append_mode: false,
-            filter_deleted: true,
-            time_range: None,
-            merge_mode: MergeMode::LastRow,
-            read_parallelism: 1,
-        }
-        .build_flat_sst_reader()
-        .await
-        .unwrap();
-        let mut timestamps = Vec::new();
-        while let Some(batch) = reader.next_batch().await.unwrap() {
-            timestamps.extend_from_slice(
-                batch
-                    .column_by_name("ts")
-                    .unwrap()
-                    .as_primitive::<TimestampMillisecondType>()
-                    .values(),
-            );
-        }
-        let expected: Vec<i64> = (0..18)
-            .filter(|ts| !(8..10).contains(ts))
-            .map(|ts| ts * 1000)
-            .collect();
-        assert_eq!(expected, timestamps);
+            .expect_err("a missing input must fail the merge");
+        assert!(err.is_object_not_found(), "{err:?}");
     }
 
     /// An [`SstMerger`] that returns pre-configured results per call index.
@@ -2365,8 +2355,11 @@ mod tests {
         }
     }
 
+    /// Outputs of one plan may share an input SST, so a single failed merge must not let the
+    /// succeeded siblings publish: their edit removes inputs whose remaining rows were never
+    /// rewritten.
     #[tokio::test]
-    async fn test_partial_merge_failure_collects_only_successful_outputs() {
+    async fn test_any_output_failure_fails_the_whole_plan() {
         common_telemetry::init_default_ut_logging();
 
         let compaction_region = new_test_compaction_region().await;
@@ -2415,25 +2408,11 @@ mod tests {
             max_file_size: None,
         };
 
-        let merge_output = compactor
+        let err = compactor
             .merge_ssts(&compaction_region, picker_output)
             .await
-            .unwrap();
-
-        // Outputs 0 and 2 succeeded (1 + 2 = 3 files added).
-        assert_eq!(merge_output.files_to_add.len(), 3);
-        // Only inputs from successful merges should be removed.
-        assert_eq!(merge_output.files_to_remove.len(), 2);
-
-        let removed_ids: Vec<_> = merge_output
-            .files_to_remove
-            .iter()
-            .map(|f| f.file_id)
-            .collect();
-        assert!(removed_ids.contains(&input_meta_0.file_id));
-        assert!(removed_ids.contains(&input_meta_2.file_id));
-        // The failed output's input must NOT be removed.
-        assert!(!removed_ids.contains(&input_meta_1.file_id));
+            .expect_err("a failed output must fail the plan");
+        assert!(matches!(err, error::Error::InvalidMeta { .. }), "{err:?}");
     }
 
     #[tokio::test]
@@ -2470,15 +2449,18 @@ mod tests {
         assert_eq!(merge_output.files_to_remove[0].file_id, input_meta.file_id);
     }
 
+    /// Local compaction expires SSTs through a separate unit, so a failed merge no longer
+    /// authorizes publishing anything. The whole-plan path must stay all-or-nothing: an
+    /// expiration-only edit from a failed plan would otherwise be published by callers that
+    /// trust any successful `merge_ssts` result.
     #[tokio::test]
-    async fn test_expired_ssts_always_removed() {
+    async fn test_failed_merge_publishes_nothing() {
         common_telemetry::init_default_ut_logging();
 
         let compaction_region = new_test_compaction_region().await;
         let input_meta = dummy_file_meta();
         let expired_meta = dummy_file_meta();
 
-        // The single merge output fails, but expired SSTs should still be removed.
         let merger = MockMerger::new(vec![Err(error::InvalidMetaSnafu {
             reason: "fail".to_string(),
         }
@@ -2497,19 +2479,11 @@ mod tests {
             max_file_size: None,
         };
 
-        let merge_output = compactor
+        let err = compactor
             .merge_ssts(&compaction_region, picker_output)
             .await
-            .unwrap();
-
-        // No files added (merge failed).
-        assert!(merge_output.files_to_add.is_empty());
-        // Only the expired SST should be in files_to_remove (not the failed merge's input).
-        assert_eq!(merge_output.files_to_remove.len(), 1);
-        assert_eq!(
-            merge_output.files_to_remove[0].file_id,
-            expired_meta.file_id
-        );
+            .expect_err("a failed merge must not publish an edit");
+        assert!(matches!(err, error::Error::InvalidMeta { .. }), "{err:?}");
     }
 
     #[derive(Debug)]

@@ -126,22 +126,28 @@ impl MailboxReceiver {
     }
 
     async fn wait_for_message(
-        rx: oneshot::Receiver<Result<MailboxMessage>>,
+        mut rx: oneshot::Receiver<Result<MailboxMessage>>,
         mut pusher_deregister_signal_receiver: DeregisterSignalReceiver,
         channel: Channel,
         message_id: MessageId,
     ) -> Result<MailboxMessage> {
         tokio::select! {
-            res = rx => {
+            res = &mut rx => {
                 res.map_err(|e| error::MailboxReceiverSnafu {
                     id: message_id,
                     err_msg: e.to_string(),
                 }.build())?
             }
             _ = pusher_deregister_signal_receiver.changed() => {
-                 Err(error::MailboxChannelClosedSnafu {
-                    channel,
-                }.build())
+                // `select!` is unbiased: it polls its branches in a random order, so this branch
+                // can win even when the reply is already delivered. Takes a delivered reply
+                // before reporting the channel closed.
+                match rx.try_recv() {
+                    Ok(res) => res,
+                    Err(_) => Err(error::MailboxChannelClosedSnafu {
+                        channel,
+                    }.build()),
+                }
             }
         }
     }
@@ -215,24 +221,25 @@ mod tests {
         assert_eq!(BroadcastChannel::Flownode.role(), Role::Flownode);
     }
 
+    fn new_test_message() -> MailboxMessage {
+        MailboxMessage {
+            id: 1,
+            subject: "test-subject".to_string(),
+            from: "test-from".to_string(),
+            to: "test-to".to_string(),
+            timestamp_millis: current_time_millis(),
+            payload: None,
+            header: None,
+        }
+    }
+
     #[tokio::test]
     async fn test_mailbox_receiver() {
         let (tx, rx) = oneshot::channel();
         let (_deregister_signal_tx, deregister_signal_rx) = watch::channel(false);
         let receiver = MailboxReceiver::new(1, rx, deregister_signal_rx, Channel::Datanode(1));
 
-        let timestamp_millis = current_time_millis();
-        tokio::spawn(async move {
-            tx.send(Ok(MailboxMessage {
-                id: 1,
-                subject: "test-subject".to_string(),
-                from: "test-from".to_string(),
-                to: "test-to".to_string(),
-                timestamp_millis,
-                payload: None,
-                header: None,
-            }))
-        });
+        tokio::spawn(async move { tx.send(Ok(new_test_message())) });
 
         let result = receiver.await.unwrap();
         assert_eq!(result.id, 1);
@@ -254,5 +261,25 @@ mod tests {
 
         let err = receiver.await.unwrap_err();
         assert_matches!(err, error::Error::MailboxChannelClosed { .. });
+    }
+
+    /// A reply delivered together with the stream's close is returned, whichever of the two the
+    /// waiting receiver observes first.
+    #[tokio::test]
+    async fn test_mailbox_receiver_returns_reply_delivered_with_close() {
+        // `select!` polls its branches in a random order, so an attempt reaches the close branch
+        // about half the time; all 64 attempts miss it with probability 2^-64.
+        for _ in 0..64 {
+            let (tx, rx) = oneshot::channel();
+            let (deregister_signal_tx, deregister_signal_rx) = watch::channel(false);
+            let mut receiver =
+                MailboxReceiver::new(1, rx, deregister_signal_rx, Channel::Datanode(1));
+            assert!(futures::poll!(&mut receiver).is_pending());
+            tx.send(Ok(new_test_message())).unwrap();
+            deregister_signal_tx.send(true).unwrap();
+
+            let result = receiver.await.unwrap();
+            assert_eq!(result.subject, "test-subject");
+        }
     }
 }

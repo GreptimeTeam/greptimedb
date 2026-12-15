@@ -35,7 +35,7 @@ use crate::metrics::INDEX_PUBLICATION_STALE_TOTAL;
 use crate::region::options::IndexOptions;
 use crate::region::{IndexBuildSource, MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, OptionOutputTx};
-use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId};
 use crate::sst::index::handler::{IndexKindProviderRef, PlanContext};
 use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 use crate::sst::index::registry::{IndexRegistry, IndexRegistryRef};
@@ -206,17 +206,7 @@ impl<S> RegionWorkerLoop<S> {
             );
             return;
         }
-        let Some(state) = &self.series_index_task_state else {
-            sender.send(
-                InvalidRequestSnafu {
-                    region_id,
-                    reason: "series index is disabled; enable experimental_enable_series_index",
-                }
-                .fail(),
-            );
-            return;
-        };
-        let receiver = match state.try_reconcile(region) {
+        let receiver = match self.series_index_task_state.try_reconcile(region) {
             Ok(receiver) => receiver,
             Err(error) => {
                 sender.send(Err(error));
@@ -301,11 +291,7 @@ impl<S> RegionWorkerLoop<S> {
                 .levels()
                 .iter()
                 .flat_map(|level| level.files.iter())
-                .filter(|(_, handle)| {
-                    !handle.is_deleted()
-                        && !handle.compacting()
-                        && handle.level() < file::LEVEL_SHARED
-                })
+                .filter(|(_, handle)| !handle.is_deleted() && !handle.compacting())
                 .map(|(id, handle)| (*id, handle.clone()))
                 .collect();
             let snapshot = IndexBuildSnapshot {

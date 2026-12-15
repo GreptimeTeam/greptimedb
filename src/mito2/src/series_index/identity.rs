@@ -19,10 +19,12 @@
 //! whether two rows belong to the same series decides it on [`ExactSeriesKey`].
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use bytes::Bytes;
+use datatypes::arrow::buffer::Buffer;
 use mito_codec::row_converter::SparseOffsetsCache;
 use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use snafu::ResultExt;
@@ -30,43 +32,6 @@ use store_api::storage::ColumnId;
 
 use crate::error::{DecodeSnafu, Result};
 use crate::series_index::MetricSeriesId;
-
-/// The identity semantics *and storage layout* an artifact was written with.
-///
-/// This is the one mandatory discriminator every artifact manifest carries. Artifacts
-/// written under hash-only identity are structurally valid and perfectly ordered, so
-/// nothing else in them distinguishes them from exact ones: an already collapsed series
-/// index looks fine and its lost labels cannot be recovered. A manifest that does not
-/// name this encoding is therefore not reusable, whatever its coverage says.
-///
-/// The serialized value names the layout as well as the identity, because two artifacts can
-/// store the same exact key in incompatible places: the samples format kept one copy per block
-/// inside its pages, then moved to one copy per series in a dedicated key area.
-/// An artifact of the older layout is structurally valid and ordered too, so without
-/// the layout in this value maintenance would mark it reusable and only a part read would fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum IdentityEncoding {
-    /// Identity is [`ExactSeriesKey`], stored inside the artifact's own pages: the
-    /// series-index layout, and the retired samples layout that repeated the key in every
-    /// block descriptor.
-    #[serde(rename = "exact-sparse-key")]
-    ExactSparseKey,
-    /// Identity is [`ExactSeriesKey`], stored once per series in each sample group's key area
-    /// after its column payloads.
-    #[serde(rename = "exact-sparse-key-area")]
-    ExactSparseKeyArea,
-}
-
-impl IdentityEncoding {
-    /// The encoding new samples artifacts are written with; their readers require exactly this.
-    ///
-    /// Distinct from the series-index encoding on purpose: it names the key-area layout, so an
-    /// artifact written before the key area cannot be taken for a current one.
-    pub(crate) const CURRENT_SAMPLES: Self = Self::ExactSparseKeyArea;
-
-    /// The encoding new series-index artifacts are written with; their readers require this.
-    pub(crate) const CURRENT_SERIES_INDEX: Self = Self::ExactSparseKey;
-}
 
 /// The exact identity of one series: its canonical sparse primary-key bytes.
 ///
@@ -157,7 +122,12 @@ impl ExactSeriesKey {
 
     /// The canonical bytes; the only thing that decides identity.
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.key
+        self.key.as_ref()
+    }
+
+    /// Shares the canonical key bytes with Arrow output.
+    pub(crate) fn buffer(&self) -> Buffer {
+        Buffer::from(self.key.clone())
     }
 
     /// Builds the key from a view already validated against `key`.
@@ -177,7 +147,7 @@ impl ExactSeriesKey {
 
 impl PartialEq for ExactSeriesKey {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.bytes() == other.bytes()
     }
 }
 
@@ -191,7 +161,7 @@ impl PartialOrd for ExactSeriesKey {
 
 impl Ord for ExactSeriesKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
+        self.bytes().cmp(other.bytes())
     }
 }
 
@@ -199,7 +169,7 @@ impl fmt::Debug for ExactSeriesKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExactSeriesKey")
             .field("id", &self.id)
-            .field("key", &Hex(&self.key))
+            .field("key", &Hex(self.bytes()))
             .finish()
     }
 }
@@ -209,7 +179,7 @@ impl fmt::Debug for ExactSeriesKey {
 /// comparisons, which is exactly `[u8]`'s order, so the borrow is consistent.
 impl std::borrow::Borrow<[u8]> for ExactSeriesKey {
     fn borrow(&self) -> &[u8] {
-        &self.key
+        self.bytes()
     }
 }
 
@@ -236,30 +206,22 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// Decodes one sparse primary key into its exact identity and `tag_columns` labels.
-///
-/// This is the only decoder artifact writers use, so the identity they aggregate and
-/// the labels they persist always come from the same key.
-pub(crate) fn decode_series_identity(
-    primary_key: &[u8],
-    tag_columns: &[(ColumnId, String)],
-    offsets: &mut SparseOffsetsCache,
+/// Visit projected labels without allocating a string per occurrence.
+pub(crate) fn visit_series_labels(
+    view: &mut SparsePrimaryKeyView<'_, '_>,
+    ordinals: &HashMap<ColumnId, usize>,
     buf: &mut Vec<u8>,
-) -> Result<(ExactSeriesKey, Vec<Option<String>>)> {
-    let mut view = SparsePrimaryKeyView::new(primary_key, offsets).context(DecodeSnafu)?;
-    // Validate every label once and cache its offset; the tag lookups below reuse it,
-    // and a truncated key never reaches a persisted row.
-    view.visit_label_ids(|_| Ok(())).context(DecodeSnafu)?;
-    let key = ExactSeriesKey::from_view(&view, primary_key);
-    let mut tags = Vec::with_capacity(tag_columns.len());
-    for (column_id, _) in tag_columns {
-        tags.push(
-            view.label(*column_id, buf)
-                .context(DecodeSnafu)?
-                .map(str::to_owned),
-        );
-    }
-    Ok((key, tags))
+    mut visit: impl FnMut(usize, &str),
+) -> Result<()> {
+    view.visit_labels(|id, label| {
+        if let Some(&ordinal) = ordinals.get(&id)
+            && let Some(value) = label.decode(buf)?
+        {
+            visit(ordinal, value);
+        }
+        Ok(())
+    })
+    .context(DecodeSnafu)
 }
 
 #[cfg(test)]
@@ -360,10 +322,18 @@ mod tests {
         assert!(encoded.len() > 8 * 1024, "{}", encoded.len());
         let exact = ExactSeriesKey::from_sparse_key(&encoded, &mut offsets).unwrap();
         assert_eq!(encoded, exact.bytes());
-        let tag_columns = [(0, "tag_0".to_string()), (1, "tag_1".to_string())];
-        let (decoded, tags) =
-            decode_series_identity(&encoded, &tag_columns, &mut offsets, &mut Vec::new()).unwrap();
-        assert_eq!(exact, decoded);
+        let tag_columns = HashMap::from([(0, 0), (1, 1)]);
+        let mut view = SparsePrimaryKeyView::new(&encoded, &mut offsets).unwrap();
+        let mut tags = [None, None];
+        visit_series_labels(
+            &mut view,
+            &tag_columns,
+            &mut Vec::new(),
+            |ordinal, value| {
+                tags[ordinal] = Some(value.to_owned());
+            },
+        )
+        .unwrap();
         assert_eq!(Some(label), tags[0]);
     }
 

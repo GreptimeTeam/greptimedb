@@ -47,6 +47,12 @@ pub enum StatusCode {
     Suspended = 1009,
     /// One or more entries failed; inspect per-entry results before retrying.
     PartialFailure = 1010,
+    /// A column's actual data type differs from the type required by its schema.
+    SchemaTypeMismatch = 1011,
+    /// The requested node is not the leader; retry against the current leader.
+    NotLeader = 1012,
+    /// No resource was found for the supplied identifier.
+    ResourceNotFound = 1013,
     // ====== End of common status code ================
 
     // ====== Begin of SQL related status code =========
@@ -156,6 +162,8 @@ impl StatusCode {
             | StatusCode::Success
             | StatusCode::Unsupported
             | StatusCode::InvalidArguments
+            | StatusCode::SchemaTypeMismatch
+            | StatusCode::ResourceNotFound
             | StatusCode::InvalidSyntax
             | StatusCode::TableAlreadyExists
             | StatusCode::TableNotFound
@@ -183,6 +191,7 @@ impl StatusCode {
             | StatusCode::AccessDenied
             | StatusCode::PermissionDenied
             | StatusCode::RequestOutdated
+            | StatusCode::NotLeader
             | StatusCode::Suspended => false,
         }
     }
@@ -247,7 +256,6 @@ macro_rules! define_from_tonic_status {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or($crate::ext::RetryHint::NonRetryable);
 
-                // TODO(LFC): Make the error variant defined automatically.
                 Self::$Variant {
                     code,
                     msg,
@@ -271,7 +279,13 @@ macro_rules! define_into_tonic_status {
                     GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
                 };
 
-                common_telemetry::error!(err; "Failed to handle request");
+                // Choose the log level before mapping to tonic. For example, RegionNotReady
+                // and StorageUnavailable both map to Unavailable but log at different levels.
+                if err.status_code().should_log_error() {
+                    common_telemetry::error!(err; "Failed to handle request");
+                } else {
+                    common_telemetry::debug!("Failed to handle request, err: {:?}", err);
+                }
 
                 let mut headers = HeaderMap::<HeaderValue>::with_capacity(3);
 
@@ -310,9 +324,10 @@ pub fn status_to_tonic_code(status_code: StatusCode) -> Code {
         | StatusCode::Internal
         | StatusCode::PlanQuery
         | StatusCode::EngineExecuteQuery => Code::Internal,
-        StatusCode::InvalidArguments | StatusCode::InvalidSyntax | StatusCode::RequestOutdated => {
-            Code::InvalidArgument
-        }
+        StatusCode::InvalidArguments
+        | StatusCode::SchemaTypeMismatch
+        | StatusCode::InvalidSyntax
+        | StatusCode::RequestOutdated => Code::InvalidArgument,
         StatusCode::Cancelled => Code::Cancelled,
         StatusCode::DeadlineExceeded => Code::DeadlineExceeded,
         StatusCode::TableAlreadyExists
@@ -321,7 +336,8 @@ pub fn status_to_tonic_code(status_code: StatusCode) -> Code {
         | StatusCode::DatabaseAlreadyExists
         | StatusCode::TriggerAlreadyExists
         | StatusCode::FlowAlreadyExists => Code::AlreadyExists,
-        StatusCode::TableNotFound
+        StatusCode::ResourceNotFound
+        | StatusCode::TableNotFound
         | StatusCode::RegionNotFound
         | StatusCode::TableColumnNotFound
         | StatusCode::DatabaseNotFound
@@ -331,6 +347,7 @@ pub fn status_to_tonic_code(status_code: StatusCode) -> Code {
         StatusCode::TableUnavailable
         | StatusCode::StorageUnavailable
         | StatusCode::RegionNotReady => Code::Unavailable,
+        StatusCode::NotLeader => Code::Unavailable,
         StatusCode::RuntimeResourcesExhausted
         | StatusCode::RateLimited
         | StatusCode::RegionBusy
@@ -378,5 +395,13 @@ mod tests {
         assert!(!StatusCode::is_success(1));
         assert!(!StatusCode::is_success(2));
         assert!(!StatusCode::is_success(3));
+    }
+
+    #[test]
+    fn test_not_leader_maps_to_unavailable() {
+        assert_eq!(
+            tonic::Code::Unavailable,
+            status_to_tonic_code(StatusCode::NotLeader)
+        );
     }
 }

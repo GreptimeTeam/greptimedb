@@ -97,7 +97,7 @@ impl GcScheduler {
             .instrument(common_telemetry::tracing::info_span!(
                 "meta_gc_aggregate_by_datanode"
             ))
-            .await?;
+            .await;
 
         self.merge_dropped_regions(&mut datanode_to_candidates, &dropped_assignment);
 
@@ -161,7 +161,7 @@ impl GcScheduler {
     pub(crate) async fn aggregate_candidates_by_datanode(
         &self,
         per_table_candidates: HashMap<TableId, Vec<GcCandidate>>,
-    ) -> Result<HashMap<Peer, Vec<(TableId, GcCandidate)>>> {
+    ) -> HashMap<Peer, Vec<(TableId, GcCandidate)>> {
         let mut datanode_to_candidates: HashMap<Peer, Vec<(TableId, GcCandidate)>> = HashMap::new();
 
         for (table_id, candidates) in per_table_candidates {
@@ -169,8 +169,14 @@ impl GcScheduler {
                 continue;
             }
 
-            // Get table route information to map regions to peers
-            let (phy_table_id, table_peer) = self.ctx.get_table_route(table_id).await?;
+            // The table may have been dropped after its regions last reported stats.
+            let (phy_table_id, table_peer) = match self.ctx.get_table_route(table_id).await {
+                Ok(route) => route,
+                Err(e) => {
+                    warn!(e; "Skipping GC candidates of table {table_id}: failed to get table route");
+                    continue;
+                }
+            };
 
             if phy_table_id != table_id {
                 // Skip logical tables
@@ -206,7 +212,7 @@ impl GcScheduler {
             "Aggregated GC candidates for {} datanodes",
             datanode_to_candidates.len()
         );
-        Ok(datanode_to_candidates)
+        datanode_to_candidates
     }
 
     /// Process multiple datanodes concurrently with limited parallelism.

@@ -73,11 +73,14 @@ impl Datanode for RegionRequester {
     }
 
     async fn handle_query(&self, request: QueryRequest) -> MetaResult<SendableRecordBatchStream> {
-        let plan = DFLogicalSubstraitConvertor
-            .encode(&request.plan, DefaultSerializer)
-            .map_err(BoxedError::new)
-            .context(meta_error::ExternalSnafu)?
-            .to_vec();
+        let plan = match request.prepared_plan {
+            Some(bytes) => bytes.to_vec(),
+            None => DFLogicalSubstraitConvertor
+                .encode(&request.plan, DefaultSerializer)
+                .map_err(BoxedError::new)
+                .context(meta_error::ExternalSnafu)?
+                .to_vec(),
+        };
         let request = api::v1::region::QueryRequest {
             header: request.header,
             region_id: request.region_id.as_u64(),
@@ -151,6 +154,31 @@ impl RegionRequester {
         self.handle_inner(request).await
     }
 
+    /// Queries persisted sketch buckets and returns estimates with explicit gaps.
+    pub async fn sketch_query(
+        &self,
+        request: api::v1::region::SketchRequest,
+    ) -> Result<api::v1::region::SketchResponse> {
+        let sampled = request.sampling.is_some();
+        let response = self
+            .handle_inner(RegionRequest {
+                header: Some(RegionRequestHeader {
+                    tracing_context: TracingContext::from_current_span().to_w3c(),
+                    ..Default::default()
+                }),
+                body: Some(region_request::Body::SketchQuery(request)),
+            })
+            .await?
+            .sketch
+            .context(MissingFieldSnafu { field: "sketch" })?;
+        if sampled {
+            response.sampling_info.as_ref().context(MissingFieldSnafu {
+                field: "sketch.sampling_info",
+            })?;
+        }
+        Ok(response)
+    }
+
     /// Sends a remote dynamic filter update to the region service.
     pub async fn handle_remote_dyn_filter_update(
         &self,
@@ -182,11 +210,7 @@ impl RegionRequester {
             .body
             .as_ref()
             .context(MissingFieldSnafu { field: "body" })?;
-        let request_count = match request_body {
-            region_request::Body::Inserts(requests) => Some(requests.requests.len()),
-            region_request::Body::Deletes(requests) => Some(requests.requests.len()),
-            _ => None,
-        };
+        let write_entries = partial_write_entry_count(request.borrow());
         let is_insert = matches!(
             request_body,
             region_request::Body::Inserts(_) | region_request::Body::BulkInsert(_)
@@ -206,13 +230,6 @@ impl RegionRequester {
             }
         }
 
-        let accept_partial_result = request
-            .borrow()
-            .header
-            .as_ref()
-            .and_then(|header| header.query_context.as_ref())
-            .and_then(|context| context.extensions.get(api::region::ACCEPT_PARTIAL_RESULT))
-            .is_some_and(|value| value == "true");
         let response = async {
             client
                 .ready()
@@ -237,10 +254,7 @@ impl RegionRequester {
         .map_err(|status| map_region_error(status, addr))?
         .into_inner();
 
-        match request_count {
-            Some(count) if accept_partial_result => decode_write_response(response, count),
-            _ => decode_region_response(response),
-        }
+        decode_region_response_for_write(response, write_entries)
     }
 }
 
@@ -431,6 +445,36 @@ pub fn decode_region_response(response: PbRegionResponse) -> Result<RegionRespon
     }
     check_response_header(&response.header)?;
     Ok(RegionResponse::from_region_response(response))
+}
+
+/// Number of write entries when `request` opted into per-entry partial results
+/// through its header. `None` for other requests, including legacy callers whose
+/// header keeps failing the whole RPC.
+pub fn partial_write_entry_count(request: &RegionRequest) -> Option<usize> {
+    let entry_count = match request.body.as_ref()? {
+        region_request::Body::Inserts(requests) => requests.requests.len(),
+        region_request::Body::Deletes(requests) => requests.requests.len(),
+        _ => return None,
+    };
+    let accept_partial_result = request
+        .header
+        .as_ref()
+        .and_then(|header| header.query_context.as_ref())
+        .and_then(|context| context.extensions.get(api::region::ACCEPT_PARTIAL_RESULT))
+        .is_some_and(|value| value == "true");
+    accept_partial_result.then_some(entry_count)
+}
+
+/// Decodes a region response for the write described by [`partial_write_entry_count`].
+/// Callers that did not negotiate per-entry results must pass `None`.
+pub fn decode_region_response_for_write(
+    response: PbRegionResponse,
+    partial_entry_count: Option<usize>,
+) -> Result<RegionResponse> {
+    match partial_entry_count {
+        Some(entry_count) => decode_write_response(response, entry_count),
+        None => decode_region_response(response),
+    }
 }
 
 /// Decodes an inserts/deletes response, validating failures against the original entry count.
@@ -666,6 +710,102 @@ mod tests {
         assert_eq!(requests.len(), 2);
         for (actual, _, _) in requests.iter() {
             assert_eq!(actual.body, request.body);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sketch_rpc_preserves_request_and_response() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        let request = api::v1::region::SketchRequest {
+            sampling: Some(api::v1::region::SketchSamplingOptions {
+                max_files: 512,
+                seed: 42,
+            }),
+            region_id: 42,
+            time_range: Some(api::v1::region::SketchTimeRange {
+                start: 1001,
+                end: 2001,
+                time_unit: api::v1::TimeUnit::Microsecond as i32,
+            }),
+            items: vec![api::v1::region::ColumnSketchQuery {
+                column: "__table_id".into(),
+                op: Some(api::v1::region::SketchQuery {
+                    query: Some(api::v1::region::sketch_query::Query::DistinctCount(
+                        api::v1::region::SketchDistinctCountQuery {},
+                    )),
+                }),
+            }],
+        };
+        let expected = api::v1::region::SketchResponse {
+            sampling_info: Some(api::v1::region::SketchSamplingInfo {
+                candidate_files: 1000,
+                sampled_files: 512,
+                fingerprint: 42,
+                rows_squared_sum: 512.0,
+                max_file_rows: 1,
+            }),
+            groups: vec![api::v1::region::SketchResultGroup {
+                column_name: "__table_id".into(),
+                column_id: 42,
+                ..Default::default()
+            }],
+            results: vec![api::v1::region::ColumnSketchResult {
+                group_index: 0,
+                query: request.items[0].op.clone(),
+                value: None,
+            }],
+        };
+        let mut response = build_response(StatusCode::Success);
+        response.sketch = Some(expected.clone());
+        server
+            .service
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(Ok(response));
+        assert_eq!(
+            requester.sketch_query(request.clone()).await.unwrap(),
+            expected
+        );
+        let requests = server.service.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].0.body,
+            Some(region_request::Body::SketchQuery(request))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sketch_rpc_rejects_missing_sampling_info() {
+        let server = RegionTestServer::start().await;
+        let requester = server.create_requester(ChannelConfig::default(), false, false);
+        for sampled in [false, true] {
+            let mut response = build_response(StatusCode::Success);
+            response.sketch = Some(Default::default());
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Ok(response));
+            let request = api::v1::region::SketchRequest {
+                sampling: sampled.then_some(api::v1::region::SketchSamplingOptions {
+                    max_files: u32::MAX,
+                    seed: 0,
+                }),
+                ..Default::default()
+            };
+            let result = requester.sketch_query(request).await;
+            if sampled {
+                assert!(matches!(
+                    result,
+                    Err(error::Error::MissingField {
+                        field, ..
+                    }) if field == "sketch.sampling_info"
+                ));
+            } else {
+                assert_eq!(result.unwrap(), Default::default());
+            }
         }
     }
 
@@ -1419,6 +1559,42 @@ mod tests {
         let error = decode_write_response(response, 1).unwrap_err();
         assert_eq!(error.status_code(), StatusCode::RegionNotFound);
         assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    }
+
+    #[test]
+    fn test_partial_write_entry_count_requires_header_opt_in() {
+        let mut request = build_insert_request();
+        assert_eq!(None, partial_write_entry_count(&request));
+        request = with_partial_result(request);
+        assert_eq!(Some(1), partial_write_entry_count(&request));
+        if let Some(region_request::Body::Inserts(inserts)) = &mut request.body {
+            inserts.requests.push(inserts.requests[0].clone());
+        }
+        assert_eq!(Some(2), partial_write_entry_count(&request));
+        request.body = Some(region_request::Body::BulkInsert(Default::default()));
+        assert_eq!(None, partial_write_entry_count(&request));
+
+        // A negotiated count is enforced: an index outside the entries is not a notification.
+        let response = PbRegionResponse {
+            header: Some(ResponseHeader {
+                status: Some(PbStatus {
+                    status_code: StatusCode::PartialFailure as u32,
+                    ..Default::default()
+                }),
+            }),
+            failures: vec![RegionRequestFailure {
+                request_index: 1,
+                status: Some(PbStatus {
+                    status_code: StatusCode::RegionNotFound as u32,
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            decode_region_response_for_write(response, Some(1)),
+            Err(Error::IllegalDatabaseResponse { .. })
+        ));
     }
 
     #[test]

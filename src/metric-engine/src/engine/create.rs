@@ -50,7 +50,6 @@ use crate::error::{
     MultipleFieldColumnSnafu, NoFieldColumnSnafu, ParseRegionIdSnafu, PhysicalRegionNotFoundSnafu,
     Result, SerializeColumnMetadataSnafu, UnexpectedRequestSnafu,
 };
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils::{
     self, append_manifest_info, encode_manifest_info_to_extensions, to_data_region_id,
     to_metadata_region_id,
@@ -186,7 +185,6 @@ impl MetricEngineInner {
         info!(
             "Created physical metric region {region_id}, primary key encoding={primary_key_encoding}, physical_region_options={physical_region_options:?}"
         );
-        PHYSICAL_REGION_COUNT.inc();
 
         // remember this table
         self.state.write().unwrap().add_physical_region(
@@ -404,6 +402,7 @@ impl MetricEngineInner {
                 SemanticType::Tag => ensure!(
                     col.column_schema.data_type == ConcreteDataType::string_datatype(),
                     ColumnTypeMismatchSnafu {
+                        column: &col.column_schema.name,
                         expect: ConcreteDataType::string_datatype(),
                         actual: col.column_schema.data_type.clone(),
                     }
@@ -414,30 +413,35 @@ impl MetricEngineInner {
                 SemanticType::Timestamp => {}
             }
         }
-        let [field_col] = field_cols.as_slice() else {
-            if field_cols.is_empty() {
-                NoFieldColumnSnafu.fail()?;
-            }
-            return MultipleFieldColumnSnafu {
+        if field_cols.is_empty() {
+            return NoFieldColumnSnafu.fail();
+        }
+        if request.is_physical_table()
+            && let [first, second] = field_cols.as_slice()
+            && ((first.column_schema.data_type == ConcreteDataType::float64_datatype()
+                && is_native_histogram_value_type(&second.column_schema.data_type))
+                || (is_native_histogram_value_type(&first.column_schema.data_type)
+                    && second.column_schema.data_type == ConcreteDataType::float64_datatype()))
+        {
+            return Ok(());
+        }
+        ensure!(
+            field_cols.len() == 1,
+            MultipleFieldColumnSnafu {
                 previous: field_cols[0].column_schema.name.clone(),
                 current: field_cols[1].column_schema.name.clone(),
             }
-            .fail();
-        };
-
-        if is_native_histogram_value_type(&field_col.column_schema.data_type) {
-            return Ok(());
-        }
-
-        // make sure the normal field column is float64 type
+        );
+        let field_col = field_cols[0];
         ensure!(
-            field_col.column_schema.data_type == ConcreteDataType::float64_datatype(),
+            field_col.column_schema.data_type == ConcreteDataType::float64_datatype()
+                || is_native_histogram_value_type(&field_col.column_schema.data_type),
             ColumnTypeMismatchSnafu {
+                column: &field_col.column_schema.name,
                 expect: ConcreteDataType::float64_datatype(),
                 actual: field_col.column_schema.data_type.clone(),
             }
         );
-
         Ok(())
     }
 
@@ -896,7 +900,7 @@ mod test {
         };
         MetricEngineInner::verify_region_create_request(&request).unwrap();
 
-        let request = RegionCreateRequest {
+        let mut request = RegionCreateRequest {
             column_metadatas: vec![
                 ColumnMetadata {
                     column_id: 0,
@@ -939,6 +943,33 @@ mod test {
             partition_expr_json: Some("".to_string()),
             requirements: Default::default(),
         };
+        assert!(MetricEngineInner::verify_region_create_request(&request).is_err());
+
+        // Physical table rejects duplicate Float64 fields, accepts one Float64 + one
+        // native histogram in either order, and rejects duplicate native histograms.
+        let physical_options: HashMap<_, _> =
+            [(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string())].into();
+        let logical_options = request.options.clone();
+        request.options = physical_options.clone();
+        assert!(MetricEngineInner::verify_region_create_request(&request).is_err());
+
+        request.column_metadatas[2].column_schema = ColumnSchema::new(
+            greptime_native_histogram(),
+            native_histogram_value_type().clone(),
+            true,
+        );
+        MetricEngineInner::verify_region_create_request(&request).unwrap();
+        request.column_metadatas.swap(1, 2);
+        MetricEngineInner::verify_region_create_request(&request).unwrap();
+
+        // Logical tables still reject mixing both field kinds.
+        request.options = logical_options;
+        assert!(MetricEngineInner::verify_region_create_request(&request).is_err());
+
+        // Physical tables reject two native histogram fields.
+        request.options = physical_options;
+        request.column_metadatas[2].column_schema =
+            ColumnSchema::new("hist_b", native_histogram_value_type().clone(), true);
         assert!(MetricEngineInner::verify_region_create_request(&request).is_err());
     }
 

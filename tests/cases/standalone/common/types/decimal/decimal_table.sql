@@ -373,3 +373,15 @@ ADMIN flush_table('all_types');
 SELECT * FROM public."all_types" ORDER BY m1 DESC LIMIT 100;
 
 DROP TABLE all_types;
+
+CREATE TABLE invalid_decimals(d DECIMAL(65,30), ts timestamp time index);
+
+CREATE TABLE invalid_decimals(d DECIMAL(266,2), ts timestamp time index);
+
+CREATE TABLE invalid_decimals(d DECIMAL(5,-1), ts timestamp time index);
+
+SELECT CAST(1 AS DECIMAL(5,-2));
+
+SELECT arrow_cast(1, 'Decimal128(10,-2)');
+
+SELECT [arrow_cast(1, 'Decimal128(10,-2)')];

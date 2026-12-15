@@ -31,11 +31,11 @@ use crate::data::schema_export::append_schema_ddl;
 use crate::data::storage_export::{
     AzblobBackend, FsBackend, GcsBackend, OssBackend, S3Backend, StorageExport, StorageType,
 };
-use crate::data::{COPY_PATH_PLACEHOLDER, collect_schema_job_results, default_database};
-use crate::database::{DatabaseClient, parse_proxy_opts};
-use crate::error::{
-    EmptyResultSnafu, Error, OpenDalSnafu, OutputDirNotSetSnafu, Result, SchemaNotFoundSnafu,
+use crate::data::{
+    COPY_PATH_PLACEHOLDER, collect_schema_job_results, default_database, select_schema,
 };
+use crate::database::{DatabaseClient, parse_proxy_opts};
+use crate::error::{EmptyResultSnafu, Error, OpenDalSnafu, OutputDirNotSetSnafu, Result};
 use crate::{Tool, database};
 
 type TableReference = (String, String, String);
@@ -219,14 +219,8 @@ impl Export {
         };
 
         // Check if the schema exists
-        db_names
-            .into_iter()
-            .find(|db_name| db_name.to_lowercase() == schema.to_lowercase())
-            .map(|name| vec![name])
-            .context(SchemaNotFoundSnafu {
-                catalog: &self.catalog,
-                schema,
-            })
+        let name = select_schema(&self.catalog, schema, &db_names)?;
+        Ok(vec![name.clone()])
     }
 
     /// Iterate over all db names.
@@ -613,6 +607,7 @@ fn build_with_options(
 
 #[cfg(test)]
 mod tests {
+    use base64::prelude::*;
     use clap::Parser;
     use common_test_util::temp_dir::create_temp_dir;
 
@@ -690,6 +685,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_export_command_build_with_gcs_success() {
+        let credential = BASE64_STANDARD.encode(
+            r#"{"type":"authorized_user","client_id":"test","client_secret":"test","refresh_token":"test"}"#,
+        );
         let cmd = ExportCommand::parse_from([
             "export",
             "--addr",
@@ -702,13 +700,12 @@ mod tests {
             "--gcs-scope",
             "test-scope",
             "--gcs-credential",
-            "test-credential-content",
+            &credential,
             "--gcs-endpoint",
             "https://storage.googleapis.com",
         ]);
 
-        let result = cmd.build().await;
-        assert!(result.is_ok());
+        cmd.build().await.unwrap();
     }
 
     #[tokio::test]

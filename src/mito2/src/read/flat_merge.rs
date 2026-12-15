@@ -23,9 +23,8 @@ use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
 use common_telemetry::debug;
-use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, UInt32Array, UInt64Array,
-};
+use datatypes::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, UInt32Array, UInt64Array};
+use datatypes::arrow::buffer::Buffer;
 use datatypes::arrow::compute::interleave;
 use datatypes::arrow::datatypes::{ArrowNativeType, BinaryType, DataType, SchemaRef, Utf8Type};
 use datatypes::arrow::error::ArrowError;
@@ -42,10 +41,13 @@ use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::memtable::BoxedRecordBatchIterator;
 use crate::metrics::READ_STAGE_ELAPSED;
 use crate::read::BoxedRecordBatchStream;
+use crate::series_index::format::SampleTimestamps;
 use crate::sst::parquet::flat_format::{
     primary_key_column_index, sequence_column_index, time_index_column_index,
 };
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray};
+
+pub(crate) mod raw_output;
 
 /// Checks whether interleaving the selected rows from byte columns would overflow
 /// i32 offsets. Similar to arrow-rs `interleave_bytes()`, accumulates offsets and
@@ -563,13 +565,64 @@ impl<T: NodeCmp> MergeAlgo<T> {
     }
 }
 
-// TODO(yingwen): Further downcast and store arrays in this struct.
-/// Columns to compare for a [RecordBatch].
+enum SortKeys {
+    Dictionary {
+        indices: PrimaryKeyArray,
+        values: BinaryArray,
+    },
+    /// A dense samples block already supplies its exact key separately.
+    Uniform(Buffer),
+}
+
+impl SortKeys {
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Dictionary { values, .. } => values.value_data(),
+            Self::Uniform(key) => key.as_slice(),
+        }
+    }
+
+    fn byte_range(&self, row: usize) -> Range<usize> {
+        match self {
+            Self::Dictionary { indices, values } => {
+                let key = indices.keys().value(row) as usize;
+                let offsets = values.value_offsets();
+                offsets[key].as_usize()..offsets[key + 1].as_usize()
+            }
+            Self::Uniform(key) => 0..key.len(),
+        }
+    }
+
+    fn run(&self, row: usize, end: usize) -> (Buffer, usize) {
+        match self {
+            Self::Dictionary { indices, values } => {
+                let key_index = indices.keys().value(row);
+                let end = row
+                    + indices.keys().values()[row..end]
+                        .iter()
+                        .take_while(|&&index| index == key_index)
+                        .count();
+                let range = self.byte_range(row);
+                (
+                    values.values().slice_with_length(range.start, range.len()),
+                    end,
+                )
+            }
+            Self::Uniform(key) => (key.clone(), end),
+        }
+    }
+}
+
+enum SortSequence {
+    Array(UInt64Array),
+    Constant(SequenceNumber),
+}
+
+/// Columns used for merge ordering.
 struct SortColumns {
-    primary_key: PrimaryKeyArray,
-    primary_key_values: BinaryArray,
-    timestamp: Int64Array,
-    sequence: UInt64Array,
+    keys: SortKeys,
+    timestamp: SampleTimestamps,
+    sequence: SortSequence,
     #[cfg(test)]
     primary_key_lookups: Cell<usize>,
 }
@@ -639,10 +692,12 @@ impl SortColumns {
             .clone();
 
         Ok(Self {
-            primary_key,
-            primary_key_values,
-            timestamp,
-            sequence,
+            keys: SortKeys::Dictionary {
+                indices: primary_key,
+                values: primary_key_values,
+            },
+            timestamp: SampleTimestamps::Explicit(timestamp.values().clone()),
+            sequence: SortSequence::Array(sequence),
             #[cfg(test)]
             primary_key_lookups: Cell::new(0),
         })
@@ -650,16 +705,14 @@ impl SortColumns {
 
     fn primary_key_at(&self, index: usize) -> &[u8] {
         let range = self.primary_key_range_at(index);
-        &self.primary_key_values.value_data()[range]
+        &self.keys.data()[range]
     }
 
     fn primary_key_range_at(&self, index: usize) -> Range<usize> {
         #[cfg(test)]
         self.primary_key_lookups
             .set(self.primary_key_lookups.get() + 1);
-        let key = self.primary_key.keys().value(index) as usize;
-        let offsets = self.primary_key_values.value_offsets();
-        offsets[key].as_usize()..offsets[key + 1].as_usize()
+        self.keys.byte_range(index)
     }
 
     #[cfg(test)]
@@ -668,11 +721,14 @@ impl SortColumns {
     }
 
     fn timestamp_at(&self, index: usize) -> i64 {
-        self.timestamp.value(index)
+        self.timestamp.view().timestamp(index)
     }
 
     fn sequence_at(&self, index: usize) -> SequenceNumber {
-        self.sequence.value(index)
+        match &self.sequence {
+            SortSequence::Array(values) => values.value(index),
+            SortSequence::Constant(value) => *value,
+        }
     }
 
     fn num_rows(&self) -> usize {
@@ -687,6 +743,7 @@ impl SortColumns {
 struct RowCursor {
     /// Current row offset.
     offset: usize,
+    next_run_probe: usize,
     /// Byte range of the current primary key in the dictionary values.
     primary_key_range: Range<usize>,
     /// Keys of the batch.
@@ -700,6 +757,7 @@ impl RowCursor {
 
         Self {
             offset: 0,
+            next_run_probe: 0,
             primary_key_range,
             columns,
         }
@@ -722,7 +780,7 @@ impl RowCursor {
     }
 
     fn first_primary_key(&self) -> &[u8] {
-        &self.columns.primary_key_values.value_data()[self.primary_key_range.clone()]
+        &self.columns.keys.data()[self.primary_key_range.clone()]
     }
 
     fn first_timestamp(&self) -> i64 {

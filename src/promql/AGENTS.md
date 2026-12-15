@@ -21,8 +21,8 @@ functions, vector matching and extension operators. Statement planning lives in
 
 ## Native execution boundary
 
-Native PromQL is an experimental, standalone evaluation route alongside the
-existing DataFusion PromQL path. A region may supply multiple scan partitions.
+Native PromQL is an experimental evaluation route alongside the existing
+DataFusion PromQL path, in standalone and distributed deployments. A region may supply multiple scan partitions.
 Where a boundary must answer one logical series once, `SeriesRepartitionExec`
 merges that identity's fragments and recomputes a single close for it. A table
 partitioned on a non-tag column splits series across regions; the planner reads

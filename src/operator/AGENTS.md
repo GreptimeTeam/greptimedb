@@ -19,13 +19,22 @@ insert/delete routing.
 | Region requests | `src/operator/src/region_req_factory.rs` | Region-level DDL/DML request construction |
 | Procedures | `src/operator/src/procedure.rs` | Metasrv procedure administration |
 | Flow | `src/operator/src/flow.rs`, `src/operator/src/statement/ddl.rs` | Flow requests and internal mode selection |
+| Write queue foundation | `src/operator/src/write_queue.rs`, `src/operator/src/write_queue/` | Memory budget and charge guards, queue lifecycle, settlement evidence |
+
+## Write queue foundation
+
+`write_queue` is a foundation layer only. Record, completion and admission
+layers may depend on it, but it must not depend on those ownership layers.
+See `write_queue.rs` for the accounting and settlement contracts.
 
 ## Change coupling
 
 - New statement kinds usually touch parser/AST handling, frontend permission
   and interception, executor dispatch, and sqlness cases.
 - DDL task changes require matching `common-meta`, metasrv, recovery, and
-  compatibility updates.
+  compatibility updates. Distributed rolling upgrades proceed
+  `metasrv -> datanode -> frontend`, so new frontend/operator DDL and DML
+  requests may rely on `metasrv` and `datanode` upgrading first.
 - Insert/delete conversion changes must cover both request formats, partition
   routing, and schema-on-write behavior.
 - Flow creation changes must stay aligned with `src/flow/AGENTS.md` and

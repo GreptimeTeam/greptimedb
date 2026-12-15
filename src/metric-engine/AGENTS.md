@@ -48,6 +48,9 @@ data region.
 is rewritten to add a `__table_id == <logical_id>` filter and forwarded to the
 Mito2 data region. Queries against a physical region pass straight through.
 
+Sketch queries support physical regions only and forward through
+`utils::to_data_region_id`; logical-region sketch reads are unsupported.
+
 ## Public surface
 
 - Entry: `MetricEngine` in `src/metric-engine/src/engine.rs`, built via `try_new(mito, config)`.
@@ -61,12 +64,15 @@ Mito2 data region. Queries against a physical region pass straight through.
   `store-api`'s metric engine consts; keep them in sync with `engine.rs`.
 - **Metadata K-V encoding** (`metadata_region.rs`): changes the on-disk metadata layout.
 - **RegionId group mapping** (`utils.rs`): data vs metadata region derivation.
-- **Physical column rules** (`engine/alter/`): ordinary metric fields stay on
-  logical tables; shared physical field adds are only for the native histogram
-  Struct field.
-- **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names no source
-  and so takes no WAL tail, which is why `flush_region` (`engine/flush.rs`) flushes the metadata
-  region in full on a downgrade. Change the two together.
+- **Physical column rules** (`engine/create/`, `engine/alter/`): auto-created
+  physical tables start with both `greptime_value` and `greptime_native_histogram`;
+  logical `CREATE` may still add the native histogram `Struct` field to explicit
+  1-field physical tables, while logical `ALTER` only adds tag columns.
+- **Metadata region catchup** (`engine/catchup.rs`, `mito_catchup_requests`): it names the source;
+  where the manifest is published conditionally (object store WAL with write leases), a
+  metadata-path region replays the source's tail before it is writable (see mito2), and a source WAL
+  range that cannot be read blocks that catchup. `flush_region` (`engine/flush.rs`) flushes the
+  metadata region in full on a downgrade. Change the two together.
 
 ## Testing
 
@@ -83,7 +89,10 @@ cargo nextest run -p metric-engine
 - Physical vs logical region confusion: physical regions reject direct user
   writes; operate on logical region ids.
 - TSID must be stable for the same tag set — it is a hash over sorted tag names
-  + values and may be stored in `__tsid` or encoded into `__primary_key`.
+  + values and may be stored in `__tsid` or encoded into `__primary_key`. The hash
+  follows the data region's SST format: Narthex hashes with XXH3-128, every other
+  format keeps FxHash, and every write path selects it through
+  `mito_codec::tsid::TsidHash::from_sst_format`.
 - Metadata reads use an LRU cache. Metadata writes take the per-region cache
   write lock and invalidate the cache after the Mito2 write succeeds; preserve
   that ordering when adding a metadata mutation path.

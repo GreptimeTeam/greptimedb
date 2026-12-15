@@ -89,7 +89,28 @@ lazy_static! {
         &[LOGSTORE_LABEL, PARTITION_LABEL],
     )
     .unwrap();
+}
 
+/// Declares the object store WAL metrics together with
+/// `init_object_store_wal_metrics`, which registers every one of them.
+macro_rules! object_store_wal_metrics {
+    ($($(#[$attr:meta])* pub static ref $name:ident: $ty:ty = $init:expr;)*) => {
+        lazy_static! {
+            $($(#[$attr])* pub static ref $name: $ty = $init;)*
+        }
+
+        #[cfg(test)]
+        pub(crate) const OBJECT_STORE_WAL_METRIC_COUNT: usize = [$(stringify!($name)),*].len();
+
+        /// Registers the object store WAL metrics, so they are exported at 0
+        /// before their first change.
+        pub(crate) fn init_object_store_wal_metrics() {
+            $(lazy_static::initialize(&$name);)*
+        }
+    };
+}
+
+object_store_wal_metrics! {
     /// Counter of segments a read of the object store logstore skipped because
     /// they did not decode.
     pub static ref METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL: IntCounter = register_int_counter!(
@@ -142,6 +163,44 @@ lazy_static! {
         "greptime_logstore_object_store_wal_seal_to_durable_seconds",
         "object store logstore seconds from sealing a batch to the success of its conditional create, slot waits and retries included",
         exponential_buckets(0.001, 2.0, 14).unwrap(),
+    )
+    .unwrap();
+
+    /// How long one conditional create of the object store logstore takes at
+    /// the object store, from issuing it to its result, client retries and the
+    /// read that settles a refused create included, sampled for every create
+    /// of a WAL object that returns, so not for the capability probe of a new
+    /// store. Unlike the seal-to-durable time above, it leaves out the
+    /// wait for an upload slot and the delay before a repeated attempt.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATE_SECONDS: Histogram = register_histogram!(
+        "greptime_logstore_object_store_wal_create_seconds",
+        "object store logstore seconds of one conditional create at the object store, excluding upload slot waits and the delays before a repeated attempt",
+        exponential_buckets(0.001, 2.0, 14).unwrap(),
+    )
+    .unwrap();
+
+    /// Number of conditional creates of the object store logstore that hold
+    /// an upload slot, a create waiting to repeat a failed attempt included.
+    pub static ref METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_creates_in_flight",
+        "object store logstore conditional creates holding an upload slot",
+    )
+    .unwrap();
+
+    /// Number of sealed batches of the object store logstore not indexed yet.
+    /// Appends of a store stall when it nears its limit of sealed batches.
+    pub static ref METRIC_OBJECT_STORE_WAL_SEALED_BATCHES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_sealed_batches",
+        "object store logstore sealed batches not indexed yet",
+    )
+    .unwrap();
+
+    /// Bytes of the object store logstore in the `enqueued` mode that are not
+    /// durable and indexed yet, the open batch included. Appends of a store
+    /// stall once its backlog reaches `max_unpersisted_bytes`.
+    pub static ref METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_unpersisted_bytes",
+        "object store logstore bytes of the enqueued backlog not durable and indexed yet",
     )
     .unwrap();
 

@@ -13,27 +13,29 @@
 // limitations under the License.
 
 //! Answers aggregates of a scan from manifest and SST statistics instead of
-//! scanning SST rows. The preparation result, an exact answer or a split into
-//! exact and residual sources, does not depend on the aggregate; scalar COUNT
-//! is the only aggregate served so far.
+//! scanning SST rows.
 
 pub mod overlap;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use common_telemetry::debug;
+use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, Operator};
 use datatypes::data_type::DataType;
-use datatypes::value::Value;
+use datatypes::value::{Value, timestamp_to_scalar_value};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
-use store_api::storage::{ColumnId, ScanRequest};
+use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::region_engine::{ExactColumnStats, ExactValueStat, MetadataAggrStats};
+use store_api::storage::{ColumnId, ColumnStatFlags, MetadataAggrHint, ScanRequest};
 
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
@@ -43,32 +45,50 @@ use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
 
-/// What the manifest and SST statistics prove about the row count of a
-/// hinted scalar COUNT scan.
+/// Maximum SST footers missing from the decoded and compact memory caches
+/// that one metadata aggregation pass can fetch during planning.
+const MAX_COLD_FOOTER_READS: usize = 128;
+
+/// What the manifest and SST statistics prove about a hinted metadata
+/// aggregation scan.
 pub(crate) enum MetadataAggr {
-    /// The whole scan yields exactly this many rows.
-    Exact(usize),
+    /// The whole scan's statistics are proven without reading SST rows.
+    Exact(MetadataAggrStats),
     /// Some files are exact; the rest of the sources must still be scanned.
     Split(StatisticsSplitPlan),
 }
 
 /// Disjoint source sets for an exact part and a residual scan of one read view.
 pub(crate) struct StatisticsSplitPlan {
-    /// Sum of the manifest row counts of the files whose rows are all yielded
+    /// Proven metadata statistics of the files whose rows are all yielded
     /// exactly once, without other sources.
-    pub(crate) exact_rows: usize,
+    pub(crate) stats: MetadataAggrStats,
     /// Indexes into `ScanInput::files` of the other files intersecting the query
     /// time range. Memtable ranges always stay in the residual scan.
     pub(crate) remaining_file_indices: Vec<usize>,
 }
 
-/// Classifies sources once. Non-append candidates use cached Parquet footers
-/// to prove file-local uniqueness and the absence of deletes.
+/// Classifies sources once. Candidates whose footers are read verify physical
+/// row counts and bounds; non-append candidates also prove file-local
+/// uniqueness and the absence of deletes.
 pub(crate) async fn prepare(
     input: &ScanInput,
     request: &ScanRequest,
+    hint: &MetadataAggrHint,
     allow_partial: bool,
 ) -> Option<MetadataAggr> {
+    prepare_with_cold_footer_budget(input, request, hint, allow_partial, MAX_COLD_FOOTER_READS)
+        .await
+}
+
+async fn prepare_with_cold_footer_budget(
+    input: &ScanInput,
+    request: &ScanRequest,
+    hint: &MetadataAggrHint,
+    allow_partial: bool,
+    max_cold_footer_reads: usize,
+) -> Option<MetadataAggr> {
+    let time_flags = validate_hint(input.region_metadata(), hint)?;
     if !allow_partial && !input.memtables.is_empty() {
         return None;
     }
@@ -81,8 +101,8 @@ pub(crate) async fn prepare(
     {
         return None;
     }
-    if input.append_mode && request.filters.is_empty() {
-        return resolve(input, classification, allow_partial);
+    if input.append_mode && request.filters.is_empty() && time_flags.is_none() {
+        return resolve(input, classification, time_flags, allow_partial);
     }
     let mut classification = classification;
     let check_overlap =
@@ -91,33 +111,165 @@ pub(crate) async fn prepare(
         verify_residual_bounds(input, &classification.remaining).await?;
     }
     let check_keys = classification.key_filter || check_overlap;
-    let check_rows = !input.append_mode;
-    let proven: Vec<_> = futures::stream::iter(classification.exact.iter().copied())
-        .map(|index| file_evidence(input, input.files[index].clone(), check_keys, check_rows))
-        .buffered(input.max_concurrent_scan_files.max(1))
-        .try_collect()
-        .await
-        .ok()?;
+    let time_id = input.region_metadata().time_index_column().column_id;
+    let mut proven = vec![false; classification.exact.len()];
+    let mut cold_candidates = Vec::new();
+    for (pos, &index) in classification.exact.iter().enumerate() {
+        let file = &input.files[index];
+        if let Some(sst) = input
+            .cache_strategy
+            .load_sst_meta_from_memory(file.file_id(), PageIndexPolicy::Skip)
+            .await
+        {
+            proven[pos] =
+                verify_candidate_sst(file, &sst, time_id, check_keys, input.append_mode).ok()?;
+        } else if cold_candidates.len() < max_cold_footer_reads {
+            cold_candidates.push((pos, file.clone()));
+        } else if !allow_partial || (check_overlap && !input.can_manifest_prune_file(file)) {
+            // A non-append split requires verified bounds for every residual
+            // file that survives manifest pruning.
+            return None;
+        }
+    }
+    if !cold_candidates.is_empty() {
+        let fetched: Vec<(usize, bool)> = futures::stream::iter(cold_candidates)
+            .map(|(pos, file)| {
+                let future = file_evidence(input, file, check_keys);
+                async move { future.await.map(|ok| (pos, ok)) }
+            })
+            .buffered(input.max_concurrent_scan_files.max(1))
+            .try_collect()
+            .await
+            .ok()?;
+        for (pos, ok) in fetched {
+            proven[pos] = ok;
+        }
+    }
     classification.retain_exact(input, &proven);
-    resolve(input, classification, allow_partial)
+    resolve(input, classification, time_flags, allow_partial)
+}
+
+/// Validates that `hint` requests only statistics supported by this stage
+/// (row counts and/or time-index extrema).
+fn validate_hint(
+    metadata: &RegionMetadata,
+    hint: &MetadataAggrHint,
+) -> Option<Option<ColumnStatFlags>> {
+    if hint.is_empty() {
+        return None;
+    }
+    let time_id = metadata.time_index_column().column_id;
+    let mut time_flags = None;
+    for (&column_id, &flags) in &hint.required_columns {
+        if !flags.any() {
+            continue;
+        }
+        if column_id != time_id {
+            return None;
+        }
+        time_flags = Some(flags);
+    }
+    Some(time_flags)
 }
 
 /// Applies the footer evidence of the exact candidates.
 fn resolve(
     input: &ScanInput,
     classification: Classification,
+    time_flags: Option<ColumnStatFlags>,
     allow_partial: bool,
 ) -> Option<MetadataAggr> {
     if classification.remaining.is_empty() && input.memtables.is_empty() {
-        return Some(MetadataAggr::Exact(classification.exact_rows));
+        let stats = build_stats(
+            input,
+            &classification.exact,
+            classification.exact_rows,
+            time_flags,
+        )?;
+        return Some(MetadataAggr::Exact(stats));
     }
     if !allow_partial || classification.exact.is_empty() {
         return None;
     }
+    let stats = build_stats(
+        input,
+        &classification.exact,
+        classification.exact_rows,
+        time_flags,
+    )?;
     Some(MetadataAggr::Split(StatisticsSplitPlan {
-        exact_rows: classification.exact_rows,
+        stats,
         remaining_file_indices: classification.remaining,
     }))
+}
+
+/// Builds proven row-set and time-index statistics over `exact` files.
+fn build_stats(
+    input: &ScanInput,
+    exact: &[usize],
+    exact_rows: usize,
+    time_flags: Option<ColumnStatFlags>,
+) -> Option<MetadataAggrStats> {
+    let mut columns = HashMap::new();
+    if let Some(flags) = time_flags {
+        let time_col = input.region_metadata().time_index_column();
+        let unit = time_col.column_schema.data_type.as_timestamp()?.unit();
+        let expected_arrow_type = time_col.column_schema.data_type.as_arrow_type();
+        let col_stats = if exact.is_empty() {
+            debug_assert_eq!(exact_rows, 0);
+            ExactColumnStats {
+                null_count: flags.null_count.then_some(0),
+                min_value: if flags.min {
+                    ExactValueStat::AllNull
+                } else {
+                    ExactValueStat::Absent
+                },
+                max_value: if flags.max {
+                    ExactValueStat::AllNull
+                } else {
+                    ExactValueStat::Absent
+                },
+            }
+        } else {
+            let mut min_ts: Option<Timestamp> = None;
+            let mut max_ts: Option<Timestamp> = None;
+            for &index in exact {
+                let (start, end) = input.files[index].time_range();
+                let start = start.convert_to(unit)?;
+                let end = end.convert_to(unit)?;
+                if start > end {
+                    return None;
+                }
+                min_ts = Some(min_ts.map_or(start, |cur| cur.min(start)));
+                max_ts = Some(max_ts.map_or(end, |cur| cur.max(end)));
+            }
+            let min_scalar = timestamp_to_scalar_value(unit, Some(min_ts?.value()));
+            let max_scalar = timestamp_to_scalar_value(unit, Some(max_ts?.value()));
+            if min_scalar.data_type() != expected_arrow_type
+                || max_scalar.data_type() != expected_arrow_type
+            {
+                return None;
+            }
+            ExactColumnStats {
+                null_count: flags.null_count.then_some(0),
+                min_value: if flags.min {
+                    ExactValueStat::Value(min_scalar)
+                } else {
+                    ExactValueStat::Absent
+                },
+                max_value: if flags.max {
+                    ExactValueStat::Value(max_scalar)
+                } else {
+                    ExactValueStat::Absent
+                },
+            }
+        };
+        columns.insert(time_col.column_id, col_stats);
+    }
+    Some(MetadataAggrStats {
+        exact_rows: Some(exact_rows),
+        columns,
+    })
 }
 
 /// Reuses ordinary scan pruning for files the residual cannot read. For files
@@ -133,7 +285,7 @@ async fn verify_residual_bounds(input: &ScanInput, remaining: &[usize]) -> Optio
         }
         let sst = input
             .cache_strategy
-            .get_sst_meta_data_from_mem_cache(file.file_id(), PageIndexPolicy::Skip)
+            .load_sst_meta_from_memory(file.file_id(), PageIndexPolicy::Skip)
             .await?;
         if !bounds_match(file, &sst, time_id, true) {
             return None;
@@ -164,13 +316,30 @@ fn bounds_match(
 
 /// A bounds mismatch invalidates the classification. An unproven row count
 /// can still be left to the residual scan when partial counts are supported.
+fn verify_candidate_sst(
+    file: &FileHandle,
+    sst: &CachedSstMeta,
+    time_id: ColumnId,
+    check_keys: bool,
+    append_mode: bool,
+) -> Result<bool, ()> {
+    if !bounds_match(file, sst, time_id, check_keys) {
+        return Err(());
+    }
+    Ok(footer_proves_visible_rows(
+        &sst.parquet_metadata(),
+        file.num_rows(),
+        append_mode,
+    ))
+}
+
 fn file_evidence(
     input: &ScanInput,
     file: FileHandle,
     check_keys: bool,
-    check_rows: bool,
 ) -> BoxFuture<'static, Result<bool, ()>> {
     let time_id = input.region_metadata().time_index_column().column_id;
+    let append_mode = input.append_mode;
     let reader = input
         .access_layer
         .read_sst(file.clone())
@@ -178,25 +347,24 @@ fn file_evidence(
     async move {
         let sst = reader.read_statistics().await.map_err(|e| {
             debug!(
-                "Metadata count could not read footer of {}: {e:?}",
+                "Metadata aggr could not read footer of {}: {e:?}",
                 file.file_id()
             );
         })?;
-        if !bounds_match(&file, &sst, time_id, check_keys) {
-            return Err(());
-        }
-        Ok(!check_rows || footer_proves_visible_rows(&sst.parquet_metadata(), file.num_rows()))
+        verify_candidate_sst(&file, &sst, time_id, check_keys, append_mode)
     }
     .boxed()
 }
 
-/// The footer and manifest must agree. Without the writer's uniqueness claim,
-/// only a single physical row is independently known to be unique.
-fn footer_proves_visible_rows(metadata: &ParquetMetaData, manifest_rows: usize) -> bool {
-    let footer = metadata.file_metadata();
-    let unique = manifest_rows == 1 || has_deduped_sst_marker(metadata);
-    unique
-        && usize::try_from(footer.num_rows()) == Ok(manifest_rows)
+/// Checks the physical row count for every candidate whose footer was read.
+/// Non-append files also need evidence of uniqueness and the absence of deletes.
+fn footer_proves_visible_rows(
+    metadata: &ParquetMetaData,
+    manifest_rows: usize,
+    append_mode: bool,
+) -> bool {
+    (append_mode || manifest_rows == 1 || has_deduped_sst_marker(metadata))
+        && usize::try_from(metadata.file_metadata().num_rows()) == Ok(manifest_rows)
         && metadata
             .row_groups()
             .iter()
@@ -204,7 +372,7 @@ fn footer_proves_visible_rows(metadata: &ParquetMetaData, manifest_rows: usize) 
                 total.checked_add(usize::try_from(group.num_rows()).ok()?)
             })
             == Some(manifest_rows)
-        && has_only_puts(metadata.row_groups())
+        && (append_mode || has_only_puts(metadata.row_groups()))
 }
 
 /// Files of one scan classified against its pinned read view.
@@ -396,10 +564,12 @@ impl AggrFilters {
     }
 }
 
-/// The leftmost primary key column. Sparse keys are not supported yet.
+/// The column `PrimaryKeyCodec::decode_leftmost` decodes.
 fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
     match metadata.primary_key_encoding {
-        PrimaryKeyEncoding::Sparse => None,
+        // Sparse keys always start with the metric engine table id, so the
+        // table-id filter of a logical region scan can be absorbed.
+        PrimaryKeyEncoding::Sparse => metadata.column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
         PrimaryKeyEncoding::Dense => metadata.primary_key_columns().next(),
     }
 }
@@ -414,22 +584,70 @@ fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-/// Returns the literal of a non-null, same-type `column = literal` equality.
+fn matching_column<'a>(
+    expr: &'a Expr,
+    name: &str,
+    data_type: &datatypes::arrow::datatypes::DataType,
+) -> Option<&'a datafusion_common::Column> {
+    use datatypes::arrow::datatypes::DataType as ArrowDataType;
+
+    let column = match expr {
+        Expr::Column(column) => column,
+        Expr::Cast(cast)
+            if data_type == &ArrowDataType::Utf8
+                && cast.field.data_type() == &ArrowDataType::Utf8 =>
+        {
+            match cast.expr.as_ref() {
+                Expr::Column(column) => column,
+                _ => return None,
+            }
+        }
+        Expr::TryCast(cast)
+            if data_type == &ArrowDataType::Utf8
+                && cast.field.data_type() == &ArrowDataType::Utf8 =>
+        {
+            match cast.expr.as_ref() {
+                Expr::Column(column) => column,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    (column.name == name).then_some(column)
+}
+
+/// Returns the literal of a non-null, same-type `column = literal` equality,
+/// normalizing dictionary string literals and lossless `Utf8` column casts when
+/// the target column's logical type is `Utf8`.
 fn eq_literal<'a>(
     expr: &'a Expr,
     name: &str,
     data_type: &datatypes::arrow::datatypes::DataType,
 ) -> Option<&'a ScalarValue> {
+    use datatypes::arrow::datatypes::DataType as ArrowDataType;
+
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };
     if binary.op != Operator::Eq {
         return None;
     }
-    let (column, value) = match (binary.left.as_ref(), binary.right.as_ref()) {
-        (Expr::Column(column), Expr::Literal(value, _))
-        | (Expr::Literal(value, _), Expr::Column(column)) => (column, value),
+    let value = match (binary.left.as_ref(), binary.right.as_ref()) {
+        (left, Expr::Literal(value, _)) if matching_column(left, name, data_type).is_some() => {
+            value
+        }
+        (Expr::Literal(value, _), right) if matching_column(right, name, data_type).is_some() => {
+            value
+        }
         _ => return None,
+    };
+    let value = match value {
+        ScalarValue::Dictionary(key_type, inner)
+            if data_type == &ArrowDataType::Utf8 && key_type.as_ref() == &ArrowDataType::UInt32 =>
+        {
+            inner.as_ref()
+        }
+        other => other,
     };
     // Arrow uses total ordering for floats. Decoded Values equate NaNs and
     // both signs of zero, so those equalities cannot prove Arrow coverage.
@@ -440,7 +658,7 @@ fn eq_literal<'a>(
     } {
         return None;
     }
-    (column.name == name && !value.is_null() && &value.data_type() == data_type).then_some(value)
+    (!value.is_null() && &value.data_type() == data_type).then_some(value)
 }
 
 fn time_filter(expr: &Expr, name: &str, data_type: &datatypes::arrow::datatypes::DataType) -> bool {
@@ -564,15 +782,20 @@ mod tests {
 
     /// [`prepare`] with the test's footer evidence.
     fn counted(input: &ScanInput, request: &ScanRequest) -> Option<MetadataAggr> {
+        let hint = request
+            .metadata_aggr_hint
+            .clone()
+            .unwrap_or_else(MetadataAggrHint::row_count);
+        let time_flags = validate_hint(input.region_metadata(), &hint)?;
         let mut classification = classify(input, request, true)?;
         let no_deletes = evidence(input, &classification);
         classification.retain_exact(input, &no_deletes);
-        resolve(input, classification, true)
+        resolve(input, classification, time_flags, true)
     }
 
     fn exact_count(input: &ScanInput, request: &ScanRequest) -> Option<usize> {
         match counted(input, request)? {
-            MetadataAggr::Exact(rows) => Some(rows),
+            MetadataAggr::Exact(stats) => stats.exact_rows,
             MetadataAggr::Split(_) => None,
         }
     }
@@ -689,7 +912,7 @@ mod tests {
             let input = input(vec![file(0, 10, 3, true), file(20, 30, 2, true)], &filters).await;
             let request = ScanRequest {
                 filters,
-                metadata_aggr_hint: true,
+                metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
                 ..Default::default()
             };
             // Deletion evidence comes from the test, see `WITH_DELETES`.
@@ -739,7 +962,7 @@ mod tests {
             let input = input(files, &filters).await;
             let request = ScanRequest {
                 filters,
-                metadata_aggr_hint: true,
+                metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
                 ..Default::default()
             };
             assert_eq!(exact_count(&input, &request), expected, "{request:?}");
@@ -927,12 +1150,23 @@ mod tests {
         ] {
             let rows = ops.len();
             let footer = metadata(name, ops, statistics, certified);
-            assert_eq!(
-                footer_proves_visible_rows(&footer, rows),
-                expected,
-                "{footer:?}"
-            );
-            assert!(!footer_proves_visible_rows(&footer, rows + 1));
+            for (append_mode, visible) in [(false, expected), (true, true)] {
+                assert_eq!(
+                    footer_proves_visible_rows(&footer, rows, append_mode),
+                    visible,
+                    "append_mode={append_mode}, {footer:?}"
+                );
+                assert!(!footer_proves_visible_rows(&footer, rows + 1, append_mode));
+            }
+        }
+
+        let footer = metadata(OP_TYPE_COLUMN_NAME, vec![Some(put); 4], stats, true);
+        let missing_group = ParquetMetaData::new(
+            footer.file_metadata().clone(),
+            vec![footer.row_group(0).clone()],
+        );
+        for append_mode in [false, true] {
+            assert!(!footer_proves_visible_rows(&missing_group, 4, append_mode));
         }
     }
 
@@ -1121,19 +1355,20 @@ mod tests {
             let Some(MetadataAggr::Split(plan)) = result else {
                 panic!("expected metadata and residual sources");
             };
-            assert_eq!(plan.exact_rows, 3);
+            assert_eq!(plan.stats.exact_rows, Some(3));
             let [index] = plan.remaining_file_indices.as_slice() else {
                 panic!("expected one residual file");
             };
             assert_eq!(files[*index].file_id(), residual.file_id());
         };
+        let hint = MetadataAggrHint::row_count();
         let request = ScanRequest {
-            metadata_aggr_hint: true,
+            metadata_aggr_hint: Some(hint.clone()),
             ..Default::default()
         };
         let input = build_input(&request);
         assert_eq!(classify(&input, &request, true).unwrap().exact.len(), 2);
-        assert_split(prepare(&input, &request, true).await);
+        assert_split(prepare(&input, &request, &hint, true).await);
 
         let request = ScanRequest {
             filters: vec![
@@ -1163,7 +1398,7 @@ mod tests {
                 .await
                 .is_some()
         );
-        assert_split(prepare(&input, &request, true).await);
+        assert_split(prepare(&input, &request, &hint, true).await);
 
         cache.remove_parquet_meta_data(residual.file_id()).await;
         assert!(
@@ -1172,7 +1407,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(prepare(&input, &request, true).await.is_none());
+        assert!(prepare(&input, &request, &hint, true).await.is_none());
     }
 
     #[tokio::test]
@@ -1180,7 +1415,7 @@ mod tests {
         let split = |files| async move {
             match counted(&input(files, &[]).await, &ScanRequest::default()) {
                 Some(MetadataAggr::Split(plan)) => {
-                    Some((plan.exact_rows, plan.remaining_file_indices.len()))
+                    Some((plan.stats.exact_rows?, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("unexpected exact count"),
                 None => None,
@@ -1207,7 +1442,7 @@ mod tests {
             let input = input_with_memtables(files, &[], memtables).await;
             match counted(&input, &ScanRequest::default()) {
                 Some(MetadataAggr::Split(plan)) => {
-                    Some((plan.exact_rows, plan.remaining_file_indices.len()))
+                    Some((plan.stats.exact_rows?, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("memtables must stay residual"),
                 None => None,
@@ -1238,6 +1473,371 @@ mod tests {
             ])
             .await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metadata_aggr_time_extrema_and_empty_stats() {
+        let empty = input(vec![], &[]).await;
+        let ts_id = empty.region_metadata().time_index_column().column_id;
+        let min_only = MetadataAggrHint::default().with_column(ts_id, ColumnStatFlags::min());
+        let both = MetadataAggrHint::row_count()
+            .with_column(ts_id, ColumnStatFlags::min().union(ColumnStatFlags::max()));
+
+        // Empty scan yields exact 0 rows and AllNull extrema for requested sides.
+        let Some(MetadataAggr::Exact(stats)) = counted(
+            &empty,
+            &ScanRequest {
+                metadata_aggr_hint: Some(min_only.clone()),
+                ..Default::default()
+            },
+        ) else {
+            panic!("expected empty exact stats");
+        };
+        assert_eq!(stats.exact_rows, Some(0));
+        assert_eq!(
+            stats.columns[&ts_id],
+            ExactColumnStats {
+                null_count: None,
+                min_value: ExactValueStat::AllNull,
+                max_value: ExactValueStat::Absent,
+            }
+        );
+
+        // Multi-file scan aggregates converted timestamp bounds and preserves Absent on unrequested max.
+        let populated = input(vec![file(100, 350, 3, true), file(500, 900, 2, true)], &[]).await;
+        let Some(MetadataAggr::Exact(stats)) = counted(
+            &populated,
+            &ScanRequest {
+                metadata_aggr_hint: Some(both),
+                ..Default::default()
+            },
+        ) else {
+            panic!("expected exact stats");
+        };
+        assert_eq!(stats.exact_rows, Some(5));
+        assert_eq!(
+            stats.columns[&ts_id],
+            ExactColumnStats {
+                null_count: None,
+                min_value: ExactValueStat::Value(ScalarValue::TimestampMillisecond(
+                    Some(100),
+                    None
+                )),
+                max_value: ExactValueStat::Value(ScalarValue::TimestampMillisecond(
+                    Some(900),
+                    None
+                )),
+            }
+        );
+
+        // Unsupported non-time column requests fail closed.
+        let non_time = MetadataAggrHint::default().with_column(0, ColumnStatFlags::min());
+        assert!(
+            counted(
+                &populated,
+                &ScanRequest {
+                    metadata_aggr_hint: Some(non_time),
+                    ..Default::default()
+                },
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_aggr_filters_utf8_dictionary_and_cast_normalization() {
+        use api::v1::SemanticType;
+        use datafusion_expr::expr::{Cast, TryCast};
+        use datatypes::arrow::datatypes::DataType as ArrowDataType;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let x = |start, end, rows| keyed_file(start, end, rows, ("x", 1), ("x", 9));
+        let dict_lit = |key_type: ArrowDataType, val: Option<&str>| {
+            lit(ScalarValue::Dictionary(
+                Box::new(key_type),
+                Box::new(ScalarValue::Utf8(val.map(str::to_string))),
+            ))
+        };
+        let utf8_cast = |inner: Expr| Expr::Cast(Cast::new(Box::new(inner), ArrowDataType::Utf8));
+        let utf8_try_cast =
+            |inner: Expr| Expr::TryCast(TryCast::new(Box::new(inner), ArrowDataType::Utf8));
+
+        for (filters, expected) in [
+            // Dictionary(UInt32, Utf8) literal in both operand positions.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::UInt32, Some("x")))],
+                Some(5),
+            ),
+            (
+                vec![dict_lit(ArrowDataType::UInt32, Some("x")).eq(col("k0"))],
+                Some(5),
+            ),
+            // Single-layer lossless Cast / TryCast to Utf8 in both operand positions.
+            (vec![utf8_cast(col("k0")).eq(lit("x"))], Some(5)),
+            (vec![lit("x").eq(utf8_cast(col("k0")))], Some(5)),
+            (vec![utf8_try_cast(col("k0")).eq(lit("x"))], Some(5)),
+            (
+                vec![utf8_cast(col("k0")).eq(dict_lit(ArrowDataType::UInt32, Some("x")))],
+                Some(5),
+            ),
+            // Dictionary-wrapped NULL must be rejected.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::UInt32, None))],
+                None,
+            ),
+            // Non-UInt32 dictionary key type must be rejected.
+            (
+                vec![col("k0").eq(dict_lit(ArrowDataType::Int32, Some("x")))],
+                None,
+            ),
+            // Nested Cast and non-Utf8 target Cast must be rejected.
+            (vec![utf8_cast(utf8_cast(col("k0"))).eq(lit("x"))], None),
+            (
+                vec![
+                    Expr::Cast(Cast::new(Box::new(col("k0")), ArrowDataType::Int64)).eq(lit(1i64)),
+                ],
+                None,
+            ),
+        ] {
+            let files = vec![x(0, 10, 3), x(20, 30, 2)];
+            let input = input(files, &filters).await;
+            let request = ScanRequest {
+                filters,
+                metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+                ..Default::default()
+            };
+            assert_eq!(exact_count(&input, &request), expected, "{request:?}");
+        }
+
+        // Non-Utf8 dense primary key columns must reject Utf8 casts and dictionary literals.
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 789));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("i0", ConcreteDataType::int64_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let int_metadata = builder.build().unwrap();
+        assert!(AggrFilters::new(&int_metadata, &[col("i0").eq(lit(42i64))]).is_some());
+        assert!(AggrFilters::new(&int_metadata, &[utf8_cast(col("i0")).eq(lit("42"))]).is_none());
+        assert!(
+            AggrFilters::new(
+                &int_metadata,
+                &[col("i0").eq(dict_lit(ArrowDataType::UInt32, Some("42")))]
+            )
+            .is_none()
+        );
+    }
+    #[rstest::rstest]
+    #[case::cold(false)]
+    #[case::compact_only(true)]
+    #[tokio::test]
+    async fn test_metadata_aggr_cold_footer_budget(#[case] compact_only: bool) {
+        use api::v1::OpType;
+        use datatypes::arrow::array::{TimestampMillisecondArray, UInt8Array};
+        use datatypes::arrow::record_batch::RecordBatch;
+        use store_api::storage::consts::OP_TYPE_COLUMN_NAME;
+
+        use crate::access_layer::{Metrics, OperationType, SstWriteRequest, WriteType};
+        use crate::cache::{
+            CacheManager, CacheStrategy, SstMetaPreparation, prepare_sst_meta_sync,
+        };
+        use crate::region::options::MergeMode;
+        use crate::sst::FormatType;
+        use crate::sst::parquet::WriteOptions;
+        use crate::test_util::sst_util::{
+            new_flat_source_from_record_batches, new_record_batch_by_range, sst_region_metadata,
+        };
+
+        let env = SchedulerEnv::new().await;
+        let metadata = Arc::new(sst_region_metadata());
+        let ts_id = metadata.time_index_column().column_id;
+        let cache = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .disable_sst_meta_cache_on_write()
+                .build(),
+        );
+        let cache_strategy = CacheStrategy::EnableAll(cache.clone());
+        let put = OpType::Put as u8;
+        let mut files = Vec::new();
+        for (tags, start_ts, end_ts) in [
+            (["a", "b"], 1_000, 2_000),
+            (["c", "d"], 10_000, 11_000),
+            (["a", "b"], 1_000, 2_000),
+        ] {
+            let batch = new_record_batch_by_range(&tags, 0, 2);
+            let schema = batch.schema();
+            let mut columns = batch.columns().to_vec();
+            columns[schema.index_of("ts").unwrap()] =
+                Arc::new(TimestampMillisecondArray::from(vec![start_ts, end_ts]));
+            columns[schema.index_of(OP_TYPE_COLUMN_NAME).unwrap()] =
+                Arc::new(UInt8Array::from(vec![put; 2]));
+            let batch = RecordBatch::try_new(schema, columns).unwrap();
+            let source = new_flat_source_from_record_batches(vec![batch])
+                .with_dedup_mode(Some(MergeMode::LastRow));
+            let output = env
+                .access_layer
+                .write_sst(
+                    SstWriteRequest {
+                        index_build_inputs: None,
+                        op_type: OperationType::Flush,
+                        metadata: metadata.clone(),
+                        source,
+                        cache_manager: cache.clone(),
+                        max_sequence: None,
+                        sst_write_format: FormatType::Flat,
+                        preserve_row_sequence: false,
+                        index_options: Default::default(),
+                        index_config: Default::default(),
+                        inverted_index_config: Default::default(),
+                        fulltext_index_config: Default::default(),
+                        bloom_filter_index_config: Default::default(),
+                    },
+                    &WriteOptions::default(),
+                    &mut Metrics::new(WriteType::Flush),
+                )
+                .await
+                .unwrap();
+            let info = &output[0];
+            let footer = info.file_metadata.as_ref().unwrap();
+            let (min, max) = extract_primary_key_range(footer, &metadata).unwrap();
+            let file = FileHandle::new(
+                FileMeta {
+                    region_id: metadata.region_id,
+                    file_id: info.file_id,
+                    file_size: info.file_size,
+                    time_range: info.time_range,
+                    num_rows: info.num_rows as u64,
+                    num_row_groups: info.num_row_groups,
+                    primary_key_min: Some(min),
+                    primary_key_max: Some(max),
+                    dedup_marker_trusted: true,
+                    format: info.format.clone(),
+                    ..Default::default()
+                },
+                new_noop_file_purger(),
+            );
+            if compact_only {
+                let SstMetaPreparation::Prepared(prepared) = prepare_sst_meta_sync(
+                    "test.parquet",
+                    Arc::unwrap_or_clone(footer.clone()),
+                    Some(metadata.clone()),
+                    PageIndexPolicy::Skip,
+                )
+                .unwrap() else {
+                    panic!("expected a compact footer");
+                };
+                cache.put_compact_sst_meta(file.file_id(), prepared.compact);
+            }
+            files.push(file);
+        }
+        let hint = MetadataAggrHint::row_count()
+            .with_column(ts_id, ColumnStatFlags::min().union(ColumnStatFlags::max()));
+        let request = ScanRequest {
+            metadata_aggr_hint: Some(hint.clone()),
+            ..Default::default()
+        };
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 1, 2, 3]).unwrap();
+        let mut input = ScanInput::builder(env.access_layer.clone(), mapper)
+            .with_files(files.clone())
+            .with_cache(cache_strategy)
+            .with_predicate(PredicateGroup::new(&metadata, &[]).unwrap())
+            .with_time_range(Some(TimestampRange::min_to_max()))
+            .build();
+        input.append_mode = true;
+
+        if compact_only {
+            for file in &files {
+                assert!(
+                    cache
+                        .get_parquet_meta_data_from_mem_cache(file.file_id())
+                        .await
+                        .is_none()
+                );
+            }
+            let Some(MetadataAggr::Exact(stats)) =
+                prepare_with_cold_footer_budget(&input, &request, &hint, false, 1).await
+            else {
+                panic!("compact footers should fit within the cold read budget");
+            };
+            assert_eq!(stats.exact_rows, Some(6));
+            return;
+        }
+
+        // With `allow_partial = false` and budget = 1 over 3 cold files, abort
+        // without issuing wasted cold footer fetches.
+        assert!(
+            prepare_with_cold_footer_budget(&input, &request, &hint, false, 1)
+                .await
+                .is_none()
+        );
+        for file in &files {
+            assert!(
+                cache
+                    .get_parquet_meta_data_from_mem_cache(file.file_id())
+                    .await
+                    .is_none()
+            );
+        }
+
+        // Simulate an older offline replacement with stale key bounds. The third
+        // file appears disjoint in the manifest but duplicates the first file's
+        // rows. With a budget of one its footer is left unread.
+        input.append_mode = false;
+        input.files[2] = FileHandle::new(
+            FileMeta {
+                primary_key_min: files[1].meta_ref().primary_key_min.clone(),
+                primary_key_max: files[1].meta_ref().primary_key_max.clone(),
+                ..files[2].meta_ref().clone()
+            },
+            new_noop_file_purger(),
+        );
+        let classification = classify(&input, &request, true).unwrap();
+        assert_eq!(classification.exact, vec![0, 1, 2]);
+        assert!(classification.remaining.is_empty());
+        assert!(
+            prepare_with_cold_footer_budget(&input, &request, &hint, true, 1)
+                .await
+                .is_none(),
+            "an unread residual footer could hide an overlap with counted rows"
+        );
+        input.files[2] = files[2].clone();
+        input.append_mode = true;
+
+        // With `allow_partial = true` and budget = 1, only the first cold file
+        // is fetched into cache; the remaining two cold files stay residual.
+        let Some(MetadataAggr::Split(split)) =
+            prepare_with_cold_footer_budget(&input, &request, &hint, true, 1).await
+        else {
+            panic!("expected partial split within cold budget");
+        };
+        assert_eq!(split.stats.exact_rows, Some(2));
+        assert_eq!(split.remaining_file_indices, vec![1, 2]);
+        assert!(
+            cache
+                .get_parquet_meta_data_from_mem_cache(files[0].file_id())
+                .await
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_parquet_meta_data_from_mem_cache(files[1].file_id())
+                .await
+                .is_none()
         );
     }
 }

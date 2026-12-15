@@ -1183,6 +1183,7 @@ impl PostgresServerHandlerInner {
                     with_metric_engine: self.otlp_with_metric_engine,
                     // Set by the frontend from its config.
                     resource_info: false,
+                    store_exemplars: false,
                     metric_type: MetricType::Init,
                     metric_translation_strategy: translation_strategy,
                 }));
@@ -1318,10 +1319,11 @@ impl PostgresServerHandlerInner {
         // Same context extensions the HTTP endpoint stamps (physical
         // table, semantic identity); the channel stays this
         // connection's postgres channel.
-        // Capture pipeline presence BEFORE the options are moved: the
-        // v2 core rejects pipelines combined with exemplars, exactly
-        // like the HTTP route, so the same payload+options cannot be
-        // silently ingested without the pipeline over COPY.
+        // Capture pipeline presence BEFORE the options are moved: when
+        // `prom_store.store_exemplars` is enabled, the v2 core rejects
+        // pipelines combined with retained exemplars, exactly like the
+        // HTTP route, so the same payload+options cannot be silently
+        // ingested without the pipeline over COPY.
         let has_pipeline = options.pipeline_name.is_some();
         let mut ctx = (*query_ctx).clone();
         stamp_remote_write_extensions(&mut ctx, options.physical_table.as_deref(), version_str);

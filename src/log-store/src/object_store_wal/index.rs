@@ -87,14 +87,8 @@ pub(crate) fn select_chain(headers: &BTreeMap<u64, &Header>) -> Vec<u64> {
     candidates.sort_unstable_by_key(|(object_seq, header)| Reverse((header.epoch, **object_seq)));
     candidates
         .into_iter()
-        .find_map(|(object_seq, _)| chain_ending_at(headers, *object_seq))
+        .find_map(|(object_seq, header)| chain_from(headers, *object_seq, header.reclaim_boundary))
         .unwrap_or_default()
-}
-
-/// Returns, in sequence order, the chain that ends at `tip` if `tip` is
-/// complete, see [`select_chain`].
-pub(crate) fn chain_ending_at(headers: &BTreeMap<u64, &Header>, tip: u64) -> Option<Vec<u64>> {
-    chain_from(headers, tip, headers.get(&tip)?.reclaim_boundary)
 }
 
 /// Walks predecessors down to the inclusive lower object boundary.
