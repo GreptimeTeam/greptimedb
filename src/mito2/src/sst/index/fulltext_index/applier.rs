@@ -158,12 +158,6 @@ struct PatternProbes {
 }
 
 impl PatternProbes {
-    fn new<'a>(requests: impl IntoIterator<Item = &'a FulltextRequest>) -> Self {
-        let mut probes = Self::default();
-        probes.insert_requests(requests);
-        probes
-    }
-
     fn insert_requests<'a>(
         &mut self,
         requests: impl IntoIterator<Item = &'a FulltextRequest>,
@@ -286,6 +280,7 @@ pub type FulltextIndexApplierRef = Arc<FulltextIndexApplier>;
 
 impl FulltextIndexApplier {
     /// Creates a new `FulltextIndexApplier`.
+    #[cfg(test)]
     pub fn new(
         table_dir: String,
         path_type: PathType,
@@ -294,7 +289,8 @@ impl FulltextIndexApplier {
         puffin_manager_factory: PuffinManagerFactory,
         metadata: &RegionMetadata,
     ) -> Self {
-        let probes = PatternProbes::new(requests.values());
+        let mut probes = PatternProbes::default();
+        probes.insert_requests(requests.values());
         Self::new_with_probes(
             table_dir,
             path_type,
@@ -1761,7 +1757,9 @@ mod tests {
 
     /// Returns the predicates for `request` under `config`.
     fn predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
-        FulltextIndexApplier::request_to_predicates(request, config, &PatternProbes::new([request]))
+        let mut probes = PatternProbes::default();
+        probes.insert_requests([request]);
+        FulltextIndexApplier::request_to_predicates(request, config, &probes)
     }
 
     /// Returns the probe lists of the predicates for `request`, sorted.
@@ -2083,7 +2081,8 @@ mod tests {
         };
 
         // One map stands for the applier of a scan, so both calls stand for two files.
-        let probes = PatternProbes::new([&request]);
+        let mut probes = PatternProbes::default();
+        probes.insert_requests([&request]);
         let first = predicate_lists_with(&request, &test_config(false), &probes);
         let second = predicate_lists_with(&request, &test_config(false), &probes);
         assert_eq!(first, second);
@@ -2107,7 +2106,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        let probes = PatternProbes::new([&request]);
+        let mut probes = PatternProbes::default();
+        probes.insert_requests([&request]);
         let sensitive = predicate_lists_with(&request, &test_config(true), &probes);
         let insensitive = predicate_lists_with(&request, &test_config(false), &probes);
         assert_eq!(
