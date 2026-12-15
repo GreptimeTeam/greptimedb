@@ -298,7 +298,6 @@ impl StatementExecutor {
         })
         .await;
         let (jobs, output_files, pack_finish) = if let Some(packed) = packed {
-            let mut packed = packed.lock().await;
             let result =
                 async {
                     let jobs = jobs?;

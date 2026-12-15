@@ -363,7 +363,7 @@ async fn packed_destination_reuses_backend_with_local_access_disabled() {
     .unwrap();
     assert_eq!(summary.rows, 1);
     assert_eq!(summary.files, 3);
-    packed.lock().await.finish(&token).await.unwrap();
+    packed.finish(&token).await.unwrap();
     let index: PackIndex =
         serde_json::from_slice(&store.read(PACK_INDEX_FILE).await.unwrap().to_bytes()).unwrap();
     index
@@ -700,12 +700,7 @@ async fn supported_metric_types_parquet_roundtrip() {
                 .unwrap();
                 assert_eq!(summary.rows, 2);
                 let batches = if let Some(writer) = writer {
-                    writer
-                        .lock()
-                        .await
-                        .finish(&CancellationToken::new())
-                        .await
-                        .unwrap();
+                    writer.finish(&CancellationToken::new()).await.unwrap();
                     let index: PackIndex = serde_json::from_slice(
                         &store.read(PACK_INDEX_FILE).await.unwrap().to_bytes(),
                     )
@@ -912,7 +907,7 @@ async fn cancellation_drains_storage_and_preserves_committed_files() {
             Err(error::Error::LogicalTableExportCancelled { .. })
         ));
         if let Some(packed) = &packed {
-            packed.lock().await.abort().await.unwrap();
+            packed.abort().await.unwrap();
             assert!(!store.exists("pack-000000.bin").await.unwrap());
             assert!(!store.exists("pack-index.json").await.unwrap());
         }

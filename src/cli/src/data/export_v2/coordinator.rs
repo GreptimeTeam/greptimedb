@@ -984,7 +984,6 @@ mod tests {
                 &crate::data::progress::NoopProgress,
                 &mut stats,
                 |_, _| async {
-                    let mut packed = packed.lock().await;
                     let result = packed.finish(&token).await;
                     if result.is_err() {
                         packed.abort().await.unwrap();
