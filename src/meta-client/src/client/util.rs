@@ -14,9 +14,19 @@
 
 use api::v1::meta::heartbeat_request::NodeWorkloads;
 use api::v1::meta::{ErrorCode, ResponseHeader};
+use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
 use common_meta::cluster::{NodeInfo, NodeStatus};
 use common_time::util::SystemTimer;
 use tonic::{Code, Status};
+
+// A deadline can warrant refreshing the leader without implying a bad connection.
+// Application errors like StorageUnavailable also map to gRPC Unavailable.
+pub(crate) fn is_connection_failure(status: &Status) -> bool {
+    status.code() == Code::Unavailable
+        && !status
+            .metadata()
+            .contains_key(GREPTIME_DB_HEADER_ERROR_CODE)
+}
 
 pub(crate) fn is_unreachable(status: &Status) -> bool {
     status.code() == Code::Unavailable || status.code() == Code::DeadlineExceeded
