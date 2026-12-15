@@ -24,6 +24,7 @@ use common_datasource::object_store::{
 };
 use common_telemetry::{debug, error, info, tracing, warn};
 use futures::future::try_join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::Entry;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
@@ -31,6 +32,7 @@ use table::TableRef;
 use table::requests::{CopyDatabaseRequest, CopyDirection, CopyTableRequest};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::error;
 use crate::statement::StatementExecutor;
@@ -98,12 +100,10 @@ impl StatementExecutor {
         .context(error::BuildBackendSnafu)?;
 
         let mut tasks = Vec::with_capacity(num_tables);
-        let semaphore = Arc::new(Semaphore::new(parallelism));
         let started = Instant::now();
 
         for (i, (table, output)) in tables.into_iter().zip(outputs).enumerate() {
             let table_name = table.table_info().name.clone();
-            let semaphore_moved = semaphore.clone();
             let table_file = output.location;
             let table_no = i + 1;
             let moved_ctx = ctx.clone();
@@ -123,20 +123,28 @@ impl StatementExecutor {
             };
 
             tasks.push(async move {
-                let _permit = semaphore_moved.acquire().await.unwrap();
-                info!(
-                    "Copy table({}/{}): {} to {}",
-                    table_no, num_tables, full_table_name, table_file
-                );
-                let stats = self
-                    .copy_captured_table_to(table, copy_table_req, moved_ctx)
-                    .await?;
-                info!("Export job finished: {stats}");
-                Ok::<_, error::Error>(stats)
+                let executor = self.clone();
+                // Spawned so table jobs run on all query workers; dropping the handle aborts the job.
+                AbortOnDropHandle::new(common_runtime::spawn_query(async move {
+                    info!(
+                        "Copy table({}/{}): {} to {}",
+                        table_no, num_tables, full_table_name, table_file
+                    );
+                    let stats = executor
+                        .copy_captured_table_to(table, copy_table_req, moved_ctx)
+                        .await?;
+                    info!("Export job finished: {stats}");
+                    Ok::<_, error::Error>(stats)
+                }))
+                .await
+                .context(error::JoinTaskSnafu)?
             });
         }
 
-        let jobs = try_join_all(tasks).await?;
+        let jobs = stream::iter(tasks)
+            .buffer_unordered(parallelism)
+            .try_collect::<Vec<_>>()
+            .await?;
         info!(
             "{}",
             format_export_summary(&req.location, &jobs, parallelism, started.elapsed(), None)
