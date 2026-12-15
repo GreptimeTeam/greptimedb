@@ -2045,7 +2045,17 @@ impl PromPlanner {
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation
             // below is the fallback.
-            let split = if single_input {
+            //
+            // The split exports the state a scan partition folded, so a tree whose inputs are all
+            // evaluated frames has none to split: `split_aggregate` refuses that tree rather than
+            // declining it.
+            let reads_raw_series = tree.root().inputs().into_iter().any(|input| {
+                input
+                    .output
+                    .samples()
+                    .is_some_and(|schema| schema.eval_grid.is_none())
+            });
+            let split = if single_input && reads_raw_series {
                 FusedSeries::split_aggregate(&tree, &time).context(DataFusionPlanningSnafu)?
             } else {
                 None
