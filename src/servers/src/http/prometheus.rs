@@ -1500,10 +1500,13 @@ fn is_prometheus_value_column(data_type: &ConcreteDataType) -> bool {
 pub(crate) fn retrieve_metric_name_and_result_type(
     promql_expr: &PromqlExpr,
 ) -> (Option<String>, ValueType) {
-    (
-        promql_expr_to_metric_name(promql_expr),
-        promql_expr.value_type(),
-    )
+    let result_type = promql_expr.value_type();
+    let metric_name = if result_type == ValueType::Scalar {
+        None
+    } else {
+        promql_expr_to_metric_name(promql_expr)
+    };
+    (metric_name, result_type)
 }
 
 /// The `(timestamp, value)` a bare string literal evaluates to.
@@ -4668,6 +4671,13 @@ mod tests {
             TestCase {
                 name: "scalar value",
                 promql: "42",
+                expected_metric: None,
+                expected_type: ValueType::Scalar,
+                should_error: false,
+            },
+            TestCase {
+                name: "scalar of a metric",
+                promql: "scalar(cpu_usage)",
                 expected_metric: None,
                 expected_type: ValueType::Scalar,
                 should_error: false,
