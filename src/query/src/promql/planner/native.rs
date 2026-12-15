@@ -1291,13 +1291,6 @@ impl PromPlanner {
                                     .any(keeps))
                     });
                     metrics.sort_by_key(|table| table.table_info().name.clone());
-                    if metrics.len() > MAX_DISCOVERED_METRICS {
-                        return Err(DataFusionError::Plan(format!(
-                            "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
-                            metrics.len()
-                        )))
-                        .context(DataFusionPlanningSnafu);
-                    }
                     if metrics.is_empty() {
                         // Planned as an empty input: the existing planner would raise
                         // `TableNameNotFound`. Its fields come from the `__field__` matcher; a
@@ -1343,6 +1336,13 @@ impl PromPlanner {
                         if !carrying.is_empty() {
                             metrics = carrying;
                         }
+                    }
+                    if metrics.len() > MAX_DISCOVERED_METRICS {
+                        return Err(DataFusionError::Plan(format!(
+                            "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
+                            metrics.len()
+                        )))
+                        .context(DataFusionPlanningSnafu);
                     }
                     let mut sources = Vec::with_capacity(metrics.len());
                     let mut selector_metadata: Option<DiscoveredSelectorMetadata> = None;
@@ -2852,8 +2852,8 @@ pub(crate) fn same_table_scans<'a>(plans: impl IntoIterator<Item = &'a LogicalPl
     })
 }
 
-/// The most metric tables one discovered selector will scan; more is a planning error.
-const MAX_DISCOVERED_METRICS: usize = 1024;
+/// The most metric tables one discovered selector may scan.
+pub(crate) const MAX_DISCOVERED_METRICS: usize = 1024;
 
 /// What a selector reads, and the rows each of its `or` alternatives keeps.
 ///
