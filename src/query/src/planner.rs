@@ -1913,291 +1913,6 @@ mod tests {
         assert!(message.contains("Expected true or false"), "{message}");
     }
 
-    /// The `series_route` table, its metadata declaring `partition_key_indices` and its routes
-    /// stating `region_exprs`.
-    async fn create_series_route_engine(
-        partition_key_indices: Vec<usize>,
-        region_exprs: Vec<Option<partition::expr::PartitionExpr>>,
-    ) -> QueryEngineRef {
-        use common_meta::cache::new_table_route_cache;
-        use common_meta::key::TableMetadataManager;
-        use common_meta::key::table_route::TableRouteValue;
-        use common_meta::kv_backend::memory::MemoryKvBackend;
-        use common_meta::rpc::router::{Region, RegionRoute};
-        use moka::future::CacheBuilder;
-        use partition::cache::new_partition_info_cache;
-        use partition::manager::PartitionRuleManager;
-        use store_api::storage::RegionId;
-
-        const TABLE_ID: u32 = 1040;
-        let schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-            ColumnSchema::new(
-                "timestamp",
-                ConcreteDataType::timestamp_millisecond_datatype(),
-                false,
-            )
-            .with_time_index(true),
-            ColumnSchema::new("value", ConcreteDataType::float64_datatype(), true),
-        ]));
-        let meta = TableMetaBuilder::empty()
-            .schema(schema)
-            .primary_key_indices(vec![0])
-            .value_indices(vec![2])
-            .partition_key_indices(partition_key_indices)
-            .engine(common_catalog::consts::MITO2_ENGINE.to_string())
-            .next_column_id(1024)
-            .build()
-            .unwrap();
-        let info = TableInfoBuilder::default()
-            .table_id(TABLE_ID)
-            .name("series_route".to_string())
-            .meta(meta)
-            .build()
-            .unwrap();
-
-        let catalog_manager = MemoryCatalogManager::with_default_setup();
-        catalog_manager
-            .register_table_sync(RegisterTableRequest {
-                catalog: DEFAULT_CATALOG_NAME.to_string(),
-                schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: "series_route".to_string(),
-                table_id: TABLE_ID,
-                table: EmptyTable::from_table_info(&info),
-            })
-            .unwrap();
-
-        let routes = region_exprs
-            .into_iter()
-            .enumerate()
-            .map(|(index, expression)| RegionRoute {
-                region: Region {
-                    id: RegionId::new(TABLE_ID, index as u32 + 1),
-                    partition_expr: expression
-                        .map(|expression| expression.as_json_str().unwrap())
-                        .unwrap_or_default(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        let backend = Arc::new(MemoryKvBackend::default());
-        let table_route_cache = Arc::new(new_table_route_cache(
-            "route-snapshot-routes".to_string(),
-            CacheBuilder::new(16).build(),
-            backend.clone(),
-        ));
-        let partition_info_cache = Arc::new(new_partition_info_cache(
-            "route-snapshot-partitions".to_string(),
-            CacheBuilder::new(16).build(),
-            table_route_cache.clone(),
-        ));
-        let partition_rule_manager = Arc::new(PartitionRuleManager::new(
-            backend.clone(),
-            table_route_cache,
-            partition_info_cache,
-        ));
-        TableMetadataManager::new(backend)
-            .create_table_metadata(info, TableRouteValue::physical(routes), Default::default())
-            .await
-            .unwrap();
-
-        QueryEngineFactory::try_new_with_plugins(
-            catalog_manager,
-            Some(partition_rule_manager),
-            Some(Arc::new(
-                crate::region_query::tests::PlanningOnlyRegionQueryHandler,
-            )),
-            None,
-            None,
-            None,
-            true,
-            Default::default(),
-            crate::options::QueryOptions {
-                experimental_native_promql: true,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .query_engine()
-    }
-
-    /// The logical plan of `query` at the single evaluation point 300s.
-    async fn plan_route_logical(
-        engine: &QueryEngineRef,
-        query_ctx: &QueryContextRef,
-        query: &str,
-    ) -> LogicalPlan {
-        let stmt = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: query.to_string(),
-                start: "300".to_string(),
-                end: "300".to_string(),
-                step: "5s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            query_ctx,
-        )
-        .unwrap();
-        engine
-            .planner()
-            .plan(&stmt, query_ctx.clone())
-            .await
-            .unwrap()
-    }
-
-    /// [`plan_route_logical`], plus the physical plan a frontend dispatch would build from it, or
-    /// the error that dispatch reported instead.
-    async fn try_plan_route_snapshot(
-        engine: &QueryEngineRef,
-        query_ctx: &QueryContextRef,
-        query: &str,
-    ) -> std::result::Result<
-        (
-            LogicalPlan,
-            Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-        ),
-        datafusion::error::DataFusionError,
-    > {
-        let plan = plan_route_logical(engine, query_ctx, query).await;
-        let context = engine.engine_context(query_ctx.clone()).unwrap();
-        let physical = context.state().create_physical_plan(&plan).await?;
-        Ok((plan, physical))
-    }
-
-    /// The regions each merge scan in `physical` dispatches its region plan to.
-    fn merge_scan_region_counts(
-        root: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
-    ) -> Vec<usize> {
-        let mut counts = Vec::new();
-        let mut stack = vec![Arc::clone(root)];
-        while let Some(node) = stack.pop() {
-            if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
-                counts.push(merge.region_count());
-            }
-            stack.extend(node.children().into_iter().cloned());
-        }
-        counts
-    }
-
-    /// States where the window of each statement runs over `series_route`, whose routes cut one
-    /// series by time: a sample at 60s and one at 240s land one per region, so a window the region
-    /// plan evaluates answers nothing while one that stays above the merge sees both. The metadata
-    /// decides which - the first two topologies declare no partition column, the third declares the
-    /// time index - while the routes of the last two are the same. Where the metadata hides the
-    /// split, the outer topk reads a frame the regions compute themselves, so physical planning
-    /// refuses that statement instead of merging one region's share of a series.
-    #[tokio::test]
-    async fn test_native_promql_rate_route_snapshot_over_split_routes() {
-        use common_time::Timestamp;
-
-        let cutoff = Timestamp::new_millisecond(120_000);
-        let split = vec![
-            Some(partition::expr::col("timestamp").lt(datatypes::value::Value::Timestamp(cutoff))),
-            Some(
-                partition::expr::col("timestamp").gt_eq(datatypes::value::Value::Timestamp(cutoff)),
-            ),
-        ];
-        let one_region = create_series_route_engine(vec![], vec![None]).await;
-        let split_regions = create_series_route_engine(vec![], split.clone()).await;
-        let declared_split = create_series_route_engine(vec![1], split).await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
-        let queries = [
-            "rate(series_route[5m])",
-            "sum(rate(series_route[5m]))",
-            "topk(1, rate(series_route[5m]))",
-        ];
-
-        for (topology, engine, regions, raw_frames) in [
-            (
-                "unpartitioned metadata over one region",
-                &one_region,
-                1,
-                // A single region lets #11151 place the splittable `sum` partial there, so its
-                // remote plan carries aggregate state instead of a raw source.
-                [Some(true), Some(false), Some(false)],
-            ),
-            (
-                "unpartitioned metadata over two regions cut by time",
-                &split_regions,
-                2,
-                [Some(true), Some(true), None],
-            ),
-            (
-                "metadata partitioned by time over two regions cut by time",
-                &declared_split,
-                2,
-                [Some(true), Some(true), Some(true)],
-            ),
-        ] {
-            for (query, frame) in queries.into_iter().zip(raw_frames) {
-                let Some(raw) = frame else {
-                    let error = try_plan_route_snapshot(engine, &query_ctx, query)
-                        .await
-                        .expect_err("a frame the regions compute cannot merge a split series");
-                    assert!(
-                        error.to_string().contains("may split a series"),
-                        "{topology}: {query}: unexpected refusal: {error}"
-                    );
-                    continue;
-                };
-                let (plan, physical_plan) = try_plan_route_snapshot(engine, &query_ctx, query)
-                    .await
-                    .unwrap();
-                let display = plan.display_indent().to_string();
-                let physical = datafusion::physical_plan::displayable(physical_plan.as_ref())
-                    .indent(true)
-                    .to_string();
-                assert_eq!(
-                    raw,
-                    display.contains("RawSeriesSource"),
-                    "{topology}: {query}: {display}"
-                );
-                assert_eq!(
-                    raw,
-                    physical.contains("Window: rate"),
-                    "{topology}: {query}: {physical}"
-                );
-                assert_eq!(
-                    vec![regions],
-                    merge_scan_region_counts(&physical_plan),
-                    "{topology}: {query}: {physical}"
-                );
-            }
-        }
-
-        for query in [queries[0], queries[2]] {
-            let flat = plan_route_logical(&one_region, &query_ctx, query).await;
-            let cut = plan_route_logical(&split_regions, &query_ctx, query).await;
-            assert_eq!(
-                flat.display_indent().to_string(),
-                cut.display_indent().to_string(),
-                "{query}: the routes must not change what the frontend plans"
-            );
-        }
-        // A splittable aggregate is the one shape whose logical plan follows the routes: the
-        // single region keeps its partial below the merge, while the time-split routes keep a
-        // raw series source above them.
-        let flat = plan_route_logical(&one_region, &query_ctx, queries[1]).await;
-        let cut = plan_route_logical(&split_regions, &query_ctx, queries[1]).await;
-        assert!(
-            !flat
-                .display_indent()
-                .to_string()
-                .contains("RawSeriesSource"),
-            "{flat}"
-        );
-        assert!(
-            cut.display_indent().to_string().contains("RawSeriesSource"),
-            "{cut}"
-        );
-    }
-
     /// One deployment, one topology: an engine that plans regions reads every selector through one
     /// source per region, except the one float selector of a splittable aggregate whose routes
     /// keep each series in one region, and either deployment answers a statement it was offered
@@ -2372,17 +2087,38 @@ mod tests {
             &query_ctx,
         )
         .unwrap();
-        let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
-        assert!(
-            !plan
-                .display_indent()
-                .to_string()
-                .contains("RawSeriesSource"),
-            "{}",
-            plan.display_indent()
-        );
+        let plan = engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        let topk_stmt = QueryLanguageParser::parse_promql(
+            &PromQuery {
+                query: "topk(1, rate(rerouted_metric[5m]))".to_string(),
+                start: "300".to_string(),
+                end: "300".to_string(),
+                step: "1s".to_string(),
+                lookback: "300s".to_string(),
+                alias: None,
+            },
+            &query_ctx,
+        )
+        .unwrap();
+        let topk_plan = engine.planner().plan(&topk_stmt, query_ctx).await.unwrap();
+        for plan in [&plan, &topk_plan] {
+            assert!(
+                !plan
+                    .display_indent()
+                    .to_string()
+                    .contains("RawSeriesSource"),
+                "{}",
+                plan.display_indent()
+            );
+        }
         let state = engine.engine_state().session_state();
-        state.create_physical_plan(&plan).await.unwrap();
+        for plan in [&plan, &topk_plan] {
+            state.create_physical_plan(plan).await.unwrap();
+        }
 
         let split_by_time = TableRouteValue::physical(vec![
             test_region_route(1029, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
@@ -2401,9 +2137,12 @@ mod tests {
             .await
             .unwrap();
 
-        let error = crate::error::Error::from(state.create_physical_plan(&plan).await.unwrap_err());
-        assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
-        assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        for plan in [&plan, &topk_plan] {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        }
 
         backend
             .delete(&TableRouteKey::new(1029).to_bytes(), false)

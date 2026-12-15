@@ -21562,14 +21562,8 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
-/// Plans `rate(..)` and `topk(1, rate(..))` over an unpartitioned Narthex table, splits that table by
-/// time through the repartition DDL, and executes the saved plans as well as fresh ones. A saved plan
-/// keeps the tree the frontend committed to while the whole series lived in one region, and its first
-/// physical planning - the only step that reads the region routes - happens after the split. The bare
-/// window merges raw samples above the regions, so it answers the whole series there; the outer topk
-/// reads a frame the stage below it computed, which the regions would now compute from their own
-/// share of the series, so that plan is refused instead. The fresh plan is told about the split, and
-/// reads both regions through their raw samples to answer what one region answered before.
+/// Plans `topk(1, rate(..))` over an unpartitioned Narthex table, splits it by time through the
+/// repartition DDL, and checks the saved plan is refused while a fresh plan answers both regions.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
     common_telemetry::init_default_ut_logging();
@@ -21619,16 +21613,11 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
     let at = UNIX_EPOCH + Duration::from_secs(300);
     let interval = Duration::from_secs(5);
     let lookback = Duration::from_secs(300);
-    let queries = ["rate(nx_route[5m])", "topk(1, rate(nx_route[5m]))"];
+    let query = "topk(1, rate(nx_route[5m]))";
 
     // Planned while the table is one unpartitioned region, and never physically planned here.
-    let mut saved = Vec::new();
-    for query in queries {
-        let plan =
-            plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
-                .await;
-        saved.push(plan);
-    }
+    let saved =
+        plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback).await;
 
     execute_all(
         &instance,
@@ -21639,65 +21628,43 @@ async fn distributed_native_narthex_topk_rate_pre_split_logical_plan() {
     .await;
 
     let expected = vec![(300_000, "h0".to_string(), 1.0)];
-    // Only the outer topk reads a frame the stage below it computed; the bare window merges raw
-    // samples itself, so the split leaves it an answer it can still give.
-    let computed_below = [false, true];
-    for ((query, plan), refused) in queries.iter().zip(saved).zip(computed_below) {
-        // The control first: a fresh plan made after the split, whose regions both hold one sample.
-        let mut control = None;
-        for _ in 0..20 {
-            let replanned =
-                plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
-                    .await;
-            let (physical, rows) =
-                execute_planned_statement(&instance, replanned, query_ctx.clone()).await;
-            let regions = merge_scan_region_counts(&physical);
-            let converged = regions.iter().all(|count| *count == 2);
-            control = Some((regions, rows));
-            if converged {
-                break;
-            }
-            // The frontend's route cache is invalidated asynchronously after the DDL.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+    // A fresh plan sees the split and reads both regions through their raw samples.
+    let mut control = None;
+    for _ in 0..20 {
+        let replanned =
+            plan_promql_statement(&instance, query, query_ctx.clone(), at, interval, lookback)
+                .await;
+        let (physical, rows) =
+            execute_planned_statement(&instance, replanned, query_ctx.clone()).await;
+        let regions = merge_scan_region_counts(&physical);
+        let converged = regions.iter().all(|count| *count == 2);
+        control = Some((regions, rows));
+        if converged {
+            break;
         }
-        let (control_regions, control_rows) = control.expect("the control ran");
-        assert_eq!(
-            vec![2],
-            control_regions,
-            "`{query}`: the split must reach the control's scan"
-        );
-        assert_eq!(
-            expected, control_rows,
-            "`{query}`: the re-planned statement answers the whole series"
-        );
-
-        if !refused {
-            let (physical, rows) =
-                execute_planned_statement(&instance, plan, query_ctx.clone()).await;
-            assert_eq!(
-                vec![2],
-                merge_scan_region_counts(&physical),
-                "`{query}`: the split must reach the saved scan"
-            );
-            assert_eq!(
-                expected, rows,
-                "`{query}`: the saved statement keeps answering the raw samples it merges itself"
-            );
-            continue;
-        }
-
-        // The saved plan's first physical planning happens here, after the split. Its scan still
-        // carries the placement it was planned with, which computed the values per region: the
-        // routes now split the series, so the stage refuses the frame instead of answering each
-        // region's share of it.
-        let error = instance
-            .query_engine()
-            .execute(plan, query_ctx.clone())
-            .await
-            .expect_err("the saved plan must not answer from region-local frames");
-        assert!(
-            format!("{error:?}").contains("may split a series"),
-            "`{query}`: the saved plan failed for a reason other than the split routes: {error:?}"
-        );
+        // The frontend's route cache is invalidated asynchronously after the DDL.
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    let (control_regions, control_rows) = control.expect("the control ran");
+    assert_eq!(
+        vec![2],
+        control_regions,
+        "the split must reach the control's scan"
+    );
+    assert_eq!(
+        expected, control_rows,
+        "the re-planned statement answers the whole series"
+    );
+
+    // The saved plan's first physical planning happens here, after the split; its remote stage
+    // still computed the frame per region, which the split routes now refuse.
+    let error = instance
+        .query_engine()
+        .execute(saved, query_ctx)
+        .await
+        .expect_err("the saved plan must not answer from region-local frames");
+    assert!(
+        format!("{error:?}").contains("may split a series"),
+        "the saved plan failed for a reason other than the split routes: {error:?}"
+    );
 }

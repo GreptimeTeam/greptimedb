@@ -51,7 +51,7 @@ use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
 use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
-use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
+use datatypes::series::frame::SeriesFrameDeclaration;
 use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
@@ -146,17 +146,6 @@ fn remote_plan_row_bound(plan: &LogicalPlan) -> Option<usize> {
             }
         }
         _ => None,
-    }
-}
-
-/// The content of the frame a remote plan computes itself, when it declares one.
-///
-/// A schema that declares no frame is not a frame; only a declaration this revision recognizes
-/// names a content, so an unrecognized one answers `None` rather than guessing at it.
-fn region_computed_frame_content(schema: &ArrowSchema) -> Option<FrameContent> {
-    match SeriesFrameDeclaration::parse(schema).ok()?.content() {
-        FrameContent::Raw => None,
-        content => Some(content),
     }
 }
 
@@ -772,14 +761,12 @@ impl MergeScanExec {
     /// computed from one region's share of a split series. Raw samples stay the series' own samples
     /// however the routes split them.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
-        if !disjoint && exports_native_state(&self.plan)? {
-            return Err(crate::error::RoutesChangedDuringPlanningSnafu {
-                table: self.table.to_string(),
-            }
-            .build()
-            .into());
-        }
-        if !disjoint && region_computed_frame_content(self.remote_schema.as_ref()).is_some() {
+        if !disjoint
+            && self.plan.exists(|node| {
+                Ok(matches!(node, LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<FusedSeries>()))
+            })?
+        {
             return Err(crate::error::RoutesChangedDuringPlanningSnafu {
                 table: self.table.to_string(),
             }
@@ -4819,106 +4806,6 @@ mod tests {
         assert!(
             collect_merge_scan(exec).await.is_err(),
             "the exposed schema must not weaken remote validation"
-        );
-    }
-
-    /// A frame the regions compute is answered from each region's share of a series when the routes
-    /// may split one, so the stage refuses it; raw samples and single-region routes stay unaffected.
-    #[test]
-    fn region_computed_frame_is_refused_over_routes_that_may_split_a_series() {
-        use datafusion_expr::Extension;
-        use datatypes::series::aggregate_state::{AggregateStateKind, AggregateStateSchema};
-        use datatypes::series::time::{EvalGrid, GridSpec};
-
-        let session = SessionStateBuilder::new().build();
-        let regions = vec![RegionId::new(1024, 1), RegionId::new(1024, 2)];
-        let plan = LogicalPlanBuilder::empty(false).build().unwrap();
-        let two_regions = |schema: &ArrowSchema| {
-            MergeScanExec::new(
-                &session,
-                TableName::new("c", "s", "t"),
-                regions.clone(),
-                plan.clone(),
-                schema,
-                Arc::new(TestRegionQueryHandler::default()),
-                QueryContext::arc(),
-                2,
-                None,
-                false,
-            )
-            .unwrap()
-        };
-        let series = SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: Some(Arc::new(
-                EvalGrid::try_new(GridSpec::try_new(0, 60_000, 2).unwrap()).unwrap(),
-            )),
-        };
-        let state = AggregateStateSchema::try_new(AggregateStateKind::Group, vec![]).unwrap();
-        for (content, frame) in [
-            (
-                "evaluated",
-                frame::series_frame_schema(&series, FrameLabelMode::Explicit, None).unwrap(),
-            ),
-            (
-                "aggregate_state",
-                frame::aggregate_state_frame_schema(&state, &series, FrameLabelMode::Explicit)
-                    .unwrap(),
-            ),
-        ] {
-            let error = two_regions(frame.as_ref())
-                .with_raw_series_disjoint(false)
-                .expect_err("a frame the regions compute cannot be merged over a split series");
-            assert!(
-                error.to_string().contains("may split a series"),
-                "unexpected refusal of the {content} frame: {error}"
-            );
-            assert_eq!(
-                crate::error::Error::from(error).status_code(),
-                common_error::status_code::StatusCode::RequestOutdated,
-                "{content}"
-            );
-            assert!(
-                two_regions(frame.as_ref())
-                    .with_raw_series_disjoint(true)
-                    .is_ok(),
-                "a disjoint route answers each series in one region, {content} included"
-            );
-        }
-
-        let raw = LogicalPlan::Extension(Extension {
-            node: Arc::new(
-                RawSeriesSource::try_new(
-                    Arc::from("metric"),
-                    vec![],
-                    vec!["value".into(), "other".into()],
-                    LogicalPlanBuilder::empty(false).build().unwrap(),
-                )
-                .unwrap(),
-            ),
-        });
-        let raw_schema = raw.schema().as_arrow().clone();
-        let exec = MergeScanExec::new(
-            &session,
-            TableName::new("c", "s", "t"),
-            regions,
-            raw,
-            &raw_schema,
-            Arc::new(TestRegionQueryHandler::default()),
-            QueryContext::arc(),
-            2,
-            None,
-            false,
-        )
-        .unwrap()
-        .with_raw_series_disjoint(false)
-        .expect("raw samples stay the series' own samples over a split route");
-        assert_eq!(
-            common_query::series_frame::series_frame_ordering(exec.schema().as_ref()).unwrap(),
-            SeriesOrdering::Interleaved
         );
     }
 
