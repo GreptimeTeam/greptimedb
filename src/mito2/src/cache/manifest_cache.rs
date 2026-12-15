@@ -28,6 +28,9 @@ use object_store::ObjectStore;
 use object_store::util::join_path;
 use snafu::ResultExt;
 
+use crate::cache::cache_size::{
+    disk_cache_bytes_per_unit, disk_cache_metric_bytes, disk_cache_weight,
+};
 use crate::error::{OpenDalSnafu, Result};
 use crate::metrics::{CACHE_BYTES, CACHE_HIT, CACHE_MISS};
 
@@ -82,15 +85,18 @@ impl ManifestCache {
         capacity: u64,
         ttl: Option<Duration>,
     ) -> Cache<String, IndexValue> {
-        let cache_store = local_store;
+        let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
         let mut builder = Cache::builder()
             .eviction_policy(EvictionPolicy::lru())
-            .weigher(|key: &String, value: &IndexValue| -> u32 {
-                key.len() as u32 + value.file_size
+            .weigher(move |key: &String, value: &IndexValue| {
+                disk_cache_weight(
+                    value.file_size.saturating_add(key.len() as u64),
+                    bytes_per_unit,
+                )
             })
-            .max_capacity(capacity)
+            .max_capacity(capacity / bytes_per_unit)
             .async_eviction_listener(move |key: Arc<String>, value: IndexValue, cause| {
-                let store = cache_store.clone();
+                let store = local_store.clone();
                 // Stores files under MANIFEST_DIR.
                 let file_path = join_path(MANIFEST_DIR, &key);
                 async move {
@@ -99,20 +105,11 @@ impl ManifestCache {
                         // file but updates the metrics as the file is already replaced by users.
                         CACHE_BYTES
                             .with_label_values(&[MANIFEST_TYPE])
-                            .sub(value.file_size.into());
+                            .sub(disk_cache_metric_bytes(value.file_size));
                         return;
                     }
 
-                    match store.delete(&file_path).await {
-                        Ok(()) => {
-                            CACHE_BYTES
-                                .with_label_values(&[MANIFEST_TYPE])
-                                .sub(value.file_size.into());
-                        }
-                        Err(e) => {
-                            warn!(e; "Failed to delete cached manifest file {}", file_path);
-                        }
-                    }
+                    delete_cached_manifest(&store, &file_path, value.file_size).await;
                 }
                 .boxed()
             });
@@ -126,13 +123,27 @@ impl ManifestCache {
     ///
     /// The caller should ensure the file is in the correct path.
     pub(crate) async fn put(&self, key: String, value: IndexValue) {
-        CACHE_BYTES
-            .with_label_values(&[MANIFEST_TYPE])
-            .add(value.file_size.into());
-        self.index.insert(key, value).await;
+        self.insert(key, value).await;
 
         // Since files can be large items, we run the pending tasks immediately.
         self.index.run_pending_tasks().await;
+    }
+
+    async fn insert(&self, key: String, value: IndexValue) {
+        CACHE_BYTES
+            .with_label_values(&[MANIFEST_TYPE])
+            .add(disk_cache_metric_bytes(value.file_size));
+        if self.index.policy().max_capacity() == Some(0) {
+            // A disabled Moka cache does not notify its eviction listener.
+            delete_cached_manifest(
+                &self.local_store,
+                &self.cache_file_path(&key),
+                value.file_size,
+            )
+            .await;
+        } else {
+            self.index.insert(key, value).await;
+        }
     }
 
     /// Gets the index value for the key.
@@ -175,29 +186,24 @@ impl ManifestCache {
             .recursive(true)
             .await
             .context(OpenDalSnafu)?;
-        let (mut total_size, mut total_keys) = (0i64, 0);
+        let (mut total_size, mut total_keys) = (0u128, 0);
         while let Some(entry) = lister.try_next().await.context(OpenDalSnafu)? {
             let meta = entry.metadata();
             if !meta.is_file() {
                 continue;
             }
 
-            let meta = self
-                .local_store
-                .stat(entry.path())
-                .await
-                .context(OpenDalSnafu)?;
-            let file_size = meta.content_length() as u32;
+            let file_size = match self.local_store.stat(entry.path()).await {
+                Ok(meta) => meta.content_length(),
+                Err(error) if error.kind() == object_store::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).context(OpenDalSnafu),
+            };
             let key = entry.path().trim_start_matches(MANIFEST_DIR).to_string();
             common_telemetry::debug!("Manifest cache recover {}, size: {}", key, file_size);
-            self.index.insert(key, IndexValue { file_size }).await;
-            let size = i64::from(file_size);
-            total_size += size;
+            self.insert(key, IndexValue { file_size }).await;
+            total_size += u128::from(file_size);
             total_keys += 1;
         }
-        CACHE_BYTES
-            .with_label_values(&[MANIFEST_TYPE])
-            .add(total_size);
 
         // Runs all pending tasks of the moka cache so that the cache size is updated
         // and the eviction policy is applied.
@@ -273,7 +279,7 @@ impl ManifestCache {
             return;
         }
 
-        let file_size = data.len() as u32;
+        let file_size = data.len() as u64;
         self.put(key, IndexValue { file_size }).await;
     }
 
@@ -463,13 +469,26 @@ impl ManifestCache {
     }
 }
 
+async fn delete_cached_manifest(store: &ObjectStore, path: &str, file_size: u64) {
+    match store.delete(path).await {
+        Ok(()) => {
+            CACHE_BYTES
+                .with_label_values(&[MANIFEST_TYPE])
+                .sub(disk_cache_metric_bytes(file_size));
+        }
+        Err(error) => {
+            warn!(error; "Failed to delete cached manifest file {}", path);
+        }
+    }
+}
+
 /// An entity that describes the file in the manifest cache.
 ///
 /// It should only keep minimal information needed by the cache.
 #[derive(Debug, Clone)]
 pub(crate) struct IndexValue {
     /// Size of the file in bytes.
-    pub(crate) file_size: u32,
+    pub(crate) file_size: u64,
 }
 
 #[cfg(test)]
@@ -530,6 +549,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_manifest_weight_includes_key_before_rounding() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let budget = ReadableSize::gb(4).as_bytes();
+        let cache = ManifestCache::new(store.clone(), ReadableSize(budget), None, true).await;
+        let key = "region/manifest/1.json";
+        let path = cache.cache_file_path(key);
+
+        // Model a large payload without allocating its bytes.
+        store.write(&path, "payload").await.unwrap();
+        let file_size = budget - key.len() as u64;
+        cache.put(key.to_string(), IndexValue { file_size }).await;
+        assert_eq!(cache.get(key).await.unwrap().file_size, file_size);
+        assert_eq!(cache.index.weighted_size(), budget / 2);
+
+        cache.remove(key).await;
+        cache.index.run_pending_tasks().await;
+        store.write(&path, "payload").await.unwrap();
+        cache
+            .put(
+                key.to_string(),
+                IndexValue {
+                    file_size: file_size + 1,
+                },
+            )
+            .await;
+        assert!(cache.get(key).await.is_none());
+        assert!(!store.exists(&path).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_manifest_cache_recover() {
         common_telemetry::init_default_ut_logging();
 
@@ -559,7 +608,7 @@ mod tests {
                 .put(
                     key.to_string(),
                     IndexValue {
-                        file_size: content.len() as u32,
+                        file_size: content.len() as u64,
                     },
                 )
                 .await;
@@ -577,7 +626,7 @@ mod tests {
         // Verify all files
         for (i, key) in keys.iter().enumerate() {
             let value = cache.get(key).await.unwrap();
-            assert_eq!(format!("manifest-{}", i).len() as u32, value.file_size);
+            assert_eq!(format!("manifest-{}", i).len() as u64, value.file_size);
         }
     }
 

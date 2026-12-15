@@ -129,15 +129,8 @@ impl SstParquetRangeFetcher {
                         self.region_file_id.file_id(),
                         FileType::Parquet,
                     );
-                    let files = cache.file_cache();
-                    if files.get(key).await.is_some() {
-                        // The write-cache index uses u32 sizes, so stat the actual
-                        // file instead. Eviction or local I/O failure falls back below.
-                        if let Ok(meta) =
-                            files.local_store().stat(&files.cache_file_path(key)).await
-                        {
-                            return Ok(meta.content_length());
-                        }
+                    if let Some(value) = cache.file_cache().get(key).await {
+                        return Ok(value.file_size);
                     }
                 }
                 Ok(self
@@ -735,14 +728,7 @@ mod tests {
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(b"page").unwrap();
         drop(file);
-        files
-            .put(
-                key,
-                IndexValue {
-                    file_size: size as u32,
-                },
-            )
-            .await;
+        files.put(key, IndexValue { file_size: size }).await;
         let remote = ObjectStore::new(Memory::default()).unwrap();
         let strategy = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder()
@@ -765,8 +751,8 @@ mod tests {
             vec![Bytes::from_static(b"page")]
         );
 
-        // Keep the stale index entry but remove its file; a fresh fetcher must stat remote.
-        std::fs::remove_file(&path).unwrap();
+        // Once the entry is evicted, a fresh fetcher gets the size from remote.
+        files.remove(key).await;
         remote
             .write("remote.parquet", b"remote".as_slice())
             .await

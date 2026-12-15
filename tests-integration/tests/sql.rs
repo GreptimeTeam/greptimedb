@@ -2143,6 +2143,51 @@ pub async fn test_postgres_extended_query_row_returning_statements(store_type: S
         .unwrap();
     assert!(!rows.is_empty());
 
+    // ---- TRUNCATE: no rows when it waits, the procedure ID when it doesn't ----
+    client
+        .execute(
+            "CREATE TABLE truncate_demo (ts timestamp time index, val double)",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO truncate_demo VALUES (1000, 1.0)", &[])
+        .await
+        .unwrap();
+    let rows = client
+        .query("TRUNCATE TABLE truncate_demo", &[])
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    client
+        .execute("INSERT INTO truncate_demo VALUES (2000, 2.0)", &[])
+        .await
+        .unwrap();
+    let rows = client
+        .query("TRUNCATE TABLE truncate_demo WITH (wait = false)", &[])
+        .await
+        .unwrap();
+    assert_eq!(1, rows.len());
+    let names: Vec<&str> = rows[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(vec!["Procedure ID"], names);
+    assert!(!rows[0].get::<_, String>(0).is_empty());
+    // The submitted procedure still truncates the table.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = client
+                .query_one("SELECT count(*) FROM truncate_demo", &[])
+                .await
+                .unwrap();
+            if row.get::<_, i64>(0) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
     // ---- the same statements also work over the simple query protocol ----
     for sql in [
         "SHOW DATABASES",

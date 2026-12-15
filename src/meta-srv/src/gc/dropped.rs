@@ -17,9 +17,10 @@
 //! This module handles garbage collection for "dropped regions". A dropped region is:
 //! 1. Recorded in `table_repart` metadata (the only place that still remembers it)
 //! 2. No longer exists in `table_route` metadata (removed from region routing)
-//! 3. No longer present in any datanode's heartbeat (physically closed)
 //!
-//! This differs from "active regions" which exist in both metadata and heartbeats.
+//! Heartbeats are not checked. A region whose drop failed stays open on its datanode until a
+//! heartbeat closes it for having no route, so GC may delete its files while it is open. Such a
+//! region rejects writes and is no longer routed, so only reads through a stale route see it.
 //! The `table_repart` entry serves as a tombstone that tracks which regions were
 //! merged/split and need their files cleaned up.
 

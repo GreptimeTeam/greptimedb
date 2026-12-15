@@ -908,6 +908,7 @@ impl IntoResponse for Error {
 pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
     match status_code {
         StatusCode::Success => HttpStatusCode::OK,
+        StatusCode::ResourceNotFound => HttpStatusCode::NOT_FOUND,
 
         // When a request is cancelled by the client (e.g., by a client side timeout),
         // we should return a gateway timeout status code to the external client.
@@ -968,6 +969,14 @@ mod tests {
     use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
 
     use super::*;
+
+    #[test]
+    fn resource_not_found_maps_to_http_not_found() {
+        assert_eq!(
+            status_code_to_http_status(&StatusCode::ResourceNotFound),
+            HttpStatusCode::NOT_FOUND
+        );
+    }
 
     #[test]
     fn test_not_leader_maps_to_service_unavailable() {
