@@ -126,7 +126,7 @@ env:
   PARTITION_BY: ${{ inputs.partition_by || 'table_id' }}
   ORDINARY_TABLES: ${{ inputs.ordinary_tables || '0' }}
   ORDINARY_ROWS_PER_TABLE: ${{ inputs.ordinary_rows_per_table || '2000000' }}
-  CASES: ${{ inputs.cases || 'window_probe,window_p1,window_p8,bulk_p8,window_p8_prof' }}
+  CASES: ${{ inputs.cases || 'window_p8,window_p1,window_p32,window_p64,bulk_p8,bulk_p32,bulk_p64,bulk_p32_prof' }}
   ROUNDS: ${{ inputs.rounds || '1' }}
   EXTRA_ENV: ${{ inputs.extra_env || '' }}
   QUERY_PARALLELISM: ${{ inputs.query_parallelism || '4' }}

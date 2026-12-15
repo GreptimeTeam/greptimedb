@@ -147,6 +147,17 @@ class TestControlPlane(unittest.TestCase):
         # Stops at the last sample of the history.
         self.assertEqual(ctl.grid_points(0, 3600, 15, 10), 10)
 
+    def test_window_export_cases_parse_parallelism(self):
+        self.assertEqual(ctl.window_export_case("window_p1"), ("window", 1, False))
+        self.assertEqual(ctl.window_export_case("bulk_p64"), ("bulk", 64, False))
+        self.assertEqual(ctl.window_export_case("bulk_p32_prof"), ("bulk", 32, True))
+        for bad in ("window_p0", "window_p", "bulk_p1000", "packed_p4", "window_p8_x"):
+            self.assertIsNone(ctl.window_export_case(bad), bad)
+        plan = ctl.build_plan(**default_plan_kwargs(cases="window_p8,window_p64,bulk_p32_prof"))
+        self.assertEqual(plan["cases"], ["window_p8", "window_p64", "bulk_p32_prof"])
+        with self.assertRaises(ValueError):
+            ctl.build_plan(**default_plan_kwargs(cases="window_p0"))
+
     def test_standalone_rejects_table_id_partitions(self):
         with self.assertRaisesRegex(ValueError, "requires topology='distributed'"):
             ctl.build_plan(**default_plan_kwargs(topology="standalone", partitions="4", partition_by="table_id"))

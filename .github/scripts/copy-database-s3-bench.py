@@ -37,10 +37,6 @@ from pathlib import Path
 
 ALL_CASES = (
     "window_probe",
-    "window_p1",
-    "window_p8",
-    "bulk_p8",
-    "window_p8_prof",
     "explain_physical",
     "packed_p1",
     "packed_p4",
@@ -51,8 +47,22 @@ ALL_CASES = (
     "ordinary_p4",
 )
 ORDINARY_CASES = frozenset({"ordinary_p1", "ordinary_p4"})
-# Profiled cells pay the profiler's overhead, so their timings stay out of comparisons.
-PROFILE_CASES = frozenset({"window_p8_prof"})
+WINDOW_CASE_RE = re.compile(r"^(window|bulk)_p([1-9][0-9]{0,2})(_prof)?$")
+
+
+def window_export_case(case: str) -> tuple[str, int, bool] | None:
+    """`window_p8` / `bulk_p32` / `window_p8_prof` -> (span, parallelism, profiled)."""
+    match = WINDOW_CASE_RE.match(case)
+    if not match:
+        return None
+    return match.group(1), int(match.group(2)), match.group(3) is not None
+
+
+def is_profile_case(case: str) -> bool:
+    """Profiled cells pay the profiler's overhead, so their timings stay out of comparisons."""
+    parsed = window_export_case(case)
+    return parsed is not None and parsed[2]
+
 DEFAULT_CASES = "window_probe,window_p1,window_p8,bulk_p8,window_p8_prof"
 HISTORY_START = datetime(2026, 12, 1, tzinfo=timezone.utc)
 TIME_LAYOUT_DEFAULTS = {
@@ -257,9 +267,11 @@ def parse_cases(text: str, ordinary_tables: int) -> list[str]:
         raise ValueError("cases must contain at least one case name")
     if len(set(raw)) != len(raw):
         raise ValueError(f"cases contains duplicates: {raw}")
-    unknown = [case for case in raw if case not in ALL_CASES]
+    unknown = [case for case in raw if case not in ALL_CASES and window_export_case(case) is None]
     if unknown:
-        raise ValueError(f"unknown cases {unknown}; allowed: {', '.join(ALL_CASES)}")
+        raise ValueError(
+            f"unknown cases {unknown}; allowed: (window|bulk)_p<N>[_prof], {', '.join(ALL_CASES)}"
+        )
     if ordinary_tables == 0:
         selected = [case for case in raw if case not in ORDINARY_CASES]
         if not selected:
@@ -772,7 +784,7 @@ def render_summary(results_root: Path) -> str:
             ]
         )
 
-    timed_cases = [c for c in run.get("cases", []) if c not in PROFILE_CASES and c != "window_probe"]
+    timed_cases = [c for c in run.get("cases", []) if not is_profile_case(c) and c != "window_probe"]
     labels = [img["label"] for img in run.get("greptimedb_images", [])] or sorted({r["image"] for r in records})
     by_case_img: dict[tuple[str, str], list[dict]] = {}
     for rec in records:
@@ -865,7 +877,7 @@ def render_summary(results_root: Path) -> str:
                 "| --- | ---: | " + " | ".join("---: | ---:" for _ in other_labels) + " |",
             ]
         )
-        for case in [c for c in run.get("cases", []) if c not in PROFILE_CASES]:
+        for case in [c for c in run.get("cases", []) if not is_profile_case(c)]:
             ref_med = median_wall(case, ref_label)
             cols = [fmt_num(ref_med)]
             for lbl in other_labels:

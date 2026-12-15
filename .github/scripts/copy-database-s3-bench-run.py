@@ -53,13 +53,6 @@ PROFILE_SECONDS = 30
 PROFILE_DELAY_SECONDS = 2
 COMPACTION_SETTLE_POLLS = 3
 COMPACTION_SETTLE_TIMEOUT_SECONDS = 600
-# Export-v2 window cases: (dataset window, --parallelism).
-WINDOW_EXPORT_CASES = {
-    "window_p1": ("window", 1),
-    "window_p8": ("window", 8),
-    "bulk_p8": ("bulk", 8),
-    "window_p8_prof": ("window", 8),
-}
 HEX = "0123456789abcdef"
 ALNUM = "bcdfghjklmnpqrstvwxz2456789"
 WORDS = (
@@ -1130,7 +1123,7 @@ class BenchmarkRunner:
         results: dict[str, dict] = {}
 
         def capture(role: str, addr: str) -> None:
-            url = f"http://{addr}/debug/prof/cpu?seconds={PROFILE_SECONDS}&output=flamegraph"
+            url = f"http://{addr}/debug/prof/cpu?seconds={PROFILE_SECONDS}&frequency=499&output=flamegraph"
             path = cell_dir / f"profile-{role}.svg"
             try:
                 request = urllib.request.Request(url, data=b"", method="POST")
@@ -1194,9 +1187,9 @@ class BenchmarkRunner:
             if case == "window_probe":
                 extra.update(self._window_probe(cell_dir))
                 rows = extra["probe"]["total_rows"]
-            elif case in WINDOW_EXPORT_CASES:
-                span, parallelism = WINDOW_EXPORT_CASES[case]
-                profiler = self._start_cpu_profiles(cell_dir) if case in self.ctl.PROFILE_CASES else None
+            elif (window_case := self.ctl.window_export_case(case)) is not None:
+                span, parallelism, profiled = window_case
+                profiler = self._start_cpu_profiles(cell_dir) if profiled else None
                 try:
                     extra.update(
                         self._run_cli_export(
@@ -1368,7 +1361,7 @@ class BenchmarkRunner:
             s3_inv = json.loads(inv_json)
 
         server_timing = self.ctl.parse_export_timing_logs(fe_logs)
-        if case in WINDOW_EXPORT_CASES and outcome == "passed":
+        if self.ctl.window_export_case(case) is not None and outcome == "passed":
             expected = extra["expected_rows"]
             rows, extra["rows_check"] = self.ctl.export_rows_check(server_timing, expected)
             if extra["rows_check"] is False:
