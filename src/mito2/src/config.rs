@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use crate::cache::file_cache::DEFAULT_INDEX_CACHE_PERCENT;
+use crate::cache::preload::DEFAULT_EDIT_PRELOAD_CONCURRENCY;
 use crate::error::Result;
 use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
@@ -161,6 +162,15 @@ pub struct MitoConfig {
     /// Enable background downloading of files to the local cache when accessed during queries (default: true).
     /// When enabled, files will be asynchronously downloaded to improve performance for subsequent reads.
     pub enable_refill_cache_on_read: bool,
+    /// Max number of ingested files a region edit preloads into the write cache at the same
+    /// time (default: 16). An edit that imports SSTs from storage starts one download per added
+    /// file; this bounds how many of them run at once. Setting it to 0 disables the preload of
+    /// ingested files.
+    pub ingested_file_preload_concurrency: usize,
+    /// Max network bandwidth the preload of ingested files may use per second
+    /// (default: unlimited). Setting it to 0 disables the limit.
+    /// Accepts a size, e.g. "100MiB".
+    pub ingested_file_preload_max_bandwidth: ReadableSize,
     /// Capacity for manifest cache (default: 256MB).
     pub manifest_cache_size: ReadableSize,
 
@@ -261,6 +271,8 @@ impl Default for MitoConfig {
             preload_index_cache: true,
             index_cache_percent: DEFAULT_INDEX_CACHE_PERCENT,
             enable_refill_cache_on_read: true,
+            ingested_file_preload_concurrency: DEFAULT_EDIT_PRELOAD_CONCURRENCY,
+            ingested_file_preload_max_bandwidth: ReadableSize::mb(0),
             manifest_cache_size: ReadableSize::mb(256),
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,

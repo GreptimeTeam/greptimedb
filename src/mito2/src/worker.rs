@@ -63,6 +63,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
+use crate::cache::preload::EditPreloadLimiter;
 use crate::cache::write_cache::{WriteCache, WriteCacheRef};
 use crate::cache::{CacheManager, CacheManagerRef, WriteCacheUploadStoreWrapperRef};
 use crate::compaction::memory_manager::{CompactionMemoryManager, new_compaction_memory_manager};
@@ -731,7 +732,11 @@ pub async fn write_cache_from_config(
         config.manifest_cache_size,
     )
     .await?
-    .with_upload_store_wrapper(upload_store_wrapper);
+    .with_upload_store_wrapper(upload_store_wrapper)
+    .with_edit_preload(EditPreloadLimiter::new(
+        config.ingested_file_preload_concurrency,
+        config.ingested_file_preload_max_bandwidth,
+    ));
     Ok(Some(Arc::new(cache)))
 }
 

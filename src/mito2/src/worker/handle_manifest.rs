@@ -1145,6 +1145,7 @@ async fn edit_region(
     if let Some(write_cache) = cache_manager.write_cache()
         && preload_sst_cache
         && !narthex_format
+        && write_cache.edit_preload_enabled()
     {
         // TODO: Schedule Parquet edit preloads on the region cache worker as well.
         for file_meta in &edit.files_to_add {
@@ -1172,11 +1173,23 @@ async fn edit_region(
 
             let file_size = file_meta.file_size;
             common_runtime::spawn_global(async move {
+                // An edit can add many files, so a preload waits for a slot instead of starting
+                // one download per file.
+                let Some(permit) = write_cache.acquire_edit_preload().await else {
+                    return;
+                };
+
                 WRITE_CACHE_INFLIGHT_DOWNLOAD.add(1);
 
                 let parquet_cached = write_cache
                     .file_cache()
-                    .download_if_absent(index_key, &remote_path, layer.object_store(), file_size)
+                    .download_if_absent_paced(
+                        index_key,
+                        &remote_path,
+                        layer.object_store(),
+                        file_size,
+                        &permit,
+                    )
                     .await;
 
                 if parquet_cached.is_ok() {
@@ -1195,11 +1208,12 @@ async fn edit_region(
                 if has_downloadable_index {
                     // also download puffin file
                     if let Err(err) = write_cache
-                        .download(
+                        .download_paced(
                             index_file_index_key,
                             &index_remote_path,
                             layer.object_store(),
                             index_file_size,
+                            &permit,
                         )
                         .await
                     {

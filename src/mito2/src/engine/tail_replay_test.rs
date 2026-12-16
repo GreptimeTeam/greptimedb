@@ -3652,7 +3652,9 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
 async fn wait_for_queued_cache_tasks(engine: &MitoEngine, region: &MitoRegion) {
     let queued = Arc::new(Semaphore::new(1));
     let task = RegionLoadCacheTask::NarthexEdit {
-        permit: queued.clone().acquire_owned().await.unwrap(),
+        permit: crate::cache::preload::EditPreloadPermit::from_test_slot(
+            queued.clone().acquire_owned().await.unwrap(),
+        ),
         layer: region.access_layer.clone(),
         files: vec![],
         listener: WorkerListener::default(),

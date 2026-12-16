@@ -51,6 +51,7 @@ use tokio::sync::Semaphore;
 
 use crate::access_layer::{AccessLayer, AccessLayerRef};
 use crate::cache::file_cache::{FileCache, FileType, IndexKey};
+use crate::cache::preload::EditPreloadPermit;
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta};
 use crate::config::MitoConfig;
 use crate::engine::region_hook::RegionHookRef;
@@ -1203,7 +1204,7 @@ fn normalize_replayed_rows(
 pub(crate) enum RegionLoadCacheTask {
     Open(MitoRegionRef),
     NarthexEdit {
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: EditPreloadPermit,
         layer: AccessLayerRef,
         files: Vec<FileHandle>,
         listener: WorkerListener,
@@ -1215,7 +1216,7 @@ impl RegionLoadCacheTask {
         match self {
             Self::Open(region) => Self::fill_region_indexes(&region, file_cache).await,
             Self::NarthexEdit {
-                permit: _permit,
+                permit,
                 layer,
                 files,
                 listener,
@@ -1228,7 +1229,13 @@ impl RegionLoadCacheTask {
                     let mut downloaded = false;
                     for (key, path, size) in &inventory {
                         match file_cache
-                            .download_if_absent(*key, path, layer.object_store(), *size)
+                            .download_if_absent_paced(
+                                *key,
+                                path,
+                                layer.object_store(),
+                                *size,
+                                &permit,
+                            )
                             .await
                         {
                             Ok(new) => downloaded |= new,

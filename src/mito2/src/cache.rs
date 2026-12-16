@@ -21,6 +21,7 @@ pub(crate) mod file_cache;
 pub(crate) mod index;
 pub(crate) mod manifest_cache;
 pub(crate) mod parquet_page;
+pub(crate) mod preload;
 pub(crate) mod range_cache;
 #[cfg(test)]
 pub(crate) mod test_util;

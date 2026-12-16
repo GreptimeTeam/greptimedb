@@ -23,7 +23,8 @@ use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
 use common_runtime::Runtime;
 use common_telemetry::{debug, error, info, warn};
-use futures::{AsyncWriteExt, FutureExt, TryStreamExt};
+use futures::io::{AsyncRead, AsyncWrite};
+use futures::{AsyncReadExt, AsyncWriteExt, FutureExt, TryStreamExt};
 use moka::future::Cache;
 use moka::notification::RemovalCause;
 use moka::policy::EvictionPolicy;
@@ -38,6 +39,7 @@ use crate::access_layer::TempFileCleaner;
 use crate::cache::cache_size::{
     disk_cache_bytes_per_unit, disk_cache_metric_bytes, disk_cache_weight,
 };
+use crate::cache::preload::{EditPreloadPermit, PACED_PRELOAD_CHUNK};
 use crate::cache::{
     CachedSstMeta, FILE_TYPE, INDEX_TYPE, SstMetaPreparation, decode_sst_meta, prepare_sst_meta,
 };
@@ -204,6 +206,7 @@ impl FileCacheInner {
         remote_store: &ObjectStore,
         file_size: u64,
         concurrency: usize,
+        pace: Option<&EditPreloadPermit>,
     ) -> Result<()> {
         const DOWNLOAD_READER_CHUNK_SIZE: ReadableSize = ReadableSize::mb(8);
 
@@ -217,10 +220,17 @@ impl FileCacheInner {
             }])
             .start_timer();
 
+        // A paced read is charged at the same granularity it is read, so the transfer cannot
+        // read far ahead of the bandwidth the caller allows.
+        let chunk_size = match pace {
+            Some(_) => PACED_PRELOAD_CHUNK,
+            None => DOWNLOAD_READER_CHUNK_SIZE.as_bytes() as usize,
+        };
+
         let reader = remote_store
             .reader_with(remote_path)
             .concurrent(concurrency)
-            .chunk(DOWNLOAD_READER_CHUNK_SIZE.as_bytes() as usize)
+            .chunk(chunk_size)
             .await
             .context(error::OpenDalSnafu)?
             .into_futures_async_read(0..file_size)
@@ -237,14 +247,15 @@ impl FileCacheInner {
 
         let region_id = index_key.region_id;
         let file_id = index_key.file_id;
-        let bytes_written =
-            futures::io::copy(reader, &mut writer)
-                .await
-                .context(error::DownloadSnafu {
-                    region_id,
-                    file_id,
-                    file_type,
-                })?;
+        let downloaded = match pace {
+            Some(permit) => copy_paced(reader, &mut writer, permit).await,
+            None => futures::io::copy(reader, &mut writer).await,
+        };
+        let bytes_written = downloaded.context(error::DownloadSnafu {
+            region_id,
+            file_id,
+            file_type,
+        })?;
         writer.close().await.context(error::DownloadSnafu {
             region_id,
             file_id,
@@ -274,13 +285,21 @@ impl FileCacheInner {
         remote_store: &ObjectStore,
         file_size: u64,
         concurrency: usize,
+        pace: Option<&EditPreloadPermit>,
     ) -> Result<bool> {
         if !self.index(index_key.file_type).can_fit(file_size, 0) {
             return Ok(false);
         }
 
         if let Err(e) = self
-            .download_without_cleaning(index_key, remote_path, remote_store, file_size, concurrency)
+            .download_without_cleaning(
+                index_key,
+                remote_path,
+                remote_store,
+                file_size,
+                concurrency,
+                pace,
+            )
             .await
         {
             error!(e; "Failed to download file '{}' for region {}", remote_path, index_key.region_id);
@@ -400,6 +419,7 @@ impl FileCache {
                         &task.remote_store,
                         task.file_size,
                         1, // Background downloads use concurrency=1
+                        None,
                     )
                     .await;
             }
@@ -734,15 +754,17 @@ impl FileCache {
         index.can_fit(size, index.cache.weighted_size())
     }
 
-    /// Downloads the target file into write cache only when it is not cached.
+    /// Downloads the target file into write cache only when it is not cached, pacing the
+    /// transfer with an edit preload permit.
     ///
     /// Returns whether the download ran. Cached and oversized files are skipped.
-    pub(crate) async fn download_if_absent(
+    pub(crate) async fn download_if_absent_paced(
         &self,
         index_key: IndexKey,
         remote_path: &str,
         remote_store: &ObjectStore,
         file_size: u64,
+        permit: &EditPreloadPermit,
     ) -> Result<bool> {
         if self.contains_key(&index_key) {
             debug!(
@@ -752,7 +774,7 @@ impl FileCache {
             return Ok(false);
         }
 
-        self.download(index_key, remote_path, remote_store, file_size)
+        self.download_paced(index_key, remote_path, remote_store, file_size, permit)
             .await
     }
 
@@ -766,7 +788,30 @@ impl FileCache {
         file_size: u64,
     ) -> Result<bool> {
         self.inner
-            .download(index_key, remote_path, remote_store, file_size, 8) // Foreground uses concurrency=8
+            .download(index_key, remote_path, remote_store, file_size, 8, None) // Foreground uses concurrency=8
+            .await
+    }
+
+    /// Downloads a file, pacing the transfer with an edit preload permit.
+    ///
+    /// Returns false if the file exceeds the cache budget.
+    pub(crate) async fn download_paced(
+        &self,
+        index_key: IndexKey,
+        remote_path: &str,
+        remote_store: &ObjectStore,
+        file_size: u64,
+        permit: &EditPreloadPermit,
+    ) -> Result<bool> {
+        self.inner
+            .download(
+                index_key,
+                remote_path,
+                remote_store,
+                file_size,
+                1, // A paced transfer reads one chunk at a time.
+                Some(permit),
+            )
             .await
     }
 
@@ -816,6 +861,30 @@ impl FileCache {
                 index_key.region_id, index_key.file_id, e
             );
         }
+    }
+}
+
+/// Copies `reader` into `writer`, charging every read to the bandwidth of `permit`.
+async fn copy_paced<R, W>(
+    mut reader: R,
+    writer: &mut W,
+    permit: &EditPreloadPermit,
+) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0; PACED_PRELOAD_CHUNK];
+    let mut copied = 0;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(copied);
+        }
+
+        permit.pace(read as u64).await;
+        writer.write_all(&buffer[..read]).await?;
+        copied += read as u64;
     }
 }
 
@@ -1217,6 +1286,41 @@ mod tests {
         );
         assert!(cache.get(key).await.is_none());
         assert!(!store.exists(&cache.cache_file_path(key)).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_paced_download_follows_bandwidth() {
+        use crate::cache::preload::EditPreloadLimiter;
+
+        let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let local = create_temp_dir("");
+        let cache = FileCache::new(
+            new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(64),
+            None,
+            None,
+            false, // enable_background_worker
+        );
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = "test/paced.parquet";
+        let data = vec![7u8; 4 * PACED_PRELOAD_CHUNK];
+        remote.write(path, data.clone()).await.unwrap();
+
+        // One MiB per second with a one MiB bucket: the first chunk is free and each later
+        // chunk costs a second.
+        let limiter = EditPreloadLimiter::new(1, ReadableSize::mb(1)).unwrap();
+        let permit = limiter.acquire().await.unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(
+            cache
+                .download_paced(key, path, &remote, data.len() as u64, &permit)
+                .await
+                .unwrap()
+        );
+
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        let cached = cache.reader(key).await.unwrap().read(..).await.unwrap();
+        assert_eq!(data, cached.to_vec());
     }
 
     #[tokio::test]

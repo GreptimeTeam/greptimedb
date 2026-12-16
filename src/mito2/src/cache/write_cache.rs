@@ -31,6 +31,7 @@ use crate::access_layer::{
 };
 use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey, IndexValue};
 use crate::cache::manifest_cache::ManifestCache;
+use crate::cache::preload::{EditPreloadLimiter, EditPreloadPermit};
 use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
 use crate::region::opener::RegionLoadCacheTask;
@@ -68,19 +69,38 @@ pub struct WriteCache {
     /// Intermediate manager for index.
     intermediate_manager: IntermediateManager,
     /// Sender for region load cache tasks.
-    edit_slots: Arc<tokio::sync::Semaphore>,
     task_sender: UnboundedSender<RegionLoadCacheTask>,
     /// Optional cache for manifest files.
     manifest_cache: Option<ManifestCache>,
     /// Optional wrapper for remote stores used by uploads.
     upload_store_wrapper: Option<WriteCacheUploadStoreWrapperRef>,
+    /// Limits the network I/O edit preloads spend. `None` disables edit preloads.
+    edit_preload: Option<EditPreloadLimiter>,
 }
 
 pub type WriteCacheRef = Arc<WriteCache>;
 
 impl WriteCache {
-    pub(crate) fn reserve_edit_preload(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.edit_slots.clone().try_acquire_owned().ok()
+    /// Takes an edit preload slot without waiting, so a preload that finds every slot busy is
+    /// dropped. The Narthex edit path uses this to stay out of the way of large downloads.
+    pub(crate) fn reserve_edit_preload(&self) -> Option<EditPreloadPermit> {
+        self.edit_preload.as_ref()?.try_acquire()
+    }
+
+    /// Waits for an edit preload slot. Returns `None` when edit preloads are disabled.
+    pub(crate) async fn acquire_edit_preload(&self) -> Option<EditPreloadPermit> {
+        self.edit_preload.as_ref()?.acquire().await
+    }
+
+    /// Whether an edit may preload the files it adds.
+    pub(crate) fn edit_preload_enabled(&self) -> bool {
+        self.edit_preload.is_some()
+    }
+
+    /// Replaces the limits edit preloads run under. `None` disables edit preloads.
+    pub(crate) fn with_edit_preload(mut self, edit_preload: Option<EditPreloadLimiter>) -> Self {
+        self.edit_preload = edit_preload;
+        self
     }
 
     /// Create the cache with a `local_store` to cache files and a
@@ -111,10 +131,10 @@ impl WriteCache {
             file_cache,
             puffin_manager_factory,
             intermediate_manager,
-            edit_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             task_sender,
             manifest_cache,
             upload_store_wrapper: None,
+            edit_preload: Some(EditPreloadLimiter::with_defaults()),
         })
     }
 
@@ -447,16 +467,17 @@ impl WriteCache {
         self.file_cache.remove(index_key).await
     }
 
-    /// Downloads a file into the write cache and reports whether it fit and was downloaded.
-    pub(crate) async fn download(
+    /// Downloads a file into the write cache, pacing the transfer with an edit preload permit.
+    pub(crate) async fn download_paced(
         &self,
         index_key: IndexKey,
         remote_path: &str,
         remote_store: &ObjectStore,
         file_size: u64,
+        permit: &EditPreloadPermit,
     ) -> Result<bool> {
         self.file_cache
-            .download(index_key, remote_path, remote_store, file_size)
+            .download_paced(index_key, remote_path, remote_store, file_size, permit)
             .await
     }
 
@@ -750,6 +771,7 @@ mod tests {
     use super::*;
     use crate::access_layer::{OperationType, WriteType};
     use crate::cache::file_cache::IndexValue;
+    use crate::cache::preload::EditPreloadLimiter;
     use crate::cache::test_util::{assert_parquet_metadata_equal, new_fs_store};
     use crate::cache::{CacheManager, CacheStrategy};
     use crate::error::InvalidBatchSnafu;
@@ -761,6 +783,21 @@ mod tests {
         WriteChunkRecorder, new_flat_source_from_record_batches, new_record_batch_by_range,
         sst_file_handle_with_file_id, sst_region_metadata,
     };
+
+    /// Downloads through the edit preload path, which the tests below exercise without limits.
+    async fn download_if_absent(
+        write_cache: &WriteCache,
+        key: IndexKey,
+        remote_path: &str,
+        remote_store: &ObjectStore,
+        file_size: u64,
+    ) -> Result<bool> {
+        let permit = EditPreloadLimiter::with_defaults().acquire().await.unwrap();
+        write_cache
+            .file_cache()
+            .download_if_absent_paced(key, remote_path, remote_store, file_size, &permit)
+            .await
+    }
 
     struct CancellingUploadWriter {
         inner: object_store::layers::mock::oio::Writer,
@@ -1522,11 +1559,10 @@ mod tests {
             .put(key, IndexValue { file_size: 1 })
             .await;
 
-        let downloaded = write_cache
-            .file_cache()
-            .download_if_absent(key, "missing/path.parquet", &remote_store, 1)
-            .await
-            .unwrap();
+        let downloaded =
+            download_if_absent(&write_cache, key, "missing/path.parquet", &remote_store, 1)
+                .await
+                .unwrap();
 
         assert!(!downloaded);
     }
@@ -1552,11 +1588,15 @@ mod tests {
             .await
             .unwrap();
 
-        let downloaded = write_cache
-            .file_cache()
-            .download_if_absent(key, &remote_path, &remote_store, remote_data.len() as u64)
-            .await
-            .unwrap();
+        let downloaded = download_if_absent(
+            &write_cache,
+            key,
+            &remote_path,
+            &remote_store,
+            remote_data.len() as u64,
+        )
+        .await
+        .unwrap();
 
         assert!(downloaded);
         assert!(write_cache.file_cache().contains_key(&key));
