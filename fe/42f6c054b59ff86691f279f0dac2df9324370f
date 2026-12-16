@@ -1,0 +1,31 @@
+src/meta-client/src/client.rs
+  s_65c3d8db9d2f8f::t_d22a58a2e605db 65
+src/common/plugins/Cargo.toml
+  s_65c3d8db9d2f8f::t_d22a58a2e605db 11-12
+src/common/options/Cargo.toml
+  s_65c3d8db9d2f8f::t_d22a58a2e605db 10
+src/common/plugins/src/lib.rs
+  s_65c3d8db9d2f8f::t_d22a58a2e605db 15-16,19-20,22-35
+src/meta-client/Cargo.toml
+  s_65c3d8db9d2f8f::t_d22a58a2e605db 18
+src/common/options/src/plugin_options.rs
+  s_65c3d8db9d2f8f::t_d22a58a2e605db 15,17-19
+Cargo.lock
+  s_65c3d8db9d2f8f::t_cd644c2be379eb 2777,2786-2789,8769
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fe42f6c054b59ff86691f279f0dac2df9324370f",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
