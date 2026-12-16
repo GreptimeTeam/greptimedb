@@ -21,7 +21,8 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
 use common_query::prelude::{greptime_timestamp, greptime_value};
-use metric_engine::batch_modifier::{TagColumnInfo, TsidHash, modify_batch_sparse};
+use mito_codec::batch_modifier::{TagColumnInfo, modify_batch_sparse};
+use mito_codec::tsid::TsidHash;
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
@@ -311,7 +312,8 @@ mod tests {
     use arrow::array::{Array, StringArray, TimestampMillisecondArray};
     use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
-    use metric_engine::batch_modifier::{TsidHash, modify_batch_sparse};
+    use mito_codec::batch_modifier::modify_batch_sparse;
+    use mito_codec::tsid::TsidHash;
     use smallvec::SmallVec;
 
     use crate::batcher::logical_table::batch_convert::{

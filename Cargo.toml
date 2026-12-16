@@ -273,7 +273,6 @@ snafu = "0.8"
 sqlparser = { version = "0.62.0", default-features = false, features = ["std", "visitor", "serde"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "any",
-    "macros",
     "json",
     "runtime-tokio",
     "tls-rustls-aws-lc-rs",
