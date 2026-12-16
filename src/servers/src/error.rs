@@ -688,7 +688,7 @@ pub enum Error {
 
     #[snafu(transparent)]
     MetricEngine {
-        source: metric_engine::error::Error,
+        source: mito_codec::batch_modifier::BatchError,
         #[snafu(implicit)]
         location: Location,
     },

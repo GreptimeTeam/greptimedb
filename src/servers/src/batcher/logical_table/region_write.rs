@@ -337,7 +337,7 @@ mod tests {
     use common_grpc::flight::FlightDecoder;
     use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
     use common_meta::test_util::MockDatanodeManager;
-    use metric_engine::batch_modifier::TsidHash;
+    use mito_codec::tsid::TsidHash;
     use operator::test_util::{create_partition_rule_manager, prepare_mocked_backend};
     use operator::write_dispatcher::{TrackedWrite, WriteDispatcher};
     use partition::partition::{PartitionRule, RegionMask};

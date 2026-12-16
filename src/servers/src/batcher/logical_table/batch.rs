@@ -19,7 +19,7 @@ use catalog::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_query::{WriteProgress, prelude};
 use common_telemetry::debug;
-use metric_engine::batch_modifier::TsidHash;
+use mito_codec::tsid::TsidHash;
 use operator::write_dispatcher::TrackedWrite;
 use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
