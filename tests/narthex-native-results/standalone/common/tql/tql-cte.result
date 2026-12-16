@@ -242,11 +242,14 @@ SELECT sum(val) FROM filtered;
 |               |             Projection: rate(metric[20s])                                                                                  |
 |               |               FusedSeries                                                                                                  |
 |               | native_tree=[                                                                                                              |
+|               | Input: evaluated samples source=0, contiguous                                                                              |
+|               | ]                                                                                                                          |
+|               |                 MergeScan [is_placeholder=false, remote_input=[                                                            |
+|               | FusedSeries: (output: series_frame)                                                                                        |
+|               | native_tree=[                                                                                                              |
 |               | Window: rate [20000ms] offset 0 anchor - on grid 0/10000x5                                                                 |
 |               |   Input: raw samples source=0, contiguous                                                                                  |
 |               | ]                                                                                                                          |
-|               |                 MergeScan [is_placeholder=false, remote_input=[                                                            |
-|               | RawSeriesSource: metric=metric, tags=[], fields=[val]                                                                      |
 |               |   TableScan: metric, partial_filters=[ts > TimestampMillisecond(-20000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                         |
 | physical_plan | AggregateExec: mode=Final, gby=[], aggr=[sum(filtered.val)]                                                                |
@@ -254,13 +257,12 @@ SELECT sum(val) FROM filtered;
 |               |     AggregateExec: mode=Partial, gby=[], aggr=[sum(filtered.val)]                                                          |
 |               |       ProjectionExec: expr=[rate(metric[20s])@0 as val]                                                                    |
 |               |         FilterExec: rate(metric[20s])@0 > 0                                                                                |
-|               |           ProjectionExec: expr=[rate(metric[20s])@1 as rate(metric[20s])]                                                  |
-|               |             FusedSeriesExec                                                                                                |
+|               |           RepartitionExec: REDACTED
+|               |             ProjectionExec: expr=[rate(metric[20s])@1 as rate(metric[20s])]                                                |
+|               |               FusedSeriesExec                                                                                              |
 |               | native_tree=[                                                                                                              |
-|               | Window: rate [20000ms] offset 0 anchor - on grid 0/10000x5                                                                 |
-|               |   Input: raw samples source=0, contiguous                                                                                  |
+|               | Input: evaluated samples source=0, contiguous                                                                              |
 |               | ]                                                                                                                          |
-|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                         |
 |               |                 MergeScanExec: REDACTED
 |               |                                                                                                                            |
 +---------------+----------------------------------------------------------------------------------------------------------------------------+
