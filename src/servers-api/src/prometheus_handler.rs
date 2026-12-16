@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use auth::{PermissionTableTarget, PermissionTableTargets};
+use auth::PermissionTableTargets;
 use catalog::CatalogManagerRef;
 use common_query::Output;
 use promql_parser::label::{MatchOp, Matcher};
@@ -56,6 +56,73 @@ impl LabelValueMetric {
             Self::Exact(name) | Self::Discovered(name) => name,
         }
     }
+}
+
+/// What a batch metadata query is collecting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataPurpose {
+    /// Distinct label names.
+    Labels,
+    /// Distinct values of one label.
+    LabelValues(String),
+    /// Distinct series label sets.
+    Series,
+}
+
+/// A selector normalized by the HTTP layer for a batch metadata query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetadataSelector {
+    /// Original selector text, used for legacy PromQL execution.
+    pub query: String,
+    /// Schema selected by the selector matchers.
+    pub schema: String,
+    /// `__name__` matchers.
+    pub name_matchers: Vec<Matcher>,
+    /// Matchers other than `__name__`.
+    pub matchers: Vec<Matcher>,
+    /// Exact metric name when the selector names one.
+    pub exact_metric: Option<String>,
+    /// Whether only the legacy PromQL path can answer the selector.
+    pub legacy_only: bool,
+}
+
+/// A selector handed back for legacy PromQL execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegacyQuery {
+    /// Selector expression.
+    pub query: String,
+    /// Authorized metric names to expand the selector over; `None` keeps it as-is.
+    pub metric_names: Option<Vec<String>>,
+}
+
+/// One series returned by metadata discovery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetadataSeries {
+    /// Metric (table) name.
+    pub metric: String,
+    /// Tags carried by the series on this metric.
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Result of a batch metadata query.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetadataQueryResult {
+    /// Label names, label values, or metric names according to the purpose.
+    pub values: Vec<String>,
+    /// Series label sets.
+    pub series: Vec<MetadataSeries>,
+    /// Selectors the caller executes on the legacy PromQL path.
+    pub legacy_queries: Vec<LegacyQuery>,
+}
+
+/// Whether `table_name` satisfies every `__name__` matcher of one selector.
+pub fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
+    matchers.iter().all(|matcher| match &matcher.op {
+        MatchOp::Equal => table_name == matcher.value,
+        MatchOp::NotEqual => table_name != matcher.value,
+        MatchOp::Re(re) => re.is_match(table_name),
+        MatchOp::NotRe(re) => !re.is_match(table_name),
+    })
 }
 
 /// A Prometheus query paired with its parsed statement.
@@ -240,14 +307,19 @@ pub trait PrometheusHandler {
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
 
-    /// Whether `target` names a logical metric table stored by a Narthex
-    /// physical table.
-    async fn is_narthex_logical_metric(
+    /// Runs one batch metadata query over normalized selectors.
+    async fn query_metadata(
         &self,
-        _target: PermissionTableTarget,
+        _selectors: Vec<MetadataSelector>,
+        _purpose: MetadataPurpose,
+        _start: Option<SystemTime>,
+        _end: Option<SystemTime>,
         _ctx: &QueryContextRef,
-    ) -> Result<bool> {
-        Ok(false)
+    ) -> Result<MetadataQueryResult> {
+        crate::error::NotSupportedSnafu {
+            feat: "query_metadata",
+        }
+        .fail()
     }
 
     /// Query metric table names that carry data matching `matchers` in the time
@@ -278,28 +350,6 @@ pub trait PrometheusHandler {
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
-
-    /// Queries the distinct non-empty tag tuples of one authorized logical metric
-    /// table.
-    ///
-    /// Each row holds only tags the series carries on this table; the caller adds
-    /// `__name__`. `matchers` must hold only ordinary label matchers: `__name__`
-    /// names the target table and the database and field matchers name no column,
-    /// so the caller resolves all three before calling. `start` and `end` bound
-    /// the time index inclusively; an absent bound leaves that side unbounded.
-    async fn query_series_labels(
-        &self,
-        _target: PermissionTableTarget,
-        _matchers: Vec<Matcher>,
-        _start: Option<SystemTime>,
-        _end: Option<SystemTime>,
-        _ctx: &QueryContextRef,
-    ) -> Result<Vec<BTreeMap<String, String>>> {
-        crate::error::NotSupportedSnafu {
-            feat: "query_series_labels",
-        }
-        .fail()
-    }
 
     fn catalog_manager(&self) -> CatalogManagerRef;
 }

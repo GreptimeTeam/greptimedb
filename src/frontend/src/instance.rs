@@ -35,7 +35,7 @@ mod query_option_value;
 mod region_query;
 mod schema_selection;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, atomic};
@@ -93,7 +93,8 @@ use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
 use servers::prometheus_handler::{
-    LabelValueMetric, ParsedPromQuery, PrometheusHandler, resolve_schema_from_matchers,
+    LabelValueMetric, MetadataPurpose, MetadataQueryResult, MetadataSelector, ParsedPromQuery,
+    PrometheusHandler, resolve_schema_from_matchers,
 };
 use servers_api::query_handler::sql::SqlQueryHandler;
 use servers_api::request_memory_limiter::ServerMemoryLimiter;
@@ -2322,17 +2323,6 @@ impl PrometheusHandler for Instance {
             .context(ExecuteQuerySnafu)
     }
 
-    async fn is_narthex_logical_metric(
-        &self,
-        target: PermissionTableTarget,
-        ctx: &QueryContextRef,
-    ) -> server_error::Result<bool> {
-        self.handle_is_narthex_logical_metric(target, ctx)
-            .await
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)
-    }
-
     async fn query_label_values(
         &self,
         metric: LabelValueMetric,
@@ -2358,18 +2348,16 @@ impl PrometheusHandler for Instance {
             .context(ExecuteQuerySnafu)
     }
 
-    async fn query_series_labels(
+    async fn query_metadata(
         &self,
-        target: PermissionTableTarget,
-        matchers: Vec<Matcher>,
+        selectors: Vec<MetadataSelector>,
+        purpose: MetadataPurpose,
         start: Option<SystemTime>,
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
-    ) -> server_error::Result<Vec<BTreeMap<String, String>>> {
-        self.handle_query_series_labels(target, matchers, start, end, ctx)
+    ) -> server_error::Result<MetadataQueryResult> {
+        self.handle_query_metadata(purpose, selectors, start, end, ctx)
             .await
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)
     }
 
     fn catalog_manager(&self) -> CatalogManagerRef {
