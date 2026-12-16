@@ -1,0 +1,33 @@
+src/cmd/src/standalone.rs
+  s_65c3d8db9d2f8f::t_793e282175546a 1124
+  s_65c3d8db9d2f8f::t_32f54f6e979bb6 86,251
+src/cmd/src/cli.rs
+  s_65c3d8db9d2f8f::t_793e282175546a 211-213
+  s_65c3d8db9d2f8f::t_d79e689920108e 23,46
+src/cmd/src/datanode.rs
+  s_65c3d8db9d2f8f::t_1cb63f20ec5ec6 90
+src/cmd/src/flownode.rs
+  s_65c3d8db9d2f8f::t_d239ad34af1319 53,83
+src/cmd/src/frontend.rs
+  s_65c3d8db9d2f8f::t_4d6205392f104b 62,89,661
+src/cmd/src/lib.rs
+  s_65c3d8db9d2f8f::t_40bc3a5c9b6f77 113-142
+src/cmd/src/metasrv.rs
+  s_65c3d8db9d2f8f::t_6017cd7fe85422 34,64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3123039d9660cfd18d83a012ae8d0145d39ad82e",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
