@@ -2232,6 +2232,7 @@ dependencies = [
  "file-engine",
  "flow",
  "frontend",
+ "frontend-server",
  "futures",
  "hex",
  "human-panic",
@@ -5803,7 +5804,6 @@ dependencies = [
  "futures",
  "hostname 0.4.1",
  "humantime-serde",
- "hyper-util",
  "lazy_static",
  "log-query",
  "meta-client",
@@ -5823,6 +5823,7 @@ dependencies = [
  "serde",
  "serde_json",
  "servers",
+ "servers-api",
  "session",
  "snafu 0.8.6",
  "sql",
@@ -5837,6 +5838,39 @@ dependencies = [
  "tonic 0.14.2",
  "tower 0.5.2",
  "tracing",
+]
+
+[[package]]
+name = "frontend-server"
+version = "1.4.0-beta.1"
+dependencies = [
+ "api",
+ "arrow-flight",
+ "async-trait",
+ "auth",
+ "axum 0.8.4",
+ "client",
+ "common-base",
+ "common-catalog",
+ "common-config",
+ "common-error",
+ "common-grpc",
+ "common-meta",
+ "common-runtime",
+ "common-stat",
+ "common-telemetry",
+ "frontend",
+ "futures",
+ "hyper-util",
+ "meta-client",
+ "reqwest 0.13.4",
+ "serde_json",
+ "servers",
+ "session",
+ "snafu 0.8.6",
+ "tokio",
+ "tonic 0.14.2",
+ "tower 0.5.2",
 ]
 
 [[package]]
@@ -15655,6 +15689,7 @@ dependencies = [
  "flate2",
  "flow",
  "frontend",
+ "frontend-server",
  "futures",
  "futures-util",
  "hex",

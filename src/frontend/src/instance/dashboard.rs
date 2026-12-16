@@ -42,11 +42,11 @@ use datafusion::logical_expr::col;
 use datafusion_expr::{DmlStatement, LogicalPlan, LogicalPlanBuilder, lit};
 use datatypes::arrow::array::{Array, AsArray};
 use query::QueryEngine;
-use servers::error::{
+use servers_api::error::{
     CollectRecordbatchSnafu, DataFusionSnafu, ExecuteQuerySnafu, NotSupportedSnafu,
     TableNotFoundSnafu,
 };
-use servers::query_handler::DashboardDefinition;
+use servers_api::query_handler::DashboardDefinition;
 use session::context::{QueryContextBuilder, QueryContextRef};
 use snafu::{OptionExt, ResultExt};
 use table::TableRef;
@@ -181,7 +181,7 @@ impl Instance {
     async fn create_dashboard_table_if_not_exists(
         &self,
         ctx: QueryContextRef,
-    ) -> servers::error::Result<TableRef> {
+    ) -> servers_api::error::Result<TableRef> {
         let catalog = ctx.current_catalog();
 
         if let Some(table) = self
@@ -251,7 +251,7 @@ impl Instance {
         name: &str,
         definition: &str,
         query_ctx: QueryContextRef,
-    ) -> servers::error::Result<()> {
+    ) -> servers_api::error::Result<()> {
         let table = self
             .create_dashboard_table_if_not_exists(query_ctx.clone())
             .await?;
@@ -302,7 +302,7 @@ impl Instance {
     async fn list_dashboards(
         &self,
         query_ctx: QueryContextRef,
-    ) -> servers::error::Result<Vec<DashboardDefinition>> {
+    ) -> servers_api::error::Result<Vec<DashboardDefinition>> {
         let table = if let Some(table) = self
             .catalog_manager
             .table(
@@ -386,7 +386,7 @@ impl Instance {
     async fn dashboard_table_for_delete(
         &self,
         ctx: QueryContextRef,
-    ) -> servers::error::Result<TableRef> {
+    ) -> servers_api::error::Result<TableRef> {
         let table = self
             .create_dashboard_table_if_not_exists(ctx.clone())
             .await?;
@@ -413,7 +413,7 @@ impl Instance {
         &self,
         name: &str,
         query_ctx: QueryContextRef,
-    ) -> servers::error::Result<()> {
+    ) -> servers_api::error::Result<()> {
         let table = self.dashboard_table_for_delete(query_ctx).await?;
         let table_info = table.table_info();
 
@@ -464,13 +464,13 @@ impl Instance {
 }
 
 #[async_trait]
-impl servers::query_handler::DashboardHandler for Instance {
+impl servers_api::query_handler::DashboardHandler for Instance {
     async fn save(
         &self,
         name: &str,
         definition: &str,
         ctx: QueryContextRef,
-    ) -> servers::error::Result<()> {
+    ) -> servers_api::error::Result<()> {
         self.check_permission(
             &ctx,
             PermissionReq::Dashboard {
@@ -482,7 +482,10 @@ impl servers::query_handler::DashboardHandler for Instance {
         self.insert_dashboard(name, definition, ctx).await
     }
 
-    async fn list(&self, ctx: QueryContextRef) -> servers::error::Result<Vec<DashboardDefinition>> {
+    async fn list(
+        &self,
+        ctx: QueryContextRef,
+    ) -> servers_api::error::Result<Vec<DashboardDefinition>> {
         self.check_permission(
             &ctx,
             PermissionReq::Dashboard {
@@ -515,7 +518,7 @@ impl servers::query_handler::DashboardHandler for Instance {
         Ok(allowed)
     }
 
-    async fn delete(&self, name: &str, ctx: QueryContextRef) -> servers::error::Result<()> {
+    async fn delete(&self, name: &str, ctx: QueryContextRef) -> servers_api::error::Result<()> {
         self.check_permission(
             &ctx,
             PermissionReq::Dashboard {

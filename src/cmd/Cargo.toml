@@ -84,6 +84,7 @@ datanode.workspace = true
 datatypes.workspace = true
 flow.workspace = true
 frontend = { workspace = true, default-features = false }
+frontend-server.workspace = true
 futures.workspace = true
 hex.workspace = true
 human-panic = "2.0"

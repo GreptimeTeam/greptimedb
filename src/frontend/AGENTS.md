@@ -13,6 +13,9 @@ Prometheus, OpenTSDB), checks permissions, parses/plans SQL, and dispatches:
 reads go to the query engine (`query` crate), writes go to the inserter/deleter
 (`operator` crate).
 
+The `frontend-server` crate builds listeners around `Instance`. Keep the
+frontend library independent of concrete listener builders.
+
 Boundary with `servers`: the `servers` crate implements the wire protocols and
 network I/O; `frontend` provides the business logic by implementing handler
 traits (`SqlQueryHandler`, `GrpcQueryHandler`, `InfluxdbLineProtocolHandler`,
@@ -32,7 +35,7 @@ remote datanodes via `operator`/`client`.
 | `instance/exemplar` | `src/frontend/src/instance/exemplar.rs` | Resolves and authorizes selector branches before bounded exemplar-table scans |
 | `instance/*` | `src/frontend/src/instance/` | Per-protocol handlers (`influxdb.rs`, `promql.rs`, `otlp/`, `jaeger.rs`, `logs.rs`, `prom_store.rs`, ...) |
 | `frontend` | `src/frontend/src/frontend.rs` | `Frontend` lifecycle wrapper (`FrontendOptions`, start/shutdown) |
-| `server` | `src/frontend/src/server.rs` | `Services`: builds and wires the protocol servers |
+| `frontend-server` | `src/frontend-server/src/lib.rs` | `FrontendServerBuilder`: builds and wires the protocol servers |
 | `heartbeat` | `src/frontend/src/heartbeat.rs` | Heartbeat to metasrv; handles suspend / cache invalidation |
 | `service_config` | `src/frontend/src/service_config/` | Per-protocol option structs |
 
@@ -74,7 +77,7 @@ including caches owned by pipeline and protocol handlers.
   The returned context covers chunks and derived writes while preserving WCU
   accounting and the original protocol channel.
 - Internal gRPC listeners mark requests with `Channel::Internal` in middleware
-  (`server.rs`), including requests handled by Enterprise Flight wrappers.
+  (`frontend-server`), including requests handled by Enterprise Flight wrappers.
 
 - **Flight bulk insert** (`instance/grpc.rs`): initializes on the first batch after
   the lazy schema handshake; checks permissions and reconciles missing columns
@@ -118,7 +121,7 @@ including caches owned by pipeline and protocol handlers.
   inserter, with no batcher attached, sends the prepared bulk writes to datanodes,
   avoiding recursive batching. The batcher handles successful-write Flow notifications.
   `FrontendBuilder` creates the write memory limiter shared by conversion admission
-  and the protocol servers wired by `Services`. Conversion admission includes the
+  and the protocol servers wired by `FrontendServerBuilder`. Conversion admission includes the
   request's live transport and retained decoder reservations in its fit check;
   previously queued Arrow batches remain transient contention.
 
@@ -141,7 +144,7 @@ including caches owned by pipeline and protocol handlers.
 ## Testing
 
 ```bash
-cargo nextest run -p frontend
+cargo nextest run -p frontend -p frontend-server
 ```
 
 ## Gotchas

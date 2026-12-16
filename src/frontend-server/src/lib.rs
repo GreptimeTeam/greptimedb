@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Network listener construction for standalone and distributed frontends.
+
+#[cfg(test)]
+mod lifecycle_tests;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +31,10 @@ use axum::routing::post;
 use common_base::Plugins;
 use common_config::Configurable;
 use common_telemetry::{info, warn};
+use frontend::error::{self, Result, StartServerSnafu, TomlFormatSnafu};
+use frontend::frontend::FrontendOptions;
+use frontend::instance::Instance;
+use frontend::service_config::PromStoreOptions;
 use meta_client::MetaClientOptions;
 use servers::batcher::{BatchingProtocol, pending_rows_batch_sync_enabled};
 use servers::error::Error as ServerError;
@@ -50,12 +59,8 @@ use session::context::Channel;
 use snafu::ResultExt;
 use tonic::Status;
 
-use crate::error::{self, Result, StartServerSnafu, TomlFormatSnafu};
-use crate::frontend::FrontendOptions;
-use crate::instance::Instance;
-use crate::service_config::PromStoreOptions;
-
-pub struct Services<T>
+/// Builds the enabled protocol listeners around a shared frontend instance.
+pub struct FrontendServerBuilder<T>
 where
     T: Into<FrontendOptions> + Configurable + Clone,
 {
@@ -69,7 +74,7 @@ where
     pub server_memory_limiter: ServerMemoryLimiter,
 }
 
-impl<T> Services<T>
+impl<T> FrontendServerBuilder<T>
 where
     T: Into<FrontendOptions> + Configurable + Clone,
 {
@@ -567,18 +572,18 @@ mod tests {
     use auth::{UserProviderRef, static_user_provider_from_option};
     use client::{Client, Database};
     use common_grpc::channel_manager::ChannelManager;
+    use frontend::instance::builder::FrontendBuilder;
     use meta_client::client::MetaClientBuilder;
     use reqwest::header::{ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_METHOD, ORIGIN};
     use servers::grpc::GRPC_SERVER;
     use servers::grpc::flight::{FlightCraft, FlightCraftRef, TonicStream};
     use tonic::{Code, Request, Response, Status, Streaming};
 
-    use crate::instance::builder::FrontendBuilder;
-    use crate::server::*;
+    use super::*;
 
     #[tokio::test]
     async fn test_logical_batcher_shared_without_prom_endpoint() {
-        use crate::service_config::BatcherOptions;
+        use frontend::service_config::BatcherOptions;
         let mut options = FrontendOptions::default();
         options.prom_store.enable = false;
         options.pending_rows_batcher.logical_table = Some(BatcherOptions {
@@ -602,7 +607,8 @@ mod tests {
         instance.init_logical_batcher(&disabled_options);
         assert!(instance.logical_batcher().is_none());
 
-        let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+        let services =
+            FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
         let batcher = instance.logical_batcher().unwrap().clone();
         instance.init_logical_batcher(&options);
         assert!(Arc::ptr_eq(&batcher, instance.logical_batcher().unwrap()));
@@ -617,7 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_prom_logical_batcher_endpoint_selection() {
-        use crate::service_config::BatcherOptions;
+        use frontend::service_config::BatcherOptions;
 
         for (http_prom, postgres, metric_engine, expected) in [
             (false, false, true, false),
@@ -657,7 +663,7 @@ mod tests {
 
     #[test]
     fn test_logical_batcher_http_timeout_and_prom_disable() {
-        use crate::service_config::pending_rows_batcher::BatcherOptions;
+        use frontend::service_config::pending_rows_batcher::BatcherOptions;
         let mut opts = FrontendOptions::default();
         opts.http.timeout = Duration::from_secs(1);
         opts.prom_store.pending_rows_flush_interval = Duration::from_secs(2);
@@ -977,11 +983,11 @@ mod tests {
             },
             grpc: GrpcOptions::default().with_bind_addr("127.0.0.1:0"),
             internal_grpc: Some(GrpcOptions::default().with_bind_addr("127.0.0.1:0")),
-            mysql: crate::service_config::MysqlOptions {
+            mysql: frontend::service_config::MysqlOptions {
                 enable: false,
                 ..Default::default()
             },
-            postgres: crate::service_config::PostgresOptions {
+            postgres: frontend::service_config::PostgresOptions {
                 enable: false,
                 ..Default::default()
             },
@@ -1019,7 +1025,7 @@ mod tests {
             do_put_calls: AtomicUsize::new(0),
         });
         let internal_flight_handler_ref = internal_flight_handler.clone() as FlightCraftRef;
-        let mut services = Services::new(options, instance, plugins)
+        let mut services = FrontendServerBuilder::new(options, instance, plugins)
             .with_flight_handler(public_flight_handler)
             .with_internal_flight_handler(internal_flight_handler_ref)
             .build()
@@ -1076,33 +1082,22 @@ mod tests {
 
     /// One frontend whose rollup cache holds exactly one span, with an HTTP listener
     /// that authenticates `greptime:greptime` when `secured` is set.
-    async fn reset_endpoint_services(
-        secured: bool,
-    ) -> (
-        ServerHandlers,
-        std::net::SocketAddr,
-        Arc<crate::promql_query_cache::PromqlRollupCache>,
-    ) {
-        use common_recordbatch::RecordBatches;
-
-        use crate::promql_query_cache::Fill;
-        use crate::promql_query_cache::test_support::{identity, span};
-
+    async fn reset_endpoint_services(secured: bool) -> (ServerHandlers, SocketAddr, Arc<Instance>) {
         let options = FrontendOptions {
             http: HttpOptions {
                 addr: "127.0.0.1:0".to_string(),
                 ..Default::default()
             },
             grpc: GrpcOptions::default().with_bind_addr("127.0.0.1:0"),
-            mysql: crate::service_config::MysqlOptions {
+            mysql: frontend::service_config::MysqlOptions {
                 enable: false,
                 ..Default::default()
             },
-            postgres: crate::service_config::PostgresOptions {
+            postgres: frontend::service_config::PostgresOptions {
                 enable: false,
                 ..Default::default()
             },
-            promql_rollup_cache: crate::service_config::PromqlRollupCacheOptions {
+            promql_rollup_cache: frontend::service_config::PromqlRollupCacheOptions {
                 enable: true,
                 ..Default::default()
             },
@@ -1119,15 +1114,8 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let cache = instance
-            .promql_rollup_cache()
-            .expect("enabling the cache installs one")
-            .clone();
-        cache.publish(
-            &Arc::new(identity()),
-            Fill::new(span(0, 5), RecordBatches::empty()),
-        );
-        assert_eq!(1, cache.entry_count());
+        instance.seed_promql_rollup_cache();
+        assert_eq!(1, instance.promql_rollup_cache().unwrap().entry_count());
 
         let plugins = Plugins::default();
         if secured {
@@ -1136,10 +1124,12 @@ mod tests {
                     .unwrap();
             plugins.insert::<UserProviderRef>(Arc::new(provider));
         }
-        let mut services = Services::new(options, instance, plugins).build().unwrap();
+        let mut services = FrontendServerBuilder::new(options, instance.clone(), plugins)
+            .build()
+            .unwrap();
         services.start_all().await.unwrap();
         let addr = services.addr(servers::http::HTTP_SERVER).unwrap();
-        (services, addr, cache)
+        (services, addr, instance)
     }
 
     #[tokio::test]
@@ -1147,7 +1137,8 @@ mod tests {
         // With a user provider configured, the reset is behind the same `check_http_auth`
         // layer as `/debug/log_level`: an unauthenticated request is rejected and its
         // credentials are what the layer checks.
-        let (mut services, addr, cache) = reset_endpoint_services(true).await;
+        let (mut services, addr, instance) = reset_endpoint_services(true).await;
+        let cache = instance.promql_rollup_cache().unwrap();
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/debug/reset_promql_rollup_cache");
         let rejected = client.post(&url).send().await.unwrap();
@@ -1165,7 +1156,8 @@ mod tests {
 
         // Without one, the layer is the pass-through every `/debug` route has: the reset
         // is operational-route auth, not an admin boundary.
-        let (mut services, addr, cache) = reset_endpoint_services(false).await;
+        let (mut services, addr, instance) = reset_endpoint_services(false).await;
+        let cache = instance.promql_rollup_cache().unwrap();
         let response = client
             .post(format!("http://{addr}/debug/reset_promql_rollup_cache"))
             .send()
@@ -1185,11 +1177,11 @@ mod tests {
                 ..Default::default()
             },
             grpc: GrpcOptions::default().with_bind_addr("127.0.0.1:0"),
-            mysql: crate::service_config::MysqlOptions {
+            mysql: frontend::service_config::MysqlOptions {
                 enable: false,
                 ..Default::default()
             },
-            postgres: crate::service_config::PostgresOptions {
+            postgres: frontend::service_config::PostgresOptions {
                 enable: false,
                 ..Default::default()
             },
@@ -1206,7 +1198,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let mut services = Services::new(options, instance, Default::default())
+        let mut services = FrontendServerBuilder::new(options, instance, Default::default())
             .build()
             .unwrap();
 
@@ -1239,11 +1231,11 @@ mod tests {
                 enable_cors: true,
                 ..GrpcOptions::default().with_bind_addr("127.0.0.1:0")
             }),
-            mysql: crate::service_config::MysqlOptions {
+            mysql: frontend::service_config::MysqlOptions {
                 enable: false,
                 ..Default::default()
             },
-            postgres: crate::service_config::PostgresOptions {
+            postgres: frontend::service_config::PostgresOptions {
                 enable: false,
                 ..Default::default()
             },
@@ -1260,7 +1252,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let mut services = Services::new(options, instance, Default::default())
+        let mut services = FrontendServerBuilder::new(options, instance, Default::default())
             .build()
             .unwrap();
 
@@ -1354,7 +1346,7 @@ mod tests {
                 .route("/status/test/extra", get(|| async { "ok" }))
         });
 
-        let services = Services::new(options.clone(), instance, plugins);
+        let services = FrontendServerBuilder::new(options.clone(), instance, plugins);
         let server = services
             .http_server_builder(&options, services.server_memory_limiter.clone())
             .build();

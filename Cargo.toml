@@ -50,6 +50,7 @@ members = [
     "src/file-engine",
     "src/flow",
     "src/frontend",
+    "src/frontend-server",
     "src/index",
     "src/log-query",
     "src/log-store",
@@ -373,6 +374,7 @@ datatypes = { path = "src/datatypes" }
 file-engine = { path = "src/file-engine" }
 flow = { path = "src/flow" }
 frontend = { path = "src/frontend", default-features = false }
+frontend-server = { path = "src/frontend-server" }
 index = { path = "src/index" }
 log-query = { path = "src/log-query" }
 log-store = { path = "src/log-store" }
