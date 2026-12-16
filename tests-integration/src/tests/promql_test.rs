@@ -11254,50 +11254,36 @@ async fn native_promql_discovery_shared_scan_scale(
         }
     };
 
-    for (case, selector, selected, expected) in &prepared {
-        observer.clear();
-        let (_, rows) = native_labelled_rows(discovery_query(instance, selector).await).await;
-        let scan_count = observed_series_scans(observer).len();
-        assert_eq!(
-            scan_count,
-            1,
-            "{case} before flush: expected one SeriesScanExec for {} selected metrics",
-            selected.len()
-        );
-        assert!(
-            observed_physical_nodes(observer)
-                .iter()
-                .any(|node| node.name() == "FusedSeriesExec"),
-            "{case} before flush: the discovered selector did not reach the fused node"
-        );
-        assert_rows(&rows, expected, &format!("{case} before flush"));
+    for (phase, flush) in [("before flush", false), ("after flush", true)] {
+        if flush {
+            execute_all(
+                instance,
+                &format!("ADMIN FLUSH_TABLE('{physical}')"),
+                QueryContext::arc(),
+            )
+            .await;
+        }
+        for (case, selector, selected, expected) in &prepared {
+            observer.clear();
+            let (_, rows) = native_labelled_rows(discovery_query(instance, selector).await).await;
+            let scan_count = observed_series_scans(observer).len();
+            assert_eq!(
+                scan_count,
+                1,
+                "{case} {phase}: expected one SeriesScanExec for {} selected metrics",
+                selected.len()
+            );
+            assert!(
+                observed_physical_nodes(observer)
+                    .iter()
+                    .any(|node| node.name() == "FusedSeriesExec"),
+                "{case} {phase}: the discovered selector did not reach the fused node"
+            );
+            assert_rows(&rows, expected, &format!("{case} {phase}"));
+        }
     }
 
-    execute_all(
-        instance,
-        &format!("ADMIN FLUSH_TABLE('{physical}')"),
-        QueryContext::arc(),
-    )
-    .await;
-
-    for (case, selector, selected, expected) in &prepared {
-        observer.clear();
-        let (_, rows) = native_labelled_rows(discovery_query(instance, selector).await).await;
-        let scan_count = observed_series_scans(observer).len();
-        assert_eq!(
-            scan_count,
-            1,
-            "{case} after flush: expected one SeriesScanExec for {} selected metrics",
-            selected.len()
-        );
-        assert!(
-            observed_physical_nodes(observer)
-                .iter()
-                .any(|node| node.name() == "FusedSeriesExec"),
-            "{case} after flush: the discovered selector did not reach the fused node"
-        );
-        assert_rows(&rows, expected, &format!("{case} after flush"));
-
+    for (case, selector, selected, _) in &prepared {
         observer.clear();
         let (_, groups) = native_labelled_rows(
             discovery_query(instance, &format!("sum by (__name__) ({selector})")).await,
@@ -11355,18 +11341,17 @@ async fn native_promql_discovery_shared_scan_129_metrics() {
 /// fixture, while excluding `native_scale_control`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "opt-in: creates 10,000 logical metric tables and 20,000 rows"]
-async fn native_promql_discovery_shared_scan_10000_metrics_narrow_subset() {
+async fn native_promql_discovery_shared_scan_10000_metrics() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_discovery_shared_scan_10000",
     ))
     .await;
     let instance = standalone.fe_instance().clone();
-    let narrow_values = [0usize, 5_000, 9_999];
-    let narrow: &[usize] = &narrow_values;
+    let narrow = [0usize, 5_000, 9_999];
     let all = (0..10_000).collect::<Vec<_>>();
     let cases: &[(&str, &[usize], &str)] = &[
-        ("narrow 3", narrow, r"^native_scale_(0000|5000|9999)$"),
+        ("narrow 3", &narrow[..], r"^native_scale_(0000|5000|9999)$"),
         ("all 10,000", all.as_slice(), r"^native_scale_[0-9]{4}$"),
     ];
     native_promql_discovery_shared_scan_scale(&instance, &observer, 10_000, cases).await;
