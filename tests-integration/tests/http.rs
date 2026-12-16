@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -2867,6 +2868,165 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         executes_fused_series(&observer.take_plan()),
         "range bare selector did not execute the native route"
     );
+
+    instance.guard.remove_all().await;
+}
+
+/// Native non-bare expressions with several discovery selectors are evaluated as written and
+/// authorized per discovered table, while operation, static target, legacy and bare-selector
+/// gates remain enforced.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_native_multi_discovery_permissions() {
+    struct Checker {
+        deny_operation: AtomicBool,
+    }
+
+    impl auth::PermissionChecker for Checker {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            if self.deny_operation.load(Ordering::Relaxed)
+                && matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY))
+            {
+                return Ok(auth::PermissionResp::Reject);
+            }
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY))
+                && (self.deny_operation.load(Ordering::Relaxed)
+                    || match targets {
+                        auth::PermissionTableTargets::Unresolved => true,
+                        auth::PermissionTableTargets::Resolved(targets) => {
+                            targets.iter().any(|target| target.table == "deny_secret")
+                        }
+                    });
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    async fn query_range(client: &TestClient, query: &str, native: bool) -> TestResponse {
+        client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
+                encode(query)
+            ))
+            .header(
+                "x-greptime-hints",
+                if native {
+                    "query.experimental_native_promql=true"
+                } else {
+                    "query.experimental_native_promql=false"
+                },
+            )
+            .send()
+            .await
+    }
+
+    async fn assert_denied(client: &TestClient, query: &str, native: bool, context: &str) {
+        let res = query_range(client, query, native).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(body.status, "error", "{context}");
+        assert_eq!(
+            body.error_type.as_deref(),
+            Some("PermissionDenied"),
+            "{context}"
+        );
+    }
+
+    let checker = Arc::new(Checker {
+        deny_operation: AtomicBool::new(false),
+    });
+    let observer = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(checker.clone());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance = native_promql_standalone(
+        "prom_native_multi_discovery_permissions",
+        StorageType::File,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE perm_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE allow_left_1 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_left_2 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_right_1 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE allow_right_2 (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "CREATE TABLE deny_secret (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'perm_phy')",
+        "INSERT INTO allow_left_1 (host, val, ts) VALUES ('h', 1, 0)",
+        "INSERT INTO allow_left_2 (host, val, ts) VALUES ('h', 2, 0)",
+        "INSERT INTO allow_right_1 (host, val, ts) VALUES ('h', 10, 0)",
+        "INSERT INTO allow_right_2 (host, val, ts) VALUES ('h', 20, 0)",
+        "INSERT INTO deny_secret (host, val, ts) VALUES ('h', 1000, 0)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    let dual_regex = r#"sum({__name__=~"allow_left_.*"}) + sum({__name__=~"allow_right_.*"})"#;
+    let restricted =
+        r#"sum({__name__=~"allow_left_.*|deny_secret"}) + sum({__name__=~"allow_right_.*"})"#;
+    let expected = json!({
+        "resultType": "matrix",
+        "result": [{"metric": {}, "values": [[0.0, "33.0"]]}]
+    });
+    for query in [dual_regex, restricted] {
+        let res = query_range(&client, query, true).await;
+        assert_eq!(res.status(), StatusCode::OK, "{query}");
+        let text = res.text().await;
+        assert!(
+            !text.contains("deny_secret") && !text.contains("1000"),
+            "{query}: {text}"
+        );
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&text).unwrap();
+        assert_eq!(body.status, "success", "{query}: {:?}", body.error);
+        assert_eq!(
+            serde_json::to_value(&body.data).unwrap(),
+            expected,
+            "{query}"
+        );
+        assert!(
+            executes_fused_series(&observer.take_plan()),
+            "{query} did not execute the native fused-series route"
+        );
+    }
+
+    let static_denied =
+        r#"deny_secret + {__name__=~"allow_left_.*"} + {__name__=~"allow_right_.*"}"#;
+    assert_denied(&client, static_denied, true, static_denied).await;
+
+    checker.deny_operation.store(true, Ordering::Relaxed);
+    assert_denied(&client, dual_regex, true, "denied operation").await;
+    checker.deny_operation.store(false, Ordering::Relaxed);
+
+    let unresolvable = r#"sum({__name__=~"allow_left_.*"}) + info(allow_left_1, {__schema__="public", version="v1"})"#;
+    assert_denied(&client, unresolvable, true, unresolvable).await;
+
+    assert_denied(&client, dual_regex, false, "legacy dual regex").await;
+
+    let bare = r#"{__name__=~"allow_left_.*|deny_secret"}"#;
+    assert_denied(&client, bare, true, "native bare selector").await;
 
     instance.guard.remove_all().await;
 }

@@ -732,21 +732,21 @@ async fn evaluate_promql_query(
             .check_query_target_permission(static_targets, &query_ctx)
             .await
     );
-    if unresolved_selectors != 1 {
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx)
-                .await
-        );
-        return endpoint.evaluate(handler, prom_query, query_ctx).await;
-    }
-
     // A non-bare multi-metric expression is one statement: the fused-series plan answers it as
     // written and authorizes the tables it discovers itself. A bare selector keeps the expansion
     // below, since metrics it discovers may carry different value fields and time units.
     let fused_series_planner =
         try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await);
     if fused_series_planner && !is_bare_selector(prom_query.expr()) {
+        return endpoint.evaluate(handler, prom_query, query_ctx).await;
+    }
+
+    if unresolved_selectors != 1 {
+        try_call_return_response!(
+            handler
+                .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx)
+                .await
+        );
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
@@ -3926,6 +3926,50 @@ mod tests {
             );
             assert!(queries.is_empty(), "{query}: {queries:?}");
         }
+    }
+
+    /// Several discovery selectors are one native statement: they are not expanded through the
+    /// first selector's matcher, while operation and static target checks still run before it.
+    #[tokio::test]
+    async fn native_multi_discovery_expression_delegates_without_expanding_selectors() {
+        let query = r#"scalar({__name__=~"cpu_.*"} + {__name__=~"mem_.*"})"#;
+        let handler = recording_handler(&["cpu_user", "cpu_system"], true);
+        let (response, queries) = evaluated_range_query(handler.clone(), query, Some(true)).await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        assert_eq!(vec![query.to_string()], queries, "{query}");
+        assert!(handler.query_permission_batches().is_empty(), "{query}");
+
+        let mut denied = recording_handler(&[], true);
+        Arc::get_mut(&mut denied).unwrap().denied_table = Some("denied");
+        let query = r#"denied + {__name__=~"cpu_.*"} + {__name__=~"mem_.*"}"#;
+        let (response, queries) = evaluated_range_query(denied, query, Some(true)).await;
+        assert_eq!(
+            Some(StatusCode::PermissionDenied),
+            response.status_code,
+            "{query}"
+        );
+        assert!(queries.is_empty(), "{query}: {queries:?}");
+
+        let mut deny_operation = recording_handler(&[], true);
+        Arc::get_mut(&mut deny_operation).unwrap().deny_operation = true;
+        let query = r#"scalar({__name__=~"cpu_.*"} + {__name__=~"mem_.*"})"#;
+        let (response, queries) = evaluated_range_query(deny_operation, query, Some(true)).await;
+        assert_eq!(
+            Some(StatusCode::PermissionDenied),
+            response.status_code,
+            "{query}"
+        );
+        assert!(queries.is_empty(), "{query}: {queries:?}");
+
+        let query = r#"scalar({__name__=~"cpu_.*"} + {__name__=~"mem_.*"})"#;
+        let handler = recording_handler(&["cpu_user", "cpu_system"], false);
+        let (response, queries) = evaluated_range_query(handler, query, Some(true)).await;
+        assert_eq!(
+            Some(StatusCode::PermissionDenied),
+            response.status_code,
+            "{query}"
+        );
+        assert!(queries.is_empty(), "{query}: {queries:?}");
     }
 
     #[tokio::test]
