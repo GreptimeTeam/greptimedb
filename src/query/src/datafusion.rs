@@ -777,16 +777,8 @@ impl DatafusionQueryEngine {
                 }
 
                 let remote_schema = node.remote_input().schema();
-                if node.schema().as_ref() != remote_schema.as_ref() {
-                    return None;
-                }
                 let projection_sources = match projection {
                     Some(projection) => {
-                        if projection.expr.len() != projection.schema.fields().len()
-                            || projection.input.schema().as_ref() != remote_schema.as_ref()
-                        {
-                            return None;
-                        }
                         let mut sources = Vec::with_capacity(projection.expr.len());
                         for expr in &projection.expr {
                             let mut expr = expr;
@@ -831,17 +823,11 @@ impl DatafusionQueryEngine {
                     input: Arc::new(remote_input.clone()),
                     fetch: Some(fetch),
                 });
-                if sorted_remote.schema().as_ref() != remote_schema.as_ref() {
-                    return None;
-                }
                 let updated = MaterializeBroadcastJoin::new(
                     sorted_remote,
                     node.build_input().clone(),
                     node.probe_routing().clone(),
                 );
-                if updated.schema().as_ref() != node.schema().as_ref() {
-                    return None;
-                }
                 let updated = updated.into_logical_plan();
                 let input = match projection {
                     Some(projection) => {
@@ -861,11 +847,9 @@ impl DatafusionQueryEngine {
                 build_plan,
                 probe.merge_scan.input().clone(),
             );
-            let replacement = broadcast.clone().into_logical_plan();
 
             struct Replace {
                 original: Join,
-                replacement: LogicalPlan,
                 broadcast: MaterializeBroadcastJoin,
             }
             impl TreeNodeRewriter for Replace {
@@ -877,7 +861,7 @@ impl DatafusionQueryEngine {
                     if let LogicalPlan::Join(join) = &plan
                         && *join == self.original
                     {
-                        return Ok(Transformed::yes(self.replacement.clone()));
+                        return Ok(Transformed::yes(self.broadcast.clone().into_logical_plan()));
                     }
                     if let LogicalPlan::Sort(sort) = &plan
                         && let Some(updated) = local_topk_over_broadcast(sort, &self.broadcast)
@@ -890,7 +874,6 @@ impl DatafusionQueryEngine {
             return Ok(optimized_plan
                 .rewrite(&mut Replace {
                     original: original_join,
-                    replacement,
                     broadcast,
                 })?
                 .data);
@@ -6621,10 +6604,10 @@ mod tests {
         );
     }
 
-    /// An unsafe or unencodable bounded sort keeps the original broadcast stage, without a local
-    /// TopK in the remote join: an aggregate, filter or computed projection between the sort and
-    /// the join, an order key that is not a column, and an unbounded or non-positive fetch all
-    /// stay on the frontend.
+    /// An unsafe bounded sort keeps the original broadcast stage, without a local TopK in the
+    /// remote join: an aggregate, filter or computed projection between the sort and the join, an
+    /// order key that is not a column, and a fetch that is unbounded or non-positive or above
+    /// `i64::MAX` all stay on the frontend.
     #[tokio::test]
     async fn test_materialize_broadcast_rejects_unsafe_local_topk() {
         common_telemetry::init_default_ut_logging();

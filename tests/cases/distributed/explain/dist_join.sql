@@ -267,7 +267,7 @@ ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
 -- A bounded sort above the broadcast join keeps an independent local TopK in every probe
 -- region: each region returns its first `offset + limit` rows and the frontend sort, limit and
--- offset merge them. The NULLS FIRST order puts the unmatched build rows first, and the offset
+-- offset merge them. The NULLS FIRST order puts the unmatched probe rows first, and the offset
 -- window spans the probe region of `p_id = 101` and the region of `p_id < 100`.
 -- This EXPLAIN uses a wider bound than the result query below: a fetch of 12 exceeds the ten
 -- joined rows, so both streams drain and their terminal metrics are reported.
