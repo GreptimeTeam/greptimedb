@@ -26,6 +26,7 @@ use common_time::util::current_time_millis;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema as DtColumnSchema;
 use log_store::ObjectStoreLogStore;
+use log_store::error::Result as LogStoreResult;
 use log_store::noop::log_store::NoopLogStore;
 use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::metadata::ColumnMetadata;
@@ -52,6 +53,7 @@ use crate::engine::object_store_wal_test::{
 };
 use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit};
 use crate::region::MitoRegionRef;
+use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, put_rows, reopen_region,
@@ -187,6 +189,37 @@ async fn wait_drain(drain: test_hooks::ArmedHook<()>) {
         .await
         .expect("the worker never waited for its writes in flight")
         .unwrap();
+}
+
+/// Sends a write to `region_id` and returns once the worker has submitted it and has `inflight`
+/// batches in flight.
+async fn submit_write(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    request: RegionRequest,
+    inflight: usize,
+) -> JoinHandle<Result<AffectedRows, BoxedError>> {
+    let region = engine.get_region(region_id).unwrap();
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let write = send_request(engine, region_id, request);
+    assert_eq!(inflight, wait_paused(paused).await);
+    resume.send(()).unwrap();
+    write
+}
+
+/// Makes the next submission return a ticket that completes with what the sender sends.
+fn hold_next_ticket(
+    log_store: &MockLogStore,
+) -> oneshot::Sender<LogStoreResult<AppendBatchResponse>> {
+    let (ticket, pending) = oneshot::channel();
+    *log_store.pending_ticket.lock().unwrap() = Some(pending);
+    ticket
+}
+
+fn appended(region_id: RegionId, last_entry_id: u64) -> LogStoreResult<AppendBatchResponse> {
+    Ok(AppendBatchResponse {
+        last_entry_ids: [(region_id, last_entry_id)].into_iter().collect(),
+    })
 }
 
 /// Waits until a write that may stall finishes, and returns its affected rows.
@@ -384,6 +417,58 @@ async fn test_skip_wal_write_behind_inflight_write() {
     assert!(rows.contains("| a     | 2.0     |"), "{rows}");
     let entry_ids = stored_entry_ids(&log_store, region_id).await;
     assert_eq!(entry_ids.last().copied(), Some(last_entry_id(&region)));
+}
+
+/// Writes of a region whose appends have completed go to the memtable together, and count toward
+/// the write buffer until all their rows are there.
+#[tokio::test]
+async fn test_completed_writes_share_a_memtable_write() {
+    let mut env = TestEnv::with_prefix("pipeline-shared-apply").await;
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    let put = |rows| put_request(rows_of(&schema, rows), false);
+    let requests = [
+        RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3)),
+        put(build_rows_for_key("a", 0, 1, 1)),
+        put(build_rows_for_key("a", 0, 1, 2)),
+        put(build_rows(10, 12)),
+    ];
+    let (mut tickets, mut writes) = (Vec::new(), Vec::new());
+    for (i, request) in requests.into_iter().enumerate() {
+        tickets.push(hold_next_ticket(&log_store));
+        writes.push(submit_write(&engine, region_id, request, i + 1).await);
+    }
+    let size = region.region_stats.inflight_write_bytes();
+    let mut barrier = arm_bulk_install_barrier(region_id, region.version_control.clone());
+
+    // The worker waits for the first append, which completes last.
+    for (i, ticket) in tickets.into_iter().enumerate().rev() {
+        ticket.send(appended(region_id, i as u64 + 1)).unwrap();
+    }
+    tokio::time::timeout(WAIT, barrier.wait_until_reached())
+        .await
+        .expect("the worker never installed the bulk insert");
+    // A memtable write installs the bulk inserts last.
+    assert_eq!(4, region.version().memtables.num_rows());
+    assert!(writes.iter().all(|write| !write.is_finished()));
+    assert_eq!(size, region.region_stats.inflight_write_bytes());
+    assert_eq!(0, region.version_control.committed_sequence());
+    barrier.release();
+
+    for (affected_rows, write) in [3, 1, 1, 2].into_iter().zip(writes) {
+        assert_eq!(affected_rows, wait_written(write).await);
+    }
+    assert_eq!(7, region.version_control.committed_sequence());
+    assert_eq!(4, last_entry_id(&region));
+    let rows = scan_rows(&engine, region_id).await;
+    assert!(rows.contains("| a     | 2.0     |"), "{rows}");
+    assert_eq!(6, count_rows(&engine, region_id).await);
 }
 
 /// Returns the size by which the write buffer accounts for a write of `rows`.
