@@ -1,0 +1,38 @@
+src/meta-client/src/client/load_balance.rs
+  s_cf0047a13c2e28::t_ace0e6ca5fa6b8 23,83
+  s_cf0047a13c2e28::t_61b67a1c33e3cd 50-60,62-73,75-80,84-86,88-90,92-95,99,166,189
+  s_cf0047a13c2e28::t_548e7fe018b0bb 74,81-82,87,91,96-98,100,120-122,132,150-165,167-188,190,198-203,205-209,228-233
+src/meta-client/src/client/util.rs
+  s_cf0047a13c2e28::t_61b67a1c33e3cd 24-35
+src/meta-client/src/client/metrics.rs
+  s_cf0047a13c2e28::t_ace0e6ca5fa6b8 15-24
+  s_cf0047a13c2e28::t_0ae93fea3099fd 1-14
+src/meta-client/src/client.rs
+  s_cf0047a13c2e28::t_ace0e6ca5fa6b8 20
+src/common/grpc/src/error.rs
+  s_cf0047a13c2e28::t_61b67a1c33e3cd 22,26-53
+  s_cf0047a13c2e28::t_be06c2f2bf4afe 163-194
+  s_cf0047a13c2e28::t_3bf7ed6266ada3 54
+src/meta-client/Cargo.toml
+  s_cf0047a13c2e28::t_ace0e6ca5fa6b8 23
+Cargo.lock
+  s_cf0047a13c2e28::t_c1460f4c11eacf 2625,8770
+src/common/grpc/Cargo.toml
+  s_cf0047a13c2e28::t_23535b980cd7e9 25
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e9e66d38bc7e40ec31fb3cd83271809cbd7dc506",
+  "prompts": {},
+  "sessions": {
+    "s_cf0047a13c2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a278d6-4729-7e62-9abb-aba015ed8a3f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
