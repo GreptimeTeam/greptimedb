@@ -5114,3 +5114,135 @@ fn a_subquery_of_an_empty_parent_grid_ignores_an_out_of_range_fold_offset() {
         assert_eq!((derived.start_ms, derived.step_ms), (start, 300_000));
     }
 }
+
+/// An `@`-anchored window reads only the first grid point; an empty grid has none, so a closing
+/// input still closes the series without deciding a row.
+#[test]
+fn an_anchored_window_on_an_empty_grid_closes_without_rows() {
+    let window = RangeWindow {
+        range_ms: 10,
+        offset_ms: 0,
+        anchor_ms: Some(5),
+        modifier: None,
+    };
+    for step_invariant in [true, false] {
+        let empty = grid(0, 10, 0);
+        let mut raw_evaluator = if step_invariant {
+            probe_evaluator(1, empty.clone(), window)
+        } else {
+            per_point_probe_evaluator(1, empty.clone(), window)
+        };
+        let chunks = collect_chunks(
+            &mut raw_evaluator,
+            &[chunk(&[(0, vec![Some(1.0)])], 1, 0, true)],
+        );
+        assert_eq!(
+            chunks.len(),
+            1,
+            "one closing chunk (step_invariant={step_invariant})"
+        );
+        assert!(
+            chunks[0].is_last,
+            "the series closes (step_invariant={step_invariant})"
+        );
+        assert_eq!(
+            chunks[0].series.time.len(),
+            0,
+            "no row is fabricated (step_invariant={step_invariant})"
+        );
+        raw_evaluator.finish().unwrap();
+
+        let schema = evaluated_schema(&empty);
+        let function = if step_invariant {
+            RangeFunction::SumOverTime
+        } else {
+            RangeFunction::PredictLinear(0.0)
+        };
+        let mut delivered_evaluator =
+            RangeEvaluator::try_new(&schema, empty.clone(), window, function).unwrap();
+        let closed = delivered_evaluator
+            .push_series(&empty_series(&schema, &empty, metric(0), 0), true)
+            .unwrap()
+            .expect("the closing delivery");
+        assert!(
+            closed.is_last,
+            "the delivery closes the series (step_invariant={step_invariant})"
+        );
+        assert!(
+            closed.series.time.is_empty(),
+            "no row is fabricated (step_invariant={step_invariant})"
+        );
+        delivered_evaluator.finish().unwrap();
+    }
+}
+
+/// An empty grid names no point for `@` to fold, so an anchor whose fold offset overflows does
+/// not fail construction or closing delivery.
+#[test]
+fn an_anchored_empty_grid_ignores_an_out_of_range_fold_offset() {
+    let extreme_anchor = 9_223_372_036_854_775;
+    for (start, anchor) in [
+        (i64::MIN + 1, extreme_anchor),
+        (extreme_anchor, i64::MIN + 1),
+    ] {
+        let empty = grid(start, 300_000, 0);
+        let window = RangeWindow {
+            range_ms: 60_000,
+            offset_ms: -1,
+            anchor_ms: Some(anchor),
+            modifier: None,
+        };
+        let nonempty = grid(start, 300_000, 1);
+        assert!(
+            super::fold_offset(nonempty.spec(), window).is_err(),
+            "the fixture does not overflow a non-empty fold offset"
+        );
+        for step_invariant in [true, false] {
+            let mut probe = if step_invariant {
+                probe_evaluator(1, empty.clone(), window)
+            } else {
+                per_point_probe_evaluator(1, empty.clone(), window)
+            };
+            let probed = collect_chunks(&mut probe, &[chunk(&[(0, vec![Some(1.0)])], 1, 0, true)]);
+            assert_eq!(
+                probed.len(),
+                1,
+                "one closing chunk (step_invariant={step_invariant})"
+            );
+            assert_eq!(
+                total_rows(&probed),
+                0,
+                "no row is fabricated (step_invariant={step_invariant})"
+            );
+            assert!(probed[0].is_last, "the series closes");
+            probe.finish().unwrap();
+
+            let function = if step_invariant {
+                RangeFunction::SumOverTime
+            } else {
+                RangeFunction::PredictLinear(0.0)
+            };
+            let mut evaluator =
+                RangeEvaluator::try_new(&raw_schema(1), empty.clone(), window, function)
+                    .unwrap_or_else(|error| {
+                        panic!("an empty grid failed on its fold offset: {error}")
+                    });
+            let closed = collect_chunks(
+                &mut evaluator,
+                &[chunk(&[(0, vec![Some(1.0)])], 1, 0, true)],
+            );
+            assert_eq!(
+                closed.len(),
+                1,
+                "one closing chunk (step_invariant={step_invariant})"
+            );
+            assert_eq!(
+                total_rows(&closed),
+                0,
+                "no row is fabricated (step_invariant={step_invariant})"
+            );
+            assert!(closed[0].is_last, "the series closes");
+            evaluator.finish().unwrap();
+        }
+    }
+}
