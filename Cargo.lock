@@ -2774,6 +2774,7 @@ version = "1.4.0-beta.1"
 dependencies = [
  "common-base",
  "common-grpc",
+ "common-plugins",
  "humantime-serde",
  "serde",
  "serde_json",
@@ -2782,6 +2783,10 @@ dependencies = [
 [[package]]
 name = "common-plugins"
 version = "1.4.0-beta.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "common-pprof"
@@ -8761,7 +8766,7 @@ dependencies = [
  "common-grpc",
  "common-macro",
  "common-meta",
- "common-options",
+ "common-plugins",
  "common-telemetry",
  "common-time",
  "futures",
