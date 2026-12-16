@@ -150,12 +150,6 @@ impl From<&str> for Column {
     }
 }
 
-impl Column {
-    pub(crate) fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 pub enum PrometheusResponse {
@@ -1291,7 +1285,7 @@ pub async fn label_values_query(
     if matches.is_empty() {
         selectors.push(MetadataSelector {
             query: String::new(),
-            schema: query_ctx.current_schema().to_string(),
+            schema: query_ctx.current_schema(),
             name_matchers: Vec::new(),
             matchers: Vec::new(),
             exact_metric: None,
@@ -1520,7 +1514,7 @@ fn normalize_match_selector(
         Ok(groups) => {
             for group in groups {
                 let schema = resolve_schema_from_matchers(&group.matchers)?
-                    .unwrap_or_else(|| query_ctx.current_schema().to_string());
+                    .unwrap_or_else(|| query_ctx.current_schema());
                 let exact_metric = exact_metric_name(&group.name_matchers)?;
                 let vector_selector = plain_selector(&group.name_matchers, &group.matchers);
                 selectors.push(MetadataSelector {
@@ -1544,7 +1538,7 @@ fn normalize_match_selector(
                 let schema = resolve_schema_from_matchers(&selector.matchers.matchers)
                     .ok()
                     .flatten()
-                    .unwrap_or_else(|| query_ctx.current_schema().to_string());
+                    .unwrap_or_else(|| query_ctx.current_schema());
                 let mut name_matchers = Vec::new();
                 if let Some(name) = &selector.name
                     && !name.is_empty()
@@ -1572,7 +1566,7 @@ fn normalize_match_selector(
 
             let name_matchers = selector.matchers.find_matchers(METRIC_NAME);
             let schema = resolve_schema_from_matchers(&selector.matchers.matchers)?
-                .unwrap_or_else(|| query_ctx.current_schema().to_string());
+                .unwrap_or_else(|| query_ctx.current_schema());
             let matchers = selector
                 .matchers
                 .matchers
