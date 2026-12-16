@@ -14526,6 +14526,69 @@ async fn run_subquery_offset_probe(
     rows
 }
 
+#[tokio::test]
+async fn selector_alternatives_filter_instant_and_range_samples() {
+    // Only host "a" is present. At 10s its value is 2.
+    for query in [
+        r#"on_grid{host="b" or host="c"}"#,
+        r#"on_grid{host="b" or host="c"} @ 0"#,
+        r#"on_grid{host="b" or host="c"}[15s]"#,
+        r#"sum_over_time(on_grid{host="b" or host="c"}[15s])"#,
+        r#"sum_over_time(on_grid{host="b" or host="c"}[15s] @ 0)"#,
+        r#"on_grid{host="a", missing="x" or host="b"}"#,
+    ] {
+        let rows = run_subquery_offset_probe(query, 10, 10, 1).await;
+        assert!(rows.is_empty(), "{query} returned {rows:?}");
+    }
+
+    for query in [
+        r#"on_grid{host="b" or host="a"}"#,
+        r#"on_grid{host="a" or host=~"a|b"}"#,
+        r#"on_grid{host="b" or host=~".*"}"#,
+        r#"on_grid{__field__="val", host="a" or __field__="val", host="b"}"#,
+    ] {
+        assert_eq!(
+            run_subquery_offset_probe(query, 10, 10, 1).await,
+            vec![(10_000, 2.0)],
+            "{query}"
+        );
+    }
+
+    let query = r#"on_grid{host="b" or host="a"}[15s]"#;
+    assert_eq!(
+        run_subquery_offset_probe(query, 10, 10, 1).await,
+        vec![(0, 1.0), (10_000, 2.0)]
+    );
+}
+
+#[tokio::test]
+async fn absent_does_not_publish_branch_local_labels() {
+    let query = r#"absent(on_grid{host="b" or host="c"})"#;
+    let plan = plan_subquery_offset_probe(query, 10, 10, 1).await.unwrap();
+    assert!(!plan.schema().has_column_with_unqualified_name("host"));
+    assert_eq!(
+        run_subquery_offset_probe(query, 10, 10, 1).await,
+        vec![(10_000, 1.0)]
+    );
+}
+
+#[tokio::test]
+async fn selector_alternatives_must_agree_on_the_scan() {
+    for query in [
+        r#"on_grid{__field__="val", host="a" or host="b"}"#,
+        r#"on_grid{__schema__="public", host="a" or host="b"}"#,
+        r#"{__name__="on_grid" or __name__="off_grid"}"#,
+    ] {
+        let error = plan_subquery_offset_probe(query, 10, 10, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::promql::error::Error::UnsupportedExpr { .. }),
+            "{query}: {error}"
+        );
+    }
+}
+
 /// Subquery windows that `subquery.sql` and `subquery_at_modifier.sql` do not pin.
 #[tokio::test]
 async fn subquery_inner_points_are_anchored_on_absolute_step_multiples() {
