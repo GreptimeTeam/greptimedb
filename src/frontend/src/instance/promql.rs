@@ -330,7 +330,8 @@ impl Instance {
                     continue;
                 }
                 if matches!(&purpose, MetadataPurpose::Series)
-                    && !name_matchers.is_empty()
+                    && name_matchers.len() == 1
+                    && name_matchers[0].op != MatchOp::Equal
                     && !legacy_names.is_empty()
                 {
                     legacy_queries.extend(legacy_prom_queries(
