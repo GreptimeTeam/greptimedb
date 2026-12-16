@@ -1,0 +1,20 @@
+src/datanode/src/heartbeat/handler.rs
+  s_65c3d8db9d2f8f::t_9f79e63ce347f4 68,71,75,229
+  s_65c3d8db9d2f8f::t_429e6f67e7bf85 235
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1453290a8e2264bacb8a19839ed7f506d78c20f6",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
