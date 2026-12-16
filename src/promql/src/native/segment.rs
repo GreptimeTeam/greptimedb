@@ -520,8 +520,36 @@ pub fn canonical_boundary_stages(
     if format == FusedOutputFormat::SeriesFrame {
         return Some((producer, output_tags));
     }
+    let plan = rows_consumer(
+        promql,
+        schema,
+        Arc::clone(grid),
+        time_index,
+        &output_tags,
+        metric.clone(),
+        output_schema,
+        producer,
+    )?;
+    Some((plan, output_tags))
+}
+
+/// Builds the rows consumer of an evaluated frame: the producer's frame as its one input.
+///
+/// `tags` are the labels the frame reports, and `metric_name` names the source metric only when a
+/// tag column carries it.
+#[allow(clippy::too_many_arguments)]
+fn rows_consumer(
+    promql: Arc<str>,
+    schema: &Arc<datatypes::series::samples::SeriesSchema>,
+    grid: Arc<EvalGrid>,
+    time_index: &str,
+    tags: &[String],
+    metric_name: Option<Arc<str>>,
+    output_schema: DFSchemaRef,
+    producer: LogicalPlan,
+) -> Option<LogicalPlan> {
     let evaluated = NativeType::Samples(Arc::clone(schema));
-    let consumer_tree = NativeTree::try_new(NativeNode {
+    let tree = NativeTree::try_new(NativeNode {
         expr: NativeExpr::Input(BoundInput {
             source_index: 0,
             output: evaluated.clone(),
@@ -532,31 +560,78 @@ pub fn canonical_boundary_stages(
     })
     .ok()?;
     // A frame names each series' own metric, so the binding names one only when a tag column does.
-    let consumer_metric = if output_tags.iter().any(|tag| tag == METRIC_NAME) {
-        metric.clone()
+    let metric_name = if tags.iter().any(|tag| tag == METRIC_NAME) {
+        metric_name
     } else {
         None
     };
     let consumer = FusedSeries::try_new_with_format(
-        Arc::clone(&promql),
-        consumer_tree,
+        promql,
+        tree,
         FusedSeriesBinding {
-            grid: Arc::clone(grid),
+            grid,
             time_index: time_index.to_string(),
-            tags: output_tags.clone(),
-            metric_name: consumer_metric,
+            tags: tags.to_vec(),
+            metric_name,
         },
         vec![producer],
         output_schema,
         FusedOutputFormat::PlainRows,
     )
     .ok()?;
-    Some((
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(consumer),
-        }),
-        output_tags,
-    ))
+    Some(LogicalPlan::Extension(Extension {
+        node: Arc::new(consumer),
+    }))
+}
+
+/// Lowers a per-series tree to a producer that runs where its scan is read and, for a rows
+/// statement, a consumer that reads the producer's evaluated frames.
+///
+/// A region plans the producer over a `SeriesScanExec`, whose whole-series contract hands each
+/// series to one scan partition; the binding must name the one metric that scan reads.
+/// `output_schema` is the rows layout the caller publishes for [`FusedOutputFormat::PlainRows`],
+/// and `frame_tags` are the labels the producer's root reports.
+pub fn evaluated_frame_stages(
+    promql: Arc<str>,
+    tree: NativeTree,
+    child: LogicalPlan,
+    binding: FusedSeriesBinding,
+    format: FusedOutputFormat,
+    output_schema: DFSchemaRef,
+    frame_tags: &[String],
+) -> Option<LogicalPlan> {
+    let NativeType::Samples(schema) = &tree.root().output else {
+        return None;
+    };
+    schema.eval_grid.as_ref()?;
+    let schema = Arc::clone(schema);
+    let frame = FusedSeries::series_frame_schema(&tree).ok()?;
+    let frame = DFSchema::try_from(frame.as_ref().clone()).ok()?;
+    let producer = FusedSeries::try_new_with_format(
+        Arc::clone(&promql),
+        tree,
+        binding.clone(),
+        vec![child],
+        Arc::new(frame),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .ok()?;
+    let producer = LogicalPlan::Extension(Extension {
+        node: Arc::new(producer),
+    });
+    if format == FusedOutputFormat::SeriesFrame {
+        return Some(producer);
+    }
+    rows_consumer(
+        promql,
+        &schema,
+        Arc::clone(&binding.grid),
+        &binding.time_index,
+        frame_tags,
+        binding.metric_name.clone(),
+        output_schema,
+        producer,
+    )
 }
 
 fn is_raw_series_source(plan: &LogicalPlan) -> bool {

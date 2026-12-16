@@ -89,6 +89,7 @@ use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCA
 use crate::options::{
     FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions, scan_read_policy,
 };
+use crate::promql::planner::native::direct_rate_window;
 use crate::query_engine::{DefaultSerializer, QueryEngineState};
 use crate::region_query::{RegionQueryHandlerRef, RegionReadLimiter};
 use crate::table_progress::RegionTableProgress;
@@ -114,7 +115,8 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
                     NativeType::AggregateState(_)
                 ) || (fused.format() == FusedOutputFormat::SeriesFrame
                     && matches!(fused.children(), [LogicalPlan::TableScan(_)])
-                    && isolated_candidate_ranking(fused.tree().root()))
+                    && (isolated_candidate_ranking(fused.tree().root())
+                        || direct_rate_window(fused.tree())))
             })))
     })
 }
@@ -918,8 +920,8 @@ impl MergeScanExec {
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
     ///
-    /// Refuses a region plan that exports native aggregate state or ranks isolated candidates
-    /// over such regions: the native planner places it on a route proof taken at logical
+    /// Refuses a regional `Partial`, isolated candidate ranking or direct `rate` window over
+    /// such regions: the native planner places it on a route proof taken at logical
     /// planning, and if the routes changed since, nothing above the regions can regroup a series
     /// split across them.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
