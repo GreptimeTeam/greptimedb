@@ -564,7 +564,14 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
         type Error = ();
 
         fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
-            self.complete &= match expr {
+            let complete = match expr {
+                PromExpr::Aggregate(aggregate) => {
+                    // promql-parser 0.10's walker omits aggregation parameters.
+                    if let Some(param) = &aggregate.param {
+                        let _ = walk_expr(self, param);
+                    }
+                    true
+                }
                 PromExpr::VectorSelector(selector)
                     if self
                         .default_info_selectors
@@ -585,6 +592,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
                 PromExpr::Extension(_) => false,
                 _ => true,
             };
+            self.complete &= complete;
             Ok(true)
         }
     }
@@ -908,6 +916,36 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
                 false,
                 vec!["cpu"],
             ),
+            (
+                "topk(scalar(limit_metric), requests)",
+                true,
+                vec!["limit_metric", "requests"],
+            ),
+            (
+                r#"quantile(scalar(topk(scalar(inner_limit), limit_metric)), requests)"#,
+                true,
+                vec!["inner_limit", "limit_metric", "requests"],
+            ),
+            (
+                r#"topk(scalar(limit_metric{__schema__="private"}), requests)"#,
+                true,
+                vec!["private.limit_metric", "requests"],
+            ),
+            (
+                r#"quantile(scalar(info(cpu)), requests)"#,
+                true,
+                vec!["cpu", "requests", "target_info"],
+            ),
+            (
+                r#"topk(scalar({__name__=~"limit.*"}), requests)"#,
+                false,
+                vec!["requests"],
+            ),
+            (
+                r#"quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#,
+                false,
+                vec!["limit_metric", "requests"],
+            ),
         ];
 
         for (promql, expected_complete, expected_tables) in testcases {
@@ -973,6 +1011,10 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
                 vec!["physical_metric"],
             ),
             (
+                "TQL EVAL (0, 10, '5s') quantile(scalar(limit_metric), requests)",
+                vec!["limit_metric", "requests"],
+            ),
+            (
                 "CREATE VIEW target AS SELECT * FROM physical_metric",
                 vec!["physical_metric", "target"],
             ),
@@ -1015,6 +1057,50 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
             .collect_vec();
         tables.sort();
         assert_eq!(vec!["allowed".to_string(), "denied".to_string()], tables);
+    }
+
+    #[test]
+    fn test_extract_tables_from_tql_aggregate_parameters() {
+        let sql = r#"
+WITH top AS (
+    TQL EVAL (0, 10, '5s')
+    quantile(scalar(topk(scalar(inner_limit), limit_metric)), requests)
+)
+SELECT * FROM top"#;
+        let mut stmts =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap();
+        let stmt = stmts.pop().unwrap();
+        let mut tables = extract_tables_from_statement_checked(&stmt)
+            .unwrap()
+            .map(|table| format_raw_object_name(&table))
+            .collect_vec();
+        tables.sort();
+        assert_eq!(
+            vec![
+                "inner_limit".to_string(),
+                "limit_metric".to_string(),
+                "requests".to_string()
+            ],
+            tables
+        );
+
+        let sql = r#"TQL EVAL (0, 10, '5s')
+quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#;
+        let stmt =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .remove(0);
+        assert!(extract_tables_from_statement_checked(&stmt).is_none());
+        let mut tables = extract_tables_from_statement_partial(&stmt)
+            .into_iter()
+            .map(|table| format_raw_object_name(&table))
+            .collect_vec();
+        tables.sort();
+        assert_eq!(
+            vec!["limit_metric".to_string(), "requests".to_string()],
+            tables
+        );
     }
 
     #[test]
