@@ -782,6 +782,15 @@ impl DistExtensionPlanner {
         let series_disjoint =
             if missing_partition_expr_mixed || (captured_table.is_none() && regions.len() > 1) {
                 false
+            } else if regional_pair.is_some() {
+                // The pair proof covers the full route; selected regions must belong to it.
+                if !regions
+                    .iter()
+                    .all(|region| route_layout.contains_region(region.region_number()))
+                {
+                    return Err(routes_changed_error(table_name));
+                }
+                true
             } else {
                 regions_series_disjoint(
                     &self.catalog_manager,
