@@ -2030,6 +2030,7 @@ impl PromPlanner {
                 (metric.clone(), time_index.clone(), tags.clone())
             })
             .collect::<Vec<_>>();
+        let single_input = prepared.len() == 1;
         let children = prepared
             .into_iter()
             .map(|(scan, schema, metric, _, tags, _, split_series, _)| {
@@ -2234,7 +2235,6 @@ impl PromPlanner {
                 // frontend concatenates their states and one `Final` merges the groups.
                 let discovered = if spans_regions
                     && single_input
-                    && selectors.len() == 1
                     && statement_kind == Some(FieldKind::Float)
                     && !canonical_merge
                     && !any_split_series
