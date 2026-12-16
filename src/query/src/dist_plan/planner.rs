@@ -328,7 +328,11 @@ impl ExtensionPlanner for DistExtensionPlanner {
                     "a materialized broadcast join has no region route table".to_string(),
                 ));
             };
-            let route_plan = self.get_region_plan(&table_name, routing_plan).await?;
+            let regional_pair =
+                crate::promql::planner::native::regional_binary_pair_on_plan(routing_plan)?;
+            let route_plan = self
+                .get_region_plan(&table_name, routing_plan, regional_pair.as_ref())
+                .await?;
             let regions = route_plan.regions;
             let series_disjoint = route_plan.series_disjoint;
 
@@ -388,8 +392,24 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .map(Some)
         };
 
+        let optimized_plan = input_plan;
+        // A raw source, a plan that requires whole-series routes, or an admitted regional pair
+        // only answers correctly on the regions, so a routing failure is returned rather than
+        // replaced by a local plan.
+        let regional_pair =
+            crate::promql::planner::native::regional_binary_pair_on_plan(input_plan)?;
+        let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
+            || requires_whole_series_routes(input_plan)?
+            || regional_pair.is_some();
+
         if merge_scan.is_placeholder() || Self::requires_frontend_scan(input_plan)? {
             // Region plans resolve table names again and would lose a visibility-checked provider.
+            if regional_pair.is_some() {
+                return Err(DataFusionError::Plan(
+                    "a regional PromQL pair cannot execute on the frontend".into(),
+                ));
+            }
             if requires_single_region_route(input_plan)? {
                 return Err(DataFusionError::Plan(
                     "a region-local PromQL plan cannot execute on the frontend".into(),
@@ -397,14 +417,6 @@ impl ExtensionPlanner for DistExtensionPlanner {
             }
             return fallback(input_plan).await;
         }
-
-        let optimized_plan = input_plan;
-        // A raw source, a plan that requires whole-series routes, or a region-local multi-scan
-        // pair only answers correctly on the regions, so a routing failure is returned rather
-        // than replaced by a local plan.
-        let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
-            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
-            || requires_whole_series_routes(input_plan)?;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
             if requires_regions || requires_single_region_route(input_plan)? {
                 return Err(DataFusionError::Plan(
@@ -415,7 +427,10 @@ impl ExtensionPlanner for DistExtensionPlanner {
             return fallback(optimized_plan).await;
         };
 
-        let route_plan = match self.get_region_plan(&table_name, input_plan).await {
+        let route_plan = match self
+            .get_region_plan(&table_name, input_plan, regional_pair.as_ref())
+            .await
+        {
             Ok(route_plan) => route_plan,
             Err(error) if requires_regions || is_routes_changed_error(&error) => {
                 return Err(error);
@@ -520,7 +535,9 @@ impl DistExtensionPlanner {
         table_name: &TableName,
         logical_plan: &LogicalPlan,
     ) -> Result<(Vec<RegionId>, bool)> {
-        self.get_region_plan(table_name, logical_plan)
+        let regional_pair =
+            crate::promql::planner::native::regional_binary_pair_on_plan(logical_plan)?;
+        self.get_region_plan(table_name, logical_plan, regional_pair.as_ref())
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
     }
@@ -531,6 +548,7 @@ impl DistExtensionPlanner {
         &self,
         table_name: &TableName,
         logical_plan: &LogicalPlan,
+        regional_pair: Option<&crate::promql::planner::native::RegionalBinaryPair>,
     ) -> Result<RegionReadPlan> {
         let mut extractor = TableScanExtractor::default();
         let _ = logical_plan.visit(&mut extractor)?;
@@ -566,6 +584,21 @@ impl DistExtensionPlanner {
             .context(PartitionRuleManagerSnafu)?;
         if requires_single_region_route(logical_plan)?
             && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
+        {
+            return Err(routes_changed_error(table_name));
+        }
+        if let Some(pair) = regional_pair
+            && (physical_table_id != table_info.table_id()
+                || !crate::promql::planner::native::regional_binary_pair_table_matches(
+                    table_info.as_ref(),
+                    pair,
+                )
+                || !physical_route_routed_by_key(
+                    table_info.as_ref(),
+                    physical_table_id,
+                    &physical_table_route.region_routes,
+                    pair.retained_key(),
+                ))
         {
             return Err(routes_changed_error(table_name));
         }
@@ -897,7 +930,9 @@ impl DistExtensionPlanner {
         table_name: &TableName,
         logical_plan: &LogicalPlan,
     ) -> Result<(Vec<RegionId>, bool)> {
-        self.get_region_plan(table_name, logical_plan)
+        let regional_pair =
+            crate::promql::planner::native::regional_binary_pair_on_plan(logical_plan)?;
+        self.get_region_plan(table_name, logical_plan, regional_pair.as_ref())
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
     }
@@ -993,11 +1028,14 @@ fn simplify_metric_partition_expr(
 
 /// Checks all regions of the table, so the proof holds for any regions physical planning selects
 /// unless the table is repartitioned in between; physical planning and execution separately
-/// recheck that the route layout still matches the captured scan.
+/// recheck that the route layout still matches the captured scan. With `routing_key`, every full
+/// route must route by that key; without it, the proof is the series-disjoint one for aggregate
+/// splits.
 pub(crate) async fn table_series_disjoint(
     catalog_manager: &CatalogManagerRef,
     partition_rule_manager: &PartitionRuleManagerRef,
     table_info: &TableInfoRef,
+    routing_key: Option<&str>,
 ) -> bool {
     let Ok((physical_table_id, route)) = partition_rule_manager
         .find_physical_table_route_with_id(table_info.table_id())
@@ -1005,6 +1043,15 @@ pub(crate) async fn table_series_disjoint(
     else {
         return false;
     };
+    if let Some(routing_key) = routing_key {
+        return physical_table_id == table_info.table_id()
+            && physical_route_routed_by_key(
+                table_info.as_ref(),
+                physical_table_id,
+                &route.region_routes,
+                routing_key,
+            );
+    }
     let regions = route
         .region_routes
         .iter()
@@ -1115,6 +1162,41 @@ fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRout
         return false;
     };
     route.region.id.table_id() == physical_table_id
+}
+
+/// Whether the complete physical route routes every row by `retained_key` alone.
+///
+/// The table must have exactly that one partition key, and every route of the full route list
+/// must belong to the physical table, be unique, non-staging, parseable and reference only that
+/// key. Selected or pruned regions do not narrow the check.
+fn physical_route_routed_by_key(
+    table_info: &TableInfo,
+    physical_table_id: TableId,
+    routes: &[common_meta::rpc::router::RegionRoute],
+    retained_key: &str,
+) -> bool {
+    let columns = table_info.meta.schema.column_schemas();
+    let partition_keys = &table_info.meta.partition_key_indices;
+    if partition_keys.len() != 1 || routes.is_empty() {
+        return false;
+    }
+    let Some(column) = columns.get(partition_keys[0]) else {
+        return false;
+    };
+    if column.name.as_str() != retained_key {
+        return false;
+    }
+    let mut regions = Vec::with_capacity(routes.len());
+    for route in routes {
+        if route.region.id.table_id() != physical_table_id {
+            return false;
+        }
+        regions.push(RegionId::new(
+            physical_table_id,
+            route.region.id.region_number(),
+        ));
+    }
+    physical_regions_disjoint(table_info, routes, &regions)
 }
 
 fn partition_column_types(table_info: &TableInfo) -> Vec<(String, ConcreteDataType)> {
@@ -1234,7 +1316,10 @@ mod tests {
 
     use datafusion_expr::JoinType;
 
-    use super::{DistExtensionPlanner, physical_regions_disjoint, routes_match_partition_layout};
+    use super::{
+        DistExtensionPlanner, physical_regions_disjoint, physical_route_routed_by_key,
+        routes_match_partition_layout,
+    };
     use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput, MergeScanExec};
     use crate::region_query::{RegionQueryHandler, RegionQueryTarget};
 
@@ -1588,7 +1673,7 @@ mod tests {
             let plan = LogicalPlan::Extension(datafusion_expr::Extension {
                 node: Arc::new(raw),
             });
-            let route = planner.get_region_plan(&name, &plan).await.unwrap();
+            let route = planner.get_region_plan(&name, &plan, None).await.unwrap();
             assert_eq!(route.raw_identity, Some(expected));
         }
     }
@@ -2136,6 +2221,110 @@ mod tests {
         info.meta.partition_key_indices = vec![0, 1];
         info.meta.primary_key_indices = vec![0, 1];
         assert!(!physical_regions_disjoint(&info, &routes, &regions));
+    }
+
+    #[test]
+    fn regional_pair_route_proof_requires_full_route_by_retained_key() {
+        let host_lt = || partition_col("host").lt(Value::String("m".into()));
+        let host_ge = || partition_col("host").gt_eq(Value::String("m".into()));
+        let routes = vec![
+            region_route(1, Some(host_lt())),
+            region_route(2, Some(host_ge())),
+        ];
+        let mut info = table_info(PHYSICAL_TABLE_ID, "physical", &["host", "zone"], vec![0]);
+        info.meta.primary_key_indices = vec![0, 1];
+        assert!(physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &routes,
+            "host"
+        ));
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &routes,
+            "zone"
+        ));
+
+        let mut no_partition = info.clone();
+        no_partition.meta.partition_key_indices = vec![];
+        assert!(!physical_route_routed_by_key(
+            &no_partition,
+            PHYSICAL_TABLE_ID,
+            &routes,
+            "host"
+        ));
+        let mut two_partition = info.clone();
+        two_partition.meta.partition_key_indices = vec![0, 1];
+        assert!(!physical_route_routed_by_key(
+            &two_partition,
+            PHYSICAL_TABLE_ID,
+            &routes,
+            "host"
+        ));
+        let mut duplicate = routes.clone();
+        duplicate.push(routes[0].clone());
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &duplicate,
+            "host"
+        ));
+        let mut staging = routes.clone();
+        staging[1].set_leader_staging();
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &staging,
+            "host"
+        ));
+        let mut missing = routes.clone();
+        missing[1] = region_route(2, None);
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &missing,
+            "host"
+        ));
+        let mut unknown = routes.clone();
+        unknown[1] = region_route(2, Some(partition_col("zone").lt(Value::String("m".into()))));
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &unknown,
+            "host"
+        ));
+        let mut malformed = routes.clone();
+        malformed[1].region.partition_expr = "{invalid".into();
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &malformed,
+            "host"
+        ));
+        let mut wrong_table = routes.clone();
+        wrong_table[1].region.id = RegionId::new(LOGICAL_TABLE_ID, 2);
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &wrong_table,
+            "host"
+        ));
+        let one_route = vec![region_route(1, Some(host_lt()))];
+        let mut time_partition = info.clone();
+        time_partition.meta.partition_key_indices = vec![2];
+        assert!(!physical_route_routed_by_key(
+            &time_partition,
+            PHYSICAL_TABLE_ID,
+            &one_route,
+            "host"
+        ));
+        assert!(!physical_route_routed_by_key(
+            &info,
+            PHYSICAL_TABLE_ID,
+            &[],
+            "host"
+        ));
     }
 
     #[tokio::test]

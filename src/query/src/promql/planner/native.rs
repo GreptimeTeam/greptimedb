@@ -43,10 +43,10 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
-use datatypes::data_type::DataType as _;
+use datatypes::data_type::{ConcreteDataType, DataType as _};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
-use datatypes::series::time::EvalGrid;
+use datatypes::series::time::{EvalGrid, GridSpec};
 use futures::future::BoxFuture;
 use promql::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
@@ -64,10 +64,9 @@ use promql::native::segment::{
     with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
-pub(crate) use promql::native::segment::{
-    independent_scan_pair, is_empty_discovered_input, pointwise_operand,
-};
+pub(crate) use promql::native::segment::{is_empty_discovered_input, pointwise_operand};
 use promql::raw_time::RawTimeUnit;
+use promql::vector_match::{BinaryOp, Cardinality, MatchingLabels};
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use promql_parser::parser::value::ValueType;
 use promql_parser::parser::{
@@ -76,9 +75,11 @@ use promql_parser::parser::{
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
+    PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
 use store_api::region_engine::RawLabelSource;
+use table::metadata::TableInfo;
 
 use crate::parser::AliasExpr;
 use crate::promql::error::{
@@ -297,6 +298,302 @@ pub(crate) fn take_reported_decline() -> Option<&'static str> {
 #[cfg(test)]
 pub(crate) fn take_reported_unproved_labelset_check() -> Option<&'static str> {
     REPORTED_UNPROVED_LABELSET_CHECK.with(|reported| reported.replace(None))
+}
+
+/// The routing key of an admitted regional binary pair.
+#[derive(Clone, Debug)]
+pub(crate) struct RegionalBinaryPair {
+    ignored_key: String,
+    retained_key: String,
+    field: String,
+}
+
+impl RegionalBinaryPair {
+    /// The key every physical region route must route by.
+    pub(crate) fn retained_key(&self) -> &str {
+        &self.retained_key
+    }
+}
+
+/// The regional pair over `fused`, if its shape and bindings are the admitted one.
+pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinaryPair> {
+    if fused.format() != FusedOutputFormat::PlainRows
+        || fused.is_canonical_producer()
+        || fused.reads_aggregate_state()
+    {
+        return None;
+    }
+    let children = fused.children();
+    let [LogicalPlan::TableScan(left), LogicalPlan::TableScan(right)] = children else {
+        return None;
+    };
+    if left.table_name != right.table_name {
+        return None;
+    }
+    let pair = build_regional_binary_pair(
+        fused.tree().root(),
+        &fused.binding().tags,
+        fused.binding().metric_name.as_deref(),
+        fused.binding().grid.as_ref(),
+    )?;
+    let ignored = pair.ignored_key.as_str();
+    if !fixes_nonempty_equality_for(&left.filters, ignored)
+        || !fixes_nonempty_equality_for(&right.filters, ignored)
+    {
+        return None;
+    }
+    Some(pair)
+}
+
+/// The regional pair anywhere in `plan`, if it holds one admitted pair.
+///
+/// Errors when `plan` holds more than one admitted pair.
+pub(crate) fn regional_binary_pair_on_plan(
+    plan: &LogicalPlan,
+) -> datafusion::common::Result<Option<RegionalBinaryPair>> {
+    fn walk(plan: &LogicalPlan, found: &mut Option<RegionalBinaryPair>, multiple: &mut bool) {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+            && let Some(pair) = regional_binary_pair(fused)
+        {
+            if found.replace(pair).is_some() {
+                *multiple = true;
+            }
+        }
+        for input in plan.inputs() {
+            walk(input, found, multiple);
+        }
+    }
+    let mut found = None;
+    let mut multiple = false;
+    walk(plan, &mut found, &mut multiple);
+    if multiple {
+        return Err(DataFusionError::Plan(
+            "a plan cannot hold more than one regional PromQL pair".to_string(),
+        ));
+    }
+    Ok(found)
+}
+
+/// Whether a resolved physical table matches an admitted pair's exact primary-key tags,
+/// plain-Mito layout and single float field.
+pub(crate) fn regional_binary_pair_table_matches(
+    table_info: &TableInfo,
+    pair: &RegionalBinaryPair,
+) -> bool {
+    let meta = &table_info.meta;
+    if !matches!(meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE)
+        || meta
+            .options
+            .extra_options
+            .contains_key(LOGICAL_TABLE_METADATA_KEY)
+        || meta
+            .options
+            .extra_options
+            .contains_key(PHYSICAL_TABLE_METADATA_KEY)
+    {
+        return false;
+    }
+    let columns = meta.schema.column_schemas();
+    let primary_keys = &meta.primary_key_indices;
+    if primary_keys.len() != 2 || primary_keys[0] == primary_keys[1] {
+        return false;
+    }
+    let mut key_names = Vec::with_capacity(2);
+    for &index in primary_keys {
+        let Some(column) = columns.get(index) else {
+            return false;
+        };
+        if column.is_time_index()
+            || column.is_nullable()
+            || !column.data_type.is_string()
+            || column.name.is_empty()
+            || column.name.starts_with("__")
+            || is_metric_engine_internal_column(&column.name)
+            || key_names.contains(&column.name.as_str())
+        {
+            return false;
+        }
+        key_names.push(column.name.as_str());
+    }
+    if !key_names.contains(&pair.ignored_key.as_str())
+        || !key_names.contains(&pair.retained_key.as_str())
+    {
+        return false;
+    }
+    let mut fields = meta.field_column_names();
+    let Some(field) = fields.next() else {
+        return false;
+    };
+    if fields.next().is_some() || field.as_str() != pair.field.as_str() {
+        return false;
+    }
+    meta.schema
+        .column_schema_by_name(field)
+        .is_some_and(|column| column.data_type == ConcreteDataType::float64_datatype())
+}
+
+fn build_regional_binary_pair(
+    root: &NativeNode,
+    tags: &[String],
+    metric_name: Option<&str>,
+    grid: &EvalGrid,
+) -> Option<RegionalBinaryPair> {
+    if metric_name.is_none_or(|name| name.is_empty())
+        || tags.len() != 2
+        || tags[0] == tags[1]
+        || tags
+            .iter()
+            .any(|tag| tag.is_empty() || tag.starts_with("__"))
+    {
+        return None;
+    }
+    let NativeExpr::Binary {
+        left,
+        right,
+        matching,
+    } = &root.expr
+    else {
+        return None;
+    };
+    if matching.op != BinaryOp::Add
+        || matching.return_bool
+        || matching.cardinality != Cardinality::OneToOne
+        || matching.fill.lhs.is_some()
+        || matching.fill.rhs.is_some()
+    {
+        return None;
+    }
+    let MatchingLabels::Ignoring(ignored) = &matching.labels else {
+        return None;
+    };
+    let [ignored] = ignored.as_slice() else {
+        return None;
+    };
+    let ignored_key = ignored.to_string();
+    if !tags.contains(&ignored_key) {
+        return None;
+    }
+    let retained_key = tags
+        .iter()
+        .find(|tag| tag.as_str() != ignored_key.as_str())?
+        .clone();
+    let grid_spec = grid.spec();
+    let field = instant_sample_field(left, 0, grid_spec)?;
+    if instant_sample_field(right, 1, grid_spec)? != field {
+        return None;
+    }
+    let NativeType::Samples(root_schema) = &root.output else {
+        return None;
+    };
+    if root_schema.eval_grid.as_ref().map(|grid| grid.spec()) != Some(grid_spec)
+        || root_schema.fields.len() != 1
+        || root_schema.fields[0].name.as_ref() != field.as_str()
+        || root.output_field_kind(Some(FieldKind::Float)) != Some(FieldKind::Float)
+    {
+        return None;
+    }
+    Some(RegionalBinaryPair {
+        ignored_key,
+        retained_key,
+        field,
+    })
+}
+
+fn instant_sample_field(node: &NativeNode, source_index: usize, grid: GridSpec) -> Option<String> {
+    let NativeExpr::Instant { input, op } = &node.expr else {
+        return None;
+    };
+    if op.value != InstantValue::Sample
+        || op.offset_ms != 0
+        || op.at_ms.is_some()
+        || op.output_grid.spec() != grid
+    {
+        return None;
+    }
+    let NativeExpr::Input(bound) = &input.expr else {
+        return None;
+    };
+    if bound.source_index != source_index || bound.ordering == SeriesOrdering::Interleaved {
+        return None;
+    }
+    let NativeType::Samples(raw) = &input.output else {
+        return None;
+    };
+    if raw.eval_grid.is_some() || raw.fields.len() != 1 {
+        return None;
+    }
+    let NativeType::Samples(output) = &node.output else {
+        return None;
+    };
+    if output.eval_grid.as_ref().map(|grid| grid.spec()) != Some(grid)
+        || output.fields.len() != 1
+        || output.fields[0].name != raw.fields[0].name
+    {
+        return None;
+    }
+    Some(raw.fields[0].name.to_string())
+}
+
+fn regional_binary_pair_selectors_match(
+    selectors: &[Cow<'_, VectorSelector>],
+    pair: &RegionalBinaryPair,
+) -> bool {
+    let [left, right] = selectors else {
+        return false;
+    };
+    let Some(name) = left.name.as_deref().filter(|name| !name.is_empty()) else {
+        return false;
+    };
+    if right.name.as_deref() != Some(name) {
+        return false;
+    }
+    selectors.iter().all(|selector| {
+        if selector.offset.is_some() || selector.at.is_some() {
+            return false;
+        }
+        if !selector.matchers.or_matchers.is_empty()
+            || selector
+                .matchers
+                .matchers
+                .iter()
+                .any(|matcher| matcher.name.starts_with("__"))
+        {
+            return false;
+        }
+        let mut fixed = selector
+            .matchers
+            .matchers
+            .iter()
+            .filter(|matcher| matcher.name.as_str() == pair.ignored_key.as_str());
+        matches!(fixed.next(), Some(matcher) if matcher.op == MatchOp::Equal && !matcher.value.is_empty())
+            && fixed.next().is_none()
+    })
+}
+
+fn fixes_nonempty_equality_for(filters: &[Expr], key: &str) -> bool {
+    fn is_key(expr: &Expr, key: &str) -> bool {
+        matches!(expr, Expr::Column(column) if column.name.as_str() == key)
+    }
+    fn literal<'a>(expr: &'a Expr) -> Option<&'a str> {
+        match expr {
+            Expr::Literal(datafusion::scalar::ScalarValue::Utf8(Some(value)), _) => {
+                Some(value.as_str())
+            }
+            _ => None,
+        }
+    }
+    filters.iter().any(|filter| {
+        let Expr::BinaryExpr(binary) = filter else {
+            return false;
+        };
+        if binary.op != datafusion::logical_expr::Operator::Eq {
+            return false;
+        }
+        (is_key(&binary.left, key) && literal(&binary.right).is_some_and(|value| !value.is_empty()))
+            || (is_key(&binary.right, key)
+                && literal(&binary.left).is_some_and(|value| !value.is_empty()))
+    })
 }
 
 impl PromPlanner {
@@ -570,8 +867,83 @@ impl PromPlanner {
             query_engine_state.catalog_manager(),
             partition_rule_manager,
             &table.table_info(),
+            None,
         )
         .await)
+    }
+
+    async fn regional_binary_pair_on_regions(
+        &self,
+        selectors: &[Cow<'_, VectorSelector>],
+        prepared: &[PreparedInput],
+        tree: &NativeTree,
+        grid: &Arc<EvalGrid>,
+        format: FusedOutputFormat,
+        query_engine_state: &QueryEngineState,
+    ) -> Result<Option<RegionalBinaryPair>> {
+        let Some(partition_rule_manager) = query_engine_state.partition_rule_manager() else {
+            return Ok(None);
+        };
+        if format != FusedOutputFormat::PlainRows {
+            return Ok(None);
+        }
+        let [input0, input1] = prepared else {
+            return Ok(None);
+        };
+        let (scan0, schema0, metric0, _, tags0, _, split0, keys0) = input0;
+        let (scan1, schema1, metric1, _, tags1, _, split1, keys1) = input1;
+        if *split0
+            || *split1
+            || !*keys0
+            || !*keys1
+            || tags0 != tags1
+            || metric0 != metric1
+            || schema0.fields.len() != 1
+            || schema1.fields.len() != 1
+            || schema0.fields[0].name != schema1.fields[0].name
+        {
+            return Ok(None);
+        }
+        let (LogicalPlan::TableScan(scan0), LogicalPlan::TableScan(scan1)) = (scan0, scan1) else {
+            return Ok(None);
+        };
+        let Some(metric) = metric0.as_deref() else {
+            return Ok(None);
+        };
+        let Some(pair) = build_regional_binary_pair(tree.root(), tags0, Some(metric), grid) else {
+            return Ok(None);
+        };
+        if !regional_binary_pair_selectors_match(selectors, &pair)
+            || !fixes_nonempty_equality_for(&scan0.filters, &pair.ignored_key)
+            || !fixes_nonempty_equality_for(&scan1.filters, &pair.ignored_key)
+            || schema0.fields[0].name.as_ref() != pair.field.as_str()
+        {
+            return Ok(None);
+        }
+        let (Ok(table0), Ok(table1)) = (
+            self.table_from_source(&scan0.source),
+            self.table_from_source(&scan1.source),
+        ) else {
+            return Ok(None);
+        };
+        let info0 = table0.table_info();
+        let info1 = table1.table_info();
+        if info0.ident.table_id != info1.ident.table_id
+            || !regional_binary_pair_table_matches(info0.as_ref(), &pair)
+        {
+            return Ok(None);
+        }
+        if !crate::dist_plan::table_series_disjoint(
+            query_engine_state.catalog_manager(),
+            partition_rule_manager,
+            &info0,
+            Some(pair.retained_key()),
+        )
+        .await
+        {
+            return Ok(None);
+        }
+        Ok(Some(pair))
     }
 
     /// The unit of the time index `scan` reads.
@@ -1907,15 +2279,35 @@ impl PromPlanner {
             && self
                 .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
                 .await?;
-        let per_source_inputs = cross_table
-            || (spans_regions && !partial_on_regions)
-            || (any_partitioned && canonical_merge)
-            || (multi_input
-                && (any_partitioned
-                    || required_placement
-                    || prepared
-                        .iter()
-                        .any(|(scan, ..)| is_empty_discovered_input(scan))));
+        let regional_pair_on_regions = if spans_regions
+            && !cross_table
+            && !canonical_merge
+            && selectors.len() == 2
+            && statement_kind == Some(FieldKind::Float)
+        {
+            self.regional_binary_pair_on_regions(
+                &selectors,
+                &prepared,
+                &tree,
+                &grid,
+                format,
+                query_engine_state,
+            )
+            .await?
+            .is_some()
+        } else {
+            false
+        };
+        let per_source_inputs = !regional_pair_on_regions
+            && (cross_table
+                || (spans_regions && !partial_on_regions)
+                || (any_partitioned && canonical_merge)
+                || (multi_input
+                    && (any_partitioned
+                        || required_placement
+                        || prepared
+                            .iter()
+                            .any(|(scan, ..)| is_empty_discovered_input(scan)))));
         let any_split_series = prepared.iter().any(|input| input.6);
         let mut isolated_candidate_scan = spans_regions
             && selectors.len() == 1
@@ -3470,14 +3862,14 @@ mod tests {
     use promql::native::plan::{
         NativeExpr, NativeNode, NativeTree, fused_output_tags, reads_across_series,
     };
-    use promql::native::segment::{cut_segments, region_local_segment};
+    use promql::native::segment::{cut_segments, independent_scan_pair, region_local_segment};
     use session::context::QueryContextBuilder;
 
     use super::{
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
         PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
-        independent_scan_pair, native_promql_requested, native_promql_resolved,
-        native_raw_plan_bounds_region_reads, scan_time_filter, subtree_aggregate_operands,
+        native_promql_requested, native_promql_resolved, native_raw_plan_bounds_region_reads,
+        scan_time_filter, subtree_aggregate_operands,
     };
 
     /// Scalar-sided wrappers recurse to a pair of folding vectors and nothing else.

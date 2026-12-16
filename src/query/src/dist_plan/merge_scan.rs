@@ -923,7 +923,11 @@ impl MergeScanExec {
     /// planning, and if the routes changed since, nothing above the regions can regroup a series
     /// split across them.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
-        if !disjoint && requires_whole_series_routes(&self.plan)? {
+        if !disjoint
+            && (requires_whole_series_routes(&self.plan)?
+                || crate::promql::planner::native::regional_binary_pair_on_plan(&self.plan)?
+                    .is_some())
+        {
             return Err(routes_changed_error(&self.table));
         }
         if !disjoint
