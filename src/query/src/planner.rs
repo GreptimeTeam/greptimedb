@@ -1920,7 +1920,7 @@ mod tests {
     /// root can carry included.
     #[tokio::test]
     async fn test_native_promql_plans_the_same_for_both_deployments() {
-        let mut cases: Vec<(bool, String, Option<&str>, Option<&str>, bool)> = vec![
+        let mut cases = vec![
             (
                 false,
                 "some_metric + other_metric".to_string(),
