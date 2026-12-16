@@ -190,6 +190,7 @@ macro_rules! http_tests {
                 test_prometheus_promql_api,
                 test_prometheus_native_promql_route,
                 test_prometheus_native_query_range_scalar,
+                test_prometheus_native_bare_selector_mixed_fields_and_units,
                 test_native_promql_route_plans_the_query,
                 test_promql_over_non_millisecond_physical_tables,
                 test_prometheus_label_replace_response,
@@ -2762,6 +2763,110 @@ pub async fn test_prometheus_native_query_range_scalar(store_type: StorageType) 
             "`{query}` did not execute the native fused-series route"
         );
     }
+
+    instance.guard.remove_all().await;
+}
+
+/// A bare selector over two metrics whose single value fields and timestamp precisions differ
+/// answers both metrics, named and labeled, at the same instant on both endpoints.
+pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_type: StorageType) {
+    let plugins = Plugins::default();
+    let observer = Arc::new(PromRouteObserver::default());
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance =
+        native_promql_standalone("promql_native_bare_mixed_units", store_type, 0, plugins).await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE bare_phy_ms (ts TIMESTAMP(3) TIME INDEX, v DOUBLE) ENGINE=metric WITH ('physical_metric_table' = '')",
+        "CREATE TABLE bare_phy_us (ts TIMESTAMP(6) TIME INDEX, w DOUBLE) ENGINE=metric WITH ('physical_metric_table' = '')",
+        "CREATE TABLE bare_a (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_ms')",
+        "CREATE TABLE bare_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, w DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_us')",
+        "INSERT INTO bare_a (host, ts, v) VALUES ('a', 1000, 2)",
+        "INSERT INTO bare_b (host, ts, w) VALUES ('b', 1001999, 20)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    let query = r#"{__name__=~"bare_a|bare_b"}"#;
+    let expected = [("bare_a", "a", "2.0"), ("bare_b", "b", "20.0")];
+    let assert_series = |result_type: &str, value_key: &str, data: &Value| {
+        assert_eq!(data["resultType"], result_type, "{data}");
+        let result = data["result"].as_array().unwrap();
+        assert_eq!(expected.len(), result.len(), "{data}");
+        let mut by_name = BTreeMap::new();
+        for series in result {
+            let metric = series["metric"].clone();
+            let name = metric["__name__"]
+                .as_str()
+                .unwrap_or_else(|| panic!("series has no name: {data}"))
+                .to_string();
+            assert!(
+                by_name
+                    .insert(name.clone(), (metric, series[value_key].clone()))
+                    .is_none(),
+                "duplicate series {name}: {data}"
+            );
+        }
+        for &(name, host, value) in &expected {
+            let (metric, actual) = by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("missing series {name}: {data}"));
+            assert_eq!(&json!({"__name__": name, "host": host}), metric, "{data}");
+            let expected_value = match value_key {
+                "value" => json!([2.0, value]),
+                "values" => json!([[2.0, value]]),
+                other => panic!("unexpected value key {other}"),
+            };
+            assert_eq!(&expected_value, actual, "{data}");
+        }
+    };
+
+    let res = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query?query={}&time=2",
+            encode(query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "instant bare selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "instant: {:?}", body.error);
+    assert_series(
+        "vector",
+        "value",
+        &serde_json::to_value(&body.data).unwrap(),
+    );
+    assert!(
+        executes_fused_series(&observer.take_plan()),
+        "instant bare selector did not execute the native route"
+    );
+
+    let res = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query_range?query={}&start=2&end=2&step=1s",
+            encode(query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "range bare selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "range: {:?}", body.error);
+    assert_series(
+        "matrix",
+        "values",
+        &serde_json::to_value(&body.data).unwrap(),
+    );
+    assert!(
+        executes_fused_series(&observer.take_plan()),
+        "range bare selector did not execute the native route"
+    );
 
     instance.guard.remove_all().await;
 }

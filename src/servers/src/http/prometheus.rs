@@ -707,9 +707,10 @@ impl QueryEndpoint {
 }
 
 /// Evaluates a parsed query on the route its planner serves. The fused-series
-/// planner answers the statement as written; the legacy planner is the only one
-/// that discovers the metrics a `__name__` matcher selects, evaluates the
-/// statement once per metric and combines those answers.
+/// planner answers a non-bare statement as written; a statement the legacy
+/// planner expands is evaluated once per discovered metric and those answers are
+/// combined. A bare selector is expanded under either planner, because one
+/// selector can discover metrics with different value fields and time units.
 async fn evaluate_promql_query(
     handler: &PrometheusHandlerRef,
     prom_query: ParsedPromQuery,
@@ -740,9 +741,12 @@ async fn evaluate_promql_query(
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
-    // A multi-metric selector is one expression: the fused-series plan answers it as written
-    // and authorizes the tables it discovers itself.
-    if try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await) {
+    // A non-bare multi-metric expression is one statement: the fused-series plan answers it as
+    // written and authorizes the tables it discovers itself. A bare selector keeps the expansion
+    // below, since metrics it discovers may carry different value fields and time units.
+    let fused_series_planner =
+        try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await);
+    if fused_series_planner && !is_bare_selector(prom_query.expr()) {
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
@@ -1491,6 +1495,14 @@ fn unparenthesized(mut expr: &PromqlExpr) -> &PromqlExpr {
         expr = paren.expr.as_ref();
     }
     expr
+}
+
+/// Whether `expr` is a bare vector or matrix selector once parentheses are stripped.
+fn is_bare_selector(expr: &PromqlExpr) -> bool {
+    matches!(
+        unparenthesized(expr),
+        PromqlExpr::VectorSelector(_) | PromqlExpr::MatrixSelector(_)
+    )
 }
 
 fn current_schema_metric_targets(
@@ -2793,6 +2805,8 @@ mod tests {
         label_metric_names: Vec<String>,
         label_lookups: Mutex<Vec<Vec<Matcher>>>,
         queries: Mutex<Vec<String>>,
+        /// Each permission batch, with how many queries had executed when it was checked.
+        permission_batches: Mutex<Vec<(Vec<String>, usize)>>,
         ordered_outputs: Mutex<Vec<bool>>,
         /// Whether each executed query asked the rollup cache to stay out of it.
         nocache: Mutex<Vec<bool>>,
@@ -2847,7 +2861,19 @@ mod tests {
             Ok(Output::new_with_record_batches(RecordBatches::empty()))
         }
 
-        async fn check_query_permission(&self, _: &[PromQuery], _: &QueryContextRef) -> Result<()> {
+        async fn check_query_permission(
+            &self,
+            queries: &[PromQuery],
+            _: &QueryContextRef,
+        ) -> Result<()> {
+            let executed = self.queries.lock().unwrap().len();
+            self.permission_batches.lock().unwrap().push((
+                queries
+                    .iter()
+                    .map(|query| query.query.clone())
+                    .collect::<Vec<_>>(),
+                executed,
+            ));
             if self.deny_operation {
                 return auth::error::PermissionDeniedSnafu
                     .fail()
@@ -2936,6 +2962,20 @@ mod tests {
         }
     }
 
+    impl TestPrometheusHandler {
+        /// The permission batches that checked at least one query, with how many queries had
+        /// executed when each was checked.
+        fn query_permission_batches(&self) -> Vec<(Vec<String>, usize)> {
+            self.permission_batches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(queries, _)| !queries.is_empty())
+                .cloned()
+                .collect()
+        }
+    }
+
     fn permission_denied_response() -> PrometheusJsonResponse {
         let result: auth::error::Result<()> = auth::error::PermissionDeniedSnafu.fail();
         try_call_return_response!(result);
@@ -3021,6 +3061,7 @@ mod tests {
                     label_metric_names: Vec::new(),
                     label_lookups: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
+                    permission_batches: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
                     nocache: Mutex::new(Vec::new()),
                 });
@@ -3151,6 +3192,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -3264,6 +3306,7 @@ mod tests {
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
+                permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
             });
@@ -3301,6 +3344,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -3357,6 +3401,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -3416,6 +3461,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -3457,6 +3503,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         })
@@ -3599,6 +3646,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -3644,6 +3692,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         })
@@ -3704,11 +3753,10 @@ mod tests {
         (response, queries)
     }
 
-    /// A multi-metric selector is evaluated once as written, not once per metric.
+    /// A non-bare multi-metric expression is evaluated once as written, not once per metric.
     #[tokio::test]
     async fn range_query_evaluates_a_multi_metric_expression_as_written() {
         for query in [
-            r#"{__name__=~"cpu_user|cpu_system"}"#,
             r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
             r#"sum({__name__=~"cpu_user|cpu_system"})"#,
             r#"ceil({__name__=~"testmetric1|testmetric2"})"#,
@@ -3729,7 +3777,7 @@ mod tests {
         assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
     }
 
-    /// The instant endpoint answers a multi-metric selector once too.
+    /// The instant endpoint answers a multi-metric scalar once too.
     #[tokio::test]
     async fn instant_query_evaluates_a_multi_metric_expression_as_written() {
         for (metric_names, query) in [
@@ -3738,15 +3786,54 @@ mod tests {
                 r#"scalar({__name__=~"cpu_user|cpu_system"})"#,
             ),
             (&[][..], r#"scalar({__name__=~"no_such_metric_.+"})"#),
-            (
-                &["cpu_user", "cpu_system"][..],
-                r#"{__name__=~"cpu_user|cpu_system"}"#,
-            ),
         ] {
             let handler = recording_handler(metric_names, true);
             let (response, queries) = evaluated_instant_query(handler, query, Some(true)).await;
             assert_eq!(vec![query.to_string()], queries, "{query}");
             assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        }
+    }
+
+    /// A bare selector on the fused-series route still expands per discovered metric, and the
+    /// expanded queries are authorized as one batch before any of them executes.
+    #[tokio::test]
+    async fn bare_selector_on_fused_series_route_expands_and_authorizes_before_execution() {
+        for (query, expected) in [
+            (
+                r#"{__name__=~"cpu_user|cpu_system"}"#,
+                vec![
+                    r#"{__name__="cpu_user"}"#.to_string(),
+                    r#"{__name__="cpu_system"}"#.to_string(),
+                ],
+            ),
+            (
+                r#"({__name__=~"cpu_user|cpu_system"})"#,
+                vec![
+                    r#"({__name__="cpu_user"})"#.to_string(),
+                    r#"({__name__="cpu_system"})"#.to_string(),
+                ],
+            ),
+        ] {
+            for range in [true, false] {
+                let handler = recording_handler(&["cpu_user", "cpu_system"], true);
+                let (response, queries) = if range {
+                    evaluated_range_query(handler.clone(), query, Some(true)).await
+                } else {
+                    evaluated_instant_query(handler.clone(), query, Some(true)).await
+                };
+                let context = format!("{query} range={range}");
+                assert_eq!(expected, queries, "{context}");
+                assert_eq!(
+                    None, response.status_code,
+                    "{context}: {:?}",
+                    response.error
+                );
+                assert_eq!(
+                    vec![(expected.clone(), 0)],
+                    handler.query_permission_batches(),
+                    "{context}"
+                );
+            }
         }
     }
 
@@ -3827,6 +3914,7 @@ mod tests {
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
+                permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
             });
@@ -3851,6 +3939,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -3905,6 +3994,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         })
@@ -4059,6 +4149,7 @@ mod tests {
             label_metric_names: label_metric_names.into_iter().map(String::from).collect(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         })
@@ -4203,6 +4294,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -4941,6 +5033,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
@@ -5101,6 +5194,25 @@ mod tests {
         .unwrap();
         let discovery = find_metric_name_not_equal_matchers(&expr).unwrap().unwrap();
         assert_eq!(discovery.schema.as_deref(), Some("public"));
+    }
+
+    #[test]
+    fn test_is_bare_selector_strips_parentheses() {
+        for (promql, bare) in [
+            (r#"{__name__=~"cpu_.*"}"#, true),
+            (r#"({__name__=~"cpu_.*"})"#, true),
+            (r#"{__name__=~"cpu_.*"}[5m]"#, true),
+            (r#"(({__name__=~"cpu_.*"}[5m]))"#, true),
+            ("cpu_usage", true),
+            (r#"sum({__name__=~"cpu_.*"})"#, false),
+            (r#"scalar({__name__=~"cpu_.*"})"#, false),
+            (r#"-{__name__=~"cpu_.*"}"#, false),
+            (r#"denied + {__name__=~"cpu_.*"}"#, false),
+            (r#"(sum({__name__=~"cpu_.*"}))"#, false),
+        ] {
+            let expr = promql_parser::parser::parse(promql).unwrap();
+            assert_eq!(bare, is_bare_selector(&expr), "{promql}");
+        }
     }
 
     #[test]
@@ -5494,6 +5606,7 @@ mod tests {
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
+                permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
             })),
@@ -5512,6 +5625,7 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
         });
