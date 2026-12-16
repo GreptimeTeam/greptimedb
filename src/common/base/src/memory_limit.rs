@@ -104,7 +104,16 @@ impl FromStr for MemoryLimit {
 impl Display for MemoryLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MemoryLimit::Size(size) => write!(f, "{}", size),
+            MemoryLimit::Size(size) => {
+                // Display is also used for configuration serialization. A rounded
+                // size can change the limit or even exceed u64::MAX on reload.
+                let rounded = size.to_string();
+                if rounded.parse::<ReadableSize>() == Ok(*size) {
+                    f.write_str(&rounded)
+                } else {
+                    write!(f, "{}B", size.as_bytes())
+                }
+            }
             MemoryLimit::Percentage(pct) => write!(f, "{}%", pct),
             MemoryLimit::Unlimited => write!(f, "unlimited"),
         }
@@ -245,6 +254,9 @@ mod tests {
             "1%",
             "2GB",
             "512MB",
+            "1025B",
+            "9007199254740993B",
+            "18446744073709551615B",
             "unlimited",
             "UNLIMITED",
             "0",  // normalized to unlimited

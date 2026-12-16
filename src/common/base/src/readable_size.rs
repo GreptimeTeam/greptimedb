@@ -99,6 +99,9 @@ impl Serialize for ReadableSize {
             write!(buffer, "{}MiB", size / MIB).unwrap();
         } else if size % KIB as u64 == 0 {
             write!(buffer, "{}KiB", size / KIB).unwrap();
+        } else if size > i64::MAX as u64 && serializer.is_human_readable() {
+            // TOML integers are signed. Keep larger byte counts exact as strings.
+            return serializer.collect_str(&format_args!("{size}B"));
         } else {
             return serializer.serialize_u64(size);
         }
@@ -266,6 +269,7 @@ mod tests {
             (5 * GIB, "5GiB"),
             (7 * TIB, "7TiB"),
             (11 * PIB, "11PiB"),
+            (u64::MAX, "18446744073709551615B"),
         ];
         for (size, exp) in legal_cases {
             let c = SizeHolder {
