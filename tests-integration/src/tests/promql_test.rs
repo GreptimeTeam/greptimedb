@@ -20601,8 +20601,8 @@ async fn distributed_native_promql_over_a_time_partitioned_narthex_table_matches
 }
 
 /// Two datanodes serve a tag-partitioned logical metric whose series are whole in one region:
-/// direct `rate` ships evaluated frames from the region that evaluated it, while `sum(rate)` keeps
-/// partial aggregate state in the regions and the final fold on the frontend.
+/// direct `rate` and `increase` ship evaluated frames from the region that evaluated them, while
+/// `sum(rate)` keeps partial aggregate state in the regions and the final fold on the frontend.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -20635,8 +20635,9 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         QueryContext::arc(),
     )
     .await;
-    // `val` grows by `k` every 30s, so `rate(rate_probe[5m])` is `k/30` per second at every
-    // timestamp in `[300s, 600s]`, where the 5m window is fully covered, for `k` = 1..=4.
+    // `val` grows by `k` every 30s, so `rate(rate_probe[5m])` is `k/30` per second and
+    // `increase(rate_probe[5m])` is `k*10` at every timestamp in `[300s, 600s]`, where the 5m
+    // window is fully covered, for `k` = 1..=4.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -20672,9 +20673,10 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         }
     }
 
-    for (expression, folded) in [
-        ("rate(rate_probe[5m])", false),
-        ("sum(rate(rate_probe[5m]))", true),
+    for (expression, folded, increase) in [
+        ("rate(rate_probe[5m])", false, false),
+        ("sum(rate(rate_probe[5m]))", true, false),
+        ("increase(rate_probe[5m])", false, true),
     ] {
         let before = cluster
             .datanode_rpc_stats
@@ -20730,19 +20732,20 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         } else {
             assert_eq!(rows.len(), 24, "{expression}: {rows:?}");
             for (ts, labels, value) in &rows {
-                let slope = match (
+                let k = match (
                     labels.get("job").map(String::as_str),
                     labels.get("instance").map(String::as_str),
                 ) {
-                    (Some("api"), Some("0")) => 1.0 / 30.0,
-                    (Some("api"), Some("1")) => 2.0 / 30.0,
-                    (Some("db"), Some("0")) => 3.0 / 30.0,
-                    (Some("db"), Some("1")) => 4.0 / 30.0,
+                    (Some("api"), Some("0")) => 1.0,
+                    (Some("api"), Some("1")) => 2.0,
+                    (Some("db"), Some("0")) => 3.0,
+                    (Some("db"), Some("1")) => 4.0,
                     other => panic!("{expression} at {ts}: unexpected series {other:?}"),
                 };
+                let expected = if increase { k * 10.0 } else { k / 30.0 };
                 assert!(
-                    (value - slope).abs() <= 1e-9,
-                    "{expression} at {ts} for {labels:?}: {value} != {slope}"
+                    (value - expected).abs() <= 1e-9,
+                    "{expression} at {ts} for {labels:?}: {value} != {expected}"
                 );
             }
         }
@@ -20806,9 +20809,11 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                 "{expression}: the frontend folds the partial states: {display}"
             );
         } else {
+            let function = if increase { "Increase" } else { "Rate" };
             assert!(
-                remote.contains("function: Rate") && !remote.contains("stage: Partial"),
-                "{expression}: the regions evaluate rate: {remote}"
+                remote.contains(&format!("function: {function}"))
+                    && !remote.contains("stage: Partial"),
+                "{expression}: the regions evaluate {function}: {remote}"
             );
             assert!(
                 display.contains("Input: evaluated samples"),
