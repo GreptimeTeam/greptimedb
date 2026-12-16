@@ -18,7 +18,8 @@ use auth::{
 };
 use common_error::ext::ErrorExt;
 use servers::error::{self as server_error, AuthSnafu};
-use servers::prometheus_handler::{MetadataSelector, PrometheusHandler};
+use servers::prom_store::is_database_selection_label;
+use servers::prometheus_handler::{MetadataPurpose, MetadataSelector, PrometheusHandler};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
@@ -27,6 +28,7 @@ use crate::instance::Instance;
 /// Authorizes the explicit metric targets of a metadata request before any catalog lookup.
 pub(super) async fn check_metadata_permissions(
     instance: &Instance,
+    purpose: &MetadataPurpose,
     selectors: &[MetadataSelector],
     ctx: &QueryContextRef,
 ) -> server_error::Result<()> {
@@ -53,11 +55,29 @@ pub(super) async fn check_metadata_permissions(
         )
         .await?;
     }
+    if let MetadataPurpose::LabelValues(label_name) = purpose
+        && is_database_selection_label(label_name)
+    {
+        return Ok(());
+    }
+    let checker = instance.plugins.get::<PermissionCheckerRef>();
+    for selector in selectors {
+        checker
+            .as_ref()
+            .check_permission(
+                ctx.current_user(),
+                PermissionReq::SchemaRead {
+                    catalog: ctx.current_catalog(),
+                    schema: selector.schema.as_str(),
+                },
+            )
+            .context(AuthSnafu)?;
+    }
     Ok(())
 }
 
 /// Removes inaccessible metric names from metadata discovery results.
-pub(super) async fn filter_metadata_metric_names(
+pub(crate) async fn filter_metadata_metric_names(
     instance: &Instance,
     metric_names: Vec<String>,
     schema: &str,
@@ -116,7 +136,7 @@ pub(super) async fn filter_metadata_metric_names(
 }
 
 /// Removes inaccessible schemas from metadata discovery results.
-pub(super) async fn filter_metadata_schema_names(
+pub(crate) async fn filter_metadata_schema_names(
     instance: &Instance,
     schema_names: Vec<String>,
     query_ctx: &QueryContextRef,
