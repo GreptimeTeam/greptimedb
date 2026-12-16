@@ -327,6 +327,110 @@ mod tests {
         assert_eq!(post_hour, 8, "decoded local hour");
     }
 
+    #[tokio::test]
+    async fn timestamp_timezone_cast_below_extension_roundtrip_preserves_value_and_hour() {
+        let table_name = "timezone_cast_under_extension";
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        // Naive 00:00:01.002 at +08:00 is the previous UTC day.
+        let input_ms = 1_002;
+        let expected_raw_ns = -28_798_998_000_000;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(TimestampMillisecondArray::from(vec![input_ms])) as _],
+        )
+        .unwrap();
+        let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        let expected_type = DataType::Timestamp(TimeUnit::Nanosecond, Some("+08:00".into()));
+        let cast = Expr::Cast(Cast::new(Box::new(col("ts")), expected_type.clone()));
+        let hour = date_part().call(vec![lit("hour"), cast.clone()]);
+        let projection =
+            LogicalPlanBuilder::scan(table_name, provider_as_source(provider.clone()), None)
+                .unwrap()
+                .project(vec![cast.alias("local_ts"), hour.alias("local_hour")])
+                .unwrap()
+                .build()
+                .unwrap();
+        let source = RawSeriesSource::try_new(
+            Arc::from("timezone_cast_extension"),
+            vec![],
+            vec!["local_ts".into(), "local_hour".into()],
+            projection.clone(),
+        )
+        .unwrap();
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(source),
+        });
+
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_serializer_registry(Arc::new(ExtensionSerializer))
+            .build();
+        let context = SessionContext::new_with_state(state);
+        context.register_table(table_name, provider).unwrap();
+
+        let pre = context
+            .execute_logical_plan(projection)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let (pre_type, pre_raw, pre_hour) = single_row_values(&pre);
+        assert_eq!(pre_type, expected_type, "native cast type");
+        assert_eq!(pre_raw, expected_raw_ns, "native raw timestamp value");
+        assert_eq!(pre_hour, 0, "native local hour");
+
+        let bytes = DFLogicalSubstraitConvertor
+            .encode(&plan, ExtensionSerializer)
+            .unwrap();
+        let decoded = DFLogicalSubstraitConvertor
+            .decode(bytes, context.state())
+            .await
+            .unwrap();
+        let LogicalPlan::Extension(extension) = decoded else {
+            panic!("expected restored extension");
+        };
+        let inputs = extension.node.inputs();
+        assert_eq!(inputs.len(), 1);
+        let LogicalPlan::Projection(projection) = inputs[0] else {
+            panic!("expected restored child projection, got: {:?}", inputs[0]);
+        };
+        let has_timezone_cast = projection.expr.iter().any(|expr| {
+            matches!(
+                peel_alias(expr),
+                Expr::Cast(cast) if cast.field.data_type() == &expected_type
+            )
+        });
+        assert!(
+            has_timezone_cast,
+            "decoded child projection lost its timezone cast: {:?}",
+            projection.expr
+        );
+
+        let post = context
+            .execute_logical_plan(LogicalPlan::Projection(projection.clone()))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let (post_type, post_raw, post_hour) = single_row_values(&post);
+        assert_eq!(post_type, expected_type, "decoded cast type");
+        assert_eq!(post_raw, expected_raw_ns, "decoded raw timestamp value");
+        assert_eq!(post_hour, 0, "decoded local hour");
+    }
+
+    fn peel_alias(expr: &Expr) -> &Expr {
+        match expr {
+            Expr::Alias(alias) => peel_alias(&alias.expr),
+            expr => expr,
+        }
+    }
+
     fn single_row_values(batches: &[RecordBatch]) -> (DataType, i64, i32) {
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
