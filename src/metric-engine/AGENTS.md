@@ -26,7 +26,7 @@ The architecture is documented at the top of `src/metric-engine/src/lib.rs`.
 | `metadata_region` | `src/metric-engine/src/metadata_region.rs` | K-V over a Mito2 region storing logical table/column metadata, with an LRU cache |
 | `data_region` | `src/metric-engine/src/data_region.rs` | Wraps the Mito2 data region; forwards writes and manages physical columns |
 | `row_modifier` | `src/metric-engine/src/row_modifier.rs` | Rewrites incoming rows for dense or sparse primary-key encoding |
-| `batch_modifier` | `src/metric-engine/src/batch_modifier.rs` | RecordBatch-level TSID computation and sparse primary-key encoding |
+| `batch_modifier` | `src/metric-engine/src/batch_modifier.rs` | Adapter for TSID computation and sparse primary-key encoding in `mito-codec` |
 | `state` | `src/metric-engine/src/engine/state.rs` | Physical columns and immutable, name-ordered logical column snapshots |
 | `repeated_task` | `src/metric-engine/src/repeated_task.rs` | Periodic metadata-region flush task |
 | `utils` | `src/metric-engine/src/utils.rs` | `RegionId` conversions (data vs metadata group), manifest encoding |

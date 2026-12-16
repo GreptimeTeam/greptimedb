@@ -93,6 +93,8 @@ mod sync_test;
 mod tail_replay_test;
 #[cfg(test)]
 mod truncate_test;
+#[cfg(test)]
+mod wal_replay_test;
 
 #[cfg(test)]
 mod copy_region_from_test;
@@ -109,7 +111,7 @@ mod sketch;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
@@ -328,6 +330,7 @@ impl MitoEngine {
             );
         Ok(MitoIndexSnapshot::new(
             version.metadata.clone(),
+            version.options.sst_format.unwrap_or_default(),
             version.ssts.clone(),
             manager,
         ))
@@ -687,6 +690,47 @@ impl MitoEngine {
             files_to_add: files,
             ..Default::default()
         };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Publishes a region-local samples file and its series index in a single manifest edit.
+    /// Pass the descriptors returned by the writer and the partition expression version used to
+    /// route the rows. After an ambiguous response, retry with the same pair. While the sample
+    /// remains visible, a retry leaves its current series index intact, including after an index merge.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_samples_with_series_index(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        ensure!(
+            samples.region_id == region_id && series_index.region_id == region_id,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "Region-local samples and series index must belong to the target region, got {} and {}",
+                    samples.region_id, series_index.region_id
+                ),
+            }
+        );
+        let edit = RegionEdit {
+            files_to_add: vec![samples],
+            series_indexes_to_add: vec![series_index],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    async fn ingest_edit(
+        &self,
+        region_id: RegionId,
+        edit: RegionEdit,
+        partition_expr_version: u64,
+    ) -> Result<()> {
         self.edit_region_with_kind(
             region_id,
             edit,
@@ -716,7 +760,11 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        let preload = match kind {
+            RegionEditKind::Ingest { .. } => *PRELOAD_SST_ON_INGEST,
+            RegionEditKind::Import { .. } => true,
+        };
+        let mut request = RegionEditRequest::new(region_id, edit, preload, tx);
         request.kind = kind;
         let request = WorkerRequest::EditRegion(request);
         self.inner
@@ -1062,6 +1110,27 @@ impl MitoEngine {
                     entry
                 })
             })
+    }
+}
+
+const PRELOAD_SST_ON_INGEST_ENV: &str = "GREPTIME_PRELOAD_SST_ON_INGEST";
+
+/// Process-wide switch read once on the first ingest. Imports bypass it.
+static PRELOAD_SST_ON_INGEST: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(PRELOAD_SST_ON_INGEST_ENV).ok();
+    parse_preload_sst_on_ingest(value.as_deref())
+});
+
+fn parse_preload_sst_on_ingest(value: Option<&str>) -> bool {
+    match value {
+        Some("true") => true,
+        None | Some("false") => false,
+        Some(_) => {
+            warn!(
+                "Invalid {PRELOAD_SST_ON_INGEST_ENV}, expected true or false. SST preloading remains disabled"
+            );
+            false
+        }
     }
 }
 

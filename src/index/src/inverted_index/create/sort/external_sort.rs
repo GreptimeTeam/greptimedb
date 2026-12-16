@@ -38,6 +38,7 @@ use crate::{Bytes, BytesRef};
 
 /// Segments of one value. Rows arrive in order, so segment ids only grow.
 struct Posting {
+    // An empty bitmap encodes the singleton held in last_segment.
     segments: RoaringBitmap,
     last_segment: u32,
 }
@@ -48,10 +49,14 @@ const SEGMENT_SIZE: usize = size_of::<u16>();
 impl Posting {
     /// Adds `start..=end` and returns the estimated memory growth.
     fn push(&mut self, start: u32, end: u32) -> usize {
+        debug_assert!(start >= self.last_segment);
         if end <= self.last_segment {
             return 0;
         }
         let start = start.max(self.last_segment + 1);
+        if self.segments.is_empty() {
+            self.segments.insert(self.last_segment);
+        }
         self.segments.insert_range(start..=end);
         self.last_segment = end;
         (end - start + 1) as usize * SEGMENT_SIZE
@@ -221,7 +226,9 @@ impl ExternalSorter {
             Some(posting) => posting.push(start, end),
             None => {
                 let mut segments = RoaringBitmap::new();
-                segments.insert_range(start..=end);
+                if start != end {
+                    segments.insert_range(start..=end);
+                }
                 let posting = Posting {
                     segments,
                     last_segment: end,
@@ -238,9 +245,13 @@ impl ExternalSorter {
     ) -> impl Iterator<Item = (Bytes, Bitmap)> {
         let mut values = values.into_iter().collect::<Vec<_>>();
         values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        values
-            .into_iter()
-            .map(|(value, posting)| (value, Bitmap::Roaring(posting.segments)))
+        values.into_iter().map(|(value, mut posting)| {
+            if posting.segments.is_empty() {
+                posting.segments.insert(posting.last_segment);
+            }
+            debug_assert_eq!(posting.segments.max(), Some(posting.last_segment));
+            (value, Bitmap::Roaring(posting.segments))
+        })
     }
 
     /// Records `memory_diff` and returns whether the buffer exceeds the thresholds and
@@ -403,6 +414,37 @@ mod tests {
             assert_eq!(item.0, value.unwrap());
             assert_eq!(item.1.iter_ones().collect::<Vec<_>>(), offsets);
         }
+    }
+
+    #[tokio::test]
+    async fn test_single_segment_postings() {
+        let mut provider = MockExternalTempFileProvider::new();
+        provider.expect_read_all().returning(|_| Ok(vec![]));
+        let mut sorter = ExternalSorter::new(
+            "x".into(),
+            Arc::new(provider),
+            NonZeroUsize::new(3).unwrap(),
+            None,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        assert!(!sorter.push_n(Some(b"a"), 2));
+        assert!(!sorter.push_n(Some(b"a"), 1));
+        assert!(sorter.values_buffer[b"a".as_slice()].segments.is_empty());
+        assert!(!sorter.push_n(Some(b"b"), 1));
+        assert!(!sorter.push_n(Some(b"a"), 4));
+        assert!(!sorter.push_n(Some(b"c"), 5));
+        let mut stream = sorter.output().await.unwrap().sorted_stream;
+        for (key, ids) in [
+            (b"a", vec![0, 1, 2]),
+            (b"b", vec![1]),
+            (b"c", vec![2, 3, 4]),
+        ] {
+            let (value, bitmap) = stream.next().await.unwrap().unwrap();
+            assert_eq!(value, key);
+            assert_eq!(bitmap.iter_ones().collect::<Vec<_>>(), ids);
+        }
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

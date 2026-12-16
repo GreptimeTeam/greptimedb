@@ -284,6 +284,16 @@ pub(crate) struct PartArea {
 }
 
 impl PartArea {
+    pub(crate) fn part_id(&self) -> u32 {
+        self.part.part_id
+    }
+
+    /// Validated byte range of this area inside its object: for a series part this is
+    /// `[HEADER_SIZE, payload_end)`, which holds every column chunk contiguously.
+    pub(crate) fn bounds(&self) -> std::ops::Range<u64> {
+        self.bounds.clone()
+    }
+
     pub(crate) fn new(
         reader: ObjectReader,
         cache: Option<MetadataCache>,

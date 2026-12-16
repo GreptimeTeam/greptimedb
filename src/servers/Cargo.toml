@@ -85,8 +85,8 @@ loki-proto.workspace = true
 lz4_flex.workspace = true
 meter-core.workspace = true
 meter-macros.workspace = true
-metric-engine.workspace = true
 mime_guess = "2.0"
+mito-codec.workspace = true
 mysql_common = "0.38"
 object-pool = "0.5"
 once_cell.workspace = true
@@ -134,7 +134,7 @@ table.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tonic.workspace = true
 tonic-reflection = "0.14"
 tonic-web = "0.14"
@@ -183,9 +183,6 @@ pprof = { version = "0.15", features = ["criterion", "flamegraph"] }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 tikv-jemallocator = "0.7"
-
-[build-dependencies]
-common-version.workspace = true
 
 [[bench]]
 name = "bench_prom"

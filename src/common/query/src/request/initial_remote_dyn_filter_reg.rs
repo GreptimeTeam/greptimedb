@@ -15,10 +15,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Schema;
-use datafusion::execution::TaskContext;
-use datafusion::physical_plan::PhysicalExpr;
 use datafusion_common::Result as DataFusionResult;
+use datafusion_common::arrow::datatypes::Schema;
+use datafusion_execution::TaskContext;
+use datafusion_physical_plan::PhysicalExpr;
 use serde::{Deserialize, Serialize};
 
 use crate::request::{
