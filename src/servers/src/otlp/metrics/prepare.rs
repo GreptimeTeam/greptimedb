@@ -21,7 +21,7 @@ use api::v1::{ColumnSchema, RowInsertRequest, RowInsertRequests, Rows, SemanticT
 use common_base::regex_pattern::NAME_PATTERN_REG;
 use common_query::native_histogram::native_histogram_value_type;
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
-use otel_arrow_rust::proto::opentelemetry::common::v1::{KeyValue, any_value};
+use otel_arrow_rust::proto::opentelemetry::common::v1::KeyValue;
 use otel_arrow_rust::proto::opentelemetry::metrics::v1::{Metric, NumberDataPoint, metric};
 use session::protocol_ctx::OtlpMetricCtx;
 use snafu::{OptionExt, ensure};
@@ -35,7 +35,8 @@ use crate::otlp::metrics::exemplars::RowExemplars;
 use crate::otlp::metrics::{
     MetricMetadata, MetricsConversion, OTEL_RESOURCE_INFO_TABLE_NAME, ResourceInfoData,
     add_accepted_data_points, encode_metrics, from_metric_type, has_no_recorded_value,
-    process_resource_attrs, process_scope_attrs, reject_data_points, validate_sample_kind,
+    metric_attribute_label_names, process_resource_attrs, process_scope_attrs, reject_data_points,
+    validate_sample_kind,
 };
 use crate::query_handler::MetricsIngestOutcome;
 use crate::row_writer::{MultiTableData, TableData};
@@ -110,16 +111,12 @@ pub fn prepare_metrics(
                         for point in std::mem::take(&mut $data.data_points) {
                             // Omissions must not become explicit nulls in a retained schema.
                             let omits_value = ($omits_value)(&point);
-                            if omits_value != layout.1
-                                || !scalar_attribute_names(&point.attributes)
-                                    .eq(layout.0.iter().map(String::as_str))
-                            {
-                                let next_layout = (
-                                    scalar_attribute_names(&point.attributes)
-                                        .map(str::to_owned)
-                                        .collect(),
-                                    omits_value,
-                                );
+                            let attr_names = metric_attribute_label_names(
+                                &point.attributes,
+                                metric_ctx.metric_translation_strategy,
+                            );
+                            if omits_value != layout.1 || attr_names != layout.0 {
+                                let next_layout = (attr_names, omits_value);
                                 let next_writer = writers.remove(&next_layout).unwrap_or_default();
                                 let previous = std::mem::replace(&mut writer, next_writer);
                                 let previous_layout = std::mem::replace(&mut layout, next_layout);
@@ -179,19 +176,6 @@ pub fn prepare_metrics(
         }
     }
     Ok(prepared)
-}
-
-fn scalar_attribute_names(attrs: &[KeyValue]) -> impl Iterator<Item = &str> {
-    attrs.iter().filter_map(|attr| {
-        matches!(
-            attr.value.as_ref()?.value.as_ref()?,
-            any_value::Value::StringValue(_)
-                | any_value::Value::BoolValue(_)
-                | any_value::Value::IntValue(_)
-                | any_value::Value::DoubleValue(_)
-        )
-        .then_some(attr.key.as_str())
-    })
 }
 
 impl PreparedMetrics {
