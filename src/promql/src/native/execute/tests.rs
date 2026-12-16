@@ -12145,32 +12145,26 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
 
     // One chunk pushed and pulled at a time, so only the chunk the window is taking over stands
     // charged at the source beside the queue, and the queue's own charge reaches the budget on the
-    // last chunk's hold.
-    let queue = |pool: Arc<dyn MemoryPool>| -> Result<NativeExecutor, (usize, DataFusionError)> {
-        let mut execution = executor(&tree, pool);
+    // last chunk's hold. The caller keeps the executor, so a refused pull is measured on a live
+    // executor rather than on one that is already being dropped.
+    let queue = |execution: &mut NativeExecutor| -> Result<(), (usize, DataFusionError)> {
         for (index, chunk) in chunks.iter().enumerate() {
             execution
                 .push_raw(InputId::new(0), chunk.clone())
-                .map_err(|error| (index, error))?;
-            match execution.next_chunk() {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    return Err((
-                        index,
-                        DataFusionError::Execution(
-                            "the window answered before its parameter did".to_string(),
-                        ),
-                    ));
-                }
-                Err(error) => return Err((index, error)),
-            }
+                .expect("the push fits the budget");
+            let pulled = execution.next_chunk().map_err(|error| (index, error))?;
+            assert!(
+                pulled.is_none(),
+                "the window answered before its parameter did"
+            );
         }
-        Ok(execution)
+        Ok(())
     };
 
     // A budget of exactly what the queue bills admits every chunk.
     let tight = bounded_pool(budget);
-    let execution = queue(Arc::clone(&tight)).expect("the queue fits the budget of what it bills");
+    let mut execution = executor(&tree, Arc::clone(&tight));
+    queue(&mut execution).expect("the queue fits the budget of what it bills");
     {
         let live = execution.state().live.as_ref().expect("the queue is live");
         let RuntimeOp::ParameterizedWindow { held, .. } = &live.root.op else {
@@ -12198,20 +12192,23 @@ fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() 
     // A budget one byte short admits the first `CHUNKS - 1` chunks and refuses the last hold,
     // keeping nothing.
     let short = bounded_pool(budget - 1);
-    let (index, error) = queue(Arc::clone(&short))
-        .err()
-        .expect("a budget one byte short admitted the whole queue");
+    let mut execution = executor(&tree, Arc::clone(&short));
+    let (index, error) =
+        queue(&mut execution).expect_err("a budget one byte short admitted the whole queue");
     assert_eq!(
         index,
         CHUNKS - 1,
         "the queue was refused before its last chunk: {error}"
     );
     assert!(is_resources_exhausted(&error), "{error}");
+    // Measured before the executor goes: the refusal itself gave the held chunks back.
     assert_eq!(short.reserved(), 0, "the refused queue kept its chunks");
+    drop(execution);
 
     // Once the parameter answers, the queue folds in arrival order and hands everything back.
     let pool = pool();
-    let mut execution = queue(Arc::clone(&pool)).expect("the queue fits a pool of its own");
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    queue(&mut execution).expect("the queue fits a pool of its own");
     execution
         .push_evaluated(
             InputId::new(1),
