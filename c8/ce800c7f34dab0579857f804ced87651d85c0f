@@ -1,0 +1,45 @@
+.github/ci/scope-rules.toml
+  s_0ae850e36a278a::t_58a9906382e3e1 106
+Cargo.lock
+  s_0ae850e36a278a::t_73e80acbed4c1e 2231,4656,4668-4679
+Cargo.toml
+  s_0ae850e36a278a::t_336b1d91154a6e 49,374
+src/cmd/Cargo.toml
+  s_0ae850e36a278a::t_b9da878749bb0b 84
+src/cmd/src/datanode/builder.rs
+  s_0ae850e36a278a::t_eb02305a5b8b35 23,137
+src/datanode-server/Cargo.toml
+  s_0ae850e36a278a::t_0e1f2ef94ce768 1-19
+src/datanode-server/src/lib.rs
+  s_0ae850e36a278a::t_bc0ddc1f08d61a 26-28,30-31,37,108-110,120,143
+src/datanode/Cargo.toml
+  s_0ae850e36a278a::t_ea477e23798ab7 69,88
+src/datanode/src/config.rs
+  s_0ae850e36a278a::t_0b41d8c9f4dc45 33-34
+src/datanode/src/datanode.rs
+  s_0ae850e36a278a::t_392ea3161c7378 67
+src/datanode/src/error.rs
+  s_0ae850e36a278a::t_324d2d89443004 99,162
+src/datanode/src/heartbeat.rs
+  s_0ae850e36a278a::t_eadc50777cc71d 44
+src/datanode/src/region_server.rs
+  s_0ae850e36a278a::t_63e5759ac85ad7 67,70-71,75
+src/datanode/src/tests.rs
+  s_0ae850e36a278a::t_81299936932023 33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c8ce800c7f34dab0579857f804ced87651d85c0f",
+  "prompts": {},
+  "sessions": {
+    "s_0ae850e36a278a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27eac-3c65-71d1-9f61-5edf72504804",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
