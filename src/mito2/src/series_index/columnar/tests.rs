@@ -256,6 +256,19 @@ fn integer_and_dictionary_wire() {
 }
 
 #[test]
+fn dictionary_rejects_malformed_entries() {
+    let mut bytes = codec::encode_dictionary(&[Some("a"), Some("b")]).unwrap();
+    // Removing the last row code leaves two distinct strings for a single row.
+    assert!(codec::decode_dictionary(&bytes[..bytes.len() - 1], 1).is_err());
+
+    let second = bytes.iter().position(|&byte| byte == b'b').unwrap();
+    for invalid in [b'a', 0xff] {
+        bytes[second] = invalid;
+        assert!(codec::decode_dictionary(&bytes, 2).is_err());
+    }
+}
+
+#[test]
 fn references_beyond_four_gib_and_bounded_decode() {
     let offset = (1u64 << 32) + 19;
     for compression in [Compression::None, Compression::Zstd] {
@@ -361,9 +374,15 @@ async fn aggregation_projection_and_independent_reads() {
     let one = reader.read(req.clone()).unwrap();
     let two = reader.read(req).unwrap();
     drop(reader);
+    let contexts = codec::contexts_built();
     let one = one.try_collect::<Vec<_>>().await.unwrap();
     let two = two.try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(one, two);
+    assert_eq!(
+        codec::contexts_built(),
+        contexts + 1,
+        "both series scans share one zstd context for pages and column chunks"
+    );
     assert_eq!(one.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
     assert_eq!(
         one[0]
