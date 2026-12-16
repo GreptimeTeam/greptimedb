@@ -17,6 +17,7 @@ mod cluster;
 mod config;
 pub mod heartbeat;
 mod load_balance;
+mod metrics;
 mod procedure;
 mod store;
 mod util;
