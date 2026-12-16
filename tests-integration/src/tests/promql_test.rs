@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,7 @@ use api::v1::{
 use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_error::ext::ErrorExt;
+use common_error::status_code::StatusCode;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::{Output, OutputData};
@@ -43,6 +45,7 @@ use query::parser::{PromQuery, QueryLanguageParser, QueryStatement};
 use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use query::promql::window::windowed_eval_stmt;
+use query::query_engine::QueryEngineContext;
 use rstest::rstest;
 use rstest_reuse::apply;
 use servers::query_handler::sql::SqlQueryHandler;
@@ -61,6 +64,8 @@ use super::test_util::{
 use crate::cluster::GreptimeDbClusterBuilder;
 use crate::standalone::GreptimeDbStandaloneBuilder;
 use crate::tests::test_util::MockInstance;
+use meta_srv::gc::GcSchedulerOptions;
+use mito2::gc::GcConfig;
 
 #[allow(clippy::too_many_arguments)]
 async fn promql_query(
@@ -21754,4 +21759,346 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
             }
         }
     }
+}
+
+/// Parses `query` as an instant PromQL statement evaluated at `at`.
+fn promql_statement(
+    query: &str,
+    query_ctx: &Arc<QueryContext>,
+    at: SystemTime,
+    interval: Duration,
+    lookback: Duration,
+) -> QueryStatement {
+    let query = PromQuery {
+        query: query.to_string(),
+        ..PromQuery::default()
+    };
+    let QueryStatement::Promql(mut eval_stmt, alias) =
+        QueryLanguageParser::parse_promql(&query, query_ctx).unwrap()
+    else {
+        unreachable!("a PromQL statement parses as one")
+    };
+    eval_stmt.start = at;
+    eval_stmt.end = at;
+    eval_stmt.interval = interval;
+    eval_stmt.lookback_delta = lookback;
+    QueryStatement::Promql(eval_stmt, alias)
+}
+
+/// Plans `statement` physically as the engine would execute it, without running it.
+async fn plan_physical(
+    instance: &Arc<Instance>,
+    statement: &QueryStatement,
+    query_ctx: Arc<QueryContext>,
+) -> (Arc<dyn ExecutionPlan>, QueryEngineContext) {
+    let logical = instance
+        .statement_executor()
+        .plan(statement, query_ctx.clone())
+        .await
+        .unwrap_or_else(|error| panic!("failed to plan the statement: {error:?}"));
+    let context = instance
+        .query_engine()
+        .engine_context(query_ctx)
+        .expect("the engine builds an execution context");
+    let analyzed = context
+        .state()
+        .analyzer()
+        .execute_and_check(logical, context.state().config_options(), |_, _| {})
+        .expect("the statement analyzes");
+    let optimized = context
+        .state()
+        .optimizer()
+        .optimize(analyzed, context.state(), |_, _| {})
+        .expect("the statement optimizes");
+    let plan = context
+        .state()
+        .query_planner()
+        .create_physical_plan(&optimized, context.state())
+        .await
+        .expect("the statement becomes physical");
+    (plan, context)
+}
+
+/// Asserts the deepest `query` error in `error`'s chain is `RequestOutdated`.
+///
+/// A native stage's frame stream re-wraps a scan error, so the outermost status is not the scan's.
+fn assert_request_outdated(label: &str, error: &query::error::Error) {
+    let mut status = error.status_code();
+    let mut source: Option<&(dyn Error + 'static)> = error.source();
+    while let Some(current) = source {
+        if let Some(error) = current.downcast_ref::<query::error::Error>() {
+            status = error.status_code();
+        }
+        source = current.source();
+    }
+    assert_eq!(
+        status,
+        StatusCode::RequestOutdated,
+        "the stale {label} plan: {error}"
+    );
+}
+
+/// Executes `plan` with `context` and asserts it is refused as `RequestOutdated`.
+async fn assert_stale_plan_outdated(
+    label: &str,
+    plan: &Arc<dyn ExecutionPlan>,
+    context: &QueryEngineContext,
+) {
+    let error =
+        match datafusion::physical_plan::collect(plan.clone(), context.build_task_ctx()).await {
+            Ok(batches) => panic!(
+                "the stale {label} plan answered {} batches instead of failing",
+                batches.len()
+            ),
+            Err(error) => query::error::Error::from(error),
+        };
+    assert_request_outdated(label, &error);
+}
+
+/// The rows of a fresh plan of `statement`, retried until the split route reaches its scan.
+async fn fresh_rows_until_split(
+    instance: &Arc<Instance>,
+    statement: &QueryStatement,
+    query_ctx: Arc<QueryContext>,
+) -> Vec<(i64, String, f64)> {
+    let mut last = None;
+    for _ in 0..20 {
+        match instance
+            .statement_executor()
+            .execute_stmt(statement.clone(), query_ctx.clone())
+            .await
+        {
+            Ok(output) => {
+                let physical = output
+                    .meta
+                    .plan
+                    .clone()
+                    .expect("the engine reports its physical plan");
+                let regions = merge_scan_region_counts(&physical);
+                if !regions.is_empty() && regions.iter().all(|count| *count == 2) {
+                    return native_rows(output, Some("host")).await;
+                }
+                last = Some(format!("the scan read regions {regions:?}"));
+            }
+            Err(error) => last = Some(format!("{error:?}")),
+        }
+        // The frontend's route cache is invalidated asynchronously after the DDL.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("a fresh plan never saw both regions: {last:?}");
+}
+
+/// The regions each merge scan in `plan` dispatches its region plan to.
+fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
+    let mut counts = Vec::new();
+    let mut stack = vec![Arc::clone(plan)];
+    while let Some(node) = stack.pop() {
+        if let Ok(merge) = Arc::downcast::<MergeScanExec>(node.clone()) {
+            counts.push(merge.region_count());
+        }
+        stack.extend(node.children().into_iter().cloned());
+    }
+    counts
+}
+
+/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
+/// value through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
+/// while fresh SQL and native plans answer both regions.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_narthex_value_repartition_rejects_stale_plans() {
+    common_telemetry::init_default_ut_logging();
+    let (store_config, _store_guard) =
+        crate::test_util::get_test_store_config(&crate::test_util::StorageType::File);
+    let home_dir = common_test_util::temp_dir::create_temp_dir("narthex_value_repartition_home");
+    let cluster = GreptimeDbClusterBuilder::new("distributed_narthex_value_repartition")
+        .await
+        // The repartition task stages manifests in the storage every node reads.
+        .with_store_config(store_config)
+        .with_shared_home_dir(Arc::new(home_dir))
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        // The repartition task retires the source regions, which needs metadatasrv's GC.
+        .with_metasrv_gc_config(GcSchedulerOptions {
+            enable: true,
+            gc_cooldown_period: Duration::from_nanos(1),
+            ..Default::default()
+        })
+        .with_datanode_gc_config(GcConfig {
+            enable: true,
+            lingering_time: Some(Duration::from_secs(0)),
+            unknown_file_lingering_time: Duration::from_secs(0),
+            ..Default::default()
+        })
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    let sql_ctx = native_query_context(false, 2);
+    let legacy_ctx = native_query_context(false, 2);
+    let native_ctx = native_query_context(true, 2);
+
+    execute_all(
+        &instance,
+        "CREATE TABLE nx_route_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
+         WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', \
+         'sst_format' = 'narthex', 'append_mode' = 'true'); \
+         CREATE TABLE nx_route (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
+         ENGINE=metric WITH ('on_physical_table' = 'nx_route_phy'); \
+         INSERT INTO nx_route (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
+         ADMIN FLUSH_TABLE('nx_route_phy');",
+        native_ctx.clone(),
+    )
+    .await;
+
+    let at = UNIX_EPOCH + Duration::from_secs(300);
+    let interval = Duration::from_secs(5);
+    let lookback = Duration::from_secs(300);
+    let sql_statement =
+        QueryLanguageParser::parse_sql("SELECT host, ts, val FROM nx_route ORDER BY ts", &sql_ctx)
+            .unwrap();
+    let legacy_sum = promql_statement("sum(nx_route)", &legacy_ctx, at, interval, lookback);
+    let native_sum = promql_statement("sum(nx_route)", &native_ctx, at, interval, lookback);
+    let native_topk = promql_statement(
+        "topk(1, rate(nx_route[5m]))",
+        &native_ctx,
+        at,
+        interval,
+        lookback,
+    );
+
+    let (held_sql, sql_exec_ctx) = plan_physical(&instance, &sql_statement, sql_ctx.clone()).await;
+    let (held_legacy, legacy_exec_ctx) =
+        plan_physical(&instance, &legacy_sum, legacy_ctx.clone()).await;
+    let (held_native, native_exec_ctx) =
+        plan_physical(&instance, &native_sum, native_ctx.clone()).await;
+    let saved_topk = instance
+        .statement_executor()
+        .plan(&native_topk, native_ctx.clone())
+        .await
+        .unwrap();
+    for (label, plan) in [
+        ("SQL", &held_sql),
+        ("legacy", &held_legacy),
+        ("native", &held_native),
+    ] {
+        let regions = merge_scan_region_counts(plan);
+        assert!(
+            !regions.is_empty() && regions.iter().all(|count| *count == 1),
+            "the held {label} plan must read the single unpartitioned region, got {regions:?}"
+        );
+    }
+
+    execute_all(
+        &instance,
+        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (val) (val < 150, val >= 150)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let fresh_sql = fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone()).await;
+    assert_eq!(
+        vec![
+            (60_000, "h0".to_string(), 60.0),
+            (240_000, "h0".to_string(), 240.0),
+        ],
+        fresh_sql,
+        "a fresh SQL plan reads both value-partitioned rows"
+    );
+    let fresh_native = fresh_rows_until_split(&instance, &native_topk, native_ctx.clone()).await;
+    assert_eq!(
+        vec![(300_000, "h0".to_string(), 1.0)],
+        fresh_native,
+        "a fresh native plan rates the split series at 1.0"
+    );
+
+    for (label, plan, context) in [
+        ("SQL", &held_sql, &sql_exec_ctx),
+        ("legacy", &held_legacy, &legacy_exec_ctx),
+        ("native", &held_native, &native_exec_ctx),
+    ] {
+        assert_stale_plan_outdated(label, plan, context).await;
+    }
+    let error = instance
+        .query_engine()
+        .execute(saved_topk, native_ctx)
+        .await
+        .expect_err("the held topk(rate) logical plan must be refused after the split");
+    assert_request_outdated("topk(rate)", &error);
+}
+
+/// A map above a subquery window is planned where the dist analyzer keeps it, so the statement reads
+/// the frames the regions publish instead of binding their bare scans.
+///
+/// `subquery_m` holds one sample every 15s whose value grows by one, so `rate` over 5m is 1/15 at
+/// 600s, `max_over_time` over the subquery's 1m grid keeps it, `ceil` rounds it to 1 and `abs` leaves
+/// it. The series carries no labels, so the instant answers one row. A second table pins the same
+/// answer per host: the placement is about the map the statement writes above the window, not about
+/// the labels it carries.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_subquery_frame_placement_answers_a_plain_metric() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_subquery_frame_placement",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let samples = (0..=40)
+        .map(|index| format!("({}, {index})", index * 15_000))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hosts = ["h0", "h1"]
+        .iter()
+        .flat_map(|host| {
+            (0..=40).map(move |index| format!("('{host}', {}, {index})", index * 15_000))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE subquery_m (ts TIMESTAMP TIME INDEX, val DOUBLE); \
+             INSERT INTO subquery_m VALUES {samples}; \
+             CREATE TABLE subquery_m_hosts (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
+             PRIMARY KEY(host)); \
+             INSERT INTO subquery_m_hosts VALUES {hosts}"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+
+    let query = "abs(ceil(max_over_time(rate(subquery_m[5m])[5m:1m])))";
+    let sql = format!("TQL EVAL (600, 600, '1s') {query}");
+    observer.clear();
+    let rows = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+    assert_eq!(vec![(600_000, String::new(), 1.0)], rows, "{sql}");
+    assert!(
+        observer.fused().is_some(),
+        "`{query}` runs on the native route"
+    );
+    let legacy = native_rows(native_tql_output(&instance, &sql, false).await, None).await;
+    assert_eq!(rows, legacy, "{sql}");
+
+    let hosts_query = "abs(ceil(max_over_time(rate(subquery_m_hosts[5m])[5m:1m])))";
+    let hosts_sql = format!("TQL EVAL (600, 600, '1s') {hosts_query}");
+    observer.clear();
+    let hosts_rows = native_result_rows(native_tql_output(&instance, &hosts_sql, true).await).await;
+    assert!(
+        observer.fused().is_some(),
+        "`{hosts_query}` runs on the native route"
+    );
+    assert_eq!(
+        vec![
+            (600_000, "h0".to_string(), 1.0),
+            (600_000, "h1".to_string(), 1.0)
+        ],
+        hosts_rows,
+        "{hosts_sql}"
+    );
+    let hosts_legacy =
+        native_result_rows(native_tql_output(&instance, &hosts_sql, false).await).await;
+    assert_eq!(hosts_rows, hosts_legacy, "{hosts_sql}");
 }

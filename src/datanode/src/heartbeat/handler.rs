@@ -65,14 +65,14 @@ pub struct RegionHeartbeatResponseHandler {
     kv_backend: KvBackendRef,
 }
 
-#[async_trait::async_trait]
+/// Handles one instruction through static dispatch in [`InstructionHandlers`].
 pub trait InstructionHandler: Send + Sync {
     type Instruction;
-    async fn handle(
+    fn handle(
         &self,
         ctx: &HandlerContext,
         instruction: Self::Instruction,
-    ) -> Option<InstructionReply>;
+    ) -> impl Future<Output = Option<InstructionReply>> + Send;
 }
 
 #[derive(Clone)]
@@ -226,12 +226,13 @@ macro_rules! dispatch_instr {
                 ctx: &HandlerContext,
                 instruction: Instruction,
             ) -> Option<InstructionReply> {
+                // Box each concrete future to keep the dispatch future small.
                 match (self, instruction) {
                     $(
                         (
                             InstructionHandlers::$handler_variant(handler),
                             Instruction::$instr_variant(instr),
-                        ) => handler.handle(ctx, instr).await,
+                        ) => Box::pin(handler.handle(ctx, instr)).await,
                     )*
                     // Safety: must be used in pairs with `build_handler`.
                     _ => unreachable!(),

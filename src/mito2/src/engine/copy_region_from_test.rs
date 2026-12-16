@@ -1091,7 +1091,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .unwrap();
             keys.extend(
                 reader
-                    .read_full_keys()
+                    .read_full_keys(index.time_range())
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap(),

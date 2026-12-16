@@ -72,6 +72,9 @@ pub mod constants {
     pub const GREPTIME_OTLP_METRIC_TRANSLATION_STRATEGY_HEADER_NAME: &str =
         "x-greptime-otlp-metric-translation-strategy";
 
+    /// Response header with the hostname of the server that ran the SQL request.
+    pub const GREPTIME_DB_HEADER_HOSTNAME: &str = "x-greptime-db-hostname";
+
     /// The header key that contains the pipeline params.
     pub const GREPTIME_PIPELINE_PARAMS_HEADER: &str = "x-greptime-pipeline-params";
 }
@@ -82,6 +85,8 @@ pub static GREPTIME_DB_HEADER_EXECUTION_TIME: HeaderName =
     HeaderName::from_static(constants::GREPTIME_DB_HEADER_EXECUTION_TIME);
 pub static GREPTIME_DB_HEADER_METRICS: HeaderName =
     HeaderName::from_static(constants::GREPTIME_DB_HEADER_METRICS);
+pub static GREPTIME_DB_HEADER_HOSTNAME: HeaderName =
+    HeaderName::from_static(constants::GREPTIME_DB_HEADER_HOSTNAME);
 
 /// Header key of `db-name`. Example format of the header value is `greptime-public`.
 pub static GREPTIME_DB_HEADER_NAME: HeaderName =
