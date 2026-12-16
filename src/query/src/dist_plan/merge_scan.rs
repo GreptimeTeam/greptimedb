@@ -56,8 +56,8 @@ use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
 use meter_macros::read_meter;
-use promql::extension_plan::{FusedSeries, RawSeriesSource};
-use promql::native::plan::NativeType;
+use promql::extension_plan::{FusedOutputFormat, FusedSeries, RawSeriesSource};
+use promql::native::plan::{NativeType, isolated_candidate_ranking};
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -90,17 +90,21 @@ fn query_engine_state_from_task_context(context: &TaskContext) -> Option<Arc<Que
     context.session_config().get_extension()
 }
 
-pub(crate) fn exports_native_state(plan: &LogicalPlan) -> Result<bool> {
+pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
     plan.exists(|node| {
         Ok(matches!(node, LogicalPlan::Extension(extension)
         if extension
             .node
             .as_any()
             .downcast_ref::<FusedSeries>()
-            .is_some_and(|fused| matches!(
-                fused.tree().root().output,
-                NativeType::AggregateState(_)
-            ))))
+            .is_some_and(|fused| {
+                matches!(
+                    fused.tree().root().output,
+                    NativeType::AggregateState(_)
+                ) || (fused.format() == FusedOutputFormat::SeriesFrame
+                    && matches!(fused.children(), [LogicalPlan::TableScan(_)])
+                    && isolated_candidate_ranking(fused.tree().root()))
+            })))
     })
 }
 
@@ -746,11 +750,12 @@ impl MergeScanExec {
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
     ///
-    /// Refuses a region plan that exports native aggregate state over such regions: the native
-    /// planner places that `Partial` on a route proof taken at logical planning, and if the routes
-    /// changed since, nothing above the regions can regroup a series split across them.
+    /// Refuses a region plan that exports native aggregate state or ranks isolated candidates
+    /// over such regions: the native planner places it on a route proof taken at logical
+    /// planning, and if the routes changed since, nothing above the regions can regroup a series
+    /// split across them.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
-        if !disjoint && exports_native_state(&self.plan)? {
+        if !disjoint && requires_whole_series_routes(&self.plan)? {
             return Err(crate::error::RoutesChangedDuringPlanningSnafu {
                 table: self.table.to_string(),
             }
