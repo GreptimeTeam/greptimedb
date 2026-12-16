@@ -9987,6 +9987,9 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     );
 
     let flat_labels = r#"{"status":"success","data":["__name__","job","pod","region"]}"#;
+    // The legacy no-match route lists every table column in the schema, including `numbers`.
+    let catalog_labels =
+        r#"{"status":"success","data":["__name__","job","number","pod","region"]}"#;
     let flat_label_values = r#"{"status":"success","data":["flat_pod"]}"#;
     let flat_series = vec![label_map(&[
         ("__name__", "flat_metric"),
@@ -10048,7 +10051,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         let path = format!("/v1/prometheus/api/v1/labels{flag}");
         let (status, body) = get(&client, &path).await;
         assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        assert_eq!(flat_labels, body, "{path}");
+        assert_eq!(catalog_labels, body, "{path}");
     }
     let (status, body) = post_form(
         &client,
@@ -10158,8 +10161,8 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     );
 
     for sql in [
-        "CREATE TABLE flat_fields_phy (greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE, flat_only DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
-        "CREATE TABLE flat_fields (greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE, flat_only DOUBLE) ENGINE=metric WITH ('on_physical_table' = 'flat_fields_phy')",
+        "CREATE TABLE flat_fields_phy (greptime_timestamp TIMESTAMP TIME INDEX, flat_only DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE flat_fields (greptime_timestamp TIMESTAMP TIME INDEX, flat_only DOUBLE) ENGINE=metric WITH ('on_physical_table' = 'flat_fields_phy')",
     ] {
         let res = execute_sql(&client, sql).await;
         assert_eq!(StatusCode::OK, res.status(), "{sql}: {}", res.text().await);
@@ -10320,7 +10323,7 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
         ),
         (
             "/v1/prometheus/api/v1/label/__field__/values?match[]=flat_fields&experimental_narthex=false",
-            r#"{"status":"success","data":["flat_only","greptime_value"]}"#,
+            r#"{"status":"success","data":["flat_only"]}"#,
         ),
         (
             "/v1/prometheus/api/v1/label/__database__/values?match[]=flat_only_metric&start=0&end=10",
@@ -10465,9 +10468,17 @@ async fn test_prometheus_name_regex_permission_filtering() {
         fn check_permission(
             &self,
             _: auth::UserInfoRef,
-            _: auth::PermissionReq,
+            req: auth::PermissionReq,
         ) -> auth::error::Result<auth::PermissionResp> {
-            Ok(auth::PermissionResp::Allow)
+            let denied = matches!(
+                req,
+                auth::PermissionReq::SchemaRead { schema, .. } if schema == "denied_schema"
+            );
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
         }
 
         fn uses_table_targets(&self) -> bool {
@@ -10657,6 +10668,15 @@ async fn test_prometheus_name_regex_permission_filtering() {
     )
     .await;
 
+    let res = execute_sql(&client, "CREATE DATABASE denied_schema").await;
+    assert_eq!(StatusCode::OK, res.status(), "{}", res.text().await);
+    prom_write(
+        &client,
+        "/v1/prometheus/write?db=denied_schema&physical_table=denied_phy&experimental_narthex=true",
+        vec![prom_series("nx_hidden", &[("job", "hidden")], 5.0, 1000)],
+    )
+    .await;
+
     let mut permitted_series = vec![
         label_map(&[
             ("__name__", "nx_errors"),
@@ -10670,6 +10690,44 @@ async fn test_prometheus_name_regex_permission_filtering() {
         ]),
     ];
     permitted_series.sort();
+
+    // SchemaRead denial blocks explicit selectors even though table action on
+    // the metric is permitted; anonymous selectors stay on the readable schema.
+    for alias in ["__schema__", "__database__", "x_greptime_database"] {
+        for (endpoint, path) in endpoints {
+            let (status, body) = get(
+                &client,
+                &format!(
+                    r#"{path}?match[]=nx_hidden{{{alias}="denied_schema"}}&start=1&end=10&experimental_narthex=true"#
+                ),
+            )
+            .await;
+            assert_eq!(StatusCode::FORBIDDEN, status, "{endpoint} {alias}: {body}");
+        }
+    }
+    for selector in ["nx_hidden", r#"{job="hidden"}"#] {
+        for (endpoint, path) in endpoints {
+            let (status, body) = get(
+                &client,
+                &format!("{path}?match[]={selector}&start=1&end=10&experimental_narthex=true"),
+            )
+            .await;
+            assert_eq!(StatusCode::OK, status, "{endpoint} {selector}: {body}");
+            assert_eq!(
+                no_values,
+                serde_json::from_str::<Value>(&body).unwrap(),
+                "{endpoint} {selector}: {body}"
+            );
+        }
+    }
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(permitted_series, series_of(&body), "{body}");
+
     let check_permitted_discovery = async |client: &TestClient| {
         let (status, body) = get(
             client,
