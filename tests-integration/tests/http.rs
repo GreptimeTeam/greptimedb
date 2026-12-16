@@ -10381,6 +10381,74 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(mixed_flat, series_of(&body), "{body}");
 
+    let mut demo_series = vec![req_a.clone(), req_b.clone(), err_a.clone()];
+    demo_series.sort();
+    let mut requests_series = vec![req_a.clone(), req_b.clone(), req_other.clone()];
+    requests_series.sort();
+    let check_ownership = async |client: &TestClient| {
+        for (path, expected) in [
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=1&end=10"#,
+                &demo_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests&start=1&end=10"#,
+                &requests_series,
+            ),
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(expected, &series_of(&body), "{path}: {body}");
+        }
+        for (path, expected) in [
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_requests&start=1&end=10"#,
+                all_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/job/values?match[]=nx_requests&start=1&end=10"#,
+                two_jobs,
+            ),
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(expected, body, "{path}: {body}");
+        }
+        assert_eq!(
+            0,
+            route.take_promql_executions(),
+            "rename-safe discovery must not execute PromQL"
+        );
+    };
+
+    let response = execute_sql(&client, "ALTER TABLE nx_phy RENAME nx_phy_renamed").await;
+    assert!(response.status().is_success(), "{}", response.text().await);
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy_renamed").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
+    route.take_promql_executions();
+    check_ownership(&client).await;
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy",
+        vec![prom_series(
+            "nx_reused",
+            &[("job", "reused"), ("pod", "reused_pod")],
+            7.0,
+            1000,
+        )],
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("physical_metric_table = 'true'") && !ddl.contains("narthex"),
+        "{ddl}"
+    );
+    route.take_promql_executions();
+    check_ownership(&client).await;
+
     instance.guard.remove_all().await;
 }
 
