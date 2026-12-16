@@ -14,16 +14,15 @@
 
 //! File-log retention based on the total size of managed log files.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use common_base::readable_size::ReadableSize;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use snafu::ResultExt;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
@@ -38,6 +37,14 @@ pub(crate) enum LogFileKind {
 }
 
 impl LogFileKind {
+    fn index(self) -> usize {
+        match self {
+            Self::Default => 0,
+            Self::Error => 1,
+            Self::SlowQuery => 2,
+        }
+    }
+
     fn prefix(self) -> &'static str {
         match self {
             Self::Default => "greptimedb",
@@ -86,51 +93,111 @@ struct LogFile {
 struct FileIndex {
     active: HashMap<LogFileKind, LogFile>,
     closed: BTreeMap<(SystemTime, PathBuf), LogFile>,
+    closed_counts: [usize; 3],
     total_size: u64,
 }
 
 impl FileIndex {
     fn track(&mut self, kind: LogFileKind, path: PathBuf, size: u64, last_modified: SystemTime) {
-        let active = match self.active.entry(kind) {
-            Entry::Occupied(mut entry) if entry.get().path != path => {
-                let previous = entry.insert(LogFile {
-                    kind,
-                    path,
-                    last_modified,
-                    size: 0,
-                });
-                self.closed
-                    .insert((previous.last_modified, previous.path.clone()), previous);
-                entry.into_mut()
-            }
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(LogFile {
-                kind,
-                path,
-                last_modified,
-                size: 0,
-            }),
-        };
+        if let Some(active) = self.active.get_mut(&kind)
+            && active.path == path
+        {
+            active.size = active.size.saturating_add(size);
+            active.last_modified = last_modified;
+            self.total_size = self.total_size.saturating_add(size);
+            return;
+        }
 
-        active.size = active.size.saturating_add(size);
-        active.last_modified = last_modified;
-        self.total_size = self.total_size.saturating_add(size);
+        // A scan can see the new file before it observes the updated current link.
+        let previous_size = self.take_closed(&path).map_or(0, |file| file.size);
+        self.set_active(LogFile {
+            kind,
+            path,
+            last_modified,
+            size: previous_size.saturating_add(size),
+        });
+    }
+
+    fn take_closed(&mut self, path: &Path) -> Option<LogFile> {
+        let key = self.closed.keys().find(|(_, p)| p == path)?.clone();
+        self.remove(&key)
+    }
+
+    fn replace_active(&mut self, file: LogFile) {
+        self.take_closed(&file.path);
+        self.set_active(file);
+    }
+
+    fn set_active(&mut self, file: LogFile) {
+        let kind = file.kind;
+        self.total_size = self.total_size.saturating_add(file.size);
+        if let Some(previous) = self.active.insert(kind, file) {
+            self.total_size = self.total_size.saturating_sub(previous.size);
+            if previous.path != self.active[&kind].path {
+                self.insert_closed(previous);
+            }
+        }
+    }
+
+    fn insert_closed(&mut self, file: LogFile) {
+        self.insert_closed_at((file.last_modified, file.path.clone()), file);
+    }
+
+    fn insert_closed_at(&mut self, key: (SystemTime, PathBuf), file: LogFile) {
+        let kind = file.kind;
+        self.total_size = self.total_size.saturating_add(file.size);
+        if let Some(replaced) = self.closed.insert(key, file) {
+            self.total_size = self.total_size.saturating_sub(replaced.size);
+            self.closed_counts[replaced.kind.index()] -= 1;
+        }
+        self.closed_counts[kind.index()] += 1;
     }
 
     fn count(&self, kind: LogFileKind) -> usize {
-        usize::from(self.active.contains_key(&kind))
-            + self
-                .closed
-                .values()
-                .filter(|file| file.kind == kind)
-                .count()
+        usize::from(self.active.contains_key(&kind)) + self.closed_counts[kind.index()]
     }
 
-    fn remove(&mut self, key: &(SystemTime, PathBuf)) {
-        if let Some(file) = self.closed.remove(key) {
-            self.total_size = self.total_size.saturating_sub(file.size);
+    fn remove(&mut self, key: &(SystemTime, PathBuf)) -> Option<LogFile> {
+        let file = self.closed.remove(key)?;
+        self.total_size = self.total_size.saturating_sub(file.size);
+        self.closed_counts[file.kind.index()] -= 1;
+        Some(file)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveChange {
+    kind: LogFileKind,
+    path: PathBuf,
+    last_modified: SystemTime,
+    /// Absolute on-disk size once calibrated; `None` while `refresh_active` is in flight.
+    size: Option<u64>,
+    written: u64,
+}
+
+impl ActiveChange {
+    fn into_log_file(self) -> LogFile {
+        LogFile {
+            kind: self.kind,
+            path: self.path,
+            last_modified: self.last_modified,
+            size: self.size.unwrap_or(self.written),
         }
     }
+}
+
+/// Only one scan or deletion runs at a time. Writers can still update the index.
+#[derive(Default)]
+enum Maintenance {
+    #[default]
+    Idle,
+    Scanning {
+        id: u64,
+        changes: Vec<ActiveChange>,
+    },
+    /// A writer could not resolve its active file. The pending snapshot is stale.
+    ScanFailed,
+    Deleting,
 }
 
 #[derive(Default)]
@@ -138,7 +205,25 @@ struct RetentionState {
     kinds: HashSet<LogFileKind>,
     files: FileIndex,
     initialized: bool,
+    maintenance: Maintenance,
+    next_scan_id: u64,
     cleanup_error_reported: bool,
+}
+
+impl RetentionState {
+    fn invalidate(&mut self) {
+        self.initialized = false;
+        if matches!(self.maintenance, Maintenance::Scanning { .. }) {
+            self.maintenance = Maintenance::ScanFailed;
+        }
+    }
+
+    fn invalidate_scan(&mut self, scan_id: u64) {
+        self.initialized = false;
+        if matches!(&self.maintenance, Maintenance::Scanning { id, .. } if *id == scan_id) {
+            self.maintenance = Maintenance::ScanFailed;
+        }
+    }
 }
 
 /// Retains managed file logs within configured directory-size and file-count limits.
@@ -148,6 +233,8 @@ pub(crate) struct DirectoryRetention {
     max_size: u64,
     max_log_files: usize,
     state: Arc<Mutex<RetentionState>>,
+    #[cfg(all(test, unix))]
+    io_paused: Option<std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>>,
 }
 
 impl DirectoryRetention {
@@ -162,6 +249,8 @@ impl DirectoryRetention {
             max_size: max_size.as_bytes(),
             max_log_files,
             state: Arc::new(Mutex::new(RetentionState::default())),
+            #[cfg(all(test, unix))]
+            io_paused: None,
         })
     }
 
@@ -195,22 +284,86 @@ impl DirectoryRetention {
         let latest_file = self.current(kind);
         let last_modified = SystemTime::now();
         let mut state = self.state.lock();
-        if !self.ensure_initialized(&mut state) {
+        let Ok(path) = latest_file else {
+            self.report_error(&mut state, "resolving the latest log file");
+            if matches!(state.maintenance, Maintenance::Idle) {
+                self.reconcile(&mut state);
+            } else {
+                state.invalidate();
+            }
+            return;
+        };
+
+        if let Maintenance::Scanning { id, changes } = &mut state.maintenance {
+            if let Some(change) = changes
+                .iter_mut()
+                .rev()
+                .find(|change| change.kind == kind)
+                .filter(|change| change.path == path)
+            {
+                if let Some(size) = &mut change.size {
+                    *size = size.saturating_add(written);
+                } else {
+                    change.written = change.written.saturating_add(written);
+                }
+                change.last_modified = last_modified;
+                return;
+            }
+
+            // Publish the rotation before releasing the lock. The scan may
+            // have classified this path as closed using an older link.
+            let scan_id = *id;
+            changes.push(ActiveChange {
+                kind,
+                path: path.clone(),
+                last_modified,
+                size: None,
+                written,
+            });
+            self.refresh_active(&mut state, scan_id, path);
             return;
         }
 
-        let path = match latest_file {
-            Ok(latest_file) => latest_file,
-            Err(_) => {
-                self.report_error(&mut state, "resolving the latest log file");
-                self.reconcile(&mut state);
+        if state.initialized {
+            state.files.track(kind, path, written, last_modified);
+        } else if !self.reconcile(&mut state) {
+            return;
+        }
+        self.prune_files(&mut state);
+        self.prune_size(&mut state, 0);
+    }
+
+    /// Each kind has a single writer. Its first write to a path during a scan
+    /// establishes the absolute size. Later writes only add their own bytes.
+    fn refresh_active(
+        &self,
+        state: &mut MutexGuard<'_, RetentionState>,
+        scan_id: u64,
+        path: PathBuf,
+    ) {
+        let metadata = MutexGuard::unlocked(state, || {
+            let metadata = fs::symlink_metadata(&path);
+            #[cfg(all(test, unix))]
+            self.pause_io();
+            metadata
+        });
+        let len = match metadata {
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            _ => {
+                self.report_error(state, "reading the current log file");
+                state.invalidate_scan(scan_id);
                 return;
             }
         };
 
-        state.files.track(kind, path, written, last_modified);
-        self.prune_files(&mut state);
-        self.prune_size(&mut state, 0);
+        if let Maintenance::Scanning { id, changes } = &mut state.maintenance
+            && *id == scan_id
+            && let Some(pending) = changes
+                .iter_mut()
+                .find(|pending| pending.path == path && pending.size.is_none())
+        {
+            pending.size = Some(len.max(pending.written));
+        }
     }
 
     fn scan(&self, kinds: &HashSet<LogFileKind>) -> io::Result<FileIndex> {
@@ -242,11 +395,10 @@ impl DirectoryRetention {
                 last_modified: metadata.modified()?,
                 size: metadata.len(),
             };
-            files.total_size = files.total_size.saturating_add(file.size);
             if active_paths.get(&kind) == Some(&path) {
-                files.active.insert(kind, file);
+                files.set_active(file);
             } else {
-                files.closed.insert((file.last_modified, path), file);
+                files.insert_closed(file);
             }
         }
 
@@ -257,26 +409,126 @@ impl DirectoryRetention {
             ));
         }
 
+        #[cfg(all(test, unix))]
+        self.pause_io();
         Ok(files)
     }
 
-    /// Rebuilds the in-memory index after an unexpected filesystem error.
-    fn reconcile(&self, state: &mut RetentionState) -> bool {
-        match self.scan(&state.kinds) {
-            Ok(files) => {
-                state.files = files;
-                state.initialized = true;
-                state.cleanup_error_reported = false;
-                true
-            }
-            Err(_) => {
-                self.report_error(state, "loading log directory");
-                false
+    #[cfg(all(test, unix))]
+    fn pause_io(&self) {
+        if let Some(paused) = &self.io_paused {
+            let (release, resume) = std::sync::mpsc::channel();
+            if paused.send(release).is_ok() {
+                let _ = resume.recv();
             }
         }
     }
 
-    fn ensure_initialized(&self, state: &mut RetentionState) -> bool {
+    /// Rebuilds the index without holding the state lock during filesystem I/O.
+    fn reconcile(&self, state: &mut MutexGuard<'_, RetentionState>) -> bool {
+        if !matches!(state.maintenance, Maintenance::Idle) {
+            return false;
+        }
+        state.initialized = false;
+        state.next_scan_id = state.next_scan_id.wrapping_add(1);
+        let scan_id = state.next_scan_id;
+        state.maintenance = Maintenance::Scanning {
+            id: scan_id,
+            changes: Vec::new(),
+        };
+        let kinds = state.kinds.clone();
+        let snapshot = MutexGuard::unlocked(state, || self.scan(&kinds));
+        let mut files = match snapshot {
+            Ok(files) => files,
+            Err(_) => {
+                state.maintenance = Maintenance::Idle;
+                self.report_error(state, "loading log directory");
+                return false;
+            }
+        };
+
+        if !self.calibrate_pending_changes(state, scan_id) {
+            return false;
+        }
+
+        let Maintenance::Scanning { id, changes } = std::mem::take(&mut state.maintenance) else {
+            return false;
+        };
+        if id != scan_id {
+            return false;
+        }
+        for change in changes {
+            files.replace_active(change.into_log_file());
+        }
+        state.files = files;
+        state.initialized = true;
+        state.cleanup_error_reported = false;
+        true
+    }
+
+    fn calibrate_pending_changes(
+        &self,
+        state: &mut MutexGuard<'_, RetentionState>,
+        scan_id: u64,
+    ) -> bool {
+        loop {
+            let uncalibrated: Vec<PathBuf> = match &state.maintenance {
+                Maintenance::Scanning { id, changes } if *id == scan_id => changes
+                    .iter()
+                    .filter(|change| change.size.is_none())
+                    .map(|change| change.path.clone())
+                    .collect(),
+                _ => {
+                    if matches!(state.maintenance, Maintenance::ScanFailed) {
+                        state.maintenance = Maintenance::Idle;
+                    }
+                    return false;
+                }
+            };
+            if uncalibrated.is_empty() {
+                return true;
+            }
+
+            let calibrated: Vec<(PathBuf, io::Result<fs::Metadata>)> =
+                MutexGuard::unlocked(state, || {
+                    uncalibrated
+                        .into_iter()
+                        .map(|path| {
+                            let metadata = fs::symlink_metadata(&path);
+                            (path, metadata)
+                        })
+                        .collect()
+                });
+
+            let Maintenance::Scanning { id, changes } = &mut state.maintenance else {
+                if matches!(state.maintenance, Maintenance::ScanFailed) {
+                    state.maintenance = Maintenance::Idle;
+                }
+                return false;
+            };
+            if *id != scan_id {
+                return false;
+            }
+            for (path, metadata) in calibrated {
+                let len = match metadata {
+                    Ok(metadata) if metadata.is_file() => metadata.len(),
+                    _ => {
+                        state.maintenance = Maintenance::Idle;
+                        self.report_error(state, "reading the current log file");
+                        return false;
+                    }
+                };
+                if let Some(change) = changes
+                    .iter_mut()
+                    .find(|change| change.path == path && change.size.is_none())
+                {
+                    change.size = Some(len.max(change.written));
+                }
+            }
+        }
+    }
+
+    fn ensure_initialized(&self, state: &mut MutexGuard<'_, RetentionState>) -> bool {
         state.initialized || self.reconcile(state)
     }
 
@@ -305,38 +557,49 @@ impl DirectoryRetention {
         Ok(self.directory.join(file_name))
     }
 
-    fn prune_files(&self, state: &mut RetentionState) {
-        if self.max_log_files == 0 {
+    fn prune_files(&self, state: &mut MutexGuard<'_, RetentionState>) {
+        if self.max_log_files == 0
+            || !state.initialized
+            || !matches!(state.maintenance, Maintenance::Idle)
+        {
             return;
         }
 
-        for kind in state.kinds.clone() {
-            while state.files.count(kind) > self.max_log_files {
-                let Some((key, entry)) = state
+        for kind in [
+            LogFileKind::Default,
+            LogFileKind::Error,
+            LogFileKind::SlowQuery,
+        ] {
+            if !state.kinds.contains(&kind) {
+                continue;
+            }
+            while state.initialized
+                && matches!(state.maintenance, Maintenance::Idle)
+                && state.files.count(kind) > self.max_log_files
+            {
+                let Some(key) = state
                     .files
                     .closed
                     .iter()
                     .find(|(_, file)| file.kind == kind)
-                    .map(|(key, entry)| (key.clone(), entry.clone()))
+                    .map(|(key, _)| key.clone())
                 else {
-                    return;
+                    break;
                 };
 
-                if !self.delete(state, key, entry) {
+                if !self.delete(state, key) {
                     return;
                 }
             }
         }
     }
 
-    fn prune_size(&self, state: &mut RetentionState, incoming_size: u64) {
-        while state.files.total_size.saturating_add(incoming_size) > self.max_size {
-            let Some((key, entry)) = state
-                .files
-                .closed
-                .first_key_value()
-                .map(|(key, entry)| (key.clone(), entry.clone()))
-            else {
+    fn prune_size(&self, state: &mut MutexGuard<'_, RetentionState>, incoming_size: u64) {
+        while state.initialized
+            && matches!(state.maintenance, Maintenance::Idle)
+            && state.files.total_size.saturating_add(incoming_size) > self.max_size
+        {
+            let Some(key) = state.files.closed.keys().next().cloned() else {
                 // The limit is intentionally soft: active files and a single
                 // oversized log record are never removed or truncated.
                 self.report_error(
@@ -346,7 +609,7 @@ impl DirectoryRetention {
                 return;
             };
 
-            if !self.delete(state, key, entry) {
+            if !self.delete(state, key) {
                 return;
             }
         }
@@ -354,13 +617,21 @@ impl DirectoryRetention {
 
     fn delete(
         &self,
-        state: &mut RetentionState,
+        state: &mut MutexGuard<'_, RetentionState>,
         key: (SystemTime, PathBuf),
-        file: LogFile,
     ) -> bool {
-        match fs::remove_file(&file.path) {
+        let Some(file) = state.files.remove(&key) else {
+            return false;
+        };
+        state.maintenance = Maintenance::Deleting;
+        let result = MutexGuard::unlocked(state, || {
+            #[cfg(all(test, unix))]
+            self.pause_io();
+            fs::remove_file(&file.path)
+        });
+        state.maintenance = Maintenance::Idle;
+        match result {
             Ok(()) => {
-                state.files.remove(&key);
                 state.cleanup_error_reported = false;
                 true
             }
@@ -368,6 +639,13 @@ impl DirectoryRetention {
                 self.report_error(state, &format!("removing {}: {error}", file.path.display()));
                 if error.kind() == io::ErrorKind::NotFound {
                     self.reconcile(state);
+                } else if !state
+                    .files
+                    .active
+                    .values()
+                    .any(|active| active.path == file.path)
+                {
+                    state.files.insert_closed_at(key, file);
                 }
                 false
             }
@@ -492,6 +770,301 @@ mod tests {
     fn register_default_kind(retention: &DirectoryRetention, directory: &Path, active: &Path) {
         retention.register(LogFileKind::Default);
         symlink(active, directory.join(".greptimedb.current")).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn while_io_paused(
+        retention: &DirectoryRetention,
+        maintain: impl FnOnce(DirectoryRetention) + Send,
+        write: impl FnOnce() + Send,
+    ) {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        thread::scope(|scope| {
+            let timeout = Duration::from_secs(5);
+            let (paused, waiting) = mpsc::channel();
+            let mut worker = retention.clone();
+            worker.io_paused = Some(paused);
+            scope.spawn(move || maintain(worker));
+            let release = waiting.recv_timeout(timeout).unwrap();
+            drop(waiting);
+
+            let (done, tracked) = mpsc::channel();
+            scope.spawn(move || {
+                write();
+                let _ = done.send(());
+            });
+            let result = tracked.recv_timeout(timeout);
+            drop(release);
+            result.expect("track blocked during retention I/O");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_track_does_not_wait_for_scan() {
+        let directory = TempDir::new().unwrap();
+        let active = directory.path().join("greptimedb.2026-01-01-00");
+        write_file(&active, b"old");
+        let retention = DirectoryRetention::new(directory.path(), ReadableSize::mb(1), 0).unwrap();
+        register_default_kind(&retention, directory.path(), &active);
+
+        while_io_paused(
+            &retention,
+            |r| r.initialize(),
+            || {
+                let mut file = File::options().append(true).open(&active).unwrap();
+                for _ in 0..2 {
+                    file.write_all(b"+").unwrap();
+                    retention.track(LogFileKind::Default, 1);
+                }
+            },
+        );
+        let state = retention.state.lock();
+        assert_eq!(state.files.active[&LogFileKind::Default].size, 5);
+        assert_eq!(state.files.total_size, 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_track_discards_stale_scan() {
+        let directory = TempDir::new().unwrap();
+        let active = directory.path().join("greptimedb.2026-01-01-00");
+        write_file(&active, b"old");
+        let retention = DirectoryRetention::new(directory.path(), ReadableSize::mb(1), 0).unwrap();
+        register_default_kind(&retention, directory.path(), &active);
+        while_io_paused(
+            &retention,
+            |r| r.initialize(),
+            || {
+                fs::remove_file(&active).unwrap();
+                retention.track(LogFileKind::Default, 1);
+            },
+        );
+        assert!(!retention.state.lock().initialized);
+        write_file(&active, b"new");
+        retention.reclaim(0);
+        assert_eq!(retention.state.lock().files.total_size, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rotation_during_scan_protects_new_active_file() {
+        let directory = TempDir::new().unwrap();
+        let old = directory.path().join("greptimedb.2026-01-01-00");
+        let new = directory.path().join("greptimedb.2026-01-01-01");
+        write_file(&old, b"old");
+        write_file(&new, b"");
+        let retention = DirectoryRetention::new(directory.path(), ReadableSize::mb(1), 1).unwrap();
+        register_default_kind(&retention, directory.path(), &old);
+        while_io_paused(
+            &retention,
+            |r| r.initialize(),
+            || {
+                let link = directory.path().join(".greptimedb.current");
+                fs::remove_file(&link).unwrap();
+                symlink(&new, link).unwrap();
+                write_file(&new, b"new");
+                retention.track(LogFileKind::Default, 3);
+            },
+        );
+        assert!(!old.exists());
+        assert!(new.exists());
+        let state = retention.state.lock();
+        assert_eq!(state.files.total_size, 3);
+        assert_eq!(state.files.active[&LogFileKind::Default].path, new);
+        assert!(state.files.closed.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_track_does_not_wait_for_delete() {
+        let directory = TempDir::new().unwrap();
+        let old = directory.path().join("greptimedb.2026-01-01-00");
+        let active = directory.path().join("greptimedb.2026-01-01-01");
+        write_file(&old, b"old");
+        write_file(&active, b"new");
+        let retention = DirectoryRetention::new(directory.path(), ReadableSize(6), 0).unwrap();
+        register_default_kind(&retention, directory.path(), &active);
+        retention.initialize();
+        while_io_paused(
+            &retention,
+            |r| r.reclaim(1),
+            || {
+                retention.reclaim(1);
+                File::options()
+                    .append(true)
+                    .open(&active)
+                    .unwrap()
+                    .write_all(b"+")
+                    .unwrap();
+                retention.track(LogFileKind::Default, 1);
+                assert!(old.exists());
+            },
+        );
+        assert!(!old.exists());
+        assert_eq!(retention.state.lock().files.total_size, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_delete_restores_closed_file() {
+        let directory = TempDir::new().unwrap();
+        let old = directory.path().join("greptimedb.2026-01-01-00");
+        write_file(&old, b"old");
+        let retention = DirectoryRetention::new(directory.path(), ReadableSize(3), 0).unwrap();
+        retention.initialize();
+        // A directory makes remove_file fail even when the test runs as root.
+        fs::remove_file(&old).unwrap();
+        fs::create_dir(&old).unwrap();
+        retention.reclaim(1);
+        let state = retention.state.lock();
+        assert_eq!(state.files.total_size, 3);
+        assert_eq!(state.files.closed.len(), 1);
+        assert_eq!(state.files.count(LogFileKind::Default), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_uncalibrated_refresh_does_not_clobber_scanned_size() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let directory = TempDir::new().unwrap();
+        let active = directory.path().join("greptimedb.2026-01-01-00");
+        write_file(&active, &[b'a'; 100]);
+        let retention = DirectoryRetention::new(directory.path(), ReadableSize::mb(1), 0).unwrap();
+        register_default_kind(&retention, directory.path(), &active);
+
+        let (mid_snapshot, scan_ok, track_ok) = thread::scope(|scope| {
+            let timeout = Duration::from_secs(5);
+            let (scan_paused, scan_waiting) = mpsc::channel();
+            let (scan_done_tx, scan_done_rx) = mpsc::channel();
+            let mut scanner = retention.clone();
+            scanner.io_paused = Some(scan_paused);
+            scope.spawn(move || {
+                scanner.initialize();
+                let _ = scan_done_tx.send(());
+            });
+            let release_scan = scan_waiting.recv_timeout(timeout).unwrap();
+
+            let mut file = File::options().append(true).open(&active).unwrap();
+            file.write_all(b"123").unwrap();
+
+            let (refresh_paused, refresh_waiting) = mpsc::channel();
+            let (track_done_tx, track_done_rx) = mpsc::channel();
+            let mut writer = retention.clone();
+            writer.io_paused = Some(refresh_paused);
+            scope.spawn(move || {
+                writer.track(LogFileKind::Default, 3);
+                let _ = track_done_tx.send(());
+            });
+            let release_refresh = refresh_waiting.recv_timeout(timeout).unwrap();
+
+            drop(release_scan);
+            let scan_ok = scan_done_rx.recv_timeout(timeout).is_ok();
+            let mid_snapshot = {
+                let state = retention.state.lock();
+                (
+                    state.initialized,
+                    state
+                        .files
+                        .active
+                        .get(&LogFileKind::Default)
+                        .map(|f| f.size),
+                    state.files.total_size,
+                )
+            };
+
+            file.write_all(b"45").unwrap();
+            retention.track(LogFileKind::Default, 2);
+
+            drop(release_refresh);
+            let track_ok = track_done_rx.recv_timeout(timeout).is_ok();
+            (mid_snapshot, scan_ok, track_ok)
+        });
+
+        assert!(scan_ok, "initialize timed out");
+        assert!(track_ok, "track timed out");
+        assert_eq!(mid_snapshot, (true, Some(103), 103));
+        let state = retention.state.lock();
+        assert_eq!(state.files.active[&LogFileKind::Default].size, 105);
+        assert_eq!(state.files.total_size, 105);
+        assert_eq!(state.files.count(LogFileKind::Default), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_count_prune_still_prunes_size_and_reclaim_skips_count() {
+        use std::time::Duration;
+
+        let directory = TempDir::new().unwrap();
+        let oldest_default = directory.path().join("greptimedb.2026-01-01-00");
+        let active_default = directory.path().join("greptimedb.2026-01-01-01");
+        let stuck_error = directory.path().join("greptimedb-err.2026-01-01-00");
+        let active_error = directory.path().join("greptimedb-err.2026-01-01-01");
+        let rotated_error = directory.path().join("greptimedb-err.2026-01-01-02");
+
+        write_file(&oldest_default, b"12345678");
+        write_file(&active_default, b"12");
+        write_file(&stuck_error, b"12");
+        write_file(&active_error, b"12");
+
+        for (index, path) in [
+            &oldest_default,
+            &stuck_error,
+            &active_default,
+            &active_error,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1))
+                .unwrap();
+        }
+
+        let retention = DirectoryRetention::new(directory.path(), ReadableSize(15), 2).unwrap();
+        register_default_kind(&retention, directory.path(), &active_default);
+        retention.register(LogFileKind::Error);
+        symlink(
+            &active_error,
+            directory.path().join(".greptimedb-err.current"),
+        )
+        .unwrap();
+        retention.initialize();
+
+        fs::remove_file(&stuck_error).unwrap();
+        fs::create_dir(&stuck_error).unwrap();
+
+        write_file(&rotated_error, b"12");
+        let err_link = directory.path().join(".greptimedb-err.current");
+        fs::remove_file(&err_link).unwrap();
+        symlink(&rotated_error, &err_link).unwrap();
+
+        // `prune_files` fails on `stuck_error`, restores its count, and still
+        // lets `prune_size` reclaim `oldest_default`.
+        retention.track(LogFileKind::Error, 2);
+        assert!(!oldest_default.exists());
+        {
+            let mut state = retention.state.lock();
+            assert_eq!(state.files.count(LogFileKind::Default), 1);
+            assert_eq!(state.files.count(LogFileKind::Error), 3);
+            assert_eq!(state.files.total_size, 8);
+            state.cleanup_error_reported = false;
+        }
+
+        // `reclaim` only checks size, so an over-count kind does not trigger pruning here.
+        retention.reclaim(1);
+        let state = retention.state.lock();
+        assert!(!state.cleanup_error_reported);
+        assert_eq!(state.files.count(LogFileKind::Error), 3);
     }
 
     #[test]
