@@ -12092,6 +12092,206 @@ async fn native_promql_two_selectors_on_a_partitioned_table_match_above_independ
     );
 }
 
+/// Partitioning picks where a same-table pair with `ignoring(device)` adds: the retained `host`
+/// partition admits the regional addition under `MergeScan`, while the ignored `device` partition
+/// keeps the addition on the frontend over the two regions.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_same_table_ignoring_addition_placement() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_same_table_ignoring_addition",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"CREATE TABLE pair_metric (
+                host STRING NOT NULL,
+                device STRING NOT NULL,
+                ts TIMESTAMP(3) TIME INDEX,
+                greptime_value DOUBLE,
+                PRIMARY KEY(host, device)
+            ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm');
+            CREATE TABLE pair_metric_by_device (
+                host STRING NOT NULL,
+                device STRING NOT NULL,
+                ts TIMESTAMP(3) TIME INDEX,
+                greptime_value DOUBLE,
+                PRIMARY KEY(host, device)
+            ) PARTITION ON COLUMNS (device) (device < 'b', device >= 'b');
+            INSERT INTO pair_metric (host, device, ts, greptime_value) VALUES
+                ('alpha', 'a', 5000, 10), ('alpha', 'b', 5000, 20),
+                ('zulu', 'a', 5000, 30), ('zulu', 'b', 5000, 40);
+            INSERT INTO pair_metric_by_device (host, device, ts, greptime_value) VALUES
+                ('alpha', 'a', 5000, 10), ('alpha', 'b', 5000, 20),
+                ('zulu', 'a', 5000, 30), ('zulu', 'b', 5000, 40);"#,
+        QueryContext::arc(),
+    )
+    .await;
+    let expected_rows = vec![
+        (
+            5_000,
+            BTreeMap::from([("host".to_string(), "alpha".to_string())]),
+            30.0,
+        ),
+        (
+            5_000,
+            BTreeMap::from([("host".to_string(), "zulu".to_string())]),
+            70.0,
+        ),
+    ];
+
+    let host_query = r#"pair_metric{device="a"} + ignoring(device) pair_metric{device="b"}"#;
+    let sql = format!("TQL EVAL (5, 5, '1s') {host_query}");
+    observer.clear();
+    let (columns, rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    let mut expected_columns = vec![
+        "__name__".to_string(),
+        "host".to_string(),
+        "ts".to_string(),
+        expression_name(host_query),
+    ];
+    expected_columns.sort();
+    assert_eq!(columns, expected_columns, "host split columns: {sql}");
+    assert_eq!(rows, expected_rows, "host split rows: {sql}");
+
+    let root = observer.root_plan();
+    let root_tree = display_plan_tree(&root);
+    assert!(
+        find_plan_node(&root, "MergeScanExec").is_some(),
+        "the host-partitioned pair reads the regions through a merge scan: {root_tree}"
+    );
+    assert!(
+        find_plan_node(&root, "FusedSeriesExec").is_none(),
+        "the host-partitioned pair adds inside the regions, not in the frontend tree: {root_tree}"
+    );
+    let shape = native_plan_shape(&root);
+    assert_eq!(0, shape.fused, "host split frontend tree: {root_tree}");
+    assert_eq!(
+        vec![2],
+        shape.regions_per_scan,
+        "host split merge scan selects both host ranges: {root_tree}"
+    );
+    assert!(
+        observer.take_raw_sources().is_empty(),
+        "the regional addition reads no raw per-input source: {root_tree}"
+    );
+    let region_fused = observer
+        .region_plans()
+        .into_iter()
+        .find_map(|plan| find_plan_node(&plan, "FusedSeriesExec"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the host-partitioned addition runs inside a region plan: {:?}",
+                observer
+                    .region_plans()
+                    .iter()
+                    .map(display_plan_tree)
+                    .collect::<Vec<_>>()
+            )
+        });
+    let region_fused_display = datafusion::physical_plan::displayable(region_fused.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        region_fused_display.contains("ignoring [device]"),
+        "the region-side fused node adds the ignored-label pair: {region_fused_display}"
+    );
+
+    let device_query =
+        r#"pair_metric_by_device{device="a"} + ignoring(device) pair_metric_by_device{device="b"}"#;
+    let sql = format!("TQL EVAL (5, 5, '1s') {device_query}");
+    observer.clear();
+    let (columns, rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    let mut expected_columns = vec![
+        "__name__".to_string(),
+        "host".to_string(),
+        "ts".to_string(),
+        expression_name(device_query),
+    ];
+    expected_columns.sort();
+    assert_eq!(columns, expected_columns, "device split columns: {sql}");
+    assert_eq!(rows, expected_rows, "device split rows: {sql}");
+
+    let root = observer.root_plan();
+    let root_tree = display_plan_tree(&root);
+    let fused = find_plan_node(&root, "FusedSeriesExec")
+        .unwrap_or_else(|| panic!("the device-partitioned pair adds on the frontend: {root_tree}"));
+    let mut region_inputs = Vec::new();
+    native_region_inputs(&root, &mut region_inputs);
+    assert_eq!(
+        2,
+        region_inputs.len(),
+        "the device-partitioned fallback reads one region input per selector occurrence: {root_tree}"
+    );
+    let region_sets = region_inputs
+        .iter()
+        .map(|input| {
+            let scan = input
+                .downcast_ref::<MergeScanExec>()
+                .expect("each region input is a merge scan");
+            scan.regions().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        region_sets.iter().all(|regions| regions.len() == 1),
+        "each selector reads its own device region: {root_tree}"
+    );
+    assert_ne!(
+        region_sets[0][0], region_sets[1][0],
+        "the two operands come from different regions: {root_tree}"
+    );
+    let shape = native_plan_shape(&root);
+    assert_eq!(1, shape.fused, "device split frontend tree: {root_tree}");
+    assert_eq!(
+        vec![1, 1],
+        shape.regions_per_scan,
+        "each selector reads its own device region: {root_tree}"
+    );
+    assert!(
+        !observer.take_raw_sources().is_empty(),
+        "the frontend fallback reads raw series from the regions: {root_tree}"
+    );
+    let fused_display = datafusion::physical_plan::displayable(fused.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        fused_display.contains("ignoring [device]"),
+        "the frontend fused node adds the ignored-label pair: {fused_display}"
+    );
+
+    let host_explain = native_output_text(
+        native_tql_output(
+            &instance,
+            &format!("TQL EXPLAIN (5, 5, '1s') {host_query}"),
+            true,
+        )
+        .await,
+    )
+    .await;
+    assert!(host_explain.contains("MergeScanExec"), "{host_explain}");
+    assert!(
+        !host_explain.contains("FusedSeriesExec"),
+        "the host-partitioned addition is not a frontend node in the EXPLAIN plan: {host_explain}"
+    );
+    let device_explain = native_output_text(
+        native_tql_output(
+            &instance,
+            &format!("TQL EXPLAIN (5, 5, '1s') {device_query}"),
+            true,
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        device_explain.contains("FusedSeriesExec"),
+        "the device-partitioned fallback adds in the frontend EXPLAIN plan: {device_explain}"
+    );
+    assert!(device_explain.contains("MergeScanExec"), "{device_explain}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_duplicate_evidence_keeps_late_grid_point_on_grid() {
     common_telemetry::init_default_ut_logging();
