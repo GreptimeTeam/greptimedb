@@ -56,9 +56,7 @@ use promql_parser::parser::{
     AggregateExpr, BinModifier, BinaryExpr, Call, Expr as PromqlExpr, LabelModifier,
     MatrixSelector, ParenExpr, SubqueryExpr, UnaryExpr, VectorMatchCardinality, VectorSelector,
 };
-use query::parser::{
-    DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
-};
+use query::parser::{PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default};
 use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use serde::de::{self, MapAccess, Visitor};
@@ -87,8 +85,9 @@ use crate::http::header::collect_plan_metrics;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
-    LegacyQuery, MetadataPurpose, MetadataQueryResult, MetadataSelector, ParsedPromQuery,
-    PrometheusHandlerRef, metric_name_matches, resolve_schema_from_matchers,
+    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
+    PrometheusHandlerRef, expand_metric_name_queries, find_metric_name_not_equal_matchers,
+    metric_name_matches, resolve_schema_from_matchers, static_promql_targets,
 };
 
 /// For [ValueType::Vector] result type
@@ -168,6 +167,12 @@ pub struct Column(Arc<String>);
 impl From<&str> for Column {
     fn from(s: &str) -> Self {
         Self(Arc::new(s.to_string()))
+    }
+}
+
+impl Column {
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
 
@@ -934,7 +939,7 @@ pub async fn labels_query(
     }
     let MetadataQueryResult {
         values: metadata_labels,
-        legacy_queries,
+        plan_metrics,
         ..
     } = try_call_return_response!(
         query_metadata_batch(
@@ -944,101 +949,24 @@ pub async fn labels_query(
             MetadataPurpose::Labels,
             start_arg.as_deref(),
             end_arg.as_deref(),
+            params.lookback.or(form_params.lookback),
         )
         .await
     );
-    let old_queries = legacy_queries
-        .into_iter()
-        .map(|legacy| legacy.query)
-        .collect::<Vec<_>>();
-
-    let prom_queries = if old_queries.is_empty() {
-        Vec::new()
-    } else {
-        let start = start_arg.clone().unwrap_or_else(yesterday_rfc3339);
-        let end = end_arg.clone().unwrap_or_else(current_time_rfc3339);
-        let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
-        let prom_queries = old_queries
-            .into_iter()
-            .map(|query| PromQuery {
-                query,
-                start: start.clone(),
-                end: end.clone(),
-                step: DEFAULT_LOOKBACK_STRING.to_string(),
-                lookback: lookback.clone(),
-                alias: None,
-            })
-            .collect::<Vec<_>>();
-        let prom_queries = try_call_return_response!(
-            prom_queries
-                .into_iter()
-                .map(|query| ParsedPromQuery::parse(query, &query_ctx))
-                .collect::<Result<Vec<_>>>()
-        );
-        try_call_return_response!(
-            handler
-                .check_query_permission_parsed(&prom_queries, &query_ctx)
-                .await
-        );
-        prom_queries
-    };
-
-    let mut merge_map = HashMap::new();
-    let mut sorted_labels: Vec<String> = Vec::new();
-    if !prom_queries.is_empty() {
-        // Fetch tag columns only from the tables checked above.
-        let mut labels = match resolved_promql_targets(&prom_queries, &query_ctx) {
-            Some(targets) => {
-                match get_target_column_names(&targets, &handler.catalog_manager(), &query_ctx)
-                    .await
-                {
-                    Ok(labels) => labels,
-                    Err(e) => {
-                        return PrometheusJsonResponse::error(e.status_code(), e.output_msg());
-                    }
-                }
-            }
-            None => {
-                match get_all_column_names(catalog, &schema, &handler.catalog_manager()).await {
-                    Ok((labels, _)) => labels,
-                    Err(e) => {
-                        return PrometheusJsonResponse::error(e.status_code(), e.output_msg());
-                    }
-                }
-            }
-        };
-        let _ = labels.insert(METRIC_NAME.to_string());
-
-        let mut fetched_labels = HashSet::new();
-        let _ = fetched_labels.insert(METRIC_NAME.to_string());
-
-        for prom_query in prom_queries {
-            let result = handler.do_query_parsed(prom_query, query_ctx.clone()).await;
-            handle_schema_err!(
-                retrieve_labels_name_from_query_result(result, &mut fetched_labels, &mut merge_map)
-                    .await
-            );
-        }
-
-        // intersect `fetched_labels` with `labels` to filter out non-tag columns
-        fetched_labels.retain(|l| labels.contains(l));
-        sorted_labels = fetched_labels.into_iter().collect();
-    }
-
-    sorted_labels.extend(metadata_labels);
+    let mut sorted_labels = metadata_labels;
     sorted_labels.sort_unstable();
     sorted_labels.dedup();
-    let merge_map = merge_map
+    let plan_metrics = plan_metrics
         .into_iter()
         .map(|(k, v)| (k, Value::from(v)))
         .collect();
     let mut resp = PrometheusJsonResponse::success(PrometheusResponse::Labels(sorted_labels));
-    resp.resp_metrics = merge_map;
+    resp.resp_metrics = plan_metrics;
     resp
 }
 
 /// Get all tag column name of the given schema
-async fn get_all_column_names(
+pub(crate) async fn get_all_column_names(
     catalog: &str,
     schema: &str,
     manager: &CatalogManagerRef,
@@ -1057,7 +985,7 @@ async fn get_all_column_names(
     Ok((labels, table_names))
 }
 
-async fn get_target_column_names(
+pub(crate) async fn get_target_column_names(
     targets: &[PermissionTableTarget],
     manager: &CatalogManagerRef,
     query_ctx: &QueryContext,
@@ -1088,7 +1016,7 @@ fn extend_tag_column_names(labels: &mut HashSet<String>, table: &TableRef) {
     }));
 }
 
-async fn retrieve_series_from_query_result(
+pub(crate) async fn retrieve_series_from_query_result(
     result: Result<Output>,
     series: &mut Vec<HashMap<Column, String>>,
     query_ctx: &QueryContext,
@@ -1140,7 +1068,7 @@ async fn retrieve_series_from_query_result(
 }
 
 /// Retrieve labels name from query result
-async fn retrieve_labels_name_from_query_result(
+pub(crate) async fn retrieve_labels_name_from_query_result(
     result: Result<Output>,
     labels: &mut HashSet<String>,
     metrics: &mut HashMap<String, u64>,
@@ -1744,237 +1672,6 @@ fn collect_metric_names(expr: &PromqlExpr, metric_names: &mut HashSet<String>) {
     }
 }
 
-fn find_metric_name_and_matchers<E, F>(expr: &PromqlExpr, f: F) -> Option<E>
-where
-    F: Fn(&Option<String>, &Matchers) -> Option<E> + Clone,
-{
-    match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, .. }) => find_metric_name_and_matchers(expr, f),
-        PromqlExpr::Unary(UnaryExpr { expr }) => find_metric_name_and_matchers(expr, f),
-        PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
-            find_metric_name_and_matchers(lhs, f.clone()).or(find_metric_name_and_matchers(rhs, f))
-        }
-        PromqlExpr::Paren(ParenExpr { expr }) => find_metric_name_and_matchers(expr, f),
-        PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => find_metric_name_and_matchers(expr, f),
-        PromqlExpr::NumberLiteral(_) => None,
-        PromqlExpr::StringLiteral(_) => None,
-        PromqlExpr::Extension(_) => None,
-        PromqlExpr::VectorSelector(VectorSelector { name, matchers, .. }) => f(name, matchers),
-        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
-            let VectorSelector { name, matchers, .. } = vs;
-
-            f(name, matchers)
-        }
-        PromqlExpr::Call(Call { args, .. }) => args
-            .args
-            .iter()
-            .find_map(|e| find_metric_name_and_matchers(e, f.clone())),
-    }
-}
-
-struct MetricNameDiscovery {
-    name_matchers: Vec<Matcher>,
-    schema: Option<String>,
-}
-
-/// Finds non-equality `__name__` matchers and their unambiguous schema.
-fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<MetricNameDiscovery>> {
-    if find_metric_name_and_matchers(expr, |name, matchers| {
-        (name.is_none() && !matchers.or_matchers.is_empty()).then_some(())
-    })
-    .is_some()
-    {
-        return Ok(None);
-    }
-
-    find_metric_name_and_matchers(expr, |name, matchers| {
-        // Has name, ignore the matchers
-        if name.is_some() {
-            return None;
-        }
-
-        let name_matchers = matchers.find_matchers(METRIC_NAME);
-        if name_matchers.len() != 1 || name_matchers[0].op == MatchOp::Equal {
-            return None;
-        }
-
-        Some(
-            resolve_schema_from_matchers(&matchers.matchers).map(|schema| MetricNameDiscovery {
-                name_matchers,
-                schema,
-            }),
-        )
-    })
-    .transpose()
-}
-
-fn expand_metric_name_queries(
-    query: &ParsedPromQuery,
-    metric_names: Vec<String>,
-) -> Vec<ParsedPromQuery> {
-    metric_names
-        .into_iter()
-        .map(|metric| {
-            let mut query = query.clone();
-            query.update_expr(|expr| update_metric_name_matcher(expr, &metric));
-            query
-        })
-        .collect()
-}
-
-fn static_promql_targets(
-    expr: &PromqlExpr,
-    query_ctx: &QueryContext,
-) -> Result<(PermissionTableTargets, usize)> {
-    let mut targets = Vec::new();
-    let mut unresolved_selectors = 0;
-    collect_static_promql_targets(expr, query_ctx, &mut targets, &mut unresolved_selectors)?;
-    Ok((
-        PermissionTableTargets::resolved(targets),
-        unresolved_selectors,
-    ))
-}
-
-fn resolved_promql_targets(
-    queries: &[ParsedPromQuery],
-    query_ctx: &QueryContextRef,
-) -> Option<Vec<PermissionTableTarget>> {
-    let mut targets = Vec::new();
-    for query in queries {
-        let (PermissionTableTargets::Resolved(query_targets), unresolved_selectors) =
-            static_promql_targets(query.expr(), query_ctx).ok()?
-        else {
-            return None;
-        };
-        if unresolved_selectors != 0 {
-            return None;
-        }
-        for target in query_targets {
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-    }
-    Some(targets)
-}
-
-fn collect_static_promql_targets(
-    expr: &PromqlExpr,
-    query_ctx: &QueryContext,
-    targets: &mut Vec<PermissionTableTarget>,
-    unresolved_selectors: &mut usize,
-) -> Result<()> {
-    match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, .. })
-        | PromqlExpr::Unary(UnaryExpr { expr })
-        | PromqlExpr::Paren(ParenExpr { expr })
-        | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
-            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
-        }
-        PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
-            collect_static_promql_targets(lhs, query_ctx, targets, unresolved_selectors)?;
-            collect_static_promql_targets(rhs, query_ctx, targets, unresolved_selectors)?;
-        }
-        PromqlExpr::VectorSelector(selector) => {
-            collect_static_vector_target(selector, query_ctx, targets, unresolved_selectors)?
-        }
-        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
-            collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
-        }
-        PromqlExpr::Call(Call { args, .. }) => {
-            for expr in &args.args {
-                collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
-            }
-        }
-        PromqlExpr::NumberLiteral(_) | PromqlExpr::StringLiteral(_) | PromqlExpr::Extension(_) => {}
-    }
-    Ok(())
-}
-
-fn collect_static_vector_target(
-    selector: &VectorSelector,
-    query_ctx: &QueryContext,
-    targets: &mut Vec<PermissionTableTarget>,
-    unresolved_selectors: &mut usize,
-) -> Result<()> {
-    if selector.name.is_none() && !selector.matchers.or_matchers.is_empty() {
-        *unresolved_selectors += 1;
-        return Ok(());
-    }
-
-    let metric = selector.name.clone().or_else(|| {
-        let mut matchers = selector.matchers.find_matchers(METRIC_NAME);
-        if matchers.len() == 1 && matchers[0].op == MatchOp::Equal {
-            matchers.pop().map(|matcher| matcher.value)
-        } else {
-            None
-        }
-    });
-    let Some(metric) = metric else {
-        *unresolved_selectors += 1;
-        return Ok(());
-    };
-
-    let schema = resolve_schema_from_matchers(&selector.matchers.matchers)?
-        .unwrap_or_else(|| query_ctx.current_schema());
-    targets.push(PermissionTableTarget::new(
-        query_ctx.current_catalog(),
-        schema,
-        metric,
-    ));
-    Ok(())
-}
-
-/// Update the `__name__` matchers in expression into special value
-/// Returns the updated expression.
-fn update_metric_name_matcher(expr: &mut PromqlExpr, metric_name: &str) {
-    match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, .. }) => {
-            update_metric_name_matcher(expr, metric_name)
-        }
-        PromqlExpr::Unary(UnaryExpr { expr }) => update_metric_name_matcher(expr, metric_name),
-        PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
-            update_metric_name_matcher(lhs, metric_name);
-            update_metric_name_matcher(rhs, metric_name);
-        }
-        PromqlExpr::Paren(ParenExpr { expr }) => update_metric_name_matcher(expr, metric_name),
-        PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
-            update_metric_name_matcher(expr, metric_name)
-        }
-        PromqlExpr::VectorSelector(VectorSelector { name, matchers, .. }) => {
-            if name.is_some() {
-                return;
-            }
-
-            for m in &mut matchers.matchers {
-                if m.name == METRIC_NAME && m.op != MatchOp::Equal {
-                    m.op = MatchOp::Equal;
-                    m.value = metric_name.to_string();
-                }
-            }
-        }
-        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
-            let VectorSelector { name, matchers, .. } = vs;
-            if name.is_some() {
-                return;
-            }
-
-            for m in &mut matchers.matchers {
-                if m.name == METRIC_NAME && m.op != MatchOp::Equal {
-                    m.op = MatchOp::Equal;
-                    m.value = metric_name.to_string();
-                }
-            }
-        }
-        PromqlExpr::Call(Call { args, .. }) => {
-            args.args.iter_mut().for_each(|e| {
-                update_metric_name_matcher(e, metric_name);
-            });
-        }
-        PromqlExpr::NumberLiteral(_) | PromqlExpr::StringLiteral(_) | PromqlExpr::Extension(_) => {}
-    }
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LabelValueQuery {
     start: Option<String>,
@@ -2116,6 +1813,7 @@ pub async fn label_values_query(
             MetadataPurpose::LabelValues(label_name),
             params.start.as_deref(),
             params.end.as_deref(),
+            params.lookback,
         )
         .await
     );
@@ -2254,11 +1952,17 @@ async fn query_metadata_batch(
     purpose: MetadataPurpose,
     start: Option<&str>,
     end: Option<&str>,
+    lookback: Option<String>,
 ) -> Result<MetadataQueryResult> {
-    let start = parse_optional_promql_timestamp(start)?;
-    let end = parse_optional_promql_timestamp(end)?;
+    let time = MetadataQueryTime {
+        start: parse_optional_promql_timestamp(start)?,
+        end: parse_optional_promql_timestamp(end)?,
+        legacy_start: start.map(str::to_string).unwrap_or_else(yesterday_rfc3339),
+        legacy_end: end.map(str::to_string).unwrap_or_else(current_time_rfc3339),
+        lookback: lookback_or_default(lookback),
+    };
     handler
-        .query_metadata(selectors, purpose, start, end, query_ctx)
+        .query_metadata(selectors, purpose, time, query_ctx)
         .await
 }
 
@@ -2867,9 +2571,6 @@ pub async fn series_query(
     }
     let start_arg = params.start.or(form_params.start);
     let end_arg = params.end.or(form_params.end);
-    let start = start_arg.clone().unwrap_or_else(yesterday_rfc3339);
-    let end = end_arg.clone().unwrap_or_else(current_time_rfc3339);
-    let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
@@ -2899,7 +2600,7 @@ pub async fn series_query(
     }
     let MetadataQueryResult {
         series: metadata_series,
-        legacy_queries,
+        plan_metrics,
         ..
     } = try_call_return_response!(
         query_metadata_batch(
@@ -2909,93 +2610,21 @@ pub async fn series_query(
             MetadataPurpose::Series,
             start_arg.as_deref(),
             end_arg.as_deref(),
+            params.lookback.or(form_params.lookback),
         )
         .await
     );
-
-    let mut series = Vec::new();
-    let mut merge_map = HashMap::new();
-    if !legacy_queries.is_empty() {
-        let mut expanded_queries = Vec::new();
-        for legacy in legacy_queries {
-            let LegacyQuery {
-                query,
-                metric_names,
-            } = legacy;
-            let prom_query = PromQuery {
-                query,
-                start: start.clone(),
-                end: end.clone(),
-                // TODO: find a better value for step
-                step: DEFAULT_LOOKBACK_STRING.to_string(),
-                lookback: lookback.clone(),
-                alias: None,
-            };
-            let prom_query = try_call_return_response!(
-                @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
-                StatusCode::InvalidArguments
-            );
-            let Some(metric_names) = metric_names else {
-                if try_call_return_response!(find_metric_name_not_equal_matchers(prom_query.expr()))
-                    .is_some()
-                {
-                    return PrometheusJsonResponse::error(
-                        StatusCode::InvalidArguments,
-                        "series selector requires authorized metric names",
-                    );
-                }
-                expanded_queries.push(prom_query);
-                continue;
-            };
-            expanded_queries.extend(expand_metric_name_queries(&prom_query, metric_names));
-        }
-        let prom_queries = expanded_queries;
-        try_call_return_response!(
-            handler
-                .check_query_permission_parsed(&prom_queries, &query_ctx)
-                .await
-        );
-
-        for prom_query in prom_queries {
-            let Some(target) =
-                resolved_promql_targets(std::slice::from_ref(&prom_query), &query_ctx).and_then(
-                    |targets| match targets.as_slice() {
-                        [target] => Some(target.clone()),
-                        _ => None,
-                    },
-                )
-            else {
-                return PrometheusJsonResponse::error(
-                    StatusCode::InvalidArguments,
-                    "series selector must resolve exactly one metric table",
-                );
-            };
-            let result = handler.do_query_parsed(prom_query, query_ctx.clone()).await;
-
-            handle_schema_err!(
-                retrieve_series_from_query_result(
-                    result,
-                    &mut series,
-                    &query_ctx,
-                    &target,
-                    &handler.catalog_manager(),
-                    &mut merge_map,
-                )
-                .await
-            );
-        }
-    }
-
-    for (metric, labels) in metadata_series {
-        series.push(series_labels_with_metric(&metric, labels));
-    }
+    let mut series = metadata_series
+        .into_iter()
+        .map(|(metric, labels)| series_labels_with_metric(&metric, labels))
+        .collect::<Vec<_>>();
     deduplicate_series(&mut series);
-    let merge_map = merge_map
+    let plan_metrics = plan_metrics
         .into_iter()
         .map(|(k, v)| (k, Value::from(v)))
         .collect();
     let mut resp = PrometheusJsonResponse::success(PrometheusResponse::Series(series));
-    resp.resp_metrics = merge_map;
+    resp.resp_metrics = plan_metrics;
     resp
 }
 
@@ -3056,7 +2685,10 @@ mod tests {
     use futures::StreamExt;
 
     use super::*;
-    use crate::prometheus_handler::PrometheusHandler;
+    use crate::prometheus_handler::{
+        PrometheusHandler, execute_legacy_metadata_queries, expand_metric_name_queries,
+        find_metric_name_not_equal_matchers, resolved_promql_targets, static_promql_targets,
+    };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum LabelValueMetric {
@@ -3237,8 +2869,7 @@ mod tests {
             &self,
             selectors: Vec<MetadataSelector>,
             purpose: MetadataPurpose,
-            _: Option<SystemTime>,
-            _: Option<SystemTime>,
+            time: MetadataQueryTime,
             ctx: &QueryContextRef,
         ) -> Result<MetadataQueryResult> {
             PrometheusHandler::check_query_permission(self, &[], ctx).await?;
@@ -3266,6 +2897,7 @@ mod tests {
             }
 
             let mut result = MetadataQueryResult::default();
+            let mut legacy_specs = Vec::new();
             for selector in selectors {
                 let plain = selector.is_plain();
                 if let Some(metric) = selector.exact_metric.clone() {
@@ -3287,10 +2919,7 @@ mod tests {
                             }
                             .fail();
                         }
-                        result.legacy_queries.push(LegacyQuery {
-                            query: selector.query,
-                            metric_names: None,
-                        });
+                        legacy_specs.push((selector.query, None));
                         continue;
                     }
                     match &purpose {
@@ -3303,10 +2932,7 @@ mod tests {
                                     &mut result,
                                 );
                             } else {
-                                result.legacy_queries.push(LegacyQuery {
-                                    query: selector.query,
-                                    metric_names: None,
-                                });
+                                legacy_specs.push((selector.query, None));
                             }
                         }
                         MetadataPurpose::LabelValues(_) => {
@@ -3360,10 +2986,7 @@ mod tests {
                         .fail();
                     }
                     if !legacy_names.is_empty() {
-                        result.legacy_queries.push(LegacyQuery {
-                            query: selector.query,
-                            metric_names: Some(legacy_names),
-                        });
+                        legacy_specs.push((selector.query, Some(legacy_names)));
                     }
                     continue;
                 }
@@ -3381,10 +3004,7 @@ mod tests {
                             && !selector.name_matchers.is_empty()
                             && !legacy_names.is_empty()
                         {
-                            result.legacy_queries.push(LegacyQuery {
-                                query: selector.query,
-                                metric_names: Some(legacy_names),
-                            });
+                            legacy_specs.push((selector.query, Some(legacy_names)));
                         }
                     }
                     MetadataPurpose::LabelValues(_) => {
@@ -3399,6 +3019,18 @@ mod tests {
                     }
                 }
             }
+            let mut legacy_queries = Vec::new();
+            for (query, metric_names) in legacy_specs {
+                let parsed = ParsedPromQuery::parse(time.prom_query(query), ctx)?;
+                match metric_names {
+                    Some(metric_names) if matches!(&purpose, MetadataPurpose::Series) => {
+                        legacy_queries.extend(expand_metric_name_queries(&parsed, metric_names));
+                    }
+                    _ => legacy_queries.push(parsed),
+                }
+            }
+            execute_legacy_metadata_queries(self, &purpose, &mut result, legacy_queries, ctx)
+                .await?;
             Ok(result)
         }
 
@@ -4029,25 +3661,20 @@ mod tests {
             &self,
             selectors: Vec<MetadataSelector>,
             purpose: MetadataPurpose,
-            _: Option<std::time::SystemTime>,
-            _: Option<std::time::SystemTime>,
-            _: &QueryContextRef,
+            time: MetadataQueryTime,
+            ctx: &QueryContextRef,
         ) -> Result<MetadataQueryResult> {
-            let legacy_queries = selectors
+            let queries = selectors
                 .into_iter()
                 .filter(|selector| {
                     selector.exact_metric.is_some()
                         && !matches!(&purpose, MetadataPurpose::LabelValues(_))
                 })
-                .map(|selector| LegacyQuery {
-                    query: selector.query,
-                    metric_names: None,
-                })
-                .collect();
-            Ok(MetadataQueryResult {
-                legacy_queries,
-                ..Default::default()
-            })
+                .map(|selector| ParsedPromQuery::parse(time.prom_query(selector.query), ctx))
+                .collect::<Result<Vec<_>>>()?;
+            let mut result = MetadataQueryResult::default();
+            execute_legacy_metadata_queries(self, &purpose, &mut result, queries, ctx).await?;
+            Ok(result)
         }
 
         fn catalog_manager(&self) -> CatalogManagerRef {

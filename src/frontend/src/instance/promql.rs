@@ -38,7 +38,8 @@ use servers::error::{
 use servers::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use servers::prometheus;
 use servers::prometheus_handler::{
-    LegacyQuery, MetadataPurpose, MetadataQueryResult, MetadataSelector, PrometheusHandler,
+    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
+    PrometheusHandler, execute_legacy_metadata_queries, expand_metric_name_queries,
     metric_name_matches,
 };
 use session::context::QueryContextRef;
@@ -199,11 +200,12 @@ impl Instance {
         &self,
         purpose: MetadataPurpose,
         selectors: Vec<MetadataSelector>,
-        start: Option<SystemTime>,
-        end: Option<SystemTime>,
+        time: MetadataQueryTime,
         ctx: &QueryContextRef,
     ) -> server_error::Result<MetadataQueryResult> {
         PrometheusHandler::check_query_permission(self, &[], ctx).await?;
+        let start = time.start;
+        let end = time.end;
         let mut targets = Vec::new();
         for selector in &selectors {
             let Some(metric) = &selector.exact_metric else {
@@ -228,6 +230,7 @@ impl Instance {
         }
 
         let mut result = MetadataQueryResult::default();
+        let mut legacy_queries = Vec::new();
         for selector in selectors {
             let plain = selector.is_plain();
             let MetadataSelector {
@@ -267,10 +270,7 @@ impl Instance {
                         }
                         .fail();
                     }
-                    result.legacy_queries.push(LegacyQuery {
-                        query,
-                        metric_names: None,
-                    });
+                    legacy_queries.extend(legacy_prom_queries(&purpose, &time, query, None, ctx)?);
                     continue;
                 }
                 match table {
@@ -286,10 +286,8 @@ impl Instance {
                     }
                     _ => {
                         if matches!(&purpose, MetadataPurpose::Labels | MetadataPurpose::Series) {
-                            result.legacy_queries.push(LegacyQuery {
-                                query,
-                                metric_names: None,
-                            });
+                            legacy_queries
+                                .extend(legacy_prom_queries(&purpose, &time, query, None, ctx)?);
                         }
                         continue;
                     }
@@ -327,10 +325,13 @@ impl Instance {
                         .fail();
                     }
                     if !legacy_names.is_empty() {
-                        result.legacy_queries.push(LegacyQuery {
+                        legacy_queries.extend(legacy_prom_queries(
+                            &purpose,
+                            &time,
                             query,
-                            metric_names: Some(legacy_names),
-                        });
+                            Some(legacy_names),
+                            ctx,
+                        )?);
                     }
                     continue;
                 }
@@ -338,10 +339,13 @@ impl Instance {
                     && !name_matchers.is_empty()
                     && !legacy_names.is_empty()
                 {
-                    result.legacy_queries.push(LegacyQuery {
+                    legacy_queries.extend(legacy_prom_queries(
+                        &purpose,
+                        &time,
                         query,
-                        metric_names: Some(legacy_names),
-                    });
+                        Some(legacy_names),
+                        ctx,
+                    )?);
                 }
                 candidates.extend(narthex_candidates);
             }
@@ -434,6 +438,7 @@ impl Instance {
                 }
             }
         }
+        execute_legacy_metadata_queries(self, &purpose, &mut result, legacy_queries, ctx).await?;
         Ok(result)
     }
 
@@ -845,6 +850,22 @@ impl Instance {
         }
 
         Ok(results)
+    }
+}
+
+fn legacy_prom_queries(
+    purpose: &MetadataPurpose,
+    time: &MetadataQueryTime,
+    query: String,
+    metric_names: Option<Vec<String>>,
+    ctx: &QueryContextRef,
+) -> server_error::Result<Vec<ParsedPromQuery>> {
+    let query = ParsedPromQuery::parse(time.prom_query(query), ctx)?;
+    match metric_names {
+        Some(metric_names) if matches!(purpose, MetadataPurpose::Series) => {
+            Ok(expand_metric_name_queries(&query, metric_names))
+        }
+        _ => Ok(vec![query]),
     }
 }
 

@@ -92,7 +92,8 @@ use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
 use servers::prometheus_handler::{
-    MetadataPurpose, MetadataQueryResult, MetadataSelector, ParsedPromQuery, PrometheusHandler,
+    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
+    PrometheusHandler,
 };
 use servers_api::query_handler::sql::SqlQueryHandler;
 use servers_api::request_memory_limiter::ServerMemoryLimiter;
@@ -2325,11 +2326,10 @@ impl PrometheusHandler for Instance {
         &self,
         selectors: Vec<MetadataSelector>,
         purpose: MetadataPurpose,
-        start: Option<SystemTime>,
-        end: Option<SystemTime>,
+        time: MetadataQueryTime,
         ctx: &QueryContextRef,
     ) -> server_error::Result<MetadataQueryResult> {
-        self.handle_query_metadata(purpose, selectors, start, end, ctx)
+        self.handle_query_metadata(purpose, selectors, time, ctx)
             .await
     }
 
@@ -6777,8 +6777,13 @@ mod tests {
                 &instance,
                 selectors,
                 MetadataPurpose::LabelValues("host".to_string()),
-                Some(SystemTime::UNIX_EPOCH),
-                Some(SystemTime::UNIX_EPOCH),
+                MetadataQueryTime {
+                    start: Some(SystemTime::UNIX_EPOCH),
+                    end: Some(SystemTime::UNIX_EPOCH),
+                    legacy_start: "0".to_string(),
+                    legacy_end: "0".to_string(),
+                    lookback: query::parser::DEFAULT_LOOKBACK_STRING.to_string(),
+                },
                 &ctx,
             )
             .await
