@@ -11088,6 +11088,81 @@ async fn native_promql_discovery_names_each_metric_it_reads() {
     );
 }
 
+/// A discovered selector over two logical metrics sharing one physical table, where only one
+/// carries `pod`, keeps each remaining series' full name and labels: `pod!="excluded"` rejects the
+/// excluded pod and still matches the series whose logical table has no `pod` column.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_heterogeneous_tags",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE native_ht_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_ht_alpha (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
+            ENGINE=metric WITH ("on_physical_table" = "native_ht_phy");
+        CREATE TABLE native_ht_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "native_ht_phy");
+        INSERT INTO native_ht_alpha (job, pod, ts, val) VALUES
+            ('api', 'keep', 0, 1.5),
+            ('api', 'excluded', 0, 99.5),
+            ('other', 'keep', 0, 98.5);
+        INSERT INTO native_ht_beta (job, ts, val) VALUES
+            ('api', 0, 2.5),
+            ('other', 0, 97.5);
+        ADMIN FLUSH_TABLE('native_ht_phy');
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let query = r#"{__name__=~"^(native_ht_alpha|native_ht_beta)$", job="api", pod!="excluded"}"#;
+    observer.clear();
+    let (columns, rows) = native_labelled_rows(discovery_query(&instance, query).await).await;
+    let scan_count = observed_series_scans(&observer).len();
+    common_telemetry::info!(
+        "native_promql_discovery_keeps_heterogeneous_logical_tags baseline series scan count: \
+         {scan_count} for `{query}`"
+    );
+    assert!(
+        observed_physical_nodes(&observer)
+            .into_iter()
+            .any(|node| node.name() == "FusedSeriesExec"),
+        "the discovered selector did not reach the fused node: {columns:?} {rows:?}"
+    );
+    let labels = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        rows,
+        vec![
+            (
+                0,
+                labels(&[
+                    ("__name__", "native_ht_alpha"),
+                    ("job", "api"),
+                    ("pod", "keep"),
+                ]),
+                1.5,
+            ),
+            (
+                0,
+                labels(&[("__name__", "native_ht_beta"), ("job", "api")]),
+                2.5,
+            ),
+        ],
+        "each remaining series keeps its full name, own labels, time and value: {columns:?}"
+    );
+}
+
 /// Both sides of `or` are planned natively when discovery finds no authorized metric, and so is an
 /// empty input beside a real one under an operator that is not a set operation.
 ///
