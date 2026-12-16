@@ -10618,6 +10618,96 @@ async fn test_prometheus_name_regex_permission_filtering() {
         assert_eq!(StatusCode::FORBIDDEN, status, "{endpoint}: {body}");
     }
 
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_errors",
+                &[("job", "demo"), ("zone", "zone_a")],
+                2.0,
+                2000,
+            ),
+            prom_series(
+                "nx_latency",
+                &[("job", "demo"), ("region", "region_a")],
+                3.0,
+                3000,
+            ),
+        ],
+    )
+    .await;
+
+    let mut permitted_series = vec![
+        label_map(&[
+            ("__name__", "nx_errors"),
+            ("job", "demo"),
+            ("zone", "zone_a"),
+        ]),
+        label_map(&[
+            ("__name__", "nx_latency"),
+            ("job", "demo"),
+            ("region", "region_a"),
+        ]),
+    ];
+    permitted_series.sort();
+    let check_permitted_discovery = async |client: &TestClient| {
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=1&end=10"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(permitted_series, series_of(&body), "{body}");
+
+        let (status, body) = get(
+            client,
+            r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=1&end=10"#,
+        )
+        .await;
+        assert_eq!(StatusCode::OK, status, "{body}");
+        assert_eq!(
+            json!({"status": "success", "data": ["__name__", "job", "region", "zone"]}),
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{body}"
+        );
+
+        for (path, expected) in [
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=1&end=10"#,
+                json!({"status": "success", "data": ["nx_errors", "nx_latency"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/job/values?match[]={job="demo"}&start=1&end=10"#,
+                json!({"status": "success", "data": ["demo"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/region/values?match[]={job="demo"}&start=1&end=10"#,
+                json!({"status": "success", "data": ["region_a"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/zone/values?match[]={job="demo"}&start=1&end=10"#,
+                json!({"status": "success", "data": ["zone_a"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=1&end=10"#,
+                json!({"status": "success", "data": []}),
+            ),
+        ] {
+            let (status, body) = get(client, path).await;
+            assert_eq!(StatusCode::OK, status, "{path}: {body}");
+            assert_eq!(
+                expected,
+                serde_json::from_str::<Value>(&body).unwrap(),
+                "{path}: {body}"
+            );
+        }
+    };
+
+    check_permitted_discovery(&client).await;
+    flush_table(&client, "nx_requests").await;
+    check_permitted_discovery(&client).await;
+
     instance.guard.remove_all().await;
 }
 
