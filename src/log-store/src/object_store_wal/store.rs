@@ -4782,6 +4782,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_store_open_deletes_its_conditional_create_probe() {
+        let _serialized = SERIALIZED.lock().await;
+        let object_store = memory_store();
+        let store = open(object_store.clone(), &eager()).await;
+        store.stop().await.unwrap();
+
+        assert_eq!(
+            vec![object_path(&object_store, 0)],
+            keys(&object_store).await
+        );
+    }
+
+    #[tokio::test]
     async fn test_store_open_refuses_an_object_store_that_ignores_conditional_create() {
         let _serialized = SERIALIZED.lock().await;
         let object_store = memory_store();
@@ -7016,6 +7029,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_store_dropped_read_abandons_its_prefetches() {
+        let _serialized = SERIALIZED.lock().await;
+        let objects = READ_PREFETCH_DEPTH as u64 + 4;
+        let (store, _io, mut parked) = open_parking_range_reads(objects).await;
+        let reads = METRIC_OBJECT_STORE_WAL_READ_SECONDS.get_sample_count();
+        let mut stream = store.read(&provider(region(1)), 0).await.unwrap();
+        assert!(stream.next().now_or_never().is_none());
+        let mut wave = parked_operations(&mut parked, READ_PREFETCH_DEPTH).await;
+        wave.remove(&0).unwrap().send(true).unwrap();
+        assert_eq!(object_entries([0]), next_batch(&mut stream).await);
+
+        drop(stream);
+        for (_, mut release) in wave {
+            timeout(WAIT, release.closed()).await.unwrap();
+        }
+        assert_nothing_parks(&mut parked).await;
+        assert_eq!(
+            reads,
+            METRIC_OBJECT_STORE_WAL_READ_SECONDS.get_sample_count()
+        );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_store_read_fails_at_a_panicking_fetch() {
         let _serialized = SERIALIZED.lock().await;
         let object_store = memory_store();
@@ -9110,6 +9147,25 @@ mod tests {
             assert_eq!(Some(2 + restart), start.prev.map(|prev| prev.object_seq));
         }
         assert_eq!(vec![0, 1, 2, 3, 4], object_seqs(&io).await);
+    }
+
+    #[tokio::test]
+    async fn test_store_recovery_never_reuses_the_sequence_of_an_orphan() {
+        let _serialized = SERIALIZED.lock().await;
+        let io = ObjectStoreIo::new(memory_store(), PREFIX).unwrap();
+        put_fixture(&io, 0, &[]).await;
+        // Object 2 extends object 1, which never landed.
+        let orphan = Header {
+            prev: Some(ChainLink {
+                object_seq: 1,
+                epoch: 1,
+            }),
+            ..fixture_header(&io, 2).await
+        };
+        put_object_with_header(&io, orphan, &[]).await;
+        let recovered = recover(&io).await.unwrap();
+        assert_eq!(Some(0), recovered.tip.map(|tip| tip.object_seq));
+        assert_eq!(3, recovered.next_object_seq);
     }
 
     #[tokio::test]
@@ -11294,6 +11350,25 @@ mod tests {
                 read_entries(&store, pin, 0).await
             );
             store.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bounded_release_shutdown_persists_pending_records() {
+        let _serialized = SERIALIZED.lock().await;
+        for config in [manual(), enqueued(manual())] {
+            let object_store = memory_store();
+            let store = open(object_store.clone(), &config).await;
+            let region_id = region(1);
+            store
+                .release_entries(&provider(region_id), region_id, 0)
+                .await
+                .unwrap();
+            assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
+            store.stop().await.unwrap();
+            let reopened = open(object_store, &config).await;
+            assert_eq!(Some(0), watermark(&reopened, region_id));
+            reopened.stop().await.unwrap();
         }
     }
 
