@@ -8326,16 +8326,18 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
         shape.scan_orderings,
         display_plan_tree(&frontend_plan)
     );
-    let merge_scan = native_plan_nodes(&frontend_plan)
+    let remote = native_plan_nodes(&frontend_plan)
         .into_iter()
-        .find_map(|node| Arc::downcast::<MergeScanExec>(node).ok())
+        .find_map(|node| {
+            node.downcast_ref::<MergeScanExec>()
+                .map(|scan| format!("{scan:?}"))
+        })
         .unwrap_or_else(|| {
             panic!(
                 "{sql}: the global ranking reads the regions through a merge scan: {}",
                 display_plan_tree(&frontend_plan)
             )
         });
-    let remote = format!("{merge_scan:?}");
     assert!(
         remote.contains("FusedSeries")
             && remote.contains("format: SeriesFrame")
