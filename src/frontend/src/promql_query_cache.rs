@@ -1302,7 +1302,7 @@ mod tests {
     #[test]
     fn a_non_windowable_expression_bypasses_the_cache() {
         let cache = cache();
-        let stmt = stmt_from("http_requests_total + 1", HEAD_MS, 10, STEP_MS);
+        let stmt = stmt_from("http_requests_total + other_metric", HEAD_MS, 10, STEP_MS);
         assert_eq!(
             cache.plan(&stmt, at(LATER_MS)),
             Err(BypassReason::NotWindowable)
