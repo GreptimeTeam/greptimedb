@@ -1,0 +1,146 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use auth::{
+    PROMQL_QUERY, PermissionCheckerRef, PermissionReq, PermissionTableTarget,
+    PermissionTableTargets,
+};
+use common_error::ext::ErrorExt;
+use servers::error::{self as server_error, AuthSnafu};
+use servers::prometheus_handler::{MetadataSelector, PrometheusHandler};
+use session::context::QueryContextRef;
+use snafu::ResultExt;
+
+use crate::instance::Instance;
+
+/// Authorizes the explicit metric targets of a metadata request before any catalog lookup.
+pub(super) async fn check_metadata_permissions(
+    instance: &Instance,
+    selectors: &[MetadataSelector],
+    ctx: &QueryContextRef,
+) -> server_error::Result<()> {
+    PrometheusHandler::check_query_permission(instance, &[], ctx).await?;
+    let mut targets = Vec::new();
+    for selector in selectors {
+        let Some(metric) = &selector.exact_metric else {
+            continue;
+        };
+        let target = PermissionTableTarget::new(
+            ctx.current_catalog(),
+            selector.schema.as_str(),
+            metric.as_str(),
+        );
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if !targets.is_empty() {
+        PrometheusHandler::check_query_target_permission(
+            instance,
+            PermissionTableTargets::resolved(targets),
+            ctx,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Removes inaccessible metric names from metadata discovery results.
+pub(super) async fn filter_metadata_metric_names(
+    instance: &Instance,
+    metric_names: Vec<String>,
+    schema: &str,
+    query_ctx: &QueryContextRef,
+) -> server_error::Result<Vec<String>> {
+    let checker = instance.plugins.get::<PermissionCheckerRef>();
+    if !checker.as_ref().uses_table_targets() {
+        let Some(metric) = metric_names.first() else {
+            return Ok(metric_names);
+        };
+        let target =
+            PermissionTableTarget::new(query_ctx.current_catalog(), schema, metric.as_str());
+        let result = checker
+            .as_ref()
+            .check_permission_with_table_targets(
+                query_ctx.current_user(),
+                PermissionReq::Action(PROMQL_QUERY),
+                PermissionTableTargets::resolved(vec![target]),
+                Some(schema),
+            )
+            .context(AuthSnafu);
+        return match result {
+            Ok(_) => Ok(metric_names),
+            Err(error)
+                if error.status_code()
+                    == common_error::status_code::StatusCode::PermissionDenied =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        };
+    }
+
+    let mut allowed = Vec::with_capacity(metric_names.len());
+    for metric in metric_names {
+        let target =
+            PermissionTableTarget::new(query_ctx.current_catalog(), schema, metric.as_str());
+        match checker
+            .as_ref()
+            .check_permission_with_table_targets(
+                query_ctx.current_user(),
+                PermissionReq::Action(PROMQL_QUERY),
+                PermissionTableTargets::resolved(vec![target]),
+                Some(schema),
+            )
+            .context(AuthSnafu)
+        {
+            Ok(_) => allowed.push(metric),
+            Err(error)
+                if error.status_code()
+                    == common_error::status_code::StatusCode::PermissionDenied => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(allowed)
+}
+
+/// Removes inaccessible schemas from metadata discovery results.
+pub(super) async fn filter_metadata_schema_names(
+    instance: &Instance,
+    schema_names: Vec<String>,
+    query_ctx: &QueryContextRef,
+) -> server_error::Result<Vec<String>> {
+    let checker = instance.plugins.get::<PermissionCheckerRef>();
+    let mut allowed = Vec::with_capacity(schema_names.len());
+    for schema in schema_names {
+        match checker
+            .as_ref()
+            .check_permission(
+                query_ctx.current_user(),
+                PermissionReq::SchemaRead {
+                    catalog: query_ctx.current_catalog(),
+                    schema: &schema,
+                },
+            )
+            .context(AuthSnafu)
+        {
+            Ok(_) => allowed.push(schema),
+            Err(error)
+                if error.status_code()
+                    == common_error::status_code::StatusCode::PermissionDenied => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(allowed)
+}
