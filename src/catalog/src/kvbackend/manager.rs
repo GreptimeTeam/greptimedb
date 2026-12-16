@@ -249,6 +249,28 @@ impl KvBackendCatalogManager {
         Ok(table)
     }
 
+    /// Resolves the physical table backing a logical table by its table route.
+    pub(crate) async fn physical_table_info(
+        &self,
+        table_id: TableId,
+    ) -> Result<Option<TableInfoRef>> {
+        let (table_info_cache, table_route_cache) = self.table_caches()?;
+        let Some(table_route) = table_route_cache
+            .get(table_id)
+            .await
+            .context(TableMetadataManagerSnafu)?
+        else {
+            return Ok(None);
+        };
+        let TableRoute::Logical(logical_route) = &*table_route else {
+            return Ok(None);
+        };
+        table_info_cache
+            .get(logical_route.physical_table_id())
+            .await
+            .context(TableMetadataManagerSnafu)
+    }
+
     async fn load_tables(
         ids: Vec<TableId>,
         infos: &TableInfoCacheRef,

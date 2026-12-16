@@ -25,7 +25,7 @@ use datafusion::logical_expr::TableSource;
 use itertools::Itertools;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
-use table::metadata::TableType;
+use table::metadata::{TableId, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 pub mod dummy_catalog;
 use dummy_catalog::DummyCatalogList;
@@ -74,6 +74,18 @@ impl DfTableSourceProvider {
     /// Returns the query context.
     pub fn query_ctx(&self) -> &QueryContextRef {
         &self.query_ctx
+    }
+
+    /// Resolves the physical table metadata backing a logical table by its table route.
+    pub async fn physical_table_info(&self, table_id: TableId) -> Result<Option<TableInfoRef>> {
+        let Some(catalog_manager) = self
+            .catalog_manager
+            .as_any()
+            .downcast_ref::<KvBackendCatalogManager>()
+        else {
+            return Ok(None);
+        };
+        catalog_manager.physical_table_info(table_id).await
     }
 
     /// The logical metric tables of `schema`: the metric engine's own tables, not their physical
