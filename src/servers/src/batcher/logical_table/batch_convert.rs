@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::UInt32Array;
+use arrow::array::{UInt32Array, new_null_array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
@@ -260,7 +260,45 @@ pub(in crate::batcher::logical_table) fn transform_logical_batches_to_physical(
             err_msg: "No batches can be transformed during pending flush",
         }
     );
+    align_partition_tags(&mut modified_batches)?;
     Ok(modified_batches)
+}
+
+// Sparse conversion fixes the first three columns, but each logical table can
+// supply a different subset or order of partition tags. Arrow concatenates by position.
+fn align_partition_tags(batches: &mut [RecordBatch]) -> Result<()> {
+    const TAG_START: usize = 3;
+    let first = batches[0].schema_ref();
+    if batches.iter().skip(1).all(|batch| {
+        batch.num_columns() == first.fields().len()
+            && batch.schema_ref().fields()[TAG_START..] == first.fields()[TAG_START..]
+    }) {
+        return Ok(());
+    }
+
+    let mut fields = first.fields()[..TAG_START].to_vec();
+    for batch in batches.iter() {
+        for tag in &batch.schema_ref().fields()[TAG_START..] {
+            if !fields[TAG_START..].iter().any(|f| f.name() == tag.name()) {
+                fields.push(Arc::new(Field::new(tag.name(), ArrowDataType::Utf8, true)));
+            }
+        }
+    }
+    let schema = Arc::new(ArrowSchema::new(fields));
+    for batch in batches {
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        columns.extend_from_slice(&batch.columns()[..TAG_START]);
+        for tag in &schema.fields()[TAG_START..] {
+            columns.push(
+                batch
+                    .column_by_name(tag.name())
+                    .cloned()
+                    .unwrap_or_else(|| new_null_array(tag.data_type(), batch.num_rows())),
+            );
+        }
+        *batch = RecordBatch::try_new(schema.clone(), columns).context(error::ArrowSnafu)?;
+    }
+    Ok(())
 }
 
 /// Concatenates all modified batches into a single large batch.
@@ -593,6 +631,44 @@ mod tests {
             err.to_string()
                 .contains("not found in physical table column IDs")
         );
+    }
+
+    #[test]
+    fn test_concat_mixed_partition_tags() {
+        let tables =
+            [(1, "host", "node"), (2, "zone", "east")].map(|(id, tag, value)| TableBatch {
+                table_name: format!("metric_{id}"),
+                table_id: id,
+                batches: vec![mock_aligned_tag_batch(tag, value, 1000, 1.0)],
+                row_count: 1,
+            });
+        let ids = HashMap::from([("host".to_string(), 1), ("zone".to_string(), 2)]);
+        for tags in [
+            HashSet::from(["host"]),
+            HashSet::from(["zone"]),
+            HashSet::from(["host", "zone"]),
+        ] {
+            let batches =
+                transform_logical_batches_to_physical(&tables, &ids, &tags, TsidHash::Fxhash)
+                    .unwrap();
+            let combined = concat_modified_batches(&batches, &tables).unwrap();
+            for (tag, values) in [
+                ("host", [Some("node"), None]),
+                ("zone", [None, Some("east")]),
+            ] {
+                let column = combined.column_by_name(tag);
+                if tags.contains(tag) {
+                    let array = column
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    assert_eq!(array, &StringArray::from_iter(values));
+                } else {
+                    assert!(column.is_none());
+                }
+            }
+        }
     }
 
     #[test]
