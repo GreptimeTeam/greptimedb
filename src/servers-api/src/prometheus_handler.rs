@@ -38,9 +38,10 @@ pub type PrometheusHandlerRef = Arc<dyn PrometheusHandler + Send + Sync>;
 
 /// The table a label-values query targets.
 ///
-/// [`Self::Exact`] names a table the caller selected explicitly and keeps its
-/// full schema. [`Self::Discovered`] names a logical metric table found by a
-/// non-exact selector, whose projection and matchers are restricted to row key
+/// [`Self::Exact`] names a table selected by an exact metric name that is not a
+/// Narthex logical metric table, and keeps its full schema. [`Self::Discovered`]
+/// names a logical metric table reached by a non-exact selector or an exact
+/// Narthex selector, whose projection and matchers are restricted to row key
 /// tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelValueMetric {

@@ -781,30 +781,27 @@ mod tests {
             DATA_SCHEMA_TSID_COLUMN_NAME,
             METRIC_NAME,
         ] {
-            for matcher in [
-                Matcher::new(MatchOp::Equal, label, ""),
-                Matcher::new(MatchOp::NotEqual, label, "42"),
-                regex_matcher(label, ".*"),
+            for (matcher, matches) in [
+                (Matcher::new(MatchOp::Equal, label, ""), true),
+                (Matcher::new(MatchOp::NotEqual, label, "42"), true),
+                (regex_matcher(label, ".*"), true),
+                (Matcher::new(MatchOp::Equal, label, "42"), false),
+                (Matcher::new(MatchOp::NotEqual, label, ""), false),
+                (regex_matcher(label, ".+"), false),
             ] {
-                assert_eq!(
-                    logical_metric_label_scan(&table, Some("host"), vec![matcher.clone()]),
-                    Some((
-                        vec!["host".to_string(), "zone".to_string()],
-                        Vec::<Matcher>::new(),
-                    )),
-                    "{label}: {matcher:?}"
-                );
-            }
-            for matcher in [
-                Matcher::new(MatchOp::Equal, label, "42"),
-                Matcher::new(MatchOp::NotEqual, label, ""),
-                regex_matcher(label, ".+"),
-            ] {
-                assert!(
-                    logical_metric_label_scan(&table, Some("host"), vec![matcher.clone()])
-                        .is_none(),
-                    "{label}: {matcher:?}"
-                );
+                let scan = logical_metric_label_scan(&table, Some("host"), vec![matcher.clone()]);
+                if matches {
+                    assert_eq!(
+                        scan,
+                        Some((
+                            vec!["host".to_string(), "zone".to_string()],
+                            Vec::<Matcher>::new(),
+                        )),
+                        "{label}: {matcher:?}"
+                    );
+                } else {
+                    assert!(scan.is_none(), "{label}: {matcher:?}");
+                }
             }
         }
 
