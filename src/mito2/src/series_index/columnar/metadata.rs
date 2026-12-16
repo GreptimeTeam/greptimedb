@@ -290,7 +290,7 @@ impl Block {
                     let min = c.string()?;
                     let max = c.string()?;
                     require(min <= max, "reversed string bounds")?;
-                    Some((min, max))
+                    Some((min.to_owned(), max.to_owned()))
                 }
                 _ => return Err(unsupported("series statistics kind")),
             };
