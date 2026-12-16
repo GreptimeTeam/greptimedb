@@ -243,6 +243,22 @@ fn has_json2_boundary_schema(schema: &DFSchemaRef) -> bool {
     schema.fields().iter().any(is_json2_extension_type)
 }
 
+/// Shared gate for statistics collection and broadcast rewriting. The pinned Substrait
+/// producer rejects `USING` and does not preserve the null-aware flag of `NOT IN`.
+pub(crate) fn is_broadcast_join_eligible(join: &datafusion_expr::Join) -> bool {
+    matches!(
+        join.join_type,
+        datafusion_expr::JoinType::Inner
+            | datafusion_expr::JoinType::Left
+            | datafusion_expr::JoinType::Right
+            | datafusion_expr::JoinType::LeftSemi
+            | datafusion_expr::JoinType::RightSemi
+            | datafusion_expr::JoinType::LeftAnti
+            | datafusion_expr::JoinType::RightAnti
+    ) && !join.null_aware
+        && join.join_constraint == datafusion_expr::JoinConstraint::On
+}
+
 #[derive(Clone)]
 pub struct DatafusionQueryEngine {
     state: Arc<QueryEngineState>,
@@ -426,25 +442,7 @@ impl DatafusionQueryEngine {
             // Volatile expressions are safe here: the small side is materialized
             // once on the frontend, so every region sees the same values.
             if let DfLogicalPlan::Join(join) = plan
-                // The outer and semi/anti variants are the ones a partially replicated join can
-                // serve, see the orientation decision of the rewrite. `FULL` and the mark
-                // variants keep their frontend join.
-                && matches!(
-                    join.join_type,
-                    JoinType::Inner
-                        | JoinType::Left
-                        | JoinType::Right
-                        | JoinType::LeftSemi
-                        | JoinType::RightSemi
-                        | JoinType::LeftAnti
-                        | JoinType::RightAnti
-                )
-                // A null-aware join (ANSI `NOT IN`) loses its flag on the way through the
-                // Substrait payload of the regions, so it can never run remotely.
-                && !join.null_aware
-                // The pinned Substrait producer rejects `JoinConstraint::Using`, so a
-                // materialized payload containing such a join could not be encoded.
-                && join.join_constraint == datafusion_expr::JoinConstraint::On
+                && is_broadcast_join_eligible(join)
                 // A volatile join key is evaluated by the remote join on every probe
                 // region, so materializing the input rows alone cannot make it
                 // consistent. Keep such joins on the frontend.

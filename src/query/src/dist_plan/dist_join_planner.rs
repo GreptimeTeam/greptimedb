@@ -32,10 +32,7 @@ use common_meta::datanode::RegionStat;
 use common_meta::rpc::router::RegionRoute;
 use datafusion::datasource::DefaultTableSource;
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair, split_conjunction};
-use datafusion_expr::{
-    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, Projection,
-    TableScan,
-};
+use datafusion_expr::{Expr, ExprSchemable, Join, LogicalPlan, Operator, Projection, TableScan};
 use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableType};
@@ -131,18 +128,7 @@ pub(crate) struct CandidateJoin {
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
-            && matches!(
-                join.join_type,
-                JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::Right
-                    | JoinType::LeftSemi
-                    | JoinType::RightSemi
-                    | JoinType::LeftAnti
-                    | JoinType::RightAnti
-            )
-            && !join.null_aware
-            && join.join_constraint != JoinConstraint::Using
+            && crate::datafusion::is_broadcast_join_eligible(join)
             && has_join_equality(join)
             && let (Some(left), Some(right)) = (
                 side_base_table_id(&join.left),
@@ -346,7 +332,7 @@ mod tests {
     use datafusion::datasource::DefaultTableSource;
     use datafusion_common::{Column, DFSchemaRef, NullEquality, TableReference};
     use datafusion_expr::JoinConstraint;
-    use datafusion_expr::{Expr, LogicalPlanBuilder, build_join_schema, col, lit};
+    use datafusion_expr::{Expr, JoinType, LogicalPlanBuilder, build_join_schema, col, lit};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, SchemaBuilder, SchemaRef};
     use pretty_assertions::assert_eq;
