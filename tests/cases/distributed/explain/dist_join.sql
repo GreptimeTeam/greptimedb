@@ -296,6 +296,17 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200 AND p.p_key = 10
 GROUP BY b.b_key;
 
+-- The minimum probe timestamp of the group below is 1002 ms, and shifting it by 2^32 seconds
+-- yields 2106-02-07 06:28:17.002. The interval seconds exceed the i32 seconds field of the
+-- Substrait producer, so the aggregate must stay above the broadcast stage instead of letting
+-- the regions narrow the interval and return a different timestamp.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, MIN(p.ts + INTERVAL '4294967296' SECOND) AS shifted_ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
 -- With the opt-in the join is broadcast and the partial state aggregate runs in the regions
 -- above the join, while the merge aggregate runs on the frontend over the state of both probe
 -- regions: AVG is a steppable aggregate, so its lower state is absorbed into the remote join
@@ -324,6 +335,42 @@ FROM dist_join_probe p INNER JOIN dist_join_build b
 ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200 AND p.p_key = 10
 GROUP BY b.b_key;
+
+-- With the opt-in the join still broadcasts but the aggregate stays on the frontend, so the
+-- shifted timestamp is computed from the un-narrowed interval.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (partitioning=Hash.*) partitioning=REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, MIN(p.ts + INTERVAL '4294967296' SECOND) AS shifted_ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The rewritten plan returns the same shifted timestamp as the plain one.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, MIN(p.ts + INTERVAL '4294967296' SECOND) AS shifted_ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The enabled left outer join null-extends the unmatched probe row `p_id` 1 to one NULL-key row
+-- and splits the key 10 group into four joined rows in the first probe region and two in the
+-- second, so the merged AVG and COUNT are 3809/6 = 634.8333333333334 and 6; the NULL key gives
+-- NULL and 1.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, COUNT(*) AS joined_rows
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key
+ORDER BY b.b_key NULLS LAST;
 
 DROP TABLE dist_join_probe;
 
