@@ -150,7 +150,7 @@ impl StatementExecutor {
         }
 
         table_info = self
-            .refresh_logical_table_physical_name(&table_name, table_info)
+            .with_current_physical_table_name(&table_name, table_info)
             .await?;
 
         if table_info.table_type != TableType::Base {
@@ -186,7 +186,12 @@ impl StatementExecutor {
             .context(ExecuteStatementSnafu)
     }
 
-    async fn refresh_logical_table_physical_name(
+    /// `show_create_table` receives `table` from the catalog view (which already carries
+    /// the current physical table name), but re-reading the latest `TableInfo` replaces
+    /// `table_info` wholesale and drops that refresh. Re-resolve the physical table by
+    /// route and return a copy of `table_info` with `on_physical_table` set to the
+    /// current physical table name.
+    async fn with_current_physical_table_name(
         &self,
         table_name: &TableName,
         table_info: TableInfoRef,

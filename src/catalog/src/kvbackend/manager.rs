@@ -220,8 +220,10 @@ impl KvBackendCatalogManager {
         self.procedure_manager.clone()
     }
 
-    // Override logical table's partition key indices with physical table's.
-    async fn override_logical_table_partition_key_indices(
+    // Rebuild the logical table view with the physical table's current info: override
+    // its partition key indices from the physical table, and refresh its stored
+    // `on_physical_table` option to the physical table's current name.
+    async fn override_logical_table_with_physical_info(
         table_route_cache: &TableRouteCacheRef,
         table_info_cache: &TableInfoCacheRef,
         table: TableRef,
@@ -496,7 +498,7 @@ impl CatalogManager for KvBackendCatalogManager {
                 self.cache_registry.get().context(CacheNotFoundSnafu {
                     name: "table_info_cache",
                 })?;
-            return Self::override_logical_table_partition_key_indices(
+            return Self::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 table,
@@ -1352,7 +1354,7 @@ mod tests {
         );
         let logical_table = DistTable::table(Arc::new(logical_info));
         for _ in 0..2 {
-            let table = KvBackendCatalogManager::override_logical_table_partition_key_indices(
+            let table = KvBackendCatalogManager::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 logical_table.clone(),
