@@ -1250,8 +1250,8 @@ mod tests {
     #[test]
     fn metadata_label_query_context_marks_only_logical_metric_tag_scans() {
         let ctx: QueryContextRef = Arc::new(QueryContext::with("greptime", "public"));
-        let logical = metric_table_with_schema(false);
-        let physical = metric_table_with_schema(true);
+        let logical = metric_table_with_format(false, None);
+        let physical = metric_table_with_format(true, None);
         let marked = |table: &TableRef, columns: &[String]| {
             metadata_label_query_context(&ctx, is_metadata_distinct_tag_scan(table, columns))
                 .extension(PROMETHEUS_METADATA_LABEL_QUERY)
