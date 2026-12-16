@@ -33,7 +33,6 @@ mod tool_util;
 use std::path::Path;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use clap::Parser;
 use common_telemetry::logging::{DEFAULT_LOGGING_DIR, TracingOptions};
 use common_telemetry::{info, warn};
@@ -45,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, ensure};
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::App;
+use crate::BuiltinApp;
 use crate::config::load_server_options;
 use crate::datanode::builder::InstanceBuilder;
 use crate::datanode::objbench::ObjbenchCommand;
@@ -89,8 +88,7 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl App for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
