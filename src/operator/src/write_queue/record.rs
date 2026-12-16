@@ -14,55 +14,82 @@
 
 //! Retry records and retained request ownership.
 //!
-//! A record holds one original `RegionRequest` allocation together with the
-//! shared charges covering memory reachable from it. They form one ownership
-//! unit: [`Record::retain_request`] moves the unit whole into a
-//! [`RetainedRequest`], and no operation can release the request while a guard
-//! covering it is alive, or release such a guard while the request is
-//! reachable.
+//! # Guarantees provided by this module
 //!
-//! Charges come in two parts. A [`SharedCharge`] bills memory shared with other
-//! records and is released when its last clone drops. The record's exclusive
-//! estimate covers allocations it owns alone. Admission bills that estimate
-//! into a `ChargeGuard` together with a flat per-handle allowance; the guard
-//! moves with the request ownership, so the estimate stays billed until the
-//! last retained handle drops, even after the record itself is gone. The
-//! accounting model for both parts lives in [`write_queue`](crate::write_queue).
-//! The type documentation below states only each type's own responsibility.
+//! A [`Record`] holds planning metadata, row attribution, and one original
+//! `RegionRequest` allocation together with the caller-supplied shared guards
+//! for memory reachable from it. The request allocation and those shared
+//! guards form one private ownership unit ([`RecordRequest`]). [`Record::new`]
+//! creates that unit, and [`Record::retain_request`] moves it whole into a
+//! [`RetainedRequest`]; the raw `Arc<RegionRequest>` is never exposed. Dropping
+//! a [`RecordRequest`] or the last [`RetainedRequest`] clone drops the request
+//! reference before the shared guards moved with it. A caller-supplied
+//! `ChargeGuard` is owned by [`RetainedRequest`] and dropped after it.
+//! [`Record`] keeps only a valuation of its exclusive estimate and never owns
+//! that guard. The types do not verify guard coverage or estimate accuracy.
+//!
+//! # Caller obligations
+//!
+//! The ledger bills caller-supplied values and cannot measure allocations. A
+//! caller must hand over ownership of the original request rather than a deep
+//! copy, supply shared guards covering every shared allocation, and keep its
+//! own clone while it can still reach that allocation. A successful
+//! [`Record::retain_request`] also leaves a lifecycle obligation: keep at least
+//! one [`RetainedRequest`] handle alive until the corresponding [`Record`] is
+//! released, and drop that record before the last retained handle. The
+//! request `ChargeGuard` covers the record's whole exclusive estimate, so
+//! releasing the last handle first would stop charging metadata that is still
+//! alive. These conditions are not verifiable or enforced by the types here;
+//! each input and handle below documents the obligation attached to it.
+//!
+//! # Requirements on future integration
+//!
+//! This module implements records and retained request ownership only.
+//! Admission, capture, replay workers and transport submission are not part of
+//! this layer. The future capture layer must map typed first-round evidence
+//! and original request ownership into [`RecordInit`]. The future admission
+//! layer must start the retry window, assign an entry id, validate planning
+//! identity, bill the exclusive estimate plus the request-handle allowance, and
+//! fail closed for [`RecordCharge::Unmeasurable`]. Future replay and transport
+//! integration must keep a clone of `Arc<RetainedRequest>` alive for the whole
+//! asynchronous operation, publish terminal settlement through the queue's
+//! settlement owner, and keep a retained handle alive while any record can
+//! still reach shared memory covered by the guards moved into that handle
+//! (for example, through the record's attribution). A transport that needs an
+//! owned handle must clone the `Arc<RetainedRequest>` rather than deep-copy
+//! the `RegionRequest`; allocations it adds are the component's own
+//! responsibility. Callers must not start a replay from a retained request
+//! alone: future admitted-record integration must keep its settlement owner
+//! alive across the replay lifecycle. None of these requirements is enforced
+//! by the types in this module.
+//!
+//! See [`write_queue`](crate::write_queue) for the memory accounting model.
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api::v1::SemanticType;
-use api::v1::region::RegionRequest;
-use api::v1::region::region_request::Body;
+use api::v1::region::{RegionRequest, bulk_insert_request, region_request::Body};
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
+use datatypes::arrow::ipc;
 use datatypes::schema::ColumnSchema;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::storage::{ColumnId, RegionId};
 use table::metadata::TableIdent;
 
 use crate::write_queue::ledger::ChargeGuard;
-use crate::write_request::{
-    WriteAttribution, WriteRequestTargetError, write_request_target, write_row_count,
-};
+use crate::write_request::WriteAttribution;
 
-/// Identifies one queued record for the lifetime of the admission that
-/// assigned it and that admission's clones.
+/// Stores an admission-local identifier assigned to a queued record.
 ///
-/// Ids are unique within that admission and are never reused there; once its
-/// counter is exhausted, admission is rejected instead of wrapping. Ids are
-/// not global or process-wide identifiers: independently constructed
-/// admissions allocate from separate counters, so ids assigned by different
-/// admissions may collide, even when those admissions share one budget. An id
-/// orders admission within one admission only; it is not a FIFO or replay
-/// ordering key.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
+/// [`Record::assign_entry_id`] only stores the value; this type does not
+/// enforce uniqueness, counter exhaustion, or ordering. The future admission
+/// layer must allocate ids unique within one admission without reusing them,
+/// reject admission instead of wrapping an exhausted counter, and treat ids as
+/// ordering admission within that admission only, not as global, FIFO or
+/// replay ordering keys.
 pub(crate) type EntryId = u64;
 
 /// The first-round submission outcome retained for a queue candidate.
@@ -92,10 +119,6 @@ pub(crate) type EntryId = u64;
 /// typed non-submission evidence and must not turn terminal failures into
 /// records. That is a producer contract, not a check this type performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum FirstRoundOutcome {
     /// The request was submitted and failed with a retryable error.
     RetryableFailure,
@@ -121,10 +144,6 @@ impl FirstRoundOutcome {
 
 /// The planning-time flow decision retained by a queued record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum FlowDecision {
     /// The region request does not belong to a flow.
     NonFlow,
@@ -134,15 +153,12 @@ pub(crate) enum FlowDecision {
 
 /// Immutable planning decisions needed to replay a region request.
 ///
-/// These values are captured at planning time and retained on the record.
-/// Replay must not recompute them from refreshed routing or table metadata:
-/// the retained request was built for this policy, and a later view may
-/// describe a different target.
+/// Planning captures these values and the record stores them without
+/// recomputing from refreshed routing or table metadata. Future replay
+/// integration must use these retained values because the request was built
+/// for this policy and a later view may describe a different target. This
+/// obligation is not enforced by the type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct ReplayPolicy {
     /// The region engine selected at planning time.
     pub(crate) engine: String,
@@ -156,12 +172,9 @@ pub(crate) struct ReplayPolicy {
     pub(crate) flow_decision: FlowDecision,
 }
 
-/// The planning-time view of one column used by replay compatibility checks.
+/// The planning-time view of one column for future replay compatibility
+/// checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct ColumnCompatibility {
     /// The column id observed at planning time.
     pub(crate) column_id: ColumnId,
@@ -172,26 +185,24 @@ pub(crate) struct ColumnCompatibility {
     pub(crate) semantic_type: SemanticType,
 }
 
-/// Planning-time schema and route identity retained for same-region replay.
+/// Planning-time schema and route identity retained for future same-region
+/// replay.
 ///
-/// This is the record's copy of the planning metadata. It is never
-/// rebuilt from refreshed routing state: replay compares against these values
-/// to decide whether the retained request still targets the same write target.
+/// The record stores this copy of the planning metadata. Future replay
+/// integration compares against these values instead of rebuilding them from
+/// refreshed routing state; neither replay nor this type enforces that check.
 ///
 /// The partition-expression version is not duplicated here. The retained
 /// request was routed with a version (or without one) and keeps it; that copy
-/// is the authority replay reads. A record does not decide queue eligibility:
-/// the capture layer admits only the supported subset, and this type preserves
-/// whatever version the request carries.
+/// is the authority future replay reads. Record construction does not decide
+/// queue eligibility: the future capture layer must admit only the supported
+/// subset, and this type preserves whatever version the request carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct PlanMeta {
-    /// The authoritative planning-time table identity. Admission requires its
-    /// table id to match the record's [`Record::region_id`]; `version` is
-    /// retained but not compared at admission.
+    /// The authoritative planning-time table identity. Future admission must
+    /// require its table id to match the record's [`Record::region_id`];
+    /// `version` is retained but not compared at admission. This module
+    /// performs neither check.
     pub(crate) table: TableIdent,
     /// The route version used to build the original region request.
     pub(crate) route_version: u64,
@@ -204,30 +215,22 @@ pub(crate) struct PlanMeta {
 ///
 /// The reservation must cover the shared backing allocation, every other
 /// allocation reachable through the shared owner, and the `Arc<ChargeGuard>`
-/// wrapper itself. Cloning the `Arc` only increments a count; the charge is
-/// released when the last reference drops.
-///
-/// Every owner that can reach the shared allocation must hold a clone for as
-/// long as it can reach it. An owner outside the queue is invisible to
-/// admission and must keep its own clone; the API cannot enforce that.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
+/// wrapper itself. Every owner that can reach the allocation must hold a clone
+/// for as long as it can reach it; the charge is released when the last clone
+/// drops. An owner outside the queue must keep its own clone, which the API
+/// cannot enforce. See [`write_queue`](crate::write_queue) for the
+/// shared-allocation accounting contract.
 pub(crate) type SharedCharge = Arc<ChargeGuard>;
 
 /// The caller's retained-charge estimate for one record.
 ///
-/// The estimate is caller-provided: the ledger bills the supplied values and
-/// does not measure allocations or verify accuracy. The module documentation
-/// describes the accounting model and the over- and under-reporting boundaries
-/// of this estimate.
+/// The estimate is caller-supplied: the ledger bills the supplied values and
+/// does not measure allocations or verify accuracy. [`Record::new`] stores the
+/// state and moves shared guards, but does not verify or bill the estimate.
+/// See [`write_queue`](crate::write_queue) for the accounting model and the
+/// over- and under-reporting boundaries of this estimate.
 #[derive(Debug)]
 #[must_use = "dropping this estimate releases its shared charges and discards the exclusive-byte valuation"]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum RecordCharge {
     /// The caller can account for every retained allocation of this record.
     Estimated {
@@ -240,47 +243,51 @@ pub(crate) enum RecordCharge {
         /// payloads, and their row data). It also covers the record metadata:
         /// the `first_peer.addr` buffer, the plan metadata and its column
         /// schemas, the policy `engine` string, the attribution span vector,
-        /// and the backing buffer of `shared`. [`Record::new`] separates every
-        /// allocation represented by a [`SharedCharge`] from this estimate;
-        /// those are billed once through that guard and excluded here.
+        /// and the backing buffer of `shared`. The caller must exclude
+        /// allocations represented by a [`SharedCharge`]: those are billed once
+        /// through that guard. [`Record::new`] only moves the guards and cannot
+        /// verify that the caller excluded them.
         ///
-        /// Size each dynamically sized buffer by its retained capacity
-        /// (`String::capacity`, `Vec::capacity`). A `WriteProgress` that the
-        /// attribution shares with code outside the queue is not exclusively
-        /// owned and belongs in a [`SharedCharge`] instead.
+        /// Caller obligation: size each dynamically sized buffer by its
+        /// retained capacity (`String::capacity`, `Vec::capacity`). A
+        /// `WriteProgress` that the attribution shares with code outside the
+        /// queue is not exclusively owned and belongs in a [`SharedCharge`]
+        /// instead.
         ///
-        /// This is one caller-supplied number, not an exact measurement of the
-        /// record's objects, and the ledger cannot split it safely. Admission
-        /// bills it together with the flat request-handle allowance, and the
-        /// resulting guard follows the request ownership (see the
-        /// [module docs](self)), so the metadata portion stays charged until
-        /// the last retained request handle drops even after the record itself
-        /// is gone. That conservatively over-charges the metadata rather than
-        /// risk releasing a request-owned charge while the request is still
-        /// reachable.
+        /// Future admission requirement: bill this single valuation together
+        /// with the flat request-handle allowance, and pass the resulting guard
+        /// to [`Record::retain_request`]. The guard then follows the request
+        /// ownership into [`RetainedRequest`]; the metadata portion stays
+        /// charged until the last retained handle drops, even after the record
+        /// is gone. At least one retained handle must stay alive until the
+        /// record is released, and the record must be dropped before the last
+        /// handle, so the metadata portion is not uncharged while that metadata
+        /// is still alive. The record does not create or verify that
+        /// reservation. See [`write_queue`](crate::write_queue) for the
+        /// accounting model.
         exclusive_bytes: u64,
-        /// Guards for allocations shared with other queue records. Each guard
-        /// must come from the admitting ledger; shared memory is billed once
-        /// for all holders and is not part of `exclusive_bytes`.
+        /// Guards for allocations shared with other queue records; their memory
+        /// must not be part of `exclusive_bytes`. The caller is expected to
+        /// obtain each guard from the future admitting ledger, which this type
+        /// does not enforce.
         ///
         /// [`Record::new`] moves these guards into the record's request
         /// ownership, and [`Record::retain_request`] transfers them to the
         /// retained-request handle. A charge returned by
-        /// [`Record::take_exclusive_estimate`] therefore has an empty list.
-        /// Admission moves every guard conservatively, including guards
-        /// covering record metadata, because it cannot tell what the request
-        /// can reach.
+        /// [`Record::take_exclusive_estimate`] therefore has an empty list. All
+        /// guards move with the request because the record cannot distinguish
+        /// request-reachable allocations from record metadata.
         shared: Vec<SharedCharge>,
     },
-    /// The caller cannot provide a safe estimate for the retained charge;
-    /// admission must fail closed.
+    /// The caller cannot provide a safe estimate for the retained charge.
+    ///
+    /// [`Record::new`] accepts and preserves this state; it does not reject
+    /// the record or prevent it from entering a queue. The future admission
+    /// layer must fail closed and refuse admission for an `Unmeasurable`
+    /// record. That admission check is not part of this module.
     Unmeasurable,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl RecordCharge {
     fn exclusive_bytes(&self) -> Option<u64> {
         match self {
@@ -294,10 +301,10 @@ impl RecordCharge {
 
 /// The record-side ownership of the original request allocation.
 ///
-/// The allocation and the shared guards covering memory it can reach are one
-/// ownership unit (see the [module docs](self)). [`Record::new`] builds both
-/// together, and [`Record::retain_request`] moves both, unsplit, into a
-/// [`RetainedRequest`].
+/// The allocation and the shared guards supplied with it are one ownership unit
+/// (see the [module docs](self)). [`Record::new`] builds both together, and
+/// [`Record::retain_request`] moves both, unsplit, into a [`RetainedRequest`].
+/// Guard coverage is a caller obligation, not checked by the record.
 struct RecordRequest {
     /// Declared before the shared guards so dropping this unit destroys the
     /// request allocation before releasing its charges.
@@ -305,67 +312,57 @@ struct RecordRequest {
     shared: Vec<SharedCharge>,
 }
 
-/// A retained request handle that keeps the request allocation and the
-/// record's whole charge alive together.
+/// A retained request handle that keeps one original request allocation and
+/// the charges transferred with it alive together.
 ///
-/// After admission this handle is the only way to reach the request: the raw
-/// `Arc<RegionRequest>` is never exposed, so every owner of the request
-/// allocation also owns the charge that covers it. Cloning an
-/// `Arc<RetainedRequest>` shares one accounted allocation; dropping the last
-/// clone releases the request reference, the shared guards moved with it, and
-/// the charge guard that bills the record's exclusive estimate, in that order.
+/// The handle never exposes the raw `Arc<RegionRequest>`. Its request
+/// `ChargeGuard` covers both the original request allocation and the record's
+/// entire exclusive retained-memory estimate, not just the request allocation.
+/// Cloning an `Arc<RetainedRequest>` shares one accounted allocation and the
+/// same charge; dropping the last clone releases the request reference, the
+/// shared guards moved with it, and the supplied request `ChargeGuard`, in that
+/// order. The handle is not a settlement owner and starts no replay.
 ///
-/// The handle is not a settlement owner. The admitted-record owner added by
-/// the admission layer is; it must stay alive across the whole replay
-/// lifecycle and publish the terminal result. The settlement model, including
-/// how an unresolved submission must be settled, is defined in the
-/// [`write_queue`](crate::write_queue) module documentation. This layer starts
-/// no replay from a retained request, and callers must not start one either.
+/// Caller obligation: this handle's charge must not be released while the
+/// corresponding [`Record`] is still alive, because that charge also covers the
+/// record's exclusive estimate. After [`Record::retain_request`] succeeds, keep
+/// at least one handle alive until the record is released. When releasing both,
+/// drop the [`Record`] before the last retained-request handle; clones share
+/// one charge, so it is the last handle's release that must follow this order.
+/// This lifecycle constraint is a caller obligation that the types do not
+/// enforce.
 ///
-/// An independently allocated copy of the request is not covered by the charge
-/// this handle holds: the component that copies must estimate the new
-/// allocations itself and, while the copy still references shared backing
-/// memory, retain the matching [`SharedCharge`] as well.
+/// Caller obligation: an independently allocated copy of the request is not
+/// covered by the charge this handle holds. The component that copies must
+/// estimate the new allocations itself and, while the copy still references
+/// shared backing memory, retain the matching [`SharedCharge`] as well. The
+/// type cannot prevent a caller from deep-copying through
+/// [`Self::request`].
 ///
-/// # Transport contract
-///
-/// The component that submits the retained request must hold a clone of the
-/// `Arc<RetainedRequest>` for the whole asynchronous operation, so the
-/// allocation, the shared guards and the whole-record charge stay alive while
-/// the RPC is in flight. [`Self::request`] borrows the retained allocation, so
-/// encoding a borrowed request never copies the payload.
-///
-/// A transport that needs an owned handle must derive it from the same
-/// allocation and keep it confined to the operation that holds this handle.
-/// It must not deep-copy the `RegionRequest`: a copy allocates memory outside
-/// this charge, and any such copy, like every other allocation the transport
-/// adds, is the responsibility of the component that creates it. The concrete
-/// hand-off belongs to future replay integration; this layer does not create
-/// one.
+/// Requirements on future replay and transport integration using this handle
+/// are described in the [module docs](self).
 #[must_use = "dropping this handle releases the retained request and its charges"]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct RetainedRequest {
     /// Declared before the charge and the shared guards so the last clone
     /// drops the request reference before releasing them.
     request: Arc<RegionRequest>,
     /// Every shared guard the record's request ownership carried, moved here
-    /// when the request was transferred. Admission cannot distinguish
-    /// request-reachable allocations from record metadata, so all guards stay
-    /// charged while this handle exists, even after the record is settled.
+    /// when [`Record::retain_request`] transferred the request. The record
+    /// cannot distinguish request-reachable allocations from record metadata,
+    /// so all guards stay charged while this handle exists, even after the
+    /// record itself is gone.
     _shared: Vec<SharedCharge>,
-    /// The admission-created guard that bills the record's whole exclusive
-    /// estimate plus the flat request-handle allowance. It is released only
-    /// when the last handle drops, after the record itself may be gone.
+    /// The guard supplied to [`Record::retain_request`]. This handle owns it
+    /// and releases it only when the last clone drops, after the request
+    /// reference and shared guards. It is expected to cover both the original
+    /// request allocation and the record's entire exclusive retained-memory
+    /// estimate plus the flat request-handle allowance, and must not be
+    /// released while that record is still alive. The future admission layer is
+    /// responsible for making the guard cover that amount; this type does not
+    /// verify its amount or enforce the lifecycle order.
     _request_charge: ChargeGuard,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl RetainedRequest {
     fn new(
         request: Arc<RegionRequest>,
@@ -382,8 +379,9 @@ impl RetainedRequest {
     /// Returns a weak reference to the retained request allocation.
     ///
     /// Test-only: it lets lifecycle tests prove the allocation is destroyed
-    /// when the last handle is dropped. It grants no ownership, so it cannot
-    /// bypass the charge contract.
+    /// when the last handle is dropped. The weak reference holds no ownership;
+    /// callers must not upgrade it into a strong reference that outlives this
+    /// handle.
     #[cfg(test)]
     pub(crate) fn request_weak(&self) -> std::sync::Weak<RegionRequest> {
         Arc::downgrade(&self.request)
@@ -391,17 +389,16 @@ impl RetainedRequest {
 
     /// Returns the retained region request payload.
     ///
-    /// The borrow takes no ownership and does not tell the queue whether an
-    /// external caller used the request. A caller that sends it must keep the
-    /// admitted-record settlement owner alive through the whole RPC; that
-    /// owner, not this handle, decides the terminal settlement.
+    /// The borrow transfers no ownership or charge and does not tell the queue
+    /// whether an external caller used the request.
     ///
-    /// A ref-counted handle derived from this borrow that shares memory with
-    /// the retained request, such as a `bytes::Bytes` clone, must not outlive
-    /// this `RetainedRequest` unless the caller also retains the matching
-    /// [`SharedCharge`]. The borrow transfers no charge, so an uncharged
-    /// shared handle that escapes can keep shared memory alive after its
-    /// charge is released.
+    /// Caller obligation: a ref-counted handle derived from this borrow that
+    /// shares memory with the retained request, such as a `bytes::Bytes` clone,
+    /// must not outlive this `RetainedRequest` unless the caller also keeps the
+    /// matching [`SharedCharge`] alive outside this handle. The borrow
+    /// transfers no charge, and the type cannot prevent an uncharged shared
+    /// handle escaping and keeping shared memory alive after its charge is
+    /// released.
     pub(crate) fn request(&self) -> &RegionRequest {
         &self.request
     }
@@ -409,15 +406,11 @@ impl RetainedRequest {
 
 /// One original region request and the state needed to replay it.
 ///
-/// While the record owns the request, the allocation and the shared guards
-/// covering memory it can reach form one ownership unit ([`RecordRequest`]).
+/// While the record owns the request, the allocation and the caller-supplied
+/// shared guards form one ownership unit ([`RecordRequest`]).
 /// [`Record::retain_request`] moves that unit, whole, into a
 /// [`RetainedRequest`]; after that the record holds no part of the request.
 #[must_use = "dropping this record releases the request ownership and charge estimate it carries"]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct Record {
     /// The region targeted by the retained request.
     region_id: RegionId,
@@ -433,17 +426,20 @@ pub(crate) struct Record {
     retry_hint: RetryHint,
     /// Row ownership retained for replay acknowledgement.
     attribution: WriteAttribution,
-    /// The original materialized region request together with the shared
-    /// guards covering memory it can reach; `None` once
+    /// The original materialized region request together with the
+    /// caller-supplied shared guards; `None` once
     /// [`Record::retain_request`] transferred both.
     request: Option<RecordRequest>,
-    /// Planning-time identity used to validate same-region replay.
+    /// Planning-time identity retained for future same-region replay
+    /// validation.
     plan_meta: PlanMeta,
-    /// Planning decisions that replay must not recompute.
+    /// Planning decisions future replay must not recompute.
     replay_policy: ReplayPolicy,
-    /// The absolute deadline after which no replay may be authorized. Derived
-    /// from the admission instant and the retry budget, so admission restarts
-    /// it together with the window.
+    /// The absolute deadline after which future replay authorization must not
+    /// proceed. [`Record::new`] seeds it from construction time and the retry
+    /// budget; [`Record::start_admission_window`] restarts it from the
+    /// admission instant. This type only stores and compares the deadline; it
+    /// does not authorize replay.
     deadline: Instant,
     /// The record's whole exclusive-charge estimate, kept for the settlement
     /// owner to consume. It never carries shared guards: [`Record::new`] moved
@@ -453,7 +449,9 @@ pub(crate) struct Record {
     /// point, and a record dropped with the estimate still attached only
     /// discards that valuation. Nothing here enforces a settlement instant.
     charge: Option<RecordCharge>,
-    /// Assigned at admission; `None` before.
+    /// Stores the id assigned by the future admission layer through
+    /// [`Record::assign_entry_id`]; `None` before assignment. The type does not
+    /// enforce uniqueness.
     entry_id: Option<EntryId>,
     /// The retry lifetime used to derive the deadline.
     retry_budget: Duration,
@@ -480,10 +478,6 @@ impl fmt::Debug for Record {
 }
 
 /// The inputs that are fixed when a region request becomes a queue candidate.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) struct RecordInit {
     /// The region targeted by the retained request.
     pub(crate) region_id: RegionId,
@@ -498,37 +492,53 @@ pub(crate) struct RecordInit {
     pub(crate) first_round_outcome: FirstRoundOutcome,
     /// The retry hint observed during the first round.
     pub(crate) retry_hint: RetryHint,
-    /// Row ownership retained for replay acknowledgement.
+    /// Row ownership retained for future replay acknowledgement.
     ///
-    /// For a bulk insert, the attribution must cover exactly the rows of the
-    /// request's Arrow IPC payload: the capture layer builds both from the same
-    /// row mask. [`Record::new`] does not decode the payload, so it cannot
-    /// reject a mismatched bulk attribution at construction; the mismatch
-    /// surfaces when the acknowledgement calls
-    /// [`WriteAttribution::record`](crate::write_request::WriteAttribution::record).
+    /// When the attribution is tracked, [`Record::new`] requires it to cover
+    /// exactly the row count the request carries and compares only the total
+    /// row counts, not per-row ownership masks. For a tracked bulk insert,
+    /// that count is the Arrow IPC RecordBatch header's length when it
+    /// converts to `usize`; the constructor does not decode the payload. A
+    /// valid zero-row RecordBatch matches zero tracked attribution, while a
+    /// missing or empty Arrow IPC body or header, a header that cannot be
+    /// parsed as a RecordBatch, or a length that cannot be converted to
+    /// `usize` rejects construction.
+    ///
+    /// When the attribution is untracked, [`Record::new`] skips the row-count
+    /// consistency check and the strict tracked bulk-insert header validation,
+    /// including for bulk inserts with missing or invalid headers. Strict IPC
+    /// validation here exists for tracked attribution and payload consistency,
+    /// not as general protocol validation; request acceptance remains the
+    /// existing request processing path.
+    ///
+    /// Caller obligation: the future capture layer must build the attribution
+    /// and payload from the same row mask.
     pub(crate) attribution: WriteAttribution,
     /// The original materialized region request. Ownership is transferred to
     /// the record, so the payload charge can follow the one retained request
     /// allocation and the caller must not retain a clone.
     ///
-    /// The caller must obtain ownership of the original allocation rather
-    /// than deep-copying the request: `RegionRequest::clone()` allocates a
-    /// second, uncharged request. If the caller cannot obtain ownership, it
-    /// must fail closed or mark the candidate non-admissible instead of
-    /// falling back to a copy.
+    /// Caller obligation: the caller must obtain ownership of the original
+    /// allocation rather than deep-copying the request; `RegionRequest::clone()`
+    /// allocates a second, uncharged request. If the caller cannot obtain
+    /// ownership, it must fail closed or mark the candidate non-admissible
+    /// instead of falling back to a copy. The record type cannot verify that
+    /// the value handed in is the original allocation rather than a deep copy.
     ///
-    /// How the capture and dispatch layers each hand the original allocation
-    /// to this field is their own concern; the record only requires that the
-    /// value handed in is the original request.
+    /// Future capture and dispatch integration owns how the original allocation
+    /// is handed to this field; the record only requires that value.
     pub(crate) request: RegionRequest,
-    /// Planning-time identity used to validate same-region replay.
+    /// Planning-time identity retained for future same-region replay
+    /// validation.
     pub(crate) plan_meta: PlanMeta,
-    /// Planning decisions that replay must not recompute.
+    /// Planning decisions future replay must not recompute.
     pub(crate) replay_policy: ReplayPolicy,
     /// The retry lifetime measured from admission, not record construction.
-    /// A zero budget closes the window at admission: the record is accepted
-    /// but can never authorize a replay, so the queue owner settles it from
-    /// the first-round history without sending an RPC.
+    /// A zero budget closes the window at admission: [`Record::new`] accepts
+    /// it, and the strict deadline check refuses replay authorization at the
+    /// admission instant. Future queue integration must settle such a record
+    /// from its first-round history without sending an RPC; the record itself
+    /// does not settle it.
     pub(crate) retry_budget: Duration,
     /// The retained-charge estimate for this record.
     ///
@@ -540,10 +550,6 @@ pub(crate) struct RecordInit {
 
 /// A record cannot be created from its initial inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum RecordInitError {
     /// `now + retry_budget` is not representable as an [`Instant`].
     DeadlineOverflow,
@@ -560,22 +566,25 @@ pub(crate) enum RecordInitError {
     /// A tracked attribution's row counts do not fit in `usize`, so the record
     /// cannot acknowledge or repartition it.
     AttributionRowCountOverflow,
-    /// A tracked insert or delete request carries a different number of rows
-    /// than [`RecordInit::attribution`] covers.
+    /// A tracked insert, delete or bulk-insert request's row count does not
+    /// match the rows [`RecordInit::attribution`] covers.
     ///
-    /// `expected` is the row count the request carries and `actual` is the row
-    /// count the attribution covers. Bulk inserts are exempt: their rows live
-    /// in the Arrow IPC payload and [`write_row_count`] does not count them.
+    /// `expected` is the row count read from the request and `actual` is the
+    /// row count the attribution covers. Bulk-insert header failures are
+    /// reported separately as [`Self::MissingBulkInsertIpcHeader`] or
+    /// [`Self::InvalidBulkInsertIpcHeader`].
     AttributionRowCountMismatch { expected: usize, actual: usize },
+    /// A tracked bulk-insert request has no Arrow IPC body or its Arrow IPC
+    /// header is empty.
+    MissingBulkInsertIpcHeader,
+    /// A tracked bulk-insert request's Arrow IPC header cannot be parsed as a
+    /// RecordBatch, or its row length cannot be converted to `usize`.
+    InvalidBulkInsertIpcHeader,
 }
 
 /// A record cannot transfer its request allocation to a retained-request
 /// handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 pub(crate) enum RetainRequestError {
     /// [`Record::retain_request`] already moved this record's request
     /// allocation, together with its shared guards, to another handle. A
@@ -583,13 +592,10 @@ pub(crate) enum RetainRequestError {
     RequestAlreadyRetained,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "write-queue consumer lands in a later PR")
-)]
 impl Record {
     /// Creates a record before it is admitted. The retry window written here
-    /// is provisional until admission restarts it.
+    /// is provisional until the future admission layer calls
+    /// [`Record::start_admission_window`].
     ///
     /// The record is built only from a request that targets its own region: the
     /// request must be a single-region insert, delete or bulk insert, and the
@@ -605,19 +611,23 @@ impl Record {
     /// [`RecordInitError::RegionMismatch`] when the request does not belong to
     /// the record, [`RecordInitError::AttributionRowCountOverflow`] when a
     /// tracked attribution's row counts do not fit in `usize`,
-    /// [`RecordInitError::AttributionRowCountMismatch`] when a tracked insert
-    /// or delete attribution does not cover the request's rows, and
-    /// [`RecordInitError::DeadlineOverflow`] when `now + retry_budget` is
-    /// not representable. No path creates a record; a rejection drops the
-    /// unused inputs, releasing the request payload before the shared guards
-    /// covering it. Every fallible check runs before the initializer is
-    /// destructured so that this drop order holds on every failure path.
+    /// [`RecordInitError::AttributionRowCountMismatch`] when a tracked
+    /// attribution's row count differs from the request's row count,
+    /// [`RecordInitError::MissingBulkInsertIpcHeader`] when a tracked bulk
+    /// insert has no Arrow IPC body or header, and
+    /// [`RecordInitError::InvalidBulkInsertIpcHeader`] when its header cannot
+    /// be parsed as a RecordBatch or its row length cannot be converted to
+    /// `usize`. For a bulk insert, the request row count is read from the
+    /// Arrow IPC RecordBatch header without decoding the payload; a valid
+    /// zero-row batch matches zero attribution. An untracked attribution
+    /// skips this row-count consistency check and the strict bulk-insert
+    /// header validation; request acceptance remains the existing request
+    /// processing path.
     ///
-    /// A tracked bulk insert is not row-count checked here: its rows live in
-    /// the Arrow IPC payload, which this constructor does not decode. The
-    /// caller must pass an attribution that covers the payload's `num_rows`;
-    /// the capture layer builds both from the same row mask, and a mismatch
-    /// is rejected when the acknowledgement cannot match the payload rows.
+    /// A rejection creates no record and drops the unused inputs, releasing
+    /// the request payload before the shared guards covering it. Every
+    /// fallible check runs before the initializer is destructured so that this
+    /// drop order holds on every failure path.
     pub(crate) fn new(init: RecordInit) -> Result<Self, RecordInitError> {
         // Validate through borrows so a rejection drops the initializer intact.
         // `RecordInit` declares `request` before `charge`, and struct fields
@@ -628,32 +638,27 @@ impl Record {
         if !init.first_round_outcome.is_compatible_with(init.retry_hint) {
             return Err(RecordInitError::InconsistentRetryEvidence);
         }
-        let target = write_request_target(&init.request).map_err(|error| match error {
-            WriteRequestTargetError::UnsupportedBody => RecordInitError::UnsupportedRequest,
-            WriteRequestTargetError::NotSingleRegion => RecordInitError::NotSingleRegionRequest,
-        })?;
-        if target.region_id != init.region_id {
+        let target_region_id = request_region_id(&init.request)?;
+        if target_region_id != init.region_id {
             return Err(RecordInitError::RegionMismatch);
         }
-        // Every tracked row of an insert or delete belongs to the acknowledged
-        // row count, so the attribution must cover exactly the request's rows.
-        // Bulk inserts count rows in their Arrow payload, which
-        // `write_row_count` does not read, and untracked requests have no
-        // owner to acknowledge. A tracked attribution whose own spans overflow
-        // is rejected first: it could not acknowledge any request.
+        // Every tracked row of a supported write request belongs to the
+        // acknowledged row count, so the attribution must cover exactly the
+        // rows the request carries. For bulk inserts the helper reads the
+        // Arrow IPC RecordBatch header length without decoding the payload; a
+        // missing or unparseable header, or a length that cannot be converted
+        // to `usize`, rejects construction instead of being treated as zero
+        // rows. Untracked requests have no owner to acknowledge. A tracked
+        // attribution whose own spans overflow is rejected first: it could not
+        // acknowledge any request.
         if init.attribution.is_tracked() {
             let actual = init
                 .attribution
                 .try_row_count()
                 .map_err(|_| RecordInitError::AttributionRowCountOverflow)?;
-            if matches!(
-                &init.request.body,
-                Some(Body::Inserts(_) | Body::Deletes(_))
-            ) {
-                let expected = write_row_count(&init.request);
-                if actual != expected {
-                    return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
-                }
+            let expected = request_row_count(&init.request)?;
+            if actual != expected {
+                return Err(RecordInitError::AttributionRowCountMismatch { expected, actual });
             }
         }
         let deadline = Instant::now()
@@ -712,9 +717,11 @@ impl Record {
         })
     }
 
-    /// Starts the retry window at admission acceptance, the admission
-    /// linearization point. It does not make the record part of a queue store
-    /// or replay-eligible.
+    /// Starts or restarts the retry window from `now`.
+    ///
+    /// The future admission layer is expected to call this at acceptance, the
+    /// admission linearization point. This method only updates the deadline; it
+    /// does not make the record part of a queue store or replay-eligible.
     ///
     /// This cannot fail: [`Record::new`] already rejected a `retry_budget` that
     /// overflowed at construction, so only the later `now` can make the sum
@@ -727,8 +734,11 @@ impl Record {
         self.deadline = now.checked_add(self.retry_budget).unwrap_or(now);
     }
 
-    /// Returns the absolute retry deadline, derived from the admission instant
-    /// and the retry budget.
+    /// Returns the stored absolute retry deadline.
+    ///
+    /// [`Record::new`] seeds it from construction time and the retry budget;
+    /// [`Record::start_admission_window`] restarts it from the admission
+    /// instant.
     pub(crate) fn retry_deadline(&self) -> Instant {
         self.deadline
     }
@@ -739,7 +749,7 @@ impl Record {
         self.deadline = deadline;
     }
 
-    /// Returns the queue entry id assigned at admission.
+    /// Returns the stored queue entry id, if assigned.
     pub(crate) fn entry_id(&self) -> Option<EntryId> {
         self.entry_id
     }
@@ -757,7 +767,8 @@ impl Record {
         self.region_id
     }
 
-    /// Returns the planning-time identity used to validate same-region replay.
+    /// Returns the planning-time identity retained for future same-region
+    /// replay validation.
     pub(crate) fn plan_meta(&self) -> &PlanMeta {
         &self.plan_meta
     }
@@ -792,7 +803,7 @@ impl Record {
         &self.attribution
     }
 
-    /// Returns the planning decisions replay must not recompute.
+    /// Returns the planning decisions future replay must not recompute.
     pub(crate) fn replay_policy(&self) -> &ReplayPolicy {
         &self.replay_policy
     }
@@ -800,14 +811,27 @@ impl Record {
     /// Transfers the record's request allocation, its shared guards and the
     /// supplied charge into a retained-request handle.
     ///
-    /// The supplied guard is admission's billing of the record's whole
-    /// exclusive estimate plus the flat request-handle allowance; the handle
-    /// keeps it until the last handle drops. The record keeps its copy of the
-    /// estimate for [`Self::take_exclusive_estimate`]; that copy is not a
-    /// guard and releases nothing.
+    /// The handle owns the supplied guard until its last clone drops. Future
+    /// admission is expected to pass a guard billing the record's entire
+    /// exclusive retained-memory estimate, not just the request allocation,
+    /// plus the flat request-handle allowance; this method does not verify the
+    /// guard's amount or that it covers the whole estimate. The record keeps
+    /// its copy of the estimate for [`Self::take_exclusive_estimate`]; that
+    /// copy is not a guard and releases nothing.
+    ///
+    /// Caller obligation: after a successful transfer, the caller must keep at
+    /// least one [`RetainedRequest`] handle alive until this [`Record`] is
+    /// released. When releasing both, the caller must release the record first
+    /// and then the last retained-request handle, so the supplied request
+    /// charge does not stop covering the record's still-live exclusive
+    /// metadata. This lifecycle constraint is a caller obligation; the types
+    /// do not enforce drop order.
     ///
     /// After a successful transfer the record holds no part of the request.
-    /// A record transfers its request at most once. A second call returns
+    /// The shared guards now live only in the returned handle, so future
+    /// integration must keep that handle alive while this record's attribution
+    /// can still reach memory covered by one of those guards. A record
+    /// transfers its request at most once. A second call returns
     /// [`RetainRequestError::RequestAlreadyRetained`] and leaves the record
     /// unchanged; it never builds a handle without the shared guards. The
     /// supplied charge is dropped on failure, releasing its reservation.
@@ -843,24 +867,79 @@ impl Record {
         }
     }
 
-    /// Assigns the queue entry id during admission. The admission layer is its
-    /// only intended caller.
+    /// Stores the queue entry id assigned by the future admission layer.
+    ///
+    /// This type only stores the value; it does not enforce uniqueness or
+    /// admission ordering.
     pub(crate) fn assign_entry_id(&mut self, entry_id: EntryId) {
         self.entry_id = Some(entry_id);
     }
 
-    /// Removes the record's exclusive-charge estimate from the record.
+    /// Removes and returns the record's exclusive-charge estimate.
     ///
-    /// The estimate is a valuation, not a guard: the guard that bills the
-    /// exclusive bytes is the one admission supplies to
-    /// [`Self::retain_request`], and it follows the request ownership.
-    /// Removing the estimate therefore releases no memory and does not change
-    /// that billing. The call may happen at any point; calling it is not what
-    /// settles the record. The returned estimate never carries shared guards:
-    /// [`Record::new`] moved those to the request ownership, and they move
-    /// only with [`Self::retain_request`].
+    /// The returned value is an estimate, not a reservation and not a
+    /// [`ChargeGuard`]. Dropping it releases no memory and changes no billing;
+    /// the guard that actually reserves the exclusive bytes is the one supplied
+    /// to [`Self::retain_request`] (expected from the future admission layer),
+    /// and it follows the request ownership. Calling this method releases no
+    /// retained bytes and does not change that billing; it may happen at any
+    /// point and is not what settles the record. The returned estimate never
+    /// carries shared guards: [`Record::new`] moved those to the request
+    /// ownership, and they move only with [`Self::retain_request`].
     pub(crate) fn take_exclusive_estimate(&mut self) -> Option<RecordCharge> {
         self.charge.take()
+    }
+}
+
+/// Extracts the region targeted by a supported single-region write request.
+fn request_region_id(request: &RegionRequest) -> Result<RegionId, RecordInitError> {
+    let region_id = match &request.body {
+        Some(Body::Inserts(inserts)) => match inserts.requests.as_slice() {
+            [request] => request.region_id,
+            _ => return Err(RecordInitError::NotSingleRegionRequest),
+        },
+        Some(Body::Deletes(deletes)) => match deletes.requests.as_slice() {
+            [request] => request.region_id,
+            _ => return Err(RecordInitError::NotSingleRegionRequest),
+        },
+        Some(Body::BulkInsert(bulk)) => bulk.region_id,
+        _ => return Err(RecordInitError::UnsupportedRequest),
+    };
+    Ok(RegionId::from_u64(region_id))
+}
+
+/// Counts the rows carried by a validated insert, delete or bulk-insert
+/// request, rejecting missing or invalid Arrow IPC headers instead of treating
+/// them as zero rows.
+fn request_row_count(request: &RegionRequest) -> Result<usize, RecordInitError> {
+    match &request.body {
+        Some(Body::Inserts(inserts)) => Ok(inserts
+            .requests
+            .iter()
+            .filter_map(|request| request.rows.as_ref())
+            .map(|rows| rows.rows.len())
+            .sum()),
+        Some(Body::Deletes(deletes)) => Ok(deletes
+            .requests
+            .iter()
+            .filter_map(|request| request.rows.as_ref())
+            .map(|rows| rows.rows.len())
+            .sum()),
+        Some(Body::BulkInsert(bulk)) => {
+            let Some(bulk_insert_request::Body::ArrowIpc(data)) = &bulk.body else {
+                return Err(RecordInitError::MissingBulkInsertIpcHeader);
+            };
+            if data.data_header.is_empty() {
+                return Err(RecordInitError::MissingBulkInsertIpcHeader);
+            }
+            let message = ipc::root_as_message(&data.data_header)
+                .map_err(|_| RecordInitError::InvalidBulkInsertIpcHeader)?;
+            let batch = message
+                .header_as_record_batch()
+                .ok_or(RecordInitError::InvalidBulkInsertIpcHeader)?;
+            usize::try_from(batch.length()).map_err(|_| RecordInitError::InvalidBulkInsertIpcHeader)
+        }
+        _ => Err(RecordInitError::UnsupportedRequest),
     }
 }
 
@@ -879,9 +958,15 @@ pub(crate) mod tests {
         Row as ApiRow, Rows as ApiRows, Value as ApiValue,
     };
     use bytes::Bytes;
+    use common_grpc::flight::{FlightEncoder, record_batch_to_ipc};
 
     use super::*;
     use crate::write_queue::ledger::MemoryBudget;
+    use crate::write_request::test_support::negative_record_batch_ipc_header;
+    use datatypes::arrow::array::Int32Array;
+    use datatypes::arrow::datatypes::{DataType, Field, Schema};
+    use datatypes::arrow::ipc;
+    use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{COMMENT_KEY, ColumnDefaultConstraint, Metadata};
     use datatypes::value::Value;
@@ -919,6 +1004,21 @@ pub(crate) mod tests {
         }
     }
 
+    fn delete_request(region_ids: &[RegionId]) -> RegionRequest {
+        RegionRequest {
+            header: None,
+            body: Some(Body::Deletes(DeleteRequests {
+                requests: region_ids
+                    .iter()
+                    .map(|region_id| DeleteRequest {
+                        region_id: region_id.as_u64(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })),
+        }
+    }
+
     /// Builds a bulk-insert request whose Arrow IPC payload is a clone of
     /// `payload`.
     ///
@@ -942,6 +1042,72 @@ pub(crate) mod tests {
                 })),
             })),
         }
+    }
+
+    /// Builds a bulk-insert request carrying a real Arrow IPC RecordBatch with
+    /// `rows` rows.
+    fn bulk_insert_request_with_ipc(region_id: RegionId, rows: usize) -> RegionRequest {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![0; rows]))],
+        )
+        .unwrap();
+        let (schema, data_header, payload) = record_batch_to_ipc(batch).unwrap();
+        RegionRequest {
+            header: None,
+            body: Some(Body::BulkInsert(BulkInsertRequest {
+                region_id: region_id.as_u64(),
+                partition_expr_version: Some(PartitionExprVersion {
+                    value: TEST_PARTITION_EXPR_VERSION,
+                }),
+                aligned_schema_version: None,
+                skip_wal: false,
+                body: Some(bulk_insert_request::Body::ArrowIpc(ArrowIpc {
+                    schema,
+                    data_header,
+                    payload,
+                })),
+            })),
+        }
+    }
+
+    /// Replaces the Arrow IPC header of a bulk-insert request built by
+    /// [`bulk_insert_request_with_ipc`].
+    fn bulk_insert_request_with_header(region_id: RegionId, header: Bytes) -> RegionRequest {
+        let mut request = bulk_insert_request_with_ipc(region_id, 3);
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            panic!("fixture built a bulk insert request");
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &mut bulk.body else {
+            panic!("fixture built an arrow ipc body");
+        };
+        ipc.data_header = header;
+        request
+    }
+
+    /// Builds a bulk-insert request with no Arrow IPC body.
+    fn bulk_insert_request_without_ipc_body(region_id: RegionId) -> RegionRequest {
+        let mut request = bulk_insert_request_with_ipc(region_id, 3);
+        let Some(Body::BulkInsert(bulk)) = &mut request.body else {
+            panic!("fixture built a bulk insert request");
+        };
+        bulk.body = None;
+        request
+    }
+
+    /// Builds a bulk-insert request whose header is a valid Arrow IPC message
+    /// that is not a RecordBatch.
+    fn bulk_insert_request_with_non_record_batch_header(region_id: RegionId) -> RegionRequest {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let mut encoder = FlightEncoder::default();
+        let header = encoder.encode_schema(&schema).data_header;
+        assert!(
+            ipc::root_as_message(&header)
+                .unwrap()
+                .header_as_record_batch()
+                .is_none()
+        );
+        bulk_insert_request_with_header(region_id, header)
     }
 
     /// Returns the shared payload allocation a [`bulk_insert_request`] built.
@@ -1312,38 +1478,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_record_new_rejects_multi_region_request() {
+    fn test_record_new_rejects_non_single_region_request() {
         let regions = [
             RegionId::new(TEST_TABLE_ID, 1),
             RegionId::new(TEST_TABLE_ID, 2),
         ];
-        let init = record_init_for(
+        for request in [
+            insert_request(&[]),
+            delete_request(&[]),
             insert_request(&regions),
-            RecordCharge::Unmeasurable,
-            Duration::from_secs(60),
-        );
-
-        assert_eq!(
-            Record::new(init).unwrap_err(),
-            RecordInitError::NotSingleRegionRequest
-        );
+            delete_request(&regions),
+            insert_request(&[regions[0], regions[0]]),
+            delete_request(&[regions[0], regions[0]]),
+        ] {
+            let init =
+                record_init_for(request, RecordCharge::Unmeasurable, Duration::from_secs(60));
+            assert_eq!(
+                Record::new(init).unwrap_err(),
+                RecordInitError::NotSingleRegionRequest
+            );
+        }
     }
 
     #[test]
     fn test_record_new_rejects_unsupported_request() {
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
-        let request = RegionRequest {
-            header: None,
-            body: Some(Body::Flush(FlushRequest {
-                region_id: region_id.as_u64(),
-            })),
-        };
-        let init = record_init_for(request, RecordCharge::Unmeasurable, Duration::from_secs(60));
+        for request in [
+            RegionRequest {
+                header: None,
+                body: Some(Body::Flush(FlushRequest {
+                    region_id: region_id.as_u64(),
+                })),
+            },
+            RegionRequest {
+                header: None,
+                body: None,
+            },
+        ] {
+            let init =
+                record_init_for(request, RecordCharge::Unmeasurable, Duration::from_secs(60));
+            assert_eq!(
+                Record::new(init).unwrap_err(),
+                RecordInitError::UnsupportedRequest
+            );
+        }
+    }
 
-        assert_eq!(
-            Record::new(init).unwrap_err(),
-            RecordInitError::UnsupportedRequest
-        );
+    #[test]
+    fn test_record_new_rejects_request_targeting_another_region() {
+        let target = RegionId::new(TEST_TABLE_ID, 2);
+        for request in [
+            insert_request(&[target]),
+            delete_request(&[target]),
+            bulk_insert_request(target, &Bytes::new()),
+        ] {
+            let init =
+                record_init_for(request, RecordCharge::Unmeasurable, Duration::from_secs(60));
+            assert_eq!(
+                Record::new(init).unwrap_err(),
+                RecordInitError::RegionMismatch
+            );
+        }
     }
 
     #[test]
@@ -1466,6 +1661,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_record_new_accepts_untracked_bulk_insert_without_strict_row_count_validation() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        for request in [
+            bulk_insert_request_with_ipc(region_id, 3),
+            bulk_insert_request_with_header(region_id, Bytes::new()),
+            bulk_insert_request_without_ipc_body(region_id),
+            bulk_insert_request_with_header(region_id, Bytes::from_static(b"invalid")),
+            bulk_insert_request_with_non_record_batch_header(region_id),
+            bulk_insert_request_with_header(region_id, negative_record_batch_ipc_header().into()),
+        ] {
+            let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+            init.request = request;
+            init.attribution = WriteAttribution::default();
+
+            let record = Record::new(init).unwrap();
+
+            assert!(!record.attribution().is_tracked());
+            assert_eq!(record.attribution().row_count(), 0);
+        }
+    }
+
+    #[test]
     fn test_record_new_accepts_untracked_spans_without_owner() {
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
         let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
@@ -1499,19 +1716,140 @@ pub(crate) mod tests {
 
     #[test]
     fn test_record_new_accepts_tracked_bulk_insert() {
-        // Bulk insert rows live in the Arrow IPC payload, so a tracked bulk
-        // attribution counts payload rows while `write_row_count` returns zero.
-        // Applying the insert row-count rule would mis-reject it.
+        // A tracked bulk insert compares the Arrow IPC RecordBatch header's
+        // row count, read by `request_row_count`, with the attribution row
+        // count.
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
-        let payload = Bytes::from_static(b"payload");
         let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
-        init.request = bulk_insert_request(region_id, &payload);
-        init.attribution = tracked_attribution(5);
+        init.request = bulk_insert_request_with_ipc(region_id, 3);
+        init.attribution = tracked_attribution(3);
 
         let record = Record::new(init).unwrap();
 
         assert!(record.attribution().is_tracked());
-        assert_eq!(record.attribution().row_count(), 5);
+        assert_eq!(record.attribution().row_count(), 3);
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_bulk_insert_with_fewer_attribution_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = bulk_insert_request_with_ipc(region_id, 3);
+        init.attribution = tracked_attribution(2);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_bulk_insert_with_more_attribution_rows() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = bulk_insert_request_with_ipc(region_id, 3);
+        init.attribution = tracked_attribution(4);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 3,
+                actual: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_new_accepts_zero_row_arrow_ipc_bulk_insert() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let request = bulk_insert_request_with_ipc(region_id, 0);
+        assert_eq!(request_row_count(&request), Ok(0));
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = request;
+        init.attribution = tracked_attribution(0);
+
+        let record = Record::new(init).unwrap();
+
+        assert!(record.attribution().is_tracked());
+        assert_eq!(record.attribution().row_count(), 0);
+    }
+
+    #[test]
+    fn test_record_new_rejects_zero_row_arrow_ipc_bulk_insert_with_nonzero_attribution() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let request = bulk_insert_request_with_ipc(region_id, 0);
+        assert_eq!(request_row_count(&request), Ok(0));
+        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        init.request = request;
+        init.attribution = tracked_attribution(2);
+
+        assert_eq!(
+            Record::new(init).unwrap_err(),
+            RecordInitError::AttributionRowCountMismatch {
+                expected: 0,
+                actual: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_bulk_insert_with_missing_ipc_header() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        for request in [
+            bulk_insert_request_with_header(region_id, Bytes::new()),
+            bulk_insert_request_without_ipc_body(region_id),
+        ] {
+            for attribution_rows in [0, 2] {
+                let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+                init.request = request.clone();
+                init.attribution = tracked_attribution(attribution_rows);
+
+                assert_eq!(
+                    Record::new(init).unwrap_err(),
+                    RecordInitError::MissingBulkInsertIpcHeader
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_bulk_insert_with_negative_record_batch_length() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        let request =
+            bulk_insert_request_with_header(region_id, negative_record_batch_ipc_header().into());
+        for attribution_rows in [0, 2] {
+            let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+            init.request = request.clone();
+            init.attribution = tracked_attribution(attribution_rows);
+
+            assert_eq!(
+                Record::new(init).unwrap_err(),
+                RecordInitError::InvalidBulkInsertIpcHeader
+            );
+        }
+    }
+
+    #[test]
+    fn test_record_new_rejects_tracked_bulk_insert_with_invalid_ipc_header() {
+        let region_id = RegionId::new(TEST_TABLE_ID, 1);
+        for request in [
+            bulk_insert_request_with_header(region_id, Bytes::from_static(b"invalid")),
+            bulk_insert_request_with_non_record_batch_header(region_id),
+        ] {
+            for attribution_rows in [0, 2] {
+                let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+                init.request = request.clone();
+                init.attribution = tracked_attribution(attribution_rows);
+
+                assert_eq!(
+                    Record::new(init).unwrap_err(),
+                    RecordInitError::InvalidBulkInsertIpcHeader
+                );
+            }
+        }
     }
 
     #[test]
@@ -1538,13 +1876,12 @@ pub(crate) mod tests {
 
     #[test]
     fn test_record_new_rejects_overflowing_tracked_bulk_attribution() {
-        // Bulk inserts skip the row-count comparison, but their attribution is
-        // acknowledged the same way, so an overflowing span vector is still
-        // unusable.
+        // A bulk attribution is acknowledged the same way as an insert or
+        // delete attribution, and its overflow check runs before reading the
+        // request's row count, so an overflowing span vector is unusable.
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
-        let payload = Bytes::from_static(b"payload");
         let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
-        init.request = bulk_insert_request(region_id, &payload);
+        init.request = bulk_insert_request_with_ipc(region_id, 3);
         let mut attribution = tracked_attribution(usize::MAX);
         attribution.extend(tracked_attribution(1));
         init.attribution = attribution;
@@ -1858,6 +2195,7 @@ pub(crate) mod tests {
         );
         let request_charge = ledger.reserve(10 + TEST_REQUEST_ALLOWANCE).unwrap();
         let retained = record.retain_request(request_charge).unwrap();
+        assert_eq!(ledger.retained_bytes(), 50 + 10 + TEST_REQUEST_ALLOWANCE);
         drop(record);
         assert_eq!(ledger.retained_bytes(), 50 + 10 + TEST_REQUEST_ALLOWANCE);
         assert!(!dropped.load(Ordering::SeqCst));
@@ -1901,10 +2239,73 @@ pub(crate) mod tests {
         let retained = record.retain_request(request_charge).unwrap();
         assert!(record.shared_charges().is_empty());
         assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(ledger.retained_bytes(), 50 + 10 + TEST_REQUEST_ALLOWANCE);
 
         drop(record);
         assert_eq!(ledger.retained_bytes(), 50 + 10 + TEST_REQUEST_ALLOWANCE);
         drop(retained);
+        assert_eq!(ledger.retained_bytes(), 50);
+        drop(shared);
+        assert_eq!(ledger.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn test_take_unmeasurable_exclusive_estimate() {
+        let ledger = MemoryBudget::new(u64::MAX, 10);
+        let shared = Arc::new(ledger.reserve(50).unwrap());
+        let mut record = record_with_charge(RecordCharge::Unmeasurable);
+        // `RecordCharge::Unmeasurable` carries no shared guards through
+        // `RecordInit`; attach one directly to the request ownership unit so
+        // this test also verifies that taking the estimate leaves that unit
+        // and its shared-guard lifecycle untouched.
+        record
+            .request
+            .as_mut()
+            .expect("record owns its request")
+            .shared = shared_guard_vec(&shared);
+        let request_weak = Arc::downgrade(
+            &record
+                .request
+                .as_ref()
+                .expect("record owns its request")
+                .request,
+        );
+        assert_eq!(record.exclusive_bytes(), None);
+        assert_eq!(record.shared_charges().len(), 1);
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(ledger.retained_bytes(), 50);
+
+        let estimate = record
+            .take_exclusive_estimate()
+            .expect("record holds an unmeasurable estimate");
+        assert!(matches!(estimate, RecordCharge::Unmeasurable));
+        assert!(record.take_exclusive_estimate().is_none());
+
+        // Taking the estimate leaves the request, its shared guard and the
+        // ledger unchanged; dropping the returned estimate releases nothing.
+        assert_eq!(request_weak.strong_count(), 1);
+        assert!(request_weak.upgrade().is_some());
+        assert_eq!(record.shared_charges().len(), 1);
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(ledger.retained_bytes(), 50);
+        assert_eq!(record.exclusive_bytes(), None);
+
+        drop(estimate);
+        assert_eq!(request_weak.strong_count(), 1);
+        assert_eq!(Arc::strong_count(&shared), 2);
+        assert_eq!(ledger.retained_bytes(), 50);
+
+        // The request ownership unit, including its shared guard, can still be
+        // transferred and drops in the normal order.
+        let retained = record.retain_request(ledger.reserve(1).unwrap()).unwrap();
+        assert!(record.shared_charges().is_empty());
+        assert_eq!(ledger.retained_bytes(), 51);
+        drop(record);
+        assert_eq!(ledger.retained_bytes(), 51);
+        assert_eq!(request_weak.strong_count(), 1);
+        drop(retained);
+        assert_eq!(request_weak.strong_count(), 0);
+        assert_eq!(Arc::strong_count(&shared), 1);
         assert_eq!(ledger.retained_bytes(), 50);
         drop(shared);
         assert_eq!(ledger.retained_bytes(), 0);

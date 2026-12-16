@@ -24,8 +24,8 @@
 //!   planning metadata replay needs.
 //!
 //! The dependency direction is one-way: `record` depends on `ledger` and on
-//! the shared `write_request` helpers that describe a prepared request (its
-//! single region, row count and row attribution). `write_queue` does not
+//! the shared `write_request` row attribution, while record-specific request
+//! and Arrow IPC header validation stays in `record`. `write_queue` does not
 //! depend on `write_dispatcher`; request facts shared by the queue and the
 //! dispatcher live in `write_request`. The completion and admission layers,
 //! added by a later change, will depend on `record` and `settlement`. The
