@@ -39,12 +39,23 @@ pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Re
     match compression {
         Compression::None => Ok(bytes.to_vec()),
         Compression::Zstd => {
+            // Each column is an independent frame, including its decoded size.
+            // Reuse the default compressor only for the many small payloads.
+            std::thread_local! {
+                static ENCODER: std::cell::Cell<Option<zstd::bulk::Compressor<'static>>> =
+                    const { std::cell::Cell::new(None) };
+            }
             let encode = || -> std::io::Result<Vec<u8>> {
-                let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
-                encoder.include_checksum(false)?;
-                encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
-                std::io::copy(&mut &bytes[..], &mut encoder)?;
-                encoder.finish()
+                if level != 1 || bytes.len() > 256 * 1024 {
+                    return zstd::bulk::compress(bytes, level);
+                }
+                let mut encoder = match ENCODER.take() {
+                    Some(encoder) => encoder,
+                    None => zstd::bulk::Compressor::new(level)?,
+                };
+                let frame = encoder.compress(bytes)?;
+                ENCODER.set(Some(encoder));
+                Ok(frame)
             };
             encode().map_err(|e| invalid(format!("series compression: {e}")))
         }
