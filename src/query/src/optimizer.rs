@@ -23,6 +23,7 @@ pub mod global_limit;
 pub mod global_topk;
 pub(crate) mod infer_aggregate_input_bounds;
 pub(crate) mod insert_assignment;
+pub(crate) mod json_group_physical;
 pub(crate) mod json_schema_concretize;
 pub(crate) mod json_type_concretize;
 pub(crate) mod merge_scan_projection;

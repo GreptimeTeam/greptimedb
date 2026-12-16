@@ -28,7 +28,8 @@ use parquet::arrow::parquet_to_arrow_schema;
 use parquet::basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type};
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{
-    KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+    KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader,
+    RowGroupMetaData,
 };
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
@@ -103,6 +104,11 @@ impl<'a> MetadataLoader<'a> {
         let path = self.file_path;
         let file_size = self.get_file_size().await?;
         let reader = ParquetMetaDataReader::new()
+            // The compact cache reserializes this footer. Parquet can write full encoding stats,
+            // but not the lossy encoding mask used by its default reader.
+            .with_metadata_options(Some(
+                ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false),
+            ))
             .with_prefetch_hint(Some(DEFAULT_PREFETCH_SIZE as usize))
             // Mito uses offset indexes to translate row selections into byte ranges. It does not
             // consume Parquet column indexes, so decoding them only bloats the metadata cache.
@@ -326,6 +332,7 @@ impl MetadataFetch for ObjectStoreFetch<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::sync::Arc;
 
     use datatypes::arrow::array::{
@@ -336,7 +343,7 @@ mod tests {
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::file::metadata::{KeyValue, ParquetMetaData};
+    use parquet::file::metadata::{KeyValue, ParquetMetaData, ParquetMetaDataWriter};
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     use super::*;
@@ -435,6 +442,34 @@ mod tests {
 
         assert!(metadata.column_index().is_none());
         assert!(metadata.offset_index().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_encoding_stats_survive_footer_round_trip() -> StdResult<(), Box<dyn Error>> {
+        let bytes = Bytes::from(build_test_parquet_bytes(
+            false,
+            &[],
+            &[4, 4],
+            EnabledStatistics::Page,
+        ));
+        let original = ParquetMetaDataReader::new().parse_and_finish(&bytes)?;
+        let size = bytes.len() as u64;
+        let store = ObjectStore::new(Memory::default())?;
+        store.write("test.parquet", bytes).await?;
+        let loaded = MetadataLoader::new(store, "test.parquet", size)
+            .load(&mut MetadataCacheMetrics::default())
+            .await?;
+        let mut encoded = Vec::new();
+        ParquetMetaDataWriter::new(&mut encoded, &loaded).finish()?;
+        let decoded = ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(encoded))?;
+
+        assert_eq!(original.num_row_groups(), decoded.num_row_groups());
+        for (before, after) in original.row_groups().iter().zip(decoded.row_groups()) {
+            let mask = before.column(0).page_encoding_stats_mask();
+            assert!(mask.is_some());
+            assert_eq!(mask, after.column(0).page_encoding_stats_mask());
+        }
+        Ok(())
     }
 
     #[test]

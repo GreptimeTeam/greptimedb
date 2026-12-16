@@ -46,7 +46,7 @@ use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
 use datatypes::json::JsonSettings;
 use datatypes::json::value::JsonValue;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::ColumnSchema;
+use datatypes::schema::{ColumnSchema, STRING_DICTIONARY_TYPE};
 use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
 use datatypes::vectors::json::array::JsonArray;
 use futures::TryStreamExt;
@@ -79,6 +79,76 @@ use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_series_index_request, reopen_region,
     sparse_metric_create_request,
 };
+
+#[tokio::test]
+async fn test_dictionary_output_for_plain_field() -> Result<(), Box<dyn std::error::Error>> {
+    let create = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::string_datatype())
+        .insert_option("append_mode", "true")
+        .insert_option("sst_format", "flat")
+        .build();
+    let schema = test_util::rows_schema(&create);
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 0);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await?;
+    let rows = (0..256)
+        .map(|i| {
+            row(vec![
+                ValueData::StringValue("tag".into()),
+                ValueData::StringValue("value".into()),
+                ValueData::TimestampMillisecondValue(i),
+            ])
+        })
+        .collect();
+    test_util::put_rows(&engine, region_id, Rows { schema, rows }).await;
+
+    let scanner = engine
+        .handle_query(region_id, ScanRequest::default())
+        .await?;
+    let id = scanner
+        .metadata()
+        .column_by_name("field_0")
+        .ok_or("missing field_0")?
+        .column_id;
+    assert!(
+        scanner
+            .with_output_field_type(id, &STRING_DICTIONARY_TYPE)
+            .is_none()
+    );
+    test_util::flush_region(&engine, region_id, None).await;
+
+    let scanner = engine
+        .handle_query(region_id, ScanRequest::default())
+        .await?;
+    assert!(
+        scanner
+            .with_output_field_type(id, &DataType::Int64)
+            .is_none()
+    );
+    let scanner = scanner
+        .with_output_field_type(id, &STRING_DICTIONARY_TYPE)
+        .ok_or("expected dictionary scanner")?;
+    let stream = scanner.scan_partition(&Default::default(), &ExecutionPlanMetricsSet::new(), 0)?;
+    let batches: Vec<_> = stream.try_collect().await?;
+    let mut count = 0;
+    for batch in batches {
+        let array = batch.column_by_name("field_0").ok_or("missing field_0")?;
+        assert_eq!(array.data_type(), &*STRING_DICTIONARY_TYPE);
+        let decoded = datatypes::arrow::compute::cast(array, &DataType::Utf8)?;
+        assert!(
+            decoded
+                .as_string::<i32>()
+                .iter()
+                .all(|v| v == Some("value"))
+        );
+        count += array.len();
+    }
+    assert_eq!(count, 256);
+    Ok(())
+}
 
 #[tokio::test]
 async fn test_sparse_upsert_after_adding_nullable_tag() -> WhateverResult<()> {
