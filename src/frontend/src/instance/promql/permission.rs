@@ -18,17 +18,31 @@ use auth::{
 };
 use common_error::ext::ErrorExt;
 use servers::error::{self as server_error, AuthSnafu};
-use servers::prometheus_handler::{MetadataSelector, PrometheusHandler};
+use servers::prom_store::is_database_selection_label;
+use servers::prometheus_handler::{MetadataPurpose, MetadataSelector, PrometheusHandler};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
 use crate::instance::Instance;
+
+fn is_unqualified_database_enumeration(
+    purpose: &MetadataPurpose,
+    selector: &MetadataSelector,
+) -> bool {
+    matches!(purpose, MetadataPurpose::LabelValues(label_name) if is_database_selection_label(label_name))
+        && selector.exact_metric.is_none()
+        && !selector
+            .matchers
+            .iter()
+            .any(|matcher| is_database_selection_label(&matcher.name))
+}
 
 /// Authorizes metadata selectors before any catalog lookup and drops selectors
 /// whose effective schema is unreadable. Explicit exact targets on an unreadable
 /// schema fail with a permission error.
 pub(super) async fn check_metadata_permissions(
     instance: &Instance,
+    purpose: &MetadataPurpose,
     selectors: Vec<MetadataSelector>,
     ctx: &QueryContextRef,
 ) -> server_error::Result<Vec<MetadataSelector>> {
@@ -36,6 +50,9 @@ pub(super) async fn check_metadata_permissions(
 
     let mut schemas = Vec::new();
     for selector in &selectors {
+        if is_unqualified_database_enumeration(purpose, selector) {
+            continue;
+        }
         if !schemas.contains(&selector.schema) {
             schemas.push(selector.schema.clone());
         }
@@ -44,7 +61,9 @@ pub(super) async fn check_metadata_permissions(
 
     let mut retained = Vec::with_capacity(selectors.len());
     for selector in selectors {
-        if readable.contains(&selector.schema) {
+        if is_unqualified_database_enumeration(purpose, &selector)
+            || readable.contains(&selector.schema)
+        {
             retained.push(selector);
         } else if selector.exact_metric.is_some() {
             return auth::error::PermissionDeniedSnafu.fail().context(AuthSnafu);
