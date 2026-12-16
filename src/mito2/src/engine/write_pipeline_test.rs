@@ -886,7 +886,7 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     assert_eq!(1, held.await.unwrap().unwrap());
     assert_eq!(1, next.await.unwrap().unwrap());
 
-    // The next check reloads the region, which is a follower now, so it waits for the append.
+    // The next check runs once the region is fenced and reloads it, so it waits for the append.
     time_provider.set_elapsed(0);
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);

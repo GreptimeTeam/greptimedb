@@ -1430,8 +1430,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         while self.running.load(Ordering::Relaxed) {
             // The rows of an applied write moved from in flight to the memtables, so its regions
-            // may no longer need to stall. If the engine's write buffer stalls now, the flush it
-            // needs retries them once it finishes.
+            // may no longer need to stall. If the engine's write buffer stalls now, the stalled
+            // writes stay queued for a later retry.
             while self.inflight_writes.take_retry_stalled() {
                 self.maybe_flush_worker();
                 if !self.write_buffer_manager.should_stall() {
