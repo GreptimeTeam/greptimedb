@@ -38,7 +38,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 pub struct GcRegionsHandler;
 pub struct PackedGcRegionsHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for GcRegionsHandler {
     type Instruction = GcRegions;
 
@@ -150,7 +149,6 @@ impl InstructionHandler for GcRegionsHandler {
     }
 }
 
-#[async_trait::async_trait]
 impl InstructionHandler for PackedGcRegionsHandler {
     type Instruction = PackedGcRegions;
 
