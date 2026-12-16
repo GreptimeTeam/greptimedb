@@ -35,18 +35,21 @@ use futures::TryStreamExt;
 use object_store::ObjectStore;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
+use store_api::region_request::PathType;
 use store_api::storage::FileId;
 
 use super::codec::{self, Compression};
 use super::metadata::{self, PayloadReference, Trailer};
 use super::writer::ColumnarWriterOutput;
 use super::{Catalog, ColumnarSeriesFormat};
+use crate::access_layer::AccessLayer;
 use crate::series_index::format::SeriesReadRequest;
 use crate::series_index::format::{FormatReader, FormatWriter};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta};
-use crate::test_util::new_noop_file_purger;
+use crate::sst::narthex;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
+use crate::test_util::{TestEnv, new_noop_file_purger};
 
 #[test]
 fn varint_boundaries_and_truncated_values() {
@@ -2295,22 +2298,23 @@ async fn put_part(store: &ObjectStore, handle: &FileHandle, region_dir: &str, by
     store.write(&path, bytes).await.unwrap();
 }
 
-#[tokio::test]
-async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
-    use crate::access_layer::AccessLayer;
-    use crate::sst::narthex::write_series;
-    use common_time::timestamp::TimeUnit;
-    use store_api::region_request::PathType;
-
-    let env = crate::test_util::TestEnv::new().await;
-    let store = store();
-    let layer = AccessLayer::new(
+fn series_layer(env: &TestEnv, store: ObjectStore) -> AccessLayer {
+    AccessLayer::new(
         "test/",
         PathType::Data,
-        store.clone(),
+        store,
         env.get_puffin_manager(),
         env.get_intermediate_manager(),
-    );
+    )
+}
+
+#[tokio::test]
+async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
+    use common_time::timestamp::TimeUnit;
+
+    let env = TestEnv::new().await;
+    let store = store();
+    let layer = series_layer(&env, store.clone());
     let meta = metadata();
     let dir = layer.build_region_dir(meta.region_id);
     let ms = Timestamp::new_millisecond;
@@ -2352,7 +2356,7 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
     .await;
     let bytes = store.read(&part_path(&v2, 0)).await.unwrap().to_vec();
     put_part(&store, &v2, &dir, bytes).await;
-    let merged = write_series(&layer, None, meta.clone(), &[v1, v2])
+    let merged = narthex::write_series(&layer, None, meta.clone(), &[v1, v2])
         .await
         .unwrap();
     let reader = super::reader::ColumnarReader::open(
@@ -2385,6 +2389,159 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
         tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
+}
+
+type SeriesRow = (Vec<u8>, u64, Timestamp, Timestamp);
+
+/// Only the inputs use `format`; the production merge chooses its own block boundaries.
+async fn merged_rows(
+    meta: &RegionMetadataRef,
+    format: &ColumnarSeriesFormat,
+    sources: impl IntoIterator<Item = (RegionMetadataRef, Vec<SeriesRow>)>,
+) -> crate::error::Result<Vec<SeriesRow>> {
+    let env = TestEnv::new().await;
+    let store = store();
+    let layer = series_layer(&env, store.clone());
+    let dir = layer.build_region_dir(meta.region_id);
+    let mut inputs = Vec::new();
+    for (schema, rows) in sources {
+        let mut file = entry();
+        file.time_range = (
+            rows.iter().map(|row| row.2).min().unwrap(),
+            rows.iter().map(|row| row.3).max().unwrap(),
+        );
+        let mut writer = format
+            .narthex_writer(schema, store.clone(), file.file_id, &dir)
+            .unwrap();
+        for (key, count, min, max) in rows {
+            writer.append_key(&key, count, min, max).await.unwrap();
+        }
+        inputs.push(handle_of(file, writer).await);
+    }
+    let merged = narthex::write_series(&layer, None, meta.clone(), &inputs).await?;
+    let range = merged.time_range;
+    let handle = FileHandle::new(merged, new_noop_file_purger());
+    let reader = super::reader::ColumnarReader::open(store, handle, &dir).await?;
+    reader
+        .read_full_keys(range)
+        .map_ok(|(key, count, min, max)| (key.bytes().to_vec(), count, min, max))
+        .try_collect()
+        .await
+}
+
+#[tokio::test]
+async fn series_merge_combines_only_exact_keys_across_parts() {
+    let mut old = metadata();
+    Arc::make_mut(&mut old).primary_key.swap(2, 3);
+    let meta = evolved(&[("tag_2", 4, true)]);
+    let key = |tags: &[&str]| new_sparse_primary_key(tags, &meta, 1, 7);
+    let minute = |m: i64| Timestamp::new_millisecond(m * 60_000);
+    // Each pair is a separate part of the same TSID run. In the second left part,
+    // tag_0 code 1 means "a"; in the first right part it means "" and "a" is code 2.
+    let format = ColumnarSeriesFormat {
+        block_rows: 2,
+        part_bytes: 1,
+        ..Default::default()
+    };
+    let left = vec![
+        (key(&[]), 1, minute(0), minute(0)),
+        (key(&[""]), 2, minute(1), minute(2)),
+        (key(&["a", "z"]), 3, minute(2), minute(4)),
+        (key(&["b", "x"]), 4, minute(-3), minute(-2)),
+    ];
+    let right = vec![
+        (key(&["", "z"]), 5, minute(3), minute(3)),
+        (key(&["a", "z"]), 6, minute(-1), minute(1)),
+        (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
+        (key(&["b", "x"]), 8, minute(1), minute(2)),
+    ];
+    let inputs = [(old, left), (meta.clone(), right)];
+    assert_eq!(
+        merged_rows(&meta, &format, inputs).await.unwrap(),
+        [
+            (key(&[]), 1, minute(0), minute(0)),
+            (key(&[""]), 2, minute(1), minute(2)),
+            (key(&["", "z"]), 5, minute(3), minute(3)),
+            (key(&["a", "z"]), 9, minute(-1), minute(4)),
+            (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
+            (key(&["b", "x"]), 12, minute(-3), minute(2)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn series_merge_checks_exact_order_across_blocks() {
+    use mito_codec::row_converter::SparsePrimaryKeyCodec;
+
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    // The writer orders raw bytes. Reversing the column IDs lets us produce two
+    // blocks in coarse order whose reconstructed exact keys are equal or descending.
+    let mut reversed = Vec::new();
+    SparsePrimaryKeyCodec::schemaless()
+        .encode_raw(
+            1,
+            7,
+            [(1, b"y".as_slice()), (0, b"x".as_slice())],
+            &mut reversed,
+        )
+        .unwrap();
+    let time = Timestamp::new_millisecond(0);
+    let key = |tag| new_sparse_primary_key(&[tag, "y"], &meta, 1, 7);
+    let source = |tag| {
+        [(
+            meta.clone(),
+            vec![(key(tag), 1, time, time), (reversed.clone(), 2, time, time)],
+        )]
+    };
+    assert_eq!(
+        merged_rows(&meta, &format, source("x")).await.unwrap(),
+        [(key("x"), 3, time, time)]
+    );
+    let error = merged_rows(&meta, &format, source("z")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("not sorted by primary key"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn series_merge_remaps_repeated_tags_across_output_blocks() {
+    let meta = metadata();
+    let format = ColumnarSeriesFormat::default();
+    let end = format.block_rows as u64 + 6;
+    // Both input dictionaries span the output boundary. At TSID 8192 the output
+    // dictionary starts with c, a, b instead of a, b, c.
+    let row = |tsid: u64| {
+        let tag = ["a", "b", "c"][(tsid % 3) as usize];
+        let key = new_sparse_primary_key(&[tag], &meta, 1, tsid);
+        let time = Timestamp::new_millisecond((tsid % 2) as i64 * 60_000);
+        (key, tsid + 1, time, time)
+    };
+    let inputs = [0, 1].map(|start| {
+        let rows = (start..end).step_by(2).map(row).collect();
+        (meta.clone(), rows)
+    });
+    let rows = merged_rows(&meta, &format, inputs).await.unwrap();
+    assert_eq!(rows.len(), end as usize);
+    for (tsid, actual) in rows.into_iter().enumerate() {
+        assert_eq!(actual, row(tsid as u64), "TSID {tsid}");
+    }
+}
+
+#[tokio::test]
+async fn series_merge_rejects_duplicate_key_count_overflow() {
+    let meta = metadata();
+    let key = new_sparse_primary_key(&["a"], &meta, 1, 7);
+    let time = Timestamp::new_millisecond(0);
+    let inputs = [u64::MAX, 1].map(|count| (meta.clone(), vec![(key.clone(), count, time, time)]));
+    let error = merged_rows(&meta, &ColumnarSeriesFormat::default(), inputs)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("row count overflow"), "{error}");
 }
 
 #[tokio::test]

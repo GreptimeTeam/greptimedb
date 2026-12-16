@@ -38,7 +38,7 @@ use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::columnar::reader::ColumnarReader;
-use crate::series_index::columnar::writer::timestamp_values;
+use crate::series_index::columnar::writer::{MergeCursor, timestamp_values};
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
 use crate::series_index::format::{FormatWriter, SamplesFormatReader, SamplesReadRequest};
 use crate::series_index::samples::ColumnarSamplesFormat;
@@ -698,10 +698,35 @@ pub(crate) async fn write_series(
         None,
     )
     .await?;
+    let record = |stage: &str, started: Instant| {
+        SERIES_INDEX_BUILD_ELAPSED
+            .with_label_values(&[operation, stage])
+            .observe(started.elapsed().as_secs_f64());
+    };
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        // Sources are independent objects: open all of them and pull their first key
-        // concurrently instead of paying one round trip per source before merging starts.
+        if sources
+            .iter()
+            .all(|source| matches!(source.meta_ref().format, FileFormat::NarthexSeriesIndex(_)))
+        {
+            let schema = &metadata;
+            let cursors = futures::future::try_join_all(sources.iter().map(|source| async move {
+                let reader = open_series(layer, cache, source, schema).await?;
+                MergeCursor::open(reader, source.time_range()).await
+            }))
+            .await?;
+            record("open_sources", open_sources);
+            let merge_and_write = Instant::now();
+            index
+                .writer
+                .merge_series(cursors.into_iter().flatten().collect())
+                .await?;
+            record("merge_and_write", merge_and_write);
+            return Ok(());
+        }
+
+        // Sample rebuilds and mixed inputs already have encoded keys. Only index-only
+        // merges can compare and write labels directly from the decoded dictionaries.
         let opened = futures::future::try_join_all(sources.iter().map(|source| {
             let metadata = metadata.clone();
             async move {
@@ -749,9 +774,7 @@ pub(crate) async fn write_series(
             }
             streams.push(stream);
         }
-        SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "open_sources"])
-            .observe(open_sources.elapsed().as_secs_f64());
+        record("open_sources", open_sources);
         let merge_and_write = Instant::now();
         while let Some(Reverse((key, source_index, rows, min, max))) = heads.pop() {
             index.writer.append_key(key.bytes(), rows, min, max).await?;
@@ -759,9 +782,7 @@ pub(crate) async fn write_series(
                 heads.push(Reverse((key, source_index, rows, min, max)));
             }
         }
-        SERIES_INDEX_BUILD_ELAPSED
-            .with_label_values(&[operation, "merge_and_write"])
-            .observe(merge_and_write.elapsed().as_secs_f64());
+        record("merge_and_write", merge_and_write);
         Ok(())
     }
     .await;
@@ -770,9 +791,7 @@ pub(crate) async fn write_series(
     }
     let finish = Instant::now();
     let file = index.finish(time_range).await?;
-    SERIES_INDEX_BUILD_ELAPSED
-        .with_label_values(&[operation, "finish"])
-        .observe(finish.elapsed().as_secs_f64());
+    record("finish", finish);
     Ok(file)
 }
 

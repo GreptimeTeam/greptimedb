@@ -327,9 +327,7 @@ pub(super) struct DictionaryBuilder {
 impl DictionaryBuilder {
     /// The writer visits each tag at most once per row. The block row limit
     /// bounds both the number of dictionary entries and the code width.
-    pub(super) fn append(&mut self, row: usize, value: &str) {
-        debug_assert!(row >= self.rows);
-        self.codes.resize(self.codes.len() + row - self.rows, 0);
+    pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
         let code = if let Some(&code) = self.lookup.get(value) {
             code
         } else {
@@ -339,6 +337,15 @@ impl DictionaryBuilder {
             put_string(&mut self.entries, value);
             code
         };
+        self.append_code(row, code);
+        code
+    }
+
+    /// Appends a non-null code returned by `append` since the last `clear`.
+    pub(crate) fn append_code(&mut self, row: usize, code: u32) {
+        debug_assert!(row >= self.rows);
+        debug_assert!(code > 0 && code as usize <= self.lookup.len());
+        self.codes.resize(self.codes.len() + row - self.rows, 0);
         put_varint(&mut self.codes, u64::from(code));
         self.rows = row + 1;
         self.present += 1;
