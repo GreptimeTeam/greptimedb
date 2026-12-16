@@ -1100,19 +1100,15 @@ impl StatementExecutor {
             }
         }
 
-        if let Some(flow_type) = determine_flow_type_for_source_state(
+        let source_type = determine_flow_type_for_source_state(
             &expr.flow_name,
             &expr.flow_options,
             has_missing_source_table,
             has_instant_ttl_source_table,
-        )? {
-            return Ok(flow_type);
-        }
-
-        // A flow with `EVAL INTERVAL` (and therefore possibly `EVAL OFFSET`) already runs as an
-        // explicit full-query batching flow, whatever its SQL shape, so there is no schedule-less
-        // request-local shape left to reject here.
-        if expr.eval_interval.is_some() {
+        )?;
+        let skip_planning = source_type.is_some() || expr.eval_interval.is_some();
+        let binder = self.query_engine.engine_state().table_function_binder();
+        if skip_planning && binder.is_none() {
             return Ok(FlowType::Batching);
         }
 
@@ -1132,6 +1128,19 @@ impl StatementExecutor {
             }
         );
         let stmt = &stmts[0];
+        // Flownodes replan the SQL without frontend binders. Scheduled and deferred flows
+        // skip logical planning, but must still reject these calls before DDL submission.
+        if let (Some(binder), Statement::Query(query)) = (binder, stmt) {
+            ensure!(
+                !binder.contains_call(&query.inner),
+                NotSupportedSnafu {
+                    feat: "catalog-bound table functions in CREATE FLOW"
+                }
+            );
+        }
+        if skip_planning {
+            return Ok(FlowType::Batching);
+        }
 
         let is_tql_query = is_tql(query_ctx.sql_dialect(), &expr.sql)
             .map_err(BoxedError::new)

@@ -71,6 +71,17 @@ pub trait TableFunctionBinder: Send + Sync {
 /// Frontend plugin for binding registered catalog-dependent table functions.
 pub type TableFunctionBinderRef = Arc<dyn TableFunctionBinder>;
 
+impl dyn TableFunctionBinder + '_ {
+    /// Checks for supported calls, including in subqueries, without binding or reading the catalog.
+    pub fn contains_call(&self, node: &impl Visit) -> bool {
+        node.visit(&mut Calls {
+            binder: self,
+            calls: Vec::new(),
+        })
+        .is_break()
+    }
+}
+
 /// Binds supported calls and returns the remaining catalog references and a
 /// statement-local relation planner. If no calls match, returns `None` so the
 /// caller can use ordinary table-reference discovery.
@@ -81,13 +92,13 @@ pub(crate) async fn bound_relation_planners(
     state: &SessionState,
     query_ctx: &QueryContextRef,
 ) -> Result<Option<(Vec<TableReference>, Arc<dyn RelationPlanner>)>> {
+    if !binder.contains_call(stmt) {
+        return Ok(None);
+    }
     let mut calls = Calls {
         binder,
         calls: Vec::new(),
     };
-    if stmt.visit(&mut calls).is_continue() {
-        return Ok(None);
-    }
     // Only the reference discovery copy omits bound calls. DataFusion still handles
     // CTE scopes and any bare references to catalog tables named like the functions.
     let mut catalog_stmt = Box::new(stmt.clone());

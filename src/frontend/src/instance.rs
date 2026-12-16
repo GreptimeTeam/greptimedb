@@ -8265,8 +8265,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_catalog_table_function_view_rejected_before_persistence() -> TestResult<()> {
+    fn catalog_probe_plugins() -> Plugins {
         use datafusion::catalog::TableProvider;
         use datafusion::common::Result as DfResult;
         use datafusion::datasource::empty::EmptyTable;
@@ -8295,10 +8294,82 @@ mod tests {
         sql::util::register_table_literal_functions(&["view_probe"]);
         let plugins = Plugins::new();
         plugins.insert::<TableFunctionBinderRef>(Arc::new(ViewProbe));
+        plugins
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_flow_rejected_before_submission() -> TestResult<()> {
+        let catalog =
+            catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "view_probe")?);
+        let executor = Arc::new(MockProcedureExecutor::new(catalog.clone()));
+        let instance = test_instance_with_catalog_manager(
+            catalog,
+            test_table(1025, "target")?,
+            catalog_probe_plugins(),
+            None,
+            executor.clone(),
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        let plain = "CREATE FLOW f SINK TO target AS SELECT * FROM view_probe('target')";
+        let scheduled = "CREATE FLOW g SINK TO target EVAL INTERVAL '10s' AS \
+                         SELECT * FROM (SELECT * FROM view_probe('target')) t";
+        let Statement::CreateFlow(flow) = parse_one_sql(scheduled) else {
+            unreachable!()
+        };
+        let expr = operator::expr_helper::to_create_flow_task_expr(flow, &ctx).unwrap();
+        let request = Request::Ddl(api::v1::DdlRequest {
+            expr: Some(api::v1::ddl_request::Expr::CreateFlow(expr)),
+        });
+        let results = [
+            instance.do_query_inner(plain, ctx.clone()).await.remove(0),
+            instance
+                .do_query_inner(scheduled, ctx.clone())
+                .await
+                .remove(0),
+            instance
+                .do_query_inner(
+                    "CREATE FLOW pending SINK TO target WITH (defer_on_missing_source = true) \
+                     AS WITH t AS (SELECT * FROM view_probe('missing')) SELECT * FROM t",
+                    ctx.clone(),
+                )
+                .await
+                .remove(0),
+        ];
+        let grpc = servers::query_handler::grpc::GrpcQueryHandler::do_query(
+            &instance,
+            request,
+            ctx.clone(),
+        )
+        .await;
+        assert_eq!(0, executor.submitted.lock().unwrap().len());
+        assert_eq!(StatusCode::Unsupported, grpc.unwrap_err().status_code());
+        for result in results {
+            let err = result.unwrap_err();
+            assert_eq!(StatusCode::Unsupported, err.status_code(), "{err:?}");
+            assert!(
+                err.output_msg()
+                    .contains("catalog-bound table functions in CREATE FLOW")
+            );
+        }
+
+        for sql in [
+            "CREATE FLOW h SINK TO target EVAL INTERVAL '10s' AS SELECT * FROM view_probe",
+            "CREATE FLOW series SINK TO target WITH (defer_on_missing_source = true) \
+             AS SELECT * FROM generate_series(1, 3)",
+        ] {
+            execute_one_sql(&instance, sql, ctx.clone()).await?;
+        }
+        assert_eq!(2, executor.submitted.lock().unwrap().len());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_view_rejected_before_persistence() -> TestResult<()> {
         let instance = test_instance_with_plugins(
             test_table(1024, "source")?,
             test_table(1025, "target")?,
-            plugins,
+            catalog_probe_plugins(),
         )
         .await?;
         let ctx = test_query_ctx(1);

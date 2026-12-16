@@ -671,7 +671,8 @@ impl QueryEngineState {
         self.function_state.procedure_service_handler.as_ref()
     }
 
-    pub(crate) fn table_function_binder(&self) -> Option<super::TableFunctionBinderRef> {
+    /// Returns the catalog table-function binder installed on this engine, if any.
+    pub fn table_function_binder(&self) -> Option<super::TableFunctionBinderRef> {
         self.plugins.get()
     }
 
