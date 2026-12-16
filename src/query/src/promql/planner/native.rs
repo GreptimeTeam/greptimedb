@@ -53,8 +53,9 @@ use promql::extension_plan::{
     RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
     matching_operands_drop_key,
 };
+use promql::map::MathOp;
 use promql::native::plan::{
-    BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    BoundInput, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
     binary_output_field_kind, fused_output_tags, native_tree_supported, uniform_field_kind,
 };
 use promql::native::segment::{
@@ -220,16 +221,10 @@ fn native_planned(
     }
 }
 
-/// Whether `tree` is one direct float `rate` over one raw scan input.
-fn direct_rate_window(tree: &NativeTree) -> bool {
-    let NativeType::Samples(schema) = &tree.root().output else {
-        return false;
-    };
-    if schema.eval_grid.is_none() {
-        return false;
-    }
+/// Whether `node` is one direct float `rate` over one raw scan input.
+fn direct_rate_over_raw_input(node: &NativeNode) -> bool {
     matches!(
-        &tree.root().expr,
+        &node.expr,
         NativeExpr::Window { input, op }
             if matches!(op.function, RangeFunction::Rate)
                 && op.input_grid.is_none()
@@ -239,6 +234,29 @@ fn direct_rate_window(tree: &NativeTree) -> bool {
                     .samples()
                     .is_some_and(|schema| schema.eval_grid.is_none())
     )
+}
+
+/// Whether `tree` is one direct float `rate` over one raw scan input, optionally under one
+/// constant `clamp_min`.
+fn direct_rate_window(tree: &NativeTree) -> bool {
+    let NativeType::Samples(schema) = &tree.root().output else {
+        return false;
+    };
+    if schema.eval_grid.is_none() {
+        return false;
+    }
+    match &tree.root().expr {
+        NativeExpr::Window { .. } => direct_rate_over_raw_input(tree.root()),
+        NativeExpr::Map { input, op } => {
+            matches!(&op.ops[..], [MapOp::Math(MathOp::ClampMin { .. })])
+                && input
+                    .output
+                    .samples()
+                    .is_some_and(|schema| schema.eval_grid.is_some())
+                && direct_rate_over_raw_input(input)
+        }
+        _ => false,
+    }
 }
 
 thread_local! {
