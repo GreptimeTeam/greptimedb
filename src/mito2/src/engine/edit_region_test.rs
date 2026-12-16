@@ -39,7 +39,7 @@ use crate::engine::MitoEngine;
 use crate::engine::listener::EventListener;
 use crate::manifest::action::RegionEdit;
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
-use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
+use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
 use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
@@ -47,15 +47,12 @@ use crate::time_provider::mock::MockTimeProvider;
 
 #[test]
 fn test_preload_sst_on_ingest() {
-    let ingest = RegionEditKind::Ingest {
-        partition_expr_version: 0,
-    };
-    let import = RegionEditKind::Import { external: true };
-    let default: MitoConfig = toml::from_str("").unwrap();
-    assert!(super::should_preload_sst(ingest, &default));
-    let opt_out: MitoConfig = toml::from_str("preload_sst_on_ingest = false").unwrap();
-    assert!(!super::should_preload_sst(ingest, &opt_out));
-    assert!(super::should_preload_sst(import, &opt_out));
+    use super::parse_preload_sst_on_ingest;
+
+    assert!(parse_preload_sst_on_ingest(None));
+    assert!(parse_preload_sst_on_ingest(Some("true")));
+    assert!(!parse_preload_sst_on_ingest(Some("false")));
+    assert!(parse_preload_sst_on_ingest(Some("invalid")));
 }
 
 #[tokio::test]
