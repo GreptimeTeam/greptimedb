@@ -14,10 +14,12 @@
 
 //! Close a metric region
 
-use common_telemetry::{debug, info};
+use common_telemetry::{debug, info, warn};
 use snafu::ResultExt;
 use store_api::region_engine::{RegionEngine, RegionRole};
-use store_api::region_request::{AffectedRows, RegionCloseRequest, RegionRequest};
+use store_api::region_request::{
+    AffectedRows, RegionCloseRequest, RegionFlushRequest, RegionRequest,
+};
 use store_api::storage::RegionId;
 
 use crate::engine::MetricEngineInner;
@@ -74,7 +76,9 @@ impl MetricEngineInner {
         // between. The close then releases the region's WAL only up to its flushed entry id, so
         // unflushed rows that are in a WAL are kept; a region without a WAL loses them, as on any
         // close of a region that cannot flush.
-        let data_region_closed = !self.mito.is_region_exists(data_region_id);
+        let data_region = self.mito.find_region(data_region_id);
+        let data_region_closed = data_region.is_none();
+        let data_region_skips_wal = data_region.is_some_and(|region| region.skip_wal());
         self.mito
             .handle_request(
                 data_region_id,
@@ -90,6 +94,28 @@ impl MetricEngineInner {
                 "Waiving the requested flush of follower metadata region {}, its data region is closed",
                 metadata_region_id
             );
+        }
+        // The close of a data region that skips the WAL flushes its rows. Their metadata is flushed
+        // too, so a node that opens the region without this node's local WAL can read them. The
+        // metadata is still in the WAL if that fails, so the close goes on. The close below flushes
+        // metadata that has no WAL, or whose flush the caller requests.
+        let flush_metadata = data_region_skips_wal
+            && !flush_on_close
+            && self.mito.role(metadata_region_id) == Some(RegionRole::Leader)
+            && self
+                .mito
+                .find_region(metadata_region_id)
+                .is_some_and(|region| !region.skip_wal());
+        if flush_metadata
+            && let Err(e) = self
+                .mito
+                .handle_request(
+                    metadata_region_id,
+                    RegionRequest::Flush(RegionFlushRequest::default()),
+                )
+                .await
+        {
+            warn!(e; "Failed to flush metadata region {} before closing it", metadata_region_id);
         }
         self.mito
             .handle_request(

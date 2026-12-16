@@ -306,9 +306,9 @@ pub struct MitoRegion {
     ///
     /// The value will be updated to the latest offset of the topic
     /// if region receives a flush request or schedules a periodic flush task
-    /// and the region's memtable is empty.
+    /// and the region has no unflushed WAL entry.
     ///
-    /// There are no WAL entries in range [flushed_entry_id, topic_latest_entry_id] for current region,
+    /// There are no WAL entries in range (flushed_entry_id, topic_latest_entry_id] for current region,
     /// which means these WAL entries maybe able to be pruned up to `topic_latest_entry_id`.
     pub(crate) topic_latest_entry_id: AtomicU64,
     /// Latest sampled storage usage for heartbeat reports.
@@ -594,7 +594,7 @@ impl MitoRegion {
     }
 
     /// Returns whether writes to this region should skip WAL.
-    pub(crate) fn skip_wal(&self) -> bool {
+    pub fn skip_wal(&self) -> bool {
         self.provider == Provider::Noop || self.version().options.skip_wal
     }
 

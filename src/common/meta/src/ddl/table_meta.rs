@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use common_telemetry::{debug, info};
 use snafu::ensure;
+use store_api::metric_engine_consts::is_metric_engine;
 use store_api::storage::{RegionNumber, TableId};
 
 use crate::ddl::TableMetadata;
@@ -157,9 +158,12 @@ impl TableMetadataAllocator {
             .iter()
             .map(|route| route.region.id.region_number())
             .collect::<Vec<_>>();
-        let region_wal_options = self
-            .create_wal_options(&region_numbers, task.table_info.meta.options.skip_wal)
-            .await?;
+        // A metric physical table always gets a WAL, as its metadata region writes to it. The data
+        // region still skips the WAL through its own `skip_wal` option.
+        let table_info = &task.table_info;
+        let skip_wal = table_info.meta.options.skip_wal
+            && !(is_metric_engine(&table_info.meta.engine) && table_info.is_physical_table());
+        let region_wal_options = self.create_wal_options(&region_numbers, skip_wal).await?;
 
         debug!(
             "Allocated region wal options {:?} for table {}",

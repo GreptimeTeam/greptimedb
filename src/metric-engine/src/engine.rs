@@ -1375,8 +1375,8 @@ mod test {
         );
     }
 
-    /// A close flushes the metadata region only if the data region skips the WAL, so that a node
-    /// without the local WAL still finds the logical regions.
+    /// A default close flushes a leader metadata region only if the data region skips the WAL, so
+    /// that a node without the local WAL still finds the logical regions.
     #[rstest]
     #[case::skip_wal(true, RegionRole::Leader, true)]
     #[case::skip_wal_follower(true, RegionRole::Follower, false)]

@@ -2304,10 +2304,10 @@ async fn test_topic_latest_entry_id_with_skip_wal_rows(factory: Option<LogStoreF
     put(region_id, 0, true).await;
     put(other_region_id, 0, false).await;
     let latest = last_entry_id(other_region_id);
-    let (at_begin, at_end) = flush_during_write(1, true).await;
+    let (at_begin, before_entry) = flush_during_write(1, true).await;
     assert_eq!(latest, at_begin);
-    assert_eq!(last_entry_id(other_region_id), at_end);
-    assert!(at_end > latest);
+    assert_eq!(last_entry_id(other_region_id), before_entry);
+    assert!(before_entry > latest);
 
     // The memtable holds a WAL entry between rows written without the WAL.
     put(region_id, 2, false).await;
@@ -2315,7 +2315,7 @@ async fn test_topic_latest_entry_id_with_skip_wal_rows(factory: Option<LogStoreF
     put(region_id, 3, true).await;
     put(other_region_id, 2, false).await;
     let (at_begin, at_end) = flush_during_write(4, false).await;
-    assert_eq!(at_begin, latest + 1);
+    assert_eq!(before_entry, at_begin);
     assert!(at_begin < unflushed);
     // The entry that the flush persisted no longer counts, the one written meanwhile does.
     assert_eq!(unflushed, region.version().flushed_entry_id);
