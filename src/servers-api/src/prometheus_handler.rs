@@ -240,6 +240,16 @@ pub trait PrometheusHandler {
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
 
+    /// Whether `target` names a logical metric table stored by a Narthex
+    /// physical table.
+    async fn is_narthex_logical_metric(
+        &self,
+        _target: PermissionTableTarget,
+        _ctx: &QueryContextRef,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Query metric table names that carry data matching `matchers` in the time
     /// range. `matchers` must hold only ordinary label matchers: `__name__`
     /// names a table and the database and field matchers name no column, so the
