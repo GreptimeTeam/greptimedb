@@ -168,10 +168,17 @@ impl SerializerRegistry for ExtensionSerializer {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::array::{
+        Array, Int32Array, TimestampMillisecondArray, TimestampNanosecondArray,
+    };
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::{MemTable, provider_as_source};
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, col, lit};
+    use datafusion::functions::datetime::date_part;
+    use datafusion::logical_expr::{
+        Cast, Expr, Extension, LogicalPlan, LogicalPlanBuilder, col, lit,
+    };
     use datafusion::prelude::SessionContext;
 
     use super::*;
@@ -251,5 +258,93 @@ mod tests {
         assert_eq!(scan.projection, expected_projection);
         assert_eq!(scan.projected_schema, expected_schema);
         assert_eq!(scan.filters, expected_filters);
+    }
+
+    #[tokio::test]
+    async fn timestamp_timezone_cast_roundtrip_preserves_value_and_local_hour() {
+        let table_name = "local_timestamp_input";
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )]));
+        // Wall clock 08:00:01.002: the +08:00 cast shifts the raw value to 1002 ms in nanoseconds.
+        let input_ms = 8 * 3_600_000 + 1_002;
+        let expected_raw_ns = 1_002_000_000;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(TimestampMillisecondArray::from(vec![input_ms])) as _],
+        )
+        .unwrap();
+        let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        let expected_type = DataType::Timestamp(TimeUnit::Nanosecond, Some("+08:00".into()));
+        let cast = Expr::Cast(Cast::new(Box::new(col("ts")), expected_type.clone()));
+        let hour = date_part().call(vec![lit("hour"), cast.clone()]);
+        let plan = LogicalPlanBuilder::scan(table_name, provider_as_source(provider.clone()), None)
+            .unwrap()
+            .project(vec![cast.alias("local_ts"), hour.alias("local_hour")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_serializer_registry(Arc::new(ExtensionSerializer))
+            .build();
+        let context = SessionContext::new_with_state(state);
+        context.register_table(table_name, provider).unwrap();
+
+        let pre = context
+            .execute_logical_plan(plan.clone())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let (pre_type, pre_raw, pre_hour) = single_row_values(&pre);
+
+        let bytes = DFLogicalSubstraitConvertor
+            .encode(&plan, ExtensionSerializer)
+            .unwrap();
+        let decoded = DFLogicalSubstraitConvertor
+            .decode(bytes, context.state())
+            .await
+            .unwrap();
+        let post = context
+            .execute_logical_plan(decoded)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let (post_type, post_raw, post_hour) = single_row_values(&post);
+
+        assert_eq!(pre_type, expected_type, "baseline cast type");
+        assert_eq!(pre_raw, expected_raw_ns, "baseline raw timestamp value");
+        assert_eq!(pre_hour, 8, "baseline local hour");
+        assert_eq!(post_type, expected_type, "decoded cast type");
+        assert_eq!(post_raw, pre_raw, "decoded raw timestamp value");
+        assert_eq!(post_hour, 8, "decoded local hour");
+    }
+
+    fn single_row_values(batches: &[RecordBatch]) -> (DataType, i64, i32) {
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_rows(), 1);
+        let ts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        let hour = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        (
+            batch.schema().field(0).data_type().clone(),
+            ts.value(0),
+            hour.value(0),
+        )
     }
 }
