@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use common_base::term_token::{extract_like_probes, extract_regex_probes};
 use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{Like, ScalarFunction};
@@ -29,7 +30,7 @@ use crate::cache::file_cache::FileCacheRef;
 use crate::cache::index::bloom_filter_index::BloomFilterIndexCacheRef;
 use crate::error::Result;
 use crate::sst::index::column::{fulltext_target_options, json_index_target};
-use crate::sst::index::fulltext_index::applier::{FulltextIndexApplier, PatternProbes};
+use crate::sst::index::fulltext_index::applier::FulltextIndexApplier;
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
 /// A request for fulltext index.
@@ -161,18 +162,16 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     /// Builds `SstIndexApplier` from the given expressions.
     pub fn build(self, exprs: &[Expr]) -> Result<Option<FulltextIndexApplier>> {
         let mut requests = BTreeMap::new();
-        let mut probes = PatternProbes::default();
         for expr in exprs {
-            Self::extract_requests(expr, self.metadata, &mut requests, &mut probes);
+            Self::extract_requests(expr, self.metadata, &mut requests);
         }
 
         Ok((!requests.is_empty()).then(|| {
-            FulltextIndexApplier::new_with_probes(
+            FulltextIndexApplier::new(
                 self.table_dir,
                 self.path_type,
                 self.store,
                 requests,
-                probes,
                 self.puffin_manager_factory,
                 self.metadata,
             )
@@ -186,7 +185,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         expr: &Expr,
         metadata: &'a RegionMetadata,
         requests: &mut BTreeMap<IndexTarget, FulltextRequest>,
-        probes: &mut PatternProbes,
     ) {
         if let Expr::BinaryExpr(BinaryExpr {
             left,
@@ -194,15 +192,15 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             right,
         }) = expr
         {
-            Self::extract_requests(left, metadata, requests, probes);
-            Self::extract_requests(right, metadata, requests, probes);
+            Self::extract_requests(left, metadata, requests);
+            Self::extract_requests(right, metadata, requests);
             return;
         }
         let result = match expr {
             Expr::BinaryExpr(BinaryExpr {
                 op: Operator::Or, ..
-            }) => Self::extract_or_request(expr, metadata, requests, probes),
-            _ => Self::extract_request(expr, metadata, requests, probes),
+            }) => Self::extract_or_request(expr, metadata, requests),
+            _ => Self::extract_request(expr, metadata, requests),
         };
         if let Err(err) = result {
             warn!(err; "Failed to extract fulltext index predicate from {expr}");
@@ -217,10 +215,9 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         expr: &Expr,
         metadata: &RegionMetadata,
         requests: &mut BTreeMap<IndexTarget, FulltextRequest>,
-        probes: &mut PatternProbes,
     ) -> Result<()> {
         let mut branches = Vec::new();
-        if !Self::flatten_or_branches(metadata, expr, &mut branches, probes)? {
+        if !Self::flatten_or_branches(metadata, expr, &mut branches)? {
             return Ok(());
         }
         let Some((target, _)) = branches.first().cloned() else {
@@ -248,7 +245,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         metadata: &RegionMetadata,
         expr: &Expr,
         branches: &mut Vec<(IndexTarget, OrBranch)>,
-        probes: &mut PatternProbes,
     ) -> Result<bool> {
         if let Expr::BinaryExpr(BinaryExpr {
             left,
@@ -256,11 +252,11 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             right,
         }) = expr
         {
-            let left_ok = Self::flatten_or_branches(metadata, left, branches, probes)?;
-            let right_ok = Self::flatten_or_branches(metadata, right, branches, probes)?;
+            let left_ok = Self::flatten_or_branches(metadata, left, branches)?;
+            let right_ok = Self::flatten_or_branches(metadata, right, branches)?;
             return Ok(left_ok && right_ok);
         }
-        let Some(branch) = Self::expr_to_or_branch(metadata, expr, probes)? else {
+        let Some(branch) = Self::expr_to_or_branch(metadata, expr)? else {
             return Ok(false);
         };
         branches.push(branch);
@@ -280,7 +276,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     fn expr_to_or_branch(
         metadata: &RegionMetadata,
         expr: &Expr,
-        probes: &mut PatternProbes,
     ) -> Result<Option<(IndexTarget, OrBranch)>> {
         if let Expr::BinaryExpr(BinaryExpr {
             left,
@@ -288,8 +283,8 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             right,
         }) = expr
         {
-            let left = Self::expr_to_or_branch(metadata, left, probes)?;
-            let right = Self::expr_to_or_branch(metadata, right, probes)?;
+            let left = Self::expr_to_or_branch(metadata, left)?;
+            let right = Self::expr_to_or_branch(metadata, right)?;
             return Ok(match (left, right) {
                 (Some((left_target, mut branch)), Some((right_target, right_branch))) => {
                     if left_target != right_target {
@@ -308,15 +303,15 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         }
 
         let leaf = match expr {
-            Expr::Like(like) => Self::expr_to_like(metadata, like, probes)?
+            Expr::Like(like) => Self::expr_to_like(metadata, like)?
                 .map(|(target, like)| (target, OrBranchLeaf::Like(like))),
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Operator::RegexMatch,
                 right,
-            }) => Self::expr_to_regex(metadata, left, right, probes)?
+            }) => Self::expr_to_regex(metadata, left, right)?
                 .map(|(target, regex)| (target, OrBranchLeaf::Regex(regex))),
-            Expr::ScalarFunction(func) => Self::expr_to_term(metadata, func, probes)?
+            Expr::ScalarFunction(func) => Self::expr_to_term(metadata, func)?
                 .map(|(target, term)| (target, OrBranchLeaf::Term(term))),
             _ => None,
         };
@@ -336,11 +331,10 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         expr: &Expr,
         metadata: &RegionMetadata,
         requests: &mut BTreeMap<IndexTarget, FulltextRequest>,
-        probes: &mut PatternProbes,
     ) -> Result<()> {
         match expr {
             Expr::Like(like) => {
-                if let Some((target, like)) = Self::expr_to_like(metadata, like, probes)? {
+                if let Some((target, like)) = Self::expr_to_like(metadata, like)? {
                     requests.entry(target).or_default().likes.push(like);
                 }
             }
@@ -351,14 +345,14 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             }) => {
                 // Only `~` reaches this arm: `!~` and `!~*` match rows without the
                 // pattern's literals, and `~*` and `!~*` fold case.
-                if let Some((target, regex)) = Self::expr_to_regex(metadata, left, right, probes)? {
+                if let Some((target, regex)) = Self::expr_to_regex(metadata, left, right)? {
                     requests.entry(target).or_default().regexes.push(regex);
                 }
             }
             Expr::ScalarFunction(func) => {
                 if let Some((target, query)) = Self::expr_to_query(metadata, func)? {
                     requests.entry(target).or_default().queries.push(query);
-                } else if let Some((target, term)) = Self::expr_to_term(metadata, func, probes)? {
+                } else if let Some((target, term)) = Self::expr_to_term(metadata, func)? {
                     requests.entry(target).or_default().terms.push(term);
                 }
             }
@@ -398,7 +392,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     fn expr_to_term(
         metadata: &RegionMetadata,
         f: &ScalarFunction,
-        probes: &mut PatternProbes,
     ) -> Result<Option<(IndexTarget, FulltextTerm)>> {
         if f.name() != "matches_term" {
             return Ok(None);
@@ -421,7 +414,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         else {
             return Ok(None);
         };
-        probes.insert_term(term);
 
         Ok(Some((
             target,
@@ -435,7 +427,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     fn expr_to_like(
         metadata: &RegionMetadata,
         like: &Like,
-        probes: &mut PatternProbes,
     ) -> Result<Option<(IndexTarget, FulltextLike)>> {
         // `ILIKE` uses Unicode case folding, which disagrees with the index's
         // `to_lowercase` on characters like 'ſ', so its probes could miss rows.
@@ -467,7 +458,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         else {
             return Ok(None);
         };
-        if probes.insert_like(pattern).is_empty() {
+        if extract_like_probes(pattern).is_empty() {
             return Ok(None);
         }
 
@@ -488,7 +479,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         metadata: &RegionMetadata,
         left: &Expr,
         right: &Expr,
-        probes: &mut PatternProbes,
     ) -> Result<Option<(IndexTarget, FulltextRegex)>> {
         let (expr, col_lowered) = Self::unwrap_lower(left);
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
@@ -510,7 +500,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         else {
             return Ok(None);
         };
-        if probes.insert_regex(pattern).is_empty() {
+        if extract_regex_probes(pattern).is_empty() {
             return Ok(None);
         }
 
@@ -627,13 +617,9 @@ mod tests {
                     matches_term_func(),
                     vec![expr.clone(), Expr::Literal(literal.clone(), None)],
                 );
-                let (actual, term) = FulltextIndexApplierBuilder::expr_to_term(
-                    &metadata,
-                    &term,
-                    &mut PatternProbes::default(),
-                )
-                .unwrap()
-                .unwrap();
+                let (actual, term) = FulltextIndexApplierBuilder::expr_to_term(&metadata, &term)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(actual, target);
                 assert_eq!(
                     term,
@@ -649,13 +635,9 @@ mod tests {
                     None,
                     false,
                 );
-                let (actual, like) = FulltextIndexApplierBuilder::expr_to_like(
-                    &metadata,
-                    &like,
-                    &mut PatternProbes::default(),
-                )
-                .unwrap()
-                .unwrap();
+                let (actual, like) = FulltextIndexApplierBuilder::expr_to_like(&metadata, &like)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(actual, target);
                 assert_eq!(
                     like,
@@ -685,13 +667,7 @@ mod tests {
                 path.like("%error timeout%".lit()),
             ] {
                 let mut requests = BTreeMap::new();
-                let mut probes = PatternProbes::default();
-                FulltextIndexApplierBuilder::extract_requests(
-                    &expr,
-                    &metadata,
-                    &mut requests,
-                    &mut probes,
-                );
+                FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
                 assert!(requests.is_empty(), "{expr}");
             }
         }
@@ -754,13 +730,7 @@ mod tests {
                 let expr = regex_expr(left, Expr::Literal(literal.clone(), None));
                 let (left, right) = binary(&expr);
                 assert_eq!(
-                    FulltextIndexApplierBuilder::expr_to_regex(
-                        &metadata,
-                        left,
-                        right,
-                        &mut PatternProbes::default()
-                    )
-                    .unwrap(),
+                    FulltextIndexApplierBuilder::expr_to_regex(&metadata, left, right).unwrap(),
                     Some((
                         IndexTarget::ColumnId(1),
                         FulltextRegex {
@@ -771,12 +741,7 @@ mod tests {
                 );
 
                 let mut requests = BTreeMap::new();
-                FulltextIndexApplierBuilder::extract_requests(
-                    &expr,
-                    &metadata,
-                    &mut requests,
-                    &mut PatternProbes::default(),
-                );
+                FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
                 assert_eq!(
                     requests.get(&IndexTarget::ColumnId(1)).unwrap().regexes,
                     vec![FulltextRegex {
@@ -796,12 +761,7 @@ mod tests {
         ] {
             let expr = regex_expr(datafusion_expr::col("text"), right);
             let mut requests = BTreeMap::new();
-            FulltextIndexApplierBuilder::extract_requests(
-                &expr,
-                &metadata,
-                &mut requests,
-                &mut PatternProbes::default(),
-            );
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
             assert!(requests.is_empty(), "{expr}");
         }
 
@@ -818,12 +778,7 @@ mod tests {
                 right: Box::new(pattern.lit()),
             });
             let mut requests = BTreeMap::new();
-            FulltextIndexApplierBuilder::extract_requests(
-                &expr,
-                &metadata,
-                &mut requests,
-                &mut PatternProbes::default(),
-            );
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
             assert!(requests.is_empty(), "{expr}");
         }
 
@@ -834,12 +789,7 @@ mod tests {
         ] {
             let expr = regex_expr(datafusion_expr::col("text"), pattern.lit());
             let mut requests = BTreeMap::new();
-            FulltextIndexApplierBuilder::extract_requests(
-                &expr,
-                &metadata,
-                &mut requests,
-                &mut PatternProbes::default(),
-            );
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
             assert!(requests.is_empty(), "{expr}");
         }
 
@@ -851,14 +801,9 @@ mod tests {
         let expr = regex_expr(json_expr("$.message", None), pattern.lit());
         let (left, right) = binary(&expr);
         assert_eq!(
-            FulltextIndexApplierBuilder::expr_to_regex(
-                &json,
-                left,
-                right,
-                &mut PatternProbes::default()
-            )
-            .unwrap()
-            .map(|(target, _)| target),
+            FulltextIndexApplierBuilder::expr_to_regex(&json, left, right)
+                .unwrap()
+                .map(|(target, _)| target),
             Some(IndexTarget::new_json_path(3, vec!["message".into()]).unwrap())
         );
     }
@@ -908,12 +853,7 @@ mod tests {
             ];
             for (expr, expected) in expressions {
                 let mut requests = BTreeMap::new();
-                FulltextIndexApplierBuilder::extract_requests(
-                    &expr,
-                    &metadata,
-                    &mut requests,
-                    &mut PatternProbes::default(),
-                );
+                FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
                 assert_eq!(!requests.is_empty(), expected, "{expr}");
             }
         }
@@ -1015,12 +955,7 @@ mod tests {
                 vec![datafusion_expr::col("text"), Expr::Literal(literal, None)],
             );
             assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_term(
-                    &metadata,
-                    &func,
-                    &mut PatternProbes::default()
-                )
-                .unwrap(),
+                FulltextIndexApplierBuilder::expr_to_term(&metadata, &func).unwrap(),
                 Some((
                     IndexTarget::ColumnId(1),
                     FulltextTerm {
@@ -1046,13 +981,9 @@ mod tests {
             func: matches_term_func(),
         };
 
-        let (target, term) = FulltextIndexApplierBuilder::expr_to_term(
-            &metadata,
-            &func,
-            &mut PatternProbes::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let (target, term) = FulltextIndexApplierBuilder::expr_to_term(&metadata, &func)
+            .unwrap()
+            .unwrap();
         assert_eq!(target, IndexTarget::ColumnId(1));
         assert_eq!(
             term,
@@ -1073,13 +1004,9 @@ mod tests {
         };
 
         assert!(
-            FulltextIndexApplierBuilder::expr_to_term(
-                &metadata,
-                &func,
-                &mut PatternProbes::default()
-            )
-            .unwrap()
-            .is_none()
+            FulltextIndexApplierBuilder::expr_to_term(&metadata, &func)
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -1093,13 +1020,9 @@ mod tests {
         };
 
         assert!(
-            FulltextIndexApplierBuilder::expr_to_term(
-                &metadata,
-                &func,
-                &mut PatternProbes::default()
-            )
-            .unwrap()
-            .is_none()
+            FulltextIndexApplierBuilder::expr_to_term(&metadata, &func)
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -1140,12 +1063,7 @@ mod tests {
         });
 
         let mut requests = BTreeMap::new();
-        FulltextIndexApplierBuilder::extract_requests(
-            &matches_expr,
-            &metadata,
-            &mut requests,
-            &mut PatternProbes::default(),
-        );
+        FulltextIndexApplierBuilder::extract_requests(&matches_expr, &metadata, &mut requests);
 
         assert_eq!(requests.len(), 1);
         let request = requests.get(&IndexTarget::ColumnId(1)).unwrap();
@@ -1169,8 +1087,7 @@ mod tests {
             assert_eq!(
                 FulltextIndexApplierBuilder::expr_to_like(
                     &bloom,
-                    &like(false, false, escape_char, "%foo bar baz%"),
-                    &mut PatternProbes::default()
+                    &like(false, false, escape_char, "%foo bar baz%")
                 )
                 .unwrap(),
                 Some((
@@ -1190,12 +1107,7 @@ mod tests {
             ..like(false, false, None, "%foo bar baz%")
         };
         assert_eq!(
-            FulltextIndexApplierBuilder::expr_to_like(
-                &bloom,
-                &lowered,
-                &mut PatternProbes::default()
-            )
-            .unwrap(),
+            FulltextIndexApplierBuilder::expr_to_like(&bloom, &lowered).unwrap(),
             Some((
                 IndexTarget::ColumnId(1),
                 FulltextLike {
@@ -1213,12 +1125,7 @@ mod tests {
             like(false, false, None, "%foo%"),
         ] {
             assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_like(
-                    &bloom,
-                    &like,
-                    &mut PatternProbes::default()
-                )
-                .unwrap(),
+                FulltextIndexApplierBuilder::expr_to_like(&bloom, &like).unwrap(),
                 None
             );
         }
@@ -1230,8 +1137,7 @@ mod tests {
             assert_eq!(
                 FulltextIndexApplierBuilder::expr_to_like(
                     &metadata,
-                    &like(false, false, None, "%foo bar baz%"),
-                    &mut PatternProbes::default()
+                    &like(false, false, None, "%foo bar baz%")
                 )
                 .unwrap(),
                 None
@@ -1262,12 +1168,7 @@ mod tests {
             ),
         ] {
             let mut requests = BTreeMap::new();
-            FulltextIndexApplierBuilder::extract_requests(
-                &expr,
-                &metadata,
-                &mut requests,
-                &mut PatternProbes::default(),
-            );
+            FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
             assert_eq!(
                 requests.keys().cloned().collect::<Vec<_>>(),
                 expected,
@@ -1308,25 +1209,15 @@ mod tests {
         ] {
             let mut requests = BTreeMap::new();
             assert!(
-                FulltextIndexApplierBuilder::extract_request(
-                    &invalid,
-                    &metadata,
-                    &mut requests,
-                    &mut PatternProbes::default()
-                )
-                .is_err()
+                FulltextIndexApplierBuilder::extract_request(&invalid, &metadata, &mut requests)
+                    .is_err()
             );
             assert!(requests.is_empty());
             for expr in [
                 invalid.clone().and(valid.clone()),
                 valid.clone().and(invalid),
             ] {
-                FulltextIndexApplierBuilder::extract_requests(
-                    &expr,
-                    &metadata,
-                    &mut requests,
-                    &mut PatternProbes::default(),
-                );
+                FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
                 assert_eq!(requests, expected, "{expr}");
                 requests.clear();
             }
@@ -1357,12 +1248,7 @@ mod tests {
         });
 
         let mut requests = BTreeMap::new();
-        FulltextIndexApplierBuilder::extract_requests(
-            &binary_expr,
-            &metadata,
-            &mut requests,
-            &mut PatternProbes::default(),
-        );
+        FulltextIndexApplierBuilder::extract_requests(&binary_expr, &metadata, &mut requests);
 
         assert_eq!(requests.len(), 1);
         let request = requests.get(&IndexTarget::ColumnId(1)).unwrap();
@@ -1411,12 +1297,7 @@ mod tests {
 
     fn extract(expr: &Expr, metadata: &RegionMetadata) -> BTreeMap<IndexTarget, FulltextRequest> {
         let mut requests = BTreeMap::new();
-        FulltextIndexApplierBuilder::extract_requests(
-            expr,
-            metadata,
-            &mut requests,
-            &mut PatternProbes::default(),
-        );
+        FulltextIndexApplierBuilder::extract_requests(expr, metadata, &mut requests);
         requests
     }
 
@@ -1605,6 +1486,84 @@ mod tests {
                 ]),
             ]]
         );
+    }
+
+    #[test]
+    fn test_extract_requests_or_regex_without_probe() {
+        let metadata = mock_metadata();
+        let beta = term("beta", false);
+
+        // `~ 'alpha'` matches `alpha` inside a longer token, so the leaf has no probe
+        // and the whole group is dropped instead of shrinking to the term branch.
+        for expr in [
+            regex("alpha", false).or(beta.clone()),
+            beta.clone().or(regex("alpha", false)),
+            regex("code=alpha", false).or(beta.clone()),
+        ] {
+            assert!(extract(&expr, &metadata).is_empty(), "{expr}");
+        }
+
+        // `^a` anchors the left edge only, so `.*` can extend the token rightwards and
+        // `^a.*` yields no probe. The leaf is what drops the group here, not the
+        // nested `AND` on the other side.
+        let anchored = regex("^a.*", false).or(term("b", false));
+        assert!(extract(&anchored, &metadata).is_empty(), "{anchored}");
+        let nested = regex("^a.*", false).or(term("b", false).and(term("c", false)));
+        assert!(extract(&nested, &metadata).is_empty(), "{nested}");
+    }
+
+    #[test]
+    fn test_extract_requests_or_rejects_unprobeable_regex() {
+        let metadata = mock_metadata();
+        let alpha = term("alpha", false);
+        let pattern = "code=alpha status";
+        let binary = |op: Operator, left: Expr, right: Expr| {
+            Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            })
+        };
+        for leaf in [
+            // `!~` matches rows without the pattern's literals, and `~*`/`!~*` fold case.
+            binary(
+                Operator::RegexNotMatch,
+                datafusion_expr::col("text"),
+                pattern.lit(),
+            ),
+            binary(
+                Operator::RegexIMatch,
+                datafusion_expr::col("text"),
+                pattern.lit(),
+            ),
+            binary(
+                Operator::RegexNotIMatch,
+                datafusion_expr::col("text"),
+                pattern.lit(),
+            ),
+            // An inline case-insensitive flag matches text without its own characters.
+            regex("(?i)code=alpha status", false),
+            // A pattern that is not a literal.
+            binary(
+                Operator::RegexMatch,
+                datafusion_expr::col("text"),
+                datafusion_expr::col("text"),
+            ),
+        ] {
+            let expr = alpha.clone().or(leaf);
+            assert!(extract(&expr, &metadata).is_empty(), "{expr}");
+        }
+
+        // A `~` conjunct without a probe of its own only leaves a branch without
+        // evidence when no other conjunct has any, and then the chain is dropped.
+        let level = datafusion_expr::col("level").eq("x".lit());
+        let conjunct = alpha.clone().or(regex("alpha", false).and(level));
+        assert!(extract(&conjunct, &metadata).is_empty(), "{conjunct}");
+
+        // Another backend has no bloom tokens to probe.
+        let tantivy = mock_metadata_with_fulltext(FulltextBackend::Tantivy);
+        let chain = regex(pattern, false).or(alpha);
+        assert!(extract(&chain, &tantivy).is_empty(), "{chain}");
     }
 
     #[test]
@@ -1799,48 +1758,5 @@ mod tests {
             let requests = extract(&expr, &metadata);
             assert!(requests.is_empty(), "{expr}");
         }
-    }
-
-    #[test]
-    fn test_builder_passes_complete_probe_map_to_applier() {
-        let metadata = mock_metadata();
-        let like = datafusion_expr::col("text").like("% disk full %".lit());
-        let regex_expr = regex("^error: disk$", false);
-        let term_expr = term("connection refused", false);
-        let and_expr = like
-            .clone()
-            .and(like.clone())
-            .and(regex_expr.clone())
-            .and(regex_expr.clone())
-            .and(term_expr.clone())
-            .and(term_expr.clone());
-        let or_expr = like.clone().or(regex_expr.clone()).or(like).or(regex_expr);
-
-        let (_dir, factory) = PuffinManagerFactory::new_for_test_block("fulltext_probe_once");
-        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let builder = FulltextIndexApplierBuilder::new(
-            "test".into(),
-            PathType::Bare,
-            store.clone(),
-            factory.clone(),
-            &metadata,
-        );
-        let applier = builder.build(&[and_expr, or_expr]).unwrap().unwrap();
-        let expected = FulltextIndexApplier::new(
-            "test".into(),
-            PathType::Bare,
-            store,
-            applier.requests.as_ref().clone(),
-            factory,
-            &metadata,
-        );
-
-        assert_eq!(applier.missing_probes, [0, 0, 0]);
-        assert_eq!(applier.probes.terms, expected.probes.terms);
-        assert_eq!(applier.probes.likes, expected.probes.likes);
-        assert_eq!(applier.probes.regexes, expected.probes.regexes);
-        assert_eq!(applier.probes.terms.len(), 1);
-        assert_eq!(applier.probes.likes.len(), 1);
-        assert_eq!(applier.probes.regexes.len(), 1);
     }
 }

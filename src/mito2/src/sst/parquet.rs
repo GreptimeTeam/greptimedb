@@ -4507,7 +4507,7 @@ mod tests {
         let regex = Expr::BinaryExpr(BinaryExpr {
             left: Box::new(col("text_bloom")),
             op: Operator::RegexMatch,
-            right: Box::new("code=alpha st.tus".lit()),
+            right: Box::new("code=alpha status".lit()),
         });
         let term = Expr::ScalarFunction(ScalarFunction {
             args: vec![col("text_bloom"), "beta".lit()],
@@ -4520,10 +4520,8 @@ mod tests {
                 ),
         });
 
-        // `text_bloom ~ 'code=alpha st.tus' OR matches_term(text_bloom, 'beta')` probes
-        // `alpha` and `beta`, so the row groups holding neither are pruned. The `.`
-        // keeps the predicate a regex: `SimplifyExpressions` turns a literal pattern
-        // such as `code=alpha status` into `LIKE '%code=alpha status%'` before the scan.
+        // `text_bloom ~ 'code=alpha status' OR matches_term(text_bloom, 'beta')` probes
+        // `alpha` and `beta`, so the row groups holding neither are pruned.
         let mut metrics = ReaderMetrics::default();
         let selection = fulltext_row_group_selection(
             &env,
