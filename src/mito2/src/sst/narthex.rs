@@ -19,6 +19,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use common_time::Timestamp;
 use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray};
 use datatypes::arrow::compute::{cast, max, min};
 use datatypes::arrow::datatypes::{DataType, UInt32Type};
@@ -37,8 +38,9 @@ use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::columnar::reader::ColumnarReader;
+use crate::series_index::columnar::writer::timestamp_values;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
-use crate::series_index::format::{FormatWriter, SamplesFormatReader};
+use crate::series_index::format::{FormatWriter, SamplesFormatReader, SamplesReadRequest};
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::reader::SamplesReader;
@@ -624,6 +626,7 @@ pub(crate) async fn write_bulk_series(
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
 ) -> Result<FileMeta> {
+    let unit = metadata.time_index_type().unit();
     let mut index = SeriesSstWriter::new(
         NarthexTarget {
             store: layer.object_store(),
@@ -637,12 +640,28 @@ pub(crate) async fn write_bulk_series(
         Some(guard),
     )
     .await?;
-    for (key, count) in part.series_keys() {
-        if let Err(error) = index.writer.append_key(&key, count).await {
+    // The part was encoded under the same metadata, so its block bounds use this unit.
+    for (key, count, min, max) in part.series_keys() {
+        let (min, max) = (Timestamp::new(min, unit), Timestamp::new(max, unit));
+        if let Err(error) = index.writer.append_key(&key, count, min, max).await {
             return Err(abort_narthex_write(index.writer, error).await);
         }
     }
     index.finish(time_range).await
+}
+
+/// Time bounds of one series block read with only the time index projected.
+fn batch_time_bounds(batch: &RecordBatch) -> Result<(Timestamp, Timestamp)> {
+    require(
+        batch.num_columns() == 1,
+        "expected a time-only samples batch",
+    )?;
+    let (values, unit) = timestamp_values(batch.column(0))?;
+    let min = datatypes::arrow::compute::min(&values)
+        .ok_or_else(|| invalid("empty samples series block"))?;
+    let max = datatypes::arrow::compute::max(&values)
+        .ok_or_else(|| invalid("empty samples series block"))?;
+    Ok((Timestamp::new(min, unit), Timestamp::new(max, unit)))
 }
 
 /// Merges sorted sample keys or index rows into one series index.
@@ -681,36 +700,52 @@ pub(crate) async fn write_series(
     .await?;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        let mut streams = Vec::with_capacity(sources.len());
-        let mut heads = BinaryHeap::new();
-        for source in sources {
-            let mut stream = match &source.meta_ref().format {
-                FileFormat::NarthexSeriesIndex(_) => open_series(layer, cache, source, &metadata)
+        // Sources are independent objects: open all of them and pull their first key
+        // concurrently instead of paying one round trip per source before merging starts.
+        let opened = futures::future::try_join_all(sources.iter().map(|source| {
+            let metadata = metadata.clone();
+            async move {
+                let mut stream = match &source.meta_ref().format {
+                    FileFormat::NarthexSeriesIndex(_) => {
+                        open_series(layer, cache, source, &metadata)
+                            .await?
+                            .read_full_keys(source.time_range())
+                    }
+                    FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
+                        layer.object_store().clone(),
+                        source.clone(),
+                        &layer.build_region_dir(source.region_id()),
+                        crate::cache::columnar::MetadataCache::maintenance(cache),
+                    )
                     .await?
-                    .read_full_keys(),
-                FileFormat::NarthexSamples(_) => SamplesReader::open_cached(
-                    layer.object_store().clone(),
-                    source.clone(),
-                    &layer.build_region_dir(source.region_id()),
-                    crate::cache::columnar::MetadataCache::maintenance(cache),
-                )
-                .await?
-                .read(Default::default())?
-                .map(|block| {
-                    let block = block?;
-                    let rows = block.num_rows() as u64;
-                    let key = block
-                        .into_key()
-                        .ok_or_else(|| invalid("expected a series maintenance key"))?;
-                    Ok((key, rows))
-                })
-                .boxed(),
-                FileFormat::Parquet => {
-                    return Err(invalid("expected Narthex series or samples"));
-                }
-            };
-            if let Some((key, rows)) = stream.try_next().await? {
-                heads.push(Reverse((key, streams.len(), rows)));
+                    .read(SamplesReadRequest {
+                        projection: vec![metadata.time_index_column().column_schema.name.clone()],
+                        ..Default::default()
+                    })?
+                    .map(|block| {
+                        let mut block = block?;
+                        let rows = block.num_rows() as u64;
+                        let (min, max) = batch_time_bounds(block.batch_mut())?;
+                        let key = block
+                            .into_key()
+                            .ok_or_else(|| invalid("expected a series maintenance key"))?;
+                        Ok((key, rows, min, max))
+                    })
+                    .boxed(),
+                    FileFormat::Parquet => {
+                        return Err(invalid("expected Narthex series or samples"));
+                    }
+                };
+                let head = stream.try_next().await?;
+                Ok::<_, crate::error::Error>((stream, head))
+            }
+        }))
+        .await?;
+        let mut streams = Vec::with_capacity(opened.len());
+        let mut heads = BinaryHeap::new();
+        for (index, (stream, head)) in opened.into_iter().enumerate() {
+            if let Some((key, rows, min, max)) = head {
+                heads.push(Reverse((key, index, rows, min, max)));
             }
             streams.push(stream);
         }
@@ -718,10 +753,10 @@ pub(crate) async fn write_series(
             .with_label_values(&[operation, "open_sources"])
             .observe(open_sources.elapsed().as_secs_f64());
         let merge_and_write = Instant::now();
-        while let Some(Reverse((key, source_index, rows))) = heads.pop() {
-            index.writer.append_key(key.bytes(), rows).await?;
-            if let Some((key, rows)) = streams[source_index].try_next().await? {
-                heads.push(Reverse((key, source_index, rows)));
+        while let Some(Reverse((key, source_index, rows, min, max))) = heads.pop() {
+            index.writer.append_key(key.bytes(), rows, min, max).await?;
+            if let Some((key, rows, min, max)) = streams[source_index].try_next().await? {
+                heads.push(Reverse((key, source_index, rows, min, max)));
             }
         }
         SERIES_INDEX_BUILD_ELAPSED
