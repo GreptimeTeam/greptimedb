@@ -942,12 +942,18 @@ async fn test_wait_region_durable() {
     tokio::select! {
         biased;
         _ = &mut wait => panic!("the write is not durable yet"),
-        waiting = log_store.wait_for_durability_waits(1) => waiting.unwrap(),
+        waiting = tokio::time::timeout(Duration::from_secs(10), log_store.wait_for_durability_waits(1)) => {
+            waiting.unwrap().unwrap()
+        }
     }
     // The wait outlives the region.
-    close_region(&engine, region_id).await;
-    log_store.seal_open_batch().await.unwrap();
-    wait.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        close_region(&engine, region_id).await;
+        log_store.seal_open_batch().await.unwrap();
+        wait.await.unwrap();
+    })
+    .await
+    .unwrap();
 
     // A stopped engine no longer holds the log store.
     log_store.stop().await.unwrap();

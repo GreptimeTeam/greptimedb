@@ -98,8 +98,8 @@ cargo nextest run -p metric-engine
   that ordering when adding a metadata mutation path.
 - A WAL may acknowledge a metadata write before it is durable. CREATE and ALTER of logical
   regions wait once per request with `MetadataRegion::wait_durable`, DROP once per region, all
-  outside the logical region locks. The metadata copy of a repartition waits before the copied
-  SSTs leave the manifest and again before it returns.
+  outside the logical region locks. The metadata copy of a repartition waits before it
+  removes the copied SSTs of a successful copy and again before it returns.
 - Repartition writes all remapped columns before publishing target region markers.
   A retry can replay completed column batches.
 - Always convert ids via `utils::to_data_region_id` / `to_metadata_region_id`.

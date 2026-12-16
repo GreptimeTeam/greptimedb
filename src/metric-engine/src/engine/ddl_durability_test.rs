@@ -47,10 +47,18 @@ use crate::test_util::{
 use crate::utils::to_metadata_region_id;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// An interval that never elapses in a test, so that only [WalEnv::upload] uploads entries.
+/// An interval that never elapses in a test, so that no timer uploads entries.
 const NEVER: Duration = Duration::from_secs(3600);
 
 type DdlResult = Result<RegionResponse, BoxedError>;
+
+struct Permit(AtomicBool);
+
+impl ObjectStoreWalIoPermit for Permit {
+    fn allows_object_store_io(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// A metric engine on an object store WAL whose objects outlive a crash.
 struct WalEnv {
@@ -83,7 +91,8 @@ impl WalEnv {
         this
     }
 
-    /// Creates an env in which no entry is uploaded until [Self::upload].
+    /// Creates an env in which entries stay in the open batch until [Self::upload] or the release of
+    /// a dropped region.
     async fn enqueued() -> Self {
         Self::new(ObjectStoreWalConfig {
             ack_mode: AckMode::Enqueued,
@@ -122,9 +131,16 @@ impl WalEnv {
             .await;
     }
 
-    /// Uploads every entry the WAL holds.
+    /// Uploads the open batch.
     async fn upload(&self) {
         self.wal.seal_open_batch().await.unwrap();
+    }
+
+    /// Sets a permit that a test can revoke.
+    fn set_io_permit(&self) -> Arc<Permit> {
+        let permit = Arc::new(Permit(AtomicBool::new(true)));
+        self.wal.set_io_permit(permit.clone()).unwrap();
+        permit
     }
 
     /// Returns the number of times a caller had to wait for an entry to be durable.
@@ -232,6 +248,25 @@ impl WalEnv {
 
     async fn write(&self, region_id: RegionId) {
         assert_eq!(1, self.try_write(region_id).await.unwrap().affected_rows);
+    }
+
+    /// Creates a physical region with a logical region and flushes its metadata, so that a
+    /// repartition copies an SST. Returns both region ids.
+    async fn create_flushed_source(&self) -> (RegionId, RegionId) {
+        let (source, source_logical) = (RegionId::new(1, 7), RegionId::new(3, 7));
+        self.create_physical_region(source).await;
+        self.run_with_uploads(self.create(&[(source, source_logical)]))
+            .await
+            .unwrap();
+        self.env
+            .mito()
+            .handle_request(
+                to_metadata_region_id(source),
+                RegionRequest::Flush(Default::default()),
+            )
+            .await
+            .unwrap();
+        (source, source_logical)
     }
 
     /// Leaves the key of a logical region of another physical region in an SST of `target`, as an
@@ -368,19 +403,10 @@ async fn test_create_retry_waits_for_existing_regions() {
 /// A DROP that cannot wait any longer keeps the region, so its retry deletes and waits again.
 #[tokio::test]
 async fn test_drop_retries_after_lost_io_permission() {
-    struct Permit(AtomicBool);
-
-    impl ObjectStoreWalIoPermit for Permit {
-        fn allows_object_store_io(&self) -> bool {
-            self.0.load(Ordering::Acquire)
-        }
-    }
-
     let mut t = WalEnv::enqueued().await;
     let logical = t.logical();
     t.init_logical_regions(&[logical]).await;
-    let permit = Arc::new(Permit(AtomicBool::new(true)));
-    t.wal.set_io_permit(permit.clone()).unwrap();
+    let permit = t.set_io_permit();
 
     let err = {
         let mut drop = pin!(t.drop(logical));
@@ -394,6 +420,8 @@ async fn test_drop_retries_after_lost_io_permission() {
     assert_eq!(StatusCode::RegionNotReady, err.status_code());
 
     permit.0.store(true, Ordering::Release);
+    // Once the first delete is durable, the retry waits only for a delete of its own.
+    t.upload().await;
     t.run_through_upload(t.drop(logical), 1).await.unwrap();
     t.crash_and_reopen().await;
     assert!(t.logical_regions(t.physical()).await.is_empty());
@@ -505,9 +533,10 @@ async fn test_sync_region_retry_waits_for_removed_keys() {
         )
     };
     t.run_until_waiting(sync(), 1).await;
-    t.run_until_waiting(sync(), 1).await;
+    let mut retry = pin!(sync());
+    t.run_until_waiting(&mut retry, 1).await;
     t.upload().await;
-    finish(sync()).await.unwrap();
+    finish(retry).await.unwrap();
 }
 
 /// A repartition drops the copied SSTs only once the metadata rewritten from them is durable.
@@ -519,19 +548,9 @@ async fn test_sync_region_retry_waits_for_removed_keys() {
 async fn test_sync_region_waits_for_durable_metadata(#[case] has_source_keys: bool) {
     let mut t = WalEnv::enqueued().await;
     // The target is the region that is opened again after the crash.
-    let (target, source) = (t.physical(), RegionId::new(1, 7));
-    let source_logical = RegionId::new(3, 7);
-    t.create_physical_region(source).await;
-    t.run_with_uploads(t.create(&[(source, source_logical)]))
-        .await
-        .unwrap();
+    let target = t.physical();
+    let (source, source_logical) = t.create_flushed_source().await;
     let mito = t.env.mito();
-    mito.handle_request(
-        to_metadata_region_id(source),
-        RegionRequest::Flush(Default::default()),
-    )
-    .await
-    .unwrap();
     let target_metadata = to_metadata_region_id(target);
     if has_source_keys {
         t.put_source_key(target, source_logical).await;
@@ -563,5 +582,44 @@ async fn test_sync_region_waits_for_durable_metadata(#[case] has_source_keys: bo
     assert_eq!(ssts_before, sst_num());
 
     t.crash_and_reopen().await;
+    assert_eq!([t.logical()], *t.logical_regions(target).await);
+}
+
+/// A failed wait leaves no copied SST behind, and the next attempt copies them again.
+#[tokio::test]
+async fn test_sync_region_removes_copied_files_after_failed_wait() {
+    let t = WalEnv::enqueued().await;
+    let target = t.physical();
+    let (source, _) = t.create_flushed_source().await;
+    let permit = t.set_io_permit();
+    let mito = t.env.mito();
+    let target_metadata = to_metadata_region_id(target);
+    let sst_num = || mito.region_statistic(target_metadata).unwrap().sst_num;
+    let ssts_before = sst_num();
+
+    let metric = t.env.metric();
+    let sync = || {
+        metric.sync_region(
+            target,
+            SyncRegionFromRequest::FromRegion {
+                source_region_id: source,
+                parallelism: 1,
+            },
+        )
+    };
+    let err = {
+        let mut sync = pin!(sync());
+        t.run_until_waiting(&mut sync, 1).await;
+        assert!(sst_num() > ssts_before);
+        permit.0.store(false, Ordering::Release);
+        t.wal.seal_open_batch().await.unwrap_err();
+        finish(sync).await.unwrap_err()
+    };
+    assert_eq!(StatusCode::RegionNotReady, err.status_code());
+    assert_eq!(ssts_before, sst_num());
+
+    permit.0.store(true, Ordering::Release);
+    t.run_with_uploads(sync()).await.unwrap();
+    assert_eq!(ssts_before, sst_num());
     assert_eq!([t.logical()], *t.logical_regions(target).await);
 }
