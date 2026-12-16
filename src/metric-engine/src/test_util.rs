@@ -143,6 +143,20 @@ impl TestEnv {
         self.metric = MetricEngine::try_new(self.mito.clone(), config).unwrap();
     }
 
+    /// Replaces both engines with ones running over `log_store`, keeping the data home.
+    #[cfg(test)]
+    pub async fn restart_on_log_store<S: store_api::logstore::LogStore>(
+        &mut self,
+        log_store: std::sync::Arc<S>,
+    ) {
+        let mito_config = self.mito.mito_config().clone();
+        self.mito = self
+            .mito_env
+            .create_engine_with_log_store(mito_config, log_store)
+            .await;
+        self.metric = MetricEngine::try_new(self.mito.clone(), EngineConfig::default()).unwrap();
+    }
+
     /// Creates a new follower engine with the same config as the leader engine.
     pub async fn create_follower_engine(&mut self) -> (MitoEngine, MetricEngine) {
         let mito = self
