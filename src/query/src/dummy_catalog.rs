@@ -76,8 +76,8 @@ use crate::options::{FlowIncrementalMode, FlowQueryExtensions};
 const PROMETHEUS_METADATA_DISTINCT_MAX_BYTES: usize = 1024 * 1024;
 
 /// Returns the non-empty allowed ids of the single exact `__table_id`
-/// restriction in `filters`. Only equality and equality-OR predicates are
-/// accepted; every other shape, including native IN lists, is refused.
+/// restriction in `filters`. Equality, equality-OR, and standalone non-negated
+/// native IN lists of non-null UInt32 literals are accepted; every other shape is refused.
 pub(crate) fn table_id_restriction_ids(filters: &[Expr]) -> Option<Vec<TableId>> {
     let mut ids = None;
     for expr in filters
@@ -102,10 +102,8 @@ pub(crate) fn table_id_restriction_ids(filters: &[Expr]) -> Option<Vec<TableId>>
         }
         let values = if filter.is_eq() {
             vec![filter.literal_value()?]
-        } else if filter.is_or_eq_chain() {
-            filter.literal_list_values()?
         } else {
-            return None;
+            filter.literal_list_values()?
         };
         if values.is_empty() {
             return None;
@@ -1541,16 +1539,28 @@ mod tests {
 
     #[test]
     fn test_physical_metadata_distinct_requires_exact_u32_table_id_restriction() {
+        use datafusion_common::ScalarValue;
         use datafusion_expr::{col, lit};
 
         let table_id = || col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
         let eq = |id: u32| table_id().eq(lit(id));
         let or = |a: u32, b: u32| eq(a).or(eq(b));
+        let in_list =
+            |ids: &[u32]| table_id().in_list(ids.iter().map(|&id| lit(id)).collect(), false);
         assert_eq!(table_id_restriction_ids(&[eq(10)]), Some(vec![10]));
         assert_eq!(table_id_restriction_ids(&[or(10, 11)]), Some(vec![10, 11]));
         assert_eq!(
             table_id_restriction_ids(&[col("job").eq(lit("demo")), or(10, 11)]),
             Some(vec![10, 11])
+        );
+        assert_eq!(table_id_restriction_ids(&[in_list(&[10])]), Some(vec![10]));
+        assert_eq!(
+            table_id_restriction_ids(&[in_list(&[10, 11, 12, 13, 14])]),
+            Some(vec![10, 11, 12, 13, 14])
+        );
+        assert_eq!(
+            table_id_restriction_ids(&[col("job").eq(lit("demo")), in_list(&[10, 11, 12, 13])]),
+            Some(vec![10, 11, 12, 13])
         );
         assert_eq!(table_id_restriction_ids(&[]), None);
         for filters in [
@@ -1561,7 +1571,15 @@ mod tests {
             vec![table_id().gt(lit(10u32))],
             vec![table_id().eq(lit(10i64))],
             vec![table_id().eq(lit(10u32)).or(col("job").eq(lit("demo")))],
-            vec![table_id().in_list(vec![lit(10u32), lit(11u32)], false)],
+            vec![table_id().in_list(vec![lit(10u32), lit(11u32)], true)],
+            vec![table_id().in_list(Vec::<Expr>::new(), false)],
+            vec![table_id().in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false)],
+            vec![table_id().in_list(vec![lit(10u32), lit(11i64)], false)],
+            vec![table_id().in_list(vec![lit(10u32), col("job")], false)],
+            vec![in_list(&[10, 11]), in_list(&[10, 11])],
+            vec![in_list(&[10, 11]).or(eq(12))],
+            vec![eq(10).or(in_list(&[11, 12]))],
+            vec![in_list(&[10, 11]).or(col("job").eq(lit("demo")))],
         ] {
             assert_eq!(table_id_restriction_ids(&filters), None, "{filters:?}");
         }

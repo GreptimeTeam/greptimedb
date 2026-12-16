@@ -53,8 +53,9 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN,
 };
 
-/// Returns the non-empty allowed table ids of an exact `__table_id` equality or
-/// equality-OR restriction expression, refusing every other shape.
+/// Returns the non-empty allowed table ids of an exact `__table_id` equality,
+/// equality-OR, or standalone non-negated native IN restriction expression,
+/// refusing every other shape.
 fn table_id_restriction_ids(expr: &Expr) -> Option<Vec<TableId>> {
     let filter = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
         (name == TABLE_ID_COLUMN).then_some(DataType::UInt32)
@@ -64,10 +65,8 @@ fn table_id_restriction_ids(expr: &Expr) -> Option<Vec<TableId>> {
     }
     let values = if filter.is_eq() {
         vec![filter.literal_value()?]
-    } else if filter.is_or_eq_chain() {
-        filter.literal_list_values()?
     } else {
-        return None;
+        filter.literal_list_values()?
     };
     if values.is_empty() {
         return None;
@@ -981,11 +980,13 @@ mod tests {
                 .unwrap();
         }
         flush_region(&engine, region_id, None).await;
-        let put = write(10, 3, "c", 5000);
-        engine
-            .handle_request(region_id, RegionRequest::Put(put))
-            .await
-            .unwrap();
+        for (table, tsid, tag, ts) in [(10u32, 3u64, "c", 5000i64), (13, 5, "c", 5000)] {
+            let put = write(table, tsid, tag, ts);
+            engine
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
+        }
         flush_region(&engine, region_id, None).await;
         let version = region.version();
         let files = version
@@ -1158,19 +1159,152 @@ mod tests {
             vec![
                 col(time_name.as_str()).gt_eq(time_lit(1000)),
                 col(time_name.as_str()).lt_eq(time_lit(5000)),
-                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+                col(TABLE_ID_COLUMN).in_list(
+                    vec![lit(10u32), lit(11u32), lit(12u32), lit(14u32), lit(15u32)],
+                    false,
+                ),
             ],
             indexes.clone(),
         );
-        assert!(!has_allowed_table_id_filter(&context, &[10, 11]));
+        assert!(has_allowed_table_id_filter(&context, &[10, 11, 12, 14, 15]));
+        assert!(!has_allowed_table_id_filter(&context, &[10, 11, 12]));
+        assert!(!has_allowed_table_id_filter(&context, &[]));
+        assert!(!has_allowed_table_id_filter(
+            &context,
+            &[10, 11, 12, 13, 14, 15]
+        ));
+        assert!(!has_exact_table_id_filter(&context, 10));
         let ranges = context.partition_ranges();
-        assert!(
-            read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
-                .await
-                .unwrap()
-                .is_none(),
-            "native IN lists must fall back to the ordinary scan"
+        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("native IN lists are evaluated from the index");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        let mut rows = tag_rows(&batches);
+        rows.sort_unstable();
+        assert_eq!(
+            vec![
+                (10, "a".to_string()),
+                (10, "c".to_string()),
+                (11, "b".to_string()),
+                (12, "d".to_string())
+            ],
+            rows,
+            "the excluded same-tag third table must not leave the index read"
         );
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col("tag_0").eq(lit("c")),
+                col(TABLE_ID_COLUMN).in_list(
+                    vec![lit(10u32), lit(11u32), lit(12u32), lit(14u32), lit(15u32)],
+                    false,
+                ),
+            ],
+            indexes.clone(),
+        );
+        assert!(has_allowed_table_id_filter(&context, &[10, 11, 12, 14, 15]));
+        let ranges = context.partition_ranges();
+        let materialized = read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
+            .await
+            .unwrap()
+            .expect("native IN lists share the label filter on the index");
+        let LiveSeriesTagBatches {
+            batches,
+            reservation,
+        } = materialized;
+        assert_eq!(pool.reserved(), reservation.size());
+        assert_eq!(vec![(10, "c".to_string())], tag_rows(&batches));
+        drop(batches);
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+
+        let context = make_context(
+            vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32)], false),
+            ],
+            indexes.clone(),
+        );
+        assert!(has_exact_table_id_filter(&context, 10));
+        assert!(!has_exact_table_id_filter(&context, 11));
+
+        for filters in [
+            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], true)],
+            vec![col(TABLE_ID_COLUMN).in_list(Vec::<Expr>::new(), false)],
+            vec![
+                col(TABLE_ID_COLUMN)
+                    .in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false),
+            ],
+            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11i64)], false)],
+            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), col("tag_0")], false)],
+            vec![
+                col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+                col(TABLE_ID_COLUMN).eq(lit(12u32)),
+            ],
+            vec![
+                col(TABLE_ID_COLUMN)
+                    .in_list(vec![lit(10u32), lit(11u32)], false)
+                    .or(col(TABLE_ID_COLUMN).eq(lit(12u32))),
+            ],
+            vec![
+                col(TABLE_ID_COLUMN)
+                    .in_list(vec![lit(10u32), lit(11u32)], false)
+                    .or(col("tag_0").eq(lit("a"))),
+            ],
+        ] {
+            let mut predicates = vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+            ];
+            predicates.extend(filters.clone());
+            let context = make_context(predicates, indexes.clone());
+            assert!(
+                !has_allowed_table_id_filter(&context, &[10, 11]),
+                "{filters:?}"
+            );
+            assert!(!has_exact_table_id_filter(&context, 10), "{filters:?}");
+        }
+        for filters in [
+            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], true)],
+            vec![col(TABLE_ID_COLUMN).in_list(Vec::<Expr>::new(), false)],
+            vec![
+                col(TABLE_ID_COLUMN)
+                    .in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false),
+            ],
+            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11i64)], false)],
+            vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), col("tag_0")], false)],
+            vec![
+                col(TABLE_ID_COLUMN)
+                    .in_list(vec![lit(10u32), lit(11u32)], false)
+                    .or(col("tag_0").eq(lit("a"))),
+            ],
+        ] {
+            let mut predicates = vec![
+                col(time_name.as_str()).gt_eq(time_lit(1000)),
+                col(time_name.as_str()).lt_eq(time_lit(5000)),
+            ];
+            predicates.extend(filters.clone());
+            let context = make_context(predicates, indexes.clone());
+            let ranges = context.partition_ranges();
+            assert!(
+                read_live_series_tags(&context, &ranges, &[tag_id], &pool, max_bytes)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "unsupported native IN shapes must fall back to the ordinary scan: {filters:?}"
+            );
+        }
         assert_eq!(0, pool.reserved());
 
         let context = make_context(

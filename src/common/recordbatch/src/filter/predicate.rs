@@ -109,9 +109,7 @@ impl SimplePredicate {
                 };
                 let (regex, regex_negative) = Self::maybe_build_regex(op, literal).ok()?;
                 Some(Self::Comparison {
-                    literal: datafusion_common::utils::normalize_float_zero_scalar(literal.clone())
-                        .to_scalar()
-                        .ok()?,
+                    literal: Self::literal_scalar(literal)?,
                     op,
                     regex,
                     regex_negative,
@@ -139,6 +137,12 @@ impl SimplePredicate {
             Expr::Literal(ScalarValue::Boolean(value), _) => Some(Self::Constant(*value)),
             _ => None,
         }
+    }
+
+    fn literal_scalar(literal: &ScalarValue) -> Option<Scalar<ArrayRef>> {
+        datafusion_common::utils::normalize_float_zero_scalar(literal.clone())
+            .to_scalar()
+            .ok()
     }
 
     fn check_column(expr: &Expr, column_type: Option<&DataType>) -> Option<()> {
@@ -780,6 +784,69 @@ mod tests {
         ] {
             assert!(SimpleFilterEvaluator::try_new(&expr).is_none(), "{expr}");
         }
+    }
+
+    #[test]
+    fn uint32_in_list_is_a_standalone_equality_list() {
+        let column_type = |name: &str| (name == "__table_id").then_some(DataType::UInt32);
+        let in_list =
+            col("__table_id").in_list(vec![lit(10u32), lit(11u32), lit(12u32), lit(13u32)], false);
+        let evaluator =
+            SimpleFilterEvaluator::try_new_with_column_type(&in_list, &column_type).unwrap();
+        assert!(!evaluator.is_or_eq_chain());
+        assert_eq!(
+            evaluator.literal_list_values().unwrap(),
+            vec![
+                Value::UInt32(10),
+                Value::UInt32(11),
+                Value::UInt32(12),
+                Value::UInt32(13),
+            ]
+        );
+        let input: ArrayRef = Arc::new(UInt32Array::from(vec![
+            Some(9),
+            Some(10),
+            None,
+            Some(13),
+            Some(14),
+        ]));
+        assert_eq!(
+            evaluator.evaluate_array(&input).unwrap(),
+            BooleanBuffer::from(vec![false, true, false, true, false])
+        );
+
+        let mixed = in_list.clone().or(col("__table_id").eq(lit(14u32)));
+        let mixed = SimpleFilterEvaluator::try_new_with_column_type(&mixed, &column_type).unwrap();
+        assert!(mixed.literal_list_values().is_none());
+
+        for expr in [
+            col("__table_id").in_list(vec![lit(10u32), lit(11u32)], true),
+            col("__table_id").in_list(Vec::<Expr>::new(), false),
+            col("__table_id").in_list(vec![lit(10u32), lit(ScalarValue::UInt32(None))], false),
+            col("__table_id").in_list(vec![lit(10u32), lit(11i64)], false),
+            col("__table_id").in_list(vec![lit(10u32), col("other")], false),
+        ] {
+            assert!(
+                SimpleFilterEvaluator::try_new_with_column_type(&expr, &column_type).is_none(),
+                "{expr}"
+            );
+        }
+        assert!(
+            SimpleFilterEvaluator::try_new_with_column_type(&in_list, &|_| Some(DataType::Int64))
+                .is_none()
+        );
+        assert_eq!(
+            SimpleFilterEvaluator::try_new(&in_list)
+                .unwrap()
+                .literal_list_values()
+                .unwrap(),
+            vec![
+                Value::UInt32(10),
+                Value::UInt32(11),
+                Value::UInt32(12),
+                Value::UInt32(13),
+            ]
+        );
     }
 
     #[test]
