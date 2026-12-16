@@ -2141,10 +2141,20 @@ async fn check_two_source_segregation(
         capture.finalize.len(),
         capture.finalize.iter().map(own_tree).collect::<Vec<_>>()
     );
+    // An operand may reach the division directly or through one unary `SeriesRepartitionExec`
+    // wrapping its Final.
     let parent_children: Vec<Arc<dyn ExecutionPlan>> = parent_plan
         .children()
         .into_iter()
-        .map(|child| Arc::clone(through_cooperative(child)))
+        .map(|child| {
+            let child = through_cooperative(child);
+            let wrapped = child.children();
+            if child.is::<SeriesRepartitionExec>() && wrapped.len() == 1 {
+                Arc::clone(through_cooperative(wrapped[0]))
+            } else {
+                Arc::clone(child)
+            }
+        })
         .collect();
     assert_eq!(
         2,
