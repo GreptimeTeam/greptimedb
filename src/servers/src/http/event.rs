@@ -42,6 +42,10 @@ use pipeline::{ContextReq, GreptimePipelineParams, PipelineContext, PipelineDefi
 use prometheus::{HistogramVec, IntCounterVec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Map, Value as JsonValue, json};
+use servers_api::error::{
+    Error, InvalidParameterSnafu, OtherSnafu, ParseJsonSnafu, PipelineSnafu, Result,
+    status_code_to_http_status,
+};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use simd_json::Buffers;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -50,10 +54,6 @@ use strum::{EnumIter, IntoEnumIterator};
 use table::table_reference::TableReference;
 use vrl::value::{KeyString, Value as VrlValue};
 
-use crate::error::{
-    Error, InvalidParameterSnafu, OtherSnafu, ParseJsonSnafu, PipelineSnafu, Result,
-    status_code_to_http_status,
-};
 use crate::http::HttpResponse;
 use crate::http::header::constants::{
     GREPTIME_LOG_PIPELINE_NAME_HEADER_NAME, GREPTIME_PIPELINE_NAME_HEADER_NAME,

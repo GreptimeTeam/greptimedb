@@ -64,6 +64,10 @@ use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use servers_api::error::{
+    CollectRecordbatchSnafu, ConvertScalarValueSnafu, DataFusionSnafu, Error, InvalidQuerySnafu,
+    NotSupportedSnafu, ParseTimestampSnafu, Result, TableNotFoundSnafu, UnexpectedResultSnafu,
+};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use session::hints::PROMQL_ROLLUP_CACHE_NOCACHE;
 use snafu::{Location, OptionExt, ResultExt, ensure};
@@ -78,10 +82,6 @@ use table::requests::{
 };
 
 pub use super::result::prometheus_resp::{PromSampleValue, PrometheusJsonResponse};
-use crate::error::{
-    CollectRecordbatchSnafu, ConvertScalarValueSnafu, DataFusionSnafu, Error, InvalidQuerySnafu,
-    NotSupportedSnafu, ParseTimestampSnafu, Result, TableNotFoundSnafu, UnexpectedResultSnafu,
-};
 use crate::http::authorize::{first_non_empty, select_database};
 use crate::http::header::collect_plan_metrics;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;

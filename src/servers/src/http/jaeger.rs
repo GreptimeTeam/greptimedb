@@ -33,12 +33,12 @@ use common_telemetry::{debug, error, tracing, warn};
 use headers::UserAgent;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value as JsonValue;
+use servers_api::error::{
+    CollectRecordbatchSnafu, Error, InvalidJaegerQuerySnafu, Result, status_code_to_http_status,
+};
 use session::context::{Channel, QueryContext};
 use snafu::{OptionExt, ResultExt};
 
-use crate::error::{
-    CollectRecordbatchSnafu, Error, InvalidJaegerQuerySnafu, Result, status_code_to_http_status,
-};
 use crate::http::HttpRecordsOutput;
 use crate::http::extractor::TraceTableName;
 use crate::metrics::METRIC_JAEGER_QUERY_ELAPSED;

@@ -41,6 +41,9 @@ use futures::FutureExt;
 use http::{HeaderValue, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use servers_api::error::{
+    AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result,
+};
 use session::context::QueryContext;
 use snafu::{ResultExt, ensure};
 use tokio::sync::Mutex;
@@ -58,7 +61,6 @@ use self::result::table_result::TableResponse;
 use crate::batcher::BatchingProtocol;
 use crate::batcher::logical_table::LogicalTablePendingRowsBatcher;
 use crate::elasticsearch;
-use crate::error::{AlreadyStartedSnafu, Error, InternalIoSnafu, InvalidHeaderValueSnafu, Result};
 use crate::http::influxdb::{influxdb_health, influxdb_ping, influxdb_write_v1, influxdb_write_v2};
 use crate::http::listener::HttpListener;
 use crate::http::otlp::OtlpState;

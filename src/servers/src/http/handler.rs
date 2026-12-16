@@ -39,6 +39,10 @@ use futures::{FutureExt, StreamExt};
 use query::parser::{PromQuery, lookback_or_default};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use servers_api::error::{
+    CollectRecordbatchSnafu, FailedToParseQuerySnafu, InvalidQuerySnafu, Result,
+    log_error_if_necessary,
+};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use sql::dialect::GreptimeDbDialect;
@@ -46,10 +50,6 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 use tokio::sync::{Notify, watch};
 
-use crate::error::{
-    CollectRecordbatchSnafu, FailedToParseQuerySnafu, InvalidQuerySnafu, Result,
-    log_error_if_necessary,
-};
 use crate::http::authorize::{first_non_empty, parse_db_selector, select_database};
 use crate::http::header::collect_plan_metrics;
 use crate::http::result::arrow_result::ArrowResponse;

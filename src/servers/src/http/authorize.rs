@@ -38,11 +38,6 @@ use servers_api::http::authorize::{Password, Username, decode_basic};
 use session::context::{QueryContext, QueryContextBuilder};
 use snafu::{OptionExt, ResultExt, ensure};
 
-use crate::error::{
-    self, AuthSnafu, InvalidAuthHeaderInvisibleASCIISnafu, InvalidAuthHeaderSnafu,
-    InvalidParameterSnafu, NotFoundAuthHeaderSnafu, NotFoundInfluxAuthSnafu, Result,
-    UnsupportedAuthSchemeSnafu, UrlDecodeSnafu,
-};
 use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
 use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
@@ -51,6 +46,11 @@ use crate::http::{
     AUTHORIZATION_HEADER, HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH, PUBLIC_API_PREFIX, is_namespace,
 };
 use crate::influxdb::{is_influxdb_request, is_influxdb_v2_request};
+use servers_api::error::{
+    self, AuthSnafu, InvalidAuthHeaderInvisibleASCIISnafu, InvalidAuthHeaderSnafu,
+    InvalidParameterSnafu, NotFoundAuthHeaderSnafu, NotFoundInfluxAuthSnafu, Result,
+    UnsupportedAuthSchemeSnafu, UrlDecodeSnafu,
+};
 
 /// AuthState is a holder state for [`UserProviderRef`]
 /// during [`check_http_auth`] function in axum's middleware

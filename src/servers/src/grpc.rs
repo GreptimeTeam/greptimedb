@@ -30,6 +30,9 @@ use common_telemetry::{error, info, warn};
 use futures::FutureExt;
 use http::{HeaderName, Method};
 use otel_arrow_rust::proto::opentelemetry::arrow::v1::arrow_metrics_service_server::ArrowMetricsServiceServer;
+use servers_api::error::{
+    AlreadyStartedSnafu, InternalSnafu, Result, StartGrpcSnafu, TcpBindSnafu,
+};
 use snafu::{OptionExt, ResultExt, ensure};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -42,7 +45,6 @@ use tonic::{Request, Response};
 use tonic_reflection::server::v1::{ServerReflection, ServerReflectionServer};
 use tower_http::cors::{AllowHeaders, CorsLayer};
 
-use crate::error::{AlreadyStartedSnafu, InternalSnafu, Result, StartGrpcSnafu, TcpBindSnafu};
 use crate::grpc::memory_limit::MemoryLimiterExtensionService;
 use crate::http::cors_allow_origin;
 use crate::install_default_crypto_provider;

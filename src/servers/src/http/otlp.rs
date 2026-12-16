@@ -36,11 +36,11 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::PipelineWay;
 use prost::Message;
+use servers_api::error::{self, PipelineSnafu, Result};
 use session::context::{Channel, QueryContext};
 use session::protocol_ctx::{MetricType, OtlpMetricCtx, ProtocolCtx};
 use snafu::prelude::*;
 
-use crate::error::{self, PipelineSnafu, Result};
 use crate::http::extractor::{
     LogTableName, OtlpMetricOptions, PipelineInfo, SelectInfoWrapper, TraceTableName,
 };
