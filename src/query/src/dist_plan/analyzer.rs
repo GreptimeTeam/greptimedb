@@ -730,7 +730,7 @@ impl PlanRewriter {
                     .schema()
                     .columns()
                     .into_iter()
-                    .filter(|column| column.name().as_str() == retained)
+                    .filter(|column| column.name() == retained)
                     .collect::<BTreeSet<_>>();
                 for (key, alias_set) in part_cols.iter_mut() {
                     *alias_set = if key.as_str() == retained {
