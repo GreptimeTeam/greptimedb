@@ -23,6 +23,7 @@ use std::time::Duration;
 use api::region::RegionResponse;
 use api::v1::Rows;
 use common_error::ext::{BoxedError, ErrorExt};
+use common_error::status_code::StatusCode;
 use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use futures_util::FutureExt;
@@ -131,7 +132,7 @@ impl WalEnv {
         (1..)
             .take_while(|waits| {
                 let wait = self.wal.wait_for_durability_waits(*waits);
-                wait.now_or_never().is_some()
+                wait.now_or_never().map(Result::unwrap).is_some()
             })
             .count()
     }
@@ -216,7 +217,7 @@ impl WalEnv {
             .await
     }
 
-    async fn write(&self, region_id: RegionId) {
+    async fn try_write(&self, region_id: RegionId) -> DdlResult {
         let request = RegionRequest::Put(RegionPutRequest {
             skip_wal: false,
             rows: Rows {
@@ -226,8 +227,27 @@ impl WalEnv {
             hint: None,
             partition_expr_version: None,
         });
-        let response = finish(self.env.metric().handle_request(region_id, request)).await;
-        assert_eq!(1, response.unwrap().affected_rows);
+        finish(self.env.metric().handle_request(region_id, request)).await
+    }
+
+    async fn write(&self, region_id: RegionId) {
+        assert_eq!(1, self.try_write(region_id).await.unwrap().affected_rows);
+    }
+
+    /// Leaves the key of a logical region of another physical region in an SST of `target`, as an
+    /// earlier attempt of a repartition does.
+    async fn put_source_key(&self, target: RegionId, source_logical: RegionId) {
+        let mito = self.env.mito();
+        let key = MetadataRegion::concat_region_key(source_logical);
+        let put = MetadataRegion::build_put_request_from_iter([(key, String::new())].into_iter());
+        let target_metadata = to_metadata_region_id(target);
+        mito.handle_request(target_metadata, RegionRequest::Put(put))
+            .await
+            .unwrap();
+        self.upload().await;
+        mito.handle_request(target_metadata, RegionRequest::Flush(Default::default()))
+            .await
+            .unwrap();
     }
 
     /// Creates and uploads the logical regions on the default physical region.
@@ -316,7 +336,19 @@ async fn test_drop_waits_for_durable_metadata() {
     let mut t = WalEnv::enqueued().await;
     let logical = t.logical();
     t.init_logical_regions(&[logical]).await;
-    t.run_through_upload(t.drop(logical), 1).await.unwrap();
+    {
+        let mut drop = pin!(t.drop(logical));
+        t.run_until_waiting(&mut drop, 1).await;
+        // Recovering the physical region takes the locks of its logical regions.
+        let metric = t.env.metric();
+        let lock = metric
+            .inner
+            .metadata_region
+            .write_lock_logical_region(logical);
+        lock.now_or_never().expect("the DROP holds it").unwrap();
+        t.upload().await;
+        finish(drop).await.unwrap();
+    }
 
     t.crash_and_reopen().await;
     assert!(t.logical_regions(t.physical()).await.is_empty());
@@ -359,6 +391,7 @@ async fn test_drop_retries_after_lost_io_permission() {
     };
     // The DDL procedure retries it.
     assert!(err.retry_hint().is_retryable(), "{err:?}");
+    assert_eq!(StatusCode::RegionNotReady, err.status_code());
 
     permit.0.store(true, Ordering::Release);
     t.run_through_upload(t.drop(logical), 1).await.unwrap();
@@ -373,7 +406,11 @@ async fn test_ddl_fails_when_wal_stops() {
     let mut create = pin!(t.create(&region_ids));
     t.run_until_waiting(&mut create, 1).await;
     t.wal.crash().await;
-    finish(create).await.unwrap_err();
+    let err = finish(create).await.unwrap_err();
+    // The same as for a failed append.
+    let append_err = t.try_write(t.logical()).await.unwrap_err();
+    assert_eq!(append_err.status_code(), err.status_code());
+    assert_eq!(append_err.retry_hint(), err.retry_hint());
 }
 
 #[tokio::test]
@@ -426,9 +463,9 @@ async fn test_ddl_returns_when_physical_region_goes_away(#[case] request: Option
     t.run_until_waiting(&mut create, 1).await;
 
     match request {
+        // A drop uploads the open batch with its release, a close uploads nothing.
         Some(request) => {
-            // Dropping a region also waits for an upload, of its release.
-            t.run_with_uploads(metric.handle_request(t.physical(), request))
+            finish(metric.handle_request(t.physical(), request))
                 .await
                 .unwrap();
         }
@@ -449,6 +486,30 @@ async fn test_durable_mode_does_not_wait() {
     assert_eq!(0, t.durability_waits());
 }
 
+/// A retry finds no source keys to remove, but the removal of the first attempt may not be durable.
+#[tokio::test]
+async fn test_sync_region_retry_waits_for_removed_keys() {
+    let t = WalEnv::enqueued().await;
+    let (target, source) = (t.physical(), RegionId::new(1, 7));
+    t.create_physical_region(source).await;
+    t.put_source_key(target, RegionId::new(3, 7)).await;
+
+    let metric = t.env.metric();
+    let sync = || {
+        metric.sync_region(
+            target,
+            SyncRegionFromRequest::FromRegion {
+                source_region_id: source,
+                parallelism: 1,
+            },
+        )
+    };
+    t.run_until_waiting(sync(), 1).await;
+    t.run_until_waiting(sync(), 1).await;
+    t.upload().await;
+    finish(sync()).await.unwrap();
+}
+
 /// A repartition drops the copied SSTs only once the metadata rewritten from them is durable.
 #[rstest::rstest]
 #[case::empty_target(false)]
@@ -465,18 +526,15 @@ async fn test_sync_region_waits_for_durable_metadata(#[case] has_source_keys: bo
         .await
         .unwrap();
     let mito = t.env.mito();
-    let flush =
-        |region_id| mito.handle_request(region_id, RegionRequest::Flush(Default::default()));
-    flush(to_metadata_region_id(source)).await.unwrap();
+    mito.handle_request(
+        to_metadata_region_id(source),
+        RegionRequest::Flush(Default::default()),
+    )
+    .await
+    .unwrap();
     let target_metadata = to_metadata_region_id(target);
     if has_source_keys {
-        let key = MetadataRegion::concat_region_key(source_logical);
-        let put = MetadataRegion::build_put_request_from_iter([(key, String::new())].into_iter());
-        mito.handle_request(target_metadata, RegionRequest::Put(put))
-            .await
-            .unwrap();
-        t.upload().await;
-        flush(target_metadata).await.unwrap();
+        t.put_source_key(target, source_logical).await;
     }
     let sst_num = || mito.region_statistic(target_metadata).unwrap().sst_num;
     let ssts_before = sst_num();

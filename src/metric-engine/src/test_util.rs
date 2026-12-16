@@ -144,7 +144,6 @@ impl TestEnv {
     }
 
     /// Replaces both engines with ones running over `log_store`, keeping the data home.
-    #[cfg(test)]
     pub async fn restart_on_log_store<S: store_api::logstore::LogStore>(
         &mut self,
         log_store: std::sync::Arc<S>,

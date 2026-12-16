@@ -196,6 +196,7 @@ use crate::wal::entry_distributor::{
     DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE, build_wal_entry_distributor_and_receivers,
 };
 use crate::wal::raw_entry_reader::{LogStoreRawEntryReader, RawEntryReader};
+use crate::wal::{DurabilityBarrierFactory, Wal};
 use crate::worker::WorkerGroup;
 
 pub const MITO_ENGINE_NAME: &str = "mito";
@@ -270,6 +271,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             self.plugins,
         )
         .await?;
+        let durability_barriers = Wal::new(self.log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(self.log_store));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
@@ -290,6 +292,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             workers,
             config,
             wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
+            durability_barriers: RwLock::new(Some(durability_barriers)),
             scan_memory_tracker,
             region_hook,
             sketch_read_handler,
@@ -385,6 +388,15 @@ impl MitoEngine {
     /// Returns the node-lease permission used to fence object-store WAL I/O.
     pub fn object_store_wal_io_permit(&self) -> Arc<dyn ObjectStoreWalIoPermit> {
         self.inner.workers.node_lease_permit()
+    }
+
+    /// Waits until the writes to the region that returned before this call are durable.
+    ///
+    /// Only a WAL that acknowledges an append before it is durable makes it wait, see
+    /// [`LogStore::wait_durable`]. The wait holds neither the region nor its worker, so the region
+    /// can be written, closed or dropped meanwhile.
+    pub async fn wait_region_durable(&self, region_id: RegionId) -> Result<()> {
+        self.inner.wait_region_durable(region_id).await
     }
 
     /// Returns what the engine notifies when it needs the leases of a heartbeat sent from now on,
@@ -1138,6 +1150,9 @@ struct EngineInner {
     /// The Wal raw entry reader. `None` once the engine is stopped, so that it no longer holds
     /// the log store and the owner of the log store can close it.
     wal_raw_entry_reader: RwLock<Option<Arc<dyn RawEntryReader>>>,
+    /// Waits for the WAL of a region to be durable. `None` once the engine is stopped, for the same
+    /// reason as `wal_raw_entry_reader`.
+    durability_barriers: RwLock<Option<DurabilityBarrierFactory>>,
     /// Memory tracker for table scans.
     scan_memory_tracker: QueryMemoryTracker,
     /// The region hook (if any) registered via plugins; exposed for the GC worker
@@ -1197,6 +1212,7 @@ impl EngineInner {
         self.workers.stop().await?;
         // Release the log store once the workers no longer use it.
         let _ = self.wal_raw_entry_reader.write().unwrap().take();
+        let _ = self.durability_barriers.write().unwrap().take();
         Ok(())
     }
 
@@ -1207,6 +1223,20 @@ impl EngineInner {
             .unwrap()
             .clone()
             .context(EngineStoppedSnafu)
+    }
+
+    /// See [MitoEngine::wait_region_durable].
+    async fn wait_region_durable(&self, region_id: RegionId) -> Result<()> {
+        let (barrier, last_entry_id) = {
+            let region = self.find_region(region_id)?;
+            let barriers = self.durability_barriers.read().unwrap();
+            let barriers = barriers.as_ref().context(EngineStoppedSnafu)?;
+            (
+                barriers(region_id, &region.provider),
+                region.version_control.current().last_entry_id,
+            )
+        };
+        barrier.wait(last_entry_id).await
     }
 
     fn find_region(&self, region_id: RegionId) -> Result<MitoRegionRef> {
@@ -2296,6 +2326,7 @@ impl MitoEngine {
         config.sanitize(data_home)?;
 
         let config = Arc::new(config);
+        let durability_barriers = Wal::new(log_store.clone()).durability_barrier_factory();
         let wal_raw_entry_reader = Arc::new(LogStoreRawEntryReader::new(log_store.clone()));
         let total_memory = get_total_memory_bytes().max(0) as u64;
         let scan_memory_limit = config.scan_memory_limit.resolve(total_memory) as usize;
@@ -2328,6 +2359,7 @@ impl MitoEngine {
                 .await?,
                 config,
                 wal_raw_entry_reader: RwLock::new(Some(wal_raw_entry_reader)),
+                durability_barriers: RwLock::new(Some(durability_barriers)),
                 scan_memory_tracker,
                 region_hook: None,
                 sketch_read_handler: None,

@@ -59,6 +59,8 @@ pub type WalEntryStream<'a> = BoxStream<'a, Result<(EntryId, WalEntry)>>;
 /// names such an id would skip the entries assigned again after a restart.
 /// A catchup from a remote WAL calls it before it replays, so the entries the
 /// region acknowledged on this node are durable before the replay reads the WAL.
+/// [`MitoEngine::wait_region_durable`](crate::engine::MitoEngine::wait_region_durable)
+/// exposes it to callers outside the engine.
 #[derive(Clone)]
 pub(crate) struct DurabilityBarrier(
     Arc<dyn Fn(EntryId) -> BoxFuture<'static, Result<()>> + Send + Sync>,
@@ -82,6 +84,10 @@ impl std::fmt::Debug for DurabilityBarrier {
         f.write_str("DurabilityBarrier")
     }
 }
+
+/// Returns the [DurabilityBarrier] of any region, without naming the type of the log store.
+pub(crate) type DurabilityBarrierFactory =
+    Arc<dyn Fn(RegionId, &Provider) -> DurabilityBarrier + Send + Sync>;
 
 /// Write ahead log.
 ///
@@ -200,6 +206,10 @@ impl<S: LogStore> Wal<S> {
                     .context(WaitWalDurableSnafu { region_id })
             })
         }))
+    }
+
+    pub(crate) fn durability_barrier_factory(self) -> DurabilityBarrierFactory {
+        Arc::new(move |region_id, provider| self.durability_barrier(region_id, provider))
     }
 
     /// Checks that the log store holds the WAL history of the region through
