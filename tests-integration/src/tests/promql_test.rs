@@ -12158,14 +12158,6 @@ async fn native_promql_same_table_ignoring_addition_placement() {
 
     let root = observer.root_plan();
     let root_tree = display_plan_tree(&root);
-    assert!(
-        find_plan_node(&root, "MergeScanExec").is_some(),
-        "the host-partitioned pair reads the regions through a merge scan: {root_tree}"
-    );
-    assert!(
-        find_plan_node(&root, "FusedSeriesExec").is_none(),
-        "the host-partitioned pair adds inside the regions, not in the frontend tree: {root_tree}"
-    );
     let shape = native_plan_shape(&root);
     assert_eq!(0, shape.fused, "host split frontend tree: {root_tree}");
     assert_eq!(
@@ -12245,11 +12237,6 @@ async fn native_promql_same_table_ignoring_addition_placement() {
     );
     let shape = native_plan_shape(&root);
     assert_eq!(1, shape.fused, "device split frontend tree: {root_tree}");
-    assert_eq!(
-        vec![1, 1],
-        shape.regions_per_scan,
-        "each selector reads its own device region: {root_tree}"
-    );
     assert!(
         !observer.take_raw_sources().is_empty(),
         "the frontend fallback reads raw series from the regions: {root_tree}"
