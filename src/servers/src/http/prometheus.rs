@@ -1930,6 +1930,12 @@ fn exact_metric_name(name_matchers: &[Matcher]) -> Result<Option<String>> {
         }
         exact = Some(matcher.value.clone());
     }
+    if exact.is_none() && name_matchers.len() > 1 {
+        return InvalidQuerySnafu {
+            reason: "multiple metric name matchers require an exact metric name".to_string(),
+        }
+        .fail();
+    }
     Ok(exact)
 }
 
@@ -2073,12 +2079,7 @@ fn normalize_match_selector(
                 && selector.matchers.or_matchers.is_empty()
                 && name_matchers.len() == 1
                 && name_matchers[0].op != MatchOp::Equal
-                && !name_matchers[0].is_match("")
-                && !selector
-                    .matchers
-                    .matchers
-                    .iter()
-                    .any(|matcher| matcher.name == FIELD_NAME_LABEL);
+                && !name_matchers[0].is_match("");
             if !expandable {
                 return Err(error);
             }
@@ -2960,13 +2961,7 @@ mod tests {
                         && selector.name_matchers[0].op != MatchOp::Equal
                         && !selector.name_matchers[0].is_match("")
                         && selector.vector_selector.as_ref().is_some_and(|selector| {
-                            selector.name.is_none()
-                                && selector.matchers.or_matchers.is_empty()
-                                && !selector
-                                    .matchers
-                                    .matchers
-                                    .iter()
-                                    .any(|matcher| matcher.name == FIELD_NAME_LABEL)
+                            selector.name.is_none() && selector.matchers.or_matchers.is_empty()
                         });
                     if !expandable {
                         return InvalidQuerySnafu {

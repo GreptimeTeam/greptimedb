@@ -10815,11 +10815,58 @@ async fn test_prometheus_series_regex_offset_expansion() {
         "{body}"
     );
 
-    // An authorized Narthex target, a second name matcher, and an `or` clause
-    // never become new legacy expansion work, and the offset is never dropped.
+    // Without an exact target, multiple non-equality name matchers are rejected
+    // instead of returning an empty result or expanding as a legacy query.
+    let (status, body) = post_form(
+        &client,
+        "/v1/prometheus/api/v1/series",
+        &[
+            (
+                "match[]",
+                r#"{__name__=~"flat_metric", __name__=~"flat_denied"}"#,
+            ),
+            ("start", "400"),
+            ("end", "410"),
+        ],
+    )
+    .await;
+    assert_eq!(StatusCode::BAD_REQUEST, status, "{body}");
+
+    // A single name regex with a field matcher stays on the legacy flat path:
+    // the authorized metric is expanded while the field matcher and offset are
+    // retained, so the real value column matches and the denied metric is excluded.
+    let (status, body) = post_form(
+        &client,
+        "/v1/prometheus/api/v1/series",
+        &[
+            (
+                "match[]",
+                r#"{__name__=~"flat_(metric|denied)", __field__="greptime_value"} offset 1m"#,
+            ),
+            ("start", "400"),
+            ("end", "410"),
+        ],
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        vec![label_map(&[
+            ("__name__", "flat_metric"),
+            ("job", "demo"),
+            ("pod", "flat_pod"),
+        ])],
+        series_of(&body),
+        "{body}"
+    );
+
+    // An authorized Narthex target, a second name matcher, a field matcher, and
+    // an `or` clause never become new legacy expansion work, and the offset is
+    // never dropped.
     for selector in [
         r#"{__name__=~"nx_metric"} offset 1m"#,
         r#"{__name__=~"nx_metric|flat_metric"} offset 1m"#,
+        r#"{__name__=~"nx_metric", __field__="greptime_value"} offset 1m"#,
+        r#"{__name__=~"nx_metric|flat_metric", __field__="greptime_value"} offset 1m"#,
         r#"{__name__=~"flat_metric", __name__=~"flat_denied"} offset 1m"#,
         r#"{__name__=~"flat_metric" or job="demo"} offset 1m"#,
     ] {
