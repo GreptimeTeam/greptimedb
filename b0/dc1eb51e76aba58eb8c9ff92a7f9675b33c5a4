@@ -1,0 +1,51 @@
+src/common/query/src/promql_annotations.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 18
+Cargo.toml
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 139,146,403,410
+src/common/query/src/series_frame.rs
+  s_65c3d8db9d2f8f::t_5ccda9c543c204 46,1216,1368
+src/common/query/src/request/initial_remote_dyn_filter_reg.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 19-21
+src/common/query/src/native_histogram/encoding.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 21
+  s_65c3d8db9d2f8f::t_3f10b82166bf62 22-24
+src/common/query/src/count_distinct_wildcard.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 17
+  s_65c3d8db9d2f8f::t_3f10b82166bf62 22
+src/common/query/Cargo.toml
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 8,11,26-27,30,32-34
+  s_65c3d8db9d2f8f::t_5ccda9c543c204 51
+src/common/query/src/lib.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 41
+src/common/query/src/native_histogram.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 28,32-33,150
+src/common/query/src/logical_plan.rs
+  s_65c3d8db9d2f8f::t_3f10b82166bf62 25
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 20-21
+src/common/query/src/request.rs
+  s_65c3d8db9d2f8f::t_5ccda9c543c204 25,236,423,701,826,943
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 24,28,30-33
+src/common/query/src/stream.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 22-26
+  s_65c3d8db9d2f8f::t_714c89fedf97c0 27-28
+src/common/query/src/logical_plan/expr.rs
+  s_65c3d8db9d2f8f::t_d3b884e68b1073 18
+Cargo.lock
+  s_65c3d8db9d2f8f::t_553d66289f65cb 2849,2852,2854-2856
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b0dc1eb51e76aba58eb8c9ff92a7f9675b33c5a4",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
