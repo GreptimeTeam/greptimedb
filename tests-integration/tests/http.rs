@@ -10449,6 +10449,46 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     route.take_promql_executions();
     check_ownership(&client).await;
 
+    let bulk_names = (0..129)
+        .map(|i| format!("nx_bulk_{i:03}"))
+        .collect::<Vec<_>>();
+    let bulk_series = bulk_names
+        .iter()
+        .map(|name| prom_series(name, &[("job", "demo"), ("pod", "pod_a")], 1.0, 1000))
+        .collect::<Vec<_>>();
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy_renamed&experimental_narthex=true",
+        bulk_series,
+    )
+    .await;
+    let mut expected_bulk = bulk_names
+        .iter()
+        .map(|name| {
+            label_map(&[
+                ("__name__", name.as_str()),
+                ("job", "demo"),
+                ("pod", "pod_a"),
+            ])
+        })
+        .collect::<Vec<_>>();
+    expected_bulk.sort();
+
+    // `req_a` has the same labels and stays outside the name regex.
+    let bulk_path = r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_bulk_.*",job="demo"}&start=0&end=10000"#;
+    let (status, body) = get(&client, bulk_path).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(expected_bulk, series_of(&body), "{body}");
+    flush_table(&client, "nx_bulk_000").await;
+    let (status, body) = get(&client, bulk_path).await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(expected_bulk, series_of(&body), "{body}");
+    assert_eq!(
+        0,
+        route.take_promql_executions(),
+        "bulk Narthex series discovery must not execute PromQL"
+    );
+
     instance.guard.remove_all().await;
 }
 
