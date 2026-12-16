@@ -205,6 +205,7 @@ mod tests {
     use datafusion_expr::Operator;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
+    use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
     use table::metadata::{TableInfoBuilder, TableMetaBuilder};
     use table::table::adapter::DfTableProviderAdapter;
     use table::test_util::EmptyTable;
@@ -285,6 +286,18 @@ mod tests {
     }
 
     fn metric_table(tag_names: &[&str], unit: TimeUnit) -> TableRef {
+        metric_table_with_table_id(tag_names, unit, false)
+    }
+
+    fn physical_metric_table(tag_names: &[&str], unit: TimeUnit) -> TableRef {
+        metric_table_with_table_id(tag_names, unit, true)
+    }
+
+    fn metric_table_with_table_id(
+        tag_names: &[&str],
+        unit: TimeUnit,
+        with_table_id: bool,
+    ) -> TableRef {
         let mut columns = tag_names
             .iter()
             .map(|name| ColumnSchema::new(*name, ConcreteDataType::string_datatype(), false))
@@ -301,13 +314,25 @@ mod tests {
             ConcreteDataType::float64_datatype(),
             true,
         ));
-        let schema = Arc::new(Schema::new(columns));
         let value_index = tag_names.len() + 1;
+        if with_table_id {
+            columns.push(ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ConcreteDataType::uint32_datatype(),
+                false,
+            ));
+        }
+        let schema = Arc::new(Schema::new(columns));
+        let next_column_id = if with_table_id {
+            value_index + 2
+        } else {
+            value_index + 1
+        };
         let meta = TableMetaBuilder::empty()
             .schema(schema)
             .primary_key_indices((0..tag_names.len()).collect())
             .value_indices(vec![value_index])
-            .next_column_id((value_index + 1) as u32)
+            .next_column_id(next_column_id as u32)
             .build()
             .unwrap();
         let info = TableInfoBuilder::default()
@@ -508,5 +533,100 @@ mod tests {
             bound_literals(predicate, TimeUnit::Millisecond),
             vec![(Operator::GtEq, 0)]
         );
+    }
+
+    #[test]
+    fn physical_metadata_plan_projects_table_id_with_tags_through_distinct() {
+        let table = physical_metric_table(&["host", "zone"], TimeUnit::Millisecond);
+        let plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec![
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
+                "host".to_string(),
+                "zone".to_string(),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "host", "zone"]
+        );
+        assert!(matches!(&plan, LogicalPlan::Distinct(_)));
+        assert!(filter_below_distinct(&plan).is_none());
+        assert!(matches!(
+            projection_input(distinct_input(&plan)),
+            LogicalPlan::TableScan(_)
+        ));
+    }
+
+    #[test]
+    fn physical_metadata_plan_without_tags_projects_only_table_id() {
+        let table = physical_metric_table(&[], TimeUnit::Millisecond);
+        let plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            vec![],
+            vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME]);
+        assert!(matches!(&plan, LogicalPlan::Distinct(_)));
+    }
+
+    #[test]
+    fn physical_metadata_plan_keeps_conditions_and_bounds_below_distinct() {
+        let table = physical_metric_table(&["host"], TimeUnit::Millisecond);
+        let conditions = vec![
+            col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(vec![lit(2u32), lit(3u32)], false),
+            col("host").eq(lit("api")),
+        ];
+        let instant = UNIX_EPOCH + Duration::from_nanos(1_001_500_000);
+        let plan = rewrite_series_labels_query(
+            table.clone(),
+            scan_plan(&table),
+            conditions,
+            vec![
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
+                "host".to_string(),
+            ],
+            Some(instant),
+            Some(instant),
+        )
+        .unwrap();
+
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "host"]);
+        let predicate = filter_below_distinct(&plan).expect("conditions add a filter");
+        let terms = datafusion_expr::utils::split_conjunction(predicate);
+        assert_eq!(terms.len(), 4);
+        assert!(matches!(terms[0], Expr::InList(_)), "{:?}", terms[0]);
+        let text = predicate.to_string();
+        assert!(text.contains("host"), "{text}");
+        assert!(text.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME), "{text}");
     }
 }

@@ -25,6 +25,7 @@ use common_error::status_code::StatusCode;
 use common_meta::key::table_route::TableRouteValue;
 use common_recordbatch::{RecordBatch, util};
 use common_telemetry::tracing;
+use datafusion::common::DFSchemaRef;
 use datafusion_expr::{Expr, LogicalPlan};
 use datatypes::arrow::array::{Array, UInt32Array};
 use futures::StreamExt;
@@ -71,6 +72,25 @@ pub(super) fn remove_output_sort(plan: LogicalPlan) -> LogicalPlan {
         }
         plan => plan,
     }
+}
+
+enum MetadataScanCandidate {
+    Logical {
+        table: TableRef,
+        is_narthex: bool,
+    },
+    Physical {
+        physical: TableRef,
+        members: Vec<PhysicalMetricMember>,
+        columns: Vec<String>,
+    },
+}
+
+struct PhysicalMetricMember {
+    table: TableRef,
+    table_id: TableId,
+    tag_names: Vec<String>,
+    matchers: Vec<Matcher>,
 }
 
 impl Instance {
@@ -219,7 +239,7 @@ impl Instance {
                 exact_metric,
                 vector_selector,
             } = selector;
-            let mut tables = Vec::new();
+            let mut candidates = Vec::new();
             if let Some(metric) = exact_metric {
                 if matches!(&purpose, MetadataPurpose::LabelValues(_))
                     && !metric_name_matches(&metric, &name_matchers)
@@ -255,9 +275,15 @@ impl Instance {
                     continue;
                 }
                 match table {
-                    Some(table) if is_narthex => tables.push((table, true)),
+                    Some(table) if is_narthex => candidates.push(MetadataScanCandidate::Logical {
+                        table,
+                        is_narthex: true,
+                    }),
                     Some(table) if matches!(&purpose, MetadataPurpose::LabelValues(_)) => {
-                        tables.push((table, false));
+                        candidates.push(MetadataScanCandidate::Logical {
+                            table,
+                            is_narthex: false,
+                        });
                     }
                     _ => {
                         if matches!(&purpose, MetadataPurpose::Labels | MetadataPurpose::Series) {
@@ -291,11 +317,11 @@ impl Instance {
                         .fail();
                     }
                 }
-                let (narthex_tables, legacy_names) = self
-                    .metadata_candidate_tables(&schema, &name_matchers, ctx)
+                let (narthex_candidates, legacy_names) = self
+                    .metadata_candidate_tables(&purpose, &matchers, &schema, &name_matchers, ctx)
                     .await?;
                 if !plain {
-                    if !narthex_tables.is_empty() {
+                    if !narthex_candidates.is_empty() {
                         return InvalidQuerySnafu {
                             reason: "unsupported selector shape".to_string(),
                         }
@@ -318,62 +344,91 @@ impl Instance {
                         metric_names: Some(legacy_names),
                     });
                 }
-                tables.extend(narthex_tables.into_iter().map(|table| (table, true)));
+                candidates.extend(narthex_candidates);
             }
 
-            for (table, is_narthex) in tables {
-                match &purpose {
-                    MetadataPurpose::Labels | MetadataPurpose::Series => {
-                        let Some((tag_names, table_matchers)) =
-                            logical_metric_label_scan(&table, None, matchers.clone())
-                        else {
-                            continue;
-                        };
-                        let batches = map_server_query_result(
-                            self.scan_distinct_series_labels(
-                                table,
-                                table_matchers,
-                                tag_names.clone(),
-                                start,
-                                end,
-                                ctx,
-                            )
-                            .await,
-                        )?;
-                        let rows = collect_series_label_rows(batches, &tag_names);
-                        if matches!(&purpose, MetadataPurpose::Labels) {
-                            if rows.is_empty() {
+            for candidate in candidates {
+                match candidate {
+                    MetadataScanCandidate::Logical { table, is_narthex } => match &purpose {
+                        MetadataPurpose::Labels | MetadataPurpose::Series => {
+                            let Some((tag_names, table_matchers)) =
+                                logical_metric_label_scan(&table, None, matchers.clone())
+                            else {
                                 continue;
-                            }
-                            result.values.push(METRIC_NAME_LABEL.to_string());
-                            for row in rows {
-                                result.values.extend(row.into_keys());
-                            }
-                        } else {
+                            };
+                            let batches = map_server_query_result(
+                                self.scan_distinct_series_labels(
+                                    table.clone(),
+                                    table_matchers,
+                                    tag_names.clone(),
+                                    start,
+                                    end,
+                                    ctx,
+                                )
+                                .await,
+                            )?;
+                            let rows = collect_series_label_rows(batches, &tag_names);
                             let metric = table.table_info().name.clone();
-                            result
-                                .series
-                                .extend(rows.into_iter().map(|labels| (metric.clone(), labels)));
+                            record_series_rows(
+                                &purpose,
+                                rows.into_iter()
+                                    .map(|labels| (metric.clone(), labels))
+                                    .collect(),
+                                &mut result,
+                            );
                         }
-                    }
-                    MetadataPurpose::LabelValues(label_name) => match self
-                        .scan_label_values(
-                            &table,
-                            is_narthex,
-                            label_name,
-                            matchers.clone(),
-                            start,
-                            end,
-                            ctx,
-                        )
-                        .await
-                    {
-                        Ok(values) => result.values.extend(values),
-                        Err(error)
-                            if error.status_code() == StatusCode::TableNotFound
-                                || error.status_code() == StatusCode::TableColumnNotFound => {}
-                        Err(error) => {
-                            return Err(BoxedError::new(error)).context(ExecuteQuerySnafu);
+                        MetadataPurpose::LabelValues(label_name) => {
+                            let values = self
+                                .scan_label_values(
+                                    &table,
+                                    is_narthex,
+                                    label_name,
+                                    matchers.clone(),
+                                    start,
+                                    end,
+                                    ctx,
+                                )
+                                .await;
+                            append_label_values(&mut result, values)?;
+                        }
+                    },
+                    MetadataScanCandidate::Physical {
+                        physical,
+                        members,
+                        columns,
+                    } => match &purpose {
+                        MetadataPurpose::Labels | MetadataPurpose::Series => {
+                            let table_name = physical.table_info().full_table_name();
+                            let batches = map_server_query_result(
+                                self.scan_physical_metric_metadata(
+                                    physical,
+                                    &members,
+                                    columns.clone(),
+                                    start,
+                                    end,
+                                    ctx,
+                                )
+                                .await,
+                            )?;
+                            let rows = map_server_query_result(collect_physical_series_labels(
+                                batches,
+                                &table_name,
+                                &members,
+                                &columns,
+                            ))?;
+                            record_series_rows(&purpose, rows, &mut result);
+                        }
+                        MetadataPurpose::LabelValues(_) => {
+                            let table_name = physical.table_info().full_table_name();
+                            let values = self
+                                .scan_physical_metric_metadata(
+                                    physical, &members, columns, start, end, ctx,
+                                )
+                                .await
+                                .and_then(|batches| {
+                                    collect_physical_label_values(batches, &table_name, &members)
+                                });
+                            append_label_values(&mut result, values)?;
                         }
                     },
                 }
@@ -384,10 +439,12 @@ impl Instance {
 
     async fn metadata_candidate_tables(
         &self,
+        purpose: &MetadataPurpose,
+        matchers: &[Matcher],
         schema: &str,
         name_matchers: &[Matcher],
         ctx: &QueryContextRef,
-    ) -> server_error::Result<(Vec<TableRef>, Vec<String>)> {
+    ) -> server_error::Result<(Vec<MetadataScanCandidate>, Vec<String>)> {
         let mut stream = self
             .catalog_manager
             .tables(ctx.current_catalog(), schema, Some(ctx));
@@ -417,23 +474,92 @@ impl Instance {
                 allowed.contains(&table.table_info().name) && is_logical_metric_table(table)
             })
             .collect::<Vec<_>>();
-        let ownership = self.logical_tables_are_narthex(&logical).await?;
-        let mut narthex_tables = Vec::new();
+        let ownership = self.logical_tables_physical_owners(&logical).await?;
+        let mut groups = BTreeMap::<TableId, Vec<TableRef>>::new();
         let mut legacy_names = Vec::new();
-        for (table, is_narthex) in logical.into_iter().zip(ownership) {
+        for (table, (physical_id, is_narthex)) in logical.into_iter().zip(ownership) {
             if is_narthex {
-                narthex_tables.push(table);
+                groups.entry(physical_id).or_default().push(table);
             } else {
                 legacy_names.push(table.table_info().name.clone());
             }
         }
-        Ok((narthex_tables, legacy_names))
+        let physical_ids = groups
+            .iter()
+            .filter(|(_, tables)| tables.len() > 1)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        let physical_tables = if physical_ids.is_empty() {
+            Vec::new()
+        } else {
+            map_server_query_result(
+                self.catalog_manager
+                    .tables_by_ids(ctx.current_catalog(), schema, &physical_ids)
+                    .await
+                    .context(CatalogSnafu),
+            )?
+        };
+        let physical_tables = physical_tables
+            .into_iter()
+            .map(|table| (table.table_info().table_id(), table))
+            .collect::<BTreeMap<_, _>>();
+        let label_name = match purpose {
+            MetadataPurpose::LabelValues(label_name) => Some(label_name.as_str()),
+            _ => None,
+        };
+        let mut candidates = Vec::new();
+        for (physical_id, tables) in groups {
+            let physical = if tables.len() < 2 {
+                None
+            } else {
+                physical_tables
+                    .get(&physical_id)
+                    .filter(|physical| is_narthex_physical_info(physical.table_info().as_ref()))
+            };
+            if let Some(physical) = physical {
+                let members = physical_metric_members(&tables, label_name, matchers);
+                let columns = match label_name {
+                    Some(label_name) => vec![label_name.to_string()],
+                    None => physical_metric_required_tags(&members),
+                };
+                if members.len() > 1 && physical_metric_scan_supports(physical, &members, &columns)
+                {
+                    candidates.push(MetadataScanCandidate::Physical {
+                        physical: physical.clone(),
+                        members,
+                        columns,
+                    });
+                    continue;
+                }
+            }
+            candidates.extend(
+                tables
+                    .into_iter()
+                    .map(|table| MetadataScanCandidate::Logical {
+                        table,
+                        is_narthex: true,
+                    }),
+            );
+        }
+        Ok((candidates, legacy_names))
     }
 
     async fn logical_tables_are_narthex(
         &self,
         tables: &[TableRef],
     ) -> server_error::Result<Vec<bool>> {
+        Ok(self
+            .logical_tables_physical_owners(tables)
+            .await?
+            .into_iter()
+            .map(|(_, is_narthex)| is_narthex)
+            .collect())
+    }
+
+    async fn logical_tables_physical_owners(
+        &self,
+        tables: &[TableRef],
+    ) -> server_error::Result<Vec<(TableId, bool)>> {
         if tables.is_empty() {
             return Ok(Vec::new());
         }
@@ -483,7 +609,10 @@ impl Instance {
                 narthex.insert(id);
             }
         }
-        Ok(owners.into_iter().map(|id| narthex.contains(&id)).collect())
+        Ok(owners
+            .into_iter()
+            .map(|id| (id, narthex.contains(&id)))
+            .collect())
     }
 
     async fn physical_metric_tables(
@@ -505,19 +634,22 @@ impl Instance {
         Ok(physical_tables)
     }
 
-    fn distinct_scan_input(
-        &self,
-        table: &TableRef,
-        matchers: Vec<Matcher>,
-    ) -> Result<(LogicalPlan, Vec<Expr>)> {
+    fn table_scan_plan(&self, table: &TableRef) -> Result<LogicalPlan> {
         let dataframe = self
             .query_engine
             .read_table(table.clone())
             .with_context(|_| ReadTableSnafu {
                 table_name: table.table_info().full_table_name(),
             })?;
+        Ok(dataframe.into_unoptimized_plan())
+    }
 
-        let scan_plan = dataframe.into_unoptimized_plan();
+    fn distinct_scan_input(
+        &self,
+        table: &TableRef,
+        matchers: Vec<Matcher>,
+    ) -> Result<(LogicalPlan, Vec<Expr>)> {
+        let scan_plan = self.table_scan_plan(table)?;
         let conditions = PromPlanner::matchers_to_expr(Matchers::new(matchers), scan_plan.schema())
             .context(PrometheusLabelValuesQueryPlanSnafu)?;
         Ok((scan_plan, conditions))
@@ -579,6 +711,31 @@ impl Instance {
         let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             table, scan_plan, conditions, tag_names, start, end,
+        )
+        .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        self.execute_distinct_query(logical_plan, ctx).await
+    }
+
+    /// Scans `physical` for the distinct `__table_id` and `columns` tuples that
+    /// match the members' tag matchers within the optional inclusive time range.
+    async fn scan_physical_metric_metadata(
+        &self,
+        physical: TableRef,
+        members: &[PhysicalMetricMember],
+        mut columns: Vec<String>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<RecordBatch>> {
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scan_plan = self.table_scan_plan(&physical)?;
+        let conditions = physical_metric_conditions(members, scan_plan.schema())
+            .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
+        let logical_plan = promql::label_values::rewrite_series_labels_query(
+            physical, scan_plan, conditions, columns, start, end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
         self.execute_distinct_query(logical_plan, ctx).await
@@ -811,6 +968,221 @@ fn collect_series_label_rows(
     rows.into_iter().collect()
 }
 
+fn physical_metric_members(
+    tables: &[TableRef],
+    label_name: Option<&str>,
+    matchers: &[Matcher],
+) -> Vec<PhysicalMetricMember> {
+    tables
+        .iter()
+        .filter_map(|table| {
+            let (tag_names, matchers) =
+                logical_metric_label_scan(table, label_name, matchers.to_vec())?;
+            Some(PhysicalMetricMember {
+                table: table.clone(),
+                table_id: table.table_info().table_id(),
+                tag_names,
+                matchers,
+            })
+        })
+        .collect()
+}
+
+fn physical_metric_required_tags(members: &[PhysicalMetricMember]) -> Vec<String> {
+    let mut tags = Vec::new();
+    for member in members {
+        for tag in &member.tag_names {
+            if !tags.contains(tag) {
+                tags.push(tag.clone());
+            }
+        }
+    }
+    tags
+}
+
+fn physical_metric_scan_supports(
+    physical: &TableRef,
+    members: &[PhysicalMetricMember],
+    columns: &[String],
+) -> bool {
+    let schema = physical.schema();
+    let has_table_id = schema
+        .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+        .is_some_and(|column| {
+            matches!(
+                column.data_type,
+                datatypes::prelude::ConcreteDataType::UInt32(_)
+            )
+        });
+    has_table_id
+        && schema.timestamp_column().is_some()
+        && columns
+            .iter()
+            .all(|column| schema.column_schema_by_name(column).is_some())
+        && members.iter().all(|member| {
+            member
+                .tag_names
+                .iter()
+                .all(|tag| schema.column_schema_by_name(tag).is_some())
+        })
+}
+
+fn physical_metric_conditions(
+    members: &[PhysicalMetricMember],
+    schema: &DFSchemaRef,
+) -> query::promql::error::Result<Vec<Expr>> {
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let table_id = || datafusion_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+    let mut conditions = vec![
+        table_id().in_list(
+            members
+                .iter()
+                .map(|member| datafusion_expr::lit(member.table_id))
+                .collect::<Vec<_>>(),
+            false,
+        ),
+    ];
+    let mut branches = Vec::with_capacity(members.len());
+    for member in members {
+        let mut branch = table_id().eq(datafusion_expr::lit(member.table_id));
+        let matcher_exprs =
+            PromPlanner::matchers_to_expr(Matchers::new(member.matchers.clone()), schema)?;
+        if let Some(condition) = datafusion_expr::utils::conjunction(matcher_exprs) {
+            branch = branch.and(condition);
+        }
+        branches.push(branch);
+    }
+    if let Some(branch) = branches.into_iter().reduce(|left, right| left.or(right)) {
+        conditions.push(branch);
+    }
+    Ok(conditions)
+}
+
+fn physical_table_id_column<'a>(
+    batch: &'a RecordBatch,
+    table_name: &str,
+) -> Result<&'a UInt32Array> {
+    let column = batch.column(0);
+    column
+        .as_any()
+        .downcast_ref::<UInt32Array>()
+        .with_context(|| UnexpectedColumnTypeSnafu {
+            table_name: table_name.to_string(),
+            column: DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            data_type: column.data_type().to_string(),
+        })
+}
+
+fn collect_physical_series_labels(
+    batches: Vec<RecordBatch>,
+    table_name: &str,
+    members: &[PhysicalMetricMember],
+    tag_columns: &[String],
+) -> Result<Vec<(String, BTreeMap<String, String>)>> {
+    let allowed = members
+        .iter()
+        .map(|member| (member.table_id, member))
+        .collect::<BTreeMap<_, _>>();
+    let mut rows = BTreeSet::new();
+    for batch in batches {
+        let ids = physical_table_id_column(&batch, table_name)?;
+        let value_columns = tag_columns
+            .iter()
+            .enumerate()
+            .map(|(index, _)| batch.iter_column_as_string(index + 1).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            let Some(id) = ids.is_valid(row).then(|| ids.value(row)) else {
+                continue;
+            };
+            let Some(member) = allowed.get(&id) else {
+                continue;
+            };
+            let mut labels = BTreeMap::new();
+            for tag in &member.tag_names {
+                let Some(index) = tag_columns.iter().position(|column| column == tag) else {
+                    continue;
+                };
+                if let Some(Some(value)) =
+                    value_columns.get(index).and_then(|values| values.get(row))
+                    && !value.is_empty()
+                {
+                    labels.insert(tag.clone(), value.clone());
+                }
+            }
+            rows.insert((member.table.table_info().name.clone(), labels));
+        }
+    }
+    Ok(rows.into_iter().collect())
+}
+
+fn collect_physical_label_values(
+    batches: Vec<RecordBatch>,
+    table_name: &str,
+    members: &[PhysicalMetricMember],
+) -> Result<Vec<String>> {
+    let allowed = members
+        .iter()
+        .map(|member| member.table_id)
+        .collect::<HashSet<_>>();
+    let mut values = Vec::new();
+    for batch in batches {
+        let ids = physical_table_id_column(&batch, table_name)?;
+        let label_values = batch.iter_column_as_string(1).collect::<Vec<_>>();
+        for row in 0..batch.num_rows() {
+            let Some(id) = ids.is_valid(row).then(|| ids.value(row)) else {
+                continue;
+            };
+            if !allowed.contains(&id) {
+                continue;
+            }
+            if let Some(Some(value)) = label_values.get(row) {
+                values.push(value.clone());
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn append_label_values(
+    result: &mut MetadataQueryResult,
+    values: Result<Vec<String>>,
+) -> server_error::Result<()> {
+    match values {
+        Ok(values) => {
+            result.values.extend(values);
+            Ok(())
+        }
+        Err(error)
+            if error.status_code() == StatusCode::TableNotFound
+                || error.status_code() == StatusCode::TableColumnNotFound =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(BoxedError::new(error)).context(ExecuteQuerySnafu),
+    }
+}
+
+fn record_series_rows(
+    purpose: &MetadataPurpose,
+    rows: Vec<(String, BTreeMap<String, String>)>,
+    result: &mut MetadataQueryResult,
+) {
+    if matches!(purpose, MetadataPurpose::Labels) {
+        if rows.is_empty() {
+            return;
+        }
+        result.values.push(METRIC_NAME_LABEL.to_string());
+        for (_, labels) in rows {
+            result.values.extend(labels.into_keys());
+        }
+    } else {
+        result.series.extend(rows);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::Int64Array;
@@ -819,7 +1191,7 @@ mod tests {
     use datafusion_expr::{LogicalPlanBuilder, Sort, col, lit};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
-    use datatypes::vectors::{StringVector, VectorRef};
+    use datatypes::vectors::{StringVector, UInt32Vector, VectorRef};
     use promql_parser::label::MatchOp;
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TSID_COLUMN_NAME, PHYSICAL_TABLE_METADATA_KEY,
@@ -994,6 +1366,101 @@ mod tests {
             .unwrap()
             .build()
             .unwrap()
+    }
+
+    fn test_metric_table(
+        name: &str,
+        table_id: TableId,
+        tag_names: &[&str],
+        physical: bool,
+    ) -> TableRef {
+        let mut columns = tag_names
+            .iter()
+            .map(|name| ColumnSchema::new(*name, ConcreteDataType::string_datatype(), true))
+            .collect::<Vec<_>>();
+        columns.push(
+            ColumnSchema::new(
+                "greptime_timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        );
+        let value_index = columns.len();
+        columns.push(ColumnSchema::new(
+            "value",
+            ConcreteDataType::float64_datatype(),
+            true,
+        ));
+        let table_id_index = columns.len();
+        columns.push(ColumnSchema::new(
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            ConcreteDataType::uint32_datatype(),
+            false,
+        ));
+        let tsid_index = columns.len();
+        columns.push(ColumnSchema::new(
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+            ConcreteDataType::uint64_datatype(),
+            false,
+        ));
+        let mut primary_key_indices = (0..tag_names.len()).collect::<Vec<_>>();
+        primary_key_indices.extend([table_id_index, tsid_index]);
+        let schema = Arc::new(Schema::new(columns));
+        let mut options = TableOptions::default();
+        options.extra_options.insert(
+            if physical {
+                PHYSICAL_TABLE_METADATA_KEY
+            } else {
+                LOGICAL_TABLE_METADATA_KEY
+            }
+            .to_string(),
+            if physical {
+                String::new()
+            } else {
+                "physical_metric".to_string()
+            },
+        );
+        if physical {
+            options
+                .extra_options
+                .insert(SST_FORMAT_KEY.to_string(), "narthex".to_string());
+        }
+        let meta = TableMetaBuilder::empty()
+            .schema(schema)
+            .primary_key_indices(primary_key_indices)
+            .value_indices(vec![value_index])
+            .engine(METRIC_ENGINE_NAME.to_string())
+            .next_column_id((tsid_index + 1) as u32)
+            .options(options)
+            .build()
+            .unwrap();
+        let info = TableInfoBuilder::default()
+            .name(name)
+            .table_id(table_id)
+            .meta(meta)
+            .build()
+            .unwrap();
+        EmptyTable::from_table_info(&info)
+    }
+
+    fn logical_metric_table(name: &str, table_id: TableId, tag_names: &[&str]) -> TableRef {
+        test_metric_table(name, table_id, tag_names, false)
+    }
+
+    fn physical_metric_table(table_id: TableId, tag_names: &[&str]) -> TableRef {
+        test_metric_table("physical_metric", table_id, tag_names, true)
+    }
+
+    fn split_or_terms(expr: &Expr) -> Vec<&Expr> {
+        match expr {
+            Expr::BinaryExpr(binary) if binary.op == datafusion_expr::Operator::Or => {
+                let mut terms = split_or_terms(binary.left.as_ref());
+                terms.extend(split_or_terms(binary.right.as_ref()));
+                terms
+            }
+            expr => vec![expr],
+        }
     }
 
     #[test]
@@ -1198,5 +1665,217 @@ mod tests {
         assert!(collect_series_label_rows(Vec::new(), &[]).is_empty());
         let empty = RecordBatch::new_empty(schema);
         assert!(collect_series_label_rows(vec![empty], &[]).is_empty());
+    }
+
+    #[test]
+    fn physical_members_filter_per_logical_tag_schema() {
+        let requests = logical_metric_table("requests", 2, &["host", "zone"]);
+        let errors = logical_metric_table("errors", 3, &["host"]);
+        let tables = vec![requests, errors];
+
+        let members = physical_metric_members(
+            &tables,
+            None,
+            &[Matcher::new(MatchOp::Equal, "zone", "east")],
+        );
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].table_id, 2);
+        assert_eq!(
+            members[0].tag_names,
+            vec!["host".to_string(), "zone".to_string()]
+        );
+        assert_eq!(
+            members[0].matchers,
+            vec![Matcher::new(MatchOp::Equal, "zone", "east")]
+        );
+
+        let members =
+            physical_metric_members(&tables, None, &[Matcher::new(MatchOp::Equal, "zone", "")]);
+        assert_eq!(members.len(), 2);
+        assert_eq!(
+            members[0].matchers,
+            vec![Matcher::new(MatchOp::Equal, "zone", "")]
+        );
+        assert!(members[1].matchers.is_empty());
+        assert_eq!(
+            physical_metric_required_tags(&members),
+            vec!["host".to_string(), "zone".to_string()]
+        );
+
+        let label_members = physical_metric_members(&tables, Some("zone"), &[]);
+        assert_eq!(label_members.len(), 1);
+        assert_eq!(label_members[0].table_id, 2);
+    }
+
+    #[test]
+    fn physical_conditions_restrict_ids_and_scope_tag_matchers() {
+        let physical = physical_metric_table(1, &["host", "zone"]);
+        let requests = logical_metric_table("requests", 2, &["host", "zone"]);
+        let errors = logical_metric_table("errors", 3, &["host"]);
+        let members = physical_metric_members(
+            &[requests, errors],
+            None,
+            &[
+                Matcher::new(MatchOp::Equal, "host", "api"),
+                Matcher::new(MatchOp::Equal, "zone", ""),
+            ],
+        );
+        assert_eq!(members.len(), 2);
+        let plan = scan_plan(&physical);
+        let conditions = physical_metric_conditions(&members, plan.schema()).unwrap();
+        assert_eq!(conditions.len(), 2);
+
+        let Expr::InList(in_list) = &conditions[0] else {
+            panic!("expected table id IN list, got {:?}", conditions[0]);
+        };
+        assert!(!in_list.negated);
+        assert!(matches!(
+            in_list.expr.as_ref(),
+            Expr::Column(column) if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+        ));
+        let ids = in_list
+            .list
+            .iter()
+            .map(|expr| match expr {
+                Expr::Literal(datafusion::common::ScalarValue::UInt32(Some(id)), _) => *id,
+                other => panic!("expected UInt32 literal, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![2, 3]);
+
+        let branches = split_or_terms(&conditions[1]);
+        assert_eq!(branches.len(), 2);
+        assert_eq!(
+            branches
+                .iter()
+                .filter(|branch| branch.to_string().contains("zone"))
+                .count(),
+            1
+        );
+        for branch in branches {
+            let text = branch.to_string();
+            assert!(text.contains("host"), "{text}");
+        }
+    }
+
+    #[test]
+    fn physical_scan_compatibility_requires_internal_and_tag_columns() {
+        let physical = physical_metric_table(1, &["host", "zone"]);
+        let members = physical_metric_members(
+            &[logical_metric_table("requests", 2, &["host", "zone"])],
+            None,
+            &[],
+        );
+        assert!(physical_metric_scan_supports(
+            &physical,
+            &members,
+            &["host".to_string(), "zone".to_string()]
+        ));
+        assert!(!physical_metric_scan_supports(
+            &physical,
+            &members,
+            &["missing".to_string()]
+        ));
+    }
+
+    #[test]
+    fn physical_series_labels_use_matching_logical_schemas() {
+        let requests = logical_metric_table("requests", 2, &["host", "zone"]);
+        let errors = logical_metric_table("errors", 3, &["host"]);
+        let members = physical_metric_members(&[requests, errors], None, &[]);
+        assert_eq!(members.len(), 2);
+
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ConcreteDataType::uint32_datatype(),
+                false,
+            ),
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+            ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true),
+        ]));
+        let batch = RecordBatch::new(
+            schema,
+            vec![
+                Arc::new(UInt32Vector::from_slice([2u32, 2, 3, 4, 2])) as VectorRef,
+                Arc::new(StringVector::from(vec![
+                    Some("api"),
+                    Some(""),
+                    Some("api"),
+                    Some("api"),
+                    Some("api"),
+                ])) as VectorRef,
+                Arc::new(StringVector::from(vec![
+                    Some("east"),
+                    None,
+                    Some("east"),
+                    Some("west"),
+                    Some(""),
+                ])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let rows = collect_physical_series_labels(
+            vec![batch],
+            "physical_metric",
+            &members,
+            &["host".to_string(), "zone".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "errors".to_string(),
+                    BTreeMap::from([("host".to_string(), "api".to_string())])
+                ),
+                ("requests".to_string(), BTreeMap::new()),
+                (
+                    "requests".to_string(),
+                    BTreeMap::from([("host".to_string(), "api".to_string())])
+                ),
+                (
+                    "requests".to_string(),
+                    BTreeMap::from([
+                        ("host".to_string(), "api".to_string()),
+                        ("zone".to_string(), "east".to_string()),
+                    ])
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn physical_label_values_skip_unknown_table_ids_and_nulls() {
+        let requests = logical_metric_table("requests", 2, &["host", "zone"]);
+        let errors = logical_metric_table("errors", 3, &["host"]);
+        let members = physical_metric_members(&[requests, errors], Some("host"), &[]);
+        assert_eq!(members.len(), 2);
+
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ConcreteDataType::uint32_datatype(),
+                false,
+            ),
+            ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+        ]));
+        let batch = RecordBatch::new(
+            schema,
+            vec![
+                Arc::new(UInt32Vector::from_slice([2u32, 3, 3, 4, 2])) as VectorRef,
+                Arc::new(StringVector::from(vec![
+                    Some("api"),
+                    Some("api"),
+                    None,
+                    Some("other"),
+                    Some(""),
+                ])) as VectorRef,
+            ],
+        )
+        .unwrap();
+        let values =
+            collect_physical_label_values(vec![batch], "physical_metric", &members).unwrap();
+        assert_eq!(values, vec!["api", "api", ""]);
     }
 }
