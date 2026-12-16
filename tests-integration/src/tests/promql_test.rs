@@ -17738,13 +17738,13 @@ async fn native_promql_real_query_q07_throttled_periods() {
         "{query}: the native route must answer this statement; it declined: {root_display}"
     );
     let frontend_fused = fused_nodes_in_root(&root);
-    let child_debug = frontend_fused[0]
-        .children()
+    let sides = divided_fused_sides(&root, query);
+    let child_debug = sides
         .iter()
-        .map(|child| debug_merge_scan_child(child))
+        .map(|(_, scan)| scan.clone())
         .collect::<Vec<_>>();
     common_telemetry::info!(
-        "Q07 root name={} fused_frontend={} child merge scans={child_debug:?} value columns legacy={legacy_columns:?} native={native_columns:?}, legacy_rows={legacy_rows:?} native_rows={native_rows:?}, root:\n{root_display}",
+        "Q07 root name={} fused_frontend={} side merge scans={child_debug:?} value columns legacy={legacy_columns:?} native={native_columns:?}, legacy_rows={legacy_rows:?} native_rows={native_rows:?}, root:\n{root_display}",
         root.name(),
         frontend_fused.len()
     );
@@ -17757,9 +17757,24 @@ async fn native_promql_real_query_q07_throttled_periods() {
     );
     assert_eq!(native_rows, legacy_rows, "Q07 labelled rows");
     assert_eq!(root.name(), "FusedSeriesExec");
-    assert_eq!(frontend_fused.len(), 1);
-    let children = frontend_fused[0].children();
-    assert_eq!(children.len(), 2);
+    assert_eq!(
+        frontend_fused.len(),
+        3,
+        "Q07: the division and its two frontend aggregate sides:\n{root_display}"
+    );
+    for (index, (side, scan)) in sides.iter().enumerate() {
+        let side_tree = fused_node_tree(side);
+        assert!(
+            side_tree.contains("Aggregate: sum by [container] final")
+                && side_tree.contains("Input: aggregate state"),
+            "Q07: side {index} folds its grouped regional Partial state in a frontend Final:\n\
+             {side_tree}"
+        );
+        assert!(
+            scan.contains("stage: Partial"),
+            "Q07: side {index} folds its grouped Partial state in its region:\n{scan}"
+        );
+    }
     assert!(
         child_debug
             .iter()
@@ -17856,13 +17871,13 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
         "{query}: the native route must answer this statement; it declined: {root_display}"
     );
     let frontend_fused = fused_nodes_in_root(&root);
-    let child_debug = frontend_fused[0]
-        .children()
+    let sides = divided_fused_sides(&root, query);
+    let child_debug = sides
         .iter()
-        .map(|child| debug_merge_scan_child(child))
+        .map(|(_, scan)| scan.clone())
         .collect::<Vec<_>>();
     common_telemetry::info!(
-        "Q04 root name={} fused_frontend={} child merge scans={child_debug:?} value columns legacy={legacy_columns:?} native={native_columns:?}, legacy_rows={legacy_rows:?} native_rows={native_rows:?}, root:\n{root_display}",
+        "Q04 root name={} fused_frontend={} side merge scans={child_debug:?} value columns legacy={legacy_columns:?} native={native_columns:?}, legacy_rows={legacy_rows:?} native_rows={native_rows:?}, root:\n{root_display}",
         root.name(),
         frontend_fused.len()
     );
@@ -17875,9 +17890,38 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
     );
     assert_eq!(native_rows, legacy_rows, "Q04 labelled rows");
     assert_eq!(root.name(), "FusedSeriesExec");
-    assert_eq!(frontend_fused.len(), 1);
-    let children = frontend_fused[0].children();
-    assert_eq!(children.len(), 2);
+    assert_eq!(
+        frontend_fused.len(),
+        3,
+        "Q04: the division and its two frontend aggregate sides:\n{root_display}"
+    );
+    for (index, (side, scan)) in sides.iter().enumerate() {
+        let side_tree = fused_node_tree(side);
+        if scan
+            .contains("node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m")
+        {
+            assert!(
+                side_tree.contains("Aggregate: sum by [namespace] complete")
+                    && side_tree.contains(
+                        "Aggregate: max by [cluster, namespace, pod, container] complete"
+                    )
+                    && !side_tree.contains("Input: aggregate state"),
+                "Q04: side {index} folds the nested max and its outer sum in the frontend without \
+                 a state boundary:\n{side_tree}"
+            );
+        } else {
+            assert!(
+                side_tree.contains("Aggregate: sum by [namespace] final")
+                    && side_tree.contains("Input: aggregate state"),
+                "Q04: side {index} folds its grouped regional Partial state in a frontend Final:\n\
+                 {side_tree}"
+            );
+            assert!(
+                scan.contains("stage: Partial"),
+                "Q04: side {index} folds its grouped Partial state in its region:\n{scan}"
+            );
+        }
+    }
     assert!(child_debug.iter().any(|debug| {
         debug.contains("node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m")
     }));
