@@ -21771,7 +21771,11 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         QueryContext::arc(),
     )
     .await;
-    // `val` grows by `k` every 30s, so `rate(rate_probe[5m])` answers `k/30` per second.
+    // `val` grows by `k` every 30s, so at each `t` in `[300s, 600s]` the left-open window
+    // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`): `rate` and
+    // `irate` are `k/30`, `increase` and `delta` extrapolate that 270s span to `k*10`,
+    // `avg_over_time` is `k*(n - 4.5) + 1`, and `max_over_time` is the last value `k*n + 1`, for
+    // `k` = 1..=4. The four rates fold to `(1 + 2 + 3 + 4)/30`.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -21807,127 +21811,212 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         }
     }
 
-    let expression = "rate(rate_probe[5m])";
-    let before = cluster
-        .datanode_rpc_stats
-        .iter()
-        .map(|(id, stats)| (*id, stats.requests()))
-        .collect::<BTreeMap<_, _>>();
-    cluster.reset_network_do_get_peak();
-    let output = instance
-        .do_query(
-            &format!("TQL EVAL (300, 600, '60s') {expression}"),
-            native_query_context(true, 2),
-        )
-        .await
-        .remove(0)
-        .unwrap_or_else(|error| panic!("{expression}: {error:?}"));
-    let plan = output
-        .meta
-        .plan
-        .clone()
-        .unwrap_or_else(|| panic!("{expression}: no frontend physical plan"));
-    let shape = assert_native_disjoint_shape(&plan, 1, 2);
-    assert_eq!(
-        shape.routers,
-        0,
-        "{expression}: {}",
-        display_plan_tree(&plan)
-    );
-    assert!(
-        shape
-            .scan_orderings
-            .iter()
-            .all(|ordering| ordering.as_deref() == Some("contiguous")),
-        "{expression}: {}",
-        display_plan_tree(&plan)
-    );
-    let (_, rows) = native_labelled_rows(output).await;
-    let direct = rows
-        .iter()
-        .filter(|row| row.0 > 300_000)
-        .cloned()
-        .collect::<Vec<_>>();
-    let after = cluster
-        .datanode_rpc_stats
-        .iter()
-        .map(|(id, stats)| (*id, stats.requests()))
-        .collect::<BTreeMap<_, _>>();
-    let mut expected = Vec::new();
-    for ts in [300_000i64, 360_000, 420_000, 480_000, 540_000, 600_000] {
-        for (job, instance, slope) in [
-            ("api", "0", 1.0 / 30.0),
-            ("api", "1", 2.0 / 30.0),
-            ("db", "0", 3.0 / 30.0),
-            ("db", "1", 4.0 / 30.0),
-        ] {
-            expected.push((
-                ts,
-                BTreeMap::from([
-                    ("job".to_string(), job.to_string()),
-                    ("instance".to_string(), instance.to_string()),
-                ]),
-                slope,
-            ));
+    #[derive(Clone, Copy)]
+    enum Probe {
+        Rate,
+        SumRate,
+        Increase,
+        Irate,
+        Delta,
+        AvgOverTime,
+        MaxOverTime,
+    }
+
+    impl Probe {
+        const ALL: [Self; 7] = [
+            Self::Rate,
+            Self::SumRate,
+            Self::Increase,
+            Self::Irate,
+            Self::Delta,
+            Self::AvgOverTime,
+            Self::MaxOverTime,
+        ];
+
+        fn expression(self) -> &'static str {
+            match self {
+                Self::Rate => "rate(rate_probe[5m])",
+                Self::SumRate => "sum(rate(rate_probe[5m]))",
+                Self::Increase => "increase(rate_probe[5m])",
+                Self::Irate => "irate(rate_probe[5m])",
+                Self::Delta => "delta(rate_probe[5m])",
+                Self::AvgOverTime => "avg_over_time(rate_probe[5m])",
+                Self::MaxOverTime => "max_over_time(rate_probe[5m])",
+            }
+        }
+
+        fn function(self) -> &'static str {
+            match self {
+                Self::Rate | Self::SumRate => "Rate",
+                Self::Increase => "Increase",
+                Self::Irate => "Irate",
+                Self::Delta => "Delta",
+                Self::AvgOverTime => "AvgOverTime",
+                Self::MaxOverTime => "MaxOverTime",
+            }
         }
     }
-    expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
-    assert_eq!(rows.len(), 24, "{expression}: {rows:?}");
-    for (actual, expected) in rows.iter().zip(&expected) {
+
+    const TIMESTAMPS_MS: [i64; 6] = [300_000, 360_000, 420_000, 480_000, 540_000, 600_000];
+    const SERIES: [(&str, &str, f64); 4] = [
+        ("api", "0", 1.0),
+        ("api", "1", 2.0),
+        ("db", "0", 3.0),
+        ("db", "1", 4.0),
+    ];
+
+    let mut direct = Vec::new();
+    for probe in Probe::ALL {
+        let expression = probe.expression();
+        let folded = matches!(probe, Probe::SumRate);
+        let before = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+        cluster.reset_network_do_get_peak();
+        let output = instance
+            .do_query(
+                &format!("TQL EVAL (300, 600, '60s') {expression}"),
+                native_query_context(true, 2),
+            )
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{expression}: {error:?}"));
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .unwrap_or_else(|| panic!("{expression}: no frontend physical plan"));
+        let shape = assert_native_disjoint_shape(&plan, 1, 2);
         assert_eq!(
-            (actual.0, &actual.1),
-            (expected.0, &expected.1),
-            "{expression}: {rows:?}"
+            shape.routers,
+            usize::from(folded),
+            "{expression}: {}",
+            display_plan_tree(&plan)
         );
         assert!(
-            (actual.2 - expected.2).abs() <= 1e-9,
-            "{expression}: {actual:?} != {expected:?}"
+            shape
+                .scan_orderings
+                .iter()
+                .all(|ordering| ordering.as_deref() == Some("contiguous")),
+            "{expression}: {}",
+            display_plan_tree(&plan)
+        );
+        let (_, rows) = native_labelled_rows(output).await;
+        if matches!(probe, Probe::Rate) {
+            direct = rows.iter().filter(|row| row.0 > 300_000).cloned().collect();
+        }
+        let after = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+
+        if folded {
+            let timestamps = rows.iter().map(|row| row.0).collect::<Vec<_>>();
+            assert_eq!(
+                timestamps.as_slice(),
+                &TIMESTAMPS_MS[..],
+                "{expression}: {rows:?}"
+            );
+            let expected = SERIES.iter().map(|(_, _, k)| *k).sum::<f64>() / 30.0;
+            for (ts, labels, value) in &rows {
+                assert!(labels.is_empty(), "{expression} at {ts}: {labels:?}");
+                assert!(
+                    (value - expected).abs() <= 1e-9,
+                    "{expression} at {ts}: {value} != {expected}"
+                );
+            }
+        } else {
+            let mut expected = Vec::new();
+            for ts in TIMESTAMPS_MS {
+                for (job, instance, k) in SERIES {
+                    let n = ts as f64 / 30_000.0;
+                    let value = match probe {
+                        Probe::Rate | Probe::Irate => k / 30.0,
+                        Probe::Increase | Probe::Delta => k * 10.0,
+                        Probe::AvgOverTime => k * (n - 4.5) + 1.0,
+                        Probe::MaxOverTime => k * n + 1.0,
+                        Probe::SumRate => unreachable!("the folded rate takes the other branch"),
+                    };
+                    expected.push((
+                        ts,
+                        BTreeMap::from([
+                            ("job".to_string(), job.to_string()),
+                            ("instance".to_string(), instance.to_string()),
+                        ]),
+                        value,
+                    ));
+                }
+            }
+            expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+            assert_eq!(rows.len(), expected.len(), "{expression}: {rows:?}");
+            for (actual, expected) in rows.iter().zip(&expected) {
+                assert_eq!(
+                    (actual.0, &actual.1),
+                    (expected.0, &expected.1),
+                    "{expression}: {rows:?}"
+                );
+                assert!(
+                    (actual.2 - expected.2).abs() <= 1e-9,
+                    "{expression}: {actual:?} != {expected:?}"
+                );
+            }
+        }
+
+        assert_eq!(
+            cluster.network_do_get_active(),
+            0,
+            "{expression}: every response body is finished"
+        );
+        assert!(
+            cluster.network_do_get_peak_active() > 0,
+            "{expression}: region reads travel over the datanode network addresses"
+        );
+        assert_eq!(
+            before.len(),
+            2,
+            "{expression}: both datanodes are instrumented: {before:?}"
+        );
+        assert!(
+            before
+                .iter()
+                .all(|(id, requests)| after.get(id).is_some_and(|after| *after > *requests)),
+            "{expression}: both datanodes serve the scan: {before:?} -> {after:?}"
+        );
+
+        let scan = native_plan_nodes(&plan)
+            .into_iter()
+            .find(|node| node.is::<MergeScanExec>())
+            .unwrap_or_else(|| panic!("{expression}: no merge scan"));
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{expression}: wire schema: {error}"));
+        assert_eq!(
+            (declaration.content(), declaration.labels()),
+            (
+                if folded {
+                    FrameContent::AggregateState
+                } else {
+                    FrameContent::Evaluated
+                },
+                FrameLabelMode::Explicit,
+            ),
+            "{expression}"
+        );
+        let remote = format!("{scan:?}");
+        assert!(
+            remote.contains("FusedSeries")
+                && remote.contains(&format!("function: {}", probe.function()))
+                && !remote.contains("RawSeriesSource")
+                && remote.contains("stage: Partial") == folded,
+            "{expression}: {remote}"
         );
     }
-    assert_eq!(
-        cluster.network_do_get_active(),
-        0,
-        "{expression}: every response body is finished"
-    );
-    assert!(
-        cluster.network_do_get_peak_active() > 0,
-        "{expression}: region reads travel over the datanode network addresses"
-    );
-    assert_eq!(
-        before.len(),
-        2,
-        "{expression}: both datanodes are instrumented: {before:?}"
-    );
-    assert!(
-        before
-            .iter()
-            .all(|(id, requests)| after.get(id).is_some_and(|after| *after > *requests)),
-        "{expression}: both datanodes serve the scan: {before:?} -> {after:?}"
-    );
 
-    let scan = native_plan_nodes(&plan)
-        .into_iter()
-        .find(|node| node.is::<MergeScanExec>())
-        .unwrap_or_else(|| panic!("{expression}: no merge scan"));
-    let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
-        .unwrap_or_else(|error| panic!("{expression}: wire schema: {error}"));
-    assert_eq!(
-        (declaration.content(), declaration.labels()),
-        (FrameContent::Evaluated, FrameLabelMode::Explicit),
-        "{expression}"
-    );
-    let remote = format!("{scan:?}");
-    assert!(
-        remote.contains("FusedSeries")
-            && remote.contains("function: Rate")
-            && !remote.contains("RawSeriesSource")
-            && !remote.contains("stage: Partial"),
-        "{expression}: {remote}"
-    );
-
-    let sql = format!("TQL EVAL (600, 600, '1s') {expression}[5m:1m]");
+    let sql = "TQL EVAL (600, 600, '1s') rate(rate_probe[5m])[5m:1m]";
     let output = instance
-        .do_query(&sql, native_query_context(true, 2))
+        .do_query(sql, native_query_context(true, 2))
         .await
         .remove(0)
         .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
