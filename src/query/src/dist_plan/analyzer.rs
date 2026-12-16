@@ -54,6 +54,7 @@ use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::options::ScheduledTimeExtension;
+use crate::promql::planner::native::regional_binary_pair;
 use crate::query_engine::DefaultSerializer;
 
 #[cfg(test)]
@@ -745,6 +746,35 @@ impl PlanRewriter {
 
     fn maybe_set_partitions(&mut self, plan: &LogicalPlan) -> DfResult<()> {
         if let Some(part_cols) = &mut self.partition_cols {
+            // An admitted regional pair has two inputs, so the unary alias tracer below cannot
+            // walk it. Only the retained key survives in its output schema; other partition keys
+            // keep no claim here.
+            if let LogicalPlan::Extension(extension) = plan
+                && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+                && let Some(pair) = regional_binary_pair(fused)
+            {
+                let retained = pair.retained_key();
+                let retained_columns = plan
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .filter(|column| column.name().as_str() == retained)
+                    .collect::<BTreeSet<_>>();
+                for (key, alias_set) in part_cols.iter_mut() {
+                    *alias_set = if key.as_str() == retained {
+                        retained_columns.clone()
+                    } else {
+                        BTreeSet::new()
+                    };
+                }
+                debug!(
+                    "PlanRewriter: maybe_set_partitions: updated partition columns for admitted regional pair: {:?} at plan: {}",
+                    part_cols,
+                    plan.display()
+                );
+                return Ok(());
+            }
+
             // update partition alias
             let child = plan.inputs().first().cloned().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(format!(
