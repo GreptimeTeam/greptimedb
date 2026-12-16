@@ -176,6 +176,7 @@ futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
 greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "7d53b92f646416695132dcbad384746da8013da5" }
+h2 = "0.4"
 hex = "0.4"
 hostname = "0.4.0"
 http = "1"
