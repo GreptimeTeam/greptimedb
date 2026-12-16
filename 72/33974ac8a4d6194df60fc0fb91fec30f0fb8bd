@@ -1,0 +1,31 @@
+Cargo.toml
+  s_cf0047a13c2e28::t_f367fe2fa44920 176
+src/common/grpc/Cargo.toml
+  s_cf0047a13c2e28::t_223d000dd96c33 25
+src/common/grpc/src/error.rs
+  s_cf0047a13c2e28::t_014e44f1bfcd91 28-37,177-178,183-199
+src/meta-client/Cargo.toml
+  s_cf0047a13c2e28::t_823080fe25bdb0 37
+src/meta-client/src/client/load_balance.rs
+  s_cf0047a13c2e28::t_1475c8825f87c3 168-169,175-176,180,204
+src/meta-client/src/client/metrics.rs
+  s_cf0047a13c2e28::t_42e583ad059a91 19
+src/meta-client/src/client/util.rs
+  s_cf0047a13c2e28::t_ef651816e8ba7d 33-35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7233974ac8a4d6194df60fc0fb91fec30f0fb8bd",
+  "prompts": {},
+  "sessions": {
+    "s_cf0047a13c2e28": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a278d6-4729-7e62-9abb-aba015ed8a3f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
