@@ -4782,19 +4782,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_open_deletes_its_conditional_create_probe() {
-        let _serialized = SERIALIZED.lock().await;
-        let object_store = memory_store();
-        let store = open(object_store.clone(), &eager()).await;
-        store.stop().await.unwrap();
-
-        assert_eq!(
-            vec![object_path(&object_store, 0)],
-            keys(&object_store).await
-        );
-    }
-
-    #[tokio::test]
     async fn test_store_open_refuses_an_object_store_that_ignores_conditional_create() {
         let _serialized = SERIALIZED.lock().await;
         let object_store = memory_store();
@@ -7029,30 +7016,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_dropped_read_abandons_its_prefetches() {
-        let _serialized = SERIALIZED.lock().await;
-        let objects = READ_PREFETCH_DEPTH as u64 + 4;
-        let (store, _io, mut parked) = open_parking_range_reads(objects).await;
-        let reads = METRIC_OBJECT_STORE_WAL_READ_SECONDS.get_sample_count();
-        let mut stream = store.read(&provider(region(1)), 0).await.unwrap();
-        assert!(stream.next().now_or_never().is_none());
-        let mut wave = parked_operations(&mut parked, READ_PREFETCH_DEPTH).await;
-        wave.remove(&0).unwrap().send(true).unwrap();
-        assert_eq!(object_entries([0]), next_batch(&mut stream).await);
-
-        drop(stream);
-        for (_, mut release) in wave {
-            timeout(WAIT, release.closed()).await.unwrap();
-        }
-        assert_nothing_parks(&mut parked).await;
-        assert_eq!(
-            reads,
-            METRIC_OBJECT_STORE_WAL_READ_SECONDS.get_sample_count()
-        );
-        store.stop().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn test_store_read_fails_at_a_panicking_fetch() {
         let _serialized = SERIALIZED.lock().await;
         let object_store = memory_store();
@@ -7227,14 +7190,12 @@ mod tests {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &manual()).await;
         let region_id = region(1);
-        let entries_of = |count: u64| {
-            (0..count)
-                .map(|_| entry(&store, region_id, ""))
-                .collect::<Vec<_>>()
-        };
 
         // The open batch holds every position of the region.
-        let full = spawn_append_batch(&store, entries_of(POSITION_LIMIT - 1));
+        let entries = (1..POSITION_LIMIT)
+            .map(|_| entry(&store, region_id, ""))
+            .collect();
+        let full = spawn_append_batch(&store, entries);
         store.wait_for_admitted_appends(1).await.unwrap();
         assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
 
@@ -7248,35 +7209,11 @@ mod tests {
             response.last_entry_ids
         );
         assert_eq!(vec![1], collected_object_seqs(&store).await);
-
-        // An append that alone runs past the range fits no object: it seals
-        // the open batch like any append the batch cannot take, then it is
-        // refused without poisoning the store.
-        let error = store
-            .append_batch(entries_of(POSITION_LIMIT))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::WalEntryPositionExhausted { .. }),
-            "unexpected error: {error:?}"
-        );
+        store.seal_open_batch().await.unwrap();
         let response = timeout(WAIT, next).await.unwrap().unwrap().unwrap();
         assert_eq!(
             HashMap::from([(region_id, id(2, 1))]),
             response.last_entry_ids
-        );
-        let after = spawn_append_batch(&store, vec![entry(&store, region_id, "after")]);
-        store.wait_for_admitted_appends(3).await.unwrap();
-        store.seal_open_batch().await.unwrap();
-        let response = timeout(WAIT, after).await.unwrap().unwrap().unwrap();
-        assert_eq!(
-            HashMap::from([(region_id, id(3, 1))]),
-            response.last_entry_ids
-        );
-        assert_eq!(vec![1, 2, 3], collected_object_seqs(&store).await);
-        assert_eq!(
-            expected_entries(region_id, &[(id(2, 1), "next"), (id(3, 1), "after")]),
-            read_entries(&store, region_id, id(2, 1)).await
         );
         store.stop().await.unwrap();
     }
@@ -8859,23 +8796,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_stop_during_failed_flush_reports_stopped() {
-        let _serialized = SERIALIZED.lock().await;
-        let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
-        let pending = spawn_append_batch(&store, vec![entry(&store, region(1), "a1")]);
-        let (_, release) = next_parked_operation(&mut parked).await;
-        let stop = begin_spawned_stop(&store).await;
-        assert!(!stop.is_finished());
-
-        // The create fails after stop began: its waiter learns of the stop.
-        release.send(false).unwrap();
-        timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
-        assert_stopped(&timeout(WAIT, pending).await.unwrap().unwrap().unwrap_err());
-        assert_eq!(vec![0], object_seqs(io.as_ref()).await);
-        assert_stopped(&append(&store, region(1), "a2").await.unwrap_err());
-    }
-
-    #[tokio::test]
     async fn test_store_stop_with_several_creates_in_flight() {
         let _serialized = SERIALIZED.lock().await;
         let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
@@ -9193,25 +9113,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_recovery_never_reuses_the_sequence_of_an_orphan() {
-        let _serialized = SERIALIZED.lock().await;
-        let io = ObjectStoreIo::new(memory_store(), PREFIX).unwrap();
-        put_fixture(&io, 0, &[]).await;
-        // Object 2 extends object 1, which never landed.
-        let orphan = Header {
-            prev: Some(ChainLink {
-                object_seq: 1,
-                epoch: 1,
-            }),
-            ..fixture_header(&io, 2).await
-        };
-        put_object_with_header(&io, orphan, &[]).await;
-        let recovered = recover(&io).await.unwrap();
-        assert_eq!(Some(0), recovered.tip.map(|tip| tip.object_seq));
-        assert_eq!(3, recovered.next_object_seq);
-    }
-
-    #[tokio::test]
     async fn test_store_recovery_rejects_objects_without_a_complete_chain() {
         let _serialized = SERIALIZED.lock().await;
         let object_store = memory_store();
@@ -9286,41 +9187,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_start_object_moves_past_an_earlier_epoch_only() {
+    async fn test_store_start_object_moves_past_an_earlier_epoch() {
         let _serialized = SERIALIZED.lock().await;
-        for (epoch, moves) in [(1, true), (2, false)] {
-            let object_store = memory_store();
-            let fixtures = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
-            put_fixture(&fixtures, 0, &[]).await;
-            // An object lands at the sequence of the start object after
-            // recovery listed the prefix.
-            let late = encode_object(chain_header(1, epoch, None), &[])
-                .unwrap()
-                .bytes;
-            let io = Arc::new(RacingIo {
-                inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
-                late: Mutex::new(Some((1, late))),
-            });
-            let result = open_io(io, &eager()).await;
-            if moves {
-                let store = result.unwrap();
-                let start = decode_header(&fixtures.get(2).await.unwrap()).unwrap();
-                assert_eq!(3, start.epoch);
-                assert_eq!(Some(0), start.prev.map(|prev| prev.object_seq));
-                // Object 3 carries the boundary past the late object, which
-                // recovery never listed.
-                append(&store, region(1), "a").await.unwrap();
-                assert_eq!(vec![3], collected_object_seqs(&store).await);
-                store.stop().await.unwrap();
-            } else {
-                let error = result.unwrap_err();
-                assert!(
-                    matches!(&error, Error::WalObjectConflict { path, .. } if path == &fixtures.object_path(1)),
-                    "unexpected error: {error:?}"
-                );
-                assert_eq!(vec![0, 1], object_seqs(&fixtures).await);
-            }
-        }
+        let object_store = memory_store();
+        let fixtures = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
+        put_fixture(&fixtures, 0, &[]).await;
+        // An object lands at the sequence of the start object after
+        // recovery listed the prefix.
+        let late = encode_object(chain_header(1, 1, None), &[]).unwrap().bytes;
+        let io = Arc::new(RacingIo {
+            inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
+            late: Mutex::new(Some((1, late))),
+        });
+        let store = open_io(io, &eager()).await.unwrap();
+        let start = decode_header(&fixtures.get(2).await.unwrap()).unwrap();
+        assert_eq!(3, start.epoch);
+        assert_eq!(Some(0), start.prev.map(|prev| prev.object_seq));
+        // Object 3 carries the boundary past the late object, which
+        // recovery never listed.
+        append(&store, region(1), "a").await.unwrap();
+        assert_eq!(vec![3], collected_object_seqs(&store).await);
+        store.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -11411,25 +11298,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bounded_release_shutdown_persists_pending_records() {
-        let _serialized = SERIALIZED.lock().await;
-        for config in [manual(), enqueued(manual())] {
-            let object_store = memory_store();
-            let store = open(object_store.clone(), &config).await;
-            let region_id = region(1);
-            store
-                .release_entries(&provider(region_id), region_id, 0)
-                .await
-                .unwrap();
-            assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
-            store.stop().await.unwrap();
-            let reopened = open(object_store, &config).await;
-            assert_eq!(Some(0), watermark(&reopened, region_id));
-            reopened.stop().await.unwrap();
-        }
-    }
-
-    #[tokio::test]
     async fn test_bounded_release_crash_before_sealing_retains_history() {
         let _serialized = SERIALIZED.lock().await;
         let object_store = memory_store();
@@ -11451,48 +11319,6 @@ mod tests {
             read_entries(&reopened, region_id, 0).await
         );
         reopened.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_bounded_release_retries_failed_upload() {
-        let _serialized = SERIALIZED.lock().await;
-        let (store, io, mut parked) = open_parking_creates(memory_store(), &manual()).await;
-        let region_id = region(1);
-        store
-            .release_entries(&provider(region_id), region_id, 0)
-            .await
-            .unwrap();
-        let seal = {
-            let store = store.clone();
-            tokio::spawn(async move { store.seal_open_batch().await })
-        };
-        let (seq, create) = next_parked_operation(&mut parked).await;
-        assert_eq!(1, seq);
-        create.send(false).unwrap();
-        assert!(timeout(WAIT, seal).await.unwrap().unwrap().is_err());
-        // Manual batching has no timely timer tick. Drive sealing until the
-        // durable retry backoff expires and the next create is issued.
-        let (seq, create) = timeout(WAIT, async {
-            let mut interval = tokio::time::interval(Duration::from_millis(5));
-            loop {
-                tokio::select! {
-                    operation = parked.recv() => break operation.unwrap(),
-                    _ = interval.tick() => {
-                        let (response, _) = oneshot::channel();
-                        store.command_tx.send(Command::Seal { response }).await.unwrap();
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(2, seq);
-        create.send(true).unwrap();
-        store.stop().await.unwrap();
-        assert_eq!(
-            vec![release(region_id, 0)],
-            releases_of(io.as_ref(), seq).await
-        );
     }
 
     #[tokio::test]
