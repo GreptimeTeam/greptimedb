@@ -41,14 +41,15 @@ use store_api::storage::RegionId;
 use table::metadata::{TableId, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::MergeScanLogicalPlan;
+use crate::dist_plan::planner::BroadcastRoutes;
+use crate::dist_plan::{MergeScanLogicalPlan, PredicateExtractor};
 
-/// Region count and total disk size of a table, as the cost heuristic compares them.
+/// Region count and disk usage for one side of a broadcast candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DistJoinTableStats {
-    /// Total approximate disk bytes of all regions of the table.
+    /// Total approximate disk bytes of the priced regions.
     pub total_bytes: u64,
-    /// Number of regions of the table.
+    /// Number of regions included in this price.
     pub region_count: usize,
 }
 
@@ -63,6 +64,8 @@ pub(crate) struct DistJoinStats {
     /// Statistics per table id of the candidate tables of the query. A table is only usable as
     /// a probe or build side when its statistics are present here.
     pub tables: BTreeMap<TableId, DistJoinTableStats>,
+    /// The routes used to price a single, partition-filtered join in this query.
+    pub selected: Option<Arc<BroadcastRoutes>>,
 }
 
 /// Upper bound on the disk bytes of a broadcast build table, checked while the rewrite is
@@ -89,7 +92,7 @@ impl DistJoinStats {
     /// traffic.
     ///
     /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
-    /// here: a table with a zero-sized region has no statistics at all.
+    /// here: every region in the price needs a nonzero report.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;
@@ -218,6 +221,113 @@ pub(crate) fn side_base_table_id(plan: &LogicalPlan) -> Option<TableId> {
             .and_then(|merge_scan| side_base_table_id(merge_scan.input())),
         _ => None,
     }
+}
+
+/// Only a single pair of distinct physical scans can share routes by table ID.
+/// An outer filter, a repeated relation or a second join keeps whole-table prices.
+pub(crate) fn partition_join_scans(mut plan: &LogicalPlan) -> Option<[&LogicalPlan; 2]> {
+    let join = loop {
+        plan = match plan {
+            LogicalPlan::Analyze(node) => &node.input,
+            LogicalPlan::Projection(node) => &node.input,
+            LogicalPlan::SubqueryAlias(node) => &node.input,
+            LogicalPlan::Aggregate(node) => &node.input,
+            LogicalPlan::Sort(node) if node.fetch.is_none() => &node.input,
+            LogicalPlan::Join(join) => break join,
+            _ => return None,
+        };
+    };
+    if join.join_type != JoinType::Inner
+        || join.filter.is_some()
+        || join.null_aware
+        || join.null_equality != datafusion_common::NullEquality::NullEqualsNothing
+    {
+        return None;
+    }
+
+    let (left, left_filtered) = partition_scan(&join.left, join.on.iter().map(|(key, _)| key))?;
+    let (right, right_filtered) = partition_scan(&join.right, join.on.iter().map(|(_, key)| key))?;
+    if (!left_filtered && !right_filtered)
+        || side_base_table_id(left)? == side_base_table_id(right)?
+    {
+        return None;
+    }
+    Some([left, right])
+}
+
+fn partition_scan<'a>(
+    mut side: &'a LogicalPlan,
+    keys: impl Iterator<Item = &'a Expr>,
+) -> Option<(&'a LogicalPlan, bool)> {
+    // A filter outside the boundary can name a computed or renamed column.
+    let scan = loop {
+        side = match side {
+            LogicalPlan::Projection(node)
+                if node.expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+            {
+                &node.input
+            }
+            LogicalPlan::SubqueryAlias(node) => &node.input,
+            LogicalPlan::Extension(ext) => {
+                break ext.node.as_any().downcast_ref::<MergeScanLogicalPlan>()?;
+            }
+            _ => return None,
+        };
+    };
+    if scan.is_placeholder() {
+        return None;
+    }
+    let mut plan = scan.input();
+    let mut filters = Vec::new();
+    let source = loop {
+        plan = match plan {
+            LogicalPlan::Projection(node)
+                if filters.is_empty() && node.expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+            {
+                &node.input
+            }
+            LogicalPlan::SubqueryAlias(node) => &node.input,
+            LogicalPlan::Filter(node) => {
+                filters.push(&node.predicate);
+                &node.input
+            }
+            LogicalPlan::TableScan(node) if node.fetch.is_none() => {
+                filters.extend(&node.filters);
+                break node.source.downcast_ref::<DefaultTableSource>()?;
+            }
+            _ => return None,
+        };
+    };
+    if filters.is_empty() {
+        return Some((scan.input(), false));
+    }
+    let provider = source
+        .table_provider
+        .downcast_ref::<DfTableProviderAdapter>()?;
+    let info = provider.table().table_info();
+    let columns = info.meta.partition_column_names().cloned().collect();
+    // FilterNullJoinKeys adds redundant IS NOT NULL predicates for nullable
+    // equijoin columns before MergeScan wrapping. Only ignore those keys.
+    let keys = keys
+        .filter_map(|expr| match expr {
+            Expr::Column(col) => Some(col.name.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut filtered = false;
+    for expr in filters.into_iter().flat_map(split_conjunction) {
+        if let Expr::IsNotNull(inner) = expr
+            && let Expr::Column(col) = inner.as_ref()
+            && keys.contains(&col.name.as_str())
+        {
+            continue;
+        }
+        if !PredicateExtractor::is_partition_predicate(expr, &columns) {
+            return None;
+        }
+        filtered = true;
+    }
+    Some((scan.input(), filtered))
 }
 
 /// The table id of a scan of a physical base table, the only tables the cost heuristic prices.
@@ -551,6 +661,7 @@ mod tests {
     fn stats(tables: &[(TableId, DistJoinTableStats)]) -> DistJoinStats {
         DistJoinStats {
             tables: tables.iter().copied().collect(),
+            ..Default::default()
         }
     }
 
@@ -608,7 +719,11 @@ mod tests {
 
             assert_eq!(
                 expected,
-                DistJoinStats { tables }.favors_right_build(1, 2),
+                DistJoinStats {
+                    tables,
+                    ..Default::default()
+                }
+                .favors_right_build(1, 2),
                 "probe: {probe:?}, build: {build:?}"
             );
         }

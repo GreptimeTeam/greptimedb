@@ -28,6 +28,15 @@ use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 pub struct PredicateExtractor;
 
 impl PredicateExtractor {
+    /// Pricing needs every conjunct to concern partition columns. Ordinary pruning
+    /// can salvage one useful conjunct from a mixed predicate and ignore the rest.
+    pub(crate) fn is_partition_predicate(expr: &Expr, columns: &HashSet<String>) -> bool {
+        !columns.is_empty()
+            && DataFusionExprConverter::convert(expr).is_ok_and(|expr| {
+                ExpressionChecker::expr_only_involves_partition_columns(&expr, columns)
+            })
+    }
+
     /// Extract partition expressions for partition columns from logical plan  
     /// This method returns PartitionExpr objects suitable for ConstraintPruner
     pub fn extract_partition_expressions(
