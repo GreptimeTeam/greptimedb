@@ -25,6 +25,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Checks for a dropped connection in the transport error chain of a gRPC status.
 pub fn is_connection_closed(status: &tonic::Status) -> bool {
+    // Hyper cancels queued requests when dispatch closes before stream allocation.
+    // Tonic also uses Cancelled for timeouts and peer-initiated stream resets.
+    if status.code() == tonic::Code::Cancelled {
+        return ChainCompat::new(status).any(|source| {
+            source
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_canceled)
+        });
+    }
+
     for source in ChainCompat::new(status) {
         let h2_error = source.downcast_ref::<h2::Error>();
         // A graceful shutdown can still reject streams above the last accepted ID.
@@ -164,9 +174,28 @@ fn retry_hint_from_arrow_error(error: &ArrowError) -> RetryHint {
 #[cfg(test)]
 mod tests {
     use hyper::Request;
+    use hyper::client::conn::http2;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
     use tonic::Status;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_connection_closed_before_dispatch() {
+        let (client, _server) = tokio::io::duplex(4096);
+        let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .unwrap();
+        let response = sender.send_request(Request::new(tonic::body::Body::empty()));
+        // Drop the dispatcher with the request still in its queue.
+        drop(connection);
+        let status = Status::from_error(Box::new(response.await.unwrap_err()));
+        assert_eq!(tonic::Code::Cancelled, status.code());
+        assert!(is_connection_closed(&status));
+
+        let reset = Status::from_error(Box::new(h2::Error::from(h2::Reason::CANCEL)));
+        assert!(!is_connection_closed(&reset));
+    }
 
     #[tokio::test]
     async fn test_goaway_before_stream_is_accepted() {

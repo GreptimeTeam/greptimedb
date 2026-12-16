@@ -34,5 +34,6 @@ tonic.workspace = true
 common-event-recorder.workspace = true
 futures.workspace = true
 meta-srv = { workspace = true, features = ["mock"] }
+tokio = { workspace = true, features = ["test-util"] }
 tracing = "0.1"
 tracing-subscriber.workspace = true

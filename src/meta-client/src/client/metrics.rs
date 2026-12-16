@@ -16,7 +16,7 @@ use lazy_static::lazy_static;
 use prometheus::{IntCounter, register_int_counter};
 
 lazy_static! {
-    pub(super) static ref METRIC_META_CLIENT_READ_RETRIES: IntCounter = register_int_counter!(
+    pub(crate) static ref METRIC_META_CLIENT_READ_RETRIES: IntCounter = register_int_counter!(
         "greptime_meta_client_read_retries_total",
         "Number of Metasrv reads retried after a connection failure"
     )

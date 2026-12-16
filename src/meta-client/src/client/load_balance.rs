@@ -165,17 +165,19 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_read_retry_times_out() {
+    #[tokio::test(start_paused = true)]
+    async fn test_read_retry_uses_remaining_budget() {
         let config = ChannelConfig::new().timeout(Some(Duration::from_millis(100)));
         let manager = ChannelManager::with_config(config, None);
         let calls = Cell::new(0);
         let result = read_from_any(&manager, &["localhost:3002".into()], |_| async {
             calls.set(calls.get() + 1);
+            // Each attempt fits the full timeout, but together they exceed it.
+            tokio::time::sleep(Duration::from_millis(60)).await;
             if calls.get() == 1 {
                 return Err::<Response<()>, _>(Status::unavailable("offline"));
             }
-            std::future::pending().await
+            Ok(Response::new(()))
         })
         .await;
         assert!(matches!(
@@ -199,8 +201,7 @@ mod tests {
         reset.set_source(Arc::new(io::Error::from(io::ErrorKind::ConnectionReset)));
         let mut eof = Status::internal("transport error");
         eof.set_source(Arc::new(io::Error::from(io::ErrorKind::UnexpectedEof)));
-        let mut timeout = Status::unknown("timeout");
-        timeout.set_source(Arc::new(tonic::TimeoutExpired(())));
+        let timeout = Status::from_error(Box::new(tonic::TimeoutExpired(())));
         for (status, expected) in [
             (reset, 2),
             (eof, 2),

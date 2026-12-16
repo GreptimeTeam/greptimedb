@@ -30,7 +30,9 @@ pub(crate) fn is_connection_failure(status: &Status) -> bool {
 
     match status.code() {
         Code::Unavailable => true,
-        Code::Unknown | Code::Internal => common_grpc::error::is_connection_closed(status),
+        Code::Unknown | Code::Internal | Code::Cancelled => {
+            common_grpc::error::is_connection_closed(status)
+        }
         _ => false,
     }
 }
