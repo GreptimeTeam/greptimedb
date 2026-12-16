@@ -231,7 +231,7 @@ pin-project = "1.0"
 postcard = { version = "1.1.3", default-features = false, features = ["alloc", "use-std"] }
 pretty_assertions = "1.4.0"
 prometheus = { version = "0.14", features = ["process"] }
-promql-parser = { version = "0.10.0", features = ["ser"] }
+promql-parser = { version = "0.11.2", features = ["ser"] }
 prost = { version = "0.14", features = ["no-recursion-limit"] }
 prost-build = "0.14"
 prost-types = "0.14"
