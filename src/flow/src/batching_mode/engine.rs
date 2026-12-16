@@ -1609,66 +1609,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancelled_execution_releases_max_concurrent_queries_permit() {
-        let log = Arc::new(GateLog::default());
-        let engine = gate_engine(&log, 1).await;
-        let tasks = register_gate_flows(&engine, &[1, 2]).await;
-        let query_engine = engine.query_engine();
-        let frontend = engine.frontend_client.clone();
+    async fn test_cancelled_or_failed_execution_releases_max_concurrent_queries_permit() {
+        for (case, cancel_running_flow) in [("cancel", true), ("fail", false)] {
+            let log = Arc::new(GateLog::default());
+            if !cancel_running_flow {
+                log.fail(1);
+            }
+            let engine = gate_engine(&log, 1).await;
+            let tasks = register_gate_flows(&engine, &[1, 2]).await;
+            let query_engine = engine.query_engine();
+            let frontend = engine.frontend_client.clone();
 
-        let mut first = Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
-        let mut second = Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
-        assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
-        assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
-        assert_eq!(log.entered(), vec![1]);
+            let mut first =
+                Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
+            let mut second =
+                Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
+            assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
+            assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+            assert_eq!(log.entered(), vec![1], "case={case}");
 
-        drop(first);
-        assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
-        assert_eq!(
-            log.entered(),
-            vec![1, 2],
-            "cancelling the running flow must release its permit"
-        );
-        log.release(2);
-        tokio::time::timeout(Duration::from_secs(1), second)
-            .await
-            .expect("flow 2 should finish")
-            .unwrap();
-        remove_test_flows(&engine, [1, 2]).await;
+            if cancel_running_flow {
+                drop(first);
+            } else {
+                log.release(1);
+                let first_result = tokio::time::timeout(Duration::from_secs(1), first)
+                    .await
+                    .expect("flow 1 should finish");
+                assert!(first_result.is_err(), "flow 1 execution should fail");
+            }
+            assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+            assert_eq!(
+                log.entered(),
+                vec![1, 2],
+                "case={case}: releasing the running flow's permit must run the queued flow"
+            );
+            log.release(2);
+            tokio::time::timeout(Duration::from_secs(1), second)
+                .await
+                .expect("flow 2 should finish")
+                .unwrap();
+            remove_test_flows(&engine, [1, 2]).await;
+        }
     }
 
     #[tokio::test]
-    async fn test_failed_execution_releases_max_concurrent_queries_permit() {
-        let log = Arc::new(GateLog::default());
-        log.fail(1);
-        let engine = gate_engine(&log, 1).await;
-        let tasks = register_gate_flows(&engine, &[1, 2]).await;
-        let query_engine = engine.query_engine();
-        let frontend = engine.frontend_client.clone();
+    async fn test_stopped_flow_waiting_for_permit_never_enters_execution() {
+        for (case, or_replace) in [("remove", false), ("or_replace", true)] {
+            let log = Arc::new(GateLog::default());
+            let engine = gate_engine(&log, 1).await;
+            let tasks = register_gate_flows(&engine, &[1, 2]).await;
+            let query_engine = engine.query_engine();
+            let frontend = engine.frontend_client.clone();
 
-        let mut first = Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
-        let mut second = Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
-        assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
-        assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
-        assert_eq!(log.entered(), vec![1]);
+            let mut first =
+                Box::pin(tasks[0].execute_once_serialized(&query_engine, &frontend, None));
+            let mut second =
+                Box::pin(tasks[1].execute_once_serialized(&query_engine, &frontend, None));
+            assert!(matches!(futures::poll!(first.as_mut()), Poll::Pending));
+            assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+            assert_eq!(log.entered(), vec![1], "case={case}");
 
-        log.release(1);
-        let first_result = tokio::time::timeout(Duration::from_secs(1), first)
-            .await
-            .expect("flow 1 should finish");
-        assert!(first_result.is_err(), "flow 1 execution should fail");
-        assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
-        assert_eq!(
-            log.entered(),
-            vec![1, 2],
-            "a failed flow must release its permit"
-        );
-        log.release(2);
-        tokio::time::timeout(Duration::from_secs(1), second)
-            .await
-            .expect("flow 2 should finish")
-            .unwrap();
-        remove_test_flows(&engine, [1, 2]).await;
+            if or_replace {
+                let mut args = future_scheduled_flow_args(2, "gate_sink");
+                args.or_replace = true;
+                engine.create_flow_inner(args).await.unwrap();
+            } else {
+                engine.remove_flow_inner(2).await.unwrap();
+            }
+
+            log.release(1);
+            tokio::time::timeout(Duration::from_secs(1), first)
+                .await
+                .expect("flow 1 should finish")
+                .unwrap();
+
+            let outcome = tokio::time::timeout(Duration::from_secs(1), second)
+                .await
+                .expect("a stopped queued flow should finish once the permit is released");
+            assert!(
+                matches!(outcome, Err(Error::FlowNotFound { id: 2, .. })),
+                "case={case}: stopped flow must report not found, got {outcome:?}"
+            );
+            assert_eq!(
+                log.entered(),
+                vec![1],
+                "case={case}: a stopped flow must never enter execution"
+            );
+
+            if or_replace {
+                remove_test_flows(&engine, [1, 2]).await;
+            } else {
+                remove_test_flows(&engine, [1]).await;
+            }
+        }
     }
 
     #[tokio::test]

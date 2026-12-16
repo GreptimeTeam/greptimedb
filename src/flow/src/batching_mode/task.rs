@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -68,8 +69,8 @@ use crate::batching_mode::utils::{
 };
 use crate::df_optimizer::apply_df_optimizer;
 use crate::error::{
-    DatafusionSnafu, ExternalSnafu, InvalidQuerySnafu, SubstraitEncodeLogicalPlanSnafu,
-    UnexpectedSnafu,
+    DatafusionSnafu, ExternalSnafu, FlowNotFoundSnafu, InvalidQuerySnafu,
+    SubstraitEncodeLogicalPlanSnafu, UnexpectedSnafu,
 };
 use crate::metrics::{
     METRIC_FLOW_BATCHING_ENGINE_ERROR_CNT, METRIC_FLOW_BATCHING_ENGINE_QUERY_TIME,
@@ -286,6 +287,11 @@ fn format_insert_target_columns(plan: &LogicalPlan) -> String {
 
 /// Owns a whole serialized execution round. It may be moved to an execution
 /// collaborator, so cancellation of the caller cannot release the round early.
+///
+/// Besides serializing one round of this flow, a guard also holds a node-wide
+/// execution slot when a concurrency limit is configured. Both are released
+/// only when the guard is dropped, so an implementor that retains the guard
+/// after its caller is cancelled keeps holding the slot as well.
 pub struct BatchingExecutionGuard {
     _lock: OwnedMutexGuard<()>,
     _permit: Option<OwnedSemaphorePermit>,
@@ -326,6 +332,9 @@ pub struct BatchingTask {
     execution_lock: Arc<Mutex<()>>,
     execution_limiter: Option<Arc<Semaphore>>,
     execution: Option<Arc<dyn crate::BatchingExecution>>,
+    /// Shared across clones and set by [`Self::stop_execution`], so a clone
+    /// that is still waiting for its execution slot observes the stop.
+    stopped: Arc<AtomicBool>,
 }
 
 /// Arguments for creating batching task
@@ -485,6 +494,7 @@ impl BatchingTask {
             execution_lock: Arc::new(Mutex::new(())),
             execution_limiter: None,
             execution: None,
+            stopped: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -507,6 +517,7 @@ impl BatchingTask {
     }
 
     pub(crate) fn stop_execution(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         if let Some(execution) = &self.execution {
             execution.stop();
         }
@@ -1085,13 +1096,33 @@ impl BatchingTask {
         outcome.result
     }
 
-    async fn acquire_execution_guard(&self) -> BatchingExecutionGuard {
+    async fn acquire_execution_guard(&self) -> Result<BatchingExecutionGuard, Error> {
+        // The per-flow lock comes before the shared permit: the reverse order
+        // lets a second caller of the same flow occupy a node-wide slot while
+        // waiting for its own flow's lock. Manual flushes take this same path
+        // and are intentionally subject to the node limit.
         let lock = self.execution_lock.clone().lock_owned().await;
         let permit = match &self.execution_limiter {
-            Some(limiter) => limiter.clone().acquire_owned().await.ok(),
+            Some(limiter) => {
+                // Nothing closes the shared limiter; if it is ever closed,
+                // surface the error instead of silently running without a permit.
+                let permit = limiter.clone().acquire_owned().await.map_err(|_| {
+                    UnexpectedSnafu {
+                        reason: "flow execution limiter is closed".to_string(),
+                    }
+                    .build()
+                })?;
+                Some(permit)
+            }
             None => None,
         };
-        BatchingExecutionGuard::new(lock, permit)
+        if self.stopped.load(Ordering::SeqCst) {
+            return FlowNotFoundSnafu {
+                id: self.config.flow_id,
+            }
+            .fail();
+        }
+        Ok(BatchingExecutionGuard::new(lock, permit))
     }
 
     /// Executes one flow evaluation under `execution_lock` and keeps the
@@ -1102,7 +1133,15 @@ impl BatchingTask {
         frontend_client: &Arc<FrontendClient>,
         max_window_cnt: Option<usize>,
     ) -> ExecuteOnceOutcome {
-        let guard = self.acquire_execution_guard().await;
+        let guard = match self.acquire_execution_guard().await {
+            Ok(guard) => guard,
+            Err(err) => {
+                return ExecuteOnceOutcome {
+                    new_query: None,
+                    result: Err(err),
+                };
+            }
+        };
         self.execute_once_with_guard(guard, engine, frontend_client, max_window_cnt)
             .await
     }
@@ -2090,7 +2129,15 @@ impl BatchingTask {
         frontend_client: &Arc<FrontendClient>,
         scheduled_time_secs: i64,
     ) -> ExecuteOnceOutcome {
-        let mut guard = self.acquire_execution_guard().await;
+        let mut guard = match self.acquire_execution_guard().await {
+            Ok(guard) => guard,
+            Err(err) => {
+                return ExecuteOnceOutcome {
+                    new_query: None,
+                    result: Err(err),
+                };
+            }
+        };
 
         // Convert to milliseconds before touching the task state so an
         // unrepresentable scheduled time fails as an explicit error without
