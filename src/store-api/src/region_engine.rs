@@ -1017,21 +1017,46 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         Box::pin(async { Ok(None) })
     }
 
-    /// Reads a metadata-only tag projection from live series indexes when this
-    /// scanner can answer the scan completely and exactly.
+    /// Reads a metadata-only tag projection from live series indexes for trusted
+    /// metadata-only callers that explicitly accept an index time-window superset.
     ///
-    /// The scan must belong to one logical metric region whose request carries
-    /// the exact injected `__table_id == table_id` restriction. Returned batches
-    /// contain the `__table_id` column followed by `tag_ids` in request order;
-    /// callers must validate the table id and must not expose it. Retained bytes
-    /// are charged to `memory_pool` before retention and capped at `max_bytes`.
-    /// `None` means unsupported or refused before execution and leaves the scanner
-    /// available for an ordinary scan; errors propagate without replay. This is a
+    /// No real match is omitted: tag and `__table_id` predicates are evaluated
+    /// exactly, while time-only conjuncts are left to the index time bounds, which
+    /// can return rows from a wider time window than the scan's filters accept.
+    /// Callers must accept that superset rather than expect exact scan output;
+    /// ordinary SQL and PromQL must not call this method. The scan must belong to
+    /// one logical metric region whose request carries the exact injected
+    /// `__table_id == table_id` restriction. Returned batches contain the
+    /// `__table_id` column followed by `tag_ids` in request order; callers must
+    /// validate the table id and must not expose it. Retained bytes are charged to
+    /// `memory_pool` before retention and capped at `max_bytes`. `None` means
+    /// unsupported or refused before execution and leaves the scanner available
+    /// for an ordinary scan; errors propagate without replay. This is a
     /// non-consuming preflight: it must not mutate scanner execution state.
     fn read_live_series_tags(
         &self,
         _tag_ids: &[ColumnId],
         _table_id: TableId,
+        _memory_pool: &Arc<dyn MemoryPool>,
+        _max_bytes: usize,
+    ) -> BoxFuture<'static, Result<Option<LiveSeriesTagBatches>, BoxedError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Reads a metadata-only tag projection from live series indexes restricted
+    /// to `allowed_table_ids`, with the superset, batch layout, memory accounting,
+    /// refusal and error contract of
+    /// [`read_live_series_tags`](Self::read_live_series_tags).
+    ///
+    /// The scan request must carry an explicit non-empty exact `__table_id`
+    /// restriction equivalent to `allowed_table_ids`; callers must not infer
+    /// access from the restriction alone. Returned batches contain the actual
+    /// `__table_id` column followed by `tag_ids` in request order; callers must
+    /// preserve those ids.
+    fn read_live_series_tags_by_table_ids(
+        &self,
+        _tag_ids: &[ColumnId],
+        _allowed_table_ids: &[TableId],
         _memory_pool: &Arc<dyn MemoryPool>,
         _max_bytes: usize,
     ) -> BoxFuture<'static, Result<Option<LiveSeriesTagBatches>, BoxedError>> {

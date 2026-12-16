@@ -39,7 +39,7 @@ use servers_api::prometheus_handler::{
     is_promql_schema_matcher, metric_name_matches,
 };
 use session::context::QueryContextRef;
-use session::hints::{PROMETHEUS_METADATA_DISTINCT, PROMETHEUS_METADATA_DISTINCT_VALUE};
+use session::hints::{PROMETHEUS_METADATA_LABEL_QUERY, PROMETHEUS_METADATA_LABEL_QUERY_VALUE};
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::storage::TableId;
@@ -73,18 +73,18 @@ pub(super) fn remove_output_sort(plan: LogicalPlan) -> LogicalPlan {
     }
 }
 
-/// Returns the execution context for one Prometheus distinct scan.
+/// Returns the execution context for one Prometheus metadata label query.
 ///
-/// Only ordinary logical metric tag scans opt into the metadata distinct
-/// optimizer; the caller's context stays unmarked.
-fn distinct_scan_context(ctx: &QueryContextRef, tag_scan: bool) -> QueryContextRef {
+/// Eligible metadata tag scans carry the intent; the caller's context stays
+/// unmarked.
+fn metadata_label_query_context(ctx: &QueryContextRef, tag_scan: bool) -> QueryContextRef {
     if !tag_scan {
         return ctx.clone();
     }
     let mut execution_ctx = ctx.fork();
     execution_ctx.set_extension(
-        PROMETHEUS_METADATA_DISTINCT,
-        PROMETHEUS_METADATA_DISTINCT_VALUE,
+        PROMETHEUS_METADATA_LABEL_QUERY,
+        PROMETHEUS_METADATA_LABEL_QUERY_VALUE,
     );
     Arc::new(execution_ctx)
 }
@@ -716,7 +716,7 @@ impl Instance {
         ctx: &QueryContextRef,
     ) -> Result<Vec<RecordBatch>> {
         let execution_ctx =
-            distinct_scan_context(ctx, is_metadata_distinct_tag_scan(&table, &tag_names));
+            metadata_label_query_context(ctx, is_metadata_distinct_tag_scan(&table, &tag_names));
         let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             table, scan_plan, conditions, tag_names, start, end,
@@ -744,11 +744,13 @@ impl Instance {
             .context(PrometheusLabelValuesQueryPlanSnafu)?;
         let mut columns = columns.to_vec();
         columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
+        let execution_ctx = metadata_label_query_context(ctx, true);
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             physical, scan_plan, conditions, columns, start, end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &execution_ctx)
+            .await
     }
 
     async fn scan_logical_label_names(
@@ -872,6 +874,8 @@ impl Instance {
         else {
             return Ok(Vec::new());
         };
+        let execution_ctx =
+            metadata_label_query_context(ctx, is_metadata_distinct_tag_scan(table, &[label_name]));
         let batches = self
             .scan_distinct_series_labels(
                 table.clone(),
@@ -879,7 +883,7 @@ impl Instance {
                 vec![label_name.to_string()],
                 start,
                 end,
-                ctx,
+                &execution_ctx,
             )
             .await?;
 
@@ -1238,14 +1242,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn distinct_scan_context_marks_only_logical_metric_tag_scans() {
+    fn metadata_label_query_context_marks_only_logical_metric_tag_scans() {
         let ctx: QueryContextRef = Arc::new(QueryContext::with("greptime", "public"));
         let logical = metric_table_with_schema(false);
         let physical = metric_table_with_schema(true);
         let marked = |table: &TableRef, columns: &[String]| {
-            distinct_scan_context(&ctx, is_metadata_distinct_tag_scan(table, columns))
-                .extension(PROMETHEUS_METADATA_DISTINCT)
-                == Some(PROMETHEUS_METADATA_DISTINCT_VALUE)
+            metadata_label_query_context(&ctx, is_metadata_distinct_tag_scan(table, columns))
+                .extension(PROMETHEUS_METADATA_LABEL_QUERY)
+                == Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE)
         };
 
         assert!(marked(&logical, &["host".to_string()]));
@@ -1261,7 +1265,7 @@ mod tests {
             &physical,
             &[DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()]
         ));
-        assert_eq!(ctx.extension(PROMETHEUS_METADATA_DISTINCT), None);
+        assert_eq!(ctx.extension(PROMETHEUS_METADATA_LABEL_QUERY), None);
     }
 
     #[tokio::test]

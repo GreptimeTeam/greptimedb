@@ -715,6 +715,43 @@ impl SeriesScan {
 
         Ok(())
     }
+
+    fn read_live_series_tags_guarded(
+        &self,
+        tag_ids: &[ColumnId],
+        memory_pool: &Arc<dyn MemoryPool>,
+        max_bytes: usize,
+        guard: impl FnOnce(&StreamContext) -> bool + Send + 'static,
+    ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>> {
+        let tag_ids = tag_ids.to_vec();
+        let stream_ctx = self.stream_ctx.clone();
+        let memory_pool = memory_pool.clone();
+        let ranges = self
+            .properties
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let ranges_narrowed = self.ranges_narrowed;
+        Box::pin(async move {
+            if ranges_narrowed || !guard(&stream_ctx) {
+                return Ok(None);
+            }
+            match prepared::read_live_series_tags(
+                &stream_ctx,
+                &ranges,
+                &tag_ids,
+                &memory_pool,
+                max_bytes,
+            )
+            .await
+            {
+                Ok(batches) => Ok(batches),
+                Err(error) => Err(BoxedError::new(error)),
+            }
+        })
+    }
 }
 
 /// Runs the distributor and turns a panic into an error for its partitions.
@@ -891,37 +928,22 @@ impl RegionScanner for SeriesScan {
         memory_pool: &Arc<dyn MemoryPool>,
         max_bytes: usize,
     ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>> {
-        let tag_ids = tag_ids.to_vec();
-        let stream_ctx = self.stream_ctx.clone();
-        let memory_pool = memory_pool.clone();
-        let ranges = self
-            .properties
-            .partitions
-            .iter()
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
         let logical_region = self.properties.is_logical_region();
-        let ranges_narrowed = self.ranges_narrowed;
-        Box::pin(async move {
-            if !logical_region || ranges_narrowed {
-                return Ok(None);
-            }
-            if !prepared::has_exact_table_id_filter(&stream_ctx, table_id) {
-                return Ok(None);
-            }
-            match prepared::read_live_series_tags(
-                &stream_ctx,
-                &ranges,
-                &tag_ids,
-                &memory_pool,
-                max_bytes,
-            )
-            .await
-            {
-                Ok(batches) => Ok(batches),
-                Err(error) => Err(BoxedError::new(error)),
-            }
+        self.read_live_series_tags_guarded(tag_ids, memory_pool, max_bytes, move |stream_ctx| {
+            logical_region && prepared::has_exact_table_id_filter(stream_ctx, table_id)
+        })
+    }
+
+    fn read_live_series_tags_by_table_ids(
+        &self,
+        tag_ids: &[ColumnId],
+        allowed_table_ids: &[TableId],
+        memory_pool: &Arc<dyn MemoryPool>,
+        max_bytes: usize,
+    ) -> BoxFuture<'static, std::result::Result<Option<LiveSeriesTagBatches>, BoxedError>> {
+        let allowed_table_ids = allowed_table_ids.to_vec();
+        self.read_live_series_tags_guarded(tag_ids, memory_pool, max_bytes, move |stream_ctx| {
+            prepared::has_allowed_table_id_filter(stream_ctx, &allowed_table_ids)
         })
     }
 
