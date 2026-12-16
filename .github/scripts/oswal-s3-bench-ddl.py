@@ -51,9 +51,6 @@ def main(out, secs):
     ex = ["old_%d" % i for i in range(20)]
     c.write(body(ex, NOW))
     run("existing", 8, lambda k, i: body(ex, NOW + i * 1000 + k, 5))
-    for n in (1, 8, 32):
-        run("create1_c%d" % n, n, lambda k, i, n=n: body(["n%d_%d_%d" % (n, k, i)], NOW))
-    run("create50_c8", 8, lambda k, i: body(["b_%d_%d_%d" % (k, i, j) for j in range(50)], NOW))
     stop = []
     def ddl():
         d = C(); i = 0
@@ -62,6 +59,9 @@ def main(out, secs):
     t = threading.Thread(target=ddl); t.start()
     run("existing_while_creating", 8, lambda k, i: body(ex, NOW + 10**7 + i * 1000 + k, 5))
     stop.append(1); t.join()
+    for n in (1, 8, 32):
+        run("create1_c%d" % n, n, lambda k, i, n=n: body(["n%d_%d_%d" % (n, k, i)], NOW))
+    run("create50_c8", 8, lambda k, i: body(["b_%d_%d_%d" % (k, i, j) for j in range(50)], NOW))
     q = c.sql("SELECT count(*) FROM information_schema.tables WHERE engine='metric'")
     res["metric_tables"] = q["output"][0]["records"]["rows"][0][0]
     json.dump(res, open(out, "w"), indent=1)
