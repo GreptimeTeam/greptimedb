@@ -111,7 +111,7 @@ mod sketch;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
@@ -760,7 +760,11 @@ impl MitoEngine {
         );
 
         let (tx, rx) = oneshot::channel();
-        let mut request = RegionEditRequest::new(region_id, edit, true, tx);
+        let preload = match kind {
+            RegionEditKind::Ingest { .. } => *PRELOAD_SST_ON_INGEST,
+            RegionEditKind::Import { .. } => true,
+        };
+        let mut request = RegionEditRequest::new(region_id, edit, preload, tx);
         request.kind = kind;
         let request = WorkerRequest::EditRegion(request);
         self.inner
@@ -1106,6 +1110,27 @@ impl MitoEngine {
                     entry
                 })
             })
+    }
+}
+
+const PRELOAD_SST_ON_INGEST_ENV: &str = "GREPTIME_PRELOAD_SST_ON_INGEST";
+
+/// Process-wide switch read once on the first ingest. Imports bypass it.
+static PRELOAD_SST_ON_INGEST: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(PRELOAD_SST_ON_INGEST_ENV).ok();
+    parse_preload_sst_on_ingest(value.as_deref())
+});
+
+fn parse_preload_sst_on_ingest(value: Option<&str>) -> bool {
+    match value {
+        Some("true") => true,
+        None | Some("false") => false,
+        Some(_) => {
+            warn!(
+                "Invalid {PRELOAD_SST_ON_INGEST_ENV}, expected true or false. SST preloading remains disabled"
+            );
+            false
+        }
     }
 }
 

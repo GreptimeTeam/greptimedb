@@ -45,6 +45,16 @@ use crate::sst::location;
 use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
 use crate::time_provider::mock::MockTimeProvider;
 
+#[test]
+fn test_preload_sst_on_ingest() {
+    use super::parse_preload_sst_on_ingest;
+
+    assert!(!parse_preload_sst_on_ingest(None));
+    assert!(parse_preload_sst_on_ingest(Some("true")));
+    assert!(!parse_preload_sst_on_ingest(Some("false")));
+    assert!(!parse_preload_sst_on_ingest(Some("invalid")));
+}
+
 #[tokio::test]
 async fn test_delayed_series_index_notification_after_removal() -> WhateverResult<()> {
     use crate::test_util::sst_util::new_sparse_primary_key;

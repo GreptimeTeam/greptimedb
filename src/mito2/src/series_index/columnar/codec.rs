@@ -14,8 +14,7 @@
 
 //! Bounded, explicit wire codecs. Encoding and compression have independent IDs.
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
@@ -52,24 +51,16 @@ pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Re
     }
 }
 
+/// Returns an owned payload while sharing the thread's decompression context.
 pub(crate) fn decompress(bytes: &[u8], compression: u16, decoded: usize) -> Result<Vec<u8>> {
-    let output = match compression {
-        0 => bytes.to_vec(),
-        1 => {
-            let decoder = zstd::stream::read::Decoder::with_buffer(bytes)
-                .map_err(|e| invalid(format!("series zstd header: {e}")))?;
-            let mut output = Vec::new();
-            // Never let a frame's claimed size control allocation or output growth.
-            decoder
-                .take(decoded as u64 + 1)
-                .read_to_end(&mut output)
-                .map_err(|e| invalid(format!("series decompression: {e}")))?;
-            output
-        }
-        id => return Err(unsupported(format!("series compression {id}"))),
-    };
-    require(output.len() == decoded, "series decoded length mismatch")?;
-    Ok(output)
+    let mut decoder = PayloadDecoder::default();
+    let payload = decoder.decompress(bytes, compression, decoded)?;
+    // Raw payloads borrow the input. A fresh decoder's output holds exactly one decoded frame.
+    if compression == 0 {
+        Ok(payload.to_vec())
+    } else {
+        Ok(decoder.output)
+    }
 }
 
 /// Output scratch a released decoder keeps: the next block of the same stream reuses the
@@ -105,8 +96,7 @@ pub(crate) fn contexts_built() -> usize {
     CONTEXTS_BUILT.with(std::cell::Cell::get)
 }
 
-/// Output scratch for synchronous decoding of sample columns. The stream owns the output buffer,
-/// and callers reserve decoded column memory before allocating it. The decompression context is
+/// Output scratch for decoding series and sample payloads. The decompression context is
 /// borrowed synchronously from the active thread, so an idle stream never pins a context.
 #[derive(Default)]
 pub(crate) struct PayloadDecoder {
@@ -258,11 +248,9 @@ impl<'a> Cursor<'a> {
     pub(crate) fn length(&mut self) -> Result<usize> {
         usize::try_from(self.u64()?).map_err(|_| invalid("series length exceeds address space"))
     }
-    pub(crate) fn string(&mut self) -> Result<String> {
+    pub(crate) fn string(&mut self) -> Result<&'a str> {
         let len = self.length()?;
-        std::str::from_utf8(self.take(len)?)
-            .map(str::to_owned)
-            .map_err(|_| invalid("invalid series UTF-8"))
+        std::str::from_utf8(self.take(len)?).map_err(|_| invalid("invalid series UTF-8"))
     }
     pub(crate) fn varint(&mut self) -> Result<u64> {
         let mut value = 0;
@@ -413,40 +401,48 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
     let mut cursor = Cursor::new(bytes);
     let length =
         usize::try_from(cursor.varint()?).map_err(|_| invalid("dictionary length overflow"))?;
-    let mut dictionary = Cursor::new(cursor.take(length)?);
-    let entries = dictionary.length()?;
-    require(
-        entries > 0 && entries <= dictionary.remaining(),
-        "invalid dictionary count",
-    )?;
+    let dictionary = cursor.take(length)?;
     require(
         count <= cursor.remaining(),
         "dictionary code count exceeds payload",
     )?;
-    let mut values = Vec::new();
-    let mut unique = std::collections::HashSet::new();
-    for index in 0..entries {
-        let present = dictionary.u8()?;
-        if index == 0 {
-            require(present == 0, "dictionary slot zero must be null")?;
-            values.push(None);
-        } else {
-            require(present == 1, "nonzero dictionary slot must be present")?;
-            let value = dictionary.string()?;
-            require(unique.insert(value.clone()), "duplicate dictionary value")?;
-            values.push(Some(value));
-        }
-    }
-    dictionary.end()?;
+    let values = decode_dictionary_values(dictionary, count)?;
     let mut codes = Vec::with_capacity(count);
     for _ in 0..count {
         let code = cursor.varint()?;
         require(
-            code < entries as u64 && code <= u32::MAX as u64,
+            code < values.len() as u64 && code <= u32::MAX as u64,
             "invalid dictionary code",
         )?;
         codes.push(code as u32);
     }
     cursor.end()?;
     Ok(Dictionary { values, codes })
+}
+
+fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<String>>> {
+    let mut dictionary = Cursor::new(bytes);
+    let entries = dictionary.length()?;
+    require(entries > 0, "invalid dictionary count")?;
+    require(dictionary.u8()? == 0, "dictionary slot zero must be null")?;
+    // After the null slot, even an empty string needs a presence byte and a u64 length.
+    let string_count = entries - 1;
+    require(
+        string_count <= rows && string_count <= dictionary.remaining() / (1 + size_of::<u64>()),
+        "invalid dictionary count",
+    )?;
+    let mut values = Vec::with_capacity(entries);
+    values.push(None);
+    let mut unique = HashSet::with_capacity(string_count);
+    for _ in 0..string_count {
+        require(
+            dictionary.u8()? == 1,
+            "nonzero dictionary slot must be present",
+        )?;
+        let value = dictionary.string()?;
+        require(unique.insert(value), "duplicate dictionary value")?;
+        values.push(Some(value.to_owned()));
+    }
+    dictionary.end()?;
+    Ok(values)
 }
