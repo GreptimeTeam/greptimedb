@@ -92,8 +92,7 @@ use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
 use servers::prometheus_handler::{
-    LabelValueMetric, MetadataPurpose, MetadataQueryResult, MetadataSelector, ParsedPromQuery,
-    PrometheusHandler, resolve_schema_from_matchers,
+    MetadataPurpose, MetadataQueryResult, MetadataSelector, ParsedPromQuery, PrometheusHandler,
 };
 use servers_api::query_handler::sql::SqlQueryHandler;
 use servers_api::request_memory_limiter::ServerMemoryLimiter;
@@ -2317,31 +2316,6 @@ impl PrometheusHandler for Instance {
         ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
         self.handle_query_metric_names_by_labels(matchers, schema, start, end, ctx)
-            .await
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)
-    }
-
-    async fn query_label_values(
-        &self,
-        metric: LabelValueMetric,
-        label_name: String,
-        matchers: Vec<Matcher>,
-        start: Option<SystemTime>,
-        end: Option<SystemTime>,
-        ctx: &QueryContextRef,
-    ) -> server_error::Result<Vec<String>> {
-        let schema =
-            resolve_schema_from_matchers(&matchers)?.unwrap_or_else(|| ctx.current_schema());
-        let target =
-            PermissionTableTarget::new(ctx.current_catalog(), schema.as_str(), metric.name());
-        self.check_query_target_permission(
-            PermissionTableTargets::resolved(vec![target.clone()]),
-            ctx,
-        )
-        .await?;
-
-        self.handle_query_label_values(metric, target, label_name, matchers, (start, end), ctx)
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)
@@ -6782,13 +6756,13 @@ mod tests {
         };
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
 
-        let err = PrometheusHandler::query_label_values(
+        let err = PrometheusHandler::check_query_target_permission(
             &instance,
-            LabelValueMetric::Exact(physical_table.to_string()),
-            "host".to_string(),
-            vec![],
-            Some(SystemTime::UNIX_EPOCH),
-            Some(SystemTime::UNIX_EPOCH),
+            PermissionTableTargets::resolved(vec![PermissionTableTarget::new(
+                "greptime",
+                "public",
+                physical_table,
+            )]),
             &ctx,
         )
         .await
