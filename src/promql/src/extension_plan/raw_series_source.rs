@@ -52,6 +52,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
     Partitioning, PlanProperties, SendableRecordBatchStream,
 };
+use datatypes::error::InvalidSeriesSnafu;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LabelDecodeSpec, SeriesFrameDeclaration,
@@ -60,8 +61,10 @@ use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
 use greptime_proto::substrait_extension::RawSeriesSource as RawSeriesSourceProto;
+use mito_codec::row_converter::SparseOffsetsCache;
+use mito_codec::row_converter::sparse::SparsePrimaryKeyView;
 use prost::Message;
-use store_api::region_engine::{RawLabelSource, RawSeriesStream};
+use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSeriesStream};
 use table::table::scan::SeriesScanExec;
 
 use crate::extension_plan::series_execution::{
@@ -78,12 +81,15 @@ use crate::source::materialize_raw_labels;
 /// contiguous, while the finer key-then-time order of the scan is not repeated here.
 const ORDERING: SeriesOrdering = SeriesOrdering::Contiguous;
 const WIRE_VERSION: u32 = 1;
+const METRIC_NAME: &str = "__name__";
 
-/// The logical node: one table scan bound to one metric's raw series.
+/// The logical node: one table scan bound to one metric name or several bound metric names.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RawSeriesSource {
     metric_name: Arc<str>,
-    /// The logical tags the scan decodes, without `__name__`, which is the metric name.
+    /// Logical table id to metric name bindings, query-side only. Empty for a fixed-name source.
+    bindings: Vec<(u32, Arc<str>)>,
+    /// The logical tags the scan decodes. `__name__` is restored from each chunk's read key.
     tags: Vec<String>,
     /// The field columns each frame carries, in the order the tree reading them was compiled with.
     fields: Vec<String>,
@@ -113,6 +119,47 @@ impl RawSeriesSource {
         let schema = Arc::new(DFSchema::try_from(frame_schema(&fields)?)?);
         Ok(Self {
             metric_name,
+            bindings: Vec::new(),
+            tags,
+            fields,
+            merges_label_sets: false,
+            input,
+            schema,
+        })
+    }
+
+    /// Binds one scan to several logical metric tables on one physical table. Each chunk's sparse
+    /// primary key supplies its logical table id, which selects the metric name for its labels.
+    ///
+    /// The binding list is kept query-side and is not part of the wire binding; a serialized source
+    /// carries the placeholder name and tags for the region scan, and a distributed planner puts
+    /// the restoring node above the merge scan.
+    pub fn try_new_with_bindings(
+        bindings: Vec<(u32, Arc<str>)>,
+        mut tags: Vec<String>,
+        fields: Vec<String>,
+        input: LogicalPlan,
+    ) -> DataFusionResult<Self> {
+        let Some((_, first_name)) = bindings.first() else {
+            return Err(DataFusionError::Plan(
+                "RawSeriesSource requires at least one metric binding".to_string(),
+            ));
+        };
+        let mut ids = std::collections::HashSet::with_capacity(bindings.len());
+        for (table_id, _) in &bindings {
+            if !ids.insert(*table_id) {
+                return Err(DataFusionError::Plan(format!(
+                    "RawSeriesSource has duplicate logical table id {table_id}"
+                )));
+            }
+        }
+        if !tags.iter().any(|tag| tag == METRIC_NAME) {
+            tags.push(METRIC_NAME.to_string());
+        }
+        let schema = Arc::new(DFSchema::try_from(frame_schema(&fields)?)?);
+        Ok(Self {
+            metric_name: Arc::clone(first_name),
+            bindings,
             tags,
             fields,
             merges_label_sets: false,
@@ -140,6 +187,7 @@ impl RawSeriesSource {
     pub fn for_regions(&self) -> Self {
         Self {
             metric_name: Arc::clone(&self.metric_name),
+            bindings: Vec::new(),
             tags: self.tags.clone(),
             fields: self.fields.clone(),
             merges_label_sets: false,
@@ -175,6 +223,14 @@ impl RawSeriesSource {
 
     pub fn fields(&self) -> &[String] {
         &self.fields
+    }
+
+    pub fn bindings(&self) -> &[(u32, Arc<str>)] {
+        &self.bindings
+    }
+
+    pub fn restores_bound_names(&self) -> bool {
+        !self.bindings.is_empty()
     }
 
     /// Encodes only the binding; Substrait carries the input plan separately.
@@ -221,6 +277,25 @@ impl RawSeriesSource {
             Arc::clone(&self.metric_name),
             self.fields.clone(),
             true,
+            self.bindings.clone().into(),
+            ORDERING,
+        )?))
+    }
+
+    /// Restores bound metric names on frames received above a merge scan, before any label-set
+    /// merge sees them. The wrapper keeps the child's declared frame ordering.
+    pub fn to_restored_execution_plan(
+        &self,
+        frames: Arc<dyn ExecutionPlan>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let ordering = series_frame_ordering(frames.schema().as_ref())?;
+        Ok(Arc::new(RawSeriesSourceExec::try_new_with_provenance(
+            frames,
+            Arc::clone(&self.metric_name),
+            self.fields.clone(),
+            false,
+            self.bindings.clone().into(),
+            ordering,
         )?))
     }
 }
@@ -251,12 +326,14 @@ impl PartialOrd for RawSeriesSource {
         // The schema is derived from the fields, so it adds nothing to the order.
         (
             &self.metric_name,
+            &self.bindings,
             &self.tags,
             &self.fields,
             self.merges_label_sets,
         )
             .partial_cmp(&(
                 &other.metric_name,
+                &other.bindings,
                 &other.tags,
                 &other.fields,
                 other.merges_label_sets,
@@ -296,6 +373,16 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
         if self.merges_label_sets {
             write!(f, ", identity=label_set")?;
         }
+        if !self.bindings.is_empty() {
+            write!(f, ", bindings=[")?;
+            for (index, (id, name)) in self.bindings.iter().enumerate() {
+                if index > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{id}:{name}")?;
+            }
+            write!(f, "]")?;
+        }
         Ok(())
     }
 
@@ -311,6 +398,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
         }
         Ok(Self {
             metric_name: Arc::clone(&self.metric_name),
+            bindings: self.bindings.clone(),
             tags: self.tags.clone(),
             fields: self.fields.clone(),
             merges_label_sets: self.merges_label_sets,
@@ -334,6 +422,7 @@ struct DeclaredSeries {
     chunks: SendableSeriesStream,
     /// The raw schema every chunk of that stream is bound to.
     schema: Arc<SeriesSchema>,
+    ordering: SeriesOrdering,
 }
 
 impl Stream for DeclaredSeries {
@@ -375,7 +464,7 @@ impl RawSeriesStream for DeclaredSeries {
     }
 
     fn ordering(&self) -> SeriesOrdering {
-        ORDERING
+        self.ordering
     }
 }
 
@@ -394,11 +483,11 @@ fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
     }
 }
 
-pub(super) fn typed_scan_chunks(
+fn typed_scan_raw_chunks(
     plan: &dyn ExecutionPlan,
     partition: usize,
     context: &TaskContext,
-) -> DataFusionResult<Option<SendableSeriesStream>> {
+) -> DataFusionResult<Option<SendableRawSeriesStream>> {
     let Some(scan) = series_scan(plan) else {
         return Ok(None);
     };
@@ -407,10 +496,76 @@ pub(super) fn typed_scan_chunks(
     };
     let raw =
         materialize_raw_labels(raw).map_err(|error| DataFusionError::External(Box::new(error)))?;
+    Ok(Some(raw))
+}
+
+pub(super) fn typed_scan_chunks(
+    plan: &dyn ExecutionPlan,
+    partition: usize,
+    context: &TaskContext,
+) -> DataFusionResult<Option<SendableSeriesStream>> {
+    let Some(raw) = typed_scan_raw_chunks(plan, partition, context)? else {
+        return Ok(None);
+    };
     Ok(Some(
         raw.map(|chunk| chunk.map(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk))))
             .boxed(),
     ))
+}
+
+/// Restores each chunk's metric name from its sparse primary-key table id before downstream
+/// label-set merging can see the names.
+fn restore_bound_names(
+    chunks: SendableRawSeriesStream,
+    bindings: Arc<[(u32, Arc<str>)]>,
+) -> SendableRawSeriesStream {
+    if bindings.is_empty() {
+        return chunks;
+    }
+    let stream = futures::stream::unfold(
+        (chunks, SparseOffsetsCache::new()),
+        move |(mut chunks, mut cache)| {
+            let bindings = Arc::clone(&bindings);
+            async move {
+                let item = chunks.next().await?;
+                let item = item.and_then(|mut chunk| {
+                    restore_chunk_bound_name(&mut chunk, &bindings, &mut cache).map(|()| chunk)
+                });
+                Some((item, (chunks, cache)))
+            }
+        },
+    );
+    Box::pin(stream)
+}
+
+fn restore_chunk_bound_name(
+    chunk: &mut RawSeriesChunk,
+    bindings: &[(u32, Arc<str>)],
+    cache: &mut SparseOffsetsCache,
+) -> std::result::Result<(), BoxedError> {
+    let view = SparsePrimaryKeyView::new(&chunk.primary_key, cache).map_err(BoxedError::new)?;
+    let table_id = view.table_id();
+    let Some((_, name)) = bindings.iter().find(|(id, _)| *id == table_id) else {
+        return Err(BoxedError::new(
+            InvalidSeriesSnafu {
+                reason: format!(
+                    "raw series primary key names no bound logical table id {table_id}"
+                ),
+            }
+            .build(),
+        ));
+    };
+    let metric = chunk.metric.as_mut().ok_or_else(|| {
+        BoxedError::new(
+            InvalidSeriesSnafu {
+                reason: "raw series chunk carries no labels to restore its metric name".to_string(),
+            }
+            .build(),
+        )
+    })?;
+    metric
+        .set(METRIC_NAME, Arc::clone(name))
+        .map_err(BoxedError::new)
 }
 
 /// The physical node: the region's raw-series leaf, re-labelling each scan partition in place.
@@ -421,13 +576,15 @@ pub(super) fn typed_scan_chunks(
 pub struct RawSeriesSourceExec {
     input: Arc<dyn ExecutionPlan>,
     metric_name: Arc<str>,
+    bindings: Arc<[(u32, Arc<str>)]>,
     series_schema: Arc<SeriesSchema>,
-    /// The frame schema this node publishes, derived from the fields and [`ORDERING`].
+    /// The frame schema this node publishes, derived from the fields and [`Self::ordering`].
     frame_schema: SchemaRef,
     /// The child's own frame schema when every batch only needs to be re-declared under
     /// [`Self::frame_schema`], as [`pass_through_frame`] decided at construction.
     pass_through: Option<SchemaRef>,
     properties: Arc<PlanProperties>,
+    ordering: SeriesOrdering,
     per_series_scan: bool,
 }
 
@@ -483,6 +640,8 @@ impl RawSeriesSourceExec {
         metric_name: Arc<str>,
         fields: Vec<String>,
         per_series_scan: bool,
+        bindings: Arc<[(u32, Arc<str>)]>,
+        ordering: SeriesOrdering,
     ) -> DataFusionResult<Self> {
         let per_series_scan = per_series_scan && is_series_scan(input.as_ref());
         let series_schema = series_schema(&fields);
@@ -501,10 +660,15 @@ impl RawSeriesSourceExec {
             )),
             Some(Arc::clone(&series_schema)),
         )?;
-        let published_frame = frame_schema(&fields)?;
+        let published_frame =
+            frame_schema_with(&series_schema, FrameLabelMode::Explicit, None, ordering)?;
         // That preflight is all this node validates before it runs; a child that already writes
-        // this node's frame then needs nothing but a re-declaration per batch.
-        let pass_through = pass_through_frame(&input, &input.schema(), &series_schema);
+        // this node's frame then needs nothing but a re-declaration per batch. A restoring node
+        // must decode and repack so the names it changes reach the stream.
+        let pass_through = bindings
+            .is_empty()
+            .then(|| pass_through_frame(&input, &input.schema(), &series_schema))
+            .flatten();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&published_frame)),
             Partitioning::UnknownPartitioning(partition_count),
@@ -514,10 +678,12 @@ impl RawSeriesSourceExec {
         Ok(Self {
             input,
             metric_name,
+            bindings,
             series_schema,
             frame_schema: published_frame,
             pass_through,
             properties,
+            ordering,
             per_series_scan,
         })
     }
@@ -529,6 +695,10 @@ impl RawSeriesSourceExec {
     /// it is answered from what the constructor established rather than from the node's type.
     pub fn is_per_series_scan(&self) -> bool {
         self.per_series_scan
+    }
+
+    pub(crate) fn restores_bound_names(&self) -> bool {
+        !self.bindings.is_empty()
     }
 
     /// The child's frames for `partition`, after checking `partition` is one of this node's.
@@ -612,6 +782,8 @@ impl ExecutionPlan for RawSeriesSourceExec {
             Arc::clone(&self.metric_name),
             fields,
             self.per_series_scan,
+            Arc::clone(&self.bindings),
+            self.ordering,
         )?))
     }
 
@@ -652,6 +824,7 @@ impl ExecutionPlan for RawSeriesSourceExec {
             Box::pin(DeclaredSeries {
                 chunks: self.execute_series(partition, context)?,
                 schema: Arc::clone(&self.series_schema),
+                ordering: self.ordering,
             }),
             PendingBatching::Deadline,
         )
@@ -670,17 +843,20 @@ impl SeriesExecutionPlan for RawSeriesSourceExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableSeriesStream> {
-        if let Some(chunks) = typed_scan_chunks(self.input.as_ref(), partition, &context)? {
-            return Ok(chunks);
-        }
-        let frames = self.child_frames(partition, context)?;
-        let raw = unpack_raw_series(frames, Some(Arc::clone(&self.series_schema)))?;
-        let relabelled = materialize_raw_labels(raw)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let raw =
+            if let Some(raw) = typed_scan_raw_chunks(self.input.as_ref(), partition, &context)? {
+                raw
+            } else {
+                let frames = self.child_frames(partition, context)?;
+                let raw = unpack_raw_series(frames, Some(Arc::clone(&self.series_schema)))?;
+                materialize_raw_labels(raw)
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?
+            };
+        let raw = restore_bound_names(raw, Arc::clone(&self.bindings));
         // The scan may promise a finer order than this node declares. The ordering is a property
         // of the schema this node publishes - which is where a consumer reads it - and not of the
         // values, so a chunk stream carries none of its own and nothing is re-declared here.
-        Ok(relabelled
+        Ok(raw
             .map(|chunk| chunk.map(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk))))
             .boxed())
     }

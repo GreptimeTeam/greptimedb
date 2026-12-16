@@ -2572,9 +2572,10 @@ async fn native_metric_discovery_reads_only_what_the_scope_allows() {
     SCOPE.with(|scope| *scope.borrow_mut() = None);
 }
 
-/// One input per discovered metric, and each names the metric it reads.
+/// Compatible discovered metrics on one physical table share one scan and one source carrying
+/// their logical table-id to name bindings.
 #[tokio::test]
-async fn native_metric_discovery_prepares_one_source_per_metric() {
+async fn native_metric_discovery_shares_compatible_physical_scan() {
     let plan = build_native_fused_plan_with_provider(
         "{tag_0=\"x\"}",
         true,
@@ -2586,34 +2587,27 @@ async fn native_metric_discovery_prepares_one_source_per_metric() {
         assert!(formatted.contains(name), "{name} missing from {formatted}");
     }
     let fused = find_fused_series(&plan).expect("fused plan");
-    assert_eq!(
-        fused.children().len(),
-        1,
-        "the sources live under one union input: {plan:?}"
-    );
-    // Each of the two sources names the metric it reads, which is the identity the union's frames
-    // carry into the node.
-    let [LogicalPlan::Union(union)] = fused.children() else {
-        panic!("the discovered sources are not under one union input: {plan:?}");
+    let [LogicalPlan::Extension(extension)] = fused.children() else {
+        panic!("the discovered metrics are not under one source: {plan:?}");
     };
-    let names = union
-        .inputs
+    let source = extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .expect("the discovered input is a raw source");
+    let names = source
+        .bindings()
         .iter()
-        .map(|child| match child.as_ref() {
-            LogicalPlan::Extension(extension) => extension
-                .node
-                .as_any()
-                .downcast_ref::<RawSeriesSource>()
-                .expect("a union child is a discovered source")
-                .metric_name()
-                .to_string(),
-            other => panic!("a union child is not a source: {other:?}"),
-        })
+        .map(|(_, name)| name.to_string())
         .collect::<Vec<_>>();
     assert_eq!(
         names,
         vec!["alpha_total".to_string(), "beta_total".to_string()],
         "{plan:?}"
+    );
+    assert!(
+        source.tags().iter().any(|tag| tag == "__name__"),
+        "{source:?}"
     );
 }
 
@@ -3505,15 +3499,17 @@ async fn native_absent_over_time_plans_over_discovered_metrics() {
         "the answer must not be the existing per-series UDF: {display}"
     );
     let fused = find_fused_series(&plan).expect("fused plan");
-    // One input holds the whole discovery: the two metrics are the union's sources, not two inputs.
+    // One input holds the whole discovery: its source binds both metric names.
     assert_eq!(1, fused.inputs().len(), "{plan:?}");
-    // Each discovered metric is read through its own source, and that source names the metric it
-    // reads: this is why the binding below needs no name of its own.
     fn source_metrics(plan: &LogicalPlan, out: &mut Vec<String>) {
         if let LogicalPlan::Extension(extension) = plan
             && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
         {
-            out.push(source.metric_name().to_string());
+            if source.bindings().is_empty() {
+                out.push(source.metric_name().to_string());
+            } else {
+                out.extend(source.bindings().iter().map(|(_, name)| name.to_string()));
+            }
         }
         for input in plan.inputs() {
             source_metrics(input, out);
@@ -4835,7 +4831,11 @@ fn fused_input_metrics(plan: &LogicalPlan) -> Vec<String> {
     fn visit(plan: &LogicalPlan, metrics: &mut Vec<String>) {
         if let LogicalPlan::Extension(Extension { node }) = plan {
             if let Some(source) = node.as_any().downcast_ref::<RawSeriesSource>() {
-                metrics.push(source.metric_name().to_string());
+                if source.bindings().is_empty() {
+                    metrics.push(source.metric_name().to_string());
+                } else {
+                    metrics.extend(source.bindings().iter().map(|(_, name)| name.to_string()));
+                }
             } else if let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
                 && let Some(metric) = &fused.binding().metric_name
             {
@@ -12427,7 +12427,7 @@ async fn native_sum_by_name_separates_discovered_metrics() {
     )
     .await;
     let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{plan}"));
-    // Each discovered metric is its own source, and each source declares the name it reads.
+    // The grouped discovered source binds each metric name it reads.
     assert_eq!(
         vec!["alpha_total".to_string(), "beta_total".to_string()],
         fused_input_metrics(&plan),
