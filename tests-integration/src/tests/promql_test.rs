@@ -12092,20 +12092,7 @@ async fn native_promql_two_selectors_on_a_partitioned_table_match_above_independ
     );
 }
 
-/// Partitioning picks where a same-table pair with `ignoring(device)` adds: the retained `host`
-/// partition admits the regional addition under `MergeScan`, while the ignored `device` partition
-/// keeps the addition on the frontend over the two regions.
-#[tokio::test(flavor = "multi_thread")]
-async fn native_promql_same_table_ignoring_addition_placement() {
-    common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
-        "native_promql_same_table_ignoring_addition",
-    ))
-    .await;
-    let instance = standalone.fe_instance().clone();
-    execute_all(
-        &instance,
-        r#"CREATE TABLE pair_metric (
+const SAME_TABLE_IGNORING_ADDITION_FIXTURE: &str = r#"CREATE TABLE pair_metric (
                 host STRING NOT NULL,
                 device STRING NOT NULL,
                 ts TIMESTAMP(3) TIME INDEX,
@@ -12124,11 +12111,25 @@ async fn native_promql_same_table_ignoring_addition_placement() {
                 ('zulu', 'a', 5000, 30), ('zulu', 'b', 5000, 40);
             INSERT INTO pair_metric_by_device (host, device, ts, greptime_value) VALUES
                 ('alpha', 'a', 5000, 10), ('alpha', 'b', 5000, 20),
-                ('zulu', 'a', 5000, 30), ('zulu', 'b', 5000, 40);"#,
+                ('zulu', 'a', 5000, 30), ('zulu', 'b', 5000, 40);"#;
+
+const SAME_TABLE_IGNORING_HOST_QUERY: &str =
+    r#"pair_metric{device="a"} + ignoring(device) pair_metric{device="b"}"#;
+
+const SAME_TABLE_IGNORING_DEVICE_QUERY: &str =
+    r#"pair_metric_by_device{device="a"} + ignoring(device) pair_metric_by_device{device="b"}"#;
+
+async fn seed_same_table_ignoring_addition_fixture(instance: &Arc<Instance>) {
+    execute_all(
+        instance,
+        SAME_TABLE_IGNORING_ADDITION_FIXTURE,
         QueryContext::arc(),
     )
     .await;
-    let expected_rows = vec![
+}
+
+fn same_table_ignoring_expected_rows() -> Vec<(i64, BTreeMap<String, String>, f64)> {
+    vec![
         (
             5_000,
             BTreeMap::from([("host".to_string(), "alpha".to_string())]),
@@ -12139,21 +12140,44 @@ async fn native_promql_same_table_ignoring_addition_placement() {
             BTreeMap::from([("host".to_string(), "zulu".to_string())]),
             70.0,
         ),
-    ];
+    ]
+}
 
-    let host_query = r#"pair_metric{device="a"} + ignoring(device) pair_metric{device="b"}"#;
+fn same_table_ignoring_expected_columns(query: &str) -> Vec<String> {
+    let mut columns = vec![
+        "__name__".to_string(),
+        "host".to_string(),
+        "ts".to_string(),
+        expression_name(query),
+    ];
+    columns.sort();
+    columns
+}
+
+/// Partitioning picks where a same-table pair with `ignoring(device)` adds: the retained `host`
+/// partition admits the regional addition under `MergeScan`, while the ignored `device` partition
+/// keeps the addition on the frontend over the two regions.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_same_table_ignoring_addition_placement() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_same_table_ignoring_addition",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    seed_same_table_ignoring_addition_fixture(&instance).await;
+    let expected_rows = same_table_ignoring_expected_rows();
+
+    let host_query = SAME_TABLE_IGNORING_HOST_QUERY;
     let sql = format!("TQL EVAL (5, 5, '1s') {host_query}");
     observer.clear();
     let (columns, rows) =
         native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
-    let mut expected_columns = vec![
-        "__name__".to_string(),
-        "host".to_string(),
-        "ts".to_string(),
-        expression_name(host_query),
-    ];
-    expected_columns.sort();
-    assert_eq!(columns, expected_columns, "host split columns: {sql}");
+    assert_eq!(
+        columns,
+        same_table_ignoring_expected_columns(host_query),
+        "host split columns: {sql}"
+    );
     assert_eq!(rows, expected_rows, "host split rows: {sql}");
 
     let root = observer.root_plan();
@@ -12191,20 +12215,16 @@ async fn native_promql_same_table_ignoring_addition_placement() {
         "the region-side fused node adds the ignored-label pair: {region_fused_display}"
     );
 
-    let device_query =
-        r#"pair_metric_by_device{device="a"} + ignoring(device) pair_metric_by_device{device="b"}"#;
+    let device_query = SAME_TABLE_IGNORING_DEVICE_QUERY;
     let sql = format!("TQL EVAL (5, 5, '1s') {device_query}");
     observer.clear();
     let (columns, rows) =
         native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
-    let mut expected_columns = vec![
-        "__name__".to_string(),
-        "host".to_string(),
-        "ts".to_string(),
-        expression_name(device_query),
-    ];
-    expected_columns.sort();
-    assert_eq!(columns, expected_columns, "device split columns: {sql}");
+    assert_eq!(
+        columns,
+        same_table_ignoring_expected_columns(device_query),
+        "device split columns: {sql}"
+    );
     assert_eq!(rows, expected_rows, "device split rows: {sql}");
 
     let root = observer.root_plan();
@@ -12277,6 +12297,194 @@ async fn native_promql_same_table_ignoring_addition_placement() {
         "the device-partitioned fallback adds in the frontend EXPLAIN plan: {device_explain}"
     );
     assert!(device_explain.contains("MergeScanExec"), "{device_explain}");
+}
+
+/// Two-datanode TCP acceptance for where the same-table `ignoring(device)` addition runs: inside
+/// each `host` region, or on the frontend over two independent `device` region streams.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_same_table_ignoring_addition_placement() {
+    common_telemetry::init_default_ut_logging();
+    let datanode_observers = [
+        Arc::new(NativePlanObserver::default()),
+        Arc::new(NativePlanObserver::default()),
+    ];
+    let plugin_observers = datanode_observers.clone();
+    let cluster =
+        GreptimeDbClusterBuilder::new("distributed_native_promql_same_table_ignoring_addition")
+            .await
+            .with_datanodes(2)
+            .with_real_datanode_grpc_addr(true)
+            .with_frontend_real_datanode_grpc(true)
+            .with_query_options(QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .with_datanode_plugins(move |datanode_id| {
+                let observer = Arc::clone(
+                    plugin_observers
+                        .get(datanode_id.saturating_sub(1) as usize)
+                        .unwrap_or_else(|| panic!("unexpected datanode id {datanode_id}")),
+                );
+                let plugins = Plugins::new();
+                let wrapper: PhysicalPlanWrapperRef = observer;
+                plugins.insert(wrapper);
+                plugins
+            })
+            .build(false)
+            .await;
+    let instance = cluster.fe_instance().clone();
+    seed_same_table_ignoring_addition_fixture(&instance).await;
+    let expected_rows = same_table_ignoring_expected_rows();
+    let do_get_requests = |datanode_id: u64| {
+        cluster
+            .datanode_rpc_stats(datanode_id)
+            .unwrap_or_else(|| panic!("datanode {datanode_id} serves its real TCP address"))
+            .requests()
+    };
+
+    let host_query = SAME_TABLE_IGNORING_HOST_QUERY;
+    let sql = format!("TQL EVAL (5, 5, '1s') {host_query}");
+    for observer in &datanode_observers {
+        observer.clear();
+    }
+    let before = [do_get_requests(1), do_get_requests(2)];
+    let output = native_tql_output(&instance, &sql, true).await;
+    let plan = output.meta.plan.clone().expect("frontend physical plan");
+    let (columns, rows) = native_labelled_rows(output).await;
+    let after = [do_get_requests(1), do_get_requests(2)];
+    assert_eq!(
+        columns,
+        same_table_ignoring_expected_columns(host_query),
+        "host split columns: {sql}"
+    );
+    assert_eq!(rows, expected_rows, "host split rows: {sql}");
+    let frontend_tree = display_plan_tree(&plan);
+    let shape = native_plan_shape(&plan);
+    assert_eq!(
+        0, shape.fused,
+        "host split frontend plan has no fused node: {frontend_tree}"
+    );
+    assert_eq!(
+        vec![2],
+        shape.regions_per_scan,
+        "host split merge scan selects both host ranges: {frontend_tree}"
+    );
+    for (index, datanode_id) in [1u64, 2].into_iter().enumerate() {
+        assert!(
+            after[index] > before[index],
+            "host split query must issue a Flight DoGet to datanode {datanode_id}: count {}, \
+             baseline {}: {sql}",
+            after[index],
+            before[index]
+        );
+        let observed = observed_physical_nodes(&datanode_observers[index]);
+        let fused = observed
+            .into_iter()
+            .find(|node| node.name() == "FusedSeriesExec")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the host-partitioned addition runs in a region plan on datanode \
+                     {datanode_id}: {}",
+                    datanode_observers[index]
+                        .all_plans()
+                        .iter()
+                        .map(display_plan_tree)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                )
+            });
+        let region_fused_display = datafusion::physical_plan::displayable(fused.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            region_fused_display.contains("ignoring [device]"),
+            "the datanode {datanode_id} region-side fused node adds the ignored-label pair: \
+             {region_fused_display}"
+        );
+    }
+
+    let device_query = SAME_TABLE_IGNORING_DEVICE_QUERY;
+    let sql = format!("TQL EVAL (5, 5, '1s') {device_query}");
+    for observer in &datanode_observers {
+        observer.clear();
+    }
+    let before = [do_get_requests(1), do_get_requests(2)];
+    let output = native_tql_output(&instance, &sql, true).await;
+    let plan = output.meta.plan.clone().expect("frontend physical plan");
+    let (columns, rows) = native_labelled_rows(output).await;
+    let after = [do_get_requests(1), do_get_requests(2)];
+    assert_eq!(
+        columns,
+        same_table_ignoring_expected_columns(device_query),
+        "device split columns: {sql}"
+    );
+    assert_eq!(rows, expected_rows, "device split rows: {sql}");
+    let frontend_tree = display_plan_tree(&plan);
+    let fused = find_plan_node(&plan, "FusedSeriesExec").unwrap_or_else(|| {
+        panic!("the device-partitioned pair adds on the frontend: {frontend_tree}")
+    });
+    let mut region_inputs = Vec::new();
+    native_region_inputs(&plan, &mut region_inputs);
+    assert_eq!(
+        2,
+        region_inputs.len(),
+        "the device-partitioned fallback reads one region input per selector occurrence: \
+         {frontend_tree}"
+    );
+    let region_sets = region_inputs
+        .iter()
+        .map(|input| {
+            let scan = input
+                .downcast_ref::<MergeScanExec>()
+                .expect("each region input is a merge scan");
+            scan.regions().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        region_sets.iter().all(|regions| regions.len() == 1),
+        "each selector reads its own device region: {frontend_tree}"
+    );
+    assert_ne!(
+        region_sets[0][0], region_sets[1][0],
+        "the two operands come from different regions: {frontend_tree}"
+    );
+    let shape = native_plan_shape(&plan);
+    assert_eq!(
+        1, shape.fused,
+        "device split frontend plan: {frontend_tree}"
+    );
+    assert_eq!(
+        vec![1, 1],
+        shape.regions_per_scan,
+        "the device split reads one region per selector stream: {frontend_tree}"
+    );
+    let fused_display = datafusion::physical_plan::displayable(fused.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        fused_display.contains("ignoring [device]"),
+        "the frontend fused node adds the ignored-label pair: {fused_display}"
+    );
+    for (index, datanode_id) in [1u64, 2].into_iter().enumerate() {
+        assert!(
+            after[index] > before[index],
+            "device split query must issue a Flight DoGet to datanode {datanode_id}: count {}, \
+             baseline {}: {sql}",
+            after[index],
+            before[index]
+        );
+        let observed = observed_physical_nodes(&datanode_observers[index]);
+        assert!(
+            !observed.is_empty(),
+            "datanode {datanode_id} runs its device region stream: {frontend_tree}"
+        );
+        assert!(
+            observed.iter().all(|node| node.name() != "FusedSeriesExec"),
+            "the device-partitioned addition stays on the frontend, not datanode {datanode_id}: \
+             {:?}",
+            observed.iter().map(display_plan_tree).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
