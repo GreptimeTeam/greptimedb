@@ -16,11 +16,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use auth::PermissionTableTarget;
+use auth::{PermissionTableTarget, PermissionTableTargets};
 use catalog::information_schema::TABLES;
 use client::OutputData;
 use common_catalog::consts::{INFORMATION_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE};
 use common_catalog::format_full_table_name;
+use common_error::ext::{BoxedError, ErrorExt};
+use common_error::status_code::StatusCode;
 use common_recordbatch::{RecordBatch, util};
 use common_telemetry::tracing;
 use datafusion_expr::{Expr, LogicalPlan};
@@ -29,9 +31,13 @@ use futures::StreamExt;
 use promql_parser::label::{METRIC_NAME, Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
-use servers::prom_store::{FIELD_NAME_LABEL, is_database_selection_label};
+use servers::error::{self as server_error, ExecuteQuerySnafu};
+use servers::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use servers::prometheus;
-use servers::prometheus_handler::LabelValueMetric;
+use servers::prometheus_handler::{
+    LabelValueMetric, LegacyQuery, MetadataPurpose, MetadataQueryResult, MetadataSelector,
+    MetadataSeries, PrometheusHandler, metric_name_matches,
+};
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{
@@ -138,10 +144,9 @@ impl Instance {
     /// alongside `__table_id`, so a single distinct scan per physical table
     /// resolves the matchers for all of its logical tables at once.
     ///
-    /// Only Narthex logical metric tables are covered. Tables on other engines
-    /// or non-Narthex physical tables share no column space to scan, and a scan
-    /// per table does not scale to the table counts this API is expected to
-    /// answer over.
+    /// Only metric engine tables are covered. Tables on other engines share no
+    /// column space to scan, and a scan per table does not scale to the table
+    /// counts this API is expected to answer over.
     #[tracing::instrument(skip_all)]
     pub(crate) async fn handle_query_metric_names_by_labels(
         &self,
@@ -179,25 +184,116 @@ impl Instance {
         Ok(names)
     }
 
-    /// Returns whether `target` is a logical metric table stored by a Narthex
-    /// physical table.
-    pub(crate) async fn handle_is_narthex_logical_metric(
+    /// Runs one batch metadata query for the HTTP Prometheus metadata endpoints.
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn handle_query_metadata(
         &self,
-        target: PermissionTableTarget,
+        purpose: MetadataPurpose,
+        selectors: Vec<MetadataSelector>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<MetadataQueryResult> {
+        if selectors.is_empty() && matches!(&purpose, MetadataPurpose::Labels) {
+            return self.metadata_all_labels(ctx).await;
+        }
+        let selectors =
+            if selectors.is_empty() && matches!(&purpose, MetadataPurpose::LabelValues(_)) {
+                vec![MetadataSelector {
+                    query: String::new(),
+                    schema: ctx.current_schema().to_string(),
+                    name_matchers: Vec::new(),
+                    matchers: Vec::new(),
+                    exact_metric: None,
+                    legacy_only: false,
+                }]
+            } else {
+                selectors
+            };
+        self.metadata_query(selectors, purpose, start, end, ctx)
+            .await
+    }
+
+    async fn metadata_all_labels(
+        &self,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<MetadataQueryResult> {
+        let mut tables =
+            self.catalog_manager
+                .tables(ctx.current_catalog(), ctx.current_schema(), None);
+        let mut values = Vec::new();
+        let mut targets = Vec::new();
+        while let Some(table) = tables.next().await {
+            let table = map_server_query_result(table.context(CatalogSnafu))?;
+            if is_metadata_internal_table(&table) {
+                continue;
+            }
+            targets.push(PermissionTableTarget::new(
+                ctx.current_catalog(),
+                ctx.current_schema(),
+                table.table_info().name.as_str(),
+            ));
+            for column in table.primary_key_columns() {
+                if column.name != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+                    && column.name != DATA_SCHEMA_TSID_COLUMN_NAME
+                {
+                    values.push(column.name.clone());
+                }
+            }
+        }
+        PrometheusHandler::check_query_target_permission(
+            self,
+            PermissionTableTargets::resolved(targets),
+            ctx,
+        )
+        .await?;
+        values.push(METRIC_NAME_LABEL.to_string());
+        Ok(MetadataQueryResult {
+            values,
+            ..Default::default()
+        })
+    }
+
+    async fn metadata_schema_tables(
+        &self,
+        schema: &str,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<TableRef>> {
+        let mut tables = self
+            .catalog_manager
+            .tables(ctx.current_catalog(), schema, Some(ctx));
+        let mut resolved = Vec::new();
+        while let Some(table) = tables.next().await {
+            resolved.push(table.context(CatalogSnafu)?);
+        }
+        Ok(resolved)
+    }
+
+    async fn metadata_table(
+        &self,
+        schema: &str,
+        table: &str,
+        ctx: &QueryContextRef,
+    ) -> Result<Option<TableRef>> {
+        self.catalog_manager
+            .table(ctx.current_catalog(), schema, table, Some(ctx))
+            .await
+            .context(CatalogSnafu)
+    }
+
+    async fn narthex_logical_metric_table(
+        &self,
+        schema: &str,
+        table: &TableRef,
         ctx: &QueryContextRef,
     ) -> Result<bool> {
-        let Some(table) = self
-            .catalog_manager
-            .table(&target.catalog, &target.schema, &target.table, Some(ctx))
-            .await
-            .context(CatalogSnafu)?
-        else {
-            return Ok(false);
-        };
-        if !is_logical_metric_table(&table) || table.table_info().name == METRICS_EXEMPLARS_TABLE {
+        let info = table.table_info();
+        if info.meta.engine != METRIC_ENGINE_NAME
+            || info.is_physical_table()
+            || info.name == METRICS_EXEMPLARS_TABLE
+        {
             return Ok(false);
         }
-        let info = table.table_info();
         let Some(physical_name) = info
             .meta
             .options
@@ -207,21 +303,249 @@ impl Instance {
         else {
             return Ok(false);
         };
-        let Some(physical) = self
-            .catalog_manager
-            .table(&target.catalog, &target.schema, physical_name, Some(ctx))
-            .await
-            .context(CatalogSnafu)?
-        else {
+        let Some(physical) = self.metadata_table(schema, physical_name, ctx).await? else {
             return Ok(false);
         };
         Ok(is_narthex_physical_table(&physical))
     }
 
-    /// Returns the Narthex metric engine physical tables of a schema.
+    async fn metadata_candidate_tables(
+        &self,
+        schema: &str,
+        name_matchers: &[Matcher],
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<(Vec<TableRef>, Vec<String>)> {
+        let tables = map_server_query_result(self.metadata_schema_tables(schema, ctx).await)?;
+        let narthex_physical = narthex_physical_names(&tables);
+        let mut candidates = Vec::new();
+        for table in &tables {
+            if is_metadata_internal_table(table) {
+                continue;
+            }
+            if !metric_name_matches(&table.table_info().name, name_matchers) {
+                continue;
+            }
+            candidates.push(table.clone());
+        }
+        let names = candidates
+            .iter()
+            .map(|table| table.table_info().name.clone())
+            .collect::<Vec<_>>();
+        let allowed = PrometheusHandler::filter_metadata_metric_names(self, names, schema, ctx)
+            .await?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut narthex_tables = Vec::new();
+        let mut legacy_names = Vec::new();
+        for table in candidates {
+            let name = table.table_info().name.clone();
+            if !allowed.contains(&name) {
+                continue;
+            }
+            if is_narthex_logical_table(&table, &narthex_physical) {
+                narthex_tables.push(table);
+            } else if is_logical_metric_table(&table) {
+                legacy_names.push(name);
+            }
+        }
+        Ok((narthex_tables, legacy_names))
+    }
+
+    async fn metadata_query(
+        &self,
+        selectors: Vec<MetadataSelector>,
+        purpose: MetadataPurpose,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<MetadataQueryResult> {
+        let mut values = Vec::new();
+        let mut series = Vec::new();
+        let mut legacy_queries = Vec::new();
+        for selector in selectors {
+            if selector.legacy_only {
+                if matches!(&purpose, MetadataPurpose::Labels | MetadataPurpose::Series) {
+                    legacy_queries.push(LegacyQuery {
+                        query: selector.query,
+                        metric_names: None,
+                    });
+                }
+                continue;
+            }
+            if let Some(metric) = selector.exact_metric.clone() {
+                if matches!(&purpose, MetadataPurpose::LabelValues(_))
+                    && !metric_name_matches(&metric, &selector.name_matchers)
+                {
+                    continue;
+                }
+                let schema = selector.schema;
+                let table =
+                    map_server_query_result(self.metadata_table(&schema, &metric, ctx).await)?;
+                let is_narthex = match table {
+                    Some(ref table) => map_server_query_result(
+                        self.narthex_logical_metric_table(&schema, table, ctx).await,
+                    )?,
+                    None => false,
+                };
+                match &purpose {
+                    MetadataPurpose::Labels | MetadataPurpose::Series => {
+                        if is_narthex {
+                            if let Some(table) = table {
+                                let rows = map_server_query_result(
+                                    self.scan_table_series_labels(
+                                        table,
+                                        selector.matchers,
+                                        start,
+                                        end,
+                                        ctx,
+                                    )
+                                    .await,
+                                )?;
+                                record_metadata_rows(
+                                    &purpose,
+                                    metric,
+                                    rows,
+                                    &mut values,
+                                    &mut series,
+                                );
+                                continue;
+                            }
+                        }
+                        legacy_queries.push(LegacyQuery {
+                            query: selector.query,
+                            metric_names: None,
+                        });
+                    }
+                    MetadataPurpose::LabelValues(label_name) => {
+                        let Some(table) = table else {
+                            continue;
+                        };
+                        let kind = if is_narthex {
+                            LabelValueMetric::Discovered(metric)
+                        } else {
+                            LabelValueMetric::Exact(metric)
+                        };
+                        values.extend(
+                            self.query_metadata_label_values(
+                                kind,
+                                label_name,
+                                selector.matchers,
+                                start,
+                                end,
+                                ctx,
+                            )
+                            .await?,
+                        );
+                    }
+                }
+                continue;
+            }
+            let (tables, legacy_names) = self
+                .metadata_candidate_tables(&selector.schema, &selector.name_matchers, ctx)
+                .await?;
+            match &purpose {
+                MetadataPurpose::Labels | MetadataPurpose::Series => {
+                    for table in tables {
+                        let metric = table.table_info().name.clone();
+                        let rows = map_server_query_result(
+                            self.scan_table_series_labels(
+                                table,
+                                selector.matchers.clone(),
+                                start,
+                                end,
+                                ctx,
+                            )
+                            .await,
+                        )?;
+                        record_metadata_rows(&purpose, metric, rows, &mut values, &mut series);
+                    }
+                    if matches!(&purpose, MetadataPurpose::Series)
+                        && !selector.name_matchers.is_empty()
+                        && !legacy_names.is_empty()
+                    {
+                        legacy_queries.push(LegacyQuery {
+                            query: selector.query,
+                            metric_names: Some(legacy_names),
+                        });
+                    }
+                }
+                MetadataPurpose::LabelValues(label_name) => {
+                    for table in tables {
+                        let table_name = table.table_info().name.clone();
+                        values.extend(
+                            self.query_metadata_label_values(
+                                LabelValueMetric::Discovered(table_name),
+                                label_name,
+                                selector.matchers.clone(),
+                                start,
+                                end,
+                                ctx,
+                            )
+                            .await?,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(MetadataQueryResult {
+            values,
+            series,
+            legacy_queries,
+        })
+    }
+
+    async fn query_metadata_label_values(
+        &self,
+        metric: LabelValueMetric,
+        label_name: &str,
+        matchers: Vec<Matcher>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<Vec<String>> {
+        match PrometheusHandler::query_label_values(
+            self,
+            metric,
+            label_name.to_string(),
+            matchers,
+            start,
+            end,
+            ctx,
+        )
+        .await
+        {
+            Ok(values) => Ok(values),
+            Err(error)
+                if error.status_code() == StatusCode::TableNotFound
+                    || error.status_code() == StatusCode::TableColumnNotFound =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn scan_table_series_labels(
+        &self,
+        table: TableRef,
+        matchers: Vec<Matcher>,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<BTreeMap<String, String>>> {
+        let Some((tag_names, matchers)) = logical_metric_label_scan(&table, None, matchers) else {
+            return Ok(Vec::new());
+        };
+        let batches = self
+            .scan_distinct_series_labels(table, matchers, tag_names.clone(), start, end, ctx)
+            .await?;
+        Ok(collect_series_label_rows(batches, &tag_names))
+    }
+
+    /// Returns the metric engine physical tables of a schema.
     ///
     /// Their data regions carry the union of their logical tables' label columns,
-    /// so scanning these covers every Narthex metric of the schema.
+    /// so scanning these covers every metric of the schema.
     async fn physical_metric_tables(
         &self,
         catalog: &str,
@@ -233,7 +557,7 @@ impl Instance {
 
         while let Some(table) = tables.next().await {
             let table = table.context(CatalogSnafu)?;
-            if is_narthex_physical_table(&table) {
+            if table.table_info().is_physical_table() {
                 physical_tables.push(table);
             }
         }
@@ -432,36 +756,64 @@ impl Instance {
 
         Ok(results)
     }
+}
 
-    /// Handles a series labels query for one logical metric table, returning its
-    /// distinct non-empty tag tuples.
-    #[tracing::instrument(skip_all)]
-    pub(crate) async fn handle_query_series_labels(
-        &self,
-        target: PermissionTableTarget,
-        matchers: Vec<Matcher>,
-        start: Option<SystemTime>,
-        end: Option<SystemTime>,
-        ctx: &QueryContextRef,
-    ) -> Result<Vec<BTreeMap<String, String>>> {
-        let full_table_name =
-            format_full_table_name(&target.catalog, &target.schema, &target.table);
-        let table = self
-            .catalog_manager
-            .table(&target.catalog, &target.schema, &target.table, Some(ctx))
-            .await
-            .context(CatalogSnafu)?
-            .with_context(|| TableNotFoundSnafu {
-                table_name: full_table_name,
-            })?;
-        let Some((tag_names, matchers)) = logical_metric_label_scan(&table, None, matchers) else {
-            return Ok(Vec::new());
-        };
+fn map_server_query_result<T>(result: Result<T>) -> server_error::Result<T> {
+    result.map_err(BoxedError::new).context(ExecuteQuerySnafu)
+}
 
-        let batches = self
-            .scan_distinct_series_labels(table, matchers, tag_names.clone(), start, end, ctx)
-            .await?;
-        Ok(collect_series_label_rows(batches, &tag_names))
+fn is_metadata_internal_table(table: &TableRef) -> bool {
+    let info = table.table_info();
+    info.is_physical_table() || info.name == METRICS_EXEMPLARS_TABLE
+}
+
+fn narthex_physical_names(tables: &[TableRef]) -> HashSet<String> {
+    tables
+        .iter()
+        .filter(|table| is_narthex_physical_table(table))
+        .map(|table| table.table_info().name.clone())
+        .collect()
+}
+
+fn is_narthex_logical_table(table: &TableRef, narthex_physical: &HashSet<String>) -> bool {
+    let info = table.table_info();
+    info.meta.engine == METRIC_ENGINE_NAME
+        && !info.is_physical_table()
+        && info.name != METRICS_EXEMPLARS_TABLE
+        && info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            .is_some_and(|physical| !physical.is_empty() && narthex_physical.contains(physical))
+}
+
+fn record_metadata_rows(
+    purpose: &MetadataPurpose,
+    metric: String,
+    rows: Vec<BTreeMap<String, String>>,
+    values: &mut Vec<String>,
+    series: &mut Vec<MetadataSeries>,
+) {
+    if matches!(purpose, MetadataPurpose::Labels) {
+        extend_metadata_labels(values, rows);
+    } else {
+        for labels in rows {
+            series.push(MetadataSeries {
+                metric: metric.clone(),
+                labels,
+            });
+        }
+    }
+}
+
+fn extend_metadata_labels(labels: &mut Vec<String>, rows: Vec<BTreeMap<String, String>>) {
+    if rows.is_empty() {
+        return;
+    }
+    labels.push(METRIC_NAME_LABEL.to_string());
+    for row in rows {
+        labels.extend(row.into_keys());
     }
 }
 
