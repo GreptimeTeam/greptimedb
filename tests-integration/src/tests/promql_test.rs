@@ -11052,7 +11052,7 @@ async fn native_promql_discovery_names_each_metric_it_reads() {
         &instance,
         r#"
         CREATE TABLE native_dn_phy (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "sst_format" = "narthex");
         CREATE TABLE native_dn_alpha (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
             ENGINE=metric WITH ("on_physical_table" = "native_dn_phy");
         CREATE TABLE native_dn_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
@@ -11080,18 +11080,261 @@ async fn native_promql_discovery_names_each_metric_it_reads() {
             .any(|node| node.name() == "FusedSeriesExec"),
         "the discovered selector did not reach the fused node: {columns:?} {rows:?}"
     );
-    let named = rows
-        .iter()
-        .map(|(_, labels, value)| (labels.get("__name__").cloned().unwrap_or_default(), *value))
-        .collect::<Vec<_>>();
+    let labels = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect::<BTreeMap<_, _>>()
+    };
     assert_eq!(
-        named,
+        rows,
         vec![
-            ("native_dn_alpha".to_string(), 1.0),
-            ("native_dn_beta".to_string(), 2.0),
+            (
+                0,
+                labels(&[("__name__", "native_dn_alpha"), ("job", "api")]),
+                1.0,
+            ),
+            (
+                0,
+                labels(&[("__name__", "native_dn_beta"), ("job", "api")]),
+                2.0,
+            ),
         ],
-        "each row reports its own metric's name and samples: {rows:?}"
+        "each row reports its own metric's name, labels, time and samples: {columns:?} {rows:?}"
     );
+}
+
+/// Reads `selected` of `metric_count` real logical metrics on one explicit Narthex physical table.
+///
+/// Every logical metric holds the same `job="api"` and `job="other"` rows at timestamp 0 with
+/// distinct values; `native_scale_control` shares the matching labels but is excluded by name.
+async fn native_promql_discovery_shared_scan_scale(
+    instance: &Arc<Instance>,
+    observer: &Arc<NativePlanObserver>,
+    metric_count: usize,
+    selected: &[usize],
+) {
+    const BATCH: usize = 128;
+    let physical = "native_scale_phy";
+    let control = "native_scale_control";
+    let name = |index: usize| format!("native_scale_{index:04}");
+    execute_all(
+        instance,
+        &format!(
+            "CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"true\", \"sst_format\" = \"narthex\")"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+
+    let tables = (0..metric_count)
+        .map(|index| (name(index), index))
+        .chain(std::iter::once((control.to_string(), metric_count)))
+        .collect::<Vec<_>>();
+    for chunk in tables.chunks(BATCH) {
+        let sql = chunk
+            .iter()
+            .map(|(table, _)| {
+                format!(
+                    "CREATE TABLE {table} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)) \
+                     ENGINE=metric WITH (\"on_physical_table\" = \"{physical}\")"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        let outputs = instance
+            .create_logical_tables(&sql, QueryContext::arc())
+            .await
+            .unwrap();
+        assert_eq!(
+            outputs.len(),
+            chunk.len(),
+            "logical table batch created every table"
+        );
+    }
+
+    let schema = vec![
+        ColumnSchema {
+            column_name: "job".to_string(),
+            datatype: ColumnDataType::String as i32,
+            semantic_type: SemanticType::Tag as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: "ts".to_string(),
+            datatype: ColumnDataType::TimestampMillisecond as i32,
+            semantic_type: SemanticType::Timestamp as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: "val".to_string(),
+            datatype: ColumnDataType::Float64 as i32,
+            semantic_type: SemanticType::Field as i32,
+            ..Default::default()
+        },
+    ];
+    for chunk in tables.chunks(BATCH) {
+        let inserts = chunk
+            .iter()
+            .map(|(table, index)| RowInsertRequest {
+                table_name: table.to_string(),
+                rows: Some(Rows {
+                    schema: schema.clone(),
+                    rows: vec![
+                        Row {
+                            values: vec![
+                                ValueData::StringValue("api".to_string()).into(),
+                                ValueData::TimestampMillisecondValue(0).into(),
+                                ValueData::F64Value(*index as f64 + 1.0).into(),
+                            ],
+                        },
+                        Row {
+                            values: vec![
+                                ValueData::StringValue("other".to_string()).into(),
+                                ValueData::TimestampMillisecondValue(0).into(),
+                                ValueData::F64Value((metric_count + *index + 1) as f64).into(),
+                            ],
+                        },
+                    ],
+                }),
+            })
+            .collect::<Vec<_>>();
+        instance
+            .handle_row_inserts(
+                RowInsertRequests { inserts },
+                QueryContext::arc(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let selected_names = selected
+        .iter()
+        .map(|index| name(*index))
+        .collect::<Vec<_>>();
+    let selector = format!(
+        r#"{{__name__=~"^({})$", job="api"}}"#,
+        selected_names.join("|")
+    );
+    let mut expected = selected
+        .iter()
+        .map(|index| {
+            let mut labels = BTreeMap::new();
+            labels.insert("__name__".to_string(), name(*index));
+            labels.insert("job".to_string(), "api".to_string());
+            (0, labels, *index as f64 + 1.0)
+        })
+        .collect::<Vec<_>>();
+    expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+
+    let assert_rows = |actual: &[(i64, BTreeMap<String, String>, f64)],
+                       expected: &[(i64, BTreeMap<String, String>, f64)],
+                       context: &str| {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{context}: {} rows, expected {}",
+            actual.len(),
+            expected.len()
+        );
+        let row_count = actual.len();
+        if let Some((index, (found, want))) = actual
+            .iter()
+            .zip(expected)
+            .enumerate()
+            .find(|(_, (found, want))| found != want)
+        {
+            panic!(
+                "{context}: row {index} of {row_count} differs: actual={found:?}, expected={want:?}"
+            );
+        }
+    };
+
+    for (phase, flush) in [("before flush", false), ("after flush", true)] {
+        if flush {
+            execute_all(
+                instance,
+                &format!("ADMIN FLUSH_TABLE('{physical}')"),
+                QueryContext::arc(),
+            )
+            .await;
+        }
+        observer.clear();
+        let (_, rows) = native_labelled_rows(discovery_query(instance, &selector).await).await;
+        let scan_count = observed_series_scans(observer).len();
+        assert_eq!(
+            scan_count,
+            1,
+            "{phase}: expected one SeriesScanExec for {} selected metrics",
+            selected.len()
+        );
+        assert!(
+            observed_physical_nodes(observer)
+                .iter()
+                .any(|node| node.name() == "FusedSeriesExec"),
+            "{phase}: the discovered selector did not reach the fused node"
+        );
+        assert_rows(&rows, &expected, phase);
+    }
+
+    observer.clear();
+    let (_, groups) = native_labelled_rows(
+        discovery_query(instance, &format!("sum by (__name__) ({selector})")).await,
+    )
+    .await;
+    let scan_count = observed_series_scans(observer).len();
+    assert_eq!(
+        scan_count, 1,
+        "sum by (__name__): expected one SeriesScanExec"
+    );
+    assert!(
+        observed_physical_nodes(observer)
+            .iter()
+            .any(|node| node.name() == "FusedSeriesExec"),
+        "sum by (__name__): the discovered aggregate did not reach the fused node"
+    );
+    let mut expected_groups = selected
+        .iter()
+        .map(|index| {
+            let mut labels = BTreeMap::new();
+            labels.insert("__name__".to_string(), name(*index));
+            (0, labels, *index as f64 + 1.0)
+        })
+        .collect::<Vec<_>>();
+    expected_groups.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+    assert_rows(&groups, &expected_groups, "sum by (__name__) after flush");
+}
+
+/// The regular scale case reads 129 logical metrics on one explicit Narthex physical table through
+/// one shared series scan before and after flush.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_shared_scan_129_metrics() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_shared_scan_129",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let selected = (0..129).collect::<Vec<_>>();
+    native_promql_discovery_shared_scan_scale(&instance, &observer, 129, &selected).await;
+}
+
+/// Opt-in large catalog: 10,000 real logical metrics on one explicit Narthex physical table, with
+/// a narrow name regex selecting three of them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "opt-in: creates 10,000 logical metric tables and 20,000 rows"]
+async fn native_promql_discovery_shared_scan_10000_metrics_narrow_subset() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_shared_scan_10000",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let selected = [0, 5_000, 9_999];
+    native_promql_discovery_shared_scan_scale(&instance, &observer, 10_000, &selected).await;
 }
 
 /// A discovered selector over two logical metrics sharing one physical table, where only one
@@ -11109,7 +11352,7 @@ async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
         &instance,
         r#"
         CREATE TABLE native_ht_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "sst_format" = "narthex");
         CREATE TABLE native_ht_alpha (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
             ENGINE=metric WITH ("on_physical_table" = "native_ht_phy");
         CREATE TABLE native_ht_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
