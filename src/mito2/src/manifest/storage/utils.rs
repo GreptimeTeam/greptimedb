@@ -17,17 +17,12 @@ use common_telemetry::debug;
 use object_store::{Buffer, Entry, ObjectStore};
 use snafu::ResultExt;
 use store_api::ManifestVersion;
-use tokio::sync::Semaphore;
 
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{OpenDalSnafu, Result};
 
 const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64MB
-const TRANSFER_CONCURRENCY: usize = 4;
-
-/// Shares up to eight in-flight 64 MiB parts across large reads and writes.
-/// The caller still owns the full payload.
-static LARGE_TRANSFERS: Semaphore = Semaphore::const_new(2);
+const TRANSFER_CONCURRENCY: usize = 8;
 
 /// Reads a checkpoint or staging blob. The checkpoint pointer records the
 /// uncompressed size, so it can skip a stat but cannot define the read range.
@@ -58,7 +53,6 @@ pub(crate) async fn read_manifest_object(
         return store.read(path).await;
     }
 
-    let _permit = LARGE_TRANSFERS.acquire().await;
     store
         .read_with(path)
         .range(0..size)
@@ -108,20 +102,13 @@ pub(crate) async fn write_and_put_cache(
     path: &str,
     data: Vec<u8>,
 ) -> Result<()> {
-    let permit = if data.len() > CHUNK_SIZE && object_store.info().capability().write_can_multi() {
-        Some(LARGE_TRANSFERS.acquire().await)
-    } else {
-        None
-    };
     let cache_data = cache.map(|cache| (cache, data.clone()));
-    let write = object_store.write_with(path, data).chunk(CHUNK_SIZE);
-    let write = if permit.is_some() {
-        write.concurrent(TRANSFER_CONCURRENCY)
-    } else {
-        write
-    };
-    write.await.context(OpenDalSnafu)?;
-    drop(permit);
+    object_store
+        .write_with(path, data)
+        .chunk(CHUNK_SIZE)
+        .concurrent(TRANSFER_CONCURRENCY)
+        .await
+        .context(OpenDalSnafu)?;
 
     // Put to cache if we cloned the data
     if let Some((cache, data)) = cache_data {
