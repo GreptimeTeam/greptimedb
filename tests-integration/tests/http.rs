@@ -10832,28 +10832,27 @@ async fn test_prometheus_series_regex_offset_expansion() {
     )
     .await;
 
-    // The regex matcher is rewritten to the authorized flat metric and keeps
-    // its offset, so the sample at 70s is only reached through the shifted window.
-    let (status, body) = post_form(
-        &client,
-        "/v1/prometheus/api/v1/series",
-        &[
-            ("match[]", r#"{__name__=~"flat_(metric|denied)"} offset 1m"#),
-            ("start", "400"),
-            ("end", "410"),
-        ],
-    )
-    .await;
-    assert_eq!(StatusCode::OK, status, "{body}");
-    assert_eq!(
-        vec![label_map(&[
-            ("__name__", "flat_metric"),
-            ("job", "demo"),
-            ("pod", "flat_pod"),
-        ])],
-        series_of(&body),
-        "{body}"
-    );
+    // The rewritten name matchers keep their offset, so the sample at 70s is
+    // only reached through the shifted window.
+    let expected = vec![label_map(&[
+        ("__name__", "flat_metric"),
+        ("job", "demo"),
+        ("pod", "flat_pod"),
+    ])];
+    for selector in [
+        r#"{__name__=~"flat_(metric|denied)"} offset 1m"#,
+        r#"{__name__!="nx_metric",job="demo"} offset 1m"#,
+        r#"{job="demo",__name__!="nx_metric"} offset 1m"#,
+    ] {
+        for form in [
+            [("match[]", selector), ("start", "400"), ("end", "410")],
+            [("end", "410"), ("start", "400"), ("match[]", selector)],
+        ] {
+            let (status, body) = post_form(&client, "/v1/prometheus/api/v1/series", &form).await;
+            assert_eq!(StatusCode::OK, status, "{selector}: {body}");
+            assert_eq!(expected, series_of(&body), "{selector}: {body}");
+        }
+    }
 
     // Plain multi-name discovery intersects every condition on authorized
     // Narthex only: Flat-only, unmatched and denied-only selectors stay empty.
