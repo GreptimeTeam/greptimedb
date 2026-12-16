@@ -87,7 +87,8 @@ const METRIC_NAME: &str = "__name__";
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RawSeriesSource {
     metric_name: Arc<str>,
-    /// Logical table id to metric name bindings, query-side only. Empty for a fixed-name source.
+    /// Logical table id to metric name bindings sorted by table id, query-side only. Empty for a
+    /// fixed-name source.
     bindings: Vec<(u32, Arc<str>)>,
     /// The logical tags the scan decodes. `__name__` is restored from each chunk's read key.
     tags: Vec<String>,
@@ -135,7 +136,7 @@ impl RawSeriesSource {
     /// carries the placeholder name and tags for the region scan, and a distributed planner puts
     /// the restoring node above the merge scan.
     pub fn try_new_with_bindings(
-        bindings: Vec<(u32, Arc<str>)>,
+        mut bindings: Vec<(u32, Arc<str>)>,
         mut tags: Vec<String>,
         fields: Vec<String>,
         input: LogicalPlan,
@@ -146,13 +147,12 @@ impl RawSeriesSource {
             ));
         };
         let first_name = Arc::clone(first_name);
-        let mut ids = std::collections::HashSet::with_capacity(bindings.len());
-        for (table_id, _) in &bindings {
-            if !ids.insert(*table_id) {
-                return Err(DataFusionError::Plan(format!(
-                    "RawSeriesSource has duplicate logical table id {table_id}"
-                )));
-            }
+        bindings.sort_by_key(|(table_id, _)| *table_id);
+        if let Some(duplicate) = bindings.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            let table_id = duplicate[1].0;
+            return Err(DataFusionError::Plan(format!(
+                "RawSeriesSource has duplicate logical table id {table_id}"
+            )));
         }
         if !tags.iter().any(|tag| tag == METRIC_NAME) {
             tags.push(METRIC_NAME.to_string());
@@ -219,6 +219,7 @@ impl RawSeriesSource {
         &self.fields
     }
 
+    /// The table-id bindings in ascending logical table id order.
     pub fn bindings(&self) -> &[(u32, Arc<str>)] {
         &self.bindings
     }
@@ -541,7 +542,7 @@ fn restore_chunk_bound_name(
 ) -> std::result::Result<(), BoxedError> {
     let view = SparsePrimaryKeyView::new(&chunk.primary_key, cache).map_err(BoxedError::new)?;
     let table_id = view.table_id();
-    let Some((_, name)) = bindings.iter().find(|(id, _)| *id == table_id) else {
+    let Ok(index) = bindings.binary_search_by_key(&table_id, |(id, _)| *id) else {
         return Err(BoxedError::new(
             InvalidSeriesSnafu {
                 reason: format!(
@@ -551,6 +552,7 @@ fn restore_chunk_bound_name(
             .build(),
         ));
     };
+    let name = &bindings[index].1;
     let metric = chunk.metric.as_mut().ok_or_else(|| {
         BoxedError::new(
             InvalidSeriesSnafu {
