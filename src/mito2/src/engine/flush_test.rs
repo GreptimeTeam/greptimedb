@@ -2323,6 +2323,22 @@ async fn test_topic_latest_entry_id_with_skip_wal_rows(factory: Option<LogStoreF
 
     let (_, at_end) = flush_during_write(5, true).await;
     assert_eq!(last_entry_id(other_region_id), at_end);
+
+    // An entry whose write failed to install is in no memtable and holds back nothing either.
+    let other_region = engine.get_region(other_region_id).unwrap();
+    listener.wake_flush();
+    flush_region(&engine, other_region_id, None).await;
+    assert!(other_region.version().memtables.is_empty());
+    let failed = last_entry_id(other_region_id) + 1;
+    other_region.version_control.set_entry_id(failed);
+    put(region_id, 6, false).await;
+    put(region_id, 7, false).await;
+    flush_region(&engine, other_region_id, None).await;
+    assert!(other_region.version().flushed_entry_id < failed);
+    assert_eq!(
+        last_entry_id(region_id),
+        other_region.topic_latest_entry_id.load(Ordering::Relaxed)
+    );
 }
 
 /// A follower that installed a newer manifest keeps its old last entry id. Once promoted, its rows

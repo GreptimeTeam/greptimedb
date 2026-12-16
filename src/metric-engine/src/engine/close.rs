@@ -95,10 +95,10 @@ impl MetricEngineInner {
                 metadata_region_id
             );
         }
-        // The close of a data region that skips the WAL flushes its rows. Their metadata is flushed
-        // too, so a node that opens the region without this node's local WAL can read them. The
-        // metadata is still in the WAL if that fails, so the close goes on. The close below flushes
-        // metadata that has no WAL, or whose flush the caller requests.
+        // Flush the metadata of a data region that skips the WAL, so a node that opens the region
+        // without this node's local WAL finds the logical tables of the rows in its SSTs. The
+        // metadata is still in the WAL if that fails, so the close goes on. Metadata that has no
+        // WAL, or whose flush the caller requests, is left to the close below.
         let flush_metadata = data_region_skips_wal
             && !flush_on_close
             && self.mito.role(metadata_region_id) == Some(RegionRole::Leader)

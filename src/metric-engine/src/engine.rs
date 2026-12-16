@@ -826,7 +826,7 @@ impl MetricEngineInner {
 mod test {
     use std::assert_matches;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use api::v1::Rows;
     use common_meta::ddl::table_meta::TableMetadataAllocator;
@@ -1419,9 +1419,18 @@ mod test {
         );
     }
 
-    /// A metadata region that fails to flush still closes, and its WAL keeps the metadata.
+    /// A metadata region that fails to flush still closes, as its WAL keeps the metadata, unless it
+    /// has no WAL or the caller requests the flush.
+    #[rstest]
+    #[case::default_close(false, false, true)]
+    #[case::requested_flush(true, false, false)]
+    #[case::metadata_without_wal(false, true, false)]
     #[tokio::test]
-    async fn test_close_survives_failed_metadata_flush() {
+    async fn test_close_after_failed_metadata_flush(
+        #[case] flush_on_close: bool,
+        #[case] noop_wal: bool,
+        #[case] closes: bool,
+    ) {
         use object_store::layers::mock::{
             Buffer, Error, ErrorKind, Metadata, MockLayerBuilder, Result, Write,
         };
@@ -1442,12 +1451,12 @@ mod test {
             }
         }
 
-        let failures = Arc::new(AtomicUsize::new(0));
-        let counter = failures.clone();
+        // Only the first SST write fails.
+        let failed = Arc::new(AtomicBool::new(false));
+        let fail_once = failed.clone();
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(move |path, _, inner| {
-                if path.ends_with(".parquet") {
-                    counter.fetch_add(1, Ordering::Relaxed);
+                if path.ends_with(".parquet") && !fail_once.swap(true, Ordering::Relaxed) {
                     Box::new(FailingWriter)
                 } else {
                     inner
@@ -1461,7 +1470,11 @@ mod test {
         let env = TestEnv::with_mito_env(mito_env).await;
         env.metric().inner.flush_task.stop().await.unwrap();
         let physical_region_id = env.default_physical_region_id();
-        let options = vec![(SKIP_WAL_KEY.to_string(), "true".to_string())];
+        let mut options = vec![(SKIP_WAL_KEY.to_string(), "true".to_string())];
+        if noop_wal {
+            let wal_options = serde_json::to_string(&WalOptions::Noop).unwrap();
+            options.push((WAL_OPTIONS_KEY.to_string(), wal_options));
+        }
         env.create_physical_region(
             physical_region_id,
             &TestEnv::default_table_dir(),
@@ -1471,19 +1484,23 @@ mod test {
         env.create_logical_region(physical_region_id, env.default_logical_region_id())
             .await;
 
-        env.metric()
+        let result = env
+            .metric()
             .handle_request(
                 physical_region_id,
-                RegionRequest::Close(RegionCloseRequest::default()),
+                RegionRequest::Close(RegionCloseRequest { flush_on_close }),
             )
-            .await
-            .unwrap();
-        assert!(failures.load(Ordering::Relaxed) > 0);
-        assert!(
-            !env.mito()
+            .await;
+        assert_eq!(closes, result.is_ok());
+        assert!(failed.load(Ordering::Relaxed));
+        assert_eq!(
+            !closes,
+            env.mito()
                 .is_region_exists(utils::to_metadata_region_id(physical_region_id))
         );
-        assert!(open_finds_logical_region(&env, options, false).await);
+        if closes {
+            assert!(open_finds_logical_region(&env, options, false).await);
+        }
     }
 
     #[tokio::test]

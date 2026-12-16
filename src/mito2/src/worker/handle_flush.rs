@@ -475,7 +475,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             // A staging region, whose rows must stay in the WAL until staging ends, or a region
             // that awaits its Leader lease, which it needs to commit a flush, pins its topic's
             // prune point while it has rows in the WAL: the update above only keeps the id fresh
-            // while the region has no unflushed WAL entry.
+            // while a replay of the region needs no WAL entry.
             if region.defers_background_flush() {
                 continue;
             }
@@ -653,10 +653,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.listener.on_flush_success(region_id);
     }
 
-    /// Updates the latest entry id since flush of the region, unless it has an unflushed WAL entry.
+    /// Updates the latest entry id since flush of the region, unless a replay needs its WAL entries.
     /// **This is only used for remote WAL pruning.**
     pub(crate) fn update_topic_latest_entry_id(&mut self, region: &MitoRegionRef) {
-        let no_unflushed_entry = || {
+        let can_advance = || {
             // Rows written without the WAL don't advance the last entry id, so they hold back no
             // entry. The flushed entry id can exceed it after a follower installed a newer manifest.
             let current = region.version_control.current();
@@ -666,7 +666,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // The WAL's latest entry may be a write in flight, which the last entry id doesn't cover.
         if region.provider.is_remote_wal()
             && region.region_stats.inflight_write_bytes() == 0
-            && no_unflushed_entry()
+            && can_advance()
         {
             let latest_offset = self
                 .wal

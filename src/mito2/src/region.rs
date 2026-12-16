@@ -306,9 +306,9 @@ pub struct MitoRegion {
     ///
     /// The value will be updated to the latest offset of the topic
     /// if region receives a flush request or schedules a periodic flush task
-    /// and the region has no unflushed WAL entry.
+    /// and the region's memtables are empty or all its WAL entries are flushed.
     ///
-    /// There are no WAL entries in range (flushed_entry_id, topic_latest_entry_id] for current region,
+    /// A replay of current region needs no WAL entries in range (flushed_entry_id, topic_latest_entry_id],
     /// which means these WAL entries maybe able to be pruned up to `topic_latest_entry_id`.
     pub(crate) topic_latest_entry_id: AtomicU64,
     /// Latest sampled storage usage for heartbeat reports.
