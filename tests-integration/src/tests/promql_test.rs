@@ -22072,6 +22072,342 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     );
 }
 
+/// Two datanodes hold the native histogram samples of a tag-partitioned metric, one series per
+/// region: `histogram_count` and `histogram_sum` over a bare selector evaluate in the regions and
+/// ship evaluated frames to the frontend, which drains the timestamp, labels and count or sum of
+/// both series against values the test computes from what it wrote.
+///
+/// A metric partitioned on the time index splits every series across both regions; the same
+/// functions still answer those values, from the raw frames the frontend reassembles.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() {
+    use api::greptime_proto::io::prometheus::write::v2::histogram::Count;
+    use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_histogram_map")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+
+    // `job` puts `api` and `web` in different regions, one on each datanode. The logical metrics come
+    // from the writes: a histogram write adds its native histogram field to the shared physical
+    // table.
+    for table in [
+        "CREATE TABLE hist_probe_phy (ts TIMESTAMP TIME INDEX, job STRING, val DOUBLE, \
+         PRIMARY KEY(job)) PARTITION ON COLUMNS (job) (job < 'm', job >= 'm') \
+         ENGINE=metric WITH ('physical_metric_table'='true')",
+        "CREATE TABLE hist_split_phy (ts TIMESTAMP TIME INDEX, job STRING, val DOUBLE, \
+         PRIMARY KEY(job)) PARTITION ON COLUMNS (ts) \
+         (ts < '1970-01-01 00:02:00', ts >= '1970-01-01 00:02:00') \
+         ENGINE=metric WITH ('physical_metric_table'='true')",
+    ] {
+        execute_all(&instance, table, QueryContext::arc()).await;
+    }
+
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    for (metric, physical) in [
+        ("hist_probe", "hist_probe_phy"),
+        ("hist_split", "hist_split_phy"),
+    ] {
+        for job in ["api", "web"] {
+            let histograms = (0..4_i64)
+                .map(|k| {
+                    let timestamp = k * 60_000;
+                    let step = k as f64;
+                    if job == "api" {
+                        // `api` carries integer deltas over two buckets, `10 + k` observations.
+                        let count = 10 + k as u64;
+                        let first = count / 2;
+                        let second = count - first;
+                        Histogram {
+                            timestamp,
+                            schema: 1,
+                            zero_threshold: 0.001,
+                            count: Some(Count::CountInt(count)),
+                            sum: 1.5 * (step + 1.0),
+                            positive_spans: vec![BucketSpan {
+                                offset: 0,
+                                length: 2,
+                            }],
+                            positive_deltas: vec![first as i64, (second - first) as i64],
+                            ..Default::default()
+                        }
+                    } else {
+                        // `web` carries float counts over custom buckets, `14 * (k + 1)` observations.
+                        Histogram {
+                            timestamp,
+                            schema: -53,
+                            custom_values: vec![0.1, 0.5, 1.0],
+                            count: Some(Count::CountFloat(14.0 * (step + 1.0))),
+                            sum: 2.5 * (step + 1.0),
+                            positive_spans: vec![BucketSpan {
+                                offset: 0,
+                                length: 4,
+                            }],
+                            positive_counts: vec![
+                                2.0 * (step + 1.0),
+                                3.0 * (step + 1.0),
+                                4.0 * (step + 1.0),
+                                5.0 * (step + 1.0),
+                            ],
+                            ..Default::default()
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let request = remote_write_v2::request_with_labels_and_histograms(
+                vec![
+                    ("__name__", metric),
+                    ("job", job),
+                    ("__physical_table__", physical),
+                ],
+                histograms,
+            );
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/prometheus/write")
+                        .header("Content-Encoding", "snappy")
+                        .header(
+                            "Content-Type",
+                            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                        )
+                        .body(Body::from(
+                            snappy_compress(&request.encode_to_vec()).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                204,
+                "{metric}/{job}: {:?}",
+                to_bytes(response.into_body(), usize::MAX).await.unwrap()
+            );
+        }
+    }
+
+    /// The rows both routes answer: at the `k`-th minute `api` holds `10 + k` observations and sum
+    /// `1.5 * (k + 1)`, `web` holds `14 * (k + 1)` observations and sum `2.5 * (k + 1)`.
+    fn expected_rows(function: &str) -> Vec<(i64, BTreeMap<String, String>, f64)> {
+        let mut rows = (0..4_i64)
+            .flat_map(|k| {
+                let step = k as f64;
+                let label = |job: &str| BTreeMap::from([("job".to_string(), job.to_string())]);
+                let (api, web) = match function {
+                    "histogram_count" => (10.0 + step, 14.0 * (step + 1.0)),
+                    "histogram_sum" => (1.5 * (step + 1.0), 2.5 * (step + 1.0)),
+                    other => panic!("`{other}` is not a histogram function this test writes"),
+                };
+                [
+                    (k * 60_000, label("api"), api),
+                    (k * 60_000, label("web"), web),
+                ]
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+        rows
+    }
+
+    for (function, region_op) in [
+        ("histogram_count", "Histogram(Count)"),
+        ("histogram_sum", "Histogram(Sum)"),
+    ] {
+        let expression = format!("{function}(hist_probe)");
+        let sql = format!("TQL EVAL (0, 180, '60s') {expression}");
+        let before = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+        cluster.reset_network_do_get_peak();
+        let output = instance
+            .do_query(&sql, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .unwrap_or_else(|| panic!("{sql}: no frontend physical plan"));
+        let display = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        let nodes = native_plan_nodes(&plan);
+        let shape = native_plan_shape(&plan);
+        let (_, rows) = native_labelled_rows(output).await;
+        let after = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+
+        assert_eq!(rows, expected_rows(function), "{sql}");
+        assert!(
+            nodes.iter().any(|node| node.name() == "FusedSeriesExec"),
+            "{sql}: the native route must run: {display}"
+        );
+        assert_eq!(
+            shape.regions_per_scan,
+            vec![2],
+            "{sql}: the scan reads both job regions: {display}"
+        );
+        assert_eq!(
+            shape.routers, 0,
+            "{sql}: a per-series histogram map gathers nothing: {display}"
+        );
+        assert!(
+            shape
+                .scan_orderings
+                .iter()
+                .all(|ordering| ordering.as_deref() == Some("contiguous")),
+            "{sql}: the tag partition keeps every series whole in one region: {display}"
+        );
+        let scans = nodes
+            .iter()
+            .filter_map(|node| node.downcast_ref::<MergeScanExec>())
+            .collect::<Vec<_>>();
+        assert_eq!(scans.len(), 1, "{sql}: one merge scan: {display}");
+        let scan = scans[0];
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{sql}: wire schema: {error}"));
+        assert_eq!(
+            declaration.content(),
+            FrameContent::Evaluated,
+            "{sql}: the regions evaluate the map and ship evaluated frames: {display}"
+        );
+        assert_eq!(
+            declaration.labels(),
+            FrameLabelMode::Explicit,
+            "{sql}: named series cross the wire: {display}"
+        );
+        let remote = format!("{scan:?}");
+        assert!(
+            remote.contains("FusedSeries") && remote.contains(region_op),
+            "{sql}: the regions run the map instead of shipping raw histograms: {remote}"
+        );
+        assert!(
+            !remote.contains("RawSeriesSource"),
+            "{sql}: the frontend reads evaluated frames, not raw samples: {remote}"
+        );
+        assert!(
+            display.contains("Input: evaluated samples") && !display.contains("Input: raw samples"),
+            "{sql}: the frontend reads the shipped evaluated frames: {display}"
+        );
+        assert_eq!(
+            cluster.network_do_get_active(),
+            0,
+            "{sql}: every response body is finished"
+        );
+        assert!(
+            cluster.network_do_get_peak_active() > 0,
+            "{sql}: the region reads travel over the datanode network addresses"
+        );
+        let served = before
+            .iter()
+            .map(|(id, requests)| {
+                let after_requests = after.get(id).copied().unwrap_or_default();
+                (*id, after_requests - *requests)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            served.len(),
+            2,
+            "{sql}: both datanodes are instrumented: {before:?} -> {after:?}"
+        );
+        assert!(
+            served.iter().all(|(_, requests)| *requests > 0),
+            "{sql}: both datanodes hold and serve one series: {served:?}"
+        );
+    }
+
+    for function in ["histogram_count", "histogram_sum"] {
+        let expression = format!("{function}(hist_split)");
+        let sql = format!("TQL EVAL (0, 180, '60s') {expression}");
+        let output = instance
+            .do_query(&sql, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .unwrap_or_else(|| panic!("{sql}: no frontend physical plan"));
+        let display = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        let nodes = native_plan_nodes(&plan);
+        let shape = native_plan_shape(&plan);
+        let (_, rows) = native_labelled_rows(output).await;
+
+        assert_eq!(rows, expected_rows(function), "{sql}");
+        assert!(
+            nodes.iter().any(|node| node.name() == "FusedSeriesExec"),
+            "{sql}: the native route must run: {display}"
+        );
+        assert_eq!(
+            shape.regions_per_scan,
+            vec![2],
+            "{sql}: the scan reads both time regions: {display}"
+        );
+        assert!(
+            shape.routers_below_fused >= 1,
+            "{sql}: the fragments of each series are put back together before the map reads \
+             them: {display}"
+        );
+        assert!(
+            shape
+                .scan_orderings
+                .iter()
+                .all(|ordering| ordering.as_deref() == Some("interleaved")),
+            "{sql}: a time partition splits every series across the regions: {display}"
+        );
+        let scans = nodes
+            .iter()
+            .filter_map(|node| node.downcast_ref::<MergeScanExec>())
+            .collect::<Vec<_>>();
+        assert_eq!(scans.len(), 1, "{sql}: one merge scan: {display}");
+        let scan = scans[0];
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{sql}: wire schema: {error}"));
+        assert_eq!(
+            declaration.content(),
+            FrameContent::Raw,
+            "{sql}: a series split across regions keeps the raw reassembly: {display}"
+        );
+        let remote = format!("{scan:?}");
+        assert!(
+            remote.contains("RawSeriesSource"),
+            "{sql}: the regions ship raw histogram samples to be assembled: {remote}"
+        );
+        assert!(
+            display.contains("Input: raw samples")
+                && display.contains(&format!("Map: {function}"))
+                && !display.contains("Input: evaluated samples"),
+            "{sql}: the frontend evaluates the map over the reassembled raw samples: {display}"
+        );
+    }
+}
+
 /// A narthex table partitioned on its sample value keeps every write, so one series can hold
 /// two different samples at the same timestamp, one in each region. Regions do not order writes
 /// against each other, so the native route refuses the series, and the error has to say which
