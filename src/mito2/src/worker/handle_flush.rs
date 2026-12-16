@@ -317,7 +317,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 engine_config,
                 self.cache_manager.clone(),
                 self.flush_semaphore.clone(),
-            ),
+            )
+            .with_index_provider(self.plugins.get()),
             durability_barrier: self
                 .wal
                 .durability_barrier(region.region_id, &region.provider),
@@ -542,7 +543,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.apply_published_edit(&region, request.edit.clone(), &request.memtables_to_remove)
             .await;
 
-        // The flush has committed its manifest. Count only its Parquet output, before
+        // The flush has committed its manifest. Count its data files, before
         // WAL cleanup (which can fail after the commit).
         let ingested_parquet_bytes = request
             .edit
@@ -592,20 +593,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         let flush_on_close = request.flush_reason == FlushReason::Closing;
 
-        let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add);
-
-        // In async mode, create indexes after flush.
+        // Asynchronous built-in indexing must preserve sidecars produced by the writer.
         if self.config.index.build_mode == IndexBuildMode::Async {
-            self.handle_rebuild_index(
-                BuildIndexRequest {
-                    region_id,
-                    build_type: IndexBuildType::Flush,
-                    file_metas: index_build_file_metas,
-                    result_senders: Vec::new(),
-                },
-                OptionOutputTx::new(None),
-            )
-            .await;
+            let mut files = std::mem::take(&mut request.edit.files_to_add);
+            files.retain(crate::worker::handle_rebuild_index::needs_background_indexes);
+            if !files.is_empty() {
+                self.handle_rebuild_index(
+                    BuildIndexRequest {
+                        region_id,
+                        build_type: IndexBuildType::Flush,
+                        file_metas: files,
+                        result_senders: Vec::new(),
+                    },
+                    OptionOutputTx::new(None),
+                )
+                .await;
+            }
         }
 
         if flush_on_close {

@@ -503,7 +503,7 @@ async fn test_narthex_flush_and_reopen_with_large_label() {
             .await
             .unwrap();
     let keys = reader
-        .read_full_keys()
+        .read_full_keys(index.time_range())
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -513,6 +513,73 @@ async fn test_narthex_flush_and_reopen_with_large_label() {
         "large key changed on reopen"
     );
     assert_eq!(keys[0].1, 1);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["a"], &region.metadata(), 42, 7);
+    for ts in [61_000, 200_000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    flush_region(&engine, id, None).await;
+
+    let version = region.version();
+    let flushed = version
+        .ssts
+        .series_indexes()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let sample = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .next()
+        .unwrap();
+    let rebuilt = crate::sst::narthex::write_series(
+        &region.access_layer,
+        None,
+        version.metadata.clone(),
+        std::slice::from_ref(sample),
+    )
+    .await
+    .unwrap();
+    let rebuilt =
+        crate::sst::file::FileHandle::new(rebuilt, crate::test_util::new_noop_file_purger());
+    let ms = common_time::Timestamp::new_millisecond;
+    // Both writers bound the two rows, rounded outward to whole minutes.
+    for index in [flushed, rebuilt] {
+        let keys =
+            crate::sst::narthex::open_series(&region.access_layer, None, &index, &version.metadata)
+                .await
+                .unwrap()
+                .read_full_keys(index.time_range())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            (keys[0].1, keys[0].2, keys[0].3),
+            (2, ms(60_000), ms(240_000))
+        );
+    }
     engine.stop().await.unwrap();
 }
 

@@ -25,6 +25,7 @@ mod describe;
 mod dml;
 pub mod export_database;
 pub mod export_logical_tables;
+mod export_timing;
 pub mod import_packed;
 mod kill;
 pub mod semantic_graph;
@@ -90,6 +91,7 @@ pub use self::admin::{
     AdminFunctionRecordingLayer, AdminFunctionRequest, AdminFunctionResponse, AdminFunctionService,
     AdminFunctionServiceRef, admin_output_schema,
 };
+pub use self::ddl::ddl_procedure_id_schema;
 use self::set::{
     set_bytea_output, set_datestyle, set_intervalstyle, set_timezone, validate_client_encoding,
 };

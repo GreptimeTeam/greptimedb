@@ -549,9 +549,8 @@ async fn test_backend_without_conditional_create_is_refused_at_open() {
     let (_dir, store) = temp_store();
     let compress_type = CompressionType::Gzip;
     create_manager(options(&store, compress_type, 0, false)).await;
-    let unsupported = store.layer(CapabilityOverrideLayer::new(|mut capability| {
-        capability.write_with_if_not_exists = false;
-        capability
+    let unsupported = store.layer(CapabilityOverrideLayer::new(|capability| {
+        capability.with_write_with_if_not_exists(false)
     }));
 
     let conditional = options(&unsupported, compress_type, 0, true);

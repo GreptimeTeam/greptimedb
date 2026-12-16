@@ -14,11 +14,12 @@
 
 //! Scanner-wide columnar candidates and independent, lazy sample reads.
 
+mod candidates;
 mod narthex;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -285,6 +286,16 @@ struct Candidate {
     metric: Option<SeriesLabels>,
 }
 
+impl Candidate {
+    /// Bytes this candidate owns outside its slot in a candidate vector.
+    fn heap_bytes(&self) -> usize {
+        self.key.bytes().len()
+            + self.tags.values().flatten().map(String::len).sum::<usize>()
+            + self.tags.capacity() * (size_of::<(u32, Option<String>)>() + 16)
+            + 64
+    }
+}
+
 pub(crate) struct ColumnarPreparedSource {
     context: Arc<StreamContext>,
     labels: RawLabelSource,
@@ -398,35 +409,52 @@ impl ColumnarPreparedSource {
             None => (None, None),
         };
         let mut retained_rows = 0_usize;
-        let mut candidates = BTreeMap::<ExactSeriesKey, Candidate>::new();
+        let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
+                              index_range: Option<FileTimeRange>,
                               discovered_keys: Option<Arc<[ExactSeriesKey]>>|
          -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
-            let mut tags = schema
-                .fields()
-                .iter()
-                .skip(3)
-                .map(|field| {
-                    let id = format::field_id(field)?;
-                    Ok((id, field.name().clone()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.discovered_keys = discovered_keys;
+            // Every row of an index lies inside its time range, so an index the scan range
+            // covers cannot prune anything and its bounds are not read.
+            request.time_range = index_range.and_then(|(first, last)| {
+                input
+                    .time_range
+                    .filter(|range| !(range.contains(&first) && range.contains(&last)))
+            });
+            let positions = format::column_positions(&schema);
             let projection = request
                 .projection
                 .iter()
-                .map(|name| schema.index_of(name).map_err(|e| invalid(e.to_string())))
+                .map(|name| {
+                    positions
+                        .get(name.as_str())
+                        .copied()
+                        .ok_or_else(|| invalid(format!("unknown series projection {name}")))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let projected_schema = Arc::new(
                 schema
                     .project(&projection)
                     .map_err(|e| invalid(e.to_string()))?,
             );
+            let projected_positions = format::column_positions(&projected_schema);
+            let mut tag_fields = schema.fields().iter().skip(3).collect::<Vec<_>>();
+            tag_fields.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+            let tags = tag_fields
+                .into_iter()
+                .map(|field| {
+                    let index = projected_positions
+                        .get(field.name().as_str())
+                        .copied()
+                        .ok_or_else(|| invalid("missing series tag column"))?;
+                    Ok((format::field_id(field)?, index))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let mut filters = Vec::new();
             for (expr, accepted) in conjuncts.iter().zip(&accepted) {
                 // The reader already applied accepted conjuncts exactly.
@@ -458,12 +486,17 @@ impl ColumnarPreparedSource {
         let mut discovered_keys: Option<Arc<[ExactSeriesKey]>> = None;
         let mut first_sample_reader = true;
         while let Some((reader, index_range)) = series.readers.pop_front() {
+            let started = Instant::now();
+            candidates.finish_run(&reservation)?;
+            preparation_metrics.add_elapsed("columnar_prepare_merge", started.elapsed());
             if index_range.is_none()
                 && std::mem::take(&mut first_sample_reader)
                 && !candidates.is_empty()
             {
                 // Snapshot the selected keys when the index readers have finished. The
-                // snapshot shares key bytes with the candidates.
+                // snapshot shares key bytes with the candidates. Merge first so the merge
+                // buffer is released before the optional snapshot is charged.
+                candidates.collapse(&reservation)?;
                 let bytes = candidates
                     .len()
                     .saturating_mul(2 * std::mem::size_of::<ExactSeriesKey>());
@@ -471,7 +504,7 @@ impl ColumnarPreparedSource {
                     .try_grow(bytes.saturating_add(64))
                     .is_ok()
                 {
-                    discovered_keys = Some(candidates.keys().cloned().collect());
+                    discovered_keys = Some(candidates.keys());
                 }
             }
             let (prepared, mut head) = match prefetched.take() {
@@ -479,6 +512,7 @@ impl ColumnarPreparedSource {
                 None => (
                     prepare_reader(
                         reader.as_ref(),
+                        index_range,
                         discovered_keys
                             .as_ref()
                             .filter(|_| index_range.is_none())
@@ -499,9 +533,9 @@ impl ColumnarPreparedSource {
             };
             preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
             if index_range.is_some()
-                && let Some((next, Some(_))) = series.readers.front()
+                && let Some((next, next_range @ Some(_))) = series.readers.front()
             {
-                let (prepared, task) = match prepare_reader(next.as_ref(), None) {
+                let (prepared, task) = match prepare_reader(next.as_ref(), *next_range, None) {
                     Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
                         // The worker reads the next index's first batch while this index is
                         // consumed. It retains only one prefetched batch.
@@ -587,9 +621,10 @@ impl ColumnarPreparedSource {
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let tag_arrays = tags
                     .iter()
-                    .map(|(id, name)| {
+                    .map(|(id, index)| {
                         let strings = batch
-                            .column_by_name(name)
+                            .columns()
+                            .get(*index)
                             .ok_or_else(|| invalid("missing series tag column"))?
                             .as_any()
                             .downcast_ref::<StringArray>()
@@ -601,9 +636,7 @@ impl ColumnarPreparedSource {
                 // that differ only in labels are different series and must both survive.
                 // Re-encoding the stored tags reconstructs keys within the sparse key limit.
                 let codec = SparsePrimaryKeyCodec::schemaless();
-                let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
                 let mut identity = Vec::new();
-                let mut previous: Option<Vec<u8>> = None;
                 let mut fresh = Vec::<(ExactSeriesKey, usize)>::new();
                 let mut encoded_key_bytes = 0_u64;
                 for row in 0..batch.num_rows() {
@@ -627,15 +660,15 @@ impl ColumnarPreparedSource {
                         )
                         .map_err(|e| invalid(e.to_string()))?;
                     encoded_key_bytes += identity.len() as u64;
-                    // Adjacent duplicates are the common case and never allocate a key.
-                    if previous.as_deref() == Some(identity.as_slice())
-                        || candidates.contains_key(identity.as_slice())
-                    {
+                    // Duplicates are the common case and never allocate a key.
+                    if candidates.contains(&identity) {
                         duplicate_rows += 1;
                         continue;
                     }
-                    let key = ExactSeriesKey::from_sparse_key(&identity, &mut offsets)?;
-                    previous = Some(identity.clone());
+                    // `validate_series_schema` rejected duplicate and reserved tag IDs, so the
+                    // codec output is a well-formed sparse key.
+                    let key = ExactSeriesKey::from_prevalidated_sparse_key(&identity)
+                        .ok_or_else(|| invalid("re-encoded series key lacks its prefix"))?;
                     fresh.push((key, row));
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
@@ -658,17 +691,11 @@ impl ColumnarPreparedSource {
                     let columns = logical_tags
                         .iter()
                         .map(|tag| {
-                            let name = tags
+                            let (_, index) = tags
                                 .iter()
                                 .find(|(id, _)| *id == tag.column_id)
                                 .ok_or_else(|| invalid("missing bound tag"))?;
-                            Ok((
-                                tag.name.clone(),
-                                retained
-                                    .schema()
-                                    .index_of(&name.1)
-                                    .map_err(|e| invalid(e.to_string()))?,
-                            ))
+                            Ok((tag.name.clone(), *index))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let owner = Arc::new(
@@ -710,14 +737,6 @@ impl ColumnarPreparedSource {
                         }
                     }
                     tag_values += values.len() as u64;
-                    let bytes = exact.bytes().len()
-                        + values.values().flatten().map(String::len).sum::<usize>()
-                        + values.capacity() * (std::mem::size_of::<(u32, Option<String>)>() + 16)
-                        + std::mem::size_of::<Candidate>()
-                        + 64;
-                    reservation
-                        .try_grow(bytes)
-                        .context(crate::error::ScanMemoryExhaustedSnafu)?;
                     let metric = if let Some(label_batch) = &label_batch {
                         batch_series += 1;
                         let RawLabelSource::PrimaryKey { metric_name, .. } = &labels else {
@@ -734,14 +753,12 @@ impl ColumnarPreparedSource {
                     } else {
                         None
                     };
-                    candidates.insert(
-                        exact.clone(),
-                        Candidate {
-                            key: exact,
-                            tags: values,
-                            metric,
-                        },
-                    );
+                    let candidate = Candidate {
+                        key: exact,
+                        tags: values,
+                        metric,
+                    };
+                    candidates.push(candidate, &reservation)?;
                 }
                 *preparation_metrics
                     .bytes
@@ -762,17 +779,21 @@ impl ColumnarPreparedSource {
                 preparation_metrics.add_elapsed("columnar_prepare_candidates", started.elapsed());
             }
         }
+        // Every reader is done, so release the snapshot before the last merges are charged.
+        drop(discovered_keys);
+        drop(discovered_key_reservation);
         let started = Instant::now();
+        candidates.finish_run(&reservation)?;
+        preparation_metrics
+            .counts
+            .insert("prepare_unsorted_runs", candidates.unsorted_runs());
         preparation_metrics
             .counts
             .insert("prepare_unique_series", candidates.len() as u64);
         preparation_metrics
             .counts
             .insert("prepare_retained_rows", retained_rows as u64);
-        drop(discovered_keys);
-        drop(discovered_key_reservation);
-        let mut candidates: Vec<_> = candidates.into_values().collect();
-        candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
         Ok(Self {
             context,

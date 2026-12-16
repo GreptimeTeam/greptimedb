@@ -1055,6 +1055,11 @@ fn prepare_region_edit(
             reason: "Unsupported SST level",
         }
     );
+    if is_ingest {
+        for index in &mut edit.series_indexes_to_add {
+            index.partition_expr = ingest_scope.clone();
+        }
+    }
     // Single-file edits need no allocation for duplicate detection.
     let single_file = edit.files_to_add.len() == 1;
     let mut seen = HashSet::new();
@@ -1090,7 +1095,10 @@ fn prepare_region_edit(
                     return false;
                 }
                 file.partition_expr = ingest_scope.clone();
-                if matches!(file.format, file::FileFormat::Parquet) {
+                if matches!(
+                    file.format,
+                    file::FileFormat::Parquet | file::FileFormat::NarthexSamples(_)
+                ) {
                     ingested_bytes = ingested_bytes.saturating_add(file.file_size);
                 }
             }

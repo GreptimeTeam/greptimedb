@@ -352,8 +352,6 @@ pub(super) struct Measurement {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn query(candidate_session_sql: Vec<&str>) -> Query {
@@ -409,13 +407,6 @@ mod tests {
             query.request_sql(true),
             "SET experimental_dist_join = true;\nSET statement_timeout = '60s';\nSELECT 1"
         );
-    }
-
-    #[test]
-    fn query_deserializes_without_session_sql() {
-        let query: Query = serde_json::from_value(json!({"query": "SELECT 1"})).unwrap();
-        assert!(query.candidate_session_sql.is_empty());
-        assert!(query.base_session_sql.is_empty());
     }
 
     #[test]

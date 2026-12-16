@@ -428,6 +428,7 @@ fn encode_tail(manifest: &Manifest, part: u32, groups: &[Group]) -> Vec<u8> {
         file_id: manifest.file_id,
         schema: &manifest.schema,
         part: manifest.files[part as usize].clone(),
+        use_file_sequence: false,
     };
     metadata::encode_part_tail(groups, &serde_json::to_vec(&descriptor).unwrap())
 }
@@ -2386,6 +2387,294 @@ impl mock::Write for FaultyWriter {
         self.inner.abort().await
     }
 }
+
+/// The samples have already finished when the series writer closes.
+#[rstest::rstest]
+#[case::success(false)]
+#[case::series_close_error(true)]
+#[tokio::test]
+async fn external_narthex_pair(#[case] fail_series: bool) {
+    use crate::access_layer;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+
+    let store = store().layer(
+        MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |path, _, inner| {
+                if fail_series && path.ends_with(".series") {
+                    Box::new(FaultyWriter {
+                        inner,
+                        fail_write: false,
+                        closing: None,
+                    })
+                } else {
+                    inner
+                }
+            }))
+            .build()
+            .unwrap(),
+    );
+    let metadata = metadata();
+    let source = new_flat_source_from_record_batches(vec![batch(
+        &metadata,
+        &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
+        false,
+    )]);
+    let result =
+        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, false).await;
+    let objects: Vec<_> = store
+        .list_with(REGION_DIR)
+        .recursive(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.metadata().is_file())
+        .collect();
+    if fail_series {
+        assert!(
+            result.is_err(),
+            "a failed series close must reject the whole pair"
+        );
+        assert!(
+            objects.is_empty(),
+            "unpublished parts left behind: {objects:?}"
+        );
+    } else {
+        let (samples, index) = result.unwrap();
+        assert_eq!((samples.num_rows, samples.num_series), (2, 2));
+        assert_eq!(samples.time_range, index.time_range);
+        assert!(matches!(index.format, FileFormat::NarthexSeriesIndex(_)));
+        let samples_dir = location::narthex_samples_dir(REGION_DIR, samples.file_id);
+        let index_dir = location::narthex_series_index_dir(REGION_DIR, index.file_id);
+        let paths = objects.iter().map(|e| e.path()).collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&location::narthex_part_path(&samples_dir, 0, "samples").as_str()));
+        assert!(paths.contains(&location::narthex_part_path(&index_dir, 0, "series").as_str()));
+    }
+}
+
+#[rstest::rstest]
+#[case::import(false)]
+#[case::versioned_ingest(true)]
+#[tokio::test]
+async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction(#[case] ingest: bool) {
+    use crate::access_layer;
+    use crate::manifest::action::RegionEdit;
+    use crate::test_util::{
+        TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
+        sst_util::new_flat_source_from_record_batches,
+    };
+    use common_recordbatch::RecordBatches;
+    use store_api::{
+        region_engine::RegionEngine, region_request::RegionRequest, storage::ScanRequest,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(Default::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.find_region(id).unwrap();
+    let metadata = region.metadata();
+    let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key.clone(), 1000, Some(11.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    let before_admission = region.version_control.committed_sequence();
+
+    // One row overwrites the earlier put; the other is visible only after admission.
+    let batch = sample_batch(
+        &metadata,
+        &[key.clone(), key],
+        vec![1000, 2000],
+        // Neither physical sequence determines visibility when the producer opts in.
+        vec![0, 42],
+        vec![api::v1::OpType::Put as u8; 2],
+        vec![Some(22.0), Some(33.0)],
+        false,
+    );
+    let source = new_flat_source_from_record_batches(vec![batch]);
+    let version = metadata.partition_expr_version;
+    let layer = &region.access_layer;
+    let (samples, index) = if ingest {
+        access_layer::write_narthex_pair(
+            layer.object_store(),
+            &layer.build_region_dir(id),
+            metadata,
+            source,
+            true,
+        )
+        .await
+    } else {
+        layer.write_narthex_pair(metadata, source, true).await
+    }
+    .unwrap();
+    let samples = FileMeta {
+        region_id: id,
+        file_id: samples.file_id,
+        file_size: samples.file_size,
+        num_rows: samples.num_rows as u64,
+        num_series: samples.num_series,
+        format: samples.format,
+        time_range: samples.time_range,
+        ..Default::default()
+    };
+    if ingest {
+        engine
+            .ingest_samples_with_series_index(id, samples, index, version)
+            .await
+            .unwrap();
+    } else {
+        engine
+            .edit_region(
+                id,
+                RegionEdit {
+                    files_to_add: vec![samples],
+                    series_indexes_to_add: vec![index],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let values = |request| {
+        let engine = &engine;
+        async move {
+            let rows =
+                RecordBatches::try_collect(engine.scan_to_stream(id, request).await.unwrap())
+                    .await
+                    .unwrap();
+            rows.iter()
+                .flat_map(|batch| {
+                    batch
+                        .df_record_batch()
+                        .column_by_name("field_0")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
+    assert_eq!(
+        values(ScanRequest {
+            snapshot_on_scan: true,
+            memtable_max_sequence: Some(before_admission),
+            ..Default::default()
+        })
+        .await,
+        [11.0]
+    );
+    crate::engine::compaction_test::compact(&engine, id).await;
+    assert_eq!(region.version().ssts.levels()[1].files.len(), 1);
+    assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_narthex_sample_tail_keeps_physical_sequences() {
+    let meta = metadata();
+    let store = store();
+    let file = build(
+        &ColumnarSamplesFormat::default(),
+        &store,
+        meta.clone(),
+        &[batch(&meta, &[(1, 1, 0, 0, 1, Some(42))], false)],
+    )
+    .await;
+    let mut bytes = store
+        .read(&sample_part_path(&file, 0))
+        .await
+        .unwrap()
+        .to_vec();
+    let groups = part_groups(&bytes);
+    let start = bytes.len() - part_tail_size(&bytes);
+    let (_, descriptor) = metadata::decode_part_tail(&bytes[start..]).unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(descriptor).unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/compatibility/manifest/narthex/samples-descriptor.json"
+    ))
+    .unwrap();
+    legacy["file_id"] = serde_json::json!(file.meta_ref().file_id);
+    assert_eq!(actual, legacy);
+    // A legacy descriptor never opts in, even if every physical sequence is zero.
+    bytes.truncate(start);
+    bytes.extend(metadata::encode_part_tail(
+        &groups,
+        &serde_json::to_vec(&legacy).unwrap(),
+    ));
+    let file = rewrite_part(&store, file, bytes).await;
+    let handle = FileHandle::new(
+        FileMeta {
+            sequence: std::num::NonZeroU64::new(7),
+            ..file.meta_ref().clone()
+        },
+        new_noop_file_purger(),
+    );
+    let reader = reader::SamplesReader::open(store, handle, REGION_DIR)
+        .await
+        .unwrap();
+    assert_eq!(reader.sequence_override(meta.region_id), None);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn narthex_sequence_override_uses_producer_choice(
+    #[values(false, true)] ipc_pages: bool,
+    #[values(false, true)] use_file_sequence: bool,
+) {
+    let metadata = metadata();
+    let owner = metadata.region_id;
+    let foreign = RegionId::new(owner.table_id(), owner.region_number() + 1);
+    let format = ColumnarSamplesFormat {
+        ipc_pages,
+        use_file_sequence,
+        part_bytes: 1,
+        block_rows: 1,
+        ..Default::default()
+    };
+    let store = store();
+    for sequences in [[0, 0], [3, 7]] {
+        let batches = sequences
+            .into_iter()
+            .enumerate()
+            .map(|(time, seq)| batch(&metadata, &[(1, 1, time as i64, seq, 1, Some(42))], false))
+            .collect::<Vec<_>>();
+        let file = build(&format, &store, metadata.clone(), &batches).await;
+        assert_eq!(sample_parts(&file).len(), 2);
+        for preserve_row_sequence in [false, true] {
+            let handle = FileHandle::new(
+                FileMeta {
+                    sequence: std::num::NonZeroU64::new(7),
+                    preserve_row_sequence,
+                    ..file.meta_ref().clone()
+                },
+                new_noop_file_purger(),
+            );
+            let reader = reader::SamplesReader::open(store.clone(), handle, REGION_DIR)
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.sequence_override(owner),
+                (!preserve_row_sequence && use_file_sequence).then_some(7)
+            );
+            assert_eq!(reader.sequence_override(foreign), Some(7));
+        }
+    }
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn output_failures_and_cancelled_finish_clean_up(#[values(false, true)] direct: bool) {

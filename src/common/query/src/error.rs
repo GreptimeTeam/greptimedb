@@ -287,21 +287,39 @@ impl From<Error> for DataFusionError {
     }
 }
 
-/// Try to get the proper [`StatusCode`] of [`DataFusionError].
-pub fn datafusion_status_code<T: ErrorExt + 'static>(
-    e: &DataFusionError,
-    default_status: Option<StatusCode>,
-) -> StatusCode {
+fn unwrap_datafusion_error(e: &DataFusionError) -> &DataFusionError {
     let mut error = e;
     loop {
         error = match error {
             DataFusionError::Shared(inner) => inner,
             DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
-            _ => break,
+            _ => return error,
         };
     }
+}
 
-    match error {
+/// The [`RetryHint`] of the error a [`DataFusionError`] carries; other errors are not retryable.
+pub fn datafusion_retry_hint<T: ErrorExt + 'static>(e: &DataFusionError) -> RetryHint {
+    match unwrap_datafusion_error(e) {
+        DataFusionError::External(error) => {
+            if let Some(ext) = (*error).downcast_ref::<T>() {
+                ext.retry_hint()
+            } else if let Some(ext) = (*error).downcast_ref::<BoxedError>() {
+                ext.retry_hint()
+            } else {
+                RetryHint::NonRetryable
+            }
+        }
+        _ => RetryHint::NonRetryable,
+    }
+}
+
+/// Try to get the proper [`StatusCode`] of [`DataFusionError].
+pub fn datafusion_status_code<T: ErrorExt + 'static>(
+    e: &DataFusionError,
+    default_status: Option<StatusCode>,
+) -> StatusCode {
+    match unwrap_datafusion_error(e) {
         DataFusionError::Internal(_) => StatusCode::Internal,
         DataFusionError::NotImplemented(_) => StatusCode::Unsupported,
         DataFusionError::Plan(_) => StatusCode::PlanQuery,

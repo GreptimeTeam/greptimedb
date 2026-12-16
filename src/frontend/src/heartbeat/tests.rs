@@ -51,6 +51,7 @@ use crate::frontend::FrontendOptions;
 #[derive(Default)]
 pub struct MockKvCacheInvalidator {
     inner: Mutex<HashMap<Vec<u8>, i32>>,
+    invalidate_all_calls: AtomicUsize,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -69,6 +70,11 @@ struct LegacyHeartbeatResponse {
 impl KvCacheInvalidator for MockKvCacheInvalidator {
     async fn invalidate_key(&self, key: &[u8]) {
         let _ = self.inner.lock().unwrap().remove(key);
+    }
+
+    fn invalidate_all(&self) {
+        self.inner.lock().unwrap().clear();
+        self.invalidate_all_calls.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -104,6 +110,7 @@ async fn test_invalidate_table_cache_handler() {
     let inner = HashMap::from([(table_info_key.to_bytes(), 1)]);
     let backend = Arc::new(MockKvCacheInvalidator {
         inner: Mutex::new(inner),
+        ..Default::default()
     });
 
     let executor = Arc::new(HandlerGroupExecutor::new(vec![Arc::new(
@@ -145,6 +152,7 @@ async fn test_invalidate_schema_key_handler() {
     let inner = HashMap::from([(schema_key.to_bytes(), 1)]);
     let backend = Arc::new(MockKvCacheInvalidator {
         inner: Mutex::new(inner),
+        ..Default::default()
     });
 
     let executor = Arc::new(HandlerGroupExecutor::new(vec![Arc::new(
@@ -884,6 +892,7 @@ async fn test_response_extension_handler_order() {
     let table_key = TableInfoKey::new(table_id).to_bytes();
     let cache = Arc::new(MockKvCacheInvalidator {
         inner: Mutex::new(HashMap::from([(table_key.clone(), 1)])),
+        ..Default::default()
     });
     let suspend_state = Arc::new(AtomicBool::new(true));
     let observations = Arc::new(Mutex::new(Vec::new()));
@@ -944,6 +953,7 @@ async fn test_heartbeat_response_wire_compatibility_preserves_handlers() {
     let table_key = TableInfoKey::new(table_id).to_bytes();
     let cache = Arc::new(MockKvCacheInvalidator {
         inner: Mutex::new(HashMap::from([(table_key.clone(), 1)])),
+        ..Default::default()
     });
     let suspend_state = Arc::new(AtomicBool::new(false));
     let executor = heartbeat_response_handler_executor(
@@ -1039,6 +1049,7 @@ async fn assert_extension_short_circuit_is_isolated(result: ShortCircuitResult) 
     let table_key = TableInfoKey::new(table_id).to_bytes();
     let cache = Arc::new(MockKvCacheInvalidator {
         inner: Mutex::new(HashMap::from([(table_key.clone(), 1)])),
+        ..Default::default()
     });
     let suspend_state = Arc::new(AtomicBool::new(true));
     let short_circuit_calls = Arc::new(AtomicUsize::new(0));
@@ -1108,6 +1119,46 @@ async fn test_response_extension_done_does_not_skip_remaining_handlers() {
 #[tokio::test]
 async fn test_response_extension_error_does_not_skip_remaining_handlers() {
     assert_extension_short_circuit_is_isolated(ShortCircuitResult::Error).await;
+}
+
+#[tokio::test]
+async fn test_invalidates_caches_once_per_successful_reconnect() {
+    let connection = || mock_connection(Duration::from_secs(60), Duration::from_millis(10));
+    let (first_plan, first) = connection();
+    let (second_plan, second) = connection();
+    let (third_plan, third) = connection();
+    let connector = MockConnector::new([
+        ConnectPlan::Ready(first_plan),
+        ConnectPlan::Fail,
+        ConnectPlan::Ready(second_plan),
+        ConnectPlan::Ready(third_plan),
+    ]);
+    let cache = Arc::new(MockKvCacheInvalidator::default());
+    let task = test_task(connector, Default::default(), FrontendOptions::default())
+        .with_cache_invalidator(cache.clone());
+
+    task.start().await.unwrap();
+    first.wait_for_requests(1).await;
+    assert_eq!(cache.invalidate_all_calls.load(Ordering::Relaxed), 0);
+
+    for (index, (previous, next)) in [(&first, &second), (&second, &third)]
+        .into_iter()
+        .enumerate()
+    {
+        cache
+            .inner
+            .lock()
+            .unwrap()
+            .insert(SchemaNameKey::default().to_bytes(), 1);
+        previous.close_responses();
+        next.wait_for_requests(1).await;
+        assert_eq!(
+            cache.invalidate_all_calls.load(Ordering::Relaxed),
+            index + 1
+        );
+        assert!(cache.inner.lock().unwrap().is_empty());
+    }
+    task.shutdown().await;
 }
 
 #[tokio::test]

@@ -388,7 +388,7 @@ fn prepare_narthex_copy(
     let targets = copied
         .narthex_objects(&layer.build_region_dir(region.region_id))
         .ok_or_else(|| invalid("missing Narthex copy target inventory"))?;
-    let descriptors = source_objects
+    let mut descriptors: Vec<_> = source_objects
         .into_iter()
         .zip(targets)
         .map(
@@ -399,6 +399,20 @@ fn prepare_narthex_copy(
             },
         )
         .collect();
+    if source.exists_index() {
+        let path = |meta: &FileMeta| {
+            crate::sst::location::index_file_path(
+                layer.table_dir(),
+                meta.index_id(),
+                layer.path_type(),
+            )
+        };
+        descriptors.push(FileDescriptor::NarthexObject {
+            source: path(source),
+            target: path(&copied),
+            size: source.index_file_size(),
+        });
+    }
     Ok((copied, descriptors))
 }
 

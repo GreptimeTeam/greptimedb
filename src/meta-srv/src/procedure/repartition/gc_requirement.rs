@@ -40,6 +40,8 @@ impl RepartitionGcRequirementManager {
     }
 
     /// Persists the requirement before a repartition procedure can be submitted.
+    ///
+    /// Nothing removes this marker once it is written.
     pub async fn require_gc(&self) -> Result<()> {
         self.kv_backend
             .put(
@@ -63,8 +65,11 @@ impl RepartitionGcRequirementManager {
     /// Backfills the requirement from durable state written by older versions.
     ///
     /// An unfinished procedure covers the crash window before repartition mappings
-    /// are written. A non-empty mapping covers completed repartitions whose
-    /// manifests can still contain cross-region file references.
+    /// are written. A mapping entry with a non-empty destination set covers
+    /// completed repartitions whose manifests can still contain cross-region file
+    /// references. GC writes an empty destination set as a retry tombstone (see
+    /// `cleanup_region_repartition`), which means "no cross-region files here" and
+    /// must not count as a requirement.
     pub async fn reconcile_legacy_state(
         &self,
         procedure_manager: &ProcedureManagerRef,
@@ -79,7 +84,7 @@ impl RepartitionGcRequirementManager {
             .context(error::RepartitionGcRequirementSnafu)?;
         let has_cross_region_references = table_reparts
             .iter()
-            .any(|(_, value)| !value.src_to_dst.is_empty());
+            .any(|(_, value)| value.src_to_dst.values().any(|dst| !dst.is_empty()));
         let has_unfinished_repartition = procedure_manager
             .has_unfinished_procedure(&[
                 RepartitionProcedure::TYPE_NAME,
@@ -111,10 +116,11 @@ impl RepartitionGcRequirementManager {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use common_meta::key::table_repart::TableRepartValue;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::state_store::KvStateStore;
     use common_procedure::local::{LocalManager, ManagerConfig};
@@ -216,6 +222,67 @@ mod tests {
         let destination = RegionId::new(table_id, 2);
         TableRepartManager::new(kv_backend)
             .update_mappings(table_id, &HashMap::from([(source, vec![destination])]))
+            .await
+            .unwrap();
+
+        assert!(
+            manager
+                .reconcile_legacy_state(&procedure_manager)
+                .await
+                .unwrap()
+        );
+        assert!(manager.is_gc_required().await.unwrap());
+    }
+
+    fn tombstone_value(src: RegionId) -> TableRepartValue {
+        TableRepartValue {
+            src_to_dst: BTreeMap::from([(src, BTreeSet::new())]),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_gc_retry_tombstone_does_not_require_gc() {
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        let manager = RepartitionGcRequirementManager::new(kv_backend.clone());
+        let procedure_manager = procedure_manager(kv_backend.clone());
+        let table_id = 1024;
+        let source = RegionId::new(table_id, 1);
+        TableRepartManager::new(kv_backend)
+            .upsert_value(table_id, None, &tombstone_value(source))
+            .await
+            .unwrap();
+
+        assert!(
+            !manager
+                .reconcile_legacy_state(&procedure_manager)
+                .await
+                .unwrap()
+        );
+        assert!(!manager.is_gc_required().await.unwrap());
+        manager
+            .ensure_gc_enabled(false, &procedure_manager)
+            .await
+            .unwrap();
+        assert!(!manager.is_gc_required().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_mixed_tombstone_and_repartition_entries_require_gc() {
+        let kv_backend: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        let manager = RepartitionGcRequirementManager::new(kv_backend.clone());
+        let procedure_manager = procedure_manager(kv_backend.clone());
+        let table_id = 1024;
+        let value = TableRepartValue {
+            src_to_dst: BTreeMap::from([
+                (RegionId::new(table_id, 1), BTreeSet::new()),
+                (
+                    RegionId::new(table_id, 2),
+                    BTreeSet::from([RegionId::new(table_id, 3)]),
+                ),
+            ]),
+        };
+        TableRepartManager::new(kv_backend)
+            .upsert_value(table_id, None, &value)
             .await
             .unwrap();
 

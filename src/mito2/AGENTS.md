@@ -156,6 +156,9 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Encoded Narthex bulk parts already contain the final samples manifest and part
   objects. Their file ID is embedded in the manifest. A direct flush retry reuses that ID,
   so cleanup for a rejected upload must finish before the retry.
+- Narthex producers choose `use_file_sequence` once per file, not from row values.
+  Local reads use the admission sequence only if every part opts in and row
+  sequences aren't preserved.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
   semantics. Physical COPY follows Parquet's
@@ -257,6 +260,14 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.
+- Compaction fails closed on an unreadable input. Reading a missing SST as an
+  empty range and then removing it would lose its rows, so `compaction/reader.rs`
+  propagates every input read error, and a unit publishes only after all of its
+  outputs merged. A whole-plan `merge_ssts` returns an error instead of the
+  outputs that did succeed, since slices may share an input SST. Compaction
+  honors `GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND` (`read/scan_region.rs`), the
+  emergency switch the query path introduced: enabling it skips a missing input
+  and accepts that the published edit drops that input's rows.
 - Manifest and runtime file views share immutable `FileMetaRef` values. The engine-local
   metadata interner compares complete metadata before sharing; file identity alone is insufficient.
   Partition expressions are shared by table and complete expression content, so historical

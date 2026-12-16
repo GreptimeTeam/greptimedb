@@ -29,13 +29,13 @@
 //! neither run is the other's oracle.
 //!
 //! The native run plans two trees, and both are checked in the plans the engines really executed.
-//! Both halves of the split live in the frontend one: the Partial `FusedSeriesExec` reads the
-//! regions' raw frames through a `SeriesRepartitionExec` that routes whole series by their stored key
-//! out to the four partitions the execution was asked for - or, for a per-series segment the
-//! analyzer accepts instead, the region's `SeriesScanExec` itself, which is already that wide - and
-//! the Final `FusedSeriesExec` above it reads that state through a second `SeriesRepartitionExec`
-//! that gathers each group's contributions where they are folded. The raw `SeriesScanExec` behind the
-//! producer's merge is in the separately captured region physical plan. The fused node publishes the
+//! A splittable aggregate runs its Partial `FusedSeriesExec` in the region tree, beside the
+//! region's `SeriesScanExec`, which is already as wide as the four partitions the execution was
+//! asked for; the Final `FusedSeriesExec` in the frontend tree reads that state through the
+//! `MergeScanExec`, routed by a `SeriesRepartitionExec` that gathers each group's contributions
+//! where they are folded, or directly when one owner folds everything. A producer the analyzer keeps
+//! above the regions instead reads the regions' raw frames through a `SeriesRepartitionExec` that
+//! routes whole series by their stored key, and its Final reads it in the same frontend tree. The fused node publishes the
 //! values it folded from them; the metric is read after the result stream was drained, the only point
 //! at which it is complete. Both trees are checked independently through [`PhysicalPlanWrapper`],
 //! which both query engines install, so what is checked is the plan that ran rather than a re-plan
@@ -252,10 +252,10 @@ impl PhysicalPlanWrapper for NativePlanObserver {
     }
 }
 
-/// The native nodes one query's captured plans hold: Partial producers and Final merges. Both halves
-/// of a split aggregate are planned in the frontend tree above the region boundary, so a Final reads
-/// the Partial producer itself through its own state router; [`assert_finalize_routes_partial_state`]
-/// matches the two by identity, and the producer's typed state-frame schema is checked separately.
+/// The native nodes one query's captured plans hold, from the frontend and the region trees: Partial
+/// producers and Final merges. [`assert_finalize_routes_partial_state`] matches a Final to a
+/// producer in its own tree by identity, and to a producer on the regions by the state-frame schema
+/// the merge scan delivers.
 #[derive(Default)]
 struct NativeCapture {
     fused: Vec<Arc<dyn ExecutionPlan>>,
@@ -1629,16 +1629,16 @@ fn through_cooperative(node: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan>
     }
 }
 
-/// Asserts the frontend Final folds the Partial producer's state through its own state router.
+/// Asserts the frontend Final folds the Partial producer's state.
 ///
 /// A split aggregate exports one `Partial` state per group per owner, and the `Final` half finishes
 /// every group's contributions where they meet, so the Final's physical planning routes its state
 /// input: to a single owner when it folds one group or one histogram's bounds
-/// (`histogram_quantile` over a `le`-only grouping), and out to the session's width otherwise. Both
-/// halves of the split are planned in the frontend, and the region boundary is planned under the
-/// producer, so the Final's router reads the captured Partial producer itself - not a region merge
-/// scan - and the producer keeps the width its raw-frame router gave it. The router re-declares the
-/// Partial state frame and routes canonical labels, never raw keys.
+/// (`histogram_quantile` over a `le`-only grouping), and out to the session's width otherwise. The
+/// router re-declares the Partial state frame and routes canonical labels, never raw keys. It reads
+/// the producer itself when both halves are in the frontend tree, and the region `MergeScanExec`
+/// when the producer runs on the regions; a single-partition merge scan already has one owner and
+/// needs no router.
 /// Whether `node` reads the series scan itself: its only input is the region-local scan or the
 /// raw-frame router that widens it to the owner width.
 ///
@@ -1806,33 +1806,50 @@ fn assert_finalize_routes_partial_state(
         "{context}: Final node must have one input:\n{plan}"
     );
     let input = through_cooperative(children[0]);
-    assert!(
-        input.is::<SeriesRepartitionExec>(),
-        "{context}: the {stage} Final must route the Partial state through `SeriesRepartitionExec`, \
-         got `{}`:\n{plan}",
-        input.name()
-    );
-    let repartition = input
-        .downcast_ref::<SeriesRepartitionExec>()
-        .expect("the Final's input is a SeriesRepartitionExec");
-    assert_eq!(
-        owners,
-        repartition.outputs(),
-        "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
-    );
-    assert_eq!(
-        owners,
-        input.properties().output_partitioning().partition_count(),
-        "{context}: the {stage} Final's state router must declare {owners} partition(s):\n{plan}"
-    );
-    assert!(
-        matches!(
-            repartition.routing_policy(),
-            SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
+    // A distributed plan runs the Partial on the regions, so the state arrives through
+    // `MergeScanExec`; with one region its single partition already has one owner.
+    let (repartition, routed) = match input.downcast_ref::<SeriesRepartitionExec>() {
+        Some(repartition) => {
+            let routed = repartition.children();
+            assert_eq!(
+                1,
+                routed.len(),
+                "{context}: the state router must have one input:\n{plan}"
+            );
+            (Some(repartition), through_cooperative(routed[0]))
+        }
+        None => (None, input),
+    };
+    match repartition {
+        Some(repartition) => {
+            assert_eq!(
+                owners,
+                repartition.outputs(),
+                "{context}: the {stage} Final's state router must publish {owners} owner(s):\n{plan}"
+            );
+            assert_eq!(
+                owners,
+                input.properties().output_partitioning().partition_count(),
+                "{context}: the {stage} Final's state router must declare {owners} partition(s):\n{plan}"
+            );
+            assert!(
+                matches!(
+                    repartition.routing_policy(),
+                    SeriesRouting::CanonicalLabels | SeriesRouting::CanonicalLabelsExcept(_)
+                ),
+                "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
+                repartition.routing_policy()
+            );
+        }
+        None => assert!(
+            routed.is::<MergeScanExec>()
+                && expect_single_owner
+                && routed.properties().output_partitioning().partition_count() == 1,
+            "{context}: the {stage} Final must route the Partial state through \
+             `SeriesRepartitionExec`, got `{}`:\n{plan}",
+            routed.name()
         ),
-        "{context}: aggregate state must be routed by canonical labels, got {:?}:\n{plan}",
-        repartition.routing_policy()
-    );
+    }
     assert_eq!(
         owners,
         finalize
@@ -1841,34 +1858,41 @@ fn assert_finalize_routes_partial_state(
             .partition_count(),
         "{context}: the {stage} Final must have {owners} partition(s):\n{plan}"
     );
-    let routed = repartition.children();
-    assert_eq!(
-        1,
-        routed.len(),
-        "{context}: the state router must have one input:\n{plan}"
-    );
-    let partial = through_cooperative(routed[0]);
-    assert!(
-        partial.is::<FusedSeriesExec>(),
-        "{context}: the {stage} Final's state router must read the Partial producer itself, got \
-         `{}`:\n{plan}",
-        partial.name()
-    );
-    assert!(
-        Arc::ptr_eq(partial, producer),
-        "{context}: the {stage} Final must fold the captured Partial producer, not a node from \
-         another tree:\n{plan}"
-    );
+    if routed.is::<MergeScanExec>() {
+        assert_eq!(
+            producer.schema(),
+            routed.schema(),
+            "{context}: the merge scan must deliver the region's Partial state-frame schema:\n{plan}"
+        );
+    } else {
+        assert!(
+            routed.is::<FusedSeriesExec>(),
+            "{context}: the {stage} Final's state router must read the Partial producer itself, \
+             got `{}`:\n{plan}",
+            routed.name()
+        );
+        assert!(
+            Arc::ptr_eq(routed, producer),
+            "{context}: the {stage} Final must fold the captured Partial producer, not a node \
+             from another tree:\n{plan}"
+        );
+    }
     assert_eq!(
         SCAN_PARTITIONS,
-        partial.properties().output_partitioning().partition_count(),
+        producer
+            .properties()
+            .output_partitioning()
+            .partition_count(),
         "{context}: the Partial producer must fold on the {SCAN_PARTITIONS} scan partitions:\n{plan}"
     );
-    assert_eq!(
-        producer.schema(),
-        repartition.schema(),
-        "{context}: the state router must preserve the Partial state-frame schema:\n{plan}"
-    );
+
+    if let Some(repartition) = repartition {
+        assert_eq!(
+            producer.schema(),
+            repartition.schema(),
+            "{context}: the state router must preserve the Partial state-frame schema:\n{plan}"
+        );
+    }
 
     let producer_schema = producer.schema();
     let producer_plan = NodeDisplay(producer.as_ref()).to_string();

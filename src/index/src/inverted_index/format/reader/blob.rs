@@ -201,6 +201,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fst_vec_reuses_owned_buffer_and_reads_shared_slice() {
+        struct Source {
+            owned: std::sync::Mutex<Option<Bytes>>,
+            shared: Bytes,
+        }
+
+        #[async_trait]
+        impl RangeReader for Source {
+            async fn metadata(&self) -> std::io::Result<common_base::range_read::Metadata> {
+                unreachable!()
+            }
+
+            async fn read(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+                if range.start == 0 {
+                    return Ok(self.owned.lock().unwrap().take().unwrap());
+                }
+                Ok(self.shared.slice(range.start as usize..range.end as usize))
+            }
+        }
+
+        let owned = Bytes::from(mock_fst());
+        let ptr = owned.as_ptr();
+        let len = owned.len() as u64;
+        let source = Source {
+            shared: Bytes::from([owned.as_ref(), owned.as_ref()].concat()),
+            owned: std::sync::Mutex::new(Some(owned)),
+        };
+        let mut reader = InvertedIndexBlobReader::new(source);
+        let maps = reader.fst_vec(&[0..len, len..2 * len], None).await.unwrap();
+        assert_eq!(maps[0].as_fst().as_bytes().as_ptr(), ptr);
+        assert_eq!(maps[0].get("key1"), Some(1));
+        assert_eq!(maps[1].get("key2"), Some(2));
+    }
+
+    #[tokio::test]
     async fn test_inverted_index_blob_reader_metadata() {
         let blob = create_inverted_index_blob();
         let blob_reader = InvertedIndexBlobReader::new(blob);

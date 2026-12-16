@@ -408,6 +408,7 @@ impl SamplesWriter {
         };
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.file_id,
+            flush_series_index: Default::default(),
             parts,
             keys: Bytes::from(keys.into_boxed_slice()),
             blocks,
@@ -842,6 +843,7 @@ impl SamplesWriter {
             file_id: self.manifest.file_id,
             schema: &self.manifest.schema,
             part: Part::from_groups(part_id, &groups)?,
+            use_file_sequence: self.options.use_file_sequence,
         };
         let descriptor = serde_json::to_vec(&descriptor).context(SerdeJsonSnafu)?;
         require(
