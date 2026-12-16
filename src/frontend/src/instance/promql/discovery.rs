@@ -99,18 +99,16 @@ impl Instance {
         let mut stream = self
             .catalog_manager
             .tables(ctx.current_catalog(), schema, Some(ctx));
-        let mut tables = Vec::new();
+        let mut candidates = Vec::new();
         while let Some(table) = stream.next().await {
-            tables.push(super::map_server_query_result(table.context(CatalogSnafu))?);
+            let table = super::map_server_query_result(table.context(CatalogSnafu))?;
+            if is_logical_metric_table(&table)
+                && table.table_info().name != METRICS_EXEMPLARS_TABLE
+                && metric_name_matches(&table.table_info().name, name_matchers)
+            {
+                candidates.push(table);
+            }
         }
-        let candidates = tables
-            .into_iter()
-            .filter(|table| {
-                is_logical_metric_table(table)
-                    && table.table_info().name != METRICS_EXEMPLARS_TABLE
-                    && metric_name_matches(&table.table_info().name, name_matchers)
-            })
-            .collect::<Vec<_>>();
         let names = candidates
             .iter()
             .map(|table| table.table_info().name.clone())
@@ -159,7 +157,7 @@ impl Instance {
                     .context(CatalogSnafu),
             )?
         };
-        let physical_tables = physical_tables
+        let mut physical_tables = physical_tables
             .into_iter()
             .map(|table| (table.table_info().table_id(), table))
             .collect::<BTreeMap<_, _>>();
@@ -169,27 +167,23 @@ impl Instance {
         };
         let mut candidates = Vec::new();
         for (physical_id, tables) in groups {
-            let physical = if tables.len() < 2 {
-                None
-            } else {
-                physical_tables
-                    .get(&physical_id)
-                    .filter(|physical| is_narthex_physical_info(physical.table_info().as_ref()))
-            };
+            let physical = physical_tables
+                .remove(&physical_id)
+                .filter(|physical| is_narthex_physical_info(physical.table_info().as_ref()));
             if let Some(physical) = physical {
                 let members = physical_metric_members(&tables, label_name, matchers);
                 let required_tags = physical_metric_required_tags(&members);
-                let columns = match label_name {
-                    Some(label_name) => vec![label_name.to_string()],
-                    None => required_tags.clone(),
-                };
                 if members.len() > 1
-                    && physical_metric_scan_supports(physical, &required_tags)
+                    && physical_metric_scan_supports(&physical, &required_tags)
                     && let Some(tag_matchers) =
                         metric_tag_matchers(&required_tags, matchers.to_vec())
                 {
+                    let columns = match label_name {
+                        Some(label_name) => vec![label_name.to_string()],
+                        None => required_tags,
+                    };
                     candidates.push(MetadataScanCandidate::Physical {
-                        physical: physical.clone(),
+                        physical,
                         members,
                         columns,
                         tag_matchers,

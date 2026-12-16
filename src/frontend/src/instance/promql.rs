@@ -44,6 +44,7 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::storage::TableId;
 use table::TableRef;
 
+pub(super) use self::permission::{filter_metadata_metric_names, filter_metadata_schema_names};
 use crate::error::{
     CatalogSnafu, CollectRecordbatchSnafu, ExecLogicalPlanSnafu,
     PrometheusLabelValuesQueryPlanSnafu, PrometheusMetricNamesQueryPlanSnafu, ReadTableSnafu,
@@ -68,23 +69,6 @@ pub(super) fn remove_output_sort(plan: LogicalPlan) -> LogicalPlan {
         }
         plan => plan,
     }
-}
-
-pub(super) async fn filter_metadata_metric_names(
-    instance: &Instance,
-    metric_names: Vec<String>,
-    schema: &str,
-    query_ctx: &QueryContextRef,
-) -> server_error::Result<Vec<String>> {
-    permission::filter_metadata_metric_names(instance, metric_names, schema, query_ctx).await
-}
-
-pub(super) async fn filter_metadata_schema_names(
-    instance: &Instance,
-    schema_names: Vec<String>,
-    query_ctx: &QueryContextRef,
-) -> server_error::Result<Vec<String>> {
-    permission::filter_metadata_schema_names(instance, schema_names, query_ctx).await
 }
 
 impl Instance {
@@ -180,7 +164,7 @@ impl Instance {
         time: MetadataQueryTime,
         ctx: &QueryContextRef,
     ) -> server_error::Result<MetadataQueryResult> {
-        check_metadata_permissions(self, &selectors, ctx).await?;
+        check_metadata_permissions(self, &purpose, &selectors, ctx).await?;
         if let MetadataPurpose::LabelValues(label_name) = &purpose
             && (label_name == METRIC_NAME_LABEL
                 || label_name == FIELD_NAME_LABEL
@@ -213,65 +197,33 @@ impl Instance {
             };
 
             for candidate in candidates {
-                match candidate {
-                    MetadataScanCandidate::Logical { table } => match &purpose {
-                        MetadataPurpose::Labels | MetadataPurpose::Series => {
-                            let rows = self
-                                .scan_series_candidate(
-                                    MetadataScanCandidate::Logical { table },
-                                    matchers.clone(),
-                                    start,
-                                    end,
-                                    ctx,
+                match &purpose {
+                    MetadataPurpose::Labels | MetadataPurpose::Series => {
+                        let rows = self
+                            .scan_series_candidate(candidate, &matchers, start, end, ctx)
+                            .await?;
+                        record_series_rows(&purpose, rows, &mut result);
+                    }
+                    MetadataPurpose::LabelValues(label_name) => {
+                        let values = match candidate {
+                            MetadataScanCandidate::Logical { table } => {
+                                self.scan_label_values(
+                                    &table, label_name, &matchers, start, end, ctx,
                                 )
-                                .await?;
-                            record_series_rows(&purpose, rows, &mut result);
-                        }
-                        MetadataPurpose::LabelValues(label_name) => {
-                            let values = self
-                                .scan_label_values(
-                                    &table,
-                                    label_name,
-                                    matchers.clone(),
-                                    start,
-                                    end,
-                                    ctx,
-                                )
-                                .await;
-                            append_label_values(&mut result, values)?;
-                        }
-                    },
-                    MetadataScanCandidate::Physical {
-                        physical,
-                        members,
-                        columns,
-                        tag_matchers,
-                    } => match &purpose {
-                        MetadataPurpose::Labels | MetadataPurpose::Series => {
-                            let rows = self
-                                .scan_series_candidate(
-                                    MetadataScanCandidate::Physical {
-                                        physical,
-                                        members,
-                                        columns,
-                                        tag_matchers,
-                                    },
-                                    matchers.clone(),
-                                    start,
-                                    end,
-                                    ctx,
-                                )
-                                .await?;
-                            record_series_rows(&purpose, rows, &mut result);
-                        }
-                        MetadataPurpose::LabelValues(_) => {
-                            let table_name = physical.table_info().full_table_name();
-                            let values = self
-                                .scan_physical_metric_metadata(
+                                .await
+                            }
+                            MetadataScanCandidate::Physical {
+                                physical,
+                                members,
+                                columns,
+                                tag_matchers,
+                            } => {
+                                let table_name = physical.table_info().full_table_name();
+                                self.scan_physical_metric_metadata(
                                     physical,
                                     &members,
                                     tag_matchers,
-                                    columns,
+                                    &columns,
                                     start,
                                     end,
                                     ctx,
@@ -279,10 +231,11 @@ impl Instance {
                                 .await
                                 .and_then(|batches| {
                                     collect_physical_label_values(batches, &table_name, &members)
-                                });
-                            append_label_values(&mut result, values)?;
-                        }
-                    },
+                                })
+                            }
+                        };
+                        append_label_values(&mut result, values)?;
+                    }
                 }
             }
         }
@@ -292,7 +245,7 @@ impl Instance {
     async fn scan_series_candidate(
         &self,
         candidate: MetadataScanCandidate,
-        matchers: Vec<Matcher>,
+        matchers: &[Matcher],
         start: Option<SystemTime>,
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
@@ -300,7 +253,7 @@ impl Instance {
         match candidate {
             MetadataScanCandidate::Logical { table } => {
                 let Some((tag_names, table_matchers)) =
-                    logical_metric_label_scan(&table, None, matchers)
+                    logical_metric_label_scan(&table, None, matchers.to_vec())
                 else {
                     return Ok(Vec::new());
                 };
@@ -333,7 +286,7 @@ impl Instance {
                         physical,
                         &members,
                         tag_matchers,
-                        columns.clone(),
+                        &columns,
                         start,
                         end,
                         ctx,
@@ -345,6 +298,66 @@ impl Instance {
                     &table_name,
                     &members,
                     &columns,
+                ))
+            }
+        }
+    }
+
+    async fn collect_series_names(
+        &self,
+        candidate: MetadataScanCandidate,
+        matchers: &[Matcher],
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<Vec<String>> {
+        match candidate {
+            MetadataScanCandidate::Logical { table } => {
+                let Some((_, table_matchers)) =
+                    logical_metric_label_scan(&table, None, matchers.to_vec())
+                else {
+                    return Ok(Vec::new());
+                };
+                let batches = map_server_query_result(
+                    self.scan_distinct_series_labels(
+                        table.clone(),
+                        table_matchers,
+                        Vec::new(),
+                        start,
+                        end,
+                        ctx,
+                    )
+                    .await,
+                )?;
+                if batches.iter().any(|batch| batch.num_rows() > 0) {
+                    Ok(vec![table.table_info().name.clone()])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            MetadataScanCandidate::Physical {
+                physical,
+                members,
+                tag_matchers,
+                ..
+            } => {
+                let table_name = physical.table_info().full_table_name();
+                let batches = map_server_query_result(
+                    self.scan_physical_metric_metadata(
+                        physical,
+                        &members,
+                        tag_matchers,
+                        &[],
+                        start,
+                        end,
+                        ctx,
+                    )
+                    .await,
+                )?;
+                map_server_query_result(collect_physical_member_names(
+                    batches,
+                    &table_name,
+                    &members,
                 ))
             }
         }
@@ -393,16 +406,16 @@ impl Instance {
                         )
                         .await?;
                     for candidate in candidates {
-                        let rows = self
-                            .scan_series_candidate(
+                        names.extend(
+                            self.collect_series_names(
                                 candidate,
-                                ordinary_matchers.clone(),
+                                &ordinary_matchers,
                                 start,
                                 end,
                                 ctx,
                             )
-                            .await?;
-                        names.extend(rows.into_iter().map(|(name, _)| name));
+                            .await?,
+                        );
                     }
                 }
             }
@@ -555,11 +568,33 @@ impl Instance {
     }
 
     /// Scans `table` for the distinct values of `column` that match `matchers`
-    /// within the optional inclusive time range.
+    /// within the inclusive time range.
     ///
     /// Callers look the table up and decode the batches; the plan between is the
     /// same whether the projected column is a label or `__table_id`.
     async fn scan_distinct_column(
+        &self,
+        table: TableRef,
+        matchers: Vec<Matcher>,
+        column: String,
+        start: SystemTime,
+        end: SystemTime,
+        ctx: &QueryContextRef,
+    ) -> Result<Vec<RecordBatch>> {
+        let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
+        let logical_plan = promql::label_values::rewrite_label_values_query(
+            table, scan_plan, conditions, column, start, end,
+        )
+        .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        self.execute_distinct_query(logical_plan, ctx).await
+    }
+
+    /// Scans `table` for the distinct values of `column` that match `matchers`
+    /// within the optional inclusive time range.
+    ///
+    /// Callers look the table up and decode the batches; the plan between is the
+    /// same whether the projected column is a label or `__table_id`.
+    async fn scan_distinct_column_with_bounds(
         &self,
         table: TableRef,
         matchers: Vec<Matcher>,
@@ -603,7 +638,7 @@ impl Instance {
         physical: TableRef,
         members: &[PhysicalMetricMember],
         tag_matchers: Vec<Matcher>,
-        mut columns: Vec<String>,
+        columns: &[String],
         start: Option<SystemTime>,
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
@@ -618,6 +653,7 @@ impl Instance {
         else {
             return Ok(Vec::new());
         };
+        let mut columns = columns.to_vec();
         columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             physical, scan_plan, conditions, columns, start, end,
@@ -653,8 +689,8 @@ impl Instance {
                 physical,
                 matchers.to_vec(),
                 DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                Some(start),
-                Some(end),
+                start,
+                end,
                 ctx,
             )
             .await?;
@@ -682,17 +718,18 @@ impl Instance {
         &self,
         table: &TableRef,
         label_name: &str,
-        matchers: Vec<Matcher>,
+        matchers: &[Matcher],
         start: Option<SystemTime>,
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>> {
-        let Some((_, matchers)) = logical_metric_label_scan(table, Some(label_name), matchers)
+        let Some((_, matchers)) =
+            logical_metric_label_scan(table, Some(label_name), matchers.to_vec())
         else {
             return Ok(Vec::new());
         };
         let batches = self
-            .scan_distinct_column(
+            .scan_distinct_column_with_bounds(
                 table.clone(),
                 matchers,
                 label_name.to_string(),
@@ -747,7 +784,7 @@ impl Instance {
         }
 
         let batches = self
-            .scan_distinct_column(table, matchers, label_name, Some(start), Some(end), ctx)
+            .scan_distinct_column(table, matchers, label_name, start, end, ctx)
             .await?;
 
         let mut results = Vec::with_capacity(batches.iter().map(|b| b.num_rows()).sum());
@@ -933,6 +970,27 @@ fn collect_physical_label_values(
         }
     }
     Ok(values)
+}
+
+fn collect_physical_member_names(
+    batches: Vec<RecordBatch>,
+    table_name: &str,
+    members: &[PhysicalMetricMember],
+) -> Result<Vec<String>> {
+    let allowed = members
+        .iter()
+        .map(|member| (member.table_id, member))
+        .collect::<BTreeMap<_, _>>();
+    let mut names = BTreeSet::new();
+    for batch in batches {
+        let ids = physical_table_id_column(&batch, table_name)?;
+        for id in ids.iter().flatten() {
+            if let Some(member) = allowed.get(&id) {
+                names.insert(member.table.table_info().name.clone());
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 fn append_label_values(
