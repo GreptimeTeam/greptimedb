@@ -219,7 +219,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Applies `writes`, which are in submission order. The contexts of a region that have not
     /// failed become one, which is written to the memtable and then answers its waiters. A failed
-    /// context answers its waiters right away. The sizes of the writes count toward the write
+    /// context answers its waiters before that. The sizes of the writes count toward the write
     /// buffer until it returns.
     async fn apply_writes(&mut self, mut writes: Vec<CompletedWrite>) {
         let stalled = &self.stalled_requests.requests;
@@ -1786,10 +1786,17 @@ pub(crate) mod tests {
         let (ctx, rx) = new_region_ctx(region_id, false);
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
+        // A region without a WAL entry shares the outcome of the batch.
+        let skip_wal_region = RegionId::new(1, 2);
+        let (ctx, skip_wal_rx) = new_region_ctx(skip_wal_region, true);
+        let skip_wal_version = ctx.version_control().clone();
+        region_ctxs.insert(skip_wal_region, ctx);
 
         let ticket = submit_ticket(&wal, &mut region_ctxs).await;
         assert!(!complete_wal(ticket.await, &mut region_ctxs));
         check_wal_failure(region_ctxs, rx, version_control).await;
+        assert!(skip_wal_rx.await.unwrap().is_err());
+        assert_eq!(0, skip_wal_version.committed_sequence());
     }
 
     #[tokio::test]
@@ -1804,12 +1811,19 @@ pub(crate) mod tests {
         let (ctx, rx) = new_region_ctx(region_id, false);
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
+        // A region without a WAL entry shares the outcome of the batch.
+        let skip_wal_region = RegionId::new(1, 2);
+        let (ctx, skip_wal_rx) = new_region_ctx(skip_wal_region, true);
+        let skip_wal_version = ctx.version_control().clone();
+        region_ctxs.insert(skip_wal_region, ctx);
 
         assert!(matches!(
             submit_wal(&wal, &mut region_ctxs).await,
             Submitted::Failed
         ));
         check_wal_failure(region_ctxs, rx, version_control).await;
+        assert!(skip_wal_rx.await.unwrap().is_err());
+        assert_eq!(0, skip_wal_version.committed_sequence());
     }
 
     #[tokio::test]
