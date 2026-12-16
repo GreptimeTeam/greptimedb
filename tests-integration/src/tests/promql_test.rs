@@ -21644,8 +21644,11 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
 }
 
 /// Two datanodes serve a tag-partitioned logical metric whose series are whole in one region:
-/// direct `rate` ships evaluated frames from the region that evaluated it, while `sum(rate)` keeps
-/// partial aggregate state in the regions and the final fold on the frontend.
+/// direct `rate`, `increase`, `irate`, `delta`, `avg_over_time` and `max_over_time` ship evaluated
+/// frames from the region that evaluated them, while `sum(rate)` keeps partial aggregate state in
+/// the regions and the final fold on the frontend. Every direct window reads the left-open window
+/// `(t - 5m, t]` and must answer each series at each grid timestamp once, with the function's own
+/// value.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -21678,8 +21681,11 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         QueryContext::arc(),
     )
     .await;
-    // `val` grows by `k` every 30s, so `rate(rate_probe[5m])` is `k/30` per second at every
-    // timestamp in `[300s, 600s]`, where the 5m window is fully covered, for `k` = 1..=4.
+    // `val` grows by `k` every 30s, so at each `t` in `[300s, 600s]` the left-open window
+    // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`): `rate` and
+    // `irate` are `k/30`, `increase` and `delta` extrapolate that 270s span to `k*10`,
+    // `avg_over_time` is `k*(n - 4.5) + 1`, and `max_over_time` is the last value `k*n + 1`, for
+    // `k` = 1..=4. The four rates fold to `(1 + 2 + 3 + 4)/30`.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -21715,11 +21721,64 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Probe {
+        Rate,
+        SumRate,
+        Increase,
+        Irate,
+        Delta,
+        AvgOverTime,
+        MaxOverTime,
+    }
+
+    impl Probe {
+        const ALL: [Self; 7] = [
+            Self::Rate,
+            Self::SumRate,
+            Self::Increase,
+            Self::Irate,
+            Self::Delta,
+            Self::AvgOverTime,
+            Self::MaxOverTime,
+        ];
+
+        fn expression(self) -> &'static str {
+            match self {
+                Self::Rate => "rate(rate_probe[5m])",
+                Self::SumRate => "sum(rate(rate_probe[5m]))",
+                Self::Increase => "increase(rate_probe[5m])",
+                Self::Irate => "irate(rate_probe[5m])",
+                Self::Delta => "delta(rate_probe[5m])",
+                Self::AvgOverTime => "avg_over_time(rate_probe[5m])",
+                Self::MaxOverTime => "max_over_time(rate_probe[5m])",
+            }
+        }
+
+        fn function(self) -> &'static str {
+            match self {
+                Self::Rate | Self::SumRate => "Rate",
+                Self::Increase => "Increase",
+                Self::Irate => "Irate",
+                Self::Delta => "Delta",
+                Self::AvgOverTime => "AvgOverTime",
+                Self::MaxOverTime => "MaxOverTime",
+            }
+        }
+    }
+
+    const TIMESTAMPS_MS: [i64; 6] = [300_000, 360_000, 420_000, 480_000, 540_000, 600_000];
+    const SERIES: [(&str, &str, f64); 4] = [
+        ("api", "0", 1.0),
+        ("api", "1", 2.0),
+        ("db", "0", 3.0),
+        ("db", "1", 4.0),
+    ];
+
     let mut direct = Vec::new();
-    for (expression, folded) in [
-        ("rate(rate_probe[5m])", false),
-        ("sum(rate(rate_probe[5m]))", true),
-    ] {
+    for probe in Probe::ALL {
+        let expression = probe.expression();
+        let folded = matches!(probe, Probe::SumRate);
         let before = cluster
             .datanode_rpc_stats
             .iter()
@@ -21745,7 +21804,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         let nodes = native_plan_nodes(&plan);
         let shape = native_plan_shape(&plan);
         let (_, rows) = native_labelled_rows(output).await;
-        if !folded {
+        if matches!(probe, Probe::Rate) {
             direct = rows.iter().filter(|row| row.0 > 300_000).cloned().collect();
         }
         let after = cluster
@@ -21754,56 +21813,68 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             .map(|(id, stats)| (*id, stats.requests()))
             .collect::<BTreeMap<_, _>>();
 
-        let timestamps = rows
-            .iter()
-            .map(|row| row.0)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            timestamps,
-            vec![300_000, 360_000, 420_000, 480_000, 540_000, 600_000],
-            "{expression}: {rows:?}"
-        );
         if folded {
-            assert_eq!(rows.len(), 6, "{expression}: {rows:?}");
+            let timestamps = rows.iter().map(|row| row.0).collect::<Vec<_>>();
+            assert_eq!(
+                timestamps.as_slice(),
+                &TIMESTAMPS_MS[..],
+                "{expression}: {rows:?}"
+            );
+            let expected = SERIES.iter().map(|(_, _, k)| *k).sum::<f64>() / 30.0;
             for (ts, labels, value) in &rows {
                 assert!(labels.is_empty(), "{expression} at {ts}: {labels:?}");
                 assert!(
-                    (value - 10.0 / 30.0).abs() <= 1e-9,
-                    "{expression} at {ts}: {value}"
+                    (value - expected).abs() <= 1e-9,
+                    "{expression} at {ts}: {value} != {expected}"
                 );
             }
         } else {
-            assert_eq!(rows.len(), 24, "{expression}: {rows:?}");
-            let mut seen = std::collections::BTreeSet::new();
+            assert_eq!(
+                rows.len(),
+                TIMESTAMPS_MS.len() * SERIES.len(),
+                "{expression}: {rows:?}"
+            );
+            let mut seen = std::collections::BTreeMap::new();
             for (ts, labels, value) in &rows {
                 assert_eq!(
                     labels.len(),
                     2,
                     "{expression} at {ts}: only job and instance label a series: {labels:?}"
                 );
-                let (Some(job), Some(instance)) = (
-                    labels.get("job").map(String::as_str),
-                    labels.get("instance").map(String::as_str),
-                ) else {
-                    panic!("{expression} at {ts}: missing job or instance label: {labels:?}");
+                let (job, instance, k) = SERIES
+                    .iter()
+                    .copied()
+                    .find(|(job, instance, _)| {
+                        labels.get("job").map(String::as_str) == Some(*job)
+                            && labels.get("instance").map(String::as_str) == Some(*instance)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("{expression} at {ts}: unexpected series {labels:?}")
+                    });
+                let n = *ts as f64 / 30_000.0;
+                let expected = match probe {
+                    Probe::Rate | Probe::Irate => k / 30.0,
+                    Probe::Increase | Probe::Delta => k * 10.0,
+                    Probe::AvgOverTime => k * (n - 4.5) + 1.0,
+                    Probe::MaxOverTime => k * n + 1.0,
+                    Probe::SumRate => unreachable!("the folded rate takes the other branch"),
                 };
                 assert!(
-                    seen.insert((*ts, job, instance)),
-                    "{expression} at {ts}: duplicate series: {labels:?}"
+                    (value - expected).abs() <= 1e-9,
+                    "{expression} at {ts} for {labels:?}: {value} != {expected}"
                 );
-                let slope = match (job, instance) {
-                    ("api", "0") => 1.0 / 30.0,
-                    ("api", "1") => 2.0 / 30.0,
-                    ("db", "0") => 3.0 / 30.0,
-                    ("db", "1") => 4.0 / 30.0,
-                    other => panic!("{expression} at {ts}: unexpected series {other:?}"),
-                };
                 assert!(
-                    (value - slope).abs() <= 1e-9,
-                    "{expression} at {ts} for {labels:?}: {value} != {slope}"
+                    seen.insert((*ts, job, instance), ()).is_none(),
+                    "{expression}: duplicate row at {ts} for {job}/{instance}: {rows:?}"
                 );
+            }
+            for ts in TIMESTAMPS_MS {
+                for (job, instance, _) in SERIES {
+                    assert!(
+                        seen.contains_key(&(ts, job, instance)),
+                        "{expression}: missing row at {ts} for {job}/{instance}: {rows:?}"
+                    );
+                }
             }
         }
         assert!(
@@ -21855,6 +21926,11 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             remote.contains("FusedSeries") && !remote.contains("RawSeriesSource"),
             "{expression}: the regions run the native node instead of shipping raw samples: {remote}"
         );
+        let function = probe.function();
+        assert!(
+            remote.contains(&format!("function: {function}")),
+            "{expression}: the regions evaluate {function}: {remote}"
+        );
         if folded {
             assert!(
                 remote.contains("stage: Partial") && remote.contains("AggregateState"),
@@ -21867,8 +21943,8 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             );
         } else {
             assert!(
-                remote.contains("function: Rate") && !remote.contains("stage: Partial"),
-                "{expression}: the regions evaluate rate: {remote}"
+                !remote.contains("stage: Partial"),
+                "{expression}: the regions evaluate {function} directly: {remote}"
             );
             assert!(
                 display.contains("Input: evaluated samples"),

@@ -1942,68 +1942,56 @@ mod tests {
 
     /// One deployment, one topology: an engine that plans regions reads every selector through one
     /// source per region, except the one float selector of a splittable aggregate or a direct
-    /// float `rate` whose routes keep each series in one region, and either deployment answers a
+    /// float window whose routes keep each series in one region, and either deployment answers a
     /// statement it was offered for with the route's own fused node - the wrappers a statement
     /// root can carry included.
     #[tokio::test]
     async fn test_native_promql_plans_the_same_for_both_deployments() {
-        for (with_dist_planner, query, alias, wrapper, sourced, end) in [
-            (false, "some_metric + other_metric", None, None, true, "10"),
-            (false, "rate(some_metric[5m])", None, None, false, "10"),
-            (true, "some_metric + other_metric", None, None, true, "10"),
-            // The routes keep every series of this one scan in one region, so `rate` keeps the
-            // bare scan and evaluates its window where the series are read.
-            (true, "rate(some_metric[5m])", None, None, false, "10"),
-            // A partition column that is not a tag splits one series across regions.
-            (true, "rate(split_metric[5m])", None, None, true, "10"),
-            // The metadata partitions by a tag, but the routes split each series by time.
-            (true, "rate(ts_routed_metric[5m])", None, None, true, "10"),
+        let mut cases = vec![
+            (
+                false,
+                "some_metric + other_metric".to_string(),
+                None,
+                None,
+                true,
+                "10",
+            ),
+            (
+                true,
+                "some_metric + other_metric".to_string(),
+                None,
+                None,
+                true,
+                "10",
+            ),
             // A subquery root compiles its inner `rate` on the subquery's grid, not as the direct
             // statement whose window the regions evaluate, so it keeps the per-region source.
             (
                 false,
-                "rate(some_metric[5m])[10m:1m]",
+                "rate(some_metric[5m])[10m:1m]".to_string(),
                 None,
                 None,
                 false,
                 "0",
             ),
-            (true, "rate(some_metric[5m])[10m:1m]", None, None, true, "0"),
             (
                 true,
-                "sum by (tag_0) (rate(some_metric[5m]))",
+                "rate(some_metric[5m])[10m:1m]".to_string(),
                 None,
                 None,
-                false,
-                "10",
+                true,
+                "0",
             ),
-            (
-                true,
-                "sum by (tag_0) (rate(split_metric[5m]))",
-                None,
-                None,
-                true,
-                "10",
-            ),
-            // The metadata partitions by a tag, but the routes split each series by time.
-            (
-                true,
-                "sum by (tag_0) (rate(ts_routed_metric[5m]))",
-                None,
-                None,
-                true,
-                "10",
-            ),
-            (true, "min(hist_metric)", None, None, true, "10"),
+            (true, "min(hist_metric)".to_string(), None, None, true, "10"),
             // A statement that reads no table has no region to read, and a wrapper over it - the
             // `EXPLAIN`/`ANALYZE` shell, or the `AS` alias's renamed projection - is planned
             // natively as well.
-            (false, "time()", None, None, false, "10"),
-            (true, "time()", None, None, false, "10"),
-            (true, "time()", Some("v"), None, false, "10"),
+            (false, "time()".to_string(), None, None, false, "10"),
+            (true, "time()".to_string(), None, None, false, "10"),
+            (true, "time()".to_string(), Some("v"), None, false, "10"),
             (
                 true,
-                "time()",
+                "time()".to_string(),
                 None,
                 Some(crate::parser::EXPLAIN_NODE_NAME),
                 false,
@@ -2011,13 +1999,47 @@ mod tests {
             ),
             (
                 true,
-                "time()",
+                "time()".to_string(),
                 None,
                 Some(crate::parser::ANALYZE_NODE_NAME),
                 false,
                 "10",
             ),
+        ];
+        for function in [
+            "rate",
+            "increase",
+            "irate",
+            "delta",
+            "avg_over_time",
+            "max_over_time",
         ] {
+            for (with_dist_planner, target, aggregate, sourced) in [
+                // The routes keep every series of this one scan in one region, so the window
+                // keeps the bare scan and evaluates where the series are read.
+                (false, "some_metric", false, false),
+                (true, "some_metric", false, false),
+                // A partition column that is not a tag splits one series across regions.
+                (true, "split_metric", false, true),
+                // The metadata partitions by a tag, but the routes split each series by time.
+                (true, "ts_routed_metric", false, true),
+                // A splittable aggregate keeps the bare scan on whole-series routes and keeps the
+                // raw source where a series can span regions.
+                (true, "some_metric", true, false),
+                (true, "split_metric", true, true),
+                (true, "ts_routed_metric", true, true),
+            ] {
+                let window = format!("{function}({target}[5m])");
+                let query = if aggregate {
+                    format!("sum by (tag_0) ({window})")
+                } else {
+                    window
+                };
+                cases.push((with_dist_planner, query, None, None, sourced, "10"));
+            }
+        }
+        for (with_dist_planner, query, alias, wrapper, sourced, end) in cases {
+            let query = query.as_str();
             let query_options = crate::options::QueryOptions {
                 experimental_native_promql: true,
                 ..Default::default()
@@ -2097,12 +2119,12 @@ mod tests {
         }
     }
 
-    /// A direct float `rate` over a bare scan whose routes prove every series stays in one region
+    /// A direct float window over a bare scan whose routes prove every series stays in one region
     /// runs its window on the regions and publishes rows from a frontend consumer: the producer is
     /// a `SeriesFrame` node bound to the scan's metric over that scan, and the consumer reads its
     /// evaluated frame as its one input.
     #[tokio::test]
-    async fn test_direct_rate_on_whole_series_routes_pushes_the_evaluated_frame() {
+    async fn test_direct_float_window_on_whole_series_routes_pushes_the_evaluated_frame() {
         let options = crate::options::QueryOptions {
             experimental_native_promql: true,
             ..Default::default()
@@ -2113,79 +2135,158 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
-        let plan = plan_remote_native_promql(&engine, &query_ctx, "rate(some_metric[5m])").await;
-        let display = plan.display_indent().to_string();
-        assert!(!display.contains("RawSeriesSource"), "{display}");
-        let fused = fused_series_nodes(&plan);
-        assert_eq!(2, fused.len(), "{display}");
-        let consumer = fused
-            .iter()
-            .find(|node| {
-                matches!(
-                    node.tree().root().expr,
-                    promql::native::plan::NativeExpr::Input(_)
-                )
-            })
-            .expect("the rows consumer reads its producer's evaluated frame");
-        let children = consumer.children();
-        assert_eq!(1, children.len(), "{display}");
-        let LogicalPlan::Extension(extension) = &children[0] else {
-            panic!("the producer is a FusedSeries node: {display}");
-        };
-        let producer = extension
-            .node
-            .as_any()
-            .downcast_ref::<promql::extension_plan::FusedSeries>()
-            .expect("the consumer's child is the producer");
-        assert_eq!(
-            promql::extension_plan::FusedOutputFormat::SeriesFrame,
-            producer.format(),
-            "{display}"
-        );
-        assert_eq!(
-            Some("some_metric"),
-            producer.binding().metric_name.as_deref(),
-            "{display}"
-        );
-        assert!(
-            matches!(
-                &producer.tree().root().expr,
-                promql::native::plan::NativeExpr::Window { input, op }
-                    if matches!(op.function, promql::range_eval::RangeFunction::Rate)
-                        && matches!(&input.expr, promql::native::plan::NativeExpr::Input(_))
-            ),
-            "the producer runs the rate window over its raw input: {display}"
-        );
-        let producer_children = producer.children();
-        assert!(
-            matches!(producer_children, [LogicalPlan::TableScan(_)]),
-            "the producer reads the bare scan: {display}"
-        );
-        assert_eq!(
-            vec![
-                "timestamp",
-                "rate(some_metric[5m])",
-                "tag_0",
-                "tag_1",
-                "__name__"
-            ],
-            plan.schema()
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .collect::<Vec<_>>(),
-            "{display}"
-        );
-
         // The rows layout is the one the in-process engine publishes for the same statement.
         let standalone = create_promql_test_engine_with(options, false);
-        let standalone_plan =
-            plan_remote_native_promql(&standalone, &query_ctx, "rate(some_metric[5m])").await;
-        assert_eq!(
-            standalone_plan.schema().as_arrow(),
-            plan.schema().as_arrow(),
-            "the frontend consumer preserves the statement's rows layout"
+        for (name, function) in [
+            ("rate", promql::range_eval::RangeFunction::Rate),
+            ("increase", promql::range_eval::RangeFunction::Increase),
+            ("irate", promql::range_eval::RangeFunction::Irate),
+            ("delta", promql::range_eval::RangeFunction::Delta),
+            (
+                "avg_over_time",
+                promql::range_eval::RangeFunction::AvgOverTime,
+            ),
+            (
+                "max_over_time",
+                promql::range_eval::RangeFunction::MaxOverTime,
+            ),
+        ] {
+            let query = format!("{name}(some_metric[5m])");
+            let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(2, fused.len(), "{query}: {display}");
+            let consumer = fused
+                .iter()
+                .find(|node| {
+                    matches!(
+                        node.tree().root().expr,
+                        promql::native::plan::NativeExpr::Input(_)
+                    )
+                })
+                .expect("the rows consumer reads its producer's evaluated frame");
+            let children = consumer.children();
+            assert_eq!(1, children.len(), "{query}: {display}");
+            let LogicalPlan::Extension(extension) = &children[0] else {
+                panic!("{query}: the producer is a FusedSeries node: {display}");
+            };
+            let producer = extension
+                .node
+                .as_any()
+                .downcast_ref::<promql::extension_plan::FusedSeries>()
+                .expect("the consumer's child is the producer");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                producer.format(),
+                "{query}: {display}"
+            );
+            assert_eq!(
+                Some("some_metric"),
+                producer.binding().metric_name.as_deref(),
+                "{query}: {display}"
+            );
+            assert!(
+                matches!(
+                    &producer.tree().root().expr,
+                    promql::native::plan::NativeExpr::Window { input, op }
+                        if std::mem::discriminant(&op.function)
+                            == std::mem::discriminant(&function)
+                            && matches!(
+                                &input.expr,
+                                promql::native::plan::NativeExpr::Input(_)
+                            )
+                ),
+                "{query}: the producer runs the window over its raw input: {display}"
+            );
+            let producer_children = producer.children();
+            assert!(
+                matches!(producer_children, [LogicalPlan::TableScan(_)]),
+                "{query}: the producer reads the bare scan: {display}"
+            );
+            assert_eq!(
+                vec!["timestamp", query.as_str(), "tag_0", "tag_1", "__name__"],
+                plan.schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>(),
+                "{query}: {display}"
+            );
+
+            let standalone_plan = plan_remote_native_promql(&standalone, &query_ctx, &query).await;
+            assert_eq!(
+                standalone_plan.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{query}: the frontend consumer preserves the statement's rows layout"
+            );
+        }
+    }
+
+    /// A direct float window whose table splits series across regions, or whose routes do not
+    /// prove whole series, keeps the raw source reassembly: the window sits above a
+    /// `RawSeriesSource` and no evaluated-frame producer is built.
+    #[tokio::test]
+    async fn test_direct_float_window_on_split_or_unproved_routes_keeps_the_raw_source() {
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options).await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
         );
+        for function in [
+            "rate",
+            "increase",
+            "irate",
+            "delta",
+            "avg_over_time",
+            "max_over_time",
+        ] {
+            for target in ["split_metric", "ts_routed_metric"] {
+                let query = format!("{function}({target}[5m])");
+                let stmt = QueryLanguageParser::parse_promql(
+                    &PromQuery {
+                        query: query.clone(),
+                        start: "0".to_string(),
+                        end: "10".to_string(),
+                        step: "5s".to_string(),
+                        lookback: "300s".to_string(),
+                        alias: None,
+                    },
+                    &query_ctx,
+                )
+                .unwrap();
+                let plan = engine
+                    .planner()
+                    .plan(&stmt, query_ctx.clone())
+                    .await
+                    .unwrap();
+                let display = plan.display_indent().to_string();
+                let fused = fused_series_nodes(&plan);
+                assert_eq!(1, fused.len(), "{query}: {display}");
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::PlainRows,
+                    fused[0].format(),
+                    "{query}: {display}"
+                );
+                let children = fused[0].children();
+                assert_eq!(1, children.len(), "{query}: {display}");
+                let LogicalPlan::Extension(extension) = &children[0] else {
+                    panic!("{query}: the window reads a raw source: {display}");
+                };
+                assert!(
+                    extension
+                        .node
+                        .as_any()
+                        .is::<promql::extension_plan::RawSeriesSource>(),
+                    "{query}: the window reads a raw source: {display}"
+                );
+            }
+        }
     }
 
     /// Plans `query` over the `[0, 10]` range grid on `engine` with the native route requested.
@@ -2246,6 +2347,7 @@ mod tests {
             "sum(rerouted_metric)",
             "topk(1, rerouted_metric)",
             "rate(rerouted_metric[5m])",
+            "increase(rerouted_metric[5m])",
         ] {
             let stmt = QueryLanguageParser::parse_promql(
                 &PromQuery {
