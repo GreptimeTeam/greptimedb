@@ -20737,15 +20737,28 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             }
         } else {
             assert_eq!(rows.len(), 24, "{expression}: {rows:?}");
+            let mut seen = std::collections::BTreeSet::new();
             for (ts, labels, value) in &rows {
-                let slope: f64 = match (
+                assert_eq!(
+                    labels.len(),
+                    2,
+                    "{expression} at {ts}: only job and instance are expected: {labels:?}"
+                );
+                let (Some(job), Some(instance)) = (
                     labels.get("job").map(String::as_str),
                     labels.get("instance").map(String::as_str),
-                ) {
-                    (Some("api"), Some("0")) => 1.0 / 30.0,
-                    (Some("api"), Some("1")) => 2.0 / 30.0,
-                    (Some("db"), Some("0")) => 3.0 / 30.0,
-                    (Some("db"), Some("1")) => 4.0 / 30.0,
+                ) else {
+                    panic!("{expression} at {ts}: unexpected series {labels:?}");
+                };
+                assert!(
+                    seen.insert((*ts, job, instance)),
+                    "{expression} at {ts}: duplicate series job={job} instance={instance}"
+                );
+                let slope: f64 = match (job, instance) {
+                    ("api", "0") => 1.0 / 30.0,
+                    ("api", "1") => 2.0 / 30.0,
+                    ("db", "0") => 3.0 / 30.0,
+                    ("db", "1") => 4.0 / 30.0,
                     other => panic!("{expression} at {ts}: unexpected series {other:?}"),
                 };
                 let expected = clamp_min.map_or(slope, |min| slope.max(min));
