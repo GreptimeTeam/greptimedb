@@ -1,0 +1,31 @@
+src/cmd/Cargo.toml
+  s_21a3d9552d0f2a::t_cd273d90d8e65a 46-49
+src/cmd/src/datanode_services.rs
+  s_21a3d9552d0f2a::t_44b945b1438908 18-21
+src/cmd/src/frontend_services.rs
+  s_21a3d9552d0f2a::t_4fd2d4bd1242c8 16,18-21
+src/datanode/Cargo.toml
+  s_21a3d9552d0f2a::t_b860fc96c24847 92
+src/frontend/Cargo.toml
+  s_21a3d9552d0f2a::t_22ccdf623408a2 101
+src/servers-api/Cargo.toml
+  s_21a3d9552d0f2a::t_28acbc2c67938d 70
+src/servers/Cargo.toml
+  s_21a3d9552d0f2a::t_8b45dc1e832cb1 137,139,145,149-150
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3eee5b20f66ae5d961fb6fd91b9ad7367d3cace5",
+  "prompts": {},
+  "sessions": {
+    "s_21a3d9552d0f2a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27e60-62d9-70f3-873b-6f9244ef70e3",
+        "model": "unknown"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
