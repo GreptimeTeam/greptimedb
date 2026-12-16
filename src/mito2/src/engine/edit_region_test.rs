@@ -49,10 +49,10 @@ use crate::time_provider::mock::MockTimeProvider;
 fn test_preload_sst_on_ingest() {
     use super::parse_preload_sst_on_ingest;
 
-    assert!(parse_preload_sst_on_ingest(None));
+    assert!(!parse_preload_sst_on_ingest(None));
     assert!(parse_preload_sst_on_ingest(Some("true")));
     assert!(!parse_preload_sst_on_ingest(Some("false")));
-    assert!(parse_preload_sst_on_ingest(Some("invalid")));
+    assert!(!parse_preload_sst_on_ingest(Some("invalid")));
 }
 
 #[tokio::test]

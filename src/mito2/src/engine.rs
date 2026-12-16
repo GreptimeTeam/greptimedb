@@ -1123,13 +1123,13 @@ static PRELOAD_SST_ON_INGEST: LazyLock<bool> = LazyLock::new(|| {
 
 fn parse_preload_sst_on_ingest(value: Option<&str>) -> bool {
     match value {
-        None | Some("true") => true,
-        Some("false") => false,
+        Some("true") => true,
+        None | Some("false") => false,
         Some(_) => {
             warn!(
-                "Invalid {PRELOAD_SST_ON_INGEST_ENV}, expected true or false. SST preloading remains enabled"
+                "Invalid {PRELOAD_SST_ON_INGEST_ENV}, expected true or false. SST preloading remains disabled"
             );
-            true
+            false
         }
     }
 }
