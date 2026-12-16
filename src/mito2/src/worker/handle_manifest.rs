@@ -23,14 +23,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common_telemetry::{debug, info, warn};
-use parquet::file::metadata::PageIndexPolicy;
 use snafu::{OptionExt, ResultExt};
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{RegionId, SequenceNumber};
 
-use crate::cache::CacheManagerRef;
-use crate::cache::file_cache::{FileType, IndexKey};
+use crate::cache::preload::{AddedPreloadFile, schedule_edit_preloads};
 use crate::config::IndexBuildMode;
 use crate::error::{
     EditRegionSnafu, RegionBusySnafu, RegionNotFoundSnafu, RegionStateSnafu,
@@ -41,10 +39,7 @@ use crate::manifest::action::{
     WalRecoveryEdit,
 };
 use crate::memtable::MemtableBuilderProvider;
-use crate::metrics::WRITE_CACHE_INFLIGHT_DOWNLOAD;
-use crate::region::opener::{
-    RegionLoadCacheTask, sanitize_region_options, version_builder_from_manifest_fields,
-};
+use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState, parse_partition_expr};
@@ -53,11 +48,11 @@ use crate::request::{
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
     RegionSyncRequest, SenderDdlRequest, TruncateResult, WorkerRequest, WorkerRequestWithTime,
 };
+use crate::sst::file;
 use crate::sst::index::IndexBuildType;
-use crate::sst::{file, location};
 use crate::wal::EntryId;
+use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_close;
-use crate::worker::{RegionWorkerLoop, WorkerListener};
 
 pub(crate) type RegionEditQueues = HashMap<RegionId, RegionEditQueue>;
 
@@ -482,30 +477,21 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         let request_sender = self.sender.clone();
-        let cache_manager = self.cache_manager.clone();
-        let listener = self.listener.clone();
         // Now the region is in editing state.
         // Updates manifest in background.
         common_runtime::spawn_global(async move {
-            let result = edit_region(
-                &region,
-                &edit,
-                cache_manager,
-                listener,
-                is_staging,
-                preload_sst_cache,
-            )
-            .await
-            .map(|()| {
-                if ingested_bytes > 0 {
-                    region
-                        .region_stats
-                        .ingested_parquet_bytes
-                        .fetch_add(ingested_bytes, Ordering::Relaxed);
-                }
-                RegionEditOutcome::Written
-            })
-            .map_err(Arc::new);
+            let result = edit_region(&region, &edit, is_staging)
+                .await
+                .map(|()| {
+                    if ingested_bytes > 0 {
+                        region
+                            .region_stats
+                            .ingested_parquet_bytes
+                            .fetch_add(ingested_bytes, Ordering::Relaxed);
+                    }
+                    RegionEditOutcome::Written
+                })
+                .map_err(Arc::new);
             let notify = WorkerRequest::Background {
                 region_id,
                 notify: BackgroundNotify::RegionEdit(RegionEditResult {
@@ -604,20 +590,30 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 && !edit_result.edit.files_to_add.is_empty();
 
             if written {
-                let edit = edit_result.edit;
-                let preload = edit_result.preload_sst_cache.then(|| {
-                    edit.files_to_add
+                let preload_files = if edit_result.preload_sst_cache {
+                    edit_result
+                        .edit
+                        .files_to_add
                         .iter()
-                        .chain(&edit.series_indexes_to_add)
-                        .filter(|file| !matches!(file.format, file::FileFormat::Parquet))
-                        .map(|file| (file.file_id(), file.level))
+                        .map(|file| AddedPreloadFile::from_meta(file, false))
+                        .chain(
+                            edit_result
+                                .edit
+                                .series_indexes_to_add
+                                .iter()
+                                .map(|file| AddedPreloadFile::from_meta(file, true)),
+                        )
                         .collect::<Vec<_>>()
-                });
+                } else {
+                    Vec::new()
+                };
+                let edit = edit_result.edit;
                 self.apply_published_edit(&region, edit, &[]).await;
-                if let Some(files) = preload
+                if !preload_files.is_empty()
                     && let Some(cache) = self.cache_manager.write_cache()
+                    && let Some(scheduler) = cache.edit_preload_scheduler()
                 {
-                    preload_narthex_files(&region, cache, &self.listener, files);
+                    schedule_edit_preloads(&region, scheduler, &self.listener, &preload_files);
                 }
             }
             if edit_result.update_region_state {
@@ -1120,14 +1116,7 @@ fn prepare_region_edit(
 }
 
 /// Checks the edit, writes and applies it.
-async fn edit_region(
-    region: &MitoRegionRef,
-    edit: &RegionEdit,
-    cache_manager: CacheManagerRef,
-    listener: WorkerListener,
-    is_staging: bool,
-    preload_sst_cache: bool,
-) -> Result<()> {
+async fn edit_region(region: &MitoRegionRef, edit: &RegionEdit, is_staging: bool) -> Result<()> {
     let region_id = region.region_id;
     let narthex_format =
         region.version().options.sst_format == Some(crate::sst::FormatType::Narthex);
@@ -1142,62 +1131,6 @@ async fn edit_region(
             );
         }
     }
-    if let Some(write_cache) = cache_manager.write_cache()
-        && preload_sst_cache
-        && !narthex_format
-        && write_cache.edit_preload_enabled()
-    {
-        // TODO: Schedule Parquet edit preloads on the region cache worker as well.
-        let layer = &region.access_layer;
-        let files: Vec<_> = edit
-            .files_to_add
-            .iter()
-            .map(|file_meta| IngestedFilePreload {
-                index_key: IndexKey::new(region_id, file_meta.file_id, FileType::Parquet),
-                remote_path: location::sst_file_path(
-                    layer.table_dir(),
-                    file_meta.file_id(),
-                    layer.path_type(),
-                ),
-                file_size: file_meta.file_size,
-                index: file_meta
-                    .has_downloadable_index()
-                    .then(|| IngestedIndexPreload {
-                        index_key: IndexKey::new(
-                            region_id,
-                            file_meta.index_id().file_id.file_id(),
-                            FileType::Puffin(file_meta.index_version),
-                        ),
-                        remote_path: location::index_file_path(
-                            layer.table_dir(),
-                            file_meta.index_id(),
-                            layer.path_type(),
-                        ),
-                        file_size: file_meta.index_file_size(),
-                    }),
-            })
-            .collect();
-        let write_cache = write_cache.clone();
-        let layer = region.access_layer.clone();
-        let listener = listener.clone();
-        // An edit can add many files. One dispatcher holds a slot before it starts each
-        // download, so the downloads that exist follow the limiter instead of the file count.
-        common_runtime::spawn_global(async move {
-            for file in files {
-                let Some(permit) = write_cache.acquire_edit_preload().await else {
-                    return;
-                };
-                common_runtime::spawn_global(preload_ingested_file(
-                    write_cache.clone(),
-                    layer.clone(),
-                    listener.clone(),
-                    file,
-                    permit,
-                ));
-            }
-        });
-    }
-
     info!(
         "Applying {edit:?} to region {}, is_staging: {}",
         region_id, is_staging
@@ -1221,117 +1154,6 @@ async fn edit_region(
             .await;
     }
     result.map(|_| ())
-}
-
-/// A file an edit added, as the preload of its data and index sees it.
-struct IngestedFilePreload {
-    index_key: IndexKey,
-    remote_path: String,
-    file_size: u64,
-    /// The index of the file, when it has one to download.
-    index: Option<IngestedIndexPreload>,
-}
-
-/// The puffin index of an ingested file.
-struct IngestedIndexPreload {
-    index_key: IndexKey,
-    remote_path: String,
-    file_size: u64,
-}
-
-/// Downloads one ingested file and its index into the write cache while holding `permit`.
-async fn preload_ingested_file(
-    write_cache: crate::cache::write_cache::WriteCacheRef,
-    layer: crate::access_layer::AccessLayerRef,
-    listener: WorkerListener,
-    file: IngestedFilePreload,
-    permit: crate::cache::preload::EditPreloadPermit,
-) {
-    WRITE_CACHE_INFLIGHT_DOWNLOAD.add(1);
-
-    let parquet_cached = write_cache
-        .file_cache()
-        .download_if_absent_paced(
-            file.index_key,
-            &file.remote_path,
-            layer.object_store(),
-            file.file_size,
-            &permit,
-        )
-        .await;
-
-    if parquet_cached.is_ok() {
-        // Triggers the filling of the parquet metadata cache.
-        // The parquet file is already downloaded.
-        let mut cache_metrics = Default::default();
-        let _ = write_cache
-            .file_cache()
-            .get_parquet_meta_data(
-                file.index_key,
-                &mut cache_metrics,
-                PageIndexPolicy::Optional,
-            )
-            .await;
-    }
-    if let Some(index) = &file.index
-        && let Err(err) = write_cache
-            .download_paced(
-                index.index_key,
-                &index.remote_path,
-                layer.object_store(),
-                index.file_size,
-                &permit,
-            )
-            .await
-    {
-        common_telemetry::error!(
-            err; "Failed to download puffin file, region_id: {}, index_file_index_key: {:?}, index_remote_path: {}", file.index_key.region_id, index.index_key, index.remote_path
-        );
-    }
-
-    WRITE_CACHE_INFLIGHT_DOWNLOAD.sub(1);
-    if matches!(parquet_cached, Ok(true)) {
-        listener.on_file_cache_filled(file.index_key.file_id);
-    }
-}
-
-fn preload_narthex_files(
-    region: &MitoRegionRef,
-    cache: &crate::cache::write_cache::WriteCacheRef,
-    listener: &WorkerListener,
-    files: Vec<(file::RegionFileId, file::Level)>,
-) {
-    let Some(permit) = cache.reserve_edit_preload() else {
-        return;
-    };
-    let version = region.version();
-    let files: Vec<_> = files
-        .into_iter()
-        .filter_map(|(id, level)| {
-            version
-                .ssts
-                .series_indexes()
-                .get(&id.file_id())
-                .or_else(|| {
-                    version
-                        .ssts
-                        .levels()
-                        .get(level as usize)?
-                        .files
-                        .get(&id.file_id())
-                })
-                .filter(|handle| handle.file_id() == id)
-                .cloned()
-        })
-        .collect();
-    if !files.is_empty() {
-        cache.load_region_cache(RegionLoadCacheTask::NarthexEdit {
-            permit,
-            layer: region.access_layer.clone(),
-            files,
-            listener: listener.clone(),
-        });
-    }
 }
 
 #[cfg(test)]
@@ -1494,16 +1316,7 @@ mod tests {
         };
         region.set_editing(RegionLeaderState::Writable).unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
-        let error = edit_region(
-            &region,
-            &edit,
-            engine.cache_manager(),
-            WorkerListener::default(),
-            false,
-            false,
-        )
-        .await
-        .unwrap_err();
+        let error = edit_region(&region, &edit, false).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
         assert_eq!(
             manifest_version,

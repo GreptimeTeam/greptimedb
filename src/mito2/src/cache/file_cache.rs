@@ -14,9 +14,10 @@
 
 //! A cache for files.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -33,6 +34,7 @@ use object_store::{ErrorKind, ObjectStore, Reader};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use snafu::ResultExt;
 use store_api::storage::{FileId, RegionId};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::access_layer::TempFileCleaner;
@@ -85,6 +87,81 @@ struct FileCacheInner {
     parquet_index: FileCacheIndex,
     /// Index to track cached Puffin files.
     puffin_index: FileCacheIndex,
+    /// Downloads currently running, shared by every download path.
+    downloads: Arc<Mutex<InFlightDownloads>>,
+}
+
+#[derive(Debug, Default)]
+struct InFlightDownloads {
+    next_id: u64,
+    entries: HashMap<IndexKey, InFlightDownload>,
+}
+
+#[derive(Clone, Debug)]
+struct InFlightDownload {
+    id: u64,
+    outcome: Arc<Mutex<Option<DownloadOutcome>>>,
+    notify: Arc<Notify>,
+}
+
+#[derive(Clone, Debug)]
+enum DownloadOutcome {
+    Finished,
+    Failed(String),
+}
+
+/// Keeps a download registered until it finishes or is cancelled.
+struct DownloadGuard {
+    downloads: Arc<Mutex<InFlightDownloads>>,
+    key: IndexKey,
+    id: u64,
+    outcome: Arc<Mutex<Option<DownloadOutcome>>>,
+    notify: Arc<Notify>,
+    finished: bool,
+}
+
+impl DownloadGuard {
+    fn finish(mut self, outcome: DownloadOutcome) {
+        self.finished = true;
+        self.complete(outcome);
+    }
+
+    fn complete(&self, outcome: DownloadOutcome) {
+        {
+            let mut value = self
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *value = Some(outcome);
+        }
+        {
+            let mut downloads = self
+                .downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if downloads
+                .entries
+                .get(&self.key)
+                .is_some_and(|entry| entry.id == self.id)
+            {
+                downloads.entries.remove(&self.key);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete(DownloadOutcome::Failed("download cancelled".to_string()));
+        }
+    }
+}
+
+enum DownloadStart {
+    Leader(DownloadGuard),
+    Waiter(InFlightDownload),
 }
 
 #[derive(Debug)]
@@ -288,6 +365,17 @@ impl FileCacheInner {
             return Ok(false);
         }
 
+        let guard = match self.begin_download(index_key) {
+            DownloadStart::Leader(guard) => guard,
+            DownloadStart::Waiter(waiter) => return wait_for_download(waiter, index_key).await,
+        };
+        // A download that finished between the caller's check and this registration left the
+        // file in the cache, so a new leader must not fetch it again.
+        if self.contains_key(&index_key) {
+            guard.finish(DownloadOutcome::Finished);
+            return Ok(false);
+        }
+
         if let Err(e) = self
             .download_without_cleaning(
                 index_key,
@@ -303,11 +391,42 @@ impl FileCacheInner {
 
             let filename = index_key.to_string();
             TempFileCleaner::clean_atomic_dir_files(&self.local_store, &[&filename]).await;
-
+            guard.finish(DownloadOutcome::Failed(e.to_string()));
             return Err(e);
         }
 
+        guard.finish(DownloadOutcome::Finished);
         Ok(true)
+    }
+
+    /// Registers this download or returns the one already running for `key`.
+    fn begin_download(&self, key: IndexKey) -> DownloadStart {
+        let mut downloads = self
+            .downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = downloads.entries.get(&key) {
+            return DownloadStart::Waiter(entry.clone());
+        }
+
+        let id = downloads.next_id;
+        downloads.next_id += 1;
+        let outcome = Arc::new(Mutex::new(None));
+        let notify = Arc::new(Notify::new());
+        let entry = InFlightDownload {
+            id,
+            outcome: outcome.clone(),
+            notify: notify.clone(),
+        };
+        downloads.entries.insert(key, entry);
+        DownloadStart::Leader(DownloadGuard {
+            downloads: self.downloads.clone(),
+            key,
+            id,
+            outcome,
+            notify,
+            finished: false,
+        })
     }
 
     /// Checks if the key is in the file cache.
@@ -374,6 +493,7 @@ impl FileCache {
             local_store,
             parquet_index,
             puffin_index,
+            downloads: Arc::new(Mutex::new(InFlightDownloads::default())),
         });
 
         // Only create channel and spawn worker if background download is enabled
@@ -602,15 +722,7 @@ impl FileCache {
                 info!("Spawning background task for processing region load cache tasks");
                 tokio::spawn(async move {
                     while let Some(task) = receiver.recv().await {
-                        // An edit preload can wait for bandwidth, so it runs on its own task and
-                        // cannot hold back the region-open preloads queued behind it. Its edit
-                        // preload permit already bounds how many run at once.
-                        if matches!(task, RegionLoadCacheTask::NarthexEdit { .. }) {
-                            let file_cache = moved_self.clone();
-                            tokio::spawn(async move { task.fill_cache(&file_cache).await });
-                        } else {
-                            task.fill_cache(&moved_self).await;
-                        }
+                        task.fill_cache(&moved_self).await;
                     }
                     info!("Background task for processing region load cache tasks stopped");
                 });
@@ -749,7 +861,7 @@ impl FileCache {
     }
 
     /// Checks whether the file fits on its own in the selected cache.
-    fn can_retain(&self, key: IndexKey, size: u64) -> bool {
+    pub(crate) fn can_retain(&self, key: IndexKey, size: u64) -> bool {
         self.inner.index(key.file_type).can_fit(size, 0)
     }
 
@@ -785,6 +897,7 @@ impl FileCache {
 
     /// Downloads a file in `remote_path` from the remote object store to the local cache
     /// (specified by `index_key`). Returns false if the file exceeds the cache budget.
+    #[cfg(test)]
     pub(crate) async fn download(
         &self,
         index_key: IndexKey,
@@ -793,14 +906,37 @@ impl FileCache {
         file_size: u64,
     ) -> Result<bool> {
         self.inner
-            .download(index_key, remote_path, remote_store, file_size, 8, None) // Foreground uses concurrency=8
+            .download(index_key, remote_path, remote_store, file_size, 8, None)
+            .await
+    }
+
+    /// Downloads a file for a background preload.
+    ///
+    /// Keeps the large range chunks of [Self::download] but reads one range at a time, so many
+    /// regions opening at once do not multiply their in-flight object store requests.
+    pub(crate) async fn download_preload(
+        &self,
+        index_key: IndexKey,
+        remote_path: &str,
+        remote_store: &ObjectStore,
+        file_size: u64,
+    ) -> Result<bool> {
+        self.inner
+            .download(
+                index_key,
+                remote_path,
+                remote_store,
+                file_size,
+                PRELOAD_READ_CONCURRENCY,
+                None,
+            )
             .await
     }
 
     /// Downloads a file, charging the transfer to an edit preload permit.
     ///
-    /// A permit with a bandwidth limit paces the transfer; one without keeps the reader settings
-    /// of a foreground download.
+    /// A permit with a bandwidth limit paces the transfer; one without keeps the larger range
+    /// chunks while reading one range at a time per file.
     ///
     /// Returns false if the file exceeds the cache budget.
     pub(crate) async fn download_paced(
@@ -817,7 +953,7 @@ impl FileCache {
                 remote_path,
                 remote_store,
                 file_size,
-                8,
+                PRELOAD_READ_CONCURRENCY,
                 Some(permit),
             )
             .await
@@ -872,6 +1008,12 @@ impl FileCache {
     }
 }
 
+/// Reader concurrency used by edit preloads when no bandwidth limit is set.
+///
+/// Preloads keep the larger range chunks of a normal download so their request count does not
+/// grow, while running one range read at a time per file bounds the bytes in flight.
+const PRELOAD_READ_CONCURRENCY: usize = 1;
+
 /// Reader settings for one download: concurrency and range size.
 ///
 /// A byte rate limit reads one paced chunk at a time, so each reservation precedes the range
@@ -883,6 +1025,36 @@ fn download_reader_settings(concurrency: usize, paced: bool) -> (usize, usize) {
     match paced {
         true => (1, PACED_PRELOAD_CHUNK),
         false => (concurrency, UNPACED_READER_CHUNK_SIZE.as_bytes() as usize),
+    }
+}
+
+/// Waits for the download another caller started for `key`.
+///
+async fn wait_for_download(entry: InFlightDownload, key: IndexKey) -> Result<bool> {
+    loop {
+        let notified = entry.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let outcome = {
+            let value = entry
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            value.clone()
+        };
+        if let Some(outcome) = outcome {
+            return match outcome {
+                // Another caller performed the download; this call did not run it.
+                DownloadOutcome::Finished => Ok(false),
+                DownloadOutcome::Failed(reason) => Err(error::UnexpectedSnafu {
+                    reason: format!("Concurrent download of {key} failed: {reason}"),
+                }
+                .build()),
+            };
+        }
+
+        notified.await;
     }
 }
 
@@ -905,6 +1077,8 @@ where
     let mut copied = 0;
     while copied < file_size {
         let want = (file_size - copied).min(PACED_PRELOAD_CHUNK as u64) as usize;
+        // Charge the bytes this read requests. Retries inside the object store client
+        // re-fetch a failed range without an extra reservation.
         permit.pace(want as u64).await;
 
         let read = reader.read(&mut buffer[..want]).await?;
@@ -1074,9 +1248,10 @@ fn parse_index_key(name: &str) -> Option<IndexKey> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use common_test_util::temp_dir::create_temp_dir;
+    use object_store::layers::mock::MockLayerBuilder;
     use object_store::services::Fs;
 
     use super::*;
@@ -1326,8 +1501,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_paced_download_follows_bandwidth() {
-        use crate::cache::preload::EditPreloadLimiter;
-
         let remote = ObjectStore::new(object_store::services::Memory::default()).unwrap();
         let local = create_temp_dir("");
         let cache = FileCache::new(
@@ -1344,8 +1517,7 @@ mod tests {
 
         // One MiB per second with a one MiB bucket: the first chunk is free and each later
         // chunk costs a second.
-        let limiter = EditPreloadLimiter::new(1, ReadableSize::mb(1)).unwrap();
-        let permit = limiter.acquire().await.unwrap();
+        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
         let start = tokio::time::Instant::now();
         assert!(
             cache
@@ -1359,12 +1531,73 @@ mod tests {
         assert_eq!(data, cached.to_vec());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_concurrent_downloads_of_same_key_share_one_read() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                if path == "test/shared.parquet" {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                inner
+            }))
+            .build()
+            .unwrap();
+        let remote = ObjectStore::new(object_store::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+        let local = create_temp_dir("");
+        let cache = Arc::new(FileCache::new(
+            new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(64),
+            None,
+            None,
+            false,
+        ));
+        let key = IndexKey::new(RegionId::new(1, 1), FileId::random(), FileType::Parquet);
+        let path = "test/shared.parquet";
+        let data = vec![5u8; 4 * PACED_PRELOAD_CHUNK];
+        remote.write(path, data.clone()).await.unwrap();
+
+        // The first download is paced so it stays in flight while the second joins it.
+        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
+        let leader = {
+            let cache = cache.clone();
+            let remote = remote.clone();
+            let data_len = data.len() as u64;
+            tokio::spawn(async move {
+                cache
+                    .download_paced(key, path, &remote, data_len, &permit)
+                    .await
+            })
+        };
+        while reads.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let waiter = cache.download(key, path, &remote, data.len() as u64);
+        let joined = tokio::join!(leader, waiter);
+        assert!(joined.0.unwrap().unwrap());
+        // The joining caller did not start a second remote download.
+        assert!(!joined.1.unwrap());
+        assert_eq!(1, reads.load(Ordering::Relaxed));
+        let cached = cache.reader(key).await.unwrap().read(..).await.unwrap();
+        assert_eq!(data, cached.to_vec());
+    }
+
     #[test]
     fn test_only_paced_downloads_use_small_chunks() {
         // An unthrottled preload keeps the range size of any other download.
         assert_eq!(
             (8, ReadableSize::mb(8).as_bytes() as usize),
             download_reader_settings(8, false)
+        );
+        assert_eq!(
+            (
+                PRELOAD_READ_CONCURRENCY,
+                ReadableSize::mb(8).as_bytes() as usize
+            ),
+            download_reader_settings(PRELOAD_READ_CONCURRENCY, false)
         );
         assert_eq!((1, PACED_PRELOAD_CHUNK), download_reader_settings(8, true));
     }
@@ -1394,10 +1627,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_paced_copy_reserves_bandwidth_before_each_read() {
-        use crate::cache::preload::EditPreloadLimiter;
-
-        let limiter = EditPreloadLimiter::new(1, ReadableSize::mb(1)).unwrap();
-        let permit = limiter.acquire().await.unwrap();
+        let permit = EditPreloadPermit::paced_for_test(ReadableSize::mb(1));
         let reads = Arc::new(Mutex::new(Vec::new()));
         let file_size = 3 * PACED_PRELOAD_CHUNK as u64;
         let reader = ReadTimeline {

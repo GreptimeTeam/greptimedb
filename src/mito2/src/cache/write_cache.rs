@@ -31,7 +31,7 @@ use crate::access_layer::{
 };
 use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey, IndexValue};
 use crate::cache::manifest_cache::ManifestCache;
-use crate::cache::preload::{EditPreloadLimiter, EditPreloadPermit};
+use crate::cache::preload::EditPreloadScheduler;
 use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
 use crate::region::opener::RegionLoadCacheTask;
@@ -74,32 +74,36 @@ pub struct WriteCache {
     manifest_cache: Option<ManifestCache>,
     /// Optional wrapper for remote stores used by uploads.
     upload_store_wrapper: Option<WriteCacheUploadStoreWrapperRef>,
-    /// Limits the network I/O edit preloads spend. `None` disables edit preloads.
-    edit_preload: Option<EditPreloadLimiter>,
+    /// Limits and schedules the preloads of files added by edits. `None` disables them.
+    edit_preload: Option<EditPreloadScheduler>,
 }
 
 pub type WriteCacheRef = Arc<WriteCache>;
 
 impl WriteCache {
-    /// Takes an edit preload slot without waiting, so a preload that finds every slot busy is
-    /// dropped. The Narthex edit path uses this to stay out of the way of large downloads.
-    pub(crate) fn reserve_edit_preload(&self) -> Option<EditPreloadPermit> {
-        self.edit_preload.as_ref()?.try_acquire()
+    /// Returns the edit preload scheduler when edit preloads are enabled.
+    pub(crate) fn edit_preload_scheduler(&self) -> Option<&EditPreloadScheduler> {
+        self.edit_preload.as_ref()
     }
 
-    /// Waits for an edit preload slot. Returns `None` when edit preloads are disabled.
-    pub(crate) async fn acquire_edit_preload(&self) -> Option<EditPreloadPermit> {
-        self.edit_preload.as_ref()?.acquire().await
+    /// Stops the edit preload workers and drops the queued preloads.
+    pub(crate) fn stop_edit_preload(&self) {
+        if let Some(scheduler) = &self.edit_preload {
+            scheduler.stop();
+        }
     }
 
-    /// Whether an edit may preload the files it adds.
-    pub(crate) fn edit_preload_enabled(&self) -> bool {
-        self.edit_preload.is_some()
-    }
-
-    /// Replaces the limits edit preloads run under. `None` disables edit preloads.
-    pub(crate) fn with_edit_preload(mut self, edit_preload: Option<EditPreloadLimiter>) -> Self {
-        self.edit_preload = edit_preload;
+    /// Replaces the edit preload scheduler. A zero concurrency disables edit preloads.
+    pub(crate) fn with_edit_preload(
+        mut self,
+        concurrency: usize,
+        max_bandwidth: ReadableSize,
+    ) -> Self {
+        if let Some(scheduler) = self.edit_preload.take() {
+            scheduler.stop();
+        }
+        self.edit_preload =
+            EditPreloadScheduler::new(concurrency, max_bandwidth, self.file_cache.clone());
         self
     }
 
@@ -126,6 +130,7 @@ impl WriteCache {
             enable_background_worker,
         ));
         file_cache.recover(false, Some(task_receiver)).await;
+        let edit_preload = Some(EditPreloadScheduler::with_defaults(file_cache.clone()));
 
         Ok(Self {
             file_cache,
@@ -134,7 +139,7 @@ impl WriteCache {
             task_sender,
             manifest_cache,
             upload_store_wrapper: None,
-            edit_preload: Some(EditPreloadLimiter::with_defaults()),
+            edit_preload,
         })
     }
 
@@ -467,20 +472,6 @@ impl WriteCache {
         self.file_cache.remove(index_key).await
     }
 
-    /// Downloads a file into the write cache, pacing the transfer with an edit preload permit.
-    pub(crate) async fn download_paced(
-        &self,
-        index_key: IndexKey,
-        remote_path: &str,
-        remote_store: &ObjectStore,
-        file_size: u64,
-        permit: &EditPreloadPermit,
-    ) -> Result<bool> {
-        self.file_cache
-            .download_paced(index_key, remote_path, remote_store, file_size, permit)
-            .await
-    }
-
     pub(crate) const NARTHEX_STAGE: &'static str = "cache/staging/narthex/";
 
     /// Staging is distinct from authoritative paths even if both stores share an FS root.
@@ -771,7 +762,7 @@ mod tests {
     use super::*;
     use crate::access_layer::{OperationType, WriteType};
     use crate::cache::file_cache::IndexValue;
-    use crate::cache::preload::EditPreloadLimiter;
+    use crate::cache::preload::EditPreloadPermit;
     use crate::cache::test_util::{assert_parquet_metadata_equal, new_fs_store};
     use crate::cache::{CacheManager, CacheStrategy};
     use crate::error::InvalidBatchSnafu;
@@ -792,7 +783,7 @@ mod tests {
         remote_store: &ObjectStore,
         file_size: u64,
     ) -> Result<bool> {
-        let permit = EditPreloadLimiter::with_defaults().acquire().await.unwrap();
+        let permit = EditPreloadPermit::unthrottled_for_test();
         write_cache
             .file_cache()
             .download_if_absent_paced(key, remote_path, remote_store, file_size, &permit)

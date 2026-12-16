@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use crate::cache::file_cache::DEFAULT_INDEX_CACHE_PERCENT;
-use crate::cache::preload::DEFAULT_EDIT_PRELOAD_CONCURRENCY;
+use crate::cache::preload::{DEFAULT_EDIT_PRELOAD_CONCURRENCY, MAX_EDIT_PRELOAD_CONCURRENCY};
 use crate::error::Result;
 use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
@@ -148,9 +148,11 @@ pub struct MitoConfig {
     pub enable_write_cache: bool,
     /// File system path for write cache dir's root, defaults to `{data_home}`.
     pub write_cache_path: String,
-    /// Capacity for write cache.
+    /// Capacity for the local write cache. Parquet files and index files share it according to
+    /// `index_cache_percent`; least-recently-used entries are evicted when it is full, including
+    /// files preloaded for ingested edits. Setting it to 0 disables caching.
     pub write_cache_size: ReadableSize,
-    /// TTL for write cache.
+    /// Idle time to live for write cache entries. `None` disables expiry.
     #[serde(with = "humantime_serde")]
     pub write_cache_ttl: Option<Duration>,
     /// Preload index (puffin) files into cache on region open (default: true).
@@ -163,13 +165,17 @@ pub struct MitoConfig {
     /// When enabled, files will be asynchronously downloaded to improve performance for subsequent reads.
     pub enable_refill_cache_on_read: bool,
     /// Max number of ingested files a region edit preloads into the write cache at the same
-    /// time (default: 16). An edit that imports SSTs from storage starts one download per added
-    /// file; this bounds how many of them run at once. Setting it to 0 disables the preload of
-    /// ingested files.
+    /// time (default: 16). Each added logical SST file (a Parquet file with its index, or one
+    /// Narthex file with all its parts) is queued after the manifest edit succeeds; this bounds
+    /// how many download at once. The queue holds up to eight times this many files; when it is
+    /// full, the least recent data is evicted from the region with the most queued files, or the
+    /// new file is dropped. Setting it to 0 disables the preload of ingested files.
     pub ingested_file_preload_concurrency: usize,
     /// Max network bandwidth the preload of ingested files may use per second
     /// (default: unlimited). Setting it to 0 disables the limit.
     /// Accepts a size, e.g. "100MiB".
+    /// The limit accounts for the bytes each preload read requests from the object store;
+    /// bytes an object store client retries after a failed request are not counted separately.
     pub ingested_file_preload_max_bandwidth: ReadableSize,
     /// Capacity for manifest cache (default: 256MB).
     pub manifest_cache_size: ReadableSize,
@@ -387,15 +393,12 @@ impl MitoConfig {
             self.index_cache_percent = DEFAULT_INDEX_CACHE_PERCENT;
         }
 
-        // A semaphore panics above its permit limit, which an edit preload of that many files
-        // would never need anyway.
-        let max_preload = tokio::sync::Semaphore::MAX_PERMITS;
-        if self.ingested_file_preload_concurrency > max_preload {
+        if self.ingested_file_preload_concurrency > MAX_EDIT_PRELOAD_CONCURRENCY {
             warn!(
                 "Sanitize ingested_file_preload_concurrency {} to {}",
-                self.ingested_file_preload_concurrency, max_preload
+                self.ingested_file_preload_concurrency, MAX_EDIT_PRELOAD_CONCURRENCY
             );
-            self.ingested_file_preload_concurrency = max_preload;
+            self.ingested_file_preload_concurrency = MAX_EDIT_PRELOAD_CONCURRENCY;
         }
 
         self.index.sanitize(data_home, &self.inverted_index)?;
@@ -495,14 +498,14 @@ mod tests {
     fn test_sanitize_ingested_file_preload_concurrency() {
         let mut config: MitoConfig = toml::from_str(&format!(
             "ingested_file_preload_concurrency = {}",
-            tokio::sync::Semaphore::MAX_PERMITS + 1
+            MAX_EDIT_PRELOAD_CONCURRENCY + 1
         ))
         .unwrap();
 
         config.sanitize("/data").unwrap();
 
         assert_eq!(
-            tokio::sync::Semaphore::MAX_PERMITS,
+            MAX_EDIT_PRELOAD_CONCURRENCY,
             config.ingested_file_preload_concurrency
         );
     }

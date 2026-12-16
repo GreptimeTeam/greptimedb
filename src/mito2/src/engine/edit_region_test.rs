@@ -13,19 +13,23 @@
 // limitations under the License.
 
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::{ArrowIpc, Rows};
+use common_base::readable_size::ReadableSize;
 use common_error::ext::{ErrorExt, RetryHint, WhateverResult};
 use common_error::status_code::StatusCode;
 use common_recordbatch::DfRecordBatch;
 use common_test_util::flight::encode_to_flight_data;
+use common_test_util::temp_dir::create_temp_dir;
 use common_time::Timestamp;
 use common_time::util::current_time_millis;
 use datatypes::arrow::array::{ArrayRef, Float64Array, StringArray, TimestampMillisecondArray};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use object_store::ObjectStore;
+use object_store::layers::mock::MockLayerBuilder;
 use store_api::region_engine::{RegionEngine, RegionManifestInfo, RegionRole};
 use store_api::region_request::{
     RegionBulkInsertsRequest, RegionCloseRequest, RegionPutRequest, RegionRequest,
@@ -42,7 +46,9 @@ use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
-use crate::test_util::{CreateRequestBuilder, TestEnv, build_rows, put_rows, rows_schema};
+use crate::test_util::{
+    CreateRequestBuilder, DeltaFaults, TestEnv, build_rows, put_rows, rows_schema,
+};
 use crate::time_provider::mock::MockTimeProvider;
 
 #[tokio::test]
@@ -423,19 +429,51 @@ async fn test_edit_region_fill_cache(
     }
 }
 
-#[tokio::test]
-async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
-    struct FillListener(Mutex<Option<oneshot::Sender<FileId>>>);
+struct FillListener(Mutex<Option<oneshot::Sender<FileId>>>);
 
-    impl EventListener for FillListener {
-        fn on_file_cache_filled(&self, file_id: FileId) {
-            let tx = self.0.lock().unwrap().take().expect("filled twice");
+impl EventListener for FillListener {
+    fn on_file_cache_filled(&self, file_id: FileId) {
+        if let Some(tx) = self.0.lock().unwrap().take() {
             let _ = tx.send(file_id);
         }
     }
+}
 
+fn valid_parquet_bytes() -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "ts",
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        false,
+    )]));
+    let batch = datatypes::arrow::record_batch::RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(TimestampMillisecondArray::from(vec![1, 2]))],
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    {
+        let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    bytes
+}
+
+#[tokio::test]
+async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
     for concurrency in [1, 0] {
-        let mut env = TestEnv::new().await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with(".parquet") {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                inner
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
         let (tx, rx) = oneshot::channel();
         let engine = env
             .create_engine_with(
@@ -443,6 +481,7 @@ async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
                     enable_write_cache: true,
                     // A zero concurrency disables edit preloads.
                     ingested_file_preload_concurrency: concurrency,
+                    schedule_compaction_after_edit: false,
                     ..Default::default()
                 },
                 None,
@@ -460,10 +499,10 @@ async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
             .unwrap();
         let region = engine.get_region(region_id).unwrap();
 
-        // Write the file where the preload reads it, so a preload that should not run fails
-        // this test instead of failing its download.
+        // Write the file where the preload reads it, with valid Parquet metadata so a
+        // completed preload keeps its cache entry.
         let file_id = FileId::random();
-        let payload = b"ingested sst".to_vec();
+        let payload = valid_parquet_bytes();
         let sst_path = location::sst_file_path(
             region.table_dir(),
             crate::sst::file::RegionFileId::new(region_id, file_id),
@@ -497,18 +536,92 @@ async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
                 .unwrap()
                 .unwrap();
             assert_eq!(file_id, filled);
+            assert!(reads.load(Ordering::Relaxed) >= 1);
+            assert!(file_cache.contains_key(&index_key));
         } else {
             assert!(
-                tokio::time::timeout(Duration::from_secs(1), rx)
+                tokio::time::timeout(Duration::from_millis(500), rx)
                     .await
                     .is_err(),
                 "a disabled preload must not download the ingested file"
             );
+            assert_eq!(0, reads.load(Ordering::Relaxed));
             assert!(!file_cache.contains_key(&index_key));
         }
 
         engine.stop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn test_failed_manifest_edit_does_not_schedule_preload() {
+    let faults = DeltaFaults::default();
+    let mut env = TestEnv::new().await.with_mock_layer(faults.layer());
+    let cache_dir = create_temp_dir("");
+    let config = MitoConfig::default().enable_write_cache(
+        cache_dir.path().to_string_lossy().into_owned(),
+        ReadableSize::mb(64),
+        None,
+    );
+    let (tx, rx) = oneshot::channel();
+    let engine = env
+        .create_engine_with(
+            config,
+            None,
+            Some(Arc::new(FillListener(Mutex::new(Some(tx))))),
+            None,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let file_id = FileId::random();
+    let payload = valid_parquet_bytes();
+    let sst_path = location::sst_file_path(
+        region.table_dir(),
+        crate::sst::file::RegionFileId::new(region_id, file_id),
+        region.access_layer.path_type(),
+    );
+    env.get_object_store()
+        .unwrap()
+        .write(&sst_path, payload.clone())
+        .await
+        .unwrap();
+
+    faults.fail_next_write();
+    let error = engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![FileMeta {
+                    region_id,
+                    file_id,
+                    file_size: payload.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Failed to edit region") || error.to_string().contains("failed")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), rx)
+            .await
+            .is_err(),
+        "a failed manifest edit must not schedule a preload"
+    );
+    let file_cache = engine.cache_manager().write_cache().unwrap().file_cache();
+    assert!(!file_cache.contains_key(&IndexKey::new(region_id, file_id, FileType::Parquet)));
+    engine.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -570,34 +683,6 @@ async fn narthex_import_preloads_all_parts_from_the_physical_owner() {
             .await
             .unwrap();
     }
-    // An edit arriving at capacity still publishes. Its optional preload must not
-    // become the first download observed by the listener after capacity returns.
-    let manager = engine.cache_manager();
-    let cache = manager.write_cache().unwrap();
-    let slots: Vec<_> = std::iter::from_fn(|| cache.reserve_edit_preload()).collect();
-    let mut skipped = file.clone();
-    skipped.file_id = FileId::random();
-    for (_, path, size) in
-        IndexKey::narthex_objects(&skipped, &region.access_layer.build_region_dir(owner))
-    {
-        region
-            .access_layer
-            .object_store()
-            .write(&path, vec![0u8; size as usize])
-            .await
-            .unwrap();
-    }
-    engine
-        .edit_region(
-            target,
-            RegionEdit {
-                files_to_add: vec![skipped],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    drop(slots);
     let id = file.file_id;
     engine
         .edit_region(

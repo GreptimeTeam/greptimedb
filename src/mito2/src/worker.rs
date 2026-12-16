@@ -63,7 +63,6 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
-use crate::cache::preload::EditPreloadLimiter;
 use crate::cache::write_cache::{WriteCache, WriteCacheRef};
 use crate::cache::{CacheManager, CacheManagerRef, WriteCacheUploadStoreWrapperRef};
 use crate::compaction::memory_manager::{CompactionMemoryManager, new_compaction_memory_manager};
@@ -349,6 +348,10 @@ impl WorkerGroup {
         self.purge_scheduler.stop(true).await?;
         // Stops the index build job pool gracefully.
         self.index_build_job_pool.stop(true).await?;
+        // Cancels queued edit preloads and their workers.
+        if let Some(cache) = self.cache_manager.write_cache() {
+            cache.stop_edit_preload();
+        }
 
         try_join_all(self.workers.iter().map(|worker| worker.stop())).await?;
 
@@ -733,10 +736,10 @@ pub async fn write_cache_from_config(
     )
     .await?
     .with_upload_store_wrapper(upload_store_wrapper)
-    .with_edit_preload(EditPreloadLimiter::new(
+    .with_edit_preload(
         config.ingested_file_preload_concurrency,
         config.ingested_file_preload_max_bandwidth,
-    ));
+    );
     Ok(Some(Arc::new(cache)))
 }
 

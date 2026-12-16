@@ -92,7 +92,6 @@ use crate::test_util::{
 };
 use crate::time_provider::StdTimeProvider;
 use crate::wal::{EntryId, Wal};
-use crate::worker::WorkerListener;
 
 /// The node the engine's object store WAL runs as.
 const NODE_ID: u64 = 0;
@@ -3649,20 +3648,13 @@ async fn test_handover_preloads_caches_of_kept_reopen_only() {
 
 /// Waits until the write cache of `engine` has run the region cache tasks queued so far, which it
 /// runs one at a time in order, by queueing one that `region` holds no file of.
-async fn wait_for_queued_cache_tasks(engine: &MitoEngine, region: &MitoRegion) {
-    let queued = Arc::new(Semaphore::new(1));
-    let task = RegionLoadCacheTask::NarthexEdit {
-        permit: crate::cache::preload::EditPreloadPermit::from_test_slot(
-            queued.clone().acquire_owned().await.unwrap(),
-        ),
-        layer: region.access_layer.clone(),
-        files: vec![],
-        listener: WorkerListener::default(),
-    };
+async fn wait_for_queued_cache_tasks(engine: &MitoEngine, _region: &MitoRegion) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = RegionLoadCacheTask::Barrier(tx);
     let write_cache = engine.cache_manager().write_cache().unwrap().clone();
     write_cache.load_region_cache(task);
-    let ran = tokio::time::timeout(Duration::from_secs(10), queued.acquire());
-    drop(ran.await.unwrap().unwrap());
+    let ran = tokio::time::timeout(Duration::from_secs(10), rx);
+    ran.await.unwrap().unwrap();
 }
 
 /// Why a handover candidate keeps rows that the latest manifest covers.
