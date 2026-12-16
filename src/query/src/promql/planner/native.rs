@@ -1893,14 +1893,12 @@ impl PromPlanner {
             && selectors.len() == 1
             && !multi_input
             && !cross_table
-            && !logical_ids_differ
             && subquery_root.is_none()
             && statement_kind == Some(FieldKind::Float)
             && prepared.len() == 1
             && prepared[0].2.is_some()
             && !prepared[0].6
             && matches!(&prepared[0].0, LogicalPlan::TableScan(_))
-            && !is_empty_discovered_input(&prepared[0].0)
             && native_tree_supported(&tree)
             && isolated_candidate_ranking(tree.root());
         if isolated_candidate_scan {
@@ -2721,39 +2719,27 @@ fn fused_output_schema(
 /// The two trees an isolated candidate ranking runs in: the candidate `topk` that ranks whole
 /// series on one source partition, and the same ranking over the evaluated candidate union.
 fn isolated_candidate_trees(tree: &NativeTree) -> Option<(NativeTree, NativeTree)> {
-    if !isolated_candidate_ranking(tree.root()) {
-        return None;
-    }
-    let NativeExpr::Vector { input, op } = &tree.root().expr else {
+    let NativeExpr::Vector { op, .. } = &tree.root().expr else {
         return None;
     };
     let output = tree.root().output.clone();
-    let candidate = NativeTree::try_new(NativeNode {
-        expr: NativeExpr::Vector {
-            input: input.clone(),
-            op: op.clone(),
-        },
-        output: output.clone(),
-    })
-    .ok()?;
-    let evaluated = candidate.root().output.clone();
     let final_tree = NativeTree::try_new(NativeNode {
         expr: NativeExpr::Vector {
             input: Box::new(NativeNode {
                 expr: NativeExpr::Input(BoundInput {
                     source_index: 0,
-                    output: evaluated.clone(),
+                    output: output.clone(),
                     ordering: NATIVE_ORDERING,
                     time_unit: Default::default(),
                 }),
-                output: evaluated,
+                output: output.clone(),
             }),
             op: op.clone(),
         },
         output,
     })
     .ok()?;
-    Some((candidate, final_tree))
+    Some((tree.clone(), final_tree))
 }
 
 /// Builds the two nodes a split native aggregate runs in.

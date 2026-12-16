@@ -1598,7 +1598,6 @@ pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
     };
     op.value == InstantValue::Sample
         && bound.source_index == 0
-        && node.inputs().len() == 1
         && raw
             .output
             .samples()
@@ -1643,7 +1642,6 @@ pub fn paired_candidate_ranking(candidate: &NativeNode, final_node: &NativeNode)
         return false;
     };
     bound.source_index == 0
-        && final_node.inputs().len() == 1
         && bound.output == candidate.output
         && final_node.output == candidate.output
 }
