@@ -19,7 +19,7 @@ use std::time::SystemTime;
 use auth::PermissionTableTarget;
 use catalog::information_schema::TABLES;
 use client::OutputData;
-use common_catalog::consts::INFORMATION_SCHEMA_NAME;
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE};
 use common_catalog::format_full_table_name;
 use common_recordbatch::{RecordBatch, util};
 use common_telemetry::tracing;
@@ -38,6 +38,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
     is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use store_api::storage::TableId;
 use table::TableRef;
 
@@ -137,9 +138,10 @@ impl Instance {
     /// alongside `__table_id`, so a single distinct scan per physical table
     /// resolves the matchers for all of its logical tables at once.
     ///
-    /// Only metric engine tables are covered. Tables on other engines share no
-    /// column space to scan, and a scan per table does not scale to the table
-    /// counts this API is expected to answer over.
+    /// Only Narthex logical metric tables are covered. Tables on other engines
+    /// or non-Narthex physical tables share no column space to scan, and a scan
+    /// per table does not scale to the table counts this API is expected to
+    /// answer over.
     #[tracing::instrument(skip_all)]
     pub(crate) async fn handle_query_metric_names_by_labels(
         &self,
@@ -177,10 +179,49 @@ impl Instance {
         Ok(names)
     }
 
-    /// Returns the metric engine physical tables of a schema.
+    /// Returns whether `target` is a logical metric table stored by a Narthex
+    /// physical table.
+    pub(crate) async fn handle_is_narthex_logical_metric(
+        &self,
+        target: PermissionTableTarget,
+        ctx: &QueryContextRef,
+    ) -> Result<bool> {
+        let Some(table) = self
+            .catalog_manager
+            .table(&target.catalog, &target.schema, &target.table, Some(ctx))
+            .await
+            .context(CatalogSnafu)?
+        else {
+            return Ok(false);
+        };
+        if !is_logical_metric_table(&table) || table.table_info().name == METRICS_EXEMPLARS_TABLE {
+            return Ok(false);
+        }
+        let info = table.table_info();
+        let Some(physical_name) = info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+            .filter(|name| !name.is_empty())
+        else {
+            return Ok(false);
+        };
+        let Some(physical) = self
+            .catalog_manager
+            .table(&target.catalog, &target.schema, physical_name, Some(ctx))
+            .await
+            .context(CatalogSnafu)?
+        else {
+            return Ok(false);
+        };
+        Ok(is_narthex_physical_table(&physical))
+    }
+
+    /// Returns the Narthex metric engine physical tables of a schema.
     ///
     /// Their data regions carry the union of their logical tables' label columns,
-    /// so scanning these covers every metric of the schema.
+    /// so scanning these covers every Narthex metric of the schema.
     async fn physical_metric_tables(
         &self,
         catalog: &str,
@@ -192,7 +233,7 @@ impl Instance {
 
         while let Some(table) = tables.next().await {
             let table = table.context(CatalogSnafu)?;
-            if table.table_info().is_physical_table() {
+            if is_narthex_physical_table(&table) {
                 physical_tables.push(table);
             }
         }
@@ -436,6 +477,20 @@ fn is_logical_metric_table(table: &TableRef) -> bool {
             .contains_key(LOGICAL_TABLE_METADATA_KEY)
 }
 
+/// Returns whether `table` is a metric engine physical table with Narthex
+/// storage.
+fn is_narthex_physical_table(table: &TableRef) -> bool {
+    let info = table.table_info();
+    info.meta.engine == METRIC_ENGINE_NAME
+        && info.is_physical_table()
+        && info
+            .meta
+            .options
+            .extra_options
+            .get(SST_FORMAT_KEY)
+            .is_some_and(|format| format == "narthex")
+}
+
 /// Returns whether a matcher selects a table or schema rather than a label column.
 fn is_selection_matcher(name: &str) -> bool {
     name == FIELD_NAME_LABEL || is_database_selection_label(name)
@@ -662,6 +717,10 @@ mod tests {
     }
 
     fn metric_table_with_schema(physical: bool) -> TableRef {
+        metric_table_with_format(physical, None)
+    }
+
+    fn metric_table_with_format(physical: bool, sst_format: Option<&str>) -> TableRef {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
             ColumnSchema::new("zone", ConcreteDataType::string_datatype(), true),
@@ -694,6 +753,11 @@ mod tests {
             .to_string(),
             "physical_metric".to_string(),
         );
+        if let Some(sst_format) = sst_format {
+            options
+                .extra_options
+                .insert(SST_FORMAT_KEY.to_string(), sst_format.to_string());
+        }
         let meta = TableMetaBuilder::empty()
             .schema(schema)
             .primary_key_indices(vec![0, 1, 4, 5, 6])
@@ -728,6 +792,21 @@ mod tests {
             vec!["host".to_string(), "zone".to_string()]
         );
         assert!(!is_logical_metric_table(&metric_table_with_schema(true)));
+    }
+
+    #[test]
+    fn narthex_physical_table_requires_narthex_format() {
+        assert!(is_narthex_physical_table(&metric_table_with_format(
+            true,
+            Some("narthex")
+        )));
+        for table in [
+            metric_table_with_format(true, Some("flat")),
+            metric_table_with_format(true, None),
+            metric_table_with_format(false, Some("narthex")),
+        ] {
+            assert!(!is_narthex_physical_table(&table));
+        }
     }
 
     #[test]

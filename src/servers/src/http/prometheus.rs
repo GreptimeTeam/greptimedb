@@ -76,7 +76,6 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME,
 };
-use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::TableRef;
 use table::metadata::TableInfo;
 use table::requests::{
@@ -960,7 +959,9 @@ pub async fn labels_query(
         old_queries,
         ordinary_selectors,
         exact_scans,
-    } = try_call_return_response!(route_selector_queries(&handler, &query_ctx, queries).await);
+    } = try_call_return_response!(
+        route_selector_queries(&handler, &query_ctx, queries, false).await
+    );
 
     let prom_queries = if old_queries.is_empty() {
         Vec::new()
@@ -2184,7 +2185,9 @@ pub async fn label_values_query(
                 metric.as_str(),
             );
             let metric = if try_call_return_response!(
-                target_is_narthex(&handler, &query_ctx, &target).await
+                handler
+                    .is_narthex_logical_metric(target.clone(), &query_ctx)
+                    .await
             ) {
                 LabelValueMetric::Discovered(metric)
             } else {
@@ -2372,29 +2375,34 @@ fn parse_optional_promql_timestamp(timestamp: Option<&str>) -> Result<Option<Sys
         .transpose()
 }
 
-/// Resolves the authorized logical metric table names matching `name_matchers`
-/// in `schema`.
+/// Resolves the authorized Narthex logical metric table names matching
+/// `name_matchers` in `schema`.
 ///
 /// `name_matchers` holds one `__name__` matcher list per selector alternative.
 /// A selector matches when all matchers in any one of its lists are satisfied.
 /// An empty list (or an empty inner list) matches every metric name. Candidates
-/// are authorized by [`readable_metadata_tables`], then reduced to logical
-/// metric tables so non-metric and internal tables are never scanned.
+/// are authorized by [`readable_metadata_tables`], then reduced to Narthex
+/// logical metric tables so non-metric, internal and non-Narthex tables are
+/// never scanned.
 async fn readable_logical_metric_names(
     query_ctx: &QueryContextRef,
     handler: &PrometheusHandlerRef,
     schema: &str,
     name_matchers: &[Vec<Matcher>],
 ) -> Result<Vec<String>> {
-    let tables = readable_metadata_tables(query_ctx, handler, schema, name_matchers).await?;
-    let mut names = tables
-        .into_iter()
-        .filter(|table| {
-            !is_internal_metric_table(table)
-                && is_prometheus_metric_table(table.table_info().as_ref())
-        })
-        .map(|table| table.table_info().name.clone())
-        .collect::<Vec<_>>();
+    let mut names = Vec::new();
+    for table in readable_metadata_tables(query_ctx, handler, schema, name_matchers).await? {
+        if is_internal_metric_table(&table)
+            || !is_prometheus_metric_table(table.table_info().as_ref())
+        {
+            continue;
+        }
+        let name = table.table_info().name.clone();
+        let target = PermissionTableTarget::new(query_ctx.current_catalog(), schema, &name);
+        if handler.is_narthex_logical_metric(target, query_ctx).await? {
+            names.push(name);
+        }
+    }
     names.sort_unstable();
     names.dedup();
     Ok(names)
@@ -2563,70 +2571,11 @@ fn is_logical_metric_table(table: &TableRef) -> bool {
         && is_prometheus_metric_table(info.as_ref())
 }
 
-/// Whether the logical metric table `table` is stored by a Narthex physical
-/// table in the same catalog and schema.
-async fn is_narthex_logical_metric(
-    handler: &PrometheusHandlerRef,
-    query_ctx: &QueryContextRef,
-    catalog: &str,
-    schema: &str,
-    table: &TableRef,
-) -> Result<bool> {
-    if !is_logical_metric_table(table) {
-        return Ok(false);
-    }
-    let info = table.table_info();
-    let Some(physical_name) = info
-        .meta
-        .options
-        .extra_options
-        .get(LOGICAL_TABLE_METADATA_KEY)
-        .filter(|name| !name.is_empty())
-    else {
-        return Ok(false);
-    };
-    let Some(physical) = handler
-        .catalog_manager()
-        .table(catalog, schema, physical_name, Some(query_ctx))
-        .await?
-    else {
-        return Ok(false);
-    };
-    let physical_info = physical.table_info();
-    Ok(physical_info.meta.engine == METRIC_ENGINE_NAME
-        && physical_info.is_physical_table()
-        && physical_info
-            .meta
-            .options
-            .extra_options
-            .get(SST_FORMAT_KEY)
-            .is_some_and(|format| format == "narthex"))
-}
-
-async fn target_is_narthex(
-    handler: &PrometheusHandlerRef,
-    query_ctx: &QueryContextRef,
-    target: &PermissionTableTarget,
-) -> Result<bool> {
-    let Some(table) = handler
-        .catalog_manager()
-        .table(
-            &target.catalog,
-            &target.schema,
-            &target.table,
-            Some(query_ctx),
-        )
-        .await?
-    else {
-        return Ok(false);
-    };
-    is_narthex_logical_metric(handler, query_ctx, &target.catalog, &target.schema, &table).await
-}
-
 async fn route_regex_selector(
     handler: &PrometheusHandlerRef,
     query_ctx: &QueryContextRef,
     regex: RegexMetricSelector,
+    legacy_expansion: bool,
     routed: &mut RoutedSelectors,
 ) -> Result<()> {
     let name_matchers = vec![regex.name_matcher];
@@ -2639,24 +2588,20 @@ async fn route_regex_selector(
     .await?;
     for table in tables.iter().filter(|table| is_logical_metric_table(table)) {
         let name = table.table_info().name.clone();
-        if is_narthex_logical_metric(
-            handler,
-            query_ctx,
+        let target = PermissionTableTarget::new(
             query_ctx.current_catalog(),
-            &regex.schema,
-            table,
-        )
-        .await?
+            regex.schema.as_str(),
+            name.as_str(),
+        );
+        if handler
+            .is_narthex_logical_metric(target.clone(), query_ctx)
+            .await?
         {
             routed.exact_scans.push(OrdinarySelectorScan {
-                target: PermissionTableTarget::new(
-                    query_ctx.current_catalog(),
-                    regex.schema.as_str(),
-                    name.as_str(),
-                ),
+                target,
                 matchers: regex.matchers.clone(),
             });
-        } else {
+        } else if legacy_expansion {
             // Replaying the regex would rediscover targets filtered out by authorization.
             let mut expr = PromqlExpr::VectorSelector(regex.selector.clone());
             update_metric_name_matcher(&mut expr, &name);
@@ -2668,29 +2613,27 @@ async fn route_regex_selector(
 
 /// Splits `match[]` queries between the metadata scan path and the PromQL path.
 ///
-/// Exact metric selectors join the scan path when the same request also carries
-/// a nameless ordinary selector, or when their table is a Narthex logical
-/// metric table. A simple `__name__` regex expands to its authorized targets:
-/// Narthex tables are scanned, while any non-Narthex target keeps an exact
-/// PromQL query. Explicit targets are authorized before any table is looked up.
+/// Exact metric selectors join the scan path only when their table is a Narthex
+/// logical metric table. A simple `__name__` regex expands to its authorized
+/// targets: Narthex tables are scanned, while any non-Narthex target keeps an
+/// exact PromQL query when `legacy_regex_expansion` is set. Explicit targets
+/// are authorized before any table is looked up.
 async fn route_selector_queries(
     handler: &PrometheusHandlerRef,
     query_ctx: &QueryContextRef,
     queries: Vec<String>,
+    legacy_regex_expansion: bool,
 ) -> Result<RoutedSelectors> {
-    let mut classified = Vec::with_capacity(queries.len());
+    let mut classified = Vec::new();
     let mut has_exact = false;
-    let mut has_ordinary = false;
     let mut has_regex = false;
     for query in queries {
         let selector = classify_selector_query(query, query_ctx)?;
         has_exact |= matches!(selector, SelectorQuery::Exact(_));
-        has_ordinary |= matches!(selector, SelectorQuery::Ordinary(_));
         has_regex |= matches!(selector, SelectorQuery::Regex(_));
         classified.push(selector);
     }
 
-    let mixed = has_exact && has_ordinary;
     if has_exact || has_regex {
         handler.check_query_permission(&[], query_ctx).await?;
     }
@@ -2727,24 +2670,10 @@ async fn route_selector_queries(
                     exact.schema.as_str(),
                     exact.metric.as_str(),
                 );
-                let scan = if mixed {
-                    handler
-                        .catalog_manager()
-                        .table(
-                            query_ctx.current_catalog(),
-                            &exact.schema,
-                            &exact.metric,
-                            Some(query_ctx),
-                        )
-                        .await?
-                        .is_some_and(|table| {
-                            !is_internal_metric_table(&table)
-                                && is_prometheus_metric_table(table.table_info().as_ref())
-                        })
-                } else {
-                    target_is_narthex(handler, query_ctx, &target).await?
-                };
-                if scan {
+                if handler
+                    .is_narthex_logical_metric(target.clone(), query_ctx)
+                    .await?
+                {
                     routed.exact_scans.push(OrdinarySelectorScan {
                         target,
                         matchers: exact.matchers,
@@ -2754,7 +2683,14 @@ async fn route_selector_queries(
                 }
             }
             SelectorQuery::Regex(regex) => {
-                route_regex_selector(handler, query_ctx, regex, &mut routed).await?
+                route_regex_selector(
+                    handler,
+                    query_ctx,
+                    regex,
+                    legacy_regex_expansion,
+                    &mut routed,
+                )
+                .await?
             }
             SelectorQuery::Promql(query) => routed.old_queries.push(query),
         }
@@ -3342,7 +3278,9 @@ pub async fn series_query(
         old_queries,
         ordinary_selectors,
         exact_scans,
-    } = try_call_return_response!(route_selector_queries(&handler, &query_ctx, queries).await);
+    } = try_call_return_response!(
+        route_selector_queries(&handler, &query_ctx, queries, true).await
+    );
 
     let mut series = Vec::new();
     let mut merge_map = HashMap::new();
@@ -3517,6 +3455,7 @@ mod tests {
     use datatypes::vectors::{StringVector, StructVector};
     use itertools::Itertools;
     use promql_parser::parser::value::ValueType;
+    use store_api::mito_engine_options::SST_FORMAT_KEY;
     use table::metadata::{TableInfoBuilder, TableMetaBuilder, TableType, TableVersion};
     use table::requests::{
         SEMANTIC_METRIC_TEMPORALITY, SEMANTIC_METRIC_TYPE, SEMANTIC_METRIC_UNIT, TableOptions,
@@ -3703,6 +3642,59 @@ mod tests {
         ) -> Result<Vec<String>> {
             self.label_lookups.lock().unwrap().push(matchers);
             Ok(self.label_metric_names.clone())
+        }
+
+        async fn is_narthex_logical_metric(
+            &self,
+            target: PermissionTableTarget,
+            query_ctx: &QueryContextRef,
+        ) -> Result<bool> {
+            let Some(table) = self
+                .catalog_manager
+                .table(
+                    &target.catalog,
+                    &target.schema,
+                    &target.table,
+                    Some(query_ctx),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let info = table.table_info();
+            if info.meta.engine != METRIC_ENGINE_NAME || info.is_physical_table() {
+                return Ok(false);
+            }
+            let Some(physical_name) = info
+                .meta
+                .options
+                .extra_options
+                .get(LOGICAL_TABLE_METADATA_KEY)
+                .filter(|name| !name.is_empty())
+            else {
+                return Ok(false);
+            };
+            let Some(physical) = self
+                .catalog_manager
+                .table(
+                    &target.catalog,
+                    &target.schema,
+                    physical_name,
+                    Some(query_ctx),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let physical_info = physical.table_info();
+            Ok(physical_info.meta.engine == METRIC_ENGINE_NAME
+                && physical_info.is_physical_table()
+                && physical_info
+                    .meta
+                    .options
+                    .extra_options
+                    .get(SST_FORMAT_KEY)
+                    .is_some_and(|format| format == "narthex"))
         }
 
         async fn query_label_values(
@@ -5229,6 +5221,32 @@ mod tests {
                 })
                 .unwrap();
         }
+        let mut physical = test_table_info(
+            1023,
+            "physical_metric_table",
+            DEFAULT_SCHEMA_NAME,
+            DEFAULT_CATALOG_NAME,
+            Arc::new(Schema::new(vec![])),
+        );
+        physical.meta.engine = METRIC_ENGINE_NAME.to_string();
+        physical.meta.options.extra_options.insert(
+            store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY.to_string(),
+            String::new(),
+        );
+        physical
+            .meta
+            .options
+            .extra_options
+            .insert(SST_FORMAT_KEY.to_string(), "narthex".to_string());
+        manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "physical_metric_table".to_string(),
+                table_id: 1023,
+                table: EmptyTable::from_table_info(&physical),
+            })
+            .unwrap();
         test_prometheus_handler(manager, deny_operation, denied_table)
     }
 
@@ -5545,9 +5563,12 @@ mod tests {
         assert_eq!(handler.queries.lock().unwrap().len(), 2);
         assert_eq!(
             *handler.label_lookups.lock().unwrap(),
-            vec![vec![Matcher::new(MatchOp::Equal, "job", "demo")]]
+            vec![
+                Vec::<Matcher>::new(),
+                vec![Matcher::new(MatchOp::Equal, "job", "demo")]
+            ]
         );
-        assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
+        assert!(handler.ordered_outputs.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -5721,6 +5742,7 @@ mod tests {
             &handler,
             &ctx,
             vec![r#"{__name__=~"pq_requests|denied",job="demo"}"#.to_string()],
+            true,
         )
         .await
         .unwrap();
@@ -5734,10 +5756,14 @@ mod tests {
         );
         assert!(query.contains(r#"job="demo""#), "{query}");
 
-        let routed =
-            route_selector_queries(&handler, &ctx, vec![r#"{__name__=~"denied"}"#.to_string()])
-                .await
-                .unwrap();
+        let routed = route_selector_queries(
+            &handler,
+            &ctx,
+            vec![r#"{__name__=~"denied"}"#.to_string()],
+            true,
+        )
+        .await
+        .unwrap();
         assert!(routed.old_queries.is_empty());
         assert!(routed.exact_scans.is_empty());
         assert!(routed.ordinary_selectors.is_empty());
@@ -5789,6 +5815,140 @@ mod tests {
             *handler.label_lookups.lock().unwrap(),
             vec![vec![Matcher::new(MatchOp::Equal, "job", "demo")]]
         );
+    }
+
+    #[tokio::test]
+    async fn narthex_discovery_excludes_flat_candidates() {
+        let handler = narthex_selector_test_handler(false, None);
+        let selector = r#"{job=~"demo|flat"}"#;
+        let response = query_labels_response(handler.clone(), vec![selector]).await;
+        assert_eq!(
+            response.data,
+            PrometheusResponse::Labels(vec![METRIC_NAME_LABEL.to_string(), "host".to_string()])
+        );
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["nx_errors".to_string(), "nx_requests".to_string()]
+        );
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_value_metrics.lock().unwrap().clear();
+        let response = query_label_values_response(handler.clone(), "host", vec![selector]).await;
+        assert_eq!(
+            response.data,
+            PrometheusResponse::LabelValues(vec![
+                "nx_errors".to_string(),
+                "nx_requests".to_string()
+            ])
+        );
+        assert_eq!(
+            *handler.label_value_metrics.lock().unwrap(),
+            vec![
+                LabelValueMetric::Discovered("nx_errors".to_string()),
+                LabelValueMetric::Discovered("nx_requests".to_string())
+            ]
+        );
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_value_metrics.lock().unwrap().clear();
+        for response in [
+            query_series_response(handler.clone(), vec![r#"{job="flat"}"#]).await,
+            query_labels_response(handler.clone(), vec![r#"{job="flat"}"#]).await,
+        ] {
+            assert!(response.status_code.is_none(), "{:?}", response.error);
+        }
+        let response =
+            query_label_values_response(handler.clone(), "host", vec![r#"{job="flat"}"#]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert!(
+            handler
+                .queries
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|name| name != "pq_requests")
+        );
+        assert!(
+            handler
+                .label_value_metrics
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|metric| metric.name() != "pq_requests")
+        );
+    }
+
+    #[tokio::test]
+    async fn labels_name_regex_discovery_excludes_flat_candidates() {
+        let handler = narthex_selector_test_handler(false, None);
+        let selector = r#"{__name__=~"(nx|pq)_requests", job="demo"}"#;
+        let response = query_labels_response(handler.clone(), vec![selector]).await;
+        assert_eq!(
+            response.data,
+            PrometheusResponse::Labels(vec![METRIC_NAME_LABEL.to_string(), "host".to_string()])
+        );
+        assert!(handler.ordered_outputs.lock().unwrap().is_empty());
+        assert_eq!(
+            *handler.queries.lock().unwrap(),
+            vec!["nx_requests".to_string()]
+        );
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_lookups.lock().unwrap().clear();
+        handler.ordered_outputs.lock().unwrap().clear();
+        let response = query_series_response(handler.clone(), vec![selector]).await;
+        assert!(response.status_code.is_none(), "{:?}", response.error);
+        assert_eq!(handler.ordered_outputs.lock().unwrap().len(), 1);
+        assert!(
+            handler
+                .queries
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|query| query.contains("pq_requests"))
+        );
+
+        handler.queries.lock().unwrap().clear();
+        handler.label_value_metrics.lock().unwrap().clear();
+        let regex = r#"{__name__=~"(nx|pq)_requests"}"#;
+        let response = query_label_values_response(handler.clone(), "host", vec![regex]).await;
+        assert_eq!(
+            response.data,
+            PrometheusResponse::LabelValues(vec!["nx_requests".to_string()])
+        );
+        assert_eq!(
+            *handler.label_value_metrics.lock().unwrap(),
+            vec![LabelValueMetric::Discovered("nx_requests".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_legacy_target_with_nameless_selectors_keeps_old_path() {
+        let handler: PrometheusHandlerRef = narthex_selector_test_handler(false, None);
+        let ctx = Arc::new(selector_context());
+        for matches in [
+            vec!["pq_requests".to_string(), r#"{job="demo"}"#.to_string()],
+            vec![r#"{job="demo"}"#.to_string(), "pq_requests".to_string()],
+        ] {
+            let routed = route_selector_queries(&handler, &ctx, matches, true)
+                .await
+                .unwrap();
+            assert_eq!(routed.old_queries, vec!["pq_requests".to_string()]);
+            assert_eq!(routed.ordinary_selectors.len(), 1);
+            assert!(routed.exact_scans.is_empty());
+        }
+
+        let routed = route_selector_queries(
+            &handler,
+            &ctx,
+            vec!["nx_requests".to_string(), r#"{job="demo"}"#.to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(routed.old_queries.is_empty());
+        assert_eq!(routed.exact_scans.len(), 1);
+        assert_eq!(routed.ordinary_selectors.len(), 1);
     }
 
     #[tokio::test]

@@ -2322,6 +2322,17 @@ impl PrometheusHandler for Instance {
             .context(ExecuteQuerySnafu)
     }
 
+    async fn is_narthex_logical_metric(
+        &self,
+        target: PermissionTableTarget,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<bool> {
+        self.handle_is_narthex_logical_metric(target, ctx)
+            .await
+            .map_err(BoxedError::new)
+            .context(ExecuteQuerySnafu)
+    }
+
     async fn query_label_values(
         &self,
         metric: LabelValueMetric,
