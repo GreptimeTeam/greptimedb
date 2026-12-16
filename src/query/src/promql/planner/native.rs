@@ -573,50 +573,58 @@ impl PromPlanner {
         )))
     }
 
-    /// Combines compatible discovered logical metric scans on one physical table into one scan
-    /// carrying a shared `__table_id IN (...)` predicate and one matcher condition over the union
-    /// of their tags. Singleton and incompatible scans keep their existing per-table plans.
+    /// Adds one discovered logical metric to the scan group it shares with compatible metrics,
+    /// rejecting a selector that would plan more than [`MAX_DISCOVERED_SCANS`] independent scans.
+    fn push_discovered_source(
+        &self,
+        groups: &mut Vec<Vec<DiscoveredSource>>,
+        keyed: &mut std::collections::BTreeMap<DiscoveredGroupKey, usize>,
+        entry: DiscoveredSource,
+    ) -> Result<()> {
+        let key = match (&entry.scan, entry.verified_logical_id) {
+            (LogicalPlan::TableScan(scan), Some(_)) => {
+                let table = self.table_from_source(&scan.source)?;
+                let info = table.table_info();
+                if info.meta.engine == METRIC_ENGINE_NAME && info.is_physical_table() {
+                    Some(DiscoveredGroupKey {
+                        catalog: info.catalog_name.clone(),
+                        schema: info.schema_name.clone(),
+                        table_id: info.ident.table_id,
+                        time: entry.time.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(key) = &key
+            && let Some(&index) = keyed.get(key)
+        {
+            groups[index].push(entry);
+            return Ok(());
+        }
+        if groups.len() >= MAX_DISCOVERED_SCANS {
+            return Err(DataFusionError::Plan(format!(
+                "the selector plans more than {MAX_DISCOVERED_SCANS} independent scans; narrow it"
+            )))
+            .context(DataFusionPlanningSnafu);
+        }
+        if let Some(key) = key {
+            keyed.insert(key, groups.len());
+        }
+        groups.push(vec![entry]);
+        Ok(())
+    }
+
+    /// Builds one source per group of compatible discovered logical metrics.
     fn merge_discovered_sources(
         &self,
-        discovered: Vec<DiscoveredSource>,
+        groups: Vec<Vec<DiscoveredSource>>,
         fields: &[String],
         matchers: &Matchers,
         alternative_groups: &[AlternativeGroup],
     ) -> Result<LogicalPlan> {
-        let mut groups: Vec<Vec<DiscoveredSource>> = Vec::new();
-        let mut keyed: std::collections::BTreeMap<DiscoveredGroupKey, usize> =
-            std::collections::BTreeMap::new();
-        for entry in discovered {
-            let key = match (&entry.scan, entry.verified_logical_id) {
-                (LogicalPlan::TableScan(scan), Some(_)) => {
-                    let table = self.table_from_source(&scan.source)?;
-                    let info = table.table_info();
-                    if info.meta.engine == METRIC_ENGINE_NAME && info.is_physical_table() {
-                        Some(DiscoveredGroupKey {
-                            catalog: info.catalog_name.clone(),
-                            schema: info.schema_name.clone(),
-                            table_id: info.ident.table_id,
-                            time: entry.time.clone(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(key) = key {
-                if let Some(&index) = keyed.get(&key) {
-                    groups[index].push(entry);
-                } else {
-                    let index = groups.len();
-                    keyed.insert(key, index);
-                    groups.push(vec![entry]);
-                }
-            } else {
-                groups.push(vec![entry]);
-            }
-        }
-
         let mut plans = Vec::with_capacity(groups.len());
         for entries in groups {
             let plan = match entries.as_slice() {
@@ -1568,13 +1576,6 @@ impl PromPlanner {
                                     .any(keeps))
                     });
                     metrics.sort_by_key(|table| table.table_info().name.clone());
-                    if metrics.len() > MAX_DISCOVERED_METRICS {
-                        return Err(DataFusionError::Plan(format!(
-                            "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
-                            metrics.len()
-                        )))
-                        .context(DataFusionPlanningSnafu);
-                    }
                     if metrics.is_empty() {
                         // Planned as an empty input: the existing planner would raise
                         // `TableNameNotFound`. Its fields come from the `__field__` matcher; a
@@ -1593,7 +1594,9 @@ impl PromPlanner {
                         )?);
                         continue;
                     }
-                    let mut discovered = Vec::with_capacity(metrics.len());
+                    let mut groups: Vec<Vec<DiscoveredSource>> = Vec::new();
+                    let mut group_keys = std::collections::BTreeMap::new();
+                    let mut discovered_count = 0usize;
                     let mut expected_fields: Option<Vec<String>> = None;
                     let mut selector_schema: Option<Arc<SeriesSchema>> = None;
                     let mut selector_time: Option<String> = None;
@@ -1667,13 +1670,18 @@ impl PromPlanner {
                         discovered_split_series |= split_series;
                         discovered_keys_survive &= keys_survive;
                         selector_tags.extend(tags.iter().cloned());
-                        discovered.push(DiscoveredSource {
-                            scan,
-                            verified_logical_id,
-                            metric,
-                            tags,
-                            time,
-                        });
+                        discovered_count += 1;
+                        self.push_discovered_source(
+                            &mut groups,
+                            &mut group_keys,
+                            DiscoveredSource {
+                                scan,
+                                verified_logical_id,
+                                metric,
+                                tags,
+                                time,
+                            },
+                        )?;
                     }
                     let (Some(schema), Some(fields), Some(time)) =
                         (selector_schema, expected_fields, selector_time)
@@ -1682,13 +1690,13 @@ impl PromPlanner {
                     };
                     selector_tags.sort();
                     selector_tags.dedup();
-                    let metric = if discovered.len() == 1 {
+                    let metric = if discovered_count == 1 {
                         selector_metric
                     } else {
                         None
                     };
                     let plan = self.merge_discovered_sources(
-                        discovered,
+                        groups,
                         &fields,
                         &matchers,
                         &alternatives.groups,
@@ -3237,8 +3245,8 @@ pub(crate) fn same_table_scans<'a>(plans: impl IntoIterator<Item = &'a LogicalPl
     })
 }
 
-/// The most metric tables one discovered selector will scan; more is a planning error.
-const MAX_DISCOVERED_METRICS: usize = 1024;
+/// The most independent scans one discovered selector may plan; more is a planning error.
+const MAX_DISCOVERED_SCANS: usize = 1024;
 
 /// What a selector reads, and the rows each of its `or` alternatives keeps.
 ///

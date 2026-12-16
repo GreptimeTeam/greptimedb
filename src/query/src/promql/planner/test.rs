@@ -979,11 +979,27 @@ async fn build_test_table_provider_with_tsid_tag_names(
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
 ) -> DfTableSourceProvider {
+    build_test_table_provider_with_tsid_tag_names_and_physical_metadata(
+        table_specs,
+        tag_names,
+        logical_field_order,
+        true,
+    )
+    .await
+}
+
+async fn build_test_table_provider_with_tsid_tag_names_and_physical_metadata(
+    table_specs: &[((String, String), usize, usize)],
+    tag_names: &[Vec<String>],
+    logical_field_order: Option<&[usize]>,
+    physical_metadata: bool,
+) -> DfTableSourceProvider {
     build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
         table_specs,
         tag_names,
         logical_field_order,
         &vec!["timestamp".to_string(); table_specs.len()],
+        physical_metadata,
     )
     .await
 }
@@ -993,12 +1009,14 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_field_order_and_time
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
     logical_times: &[String],
+    physical_metadata: bool,
 ) -> DfTableSourceProvider {
     build_test_table_provider_with_tsid_tag_fields_and_ctx(
         table_specs,
         tag_names,
         logical_field_order,
         logical_times,
+        physical_metadata,
         QueryContext::arc(),
     )
     .await
@@ -1009,6 +1027,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
     logical_times: &[String],
+    physical_metadata: bool,
     base_ctx: QueryContextRef,
 ) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
@@ -1078,9 +1097,11 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
         let schema = Arc::new(Schema::new(columns));
         let primary_key_indices = (0..(2 + physical_tag_names.len())).collect::<Vec<_>>();
         let mut options = table::requests::TableOptions::default();
-        options
-            .extra_options
-            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+        if physical_metadata {
+            options
+                .extra_options
+                .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+        }
         let table_meta = TableMetaBuilder::empty()
             .schema(schema)
             .options(options)
@@ -1215,6 +1236,13 @@ thread_local! {
 }
 
 async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
+    metric_discovery_provider_with_physical_metadata(names, true).await
+}
+
+async fn metric_discovery_provider_with_physical_metadata(
+    names: &[&str],
+    physical_metadata: bool,
+) -> DfTableSourceProvider {
     let specs = names
         .iter()
         .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), (*name).to_string()), 1, 1))
@@ -1223,7 +1251,13 @@ async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
         .iter()
         .map(|_| vec!["tag_0".to_string()])
         .collect::<Vec<_>>();
-    build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+    build_test_table_provider_with_tsid_tag_names_and_physical_metadata(
+        &specs,
+        &tags,
+        None,
+        physical_metadata,
+    )
+    .await
 }
 
 async fn build_test_table_provider(
@@ -2608,6 +2642,53 @@ async fn native_metric_discovery_shares_compatible_physical_scan() {
     assert!(
         source.tags().iter().any(|tag| tag == "__name__"),
         "{source:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_metric_discovery_limit_counts_grouped_scan_as_one() {
+    let names = (0..=1024)
+        .map(|index| format!("grouped_metric_{index}"))
+        .collect::<Vec<_>>();
+    let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let plan = build_native_fused_plan_with_provider(
+        "{tag_0=\"x\"}",
+        true,
+        metric_discovery_provider(&name_refs).await,
+    )
+    .await;
+    let fused = find_fused_series(&plan).expect("fused plan");
+    let [LogicalPlan::Extension(extension)] = fused.children() else {
+        panic!("the discovered metrics should share one source: {plan:?}");
+    };
+    let source = extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .expect("the discovered input is a raw source");
+    assert_eq!(1025, source.bindings().len(), "{plan:?}");
+}
+
+#[tokio::test]
+async fn native_metric_discovery_limit_refuses_independent_scans() {
+    let names = (0..=1024)
+        .map(|index| format!("independent_metric_{index}"))
+        .collect::<Vec<_>>();
+    let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let err = PromPlanner::stmt_to_plan_with_annotations(
+        metric_discovery_provider_with_physical_metadata(&name_refs, false).await,
+        &build_eval_stmt("{tag_0=\"x\"}"),
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+    .expect_err("more than 1024 independent discovered scans must be refused");
+    assert_eq!(err.status_code(), StatusCode::PlanQuery, "{err:?}");
+    let debug = format!("{err:?}");
+    assert!(
+        debug.contains("1024 independent scans"),
+        "the refusal names the scan limit: {debug}"
     );
 }
 
