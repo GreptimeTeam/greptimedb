@@ -7942,7 +7942,7 @@ async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_o
         .with_frontend_plugins(frontend_plugins)
         .with_datanode_plugins(move |_| {
             let plugins = Plugins::new();
-            let wrapper: PhysicalPlanWrapperRef = Arc::clone(&datanode_observer);
+            let wrapper: PhysicalPlanWrapperRef = datanode_observer.clone();
             plugins.insert(wrapper);
             plugins
         })
