@@ -30,7 +30,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{Column as PhysicalColumn, InListExpr};
 use datatypes::arrow::array::{
     Array, ArrayAccessor, ArrayData, BooleanArray, BooleanBufferBuilder, DictionaryArray,
-    RecordBatch, StringArrayType,
+    RecordBatch, StringArrayType, UInt32Array,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::error::ArrowError;
@@ -308,7 +308,7 @@ impl SimplePredicate {
     }
 }
 
-/// A standalone `col IN (...)` list, answered from a hash set of its literals.
+/// A standalone `col IN (...)` list, answered from its distinct literals.
 ///
 /// Only value types whose equality is exact set membership are admitted: the integers, dates,
 /// booleans, the string variants and timestamps. Floats are declined because this evaluator
@@ -317,12 +317,11 @@ impl SimplePredicate {
 /// rows `NULL` instead of `false`.
 #[derive(Debug, Clone)]
 pub(crate) struct InList {
-    /// The admitted literals in SQL order.
+    /// The admitted literals; a UInt32 list is sorted and deduplicated.
     literals: Vec<ScalarValue>,
-    /// The distinct literals, keyed for the single-value probes of metadata pruning and scalar
-    /// evaluation.
+    /// The distinct literals, keyed for single-value probes outside a UInt32 list.
     members: Arc<HashSet<ScalarValue>>,
-    /// The batch evaluator, built once from the literals in SQL order.
+    /// The batch evaluator, built once from the admitted literals.
     expr: Arc<InListExpr>,
     /// Schema of a plain batch holding the list's value type.
     schema: Arc<Schema>,
@@ -363,6 +362,24 @@ impl InList {
         {
             return None;
         }
+        let is_uint32 = value_type == DataType::UInt32;
+        let values = if is_uint32 {
+            let mut uint32_values = Vec::with_capacity(values.len());
+            for value in &values {
+                let ScalarValue::UInt32(Some(value)) = value else {
+                    return None;
+                };
+                uint32_values.push(*value);
+            }
+            uint32_values.sort_unstable();
+            uint32_values.dedup();
+            uint32_values
+                .into_iter()
+                .map(|value| ScalarValue::UInt32(Some(value)))
+                .collect()
+        } else {
+            values
+        };
         let array = ScalarValue::iter_to_array(values.iter().cloned()).ok()?;
         let schema = Arc::new(Schema::new(vec![Field::new(
             IN_LIST_COLUMN,
@@ -371,7 +388,11 @@ impl InList {
         )]));
         let column = Arc::new(PhysicalColumn::new(IN_LIST_COLUMN, 0));
         let expr = InListExpr::try_new_from_array(column, array, false, &schema).ok()?;
-        let members = values.iter().cloned().collect::<HashSet<_>>();
+        let members = if is_uint32 {
+            HashSet::new()
+        } else {
+            values.iter().cloned().collect::<HashSet<_>>()
+        };
         Some(Self {
             literals: values,
             members: Arc::new(members),
@@ -380,7 +401,7 @@ impl InList {
         })
     }
 
-    /// The admitted literals in SQL order.
+    /// The admitted literals; a UInt32 list is sorted and deduplicated.
     pub(crate) fn literals(&self) -> &[ScalarValue] {
         &self.literals
     }
@@ -422,11 +443,16 @@ impl InList {
     fn evaluate(&self, input: &impl Datum, len: usize) -> Result<BooleanArray> {
         let array = input.get().0;
         if len == 1 {
-            // One value: a hash probe is O(1), with no one-row batch to build.
+            // One value: a membership probe is O(1), with no one-row batch to build.
             let value = ScalarValue::try_from_array(array, 0)
                 .map_err(datafusion_error_to_arrow)
                 .context(ArrowComputeSnafu)?;
             return Ok(BooleanArray::from(vec![self.contains(&value)?]));
+        }
+        if self.value_type() == &DataType::UInt32
+            && let Some(array) = array.as_any().downcast_ref::<UInt32Array>()
+        {
+            return Ok(self.uint32_mask(array));
         }
 
         // A dictionary batch keeps its own type in the batch schema; the static filter unwraps it
@@ -466,6 +492,23 @@ impl InList {
             .context(ArrowComputeSnafu)
     }
 
+    fn uint32_mask(&self, array: &UInt32Array) -> BooleanArray {
+        let mut matched = BooleanBufferBuilder::new(array.len());
+        for (index, &value) in array.values().iter().enumerate() {
+            matched.append(array.is_valid(index) && self.uint32_contains(value));
+        }
+        BooleanArray::new(matched.finish(), array.nulls().cloned())
+    }
+
+    fn uint32_contains(&self, value: u32) -> bool {
+        self.literals
+            .binary_search_by(|literal| match literal {
+                ScalarValue::UInt32(Some(literal)) => literal.cmp(&value),
+                _ => unreachable!("a UInt32 IN list holds only UInt32 literals"),
+            })
+            .is_ok()
+    }
+
     /// Probes one value; a `NULL` of the list's type is not a match.
     ///
     /// A value of another type is an invalid comparison, as it is for the `cmp` kernels: Arrow
@@ -484,7 +527,15 @@ impl InList {
             )))
             .context(ArrowComputeSnafu);
         }
-        Ok(!value.is_null() && self.members.contains(value))
+        if value.is_null() {
+            return Ok(false);
+        }
+        if let ScalarValue::UInt32(Some(id)) = value
+            && self.value_type() == &DataType::UInt32
+        {
+            return Ok(self.uint32_contains(*id));
+        }
+        Ok(self.members.contains(value))
     }
 }
 
@@ -809,11 +860,38 @@ mod tests {
             None,
             Some(13),
             Some(14),
+            Some(511),
+            Some(512),
         ]));
+        let assert_matches = |evaluator: &SimpleFilterEvaluator, expected: &[bool]| {
+            let nullable = evaluator.predicate.evaluate(&input, input.len()).unwrap();
+            assert!(
+                nullable.is_null(2),
+                "IN must keep SQL null until the scan mask"
+            );
+            let mask = evaluator.evaluate_array(&input).unwrap();
+            assert_eq!(mask, BooleanBuffer::from(expected.to_vec()));
+            for (i, matched) in mask.iter().enumerate() {
+                let scalar = ScalarValue::try_from_array(&input, i).unwrap();
+                assert_eq!(evaluator.evaluate_scalar(&scalar).unwrap(), matched);
+            }
+        };
+        assert_matches(&evaluator, &[false, true, false, true, false, false, false]);
+
+        let mut literals = Vec::new();
+        for value in (0..512u32).rev() {
+            literals.push(lit(value));
+            if value % 7 == 0 {
+                literals.push(lit(value));
+            }
+        }
+        let large = col("__table_id").in_list(literals, false);
+        let large = SimpleFilterEvaluator::try_new_with_column_type(&large, &column_type).unwrap();
         assert_eq!(
-            evaluator.evaluate_array(&input).unwrap(),
-            BooleanBuffer::from(vec![false, true, false, true, false])
+            large.literal_list_values().unwrap(),
+            (0..512u32).map(Value::UInt32).collect::<Vec<_>>()
         );
+        assert_matches(&large, &[true, true, false, true, true, true, false]);
 
         let mixed = in_list.clone().or(col("__table_id").eq(lit(14u32)));
         let mixed = SimpleFilterEvaluator::try_new_with_column_type(&mixed, &column_type).unwrap();
