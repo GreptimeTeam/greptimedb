@@ -2215,56 +2215,7 @@ impl PrometheusHandler for Instance {
         schema: &str,
         query_ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
-        let checker = self.plugins.get::<PermissionCheckerRef>();
-        if !checker.as_ref().uses_table_targets() {
-            let Some(metric) = metric_names.first() else {
-                return Ok(metric_names);
-            };
-            let target =
-                PermissionTableTarget::new(query_ctx.current_catalog(), schema, metric.as_str());
-            let result = checker
-                .as_ref()
-                .check_permission_with_table_targets(
-                    query_ctx.current_user(),
-                    PermissionReq::Action(PROMQL_QUERY),
-                    PermissionTableTargets::resolved(vec![target]),
-                    Some(schema),
-                )
-                .context(AuthSnafu);
-            return match result {
-                Ok(_) => Ok(metric_names),
-                Err(error)
-                    if error.status_code()
-                        == common_error::status_code::StatusCode::PermissionDenied =>
-                {
-                    Ok(Vec::new())
-                }
-                Err(error) => Err(error),
-            };
-        }
-
-        let mut allowed = Vec::with_capacity(metric_names.len());
-        for metric in metric_names {
-            let target =
-                PermissionTableTarget::new(query_ctx.current_catalog(), schema, metric.as_str());
-            match checker
-                .as_ref()
-                .check_permission_with_table_targets(
-                    query_ctx.current_user(),
-                    PermissionReq::Action(PROMQL_QUERY),
-                    PermissionTableTargets::resolved(vec![target]),
-                    Some(schema),
-                )
-                .context(AuthSnafu)
-            {
-                Ok(_) => allowed.push(metric),
-                Err(error)
-                    if error.status_code()
-                        == common_error::status_code::StatusCode::PermissionDenied => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(allowed)
+        promql::filter_metadata_metric_names(self, metric_names, schema, query_ctx).await
     }
 
     async fn filter_metadata_schema_names(
@@ -2272,28 +2223,7 @@ impl PrometheusHandler for Instance {
         schema_names: Vec<String>,
         query_ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
-        let checker = self.plugins.get::<PermissionCheckerRef>();
-        let mut allowed = Vec::with_capacity(schema_names.len());
-        for schema in schema_names {
-            match checker
-                .as_ref()
-                .check_permission(
-                    query_ctx.current_user(),
-                    PermissionReq::SchemaRead {
-                        catalog: query_ctx.current_catalog(),
-                        schema: &schema,
-                    },
-                )
-                .context(AuthSnafu)
-            {
-                Ok(_) => allowed.push(schema),
-                Err(error)
-                    if error.status_code()
-                        == common_error::status_code::StatusCode::PermissionDenied => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(allowed)
+        promql::filter_metadata_schema_names(self, schema_names, query_ctx).await
     }
 
     async fn query_metric_names(
