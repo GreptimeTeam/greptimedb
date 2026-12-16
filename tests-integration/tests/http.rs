@@ -9990,9 +9990,17 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
 
 pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
-    let (app, mut guard) =
-        setup_test_prom_app_with_frontend(store_type, "prom_narthex_series_discovery").await;
-    let client = TestClient::new(app).await;
+    let route = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_series_discovery",
+    )
+    .with_default_store_type(store_type)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
 
     prom_write(
         &client,
@@ -10300,7 +10308,12 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(vec![flat.clone()], series_of(&body), "{body}");
 
-    let mut both_formats = vec![flat, req_a.clone(), req_b.clone(), req_other.clone()];
+    let mut both_formats = vec![
+        flat.clone(),
+        req_a.clone(),
+        req_b.clone(),
+        req_other.clone(),
+    ];
     both_formats.sort();
     let (status, body) = get(
         &client,
@@ -10310,6 +10323,7 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(both_formats, series_of(&body), "{body}");
 
+    route.take_promql_executions();
     let (status, body) = get(
         &client,
         r#"/v1/prometheus/api/v1/labels?match[]={__name__=~"^(nx_requests|nx_errors|nx_flat)$",job=~"demo|flat"}&start=1&end=10"#,
@@ -10317,7 +10331,7 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     .await;
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(
-        r#"{"status":"success","data":["__name__","job","pod","region","zone"]}"#, body,
+        r#"{"status":"success","data":["__name__","job","pod","zone"]}"#, body,
         "{body}"
     );
     let (status, body) = get(
@@ -10327,11 +10341,47 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     .await;
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(
-        r#"{"status":"success","data":["demo","flat","other"]}"#, body,
+        r#"{"status":"success","data":["demo","other"]}"#, body,
         "{body}"
     );
 
-    guard.remove_all().await;
+    let mut narthex_demo = vec![req_a.clone(), req_b.clone(), err_a.clone()];
+    narthex_demo.sort();
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job=~"demo|flat"}&start=1&end=10"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(narthex_demo, series_of(&body), "{body}");
+
+    for path in [
+        r#"/v1/prometheus/api/v1/series?match[]={job="flat"}&start=1&end=10"#,
+        r#"/v1/prometheus/api/v1/labels?match[]={job="flat"}&start=1&end=10"#,
+        r#"/v1/prometheus/api/v1/label/job/values?match[]={job="flat"}&start=1&end=10"#,
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(r#"{"status":"success","data":[]}"#, body, "{path}");
+    }
+    assert_eq!(
+        0,
+        route.take_promql_executions(),
+        "nameless discovery with a flat table present must not execute PromQL"
+    );
+
+    let mut mixed_flat = narthex_demo;
+    mixed_flat.push(flat);
+    mixed_flat.sort();
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_flat&match[]={job="demo"}&start=1&end=10"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(mixed_flat, series_of(&body), "{body}");
+
+    instance.guard.remove_all().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10442,6 +10492,24 @@ async fn test_prometheus_name_regex_permission_filtering() {
             &format!("{path}?match[]={combined_regex}&start=1&end=10"),
         )
         .await;
+        assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
+        let expected = match endpoint {
+            "labels" | "label values" => json!({"status": "success", "data": []}),
+            "series" => json!({
+                "status": "success",
+                "data": [{"__name__": "nx_flat", "job": "flat", "region": "region_a"}],
+            }),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            expected,
+            serde_json::from_str::<Value>(&body).unwrap(),
+            "{endpoint}: {body}"
+        );
+    }
+
+    for (endpoint, path) in endpoints {
+        let (status, body) = get(&client, &format!("{path}?match[]=nx_flat&start=1&end=10")).await;
         assert_eq!(StatusCode::OK, status, "{endpoint}: {body}");
         let expected = match endpoint {
             "labels" => json!({"status": "success", "data": ["__name__", "job", "region"]}),
