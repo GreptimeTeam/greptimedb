@@ -11068,6 +11068,12 @@ async fn native_promql_discovery_names_each_metric_it_reads() {
     observer.clear();
     let (columns, rows) =
         native_labelled_rows(discovery_query(&instance, "{job=\"api\"}").await).await;
+    assert_eq!(
+        observed_series_scans(&observer).len(),
+        1,
+        "the discovered selector reads the one physical table through one series scan: \
+         {columns:?} {rows:?}"
+    );
     assert!(
         observed_physical_nodes(&observer)
             .into_iter()
@@ -11124,10 +11130,11 @@ async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
     let query = r#"{__name__=~"^(native_ht_alpha|native_ht_beta)$", job="api", pod!="excluded"}"#;
     observer.clear();
     let (columns, rows) = native_labelled_rows(discovery_query(&instance, query).await).await;
-    let scan_count = observed_series_scans(&observer).len();
-    common_telemetry::info!(
-        "native_promql_discovery_keeps_heterogeneous_logical_tags baseline series scan count: \
-         {scan_count} for `{query}`"
+    assert_eq!(
+        observed_series_scans(&observer).len(),
+        1,
+        "the discovered selector reads the one physical table through one series scan: `{query}` \
+         {columns:?} {rows:?}"
     );
     assert!(
         observed_physical_nodes(&observer)
