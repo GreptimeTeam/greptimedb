@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::LazyLock;
+
 use common_datasource::compression::CompressionType;
 use common_telemetry::debug;
 use object_store::{Buffer, Entry, ObjectStore};
@@ -22,7 +24,20 @@ use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{OpenDalSnafu, Result};
 
 const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64MB
-const TRANSFER_CONCURRENCY: usize = 8;
+const DEFAULT_TRANSFER_CONCURRENCY: usize = 8;
+
+/// Maximum concurrent parts per manifest read or write, read once on first use.
+static TRANSFER_CONCURRENCY: LazyLock<usize> = LazyLock::new(|| {
+    let value = std::env::var("GREPTIME_MANIFEST_TRANSFER_CONCURRENCY").ok();
+    parse_transfer_concurrency(value.as_deref())
+});
+
+fn parse_transfer_concurrency(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_TRANSFER_CONCURRENCY)
+}
 
 /// Reads a checkpoint, delta or staging blob. The checkpoint pointer records the
 /// uncompressed size, so it can skip a stat but cannot define the read range.
@@ -58,7 +73,7 @@ pub(crate) async fn read_manifest_object(
         .range(0..size)
         .if_match(etag)
         .chunk(CHUNK_SIZE)
-        .concurrent(TRANSFER_CONCURRENCY)
+        .concurrent(*TRANSFER_CONCURRENCY)
         .await
 }
 
@@ -105,7 +120,7 @@ pub(crate) async fn write_manifest_object(
     let multipart = data.len() > CHUNK_SIZE && store.info().capability().write_can_multi();
     let mut write = store.write_with(path, data).if_not_exists(if_not_exists);
     if multipart {
-        write = write.chunk(CHUNK_SIZE).concurrent(TRANSFER_CONCURRENCY);
+        write = write.chunk(CHUNK_SIZE).concurrent(*TRANSFER_CONCURRENCY);
     }
     write.await?;
     Ok(())
@@ -143,6 +158,18 @@ mod tests {
     use object_store::test_util::{MockHttpServer, http_response};
 
     use super::*;
+
+    #[test]
+    fn test_transfer_concurrency_override() {
+        assert_eq!(1, parse_transfer_concurrency(Some("1")));
+        assert_eq!(16, parse_transfer_concurrency(Some("16")));
+        for value in [None, Some(""), Some("0"), Some("-1"), Some("invalid")] {
+            assert_eq!(
+                DEFAULT_TRANSFER_CONCURRENCY,
+                parse_transfer_concurrency(value)
+            );
+        }
+    }
 
     fn s3_store(server: &MockHttpServer) -> ObjectStore {
         ObjectStore::new(
