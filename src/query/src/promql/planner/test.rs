@@ -7701,10 +7701,11 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
     }
 }
 
-/// `topk(k, bare_float_metric)` ranks an isolated candidate on each scan partition and leaves the
-/// frontend ranking the candidate union globally again.
+/// Without a dist planner to place an isolated candidate on a region boundary,
+/// `topk(k, bare_float_metric)` keeps a single frontend ranking instead of a standalone candidate
+/// followed by its final ranking in the same execution.
 #[tokio::test]
-async fn native_fused_topk_over_a_bare_float_metric_ranks_isolated_candidates() {
+async fn native_fused_topk_over_a_bare_float_metric_keeps_one_ranking_without_the_dist_planner() {
     let query = "topk(3, some_metric)";
     let plan = build_native_fused_plan(query, true).await;
     let display = plan.display_indent().to_string();
@@ -7719,19 +7720,23 @@ async fn native_fused_topk_over_a_bare_float_metric_ranks_isolated_candidates() 
     };
     assert!(
         matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0),
-        "`{query}` must rank the candidate union: {display}"
+        "`{query}` must rank one frame: {display}"
     );
     let [LogicalPlan::Extension(Extension { node })] = frontend.children() else {
-        panic!("`{query}` must have one candidate segment: {display}");
+        panic!("`{query}` must have one prefix segment: {display}");
     };
-    let candidate = node
+    let prefix = node
         .as_any()
         .downcast_ref::<FusedSeries>()
-        .unwrap_or_else(|| panic!("`{query}` must isolate a fused candidate: {display}"));
+        .unwrap_or_else(|| panic!("`{query}` must fuse its selector prefix: {display}"));
     assert!(
-        promql::native::plan::isolated_candidate_ranking(candidate.tree().root()),
-        "`{query}` must rank its whole series per partition: {}",
-        candidate.tree()
+        matches!(&prefix.tree().root().expr, NativeExpr::Instant { .. }),
+        "`{query}` must only evaluate its selector in the prefix: {display}"
+    );
+    assert!(
+        !promql::native::plan::isolated_candidate_ranking(prefix.tree().root()),
+        "`{query}` must not run a standalone candidate: {}",
+        prefix.tree()
     );
 }
 

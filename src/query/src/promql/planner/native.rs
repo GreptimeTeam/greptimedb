@@ -56,11 +56,12 @@ use promql::extension_plan::{
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
     binary_output_field_kind, fused_output_tags, isolated_candidate_ranking, native_tree_supported,
-    reads_across_series, uniform_field_kind,
+    uniform_field_kind,
 };
 use promql::native::segment::{
     self, NATIVE_ORDERING, canonical_boundary_stages, canonical_local_prefix,
-    contains_canonical_merge, contains_global_consumer, segment_tree, with_row_name_column,
+    contains_canonical_merge, contains_global_consumer, region_local_segment, segment_tree,
+    with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
@@ -1844,8 +1845,7 @@ impl PromPlanner {
                 .with(|unproved| unproved.set(Some(UNPROVED_LABELSET_CHECK_NULLABLE_KEY)));
         }
         let root = tree.root();
-        let per_partition =
-            !reads_across_series(root) || pointwise_operand(root) || independent_scan_pair(root);
+        let per_partition = region_local_segment(root);
         let locality = input_locality(root);
         let computed_key_case =
             matches!(locality, InputLocality::SinglePartition) && matching_operands_drop_key(root);
@@ -1889,7 +1889,8 @@ impl PromPlanner {
                         .iter()
                         .any(|(scan, ..)| is_empty_discovered_input(scan))));
         let any_split_series = prepared.iter().any(|input| input.6);
-        let mut isolated_candidate_scan = selectors.len() == 1
+        let mut isolated_candidate_scan = spans_regions
+            && selectors.len() == 1
             && !multi_input
             && !cross_table
             && !logical_ids_differ
@@ -1902,7 +1903,7 @@ impl PromPlanner {
             && !is_empty_discovered_input(&prepared[0].0)
             && native_tree_supported(&tree)
             && isolated_candidate_ranking(tree.root());
-        if isolated_candidate_scan && spans_regions {
+        if isolated_candidate_scan {
             isolated_candidate_scan = self
                 .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
                 .await?;

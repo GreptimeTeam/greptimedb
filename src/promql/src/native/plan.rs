@@ -1564,9 +1564,10 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
 /// selection of a raw source.
 ///
 /// A per-partition ranking of disjoint whole series composes with a global ranking of the
-/// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`. The shape is what the
-/// planner isolates; it carries no field kind, so the planner also checks the source and the
-/// statement's kind before placing it.
+/// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`. This recognizes the
+/// candidate's expression shape only; commuting it needs the paired global ranking proved by
+/// [`paired_candidate_ranking`] as well. The shape carries no field kind, so the planner also
+/// checks the source and the statement's kind before placing it.
 pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
     let NativeExpr::Vector {
         input,
@@ -1610,6 +1611,41 @@ pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
             .output
             .samples()
             .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+}
+
+/// Whether `final_node` is the global ranking of the isolated candidate `candidate`.
+///
+/// The final ranking must be the same fixed ungrouped `topk` over the evaluated vector the
+/// candidate answers, consuming that vector through its only direct source input, so ranking the
+/// candidates gives `topk(k, topk(k, x))` and keeps the query's ranking. Expression shape or output
+/// format alone does not establish this pairing.
+pub fn paired_candidate_ranking(candidate: &NativeNode, final_node: &NativeNode) -> bool {
+    if !isolated_candidate_ranking(candidate) {
+        return false;
+    }
+    let NativeExpr::Vector {
+        op: candidate_op, ..
+    } = &candidate.expr
+    else {
+        return false;
+    };
+    let NativeExpr::Vector {
+        input,
+        op: final_op,
+    } = &final_node.expr
+    else {
+        return false;
+    };
+    if candidate_op != final_op {
+        return false;
+    }
+    let NativeExpr::Input(bound) = &input.expr else {
+        return false;
+    };
+    bound.source_index == 0
+        && final_node.inputs().len() == 1
+        && bound.output == candidate.output
+        && final_node.output == candidate.output
 }
 
 /// Whether `node` reads the whole input vector at a point rather than one series at a time.
