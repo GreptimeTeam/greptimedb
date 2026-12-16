@@ -94,7 +94,7 @@ use servers_api::interceptor::{
 };
 use servers::prometheus_handler::{
     MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
-    PrometheusHandler,
+    PrometheusHandler, resolve_schema_from_matchers,
 };
 use servers_api::query_handler::sql::SqlQueryHandler;
 use servers_api::request_memory_limiter::ServerMemoryLimiter;
@@ -2210,6 +2210,17 @@ impl PrometheusHandler for Instance {
             .await
     }
 
+    fn native_promql_enabled(&self, query_ctx: &QueryContextRef) -> server_error::Result<bool> {
+        query::promql::planner::native_promql_resolved(
+            query_ctx,
+            self.query_engine
+                .engine_state()
+                .experimental_native_promql(),
+        )
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)
+    }
+
     async fn filter_metadata_metric_names(
         &self,
         metric_names: Vec<String>,
@@ -2248,6 +2259,30 @@ impl PrometheusHandler for Instance {
         ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
         self.handle_query_metric_names_by_labels(matchers, schema, start, end, ctx)
+            .await
+            .map_err(BoxedError::new)
+            .context(ExecuteQuerySnafu)
+    }
+
+    async fn query_label_values(
+        &self,
+        metric: String,
+        label_name: String,
+        matchers: Vec<Matcher>,
+        start: SystemTime,
+        end: SystemTime,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<Vec<String>> {
+        let schema =
+            resolve_schema_from_matchers(&matchers)?.unwrap_or_else(|| ctx.current_schema());
+        let target = PermissionTableTarget::new(ctx.current_catalog(), schema.as_str(), &metric);
+        self.check_query_target_permission(
+            PermissionTableTargets::resolved(vec![target.clone()]),
+            ctx,
+        )
+        .await?;
+
+        self.handle_query_label_values(target, label_name, matchers, start, end, ctx)
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)
@@ -6687,40 +6722,18 @@ mod tests {
         };
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
 
-        let metadata_selector = |metric: &str| MetadataSelector {
-            query: metric.to_string(),
-            schema: "public".to_string(),
-            name_matchers: vec![Matcher::new(MatchOp::Equal, "__name__", metric)],
-            matchers: Vec::new(),
-            exact_metric: Some(metric.to_string()),
-            vector_selector: Some(promql_parser::parser::VectorSelector::from(
-                metric.to_string(),
-            )),
-        };
-        for selectors in [
-            vec![metadata_selector(physical_table)],
-            vec![
-                metadata_selector("target"),
-                metadata_selector(physical_table),
-            ],
-        ] {
-            let err = PrometheusHandler::query_metadata(
-                &instance,
-                selectors,
-                MetadataPurpose::LabelValues("host".to_string()),
-                MetadataQueryTime {
-                    start: Some(SystemTime::UNIX_EPOCH),
-                    end: Some(SystemTime::UNIX_EPOCH),
-                    legacy_start: "0".to_string(),
-                    legacy_end: "0".to_string(),
-                    lookback: query::parser::DEFAULT_LOOKBACK_STRING.to_string(),
-                },
-                &ctx,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(StatusCode::PermissionDenied, err.status_code());
-        }
+        let err = PrometheusHandler::query_label_values(
+            &instance,
+            physical_table.to_string(),
+            "host".to_string(),
+            vec![],
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH,
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(StatusCode::PermissionDenied, err.status_code());
 
         Ok(())
     }
