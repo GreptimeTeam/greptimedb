@@ -9424,41 +9424,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_open_fails_when_its_start_object_lands_with_an_unknown_outcome() {
-        let _serialized = SERIALIZED.lock().await;
-        let object_store = memory_store();
-        let fixtures = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
-        put_fixture(&fixtures, 0, &[]).await;
-        // The start object is stored, but its create reports an error.
-        let io = Arc::new(LostResponseIo {
-            inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
-            lose_next: AtomicBool::new(true),
-        });
-        let error = open_io(io, &eager()).await.unwrap_err();
-        assert!(
-            matches!(error, Error::WalObjectStore { .. }),
-            "unexpected error: {error:?}"
-        );
-        // The open does not move to another sequence.
-        assert_eq!(vec![0, 1], object_seqs(&fixtures).await);
-        let stored = decode_header(&fixtures.get(1).await.unwrap()).unwrap();
-        assert_eq!(2, stored.epoch);
-
-        // The next open counts the stored start object and claims a later
-        // epoch.
-        open(object_store, &eager()).await.stop().await.unwrap();
-        let start = decode_header(&fixtures.get(2).await.unwrap()).unwrap();
-        assert_eq!(3, start.epoch);
-        assert_eq!(
-            Some(ChainLink {
-                object_seq: 1,
-                epoch: 2,
-            }),
-            start.prev
-        );
-    }
-
-    #[tokio::test]
     async fn test_store_enqueued_append_returns_before_the_object_exists() {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &enqueued(manual())).await;
@@ -12482,62 +12447,6 @@ mod tests {
         store.stop().await.unwrap();
     }
 
-    /// Object access whose next create stores the object but reports a
-    /// transient failure, as a create whose response is lost.
-    struct LostResponseIo {
-        inner: ObjectStoreIo,
-        lose_next: AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl WalObjectRead for LostResponseIo {
-        async fn get(&self, object_seq: u64) -> Result<Bytes> {
-            self.inner.get(object_seq).await
-        }
-
-        async fn get_range(&self, object_seq: u64, offset: u64, len: u64) -> Result<Bytes> {
-            self.inner.get_range(object_seq, offset, len).await
-        }
-
-        async fn list(&self) -> Result<Vec<ListedObject>> {
-            self.inner.list().await
-        }
-
-        fn object_path(&self, object_seq: u64) -> String {
-            self.inner.object_path(object_seq)
-        }
-
-        fn storage(&self) -> String {
-            self.inner.storage()
-        }
-
-        fn prefix(&self) -> &str {
-            self.inner.prefix()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl WalObjectIo for LostResponseIo {
-        async fn put_if_absent(&self, object_seq: u64, content: Bytes) -> Result<PutResult> {
-            let result = self.inner.put_if_absent(object_seq, content).await?;
-            if !self.lose_next.swap(false, Ordering::SeqCst) {
-                return Ok(result);
-            }
-            Err(
-                object_store::Error::new(object_store::ErrorKind::Unexpected, "lost response")
-                    .set_temporary(),
-            )
-            .context(WalObjectStoreSnafu {
-                operation: "write",
-                path: self.object_path(object_seq),
-            })
-        }
-
-        async fn delete(&self, object_seq: u64) -> Result<()> {
-            self.inner.delete(object_seq).await
-        }
-    }
-
     /// Object access whose first create lets another object land at a given
     /// sequence first, as a create issued before recovery would.
     struct RacingIo {
@@ -14846,10 +14755,8 @@ mod tests {
         async fn start_object_create_has_an_unknown_outcome() {
             let object_store = memory_store();
             let fixtures = put_chain_start(&object_store).await;
-            let io = Arc::new(LostResponseIo {
-                inner: ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap(),
-                lose_next: AtomicBool::new(true),
-            });
+            let (io, _) = RecordingIo::over(object_store.clone());
+            io.fail_after_next_put.store(true, Ordering::Relaxed);
             let before = Counters::sample();
             let error = open_io(io, &eager()).await.unwrap_err();
             assert_start_fails(
