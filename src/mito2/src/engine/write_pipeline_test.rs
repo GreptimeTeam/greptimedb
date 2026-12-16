@@ -14,7 +14,6 @@
 
 //! Tests for writes whose WAL append is in flight while the worker handles other requests.
 
-use std::assert_matches;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1148,13 +1147,20 @@ async fn test_staging_ends_with_write_in_flight() {
     log_store.hold_creates();
     let write = put_range(&engine, region_id, &schema, 3, 6);
     wait_parked(&log_store, 1).await;
+    let drain = test_hooks::drain_started(&region);
     drop(locked);
-    wait_until(|| region.metadata().partition_expr != before.partition_expr).await;
+    // The request itself waits for the write.
+    wait_drain(drain).await;
+    assert_ne!(before.partition_expr, region.metadata().partition_expr);
+    assert!(!end_staging.is_finished());
 
     log_store.release_creates();
     assert_eq!(3, wait_written(write).await);
     let response = end_staging.await.unwrap().unwrap();
-    assert_matches!(response, SetRegionRoleStateResponse::Success(_));
+    let SetRegionRoleStateResponse::Success(success) = response else {
+        panic!("unexpected response {response:?}");
+    };
+    assert_eq!(Some(last_entry_id(&region)), success.last_entry_id());
     assert_eq!(6, count_rows(&engine, region_id).await);
 }
 
