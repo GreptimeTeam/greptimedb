@@ -23,12 +23,13 @@ use auth::PermissionTableTargets;
 use catalog::CatalogManagerRef;
 use common_query::Output;
 use promql_parser::label::{MatchOp, Matcher};
-use promql_parser::parser::Expr as PromqlExpr;
+use promql_parser::parser::{Expr as PromqlExpr, VectorSelector};
 use query::parser::{PromQuery, QueryLanguageParser, QueryStatement};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
 use crate::error::{InvalidQuerySnafu, ParsePromQLSnafu, Result};
+use crate::prom_store::FIELD_NAME_LABEL;
 
 pub const PROMETHEUS_API_VERSION: &str = "v1";
 
@@ -50,7 +51,33 @@ pub struct MetadataSelector {
     pub name_matchers: Vec<Matcher>,
     pub matchers: Vec<Matcher>,
     pub exact_metric: Option<String>,
-    pub promql_fallback: bool,
+    /// The parsed vector selector this selector came from.
+    ///
+    /// Plain `or` alternatives are split into one selector per alternative, so
+    /// each plain selector carries a selector without modifiers. Otherwise it
+    /// keeps the original `offset`, `@`, and `or` clauses, and is `None` for a
+    /// PromQL expression that is not a vector selector. The handler decides
+    /// from this shape and the table's ownership whether a metadata scan can
+    /// answer it.
+    pub vector_selector: Option<VectorSelector>,
+}
+
+impl MetadataSelector {
+    /// Returns whether the selector is a plain vector selector that a metadata
+    /// scan can evaluate without dropping a modifier or `or` alternative.
+    pub fn is_plain(&self) -> bool {
+        let Some(selector) = &self.vector_selector else {
+            return false;
+        };
+        selector.offset.is_none()
+            && selector.at.is_none()
+            && selector.matchers.or_matchers.is_empty()
+            && !selector
+                .matchers
+                .matchers
+                .iter()
+                .any(|matcher| matcher.name == FIELD_NAME_LABEL)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

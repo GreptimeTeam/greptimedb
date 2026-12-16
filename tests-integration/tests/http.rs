@@ -10621,6 +10621,130 @@ async fn test_prometheus_name_regex_permission_filtering() {
     instance.guard.remove_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_series_regex_offset_expansion() {
+    common_telemetry::init_default_ut_logging();
+
+    struct DenyFlatDenied;
+    impl auth::PermissionChecker for DenyFlatDenied {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn uses_table_targets(&self) -> bool {
+            true
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(
+                req,
+                auth::PermissionReq::Action(action) if action == auth::PROMQL_QUERY
+            ) && match targets {
+                auth::PermissionTableTargets::Unresolved => true,
+                auth::PermissionTableTargets::Resolved(ref targets) => {
+                    targets.iter().any(|target| target.table == "flat_denied")
+                }
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(Arc::new(DenyFlatDenied));
+    let mut instance =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("prom_series_regex_offset")
+            .with_default_store_type(StorageType::File)
+            .with_plugin(plugins)
+            .build()
+            .await;
+    let client = prom_client(&instance).await;
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=flat_phy",
+        vec![prom_series(
+            "flat_metric",
+            &[("job", "demo"), ("pod", "flat_pod")],
+            4.0,
+            70_000,
+        )],
+    )
+    .await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=flat_denied_phy",
+        vec![prom_series(
+            "flat_denied",
+            &[("job", "denied")],
+            5.0,
+            70_000,
+        )],
+    )
+    .await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![prom_series("nx_metric", &[("job", "demo")], 1.0, 70_000)],
+    )
+    .await;
+
+    // The regex matcher is rewritten to the authorized flat metric and keeps
+    // its offset, so the sample at 70s is only reached through the shifted window.
+    let (status, body) = post_form(
+        &client,
+        "/v1/prometheus/api/v1/series",
+        &[
+            ("match[]", r#"{__name__=~"flat_(metric|denied)"} offset 1m"#),
+            ("start", "400"),
+            ("end", "410"),
+        ],
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        vec![label_map(&[
+            ("__name__", "flat_metric"),
+            ("job", "demo"),
+            ("pod", "flat_pod"),
+        ])],
+        series_of(&body),
+        "{body}"
+    );
+
+    // An authorized Narthex target, a second name matcher, and an `or` clause
+    // never become new legacy expansion work, and the offset is never dropped.
+    for selector in [
+        r#"{__name__=~"nx_metric"} offset 1m"#,
+        r#"{__name__=~"nx_metric|flat_metric"} offset 1m"#,
+        r#"{__name__=~"flat_metric", __name__=~"flat_denied"} offset 1m"#,
+        r#"{__name__=~"flat_metric" or job="demo"} offset 1m"#,
+    ] {
+        let (status, body) = post_form(
+            &client,
+            "/v1/prometheus/api/v1/series",
+            &[("match[]", selector), ("start", "400"), ("end", "410")],
+        )
+        .await;
+        assert_eq!(StatusCode::BAD_REQUEST, status, "{selector}: {body}");
+    }
+
+    instance.guard.remove_all().await;
+}
+
 /// A Prometheus write interceptor that redirects every remote write to the
 /// `tenant_redirect` schema, like a per-tenant redirection: the incoming
 /// context targets `public` while the destination tables live elsewhere.

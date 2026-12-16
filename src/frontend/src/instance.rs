@@ -6756,18 +6756,35 @@ mod tests {
         };
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
 
-        let err = PrometheusHandler::check_query_target_permission(
-            &instance,
-            PermissionTableTargets::resolved(vec![PermissionTableTarget::new(
-                "greptime",
-                "public",
-                physical_table,
-            )]),
-            &ctx,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(StatusCode::PermissionDenied, err.status_code());
+        let metadata_selector = |metric: &str| MetadataSelector {
+            query: metric.to_string(),
+            schema: "public".to_string(),
+            name_matchers: vec![Matcher::new(MatchOp::Equal, "__name__", metric)],
+            matchers: Vec::new(),
+            exact_metric: Some(metric.to_string()),
+            vector_selector: Some(promql_parser::parser::VectorSelector::from(
+                metric.to_string(),
+            )),
+        };
+        for selectors in [
+            vec![metadata_selector(physical_table)],
+            vec![
+                metadata_selector("target"),
+                metadata_selector(physical_table),
+            ],
+        ] {
+            let err = PrometheusHandler::query_metadata(
+                &instance,
+                selectors,
+                MetadataPurpose::LabelValues("host".to_string()),
+                Some(SystemTime::UNIX_EPOCH),
+                Some(SystemTime::UNIX_EPOCH),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code());
+        }
 
         Ok(())
     }

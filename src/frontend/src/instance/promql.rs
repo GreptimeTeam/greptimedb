@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use auth::{PermissionTableTarget, PermissionTableTargets};
 use catalog::information_schema::TABLES;
 use client::OutputData;
 use common_catalog::consts::{INFORMATION_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE};
@@ -27,7 +28,7 @@ use common_telemetry::tracing;
 use datafusion_expr::{Expr, LogicalPlan};
 use datatypes::arrow::array::{Array, UInt32Array};
 use futures::StreamExt;
-use promql_parser::label::{METRIC_NAME, Matcher, Matchers};
+use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
 use servers::error::{
@@ -183,15 +184,40 @@ impl Instance {
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> server_error::Result<MetadataQueryResult> {
+        PrometheusHandler::check_query_permission(self, &[], ctx).await?;
+        let mut targets = Vec::new();
+        for selector in &selectors {
+            let Some(metric) = &selector.exact_metric else {
+                continue;
+            };
+            let target = PermissionTableTarget::new(
+                ctx.current_catalog(),
+                selector.schema.as_str(),
+                metric.as_str(),
+            );
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        if !targets.is_empty() {
+            PrometheusHandler::check_query_target_permission(
+                self,
+                PermissionTableTargets::resolved(targets),
+                ctx,
+            )
+            .await?;
+        }
+
         let mut result = MetadataQueryResult::default();
         for selector in selectors {
+            let plain = selector.is_plain();
             let MetadataSelector {
                 query,
                 schema,
                 name_matchers,
                 matchers,
                 exact_metric,
-                promql_fallback,
+                vector_selector,
             } = selector;
             let mut tables = Vec::new();
             if let Some(metric) = exact_metric {
@@ -215,7 +241,7 @@ impl Instance {
                         .unwrap_or(false),
                     _ => false,
                 };
-                if promql_fallback {
+                if !plain {
                     if is_narthex || matches!(&purpose, MetadataPurpose::LabelValues(_)) {
                         return InvalidQuerySnafu {
                             reason: "unsupported selector shape".to_string(),
@@ -244,9 +270,45 @@ impl Instance {
                     }
                 }
             } else {
+                if !plain {
+                    let expandable = matches!(&purpose, MetadataPurpose::Series)
+                        && name_matchers.len() == 1
+                        && name_matchers[0].op != MatchOp::Equal
+                        && !name_matchers[0].is_match("")
+                        && vector_selector.as_ref().is_some_and(|selector| {
+                            selector.name.is_none()
+                                && selector.matchers.or_matchers.is_empty()
+                                && !selector
+                                    .matchers
+                                    .matchers
+                                    .iter()
+                                    .any(|matcher| matcher.name == FIELD_NAME_LABEL)
+                        });
+                    if !expandable {
+                        return InvalidQuerySnafu {
+                            reason: "unsupported selector shape".to_string(),
+                        }
+                        .fail();
+                    }
+                }
                 let (narthex_tables, legacy_names) = self
                     .metadata_candidate_tables(&schema, &name_matchers, ctx)
                     .await?;
+                if !plain {
+                    if !narthex_tables.is_empty() {
+                        return InvalidQuerySnafu {
+                            reason: "unsupported selector shape".to_string(),
+                        }
+                        .fail();
+                    }
+                    if !legacy_names.is_empty() {
+                        result.legacy_queries.push(LegacyQuery {
+                            query,
+                            metric_names: Some(legacy_names),
+                        });
+                    }
+                    continue;
+                }
                 if matches!(&purpose, MetadataPurpose::Series)
                     && !name_matchers.is_empty()
                     && !legacy_names.is_empty()
