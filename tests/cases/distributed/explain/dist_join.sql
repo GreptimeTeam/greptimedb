@@ -296,9 +296,11 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200 AND p.p_key = 10
 GROUP BY b.b_key;
 
--- The probe timestamp is cast to `+08:00`, so the hour of `p.ts_tz` is 8 and `avg_hour` is 8.
+-- Casting the naive 1002 ms probe timestamp to `Timestamp(ns, +08:00)` keeps its wall clock, so
+-- `avg_hour` is 0 and the raw value is -28798998000000 ns rather than 1002000000 ns.
 -- SQLNESS PROTOCOL MYSQL
-SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour,
+       MIN(arrow_cast(p.ts_tz, 'Int64')) AS min_ns
 FROM (SELECT p_id, p_key, p_val, arrow_cast(ts, 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz FROM dist_join_probe) p
 INNER JOIN dist_join_build b
 ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
@@ -345,9 +347,11 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200 AND p.p_key = 10
 GROUP BY b.b_key;
 
--- The rewritten plan returns the same `avg_val` and `avg_hour`.
+-- The rewritten plan returns the same `avg_val`, `avg_hour`, and `min_ns`: an hour can look
+-- right while the raw timestamp value is wrong, so both are projected.
 -- SQLNESS PROTOCOL MYSQL
-SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour,
+       MIN(arrow_cast(p.ts_tz, 'Int64')) AS min_ns
 FROM (SELECT p_id, p_key, p_val, arrow_cast(ts, 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz FROM dist_join_probe) p
 INNER JOIN dist_join_build b
 ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
