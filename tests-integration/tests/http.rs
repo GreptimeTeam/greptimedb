@@ -2817,6 +2817,8 @@ async fn test_promql_aggregate_parameter_authorization() {
     let static_ok = "topk(scalar(auth_limit_ok), auth_value) * 1";
     let static_denied = "topk(scalar(auth_limit_deny), auth_value) * 1";
     let discovery_ok = r#"topk(scalar({__name__=~"auth_limit_ok"}), auth_value) * 1"#;
+    // The regex sits in topk's parameter, which HTTP input splitting does not reach; bounded
+    // discovery drops the denied table, so the readable match still succeeds.
     let discovery_mixed = r#"topk(scalar({__name__=~"auth_limit_.*"}), auth_value) * 1"#;
 
     let instant_expected = json!({
@@ -2832,7 +2834,7 @@ async fn test_promql_aggregate_parameter_authorization() {
         ("query", &instant_expected),
         ("query_range", &range_expected),
     ] {
-        for query in [static_ok, discovery_ok] {
+        for query in [static_ok, discovery_ok, discovery_mixed] {
             let res = prom_request(&client, endpoint, query).await;
             assert_eq!(res.status(), StatusCode::OK, "{endpoint}: {query}");
             let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
@@ -2851,11 +2853,9 @@ async fn test_promql_aggregate_parameter_authorization() {
                 "{endpoint}: {query} did not execute the native route"
             );
         }
-        for query in [static_denied, discovery_mixed] {
-            let res = prom_request(&client, endpoint, query).await;
-            let context = format!("{endpoint}: {query}");
-            assert_denied(res, &context).await;
-        }
+        let res = prom_request(&client, endpoint, static_denied).await;
+        let context = format!("{endpoint}: {static_denied}");
+        assert_denied(res, &context).await;
     }
 
     async fn sql_request(client: &TestClient, sql: &str) -> TestResponse {
