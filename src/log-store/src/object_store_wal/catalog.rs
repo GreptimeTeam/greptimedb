@@ -663,21 +663,81 @@ mod tests {
     }
 
     #[test]
-    fn test_catalog_remove_object_keeps_the_largest_entry_id() {
+    fn test_catalog_reclaim_boundary_follows_the_watermarks() {
         let region_one = RegionId::new(1, 1);
         let region_two = RegionId::new(2, 1);
+        let region_three = RegionId::new(3, 1);
         let mut catalog = ObjectCatalog::default();
-        for (object_seq, region_id) in [(1, region_one), (2, region_one), (3, region_two)] {
-            let entry_id = entry_id(object_seq, 1);
-            catalog
-                .insert_object(
-                    object_seq,
-                    vec![footer_entry(region_id, entry_id, entry_id)],
-                )
-                .unwrap();
-        }
+        catalog.insert_object(0, Vec::new()).unwrap();
+        catalog
+            .insert_object(
+                1,
+                vec![
+                    footer_entry(region_one, entry_id(1, 1), entry_id(1, 2)),
+                    footer_entry(region_two, entry_id(1, 1), entry_id(1, 1)),
+                ],
+            )
+            .unwrap();
+        catalog
+            .insert_object(
+                2,
+                vec![
+                    footer_entry(region_one, entry_id(2, 1), entry_id(2, 1)),
+                    footer_entry(RELEASE_REGION_ID, entry_id(2, 1), entry_id(2, 1)),
+                ],
+            )
+            .unwrap();
+        catalog
+            .insert_object(
+                3,
+                vec![footer_entry(region_two, entry_id(3, 1), entry_id(3, 1))],
+            )
+            .unwrap();
 
-        for object_seq in [1, 2] {
+        // A region without a watermark holds the boundary at its first object.
+        assert_eq!(1, catalog.reclaim_boundary(0));
+        catalog.obsolete(region_two, entry_id(1, 1));
+        assert_eq!(1, catalog.reclaim_boundary(0));
+        // A watermark inside a segment keeps its object.
+        catalog.obsolete(region_one, entry_id(1, 1));
+        assert_eq!(1, catalog.reclaim_boundary(0));
+        catalog.obsolete(region_one, entry_id(1, 2));
+        assert_eq!(2, catalog.reclaim_boundary(0));
+        // The segment of release records never holds the boundary.
+        catalog.obsolete(region_one, entry_id(2, 1));
+        assert_eq!(3, catalog.reclaim_boundary(0));
+        // A region whose watermark is `EntryId::MAX` holds nothing, and when
+        // no region does, the boundary is past the last object.
+        catalog.obsolete(region_two, EntryId::MAX);
+        assert_eq!(4, catalog.reclaim_boundary(0));
+        // A watermark never moves down, and the boundary is never below
+        // `from`.
+        catalog.obsolete(region_one, entry_id(1, 1));
+        assert_eq!(4, catalog.reclaim_boundary(0));
+        assert_eq!(5, catalog.reclaim_boundary(5));
+
+        // A segment indexed at or below the watermark of its region is not
+        // live, one of a region without a watermark is.
+        catalog
+            .insert_object(
+                4,
+                vec![footer_entry(region_two, entry_id(4, 1), entry_id(4, 1))],
+            )
+            .unwrap();
+        assert_eq!(5, catalog.reclaim_boundary(0));
+        catalog
+            .insert_object(
+                5,
+                vec![footer_entry(region_three, entry_id(5, 1), entry_id(5, 1))],
+            )
+            .unwrap();
+        assert_eq!(5, catalog.reclaim_boundary(0));
+        catalog.obsolete(region_three, entry_id(5, 1));
+        assert_eq!(6, catalog.reclaim_boundary(0));
+
+        // Removing objects keeps the largest entry id of every region, and a
+        // region without indexed objects contributes nothing.
+        for object_seq in [0, 1, 2] {
             assert!(catalog.remove_object(object_seq).is_some());
         }
         assert!(catalog.remove_object(2).is_none());
@@ -693,9 +753,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // A region without indexed objects does not hold the boundary.
-        assert_eq!(3, catalog.reclaim_boundary(0));
-        assert_eq!(4, catalog.next_object_seq().unwrap());
+        assert_eq!(6, catalog.reclaim_boundary(0));
+        assert_eq!(6, catalog.next_object_seq().unwrap());
     }
 
     /// Random appends, watermark moves, releases, drops, collections and
