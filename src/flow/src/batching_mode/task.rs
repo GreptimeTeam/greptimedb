@@ -50,7 +50,7 @@ use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
 use crate::batching_mode::BatchingModeOptions;
@@ -288,13 +288,15 @@ fn format_insert_target_columns(plan: &LogicalPlan) -> String {
 /// collaborator, so cancellation of the caller cannot release the round early.
 pub struct BatchingExecutionGuard {
     _lock: OwnedMutexGuard<()>,
+    _permit: Option<OwnedSemaphorePermit>,
     restore: Option<(Arc<RwLock<TaskState>>, QueryContextRef)>,
 }
 
 impl BatchingExecutionGuard {
-    fn new(lock: OwnedMutexGuard<()>) -> Self {
+    fn new(lock: OwnedMutexGuard<()>, permit: Option<OwnedSemaphorePermit>) -> Self {
         Self {
             _lock: lock,
+            _permit: permit,
             restore: None,
         }
     }
@@ -322,6 +324,7 @@ pub struct BatchingTask {
     /// window restoration for this flow. Without this, a manual flush and the
     /// background loop can process the same checkpoint range concurrently.
     execution_lock: Arc<Mutex<()>>,
+    execution_limiter: Option<Arc<Semaphore>>,
     execution: Option<Arc<dyn crate::BatchingExecution>>,
 }
 
@@ -480,6 +483,7 @@ impl BatchingTask {
             }),
             state: Arc::new(RwLock::new(state)),
             execution_lock: Arc::new(Mutex::new(())),
+            execution_limiter: None,
             execution: None,
         })
     }
@@ -494,6 +498,11 @@ impl BatchingTask {
 
     pub(crate) fn with_allow_sink_create(mut self, allow_sink_create: bool) -> Self {
         Arc::make_mut(&mut self.config).allow_sink_create = allow_sink_create;
+        self
+    }
+
+    pub(crate) fn with_execution_limiter(mut self, execution_limiter: Arc<Semaphore>) -> Self {
+        self.execution_limiter = Some(execution_limiter);
         self
     }
 
@@ -1076,6 +1085,15 @@ impl BatchingTask {
         outcome.result
     }
 
+    async fn acquire_execution_guard(&self) -> BatchingExecutionGuard {
+        let lock = self.execution_lock.clone().lock_owned().await;
+        let permit = match &self.execution_limiter {
+            Some(limiter) => limiter.clone().acquire_owned().await.ok(),
+            None => None,
+        };
+        BatchingExecutionGuard::new(lock, permit)
+    }
+
     /// Executes one flow evaluation under `execution_lock` and keeps the
     /// generated query context for the background loop's error logging/backoff.
     async fn execute_once_serialized_with_outcome(
@@ -1084,7 +1102,7 @@ impl BatchingTask {
         frontend_client: &Arc<FrontendClient>,
         max_window_cnt: Option<usize>,
     ) -> ExecuteOnceOutcome {
-        let guard = BatchingExecutionGuard::new(self.execution_lock.clone().lock_owned().await);
+        let guard = self.acquire_execution_guard().await;
         self.execute_once_with_guard(guard, engine, frontend_client, max_window_cnt)
             .await
     }
@@ -2072,7 +2090,7 @@ impl BatchingTask {
         frontend_client: &Arc<FrontendClient>,
         scheduled_time_secs: i64,
     ) -> ExecuteOnceOutcome {
-        let mut guard = BatchingExecutionGuard::new(self.execution_lock.clone().lock_owned().await);
+        let mut guard = self.acquire_execution_guard().await;
 
         // Convert to milliseconds before touching the task state so an
         // unrepresentable scheduled time fails as an explicit error without

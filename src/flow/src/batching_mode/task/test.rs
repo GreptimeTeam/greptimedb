@@ -486,6 +486,299 @@ async fn test_default_execution_remains_inline_and_cancellable() {
     .expect("default execution must not leave an owned child holding the lock");
 }
 
+fn with_flow_id(mut task: BatchingTask, flow_id: FlowId) -> BatchingTask {
+    Arc::make_mut(&mut task.config).flow_id = flow_id;
+    task
+}
+
+struct BlockingExecution {
+    calls: std::sync::atomic::AtomicUsize,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl BlockingExecution {
+    fn new() -> Self {
+        Self {
+            calls: Default::default(),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::BatchingExecution for BlockingExecution {
+    async fn execute_once(
+        self: Arc<Self>,
+        _guard: BatchingExecutionGuard,
+        _task: &BatchingTask,
+        _engine: &QueryEngineRef,
+        _frontend: &Arc<FrontendClient>,
+        _max_window_cnt: Option<usize>,
+    ) -> ExecuteOnceOutcome {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.release.notified().await;
+        ExecuteOnceOutcome {
+            new_query: None,
+            result: Ok(None),
+        }
+    }
+}
+
+struct MultiEntryBlockingQueryHandler {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError
+    for MultiEntryBlockingQueryHandler
+{
+    async fn do_query(
+        &self,
+        _query: api::v1::greptime_request::Request,
+        _ctx: QueryContextRef,
+    ) -> std::result::Result<Output, BoxedError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_one();
+        std::future::pending::<std::result::Result<Output, BoxedError>>().await
+    }
+}
+
+#[tokio::test]
+async fn test_scheduled_and_regular_execution_share_max_concurrent_queries_limit() {
+    let parts1 =
+        new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
+            .await;
+    let parts2 =
+        new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
+            .await;
+    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+    let execution1 = Arc::new(BlockingExecution::new());
+    let execution2 = Arc::new(BlockingExecution::new());
+    let task1 = parts1
+        .task
+        .with_execution_limiter(limiter.clone())
+        .with_execution(Some(execution1.clone()));
+    let task2 = with_flow_id(parts2.task, 2)
+        .with_execution_limiter(limiter)
+        .with_execution(Some(execution2.clone()));
+    let (frontend_client, _handler) =
+        FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend = Arc::new(frontend_client);
+
+    let scheduled = 1_700_000_000;
+    let mut scheduled_call = Box::pin(task1.execute_once_serialized_at_scheduled_time(
+        &parts1.query_engine,
+        &frontend,
+        scheduled,
+    ));
+    assert!(matches!(
+        futures::poll!(scheduled_call.as_mut()),
+        Poll::Pending
+    ));
+    assert_eq!(
+        execution1.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        task1
+            .state
+            .read()
+            .unwrap()
+            .query_ctx
+            .extension(FLOW_SCHEDULED_TIME_MILLIS),
+        Some("1700000000000")
+    );
+
+    let mut regular_call =
+        Box::pin(task2.execute_once_serialized(&parts2.query_engine, &frontend, None));
+    assert!(matches!(
+        futures::poll!(regular_call.as_mut()),
+        Poll::Pending
+    ));
+    assert_eq!(
+        execution2.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a different flow must wait for the scheduled flow's permit"
+    );
+
+    execution1.release.notify_one();
+    let outcome = tokio::time::timeout(Duration::from_secs(1), scheduled_call)
+        .await
+        .expect("scheduled flow should finish");
+    assert!(matches!(outcome.result, Ok(None)));
+
+    assert!(matches!(
+        futures::poll!(regular_call.as_mut()),
+        Poll::Pending
+    ));
+    assert_eq!(
+        execution2.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "queued flow should execute after the scheduled permit is released"
+    );
+    execution2.release.notify_one();
+    let regular_result = tokio::time::timeout(Duration::from_secs(1), regular_call)
+        .await
+        .expect("regular flow should finish")
+        .expect("regular execution task should not panic");
+    assert!(regular_result.is_none());
+}
+
+#[tokio::test]
+async fn test_retained_execution_guard_keeps_permit_until_child_releases_it() {
+    let parts1 =
+        new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
+            .await;
+    let parts2 =
+        new_test_task_engine_and_plan_with_query("SELECT number, ts FROM numbers_with_ts", "sink")
+            .await;
+    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+    let retaining = Arc::new(RetainingExecution {
+        calls: Default::default(),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        finished: Arc::new(tokio::sync::Notify::new()),
+    });
+    let second_execution = Arc::new(BlockingExecution::new());
+    second_execution.release.notify_one();
+    let task1 = parts1
+        .task
+        .with_execution_limiter(limiter.clone())
+        .with_execution(Some(retaining.clone()));
+    let task2 = with_flow_id(parts2.task, 2)
+        .with_execution_limiter(limiter)
+        .with_execution(Some(second_execution.clone()));
+    let (frontend_client, _handler) =
+        FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend = Arc::new(frontend_client);
+
+    let first_task = task1.clone();
+    let first_engine = parts1.query_engine.clone();
+    let first_frontend = frontend.clone();
+    let first = tokio::spawn(async move {
+        first_task
+            .execute_once_serialized(&first_engine, &first_frontend, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), retaining.started.notified())
+        .await
+        .expect("delegate child did not start");
+    first.abort();
+    assert!(
+        first
+            .await
+            .expect_err("caller cancellation should abort")
+            .is_cancelled()
+    );
+
+    let mut second = Box::pin(task2.execute_once_serialized(&parts2.query_engine, &frontend, None));
+    assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+    assert_eq!(
+        second_execution
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the retained guard must keep holding the shared permit"
+    );
+    retaining.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), retaining.finished.notified())
+        .await
+        .expect("delegate child did not release its guard");
+    assert!(matches!(
+        futures::poll!(second.as_mut()),
+        Poll::Ready(Ok(None))
+    ));
+    assert_eq!(
+        second_execution
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_default_execution_wait_keeps_dirty_windows_and_releases_permit() {
+    let query = "SELECT number, date_bin(INTERVAL '5 second', ts) AS time_window \
+                 FROM numbers_with_ts GROUP BY time_window, number";
+    let parts1 = new_time_window_test_task_with_query(query).await;
+    let parts2 = new_time_window_test_task_with_query(query).await;
+    register_twe_sink(&parts1.query_engine, "missing_sink", 9200);
+    register_twe_sink(&parts2.query_engine, "missing_sink", 9201);
+    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+    let task1 = parts1.task.with_execution_limiter(limiter.clone());
+    let task2 = with_flow_id(parts2.task, 2).with_execution_limiter(limiter);
+    task1.mark_all_windows_as_dirty().unwrap();
+    task2.mark_all_windows_as_dirty().unwrap();
+    let dirty_windows_before = task2.state.read().unwrap().dirty_time_windows.len();
+    assert!(dirty_windows_before > 0);
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
+        Arc::new(MultiEntryBlockingQueryHandler {
+            calls: calls.clone(),
+            entered: entered.clone(),
+        });
+    let frontend = Arc::new(FrontendClient::from_grpc_handler(
+        Arc::downgrade(&handler),
+        QueryOptions::default(),
+    ));
+
+    let first_task = task1.clone();
+    let first_engine = parts1.query_engine.clone();
+    let first_frontend = frontend.clone();
+    let first = tokio::spawn(async move {
+        first_task
+            .execute_once_serialized(&first_engine, &first_frontend, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("first flow did not dispatch a query");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let second_task = task2.clone();
+    let second_engine = parts2.query_engine.clone();
+    let second_frontend = frontend.clone();
+    let mut second = Box::pin(async move {
+        second_task
+            .execute_once_serialized(&second_engine, &second_frontend, None)
+            .await
+    });
+    assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "queued flow must not dispatch while the permit is held"
+    );
+    assert_eq!(
+        task2.state.read().unwrap().dirty_time_windows.len(),
+        dirty_windows_before,
+        "waiting for a permit must not consume dirty state"
+    );
+
+    first.abort();
+    assert!(
+        first
+            .await
+            .expect_err("caller cancellation should abort")
+            .is_cancelled()
+    );
+    let second_handle = tokio::spawn(second);
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("queued flow did not dispatch after the permit was released");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    second_handle.abort();
+    assert!(
+        second_handle
+            .await
+            .expect_err("second caller cancellation should abort")
+            .is_cancelled()
+    );
+}
+
 async fn new_test_task_and_plan_with_missing_sink() -> (BatchingTask, LogicalPlan) {
     new_test_task_engine_and_plan_with_query(
         "SELECT number, ts FROM numbers_with_ts",
