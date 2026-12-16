@@ -145,6 +145,7 @@ impl RawSeriesSource {
                 "RawSeriesSource requires at least one metric binding".to_string(),
             ));
         };
+        let first_name = Arc::clone(first_name);
         let mut ids = std::collections::HashSet::with_capacity(bindings.len());
         for (table_id, _) in &bindings {
             if !ids.insert(*table_id) {
@@ -156,16 +157,9 @@ impl RawSeriesSource {
         if !tags.iter().any(|tag| tag == METRIC_NAME) {
             tags.push(METRIC_NAME.to_string());
         }
-        let schema = Arc::new(DFSchema::try_from(frame_schema(&fields)?)?);
-        Ok(Self {
-            metric_name: Arc::clone(first_name),
-            bindings,
-            tags,
-            fields,
-            merges_label_sets: false,
-            input,
-            schema,
-        })
+        let mut source = Self::try_new(first_name, tags, fields, input)?;
+        source.bindings = bindings;
+        Ok(source)
     }
 
     /// Answers every stored series that shares a label set as one series, samples chained by
@@ -522,20 +516,22 @@ fn restore_bound_names(
     if bindings.is_empty() {
         return chunks;
     }
-    let stream = futures::stream::unfold(
-        (chunks, SparseOffsetsCache::new()),
-        move |(mut chunks, mut cache)| {
-            let bindings = Arc::clone(&bindings);
-            async move {
-                let item = chunks.next().await?;
-                let item = item.and_then(|mut chunk| {
-                    restore_chunk_bound_name(&mut chunk, &bindings, &mut cache).map(|()| chunk)
-                });
-                Some((item, (chunks, cache)))
-            }
-        },
-    );
-    Box::pin(stream)
+    let schema = Arc::clone(chunks.schema());
+    let ordering = chunks.ordering();
+    let mut cache = SparseOffsetsCache::new();
+    let chunks: SendableSeriesStream = chunks
+        .map(move |item| {
+            item.and_then(|mut chunk| {
+                restore_chunk_bound_name(&mut chunk, &bindings, &mut cache)
+                    .map(|()| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk)))
+            })
+        })
+        .boxed();
+    Box::pin(DeclaredSeries {
+        chunks,
+        schema,
+        ordering,
+    })
 }
 
 fn restore_chunk_bound_name(

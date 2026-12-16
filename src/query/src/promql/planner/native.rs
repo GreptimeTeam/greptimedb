@@ -183,10 +183,11 @@ type PreparedInput = (
 
 /// One logical metric table prepared for a discovered selector.
 struct DiscoveredSource {
-    prepared: PreparedInput,
-    logical_id: u32,
+    scan: LogicalPlan,
+    verified_logical_id: Option<u32>,
     metric: Arc<str>,
-    fields: Vec<String>,
+    tags: Vec<String>,
+    time: String,
 }
 
 /// What discovered scans must share before one physical scan can answer them all.
@@ -196,7 +197,6 @@ struct DiscoveredGroupKey {
     schema: String,
     table_id: u32,
     time: String,
-    fields: Vec<String>,
 }
 
 /// A fully placed native operand and the evaluated layout its frame carries.
@@ -323,7 +323,7 @@ impl PromPlanner {
         logical_scan_id: &mut Option<u32>,
         logical_ids_differ: &mut bool,
         statement_kind: &mut Option<FieldKind>,
-    ) -> Result<Option<PreparedInput>> {
+    ) -> Result<Option<(PreparedInput, Option<u32>)>> {
         let (Some(metric), Some(time)) = (
             self.ctx.table_name.clone(),
             self.ctx.time_index_column.clone(),
@@ -383,12 +383,13 @@ impl PromPlanner {
         }
         let logical_scan = metric_scan_and_table_id(&input);
         let has_verified_metric_rewrite = logical_scan.is_some();
+        let verified_logical_id = logical_scan.as_ref().map(|(_, _, id)| *id);
         // Two logical tables over one physical table scan the same table; only their ids tell the
         // metrics apart.
-        if let Some((_, _, table_id)) = &logical_scan {
+        if let Some(table_id) = verified_logical_id {
             match *logical_scan_id {
-                None => *logical_scan_id = Some(*table_id),
-                Some(first) if first != *table_id => *logical_ids_differ = true,
+                None => *logical_scan_id = Some(table_id),
+                Some(first) if first != table_id => *logical_ids_differ = true,
                 Some(_) => {}
             }
         }
@@ -558,14 +559,17 @@ impl PromPlanner {
         // only by `NULL` against `''` are already one series there.
         let keys_survive = keys_survive || reads_rows;
         Ok(Some((
-            input,
-            series_schema,
-            Some(Arc::from(metric)),
-            time,
-            tags,
-            partitioned,
-            split_series,
-            keys_survive,
+            (
+                input,
+                series_schema,
+                Some(Arc::from(metric)),
+                time,
+                tags,
+                partitioned,
+                split_series,
+                keys_survive,
+            ),
+            verified_logical_id,
         )))
     }
 
@@ -575,15 +579,16 @@ impl PromPlanner {
     fn merge_discovered_sources(
         &self,
         discovered: Vec<DiscoveredSource>,
+        fields: &[String],
         matchers: &Matchers,
         alternative_groups: &[AlternativeGroup],
-    ) -> Result<PreparedInput> {
+    ) -> Result<LogicalPlan> {
         let mut groups: Vec<Vec<DiscoveredSource>> = Vec::new();
         let mut keyed: std::collections::BTreeMap<DiscoveredGroupKey, usize> =
             std::collections::BTreeMap::new();
         for entry in discovered {
-            let key = match &entry.prepared.0 {
-                LogicalPlan::TableScan(scan) if table_scan_has_table_id(scan, entry.logical_id) => {
+            let key = match (&entry.scan, entry.verified_logical_id) {
+                (LogicalPlan::TableScan(scan), Some(_)) => {
                     let table = self.table_from_source(&scan.source)?;
                     let info = table.table_info();
                     if info.meta.engine == METRIC_ENGINE_NAME && info.is_physical_table() {
@@ -591,8 +596,7 @@ impl PromPlanner {
                             catalog: info.catalog_name.clone(),
                             schema: info.schema_name.clone(),
                             table_id: info.ident.table_id,
-                            time: entry.prepared.3.clone(),
-                            fields: entry.fields.clone(),
+                            time: entry.time.clone(),
                         })
                     } else {
                         None
@@ -613,98 +617,75 @@ impl PromPlanner {
             }
         }
 
-        let mut merged: Vec<PreparedInput> = Vec::with_capacity(groups.len());
-        for mut entries in groups {
-            if entries.len() == 1 {
-                let entry = entries.pop().unwrap();
-                let (scan, schema, _, time, tags, partitioned, split_series, keys_survive) =
-                    entry.prepared;
-                let source = RawSeriesSource::try_new(
-                    Arc::clone(&entry.metric),
-                    tags.clone(),
-                    entry.fields,
-                    scan,
-                )
-                .context(DataFusionPlanningSnafu)?;
-                merged.push((
+        let mut plans = Vec::with_capacity(groups.len());
+        for entries in groups {
+            let plan = match entries.as_slice() {
+                [entry] => {
+                    let source = RawSeriesSource::try_new(
+                        Arc::clone(&entry.metric),
+                        entry.tags.clone(),
+                        fields.to_vec(),
+                        entry.scan.clone(),
+                    )
+                    .context(DataFusionPlanningSnafu)?;
                     LogicalPlan::Extension(Extension {
                         node: Arc::new(source),
-                    }),
-                    schema,
-                    Some(entry.metric),
-                    time,
-                    tags,
-                    partitioned,
-                    split_series,
-                    keys_survive,
-                ));
-                continue;
-            }
-            let schema = Arc::clone(&entries[0].prepared.1);
-            let time = entries[0].prepared.3.clone();
-            let fields = entries[0].fields.clone();
-            let mut bindings = Vec::with_capacity(entries.len());
-            let mut tags = Vec::new();
-            let mut partitioned = false;
-            let mut split_series = false;
-            let mut keys_survive = true;
-            for entry in &entries {
-                bindings.push((entry.logical_id, Arc::clone(&entry.metric)));
-                tags.extend(entry.prepared.4.iter().cloned());
-                partitioned |= entry.prepared.5;
-                split_series |= entry.prepared.6;
-                keys_survive &= entry.prepared.7;
-            }
-            tags.sort();
-            tags.dedup();
-            let scan = self.merge_discovered_scans(&entries, matchers, alternative_groups)?;
-            let source =
-                RawSeriesSource::try_new_with_bindings(bindings, tags.clone(), fields, scan)
+                    })
+                }
+                entries => {
+                    let mut tags: Vec<String> = entries
+                        .iter()
+                        .flat_map(|entry| entry.tags.iter().cloned())
+                        .collect();
+                    tags.sort();
+                    tags.dedup();
+                    let mut bindings = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let Some(logical_id) = entry.verified_logical_id else {
+                            return Err(DataFusionError::Internal(
+                                "grouped discovered scan has no verified logical table id".into(),
+                            ))
+                            .context(DataFusionPlanningSnafu);
+                        };
+                        bindings.push((logical_id, Arc::clone(&entry.metric)));
+                    }
+                    let scan = self.merge_discovered_scans(
+                        entries,
+                        &bindings,
+                        fields,
+                        matchers,
+                        alternative_groups,
+                    )?;
+                    let source = RawSeriesSource::try_new_with_bindings(
+                        bindings,
+                        tags.clone(),
+                        fields.to_vec(),
+                        scan,
+                    )
                     .context(DataFusionPlanningSnafu)?;
-            merged.push((
-                LogicalPlan::Extension(Extension {
-                    node: Arc::new(source),
-                }),
-                schema,
-                None,
-                time,
-                tags,
-                partitioned,
-                split_series,
-                keys_survive,
-            ));
+                    LogicalPlan::Extension(Extension {
+                        node: Arc::new(source),
+                    })
+                }
+            };
+            plans.push(plan);
         }
-        if merged.len() == 1 {
-            return Ok(merged.pop().unwrap());
+        let mut plans = plans.into_iter();
+        let Some(first) = plans.next() else {
+            return Err(DataFusionError::Internal(
+                "discovered selector has no source plan".into(),
+            ))
+            .context(DataFusionPlanningSnafu);
+        };
+        let rest = plans.collect::<Vec<_>>();
+        if rest.is_empty() {
+            return Ok(first);
         }
-        let first_schema = Arc::clone(&merged[0].1);
-        let first_time = merged[0].3.clone();
-        let mut tags = Vec::new();
-        let mut partitioned = false;
-        let mut split_series = false;
-        let mut keys_survive = true;
-        let mut plans = Vec::with_capacity(merged.len());
-        for (scan, _, _, _, input_tags, part, split, keys) in merged {
-            plans.push(Arc::new(scan));
-            tags.extend(input_tags);
-            partitioned |= part;
-            split_series |= split;
-            keys_survive &= keys;
-        }
-        tags.sort();
-        tags.dedup();
-        let union = LogicalPlan::Union(
-            Union::try_new_with_loose_types(plans).context(DataFusionPlanningSnafu)?,
-        );
-        Ok((
-            union,
-            first_schema,
-            None,
-            first_time,
-            tags,
-            partitioned,
-            split_series,
-            keys_survive,
+        let mut inputs = Vec::with_capacity(rest.len() + 1);
+        inputs.push(Arc::new(first));
+        inputs.extend(rest.into_iter().map(Arc::new));
+        Ok(LogicalPlan::Union(
+            Union::try_new_with_loose_types(inputs).context(DataFusionPlanningSnafu)?,
         ))
     }
 
@@ -712,13 +693,15 @@ impl PromPlanner {
     fn merge_discovered_scans(
         &self,
         entries: &[DiscoveredSource],
+        bindings: &[(u32, Arc<str>)],
+        fields: &[String],
         matchers: &Matchers,
         alternative_groups: &[AlternativeGroup],
     ) -> Result<LogicalPlan> {
         let mut base: Option<datafusion::logical_expr::TableScan> = None;
         let mut projected_names = std::collections::HashSet::new();
         for entry in entries {
-            let LogicalPlan::TableScan(scan) = &entry.prepared.0 else {
+            let LogicalPlan::TableScan(scan) = &entry.scan else {
                 return Err(DataFusionError::Internal(
                     "discovered group contains a non-scan plan".into(),
                 ))
@@ -743,9 +726,9 @@ impl PromPlanner {
             .context(DataFusionPlanningSnafu);
         };
         let source_schema = base.source.schema();
-        let mut projection = Vec::with_capacity(projected_names.len() + entries[0].fields.len());
+        let mut projection = Vec::with_capacity(projected_names.len() + fields.len());
         let mut seen = std::collections::HashSet::new();
-        for field in &entries[0].fields {
+        for field in fields {
             let Some(index) = source_schema.index_of(field.as_str()).ok() else {
                 return Err(DataFusionError::Plan(format!(
                     "discovered field {field} is missing from the physical table"
@@ -773,16 +756,12 @@ impl PromPlanner {
         // an absent label reads as the empty string in PromQL.
         let nullable_tags: std::collections::HashSet<String> = entries
             .iter()
-            .flat_map(|entry| entry.prepared.4.iter())
+            .flat_map(|entry| entry.tags.iter())
             .filter(|tag| tag.as_str() != METRIC_NAME)
             .filter(|tag| {
-                entries.iter().any(|entry| {
-                    !entry
-                        .prepared
-                        .4
-                        .iter()
-                        .any(|held| held.as_str() == tag.as_str())
-                })
+                entries
+                    .iter()
+                    .any(|entry| !entry.tags.iter().any(|held| held.as_str() == tag.as_str()))
             })
             .cloned()
             .collect();
@@ -809,9 +788,9 @@ impl PromPlanner {
             )
         };
         let id_column = DfExpr::Column(Column::from_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
-        let ids = entries
+        let ids = bindings
             .iter()
-            .map(|entry| datafusion::prelude::lit(entry.logical_id))
+            .map(|(id, _)| datafusion::prelude::lit(*id))
             .collect();
         let mut filters = vec![id_column.in_list(ids, false)];
         filters.extend(Self::matchers_to_expr(matchers.clone(), &matcher_schema)?);
@@ -1616,22 +1595,31 @@ impl PromPlanner {
                     }
                     let mut discovered = Vec::with_capacity(metrics.len());
                     let mut expected_fields: Option<Vec<String>> = None;
+                    let mut selector_schema: Option<Arc<SeriesSchema>> = None;
+                    let mut selector_time: Option<String> = None;
+                    let mut selector_metric: Option<Arc<str>> = None;
+                    let mut selector_tags: Vec<String> = Vec::new();
+                    let mut discovered_partitioned = false;
+                    let mut discovered_split_series = false;
+                    let mut discovered_keys_survive = true;
                     for table in metrics {
-                        let logical_id = table.table_info().ident.table_id;
                         let logical_name = table.table_info().name.clone();
                         self.ctx.table_name = Some(logical_name.clone());
                         if self.setup_context().await?.is_some() {
                             return Ok(declined("discovered_table_has_no_data"));
                         }
                         let Some((
-                            scan,
-                            schema,
-                            metric,
-                            time,
-                            mut tags,
-                            partitioned,
-                            split_series,
-                            keys_survive,
+                            (
+                                scan,
+                                schema,
+                                metric,
+                                time,
+                                mut tags,
+                                partitioned,
+                                split_series,
+                                keys_survive,
+                            ),
+                            verified_logical_id,
                         )) = self
                             .prepare_one_scan(
                                 matchers.clone(),
@@ -1668,33 +1656,53 @@ impl PromPlanner {
                             .context(DataFusionPlanningSnafu);
                         }
                         if expected_fields.is_none() {
-                            expected_fields = Some(fields.clone());
+                            expected_fields = Some(fields);
                         }
+                        if selector_schema.is_none() {
+                            selector_schema = Some(Arc::clone(&schema));
+                            selector_time = Some(time.clone());
+                            selector_metric = Some(Arc::clone(&metric));
+                        }
+                        discovered_partitioned |= partitioned;
+                        discovered_split_series |= split_series;
+                        discovered_keys_survive &= keys_survive;
+                        selector_tags.extend(tags.iter().cloned());
                         discovered.push(DiscoveredSource {
-                            prepared: (
-                                scan,
-                                schema,
-                                Some(metric.clone()),
-                                time,
-                                tags,
-                                partitioned,
-                                split_series,
-                                keys_survive,
-                            ),
-                            logical_id,
+                            scan,
+                            verified_logical_id,
                             metric,
-                            fields,
+                            tags,
+                            time,
                         });
                     }
-                    if discovered.is_empty() {
+                    let (Some(schema), Some(fields), Some(time)) =
+                        (selector_schema, expected_fields, selector_time)
+                    else {
                         return Ok(declined("discovered_selectors_disagree_on_their_layout"));
-                    }
-                    let merged = self.merge_discovered_sources(
+                    };
+                    selector_tags.sort();
+                    selector_tags.dedup();
+                    let metric = if discovered.len() == 1 {
+                        selector_metric
+                    } else {
+                        None
+                    };
+                    let plan = self.merge_discovered_sources(
                         discovered,
+                        &fields,
                         &matchers,
                         &alternatives.groups,
                     )?;
-                    prepared.push(merged);
+                    prepared.push((
+                        plan,
+                        schema,
+                        metric,
+                        time,
+                        selector_tags,
+                        discovered_partitioned,
+                        discovered_split_series,
+                        discovered_keys_survive,
+                    ));
                     continue;
                 }
                 let matchers =
@@ -1715,7 +1723,7 @@ impl PromPlanner {
                     )?);
                     continue;
                 }
-                let Some(one) = self
+                let Some((one, _)) = self
                     .prepare_one_scan(
                         matchers,
                         &alternatives.groups,
@@ -3631,27 +3639,6 @@ fn is_raw_numeric(data_type: &ArrowDataType) -> bool {
             | ArrowDataType::Float16
             | ArrowDataType::Float32
     )
-}
-
-/// Whether `scan` carries the verified logical-table rewrite predicate on `__table_id`.
-fn table_scan_has_table_id(scan: &datafusion::logical_expr::TableScan, table_id: u32) -> bool {
-    scan.filters.iter().any(|filter| {
-        let DfExpr::BinaryExpr(binary) = filter else {
-            return false;
-        };
-        binary.op == datafusion::logical_expr::Operator::Eq
-            && matches!(
-                binary.left.as_ref(),
-                DfExpr::Column(column) if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-            )
-            && matches!(
-                binary.right.as_ref(),
-                DfExpr::Literal(
-                    datafusion::scalar::ScalarValue::UInt32(Some(id)),
-                    _
-                ) if *id == table_id
-            )
-    })
 }
 
 /// Recognizes the metric logical-table scan emitted by `create_table_scan_plan` and returns the
