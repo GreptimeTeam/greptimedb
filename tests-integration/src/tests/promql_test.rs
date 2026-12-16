@@ -21,6 +21,7 @@ use api::v1::value::ValueData;
 use api::v1::{
     ColumnDataType, ColumnSchema, Row, RowInsertRequest, RowInsertRequests, Rows, SemanticType,
 };
+use axum::Router;
 use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_error::ext::ErrorExt;
@@ -58,7 +59,8 @@ use store_api::region_engine::RawLabelSource;
 use table::table::scan::SeriesScanExec;
 
 use super::test_util::{
-    both_instances_cases, check_unordered_output_stream, distributed, standalone,
+    PromRangeQuery, both_instances_cases, check_unordered_output_stream, distributed,
+    prometheus_http_app, rollup_cache_options, standalone,
 };
 use crate::cluster::GreptimeDbClusterBuilder;
 use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -21842,4 +21844,408 @@ async fn native_promql_subquery_frame_placement_answers_a_plain_metric() {
     let hosts_legacy =
         native_result_rows(native_tql_output(&instance, &hosts_sql, false).await).await;
     assert_eq!(hosts_rows, hosts_legacy, "{hosts_sql}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rollup cache over the widened allowlist.
+//
+// The allowlist above decides which shapes a window may evaluate; the frontend's rollup cache is
+// what asks for those windows. It keeps one value per request shape and grid phase, holding the
+// contiguous span of output points that shape's reads filled, and serves a request from it only
+// from the request's first point on. The differentials below drive a cache-enabled instance
+// through the Prometheus range endpoint and compare every request the cache serves with the same
+// request bypassed (`nocache=1`), which runs the original plan over the whole span: a shape is
+// covered when the cache answers the rows the original plan answers, not when it agrees with
+// itself.
+// ---------------------------------------------------------------------------------------------
+
+const ROLLUP_CACHE_TABLE: &str = "rollup_cache_allowlist";
+/// The differential grid: one point a minute for an hour and a half, starting on a minute bound.
+const ROLLUP_CACHE_START_MS: i64 = 1_700_000_400_000;
+const ROLLUP_CACHE_STEP_MS: i64 = 60_000;
+const ROLLUP_CACHE_POINTS: usize = 90;
+const ROLLUP_CACHE_RANGE: &str = "5m";
+/// The step and the lookback the endpoint states, in seconds; both are part of the cache key.
+const ROLLUP_CACHE_STEP: &str = "60";
+const ROLLUP_CACHE_LOOKBACK: &str = "300";
+/// Half a step: a request moved by it reads the same wall clock span on another grid phase.
+const ROLLUP_CACHE_PHASE_SHIFT_MS: i64 = 30_000;
+
+fn rollup_cache_timestamp(index: usize) -> i64 {
+    ROLLUP_CACHE_START_MS + index as i64 * ROLLUP_CACHE_STEP_MS
+}
+
+/// The `start` and `end` parameters of a request over the grid indices `[first, last)`, in the
+/// seconds the Prometheus endpoint states.
+fn rollup_cache_span(first: usize, last: usize) -> (String, String) {
+    rollup_cache_span_at(first, last, 0)
+}
+
+/// [`rollup_cache_span`] moved `offset_ms` later, which is another evaluation grid of the same
+/// wall clock span.
+fn rollup_cache_span_at(first: usize, last: usize, offset_ms: i64) -> (String, String) {
+    (
+        ((rollup_cache_timestamp(first) + offset_ms) / 1000).to_string(),
+        ((rollup_cache_timestamp(last - 1) + offset_ms) / 1000).to_string(),
+    )
+}
+
+/// A request over the span [`rollup_cache_span`] states, at the differential step and lookback.
+fn rollup_cache_range<'a>(query: &'a str, start: &'a str, end: &'a str) -> PromRangeQuery<'a> {
+    PromRangeQuery::new(query, start, end, ROLLUP_CACHE_STEP, ROLLUP_CACHE_LOOKBACK)
+}
+
+/// The samples of [`ROLLUP_CACHE_TABLE`]: three series over the differential grid.
+///
+/// - `a` is a counter with a hole from index 28 to index 49: twenty-one minutes without a sample,
+///   longer than the range it folds, so the answer holds points the series is missing at while
+///   `rate` still answers on both sides of the hole.
+/// - `b` samples from index 25 on, so a request over the first part of the grid names one series
+///   fewer than one over the rest.
+/// - `c` samples the range edge of index 20: exactly at `t20 - 5m`, which `rate(c[5m])` leaves
+///   out, one millisecond inside it, and at `t20` itself.
+fn rollup_cache_samples() -> Vec<(&'static str, i64, f64)> {
+    let mut samples = Vec::new();
+    for index in 0..ROLLUP_CACHE_POINTS {
+        let timestamp = rollup_cache_timestamp(index);
+        if !(28..=49).contains(&index) {
+            samples.push(("a", timestamp, 100.0 + 7.0 * index as f64));
+        }
+        if index >= 25 {
+            samples.push(("b", timestamp, 1000.0 + 3.0 * (index - 25) as f64));
+        }
+    }
+    let edge = rollup_cache_timestamp(20) - 300_000;
+    samples.push(("c", edge, 1.0));
+    samples.push(("c", edge + 1, 2.0));
+    samples.push(("c", rollup_cache_timestamp(20), 7.0));
+    samples.sort_by_key(|(_, timestamp, _)| *timestamp);
+    samples
+}
+
+fn rollup_cache_setup() -> String {
+    let rows = rollup_cache_samples()
+        .into_iter()
+        .map(|(host, timestamp, value)| format!("('{host}', {timestamp}, {value})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CREATE TABLE {ROLLUP_CACHE_TABLE} (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO {ROLLUP_CACHE_TABLE} (host, ts, val) VALUES {rows}"
+    )
+}
+
+/// `text` with everything but the unreserved URI characters escaped, which keeps the brackets,
+/// commas, and operators of a PromQL expression inside one query parameter.
+fn rollup_cache_parameter(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len() + 8);
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// The rows of a Prometheus range answer, canonicalised as `(series, timestamp, value)`.
+///
+/// A series is its sorted label set and a value is the text the endpoint answered, so the two paths
+/// agree only on the whole row, duplicates included, and never by the order the endpoint happens to
+/// return series or samples in.
+async fn rollup_cache_rows(
+    app: &Router,
+    request: &PromRangeQuery<'_>,
+) -> Vec<(String, i64, String)> {
+    use tower::ServiceExt;
+
+    let mut uri = format!(
+        "/v1/prometheus/api/v1/query_range?query={}&start={}&end={}&step={}&lookback={}",
+        rollup_cache_parameter(request.query),
+        request.start,
+        request.end,
+        request.step,
+        request.lookback
+    );
+    if request.nocache {
+        uri.push_str("&nocache=1");
+    }
+    let http_request = axum::http::Request::builder()
+        .method("GET")
+        .uri(uri)
+        // The handler reads its parameters from the query string or from a form body,
+        // and its form extractor requires the header even when the body is empty.
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(http_request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
+        panic!(
+            "the range answer is not JSON: {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    assert!(
+        status.is_success(),
+        "the range query failed: {status} {body}"
+    );
+    assert_eq!("success", body["status"], "{body}");
+    let result = body["data"]["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the range answer holds a result: {body}"));
+    let mut rows = Vec::new();
+    for series in result {
+        let labels = series["metric"]
+            .as_object()
+            .unwrap_or_else(|| panic!("a series holds its labels: {body}"));
+        let mut labels = labels
+            .iter()
+            .map(|(name, value)| {
+                let value = value
+                    .as_str()
+                    .unwrap_or_else(|| panic!("a series label value is a string: {body}"));
+                format!("{name}={value}")
+            })
+            .collect::<Vec<_>>();
+        labels.sort();
+        let name = labels.join(",");
+        let samples = series["values"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the series holds its samples: {body}"));
+        for sample in samples {
+            let timestamp = sample[0]
+                .as_f64()
+                .unwrap_or_else(|| panic!("a sample timestamp is a number: {body}"));
+            let value = sample[1]
+                .as_str()
+                .unwrap_or_else(|| panic!("a sample value is a string: {body}"));
+            rows.push((
+                name.clone(),
+                (timestamp * 1000.0).round() as i64,
+                value.to_string(),
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// A standalone instance with the rollup cache installed, which the differentials below drive
+/// through the Prometheus range endpoint.
+async fn rollup_cache_standalone(name: &str) -> crate::standalone::GreptimeDbStandalone {
+    GreptimeDbStandaloneBuilder::new(name)
+        .with_promql_rollup_cache(rollup_cache_options())
+        // `clamp` has no kernel on the existing route, so the shapes are compared on the native
+        // route; the cached and the bypassed requests are planned the same way either way.
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build()
+        .await
+}
+
+/// The widened allowlist end to end: every shape below is served by the rollup cache, and what it
+/// serves is the rows the original plan answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollup_cache_answers_the_widened_allowlist_like_the_original_plan() {
+    common_telemetry::init_default_ut_logging();
+    let instance = rollup_cache_standalone("rollup_cache_allowlist").await;
+    let frontend = instance.fe_instance().clone();
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    execute_all(&frontend, &rollup_cache_setup(), QueryContext::arc()).await;
+    let app = prometheus_http_app(&frontend);
+
+    let (start, end) = rollup_cache_span(0, ROLLUP_CACHE_POINTS);
+
+    for query in [
+        format!("rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("irate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("increase({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("avg_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("max_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("count_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("sum(rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])) * 60"),
+        format!("abs(rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}]))"),
+        format!("clamp(irate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}]), 0, 1)"),
+    ] {
+        let query = query.as_str();
+        let what = |served: &str| format!("{query}, {served}");
+
+        // The baseline every request below is compared with: the original plan over the whole
+        // span, which the cache never sees.
+        let bypassed = rollup_cache_rows(
+            &app,
+            &rollup_cache_range(query, &start, &end).without_cache(),
+        )
+        .await;
+        assert!(
+            !bypassed.is_empty(),
+            "{}",
+            what("the shape answered nothing")
+        );
+
+        // (i) A cold request stores the one span it read.
+        frontend.clear_promql_rollup_cache();
+        let (hits, entries) = (cache.hit_count(), cache.entry_count());
+        let cold = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+        assert_eq!(bypassed, cold, "{}", what("the cold fill"));
+        assert_eq!(
+            hits,
+            cache.hit_count(),
+            "{}",
+            what("a cold request served nothing")
+        );
+        assert_eq!(
+            entries + 1,
+            cache.entry_count(),
+            "{}",
+            what("the cold request did not store the span it read")
+        );
+
+        // (ii) The same request again is answered from that span.
+        let warm = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+        assert_eq!(bypassed, warm, "{}", what("the warm hit"));
+        assert_eq!(
+            hits + 1,
+            cache.hit_count(),
+            "{}",
+            what("the repeat was not served from memory")
+        );
+        assert_eq!(
+            entries + 1,
+            cache.entry_count(),
+            "{}",
+            what("a hit stored another entry")
+        );
+    }
+}
+
+/// One value grows at its end: a request that starts inside the resident span is answered from its
+/// prefix and reads only the new suffix, and the two join into the answer the original plan gives.
+/// A request on another grid phase is another value, not a hit.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollup_cache_serves_a_sliding_request_like_the_original_plan() {
+    common_telemetry::init_default_ut_logging();
+    let instance = rollup_cache_standalone("rollup_cache_sliding").await;
+    let frontend = instance.fe_instance().clone();
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    execute_all(&frontend, &rollup_cache_setup(), QueryContext::arc()).await;
+    let app = prometheus_http_app(&frontend);
+
+    let query = format!("avg_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])");
+    let query = query.as_str();
+    // The cold span, the span the request slides to, the union of the two, and the slide again on
+    // a grid half a step later.
+    let (start, end) = rollup_cache_span(20, 80);
+    let (slide_start, slide_end) = rollup_cache_span(50, ROLLUP_CACHE_POINTS);
+    let (grown_start, grown_end) = rollup_cache_span(20, ROLLUP_CACHE_POINTS);
+    let (phase_start, phase_end) =
+        rollup_cache_span_at(50, ROLLUP_CACHE_POINTS, ROLLUP_CACHE_PHASE_SHIFT_MS);
+
+    // (1) Cold: the request stores the one span it read.
+    frontend.clear_promql_rollup_cache();
+    let (hits, entries) = (cache.hit_count(), cache.entry_count());
+    let uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &start, &end).without_cache(),
+    )
+    .await;
+    assert!(!uncached.is_empty(), "the span answers rows");
+    let cold = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+    assert_eq!(uncached, cold, "the cold fill");
+    assert_eq!(hits, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(
+        entries + 1,
+        cache.entry_count(),
+        "the cold request stores the span it read"
+    );
+
+    // (2) The same span again: the resident value answers all of it.
+    let hits = cache.hit_count();
+    let warm = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+    assert_eq!(uncached, warm, "the warm hit");
+    assert_eq!(
+        hits + 1,
+        cache.hit_count(),
+        "the repeat is served from memory"
+    );
+    assert_eq!(entries + 1, cache.entry_count(), "a hit stores nothing new");
+
+    // (3) Sliding forward: the resident value answers the prefix of the request, one read covers
+    // the suffix, and what it read joins the resident span.
+    let hits = cache.hit_count();
+    let slid_uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &slide_start, &slide_end).without_cache(),
+    )
+    .await;
+    assert!(!slid_uncached.is_empty(), "the sliding span answers rows");
+    let slid = rollup_cache_rows(&app, &rollup_cache_range(query, &slide_start, &slide_end)).await;
+    assert_eq!(slid_uncached, slid, "the sliding request");
+    assert_eq!(
+        hits + 1,
+        cache.hit_count(),
+        "the sliding request reused the resident prefix once"
+    );
+    assert_eq!(
+        entries + 1,
+        cache.entry_count(),
+        "the sliding request grew the one value"
+    );
+
+    // (4) The grown span answers a request over all of it, from its prefix and its new suffix,
+    // without a read.
+    let hits = cache.hit_count();
+    let grown_uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &grown_start, &grown_end).without_cache(),
+    )
+    .await;
+    let grown = rollup_cache_rows(&app, &rollup_cache_range(query, &grown_start, &grown_end)).await;
+    assert_eq!(grown_uncached, grown, "the request over the grown span");
+    assert_eq!(
+        hits + 2,
+        cache.hit_count(),
+        "the grown span answered the request from both of its parts"
+    );
+    assert_eq!(entries + 1, cache.entry_count(), "a hit stores nothing new");
+
+    // (5) Another grid phase is another value: the same wall clock span, half a step later, hits
+    // nothing and fills an entry of its own.
+    let hits = cache.hit_count();
+    let phase_uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &phase_start, &phase_end).without_cache(),
+    )
+    .await;
+    assert!(
+        !phase_uncached.is_empty(),
+        "the phase-shifted span answers rows"
+    );
+    let phased =
+        rollup_cache_rows(&app, &rollup_cache_range(query, &phase_start, &phase_end)).await;
+    assert_eq!(phase_uncached, phased, "the phase-shifted request");
+    assert_eq!(
+        hits,
+        cache.hit_count(),
+        "the phase-shifted request hit nothing"
+    );
+    assert_eq!(
+        entries + 2,
+        cache.entry_count(),
+        "the phase-shifted request filled an entry of its own"
+    );
 }
