@@ -311,6 +311,18 @@ mod tests {
             unreachable!()
         }
 
+        async fn query_label_values(
+            &self,
+            _: String,
+            _: String,
+            _: Vec<Matcher>,
+            _: SystemTime,
+            _: SystemTime,
+            _: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            unreachable!()
+        }
+
         fn catalog_manager(&self) -> catalog::CatalogManagerRef {
             unreachable!()
         }
