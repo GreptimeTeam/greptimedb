@@ -10383,6 +10383,10 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
                 r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_requests{job="demo"}&start=0&end=3&experimental_narthex=true"#,
                 if flushed { demo_pods } else { recent_pods },
             ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                r#"{"status":"success","data":["nx_requests"]}"#,
+            ),
         ] {
             let (status, body) = get(client, path).await;
             assert_eq!(StatusCode::OK, status, "{path}: {body}");

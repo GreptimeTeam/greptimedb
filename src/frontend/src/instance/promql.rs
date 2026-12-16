@@ -742,9 +742,15 @@ impl Instance {
         let scan_plan = self.table_scan_plan(&physical)?;
         let conditions = physical_metric_conditions(members, tag_matchers, scan_plan.schema())
             .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        let tag_scan = !columns.is_empty()
+            && columns.iter().all(|column| {
+                members
+                    .iter()
+                    .any(|member| member.tag_names.contains(column))
+            });
         let mut columns = columns.to_vec();
         columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
-        let execution_ctx = metadata_label_query_context(ctx, true);
+        let execution_ctx = metadata_label_query_context(ctx, tag_scan);
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             physical, scan_plan, conditions, columns, start, end,
         )
