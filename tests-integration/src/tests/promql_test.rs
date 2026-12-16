@@ -8149,6 +8149,265 @@ async fn distributed_native_promql_data_free_statement_plans_natively() {
     }
 }
 
+/// Real two-datanode TCP acceptance for a regional `topk` candidate and the frontend's global
+/// ranking over the candidates it ships.
+///
+/// The host partition puts `a`, `b` and `c` on one owner and `x` and `y` on the other, so the
+/// fixture changes the winner between owners, keeps both of one owner's candidates in the answer,
+/// ties two of them at the `topk(2)` boundary, and stores a `NaN` that must rank last.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
+    common_telemetry::init_default_ut_logging();
+    let frontend_observer = Arc::new(NativePlanObserver::default());
+    let frontend_plugins = Plugins::new();
+    frontend_plugins.insert(Arc::clone(&frontend_observer) as PhysicalPlanWrapperRef);
+    let datanode_observers: Arc<Mutex<BTreeMap<u64, Arc<NativePlanObserver>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let observers_for_plugins = Arc::clone(&datanode_observers);
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_regional_topk")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .with_frontend_plugins(frontend_plugins)
+        .with_datanode_plugins(move |datanode_id| {
+            let observer = Arc::new(NativePlanObserver::default());
+            observers_for_plugins
+                .lock()
+                .unwrap()
+                .insert(datanode_id, Arc::clone(&observer));
+            let plugins = Plugins::new();
+            plugins.insert(observer as PhysicalPlanWrapperRef);
+            plugins
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE dist_native_topk_phy (
+            host STRING,
+            site STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY(host, site)
+        ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+          ENGINE=metric WITH ('physical_metric_table'='true');
+        CREATE TABLE dist_native_topk (
+            host STRING,
+            site STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY(host, site)
+        ) ENGINE=metric WITH ('on_physical_table'='dist_native_topk_phy');
+        INSERT INTO dist_native_topk (host, site, ts, val) VALUES
+            ('a', 'west', 0, 100), ('a', 'west', 60000, 70), ('a', 'west', 120000, 200), ('a', 'west', 180000, 50),
+            ('b', 'west', 0, 80), ('b', 'west', 60000, 60), ('b', 'west', 120000, 195), ('b', 'west', 180000, 50),
+            ('c', 'west', 0, 60), ('c', 'west', 60000, 50), ('c', 'west', 120000, 10), ('c', 'west', 180000, 10),
+            ('x', 'east', 0, 90), ('x', 'east', 60000, 85), ('x', 'east', 120000, 150), ('x', 'east', 180000, 90),
+            ('y', 'east', 0, 10), ('y', 'east', 60000, 120), ('y', 'east', 120000, 140), ('y', 'east', 180000, 'NaN'::double)
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    frontend_observer.clear();
+    let datanode_observer_map = datanode_observers.lock().unwrap().clone();
+    for observer in datanode_observer_map.values() {
+        observer.clear();
+    }
+
+    let sql = "TQL EVAL (0, 180, '60s') topk(2, dist_native_topk)";
+    let output = instance
+        .do_query(sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    let (_, rows) = native_labelled_rows(output).await;
+
+    let labels = |host: &str, site: &str| {
+        BTreeMap::from([
+            ("__name__".to_string(), "dist_native_topk".to_string()),
+            ("host".to_string(), host.to_string()),
+            ("site".to_string(), site.to_string()),
+        ])
+    };
+    let expected = vec![
+        (0, labels("a", "west"), 100.0),
+        (120_000, labels("a", "west"), 200.0),
+        (180_000, labels("a", "west"), 50.0),
+        (120_000, labels("b", "west"), 195.0),
+        (0, labels("x", "east"), 90.0),
+        (60_000, labels("x", "east"), 85.0),
+        (180_000, labels("x", "east"), 90.0),
+        (60_000, labels("y", "east"), 120.0),
+    ];
+    assert_eq!(
+        expected, rows,
+        "{sql}: complete timestamps, label sets and values, with no duplicate or extra rows after \
+         draining"
+    );
+    let mut rows_per_timestamp: BTreeMap<i64, usize> = BTreeMap::new();
+    for (ts, _, _) in &rows {
+        *rows_per_timestamp.entry(*ts).or_insert(0) += 1;
+    }
+    assert_eq!(
+        rows_per_timestamp,
+        BTreeMap::from([(0, 2), (60_000, 2), (120_000, 2), (180_000, 2)]),
+        "{sql}: every evaluation timestamp answers exactly two rows"
+    );
+    let at_180: Vec<_> = rows
+        .iter()
+        .filter(|(ts, _, _)| *ts == 180_000)
+        .map(|(_, labels, value)| (labels["host"].as_str(), *value))
+        .collect();
+    assert_eq!(
+        at_180,
+        vec![("a", 50.0), ("x", 90.0)],
+        "{sql}: the 180s tie goes to a by label order and the NaN ranks last, leaving b and y out"
+    );
+    assert_eq!(
+        cluster.network_do_get_active(),
+        0,
+        "{sql}: every response body is drained before the rows are asserted"
+    );
+
+    let frontend_plan = frontend_observer.root_plan();
+    let frontend_fused = find_plan_node(&frontend_plan, "FusedSeriesExec").unwrap_or_else(|| {
+        panic!(
+            "{sql}: the frontend must run the global ranking: {}",
+            display_plan_tree(&frontend_plan)
+        )
+    });
+    let frontend_display = datafusion::physical_plan::displayable(frontend_fused.as_ref())
+        .one_line()
+        .to_string();
+    assert!(
+        frontend_display.contains("Vector: topk 2 by []")
+            && frontend_display.contains("Input: evaluated samples source=0")
+            && !frontend_display.contains("Instant"),
+        "{sql}: the frontend ranks the region candidates once, globally: {frontend_display}"
+    );
+    assert_eq!(
+        frontend_fused.output_partitioning().partition_count(),
+        1,
+        "{sql}: the global ranking runs on one owner: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    let shape = native_plan_shape(&frontend_plan);
+    assert_eq!(
+        shape.fused,
+        1,
+        "{sql}: only the final ranking is a frontend fused node: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    assert_eq!(
+        shape.regions_per_scan,
+        vec![2],
+        "{sql}: the merge scan reads both owners: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    assert!(
+        shape.routers_below_fused >= 1,
+        "{sql}: the candidate streams meet before the global ranking: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    assert!(
+        shape
+            .scan_orderings
+            .iter()
+            .all(|ordering| ordering.as_deref() == Some("contiguous")),
+        "{sql}: the host partition keeps every series whole in one owner: {:?}: {}",
+        shape.scan_orderings,
+        display_plan_tree(&frontend_plan)
+    );
+    let merge_scan = native_plan_nodes(&frontend_plan)
+        .into_iter()
+        .find_map(|node| Arc::downcast::<MergeScanExec>(node).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "{sql}: the global ranking reads the regions through a merge scan: {}",
+                display_plan_tree(&frontend_plan)
+            )
+        });
+    let remote = format!("{merge_scan:?}");
+    assert!(
+        remote.contains("FusedSeries")
+            && remote.contains("format: SeriesFrame")
+            && remote.contains("TopK")
+            && remote.contains("k: 2.0")
+            && remote.contains("top: true")
+            && !remote.contains("RawSeriesSource"),
+        "{sql}: the regions run the candidate topk and ship evaluated series frames: {remote}"
+    );
+    let frontend_values = output_values_per_partition(&frontend_fused).unwrap_or_else(|| {
+        panic!(
+            "{sql}: the frontend ranking publishes native.root.output_values: {}",
+            display_plan_tree(&frontend_plan)
+        )
+    });
+    assert_eq!(
+        8,
+        frontend_values.iter().sum::<u64>(),
+        "{sql}: the global ranking publishes one value per answer row: {frontend_values:?}"
+    );
+    assert_eq!(
+        datanode_observer_map.len(),
+        2,
+        "{sql}: both datanodes are instrumented"
+    );
+    for (datanode_id, observer) in &datanode_observer_map {
+        let plans = observer.all_plans();
+        assert!(
+            !plans.is_empty(),
+            "{sql}: both owners must serve a region, but datanode {datanode_id} planned no region \
+             query"
+        );
+        let region_plan = observer.root_plan();
+        let candidate = find_plan_node(&region_plan, "FusedSeriesExec").unwrap_or_else(|| {
+            panic!(
+                "{sql}: datanode {datanode_id} must run the regional candidate topk: {}",
+                display_plan_tree(&region_plan)
+            )
+        });
+        let candidate_display = datafusion::physical_plan::displayable(candidate.as_ref())
+            .one_line()
+            .to_string();
+        assert!(
+            candidate_display.contains("FusedSeriesExec: (output: series_frame)")
+                && candidate_display.contains("Vector: topk 2 by []")
+                && candidate_display.contains("Instant")
+                && candidate_display.contains("Input: raw samples source=0")
+                && !candidate_display.contains("Input: evaluated samples"),
+            "{sql}: datanode {datanode_id} runs the candidate topk over its own raw series: \
+             {candidate_display}"
+        );
+        assert!(
+            find_plan_node(&region_plan, "SeriesScanExec").is_some(),
+            "{sql}: the candidate on datanode {datanode_id} reads the region scan: {}",
+            display_plan_tree(&region_plan)
+        );
+        let candidate_values = output_values_per_partition(&candidate).unwrap_or_else(|| {
+            panic!(
+                "{sql}: the candidate on datanode {datanode_id} publishes \
+                 native.root.output_values: {}",
+                display_plan_tree(&region_plan)
+            )
+        });
+        assert_eq!(
+            8,
+            candidate_values.iter().sum::<u64>(),
+            "{sql}: datanode {datanode_id} must rank its owner's series with topk(2) and ship two \
+             candidates per timestamp: {candidate_values:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus_answers() {
     common_telemetry::init_default_ut_logging();
