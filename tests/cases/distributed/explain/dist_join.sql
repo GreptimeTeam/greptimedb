@@ -296,6 +296,15 @@ ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200 AND p.p_key = 10
 GROUP BY b.b_key;
 
+-- The probe timestamp is cast to `+08:00`, so the hour of `p.ts_tz` is 8 and `avg_hour` is 8.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour
+FROM (SELECT p_id, p_key, p_val, arrow_cast(ts, 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz FROM dist_join_probe) p
+INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
 -- The minimum probe timestamp of the group below is 1002 ms, and shifting it by 2^32 seconds
 -- yields 2106-02-07 06:28:17.002. The interval seconds exceed the i32 seconds field of the
 -- Substrait producer, so the aggregate must stay above the broadcast stage instead of letting
@@ -332,6 +341,15 @@ GROUP BY b.b_key;
 -- SQLNESS PROTOCOL MYSQL
 SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
 FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The rewritten plan returns the same `avg_val` and `avg_hour`.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour
+FROM (SELECT p_id, p_key, p_val, arrow_cast(ts, 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz FROM dist_join_probe) p
+INNER JOIN dist_join_build b
 ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200 AND p.p_key = 10
 GROUP BY b.b_key;
