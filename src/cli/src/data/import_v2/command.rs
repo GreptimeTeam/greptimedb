@@ -789,6 +789,13 @@ mod tests {
                 .collect())
         }
 
+        async fn list_file_sizes_recursive(
+            &self,
+            _prefix: &str,
+        ) -> crate::data::export_v2::error::Result<Vec<(String, u64)>> {
+            unimplemented!("not needed in import_v2::command tests")
+        }
+
         async fn delete_snapshot(&self) -> crate::data::export_v2::error::Result<()> {
             unimplemented!("not needed in import_v2::command tests")
         }

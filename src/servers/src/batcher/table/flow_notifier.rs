@@ -356,7 +356,7 @@ mod tests {
             let mut table = new_test_table_info(1, "test", [0].into_iter());
             let column = ColumnSchema::new(
                 "ts",
-                ConcreteDataType::from(ColumnDataTypeWrapper::new(datatype, None)),
+                ConcreteDataType::try_from(ColumnDataTypeWrapper::new(datatype, None)).unwrap(),
                 true,
             )
             .with_time_index(true);

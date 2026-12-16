@@ -637,6 +637,7 @@ fn create_heartbeat_task_with_extensions(
         executor,
         stat,
     )
+    .with_cache_invalidator(instance.cache_invalidator().clone())
     .with_extensions(extensions)
 }
 

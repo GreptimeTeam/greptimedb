@@ -232,7 +232,7 @@ impl FlightCraft for GreptimeRequestHandler {
             let query = request.request.context(InvalidQuerySnafu {
                 reason: "Expecting non-empty GreptimeRequest.",
             })?;
-            self.authenticate_request_with_query_ctx(request.header.as_ref(), &query_ctx)
+            self.auth_and_bind_schema(request.header.as_ref(), &query, &query_ctx)
                 .await?;
             let output = self.handle_request_with_query_ctx(query, query_ctx.clone());
             let stream = to_flight_data_stream(

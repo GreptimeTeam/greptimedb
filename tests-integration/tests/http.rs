@@ -222,6 +222,7 @@ macro_rules! http_tests {
                 test_prometheus_remote_write_batched_mixed_time_index_units,
                 test_prometheus_remote_write_experimental_narthex,
                 test_prometheus_narthex_checks_resolved_destinations,
+                test_prometheus_labels_series_experimental_narthex,
                 test_prometheus_remote_write_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_v2_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_batched_microsecond_physical_table,
@@ -9376,6 +9377,275 @@ pub async fn test_prometheus_narthex_checks_resolved_destinations(store_type: St
         error.contains("Physical table `pq_phy` does not use Narthex storage"),
         "{error}"
     );
+}
+
+pub async fn test_prometheus_labels_series_experimental_narthex(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let route = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
+    let mut instance =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("prom_narthex_labels")
+            .with_default_store_type(store_type)
+            .with_plugin(plugins)
+            .build()
+            .await;
+    let client = prom_client(&instance).await;
+
+    let series = |metric: &str, pod: Option<&str>, value: f64, timestamp: i64| {
+        let mut labels = vec![
+            Label {
+                name: prom_store::METRIC_NAME_LABEL.to_string(),
+                value: metric.to_string(),
+            },
+            Label {
+                name: "job".to_string(),
+                value: "demo".to_string(),
+            },
+        ];
+        if let Some(pod) = pod {
+            labels.push(Label {
+                name: "pod".to_string(),
+                value: pod.to_string(),
+            });
+        }
+        TimeSeries {
+            labels,
+            samples: vec![Sample { value, timestamp }],
+            ..Default::default()
+        }
+    };
+
+    // The write creates `nx_phy` with Narthex storage, so every read below goes
+    // through it instead of a Parquet physical table.
+    let write_request = WriteRequest {
+        timeseries: vec![
+            series("nx_metric", Some("pod_a"), 1.5, 1000),
+            series("nx_metric", Some("pod_b"), 2.5, 2000),
+            series("nx_builder", None, 3.5, 3000),
+        ],
+        ..Default::default()
+    };
+    let res = client
+        .post("/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true")
+        .header("Content-Encoding", "snappy")
+        .body(prom_store::snappy_compress(&write_request.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let res = client
+        .get("/v1/sql?sql=SHOW CREATE TABLE nx_phy")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.text().await;
+    assert!(body.contains("sst_format = 'narthex'"), "{body}");
+
+    async fn get(client: &TestClient, path: &str) -> (StatusCode, String) {
+        let res = client.get(path).send().await;
+        let status = res.status();
+        (status, res.text().await)
+    }
+
+    async fn post_form(
+        client: &TestClient,
+        path: &str,
+        form: &[(&str, &str)],
+    ) -> (StatusCode, String) {
+        let res = client.post(path).form(&form).send().await;
+        let status = res.status();
+        (status, res.text().await)
+    }
+
+    // Series maps keyed by label name, order-insensitive for both the maps and
+    // the series list.
+    fn series_of(body: &str) -> Vec<Vec<(String, String)>> {
+        let value = serde_json::from_str::<Value>(body).unwrap();
+        assert_eq!(Some("success"), value["status"].as_str(), "{body}");
+        let mut series = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|series| {
+                let mut labels = series
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_string()))
+                    .collect::<Vec<_>>();
+                labels.sort();
+                labels
+            })
+            .collect::<Vec<_>>();
+        series.sort();
+        series
+    }
+
+    let labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
+    let all_series = vec![
+        vec![
+            ("__name__".to_string(), "nx_metric".to_string()),
+            ("job".to_string(), "demo".to_string()),
+            ("pod".to_string(), "pod_a".to_string()),
+        ],
+        vec![
+            ("__name__".to_string(), "nx_metric".to_string()),
+            ("job".to_string(), "demo".to_string()),
+            ("pod".to_string(), "pod_b".to_string()),
+        ],
+    ];
+    let labels_path = "/v1/prometheus/api/v1/labels?match[]=nx_metric&start=0&end=10000";
+    let series_path = "/v1/prometheus/api/v1/series?match[]=nx_metric&start=0&end=10000";
+    let nx_metric_form = [("match[]", "nx_metric"), ("start", "0"), ("end", "10000")];
+
+    // The URL and a form body both switch the route on.
+    let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    assert!(
+        executes_fused_series(&plan),
+        "labels GET did not run on the fused route"
+    );
+
+    let mut form = nx_metric_form.to_vec();
+    form.push(("experimental_narthex", "true"));
+    let (status, body) = post_form(&client, "/v1/prometheus/api/v1/labels", &form).await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    assert!(
+        executes_fused_series(&plan),
+        "labels POST did not run on the fused route"
+    );
+
+    let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+    assert!(
+        executes_fused_series(&plan),
+        "series GET did not run on the fused route"
+    );
+
+    let (status, body) = post_form(&client, "/v1/prometheus/api/v1/series", &form).await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+    assert!(
+        executes_fused_series(&plan),
+        "series POST did not run on the fused route"
+    );
+
+    // The selector's label matcher filters the series and is not reported as a label.
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_metric{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series[1..], series_of(&body), "{body}");
+    assert!(
+        executes_fused_series(&plan),
+        "matcher-filtered series GET did not run on the fused route"
+    );
+
+    // Metric discovery over both metrics the physical table holds.
+    let mut discovered = all_series.clone();
+    discovered.push(vec![
+        ("__name__".to_string(), "nx_builder".to_string()),
+        ("job".to_string(), "demo".to_string()),
+    ]);
+    discovered.sort();
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={__name__=~"nx_.*"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(discovered, series_of(&body), "{body}");
+
+    // Label values and metric names keep their own paths, so they neither need
+    // nor read the switch.
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/pod/values?match[]=nx_metric&start=0&end=10000",
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(r#"{"status":"success","data":["pod_a","pod_b"]}"#, body);
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10000"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["nx_builder","nx_metric"]}"#,
+        body
+    );
+
+    // Reading the same rows out of Narthex SST files rather than the memtable
+    // answers identically.
+    flush_table(&client, "nx_metric").await;
+    let (status, body) = get(&client, &format!("{labels_path}&experimental_narthex=true")).await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(labels, body);
+    assert!(
+        executes_fused_series(&plan),
+        "labels GET after flush did not run on the fused route"
+    );
+    let (status, body) = get(&client, &format!("{series_path}&experimental_narthex=true")).await;
+    let plan = route.take_plan();
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_series, series_of(&body), "{body}");
+    assert!(
+        executes_fused_series(&plan),
+        "series GET after flush did not run on the fused route"
+    );
+
+    // Axum's bool extractor rejects an invalid value rather than ignoring it.
+    for path in [
+        "/v1/prometheus/api/v1/labels?match[]=nx_metric&experimental_narthex=invalid",
+        "/v1/prometheus/api/v1/series?match[]=nx_metric&experimental_narthex=invalid",
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
+    }
+
+    // An absent parameter leaves the engine default (off) in place and an
+    // explicit `false` is accepted; both stay on the existing route.
+    for path in [
+        labels_path.to_string(),
+        format!("{labels_path}&experimental_narthex=false"),
+    ] {
+        let (status, body) = get(&client, &path).await;
+        let plan = route.take_plan();
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(labels, body, "{path}");
+        assert!(
+            !executes_fused_series(&plan),
+            "{path}: absent and false switches must stay on the existing route"
+        );
+    }
+    for path in [
+        series_path.to_string(),
+        format!("{series_path}&experimental_narthex=false"),
+    ] {
+        let (status, body) = get(&client, &path).await;
+        let plan = route.take_plan();
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(all_series, series_of(&body), "{path}");
+        assert!(
+            !executes_fused_series(&plan),
+            "{path}: absent and false switches must stay on the existing route"
+        );
+    }
+
+    instance.guard.remove_all().await;
 }
 
 /// A Prometheus write interceptor that redirects every remote write to the
