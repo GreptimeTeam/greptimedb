@@ -19,12 +19,12 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use datafusion::logical_expr::{Expr, Operator};
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::{ArrayRef, Datum, Scalar};
 use datafusion_common::arrow::buffer::BooleanBuffer;
 use datafusion_common::arrow::compute::kernels::cmp;
 use datafusion_common::cast::as_string_array;
+use datafusion_expr::{Expr, Operator};
 use datatypes::arrow::array::{
     Array, ArrayAccessor, ArrayData, BooleanArray, BooleanBufferBuilder, DictionaryArray,
     StringArrayType,

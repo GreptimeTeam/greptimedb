@@ -164,11 +164,13 @@ fn build_copy_location(
     }
 }
 
-/// Rows and server time that one `COPY DATABASE ... TO` request reported.
+/// What one `COPY DATABASE ... TO` request reported.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CopyDatabaseOutput {
     pub(crate) rows: u64,
     pub(crate) server_time: Duration,
+    /// Hostname of the server that ran the COPY, if it reported one.
+    pub(crate) host: Option<String>,
 }
 
 pub(super) async fn execute_copy_database(
@@ -196,6 +198,7 @@ pub(super) async fn execute_copy_database(
     // Row counts are only reported, so an output without one counts as zero
     // instead of failing a COPY that already succeeded.
     let rows = response
+        .body
         .output()
         .iter()
         .filter_map(|output| match output {
@@ -205,7 +208,8 @@ pub(super) async fn execute_copy_database(
         .sum();
     Ok(CopyDatabaseOutput {
         rows,
-        server_time: Duration::from_millis(response.execution_time_ms()),
+        server_time: Duration::from_millis(response.body.execution_time_ms()),
+        host: response.host,
     })
 }
 
@@ -481,6 +485,7 @@ mod tests {
             CopyDatabaseOutput {
                 rows: 42,
                 server_time: Duration::from_millis(1234),
+                host: None,
             }
         );
         let requests = requests.lock().unwrap().clone();

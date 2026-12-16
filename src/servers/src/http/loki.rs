@@ -248,7 +248,8 @@ async fn build_loki_raw_insert_request(
     bytes: Bytes,
     memory_limiter: &crate::request_memory_limiter::ServerMemoryLimiter,
 ) -> Result<RowInsertRequest> {
-    let mut schema_info = SchemaInfo::from_schema_list(LOKI_INIT_SCHEMAS.clone());
+    let mut schema_info =
+        SchemaInfo::from_schema_list(LOKI_INIT_SCHEMAS.clone()).context(PipelineSnafu)?;
     let mut rows = Vec::with_capacity(256);
     let loki_rows = extract_item::<LokiRawItem>(content_type, bytes, memory_limiter).await?;
     for loki_row in loki_rows {
@@ -258,7 +259,7 @@ async fn build_loki_raw_insert_request(
             loki_row.line,
             loki_row.structured_metadata,
         );
-        process_labels(&mut schema_info, &mut row, loki_row.labels);
+        process_labels(&mut schema_info, &mut row, loki_row.labels)?;
         rows.push(row);
     }
 
@@ -810,9 +811,9 @@ fn process_labels(
     schema_info: &mut SchemaInfo,
     row: &mut Vec<GreptimeValue>,
     labels: Option<BTreeMap<String, String>>,
-) {
+) -> Result<()> {
     let Some(labels) = labels else {
-        return;
+        return Ok(());
     };
 
     let column_indexer = &mut schema_info.index;
@@ -837,7 +838,7 @@ fn process_labels(
                     datatype_extension: None,
                     options: None,
                 }
-                .into(),
+                .try_into()?,
             );
             column_indexer.insert(k, schemas.len() - 1);
 
@@ -846,6 +847,7 @@ fn process_labels(
             });
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

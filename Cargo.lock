@@ -2774,6 +2774,7 @@ version = "1.4.0-beta.1"
 dependencies = [
  "common-base",
  "common-grpc",
+ "common-plugins",
  "humantime-serde",
  "serde",
  "serde_json",
@@ -2782,6 +2783,10 @@ dependencies = [
 [[package]]
 name = "common-plugins"
 version = "1.4.0-beta.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "common-pprof"
@@ -2846,9 +2851,14 @@ dependencies = [
  "common-recordbatch",
  "common-time",
  "datafusion",
+ "datafusion-catalog",
  "datafusion-common",
  "datafusion-datasource",
+ "datafusion-execution",
  "datafusion-expr",
+ "datafusion-functions-aggregate",
+ "datafusion-physical-expr",
+ "datafusion-physical-plan",
  "datafusion-proto",
  "datatypes",
  "futures-util",
@@ -2877,6 +2887,9 @@ dependencies = [
  "criterion 0.7.0",
  "datafusion",
  "datafusion-common",
+ "datafusion-expr",
+ "datafusion-physical-expr",
+ "datafusion-physical-plan",
  "datatypes",
  "futures",
  "jsonb",
@@ -8761,7 +8774,7 @@ dependencies = [
  "common-grpc",
  "common-macro",
  "common-meta",
- "common-options",
+ "common-plugins",
  "common-telemetry",
  "common-time",
  "futures",
@@ -8846,6 +8859,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typetag",
+ "url",
  "uuid",
 ]
 
@@ -14026,8 +14040,8 @@ dependencies = [
  "lz4_flex 0.14.0",
  "meter-core",
  "meter-macros",
- "metric-engine",
  "mime_guess",
+ "mito-codec",
  "moka",
  "mysql_async",
  "mysql_common 0.38.2",
@@ -15187,7 +15201,6 @@ dependencies = [
  "chrono",
  "common-base",
  "common-catalog",
- "common-datasource",
  "common-error",
  "common-macro",
  "common-query",
@@ -15196,15 +15209,22 @@ dependencies = [
  "common-test-util",
  "common-time",
  "datafusion",
+ "datafusion-catalog",
  "datafusion-common",
+ "datafusion-datasource",
+ "datafusion-execution",
  "datafusion-expr",
+ "datafusion-functions",
  "datafusion-physical-expr",
+ "datafusion-physical-optimizer",
+ "datafusion-physical-plan",
  "datatypes",
  "derive_builder 0.20.2",
  "futures",
  "greptime-proto",
  "humantime",
  "lazy_static",
+ "object-store",
  "once_cell",
  "parquet",
  "paste",

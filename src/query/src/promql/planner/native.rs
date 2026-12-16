@@ -2028,7 +2028,6 @@ impl PromPlanner {
                 &tree,
                 &children,
                 &source_tags,
-                &grid,
                 &time,
                 &tags,
                 &metric,

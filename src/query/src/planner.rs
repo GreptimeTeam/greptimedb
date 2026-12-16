@@ -2050,9 +2050,11 @@ mod tests {
             .unwrap()
     }
 
-    /// A regional `Partial` is placed on the routes logical planning read; if physical planning
-    /// reads routes that split a series, or cannot read them, planning fails instead of
-    /// aggregating each fragment or planning the regional plan locally.
+    /// A plan is shaped on the routes and table layout logical planning read. If
+    /// physical planning reads a route layout that no longer matches, the plan is
+    /// refused with `RequestOutdated` for native PromQL and ordinary SQL alike,
+    /// instead of aggregating or scanning a stale set of regions. A missing route
+    /// still fails the region-local plan rather than planning it locally.
     #[tokio::test]
     async fn test_native_regional_partial_rechecks_routes_at_physical_planning() {
         use common_error::ext::{ErrorExt, RetryHint};
@@ -2088,17 +2090,52 @@ mod tests {
             &query_ctx,
         )
         .unwrap();
-        let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
-        assert!(
-            !plan
-                .display_indent()
-                .to_string()
-                .contains("RawSeriesSource"),
-            "{}",
-            plan.display_indent()
-        );
+        let plan = engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        let topk_stmt = QueryLanguageParser::parse_promql(
+            &PromQuery {
+                query: "topk(1, rate(rerouted_metric[5m]))".to_string(),
+                start: "300".to_string(),
+                end: "300".to_string(),
+                step: "1s".to_string(),
+                lookback: "300s".to_string(),
+                alias: None,
+            },
+            &query_ctx,
+        )
+        .unwrap();
+        let topk_plan = engine
+            .planner()
+            .plan(&topk_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        let sql_stmt = QueryLanguageParser::parse_sql(
+            "SELECT tag_0, timestamp, field_0 FROM rerouted_metric",
+            &query_ctx,
+        )
+        .unwrap();
+        let sql_plan = engine
+            .planner()
+            .plan(&sql_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        for plan in [&plan, &topk_plan] {
+            assert!(
+                !plan
+                    .display_indent()
+                    .to_string()
+                    .contains("RawSeriesSource"),
+                "{}",
+                plan.display_indent()
+            );
+        }
         let state = engine.engine_state().session_state();
-        state.create_physical_plan(&plan).await.unwrap();
+        for plan in [&plan, &topk_plan, &sql_plan] {
+            state.create_physical_plan(plan).await.unwrap();
+        }
 
         let split_by_time = TableRouteValue::physical(vec![
             test_region_route(1029, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
@@ -2117,9 +2154,12 @@ mod tests {
             .await
             .unwrap();
 
-        let error = crate::error::Error::from(state.create_physical_plan(&plan).await.unwrap_err());
-        assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
-        assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        for plan in [&plan, &topk_plan, &sql_plan] {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        }
 
         backend
             .delete(&TableRouteKey::new(1029).to_bytes(), false)

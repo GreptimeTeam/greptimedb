@@ -136,18 +136,21 @@ criterion = "0.7"
 crossbeam-utils = "0.8"
 dashmap = "6.1"
 datafusion = "=55.1.0"
+datafusion-catalog = "=55.1.0"
 datafusion-common = "=55.1.0"
 datafusion-datasource = "=55.1.0"
 datafusion-execution = "=55.1.0"
 datafusion-expr = "=55.1.0"
 datafusion-expr-common = "=55.1.0"
 datafusion-functions = "=55.1.0"
+datafusion-functions-aggregate = "=55.1.0"
 datafusion-functions-aggregate-common = "=55.1.0"
 datafusion-functions-window-common = "=55.1.0"
 datafusion-optimizer = "=55.1.0"
 datafusion-orc = "0.10.0"
 datafusion-pg-catalog = "0.19.0"
 datafusion-physical-expr = "=55.1.0"
+datafusion-physical-optimizer = "=55.1.0"
 datafusion-physical-plan = "=55.1.0"
 datafusion-proto = "=55.1.0"
 datafusion-sql = "=55.1.0"
@@ -273,7 +276,6 @@ snafu = "0.8"
 sqlparser = { version = "0.62.0", default-features = false, features = ["std", "visitor", "serde"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "any",
-    "macros",
     "json",
     "runtime-tokio",
     "tls-rustls-aws-lc-rs",
@@ -399,17 +401,20 @@ rev = "f743c3a5fe8c1f57363eac5866c356b7d91f9b39"
 raft-engine = { git = "https://github.com/GreptimeTeam/raft-engine.git", rev = "a049cf52bd6597417b60f4f6d9447e3f3839a5b7" }
 substrait = { git = "https://github.com/GreptimeTeam/substrait-rs.git", rev = "91ec978b0649417ad3da8390e7a515baec723b1b" }
 datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-catalog = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-datasource = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-execution = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-functions = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-functions-aggregate = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-functions-aggregate-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-physical-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
