@@ -52,7 +52,7 @@ use crate::engine::object_store_wal_test::{
     wal_config, wal_options,
 };
 use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit};
-use crate::metrics::{WRITE_APPLY_BATCHES, WRITE_STAGE_ELAPSED};
+use crate::metrics::{WRITE_APPLY_BATCHES, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED};
 use crate::region::MitoRegionRef;
 use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
@@ -478,7 +478,8 @@ async fn test_completed_writes_share_a_memtable_write() {
 }
 
 /// Writes whose appends have completed are applied up to the first incomplete one. A failed
-/// append or WAL entry fails only its own write, and the region's last entry id never goes back.
+/// append fails only the writes submitted with it, and a WAL entry that can't be built only those
+/// of its region. The region's last entry id never goes back.
 #[tokio::test]
 async fn test_completed_writes_keep_their_own_results() {
     let mut env = TestEnv::with_prefix("pipeline-own-results").await;
@@ -522,6 +523,8 @@ async fn test_completed_writes_keep_their_own_results() {
     }
     let [first, failed, second, incomplete, last] = tickets.try_into().unwrap();
     let (rounds, batches) = applied();
+    let put_rows = WRITE_ROWS_TOTAL.with_label_values(&["put"]);
+    let rows = put_rows.get();
     last.send(appended(region_id, 4)).unwrap();
     second.send(appended(region_id, 2)).unwrap();
     failed.send(IllegalStateSnafu {}.fail()).unwrap();
@@ -540,6 +543,7 @@ async fn test_completed_writes_keep_their_own_results() {
     assert_eq!(2, last_entry_id(&region));
     let size = 2 * estimated_size(build_rows(6, 7)) as usize;
     wait_until(|| region.region_stats.inflight_write_bytes() == size).await;
+    assert_eq!(rows + 4, put_rows.get());
 
     incomplete.send(appended(region_id, 3)).unwrap();
     for write in behind {
@@ -551,7 +555,7 @@ async fn test_completed_writes_keep_their_own_results() {
     // A round without a write to apply.
     let applied_before = applied();
     let request = put_request(rows_of(&schema, build_rows(8, 9)), false);
-    let refused = send_request(&engine, failing, request);
+    let refused = submit_write(&engine, failing, request, 0).await;
     let refused = tokio::time::timeout(WAIT, refused).await;
     assert!(
         refused

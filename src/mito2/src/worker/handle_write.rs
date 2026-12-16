@@ -217,9 +217,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .push_back(region_ctxs, ticket, submitted_at, charge);
     }
 
-    /// Applies `writes`, which are in submission order. All contexts of a region become one, which
-    /// is written to the memtable and then answers its waiters. The sizes of the writes count
-    /// toward the write buffer until it returns.
+    /// Applies `writes`, which are in submission order. The contexts of a region that have not
+    /// failed become one, which is written to the memtable and then answers its waiters. A failed
+    /// context answers its waiters right away. The sizes of the writes count toward the write
+    /// buffer until it returns.
     async fn apply_writes(&mut self, mut writes: Vec<CompletedWrite>) {
         let stalled = &self.stalled_requests.requests;
         self.inflight_writes.retry_stalled |= writes
