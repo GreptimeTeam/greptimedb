@@ -2710,6 +2710,24 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
     instance.guard.remove_all().await;
 }
 
+async fn native_promql_standalone(
+    name: &str,
+    store_type: StorageType,
+    parallelism: usize,
+    plugins: Plugins,
+) -> tests_integration::standalone::GreptimeDbStandalone {
+    tests_integration::standalone::GreptimeDbStandaloneBuilder::new(name)
+        .with_default_store_type(store_type)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            parallelism,
+            ..Default::default()
+        })
+        .with_plugin(plugins)
+        .build()
+        .await
+}
+
 /// A selector over two metrics is one expression on the native route: `scalar` over both is a
 /// single unlabeled NaN series, and `sum` over both reads `a = 2` and `b = 20` as 22.
 pub async fn test_prometheus_native_query_range_scalar(store_type: StorageType) {
@@ -3030,24 +3048,6 @@ async fn test_prometheus_native_multi_discovery_permissions() {
     assert_denied(&client, bare, true, "native bare selector").await;
 
     instance.guard.remove_all().await;
-}
-
-async fn native_promql_standalone(
-    name: &str,
-    store_type: StorageType,
-    parallelism: usize,
-    plugins: Plugins,
-) -> tests_integration::standalone::GreptimeDbStandalone {
-    tests_integration::standalone::GreptimeDbStandaloneBuilder::new(name)
-        .with_default_store_type(store_type)
-        .with_query_options(QueryOptions {
-            experimental_native_promql: true,
-            parallelism,
-            ..Default::default()
-        })
-        .with_plugin(plugins)
-        .build()
-        .await
 }
 
 async fn prom_client(instance: &tests_integration::standalone::GreptimeDbStandalone) -> TestClient {
