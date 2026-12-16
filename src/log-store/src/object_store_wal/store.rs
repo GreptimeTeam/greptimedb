@@ -9367,6 +9367,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_store_open_fails_when_its_start_object_lands_with_an_unknown_outcome() {
+        let _serialized = SERIALIZED.lock().await;
+        let object_store = memory_store();
+        let fixtures = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
+        put_fixture(&fixtures, 0, &[]).await;
+        // The start object is stored, but its create reports an error.
+        let (io, _) = RecordingIo::over(object_store.clone());
+        io.fail_after_next_put.store(true, Ordering::Relaxed);
+        let error = open_io(io, &eager()).await.unwrap_err();
+        assert!(
+            matches!(error, Error::WalObjectStore { .. }),
+            "unexpected error: {error:?}"
+        );
+        // The open does not move to another sequence.
+        assert_eq!(vec![0, 1], object_seqs(&fixtures).await);
+        let stored = decode_header(&fixtures.get(1).await.unwrap()).unwrap();
+        assert_eq!(2, stored.epoch);
+
+        // The next open counts the stored start object and claims a later
+        // epoch.
+        open(object_store, &eager()).await.stop().await.unwrap();
+        let start = decode_header(&fixtures.get(2).await.unwrap()).unwrap();
+        assert_eq!(3, start.epoch);
+        assert_eq!(
+            Some(ChainLink {
+                object_seq: 1,
+                epoch: 2,
+            }),
+            start.prev
+        );
+    }
+
+    #[tokio::test]
     async fn test_store_enqueued_append_returns_before_the_object_exists() {
         let _serialized = SERIALIZED.lock().await;
         let store = open(memory_store(), &enqueued(manual())).await;
