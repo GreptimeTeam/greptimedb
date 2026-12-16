@@ -19,11 +19,10 @@ use store_api::logstore::LogStore;
 use store_api::region_request::{EnterStagingRequest, StagingPartitionDirective};
 use store_api::storage::RegionId;
 
-use crate::error::{
-    RegionNotFoundSnafu, RegionRequirementSnafu, Result, StagingPartitionExprMismatchSnafu,
-};
+use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnafu};
 use crate::flush::FlushReason;
 use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
+use crate::region::opener::ensure_object_store_requirements;
 use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
@@ -49,17 +48,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Repartition staging (merge and split) requires object storage so a
         // later drop cannot delete files the surviving manifest still names.
         // File storage fails the same check split already applies at allocation.
-        if requirements.object_storage
-            && !crate::region::opener::supports_open_region_object_storage_requirement(
-                region.access_layer.object_store(),
-            )
-        {
-            sender.send(Err(RegionRequirementSnafu {
-                region_id,
-                requirement: "object storage",
-                reason: "region data must be accessible from another datanode",
-            }
-            .build()));
+        if let Err(e) = ensure_object_store_requirements(
+            region_id,
+            region.access_layer.object_store(),
+            requirements,
+        ) {
+            sender.send(Err(e));
             return;
         }
 

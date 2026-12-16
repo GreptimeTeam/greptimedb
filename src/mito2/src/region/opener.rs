@@ -302,17 +302,7 @@ impl RegionOpener {
             reason: "missing region options before requirement check".to_string(),
         })?;
         let object_store = get_object_store(&options.storage, &self.object_store_manager)?;
-
-        ensure!(
-            supports_open_region_object_storage_requirement(&object_store),
-            error::RegionRequirementSnafu {
-                region_id: self.region_id,
-                requirement: "object storage",
-                reason: "region data must be accessible from another datanode",
-            }
-        );
-
-        Ok(())
+        ensure_object_store_requirements(self.region_id, &object_store, requirements)
     }
 
     /// Sets the cache manager for the region.
@@ -811,13 +801,32 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
     }
 }
 
+/// Ensures the object store of a region satisfies `requirements`.
+pub(crate) fn ensure_object_store_requirements(
+    region_id: RegionId,
+    object_store: &ObjectStore,
+    requirements: RegionRequirements,
+) -> Result<()> {
+    ensure!(
+        !requirements.object_storage
+            || supports_open_region_object_storage_requirement(object_store),
+        error::RegionRequirementSnafu {
+            region_id,
+            requirement: "object storage",
+            reason: "region data must be accessible from another datanode",
+        }
+    );
+
+    Ok(())
+}
+
 #[cfg(not(feature = "test-shared-fs-region-migration"))]
-pub(crate) fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
+fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
     is_object_storage(object_store)
 }
 
 #[cfg(feature = "test-shared-fs-region-migration")]
-pub(crate) fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
+fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
     // Integration tests can configure multiple datanodes to share the same
     // temporary home dir. That makes file storage accessible to all test
     // datanodes, but production file storage still does not satisfy this

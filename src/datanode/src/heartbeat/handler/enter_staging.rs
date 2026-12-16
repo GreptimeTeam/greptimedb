@@ -132,7 +132,7 @@ mod tests {
     use mito2::test_util::{CreateRequestBuilder, TestEnv};
     use store_api::path_utils::table_dir;
     use store_api::region_engine::RegionRole;
-    use store_api::region_request::RegionRequest;
+    use store_api::region_request::{RegionRequest, RegionRequirements};
     use store_api::storage::RegionId;
 
     use crate::heartbeat::handler::enter_staging::EnterStagingRegionsHandler;
@@ -175,7 +175,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             *requirements.lock().unwrap(),
-            Some(store_api::region_request::RegionRequirements::object_storage())
+            Some(RegionRequirements::object_storage())
         );
     }
 
