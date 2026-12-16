@@ -1148,87 +1148,54 @@ async fn edit_region(
         && write_cache.edit_preload_enabled()
     {
         // TODO: Schedule Parquet edit preloads on the region cache worker as well.
-        for file_meta in &edit.files_to_add {
-            let write_cache = write_cache.clone();
-            let layer = region.access_layer.clone();
-            let listener = listener.clone();
-
-            let index_key = IndexKey::new(region_id, file_meta.file_id, FileType::Parquet);
-            let remote_path =
-                location::sst_file_path(layer.table_dir(), file_meta.file_id(), layer.path_type());
-
-            let has_downloadable_index = file_meta.has_downloadable_index();
-            let index_file_size = file_meta.index_file_size();
-
-            let index_file_index_key = IndexKey::new(
-                region_id,
-                file_meta.index_id().file_id.file_id(),
-                FileType::Puffin(file_meta.index_version),
-            );
-            let index_remote_path = location::index_file_path(
-                layer.table_dir(),
-                file_meta.index_id(),
-                layer.path_type(),
-            );
-
-            let file_size = file_meta.file_size;
-            common_runtime::spawn_global(async move {
-                // An edit can add many files, so a preload waits for a slot instead of starting
-                // one download per file.
+        let layer = &region.access_layer;
+        let files: Vec<_> = edit
+            .files_to_add
+            .iter()
+            .map(|file_meta| IngestedFilePreload {
+                index_key: IndexKey::new(region_id, file_meta.file_id, FileType::Parquet),
+                remote_path: location::sst_file_path(
+                    layer.table_dir(),
+                    file_meta.file_id(),
+                    layer.path_type(),
+                ),
+                file_size: file_meta.file_size,
+                index: file_meta
+                    .has_downloadable_index()
+                    .then(|| IngestedIndexPreload {
+                        index_key: IndexKey::new(
+                            region_id,
+                            file_meta.index_id().file_id.file_id(),
+                            FileType::Puffin(file_meta.index_version),
+                        ),
+                        remote_path: location::index_file_path(
+                            layer.table_dir(),
+                            file_meta.index_id(),
+                            layer.path_type(),
+                        ),
+                        file_size: file_meta.index_file_size(),
+                    }),
+            })
+            .collect();
+        let write_cache = write_cache.clone();
+        let layer = region.access_layer.clone();
+        let listener = listener.clone();
+        // An edit can add many files. One dispatcher holds a slot before it starts each
+        // download, so the downloads that exist follow the limiter instead of the file count.
+        common_runtime::spawn_global(async move {
+            for file in files {
                 let Some(permit) = write_cache.acquire_edit_preload().await else {
                     return;
                 };
-
-                WRITE_CACHE_INFLIGHT_DOWNLOAD.add(1);
-
-                let parquet_cached = write_cache
-                    .file_cache()
-                    .download_if_absent_paced(
-                        index_key,
-                        &remote_path,
-                        layer.object_store(),
-                        file_size,
-                        &permit,
-                    )
-                    .await;
-
-                if parquet_cached.is_ok() {
-                    // Triggers the filling of the parquet metadata cache.
-                    // The parquet file is already downloaded.
-                    let mut cache_metrics = Default::default();
-                    let _ = write_cache
-                        .file_cache()
-                        .get_parquet_meta_data(
-                            index_key,
-                            &mut cache_metrics,
-                            PageIndexPolicy::Optional,
-                        )
-                        .await;
-                }
-                if has_downloadable_index {
-                    // also download puffin file
-                    if let Err(err) = write_cache
-                        .download_paced(
-                            index_file_index_key,
-                            &index_remote_path,
-                            layer.object_store(),
-                            index_file_size,
-                            &permit,
-                        )
-                        .await
-                    {
-                        common_telemetry::error!(
-                            err; "Failed to download puffin file, region_id: {}, index_file_index_key: {:?}, index_remote_path: {}", region_id, index_file_index_key, index_remote_path
-                        );
-                    }
-                }
-
-                WRITE_CACHE_INFLIGHT_DOWNLOAD.sub(1);
-                if matches!(parquet_cached, Ok(true)) {
-                    listener.on_file_cache_filled(index_key.file_id);
-                }
-            });
-        }
+                common_runtime::spawn_global(preload_ingested_file(
+                    write_cache.clone(),
+                    layer.clone(),
+                    listener.clone(),
+                    file,
+                    permit,
+                ));
+            }
+        });
     }
 
     info!(
@@ -1254,6 +1221,78 @@ async fn edit_region(
             .await;
     }
     result.map(|_| ())
+}
+
+/// A file an edit added, as the preload of its data and index sees it.
+struct IngestedFilePreload {
+    index_key: IndexKey,
+    remote_path: String,
+    file_size: u64,
+    /// The index of the file, when it has one to download.
+    index: Option<IngestedIndexPreload>,
+}
+
+/// The puffin index of an ingested file.
+struct IngestedIndexPreload {
+    index_key: IndexKey,
+    remote_path: String,
+    file_size: u64,
+}
+
+/// Downloads one ingested file and its index into the write cache while holding `permit`.
+async fn preload_ingested_file(
+    write_cache: crate::cache::write_cache::WriteCacheRef,
+    layer: crate::access_layer::AccessLayerRef,
+    listener: WorkerListener,
+    file: IngestedFilePreload,
+    permit: crate::cache::preload::EditPreloadPermit,
+) {
+    WRITE_CACHE_INFLIGHT_DOWNLOAD.add(1);
+
+    let parquet_cached = write_cache
+        .file_cache()
+        .download_if_absent_paced(
+            file.index_key,
+            &file.remote_path,
+            layer.object_store(),
+            file.file_size,
+            &permit,
+        )
+        .await;
+
+    if parquet_cached.is_ok() {
+        // Triggers the filling of the parquet metadata cache.
+        // The parquet file is already downloaded.
+        let mut cache_metrics = Default::default();
+        let _ = write_cache
+            .file_cache()
+            .get_parquet_meta_data(
+                file.index_key,
+                &mut cache_metrics,
+                PageIndexPolicy::Optional,
+            )
+            .await;
+    }
+    if let Some(index) = &file.index
+        && let Err(err) = write_cache
+            .download_paced(
+                index.index_key,
+                &index.remote_path,
+                layer.object_store(),
+                index.file_size,
+                &permit,
+            )
+            .await
+    {
+        common_telemetry::error!(
+            err; "Failed to download puffin file, region_id: {}, index_file_index_key: {:?}, index_remote_path: {}", file.index_key.region_id, index.index_key, index.remote_path
+        );
+    }
+
+    WRITE_CACHE_INFLIGHT_DOWNLOAD.sub(1);
+    if matches!(parquet_cached, Ok(true)) {
+        listener.on_file_cache_filled(file.index_key.file_id);
+    }
 }
 
 fn preload_narthex_files(

@@ -208,8 +208,6 @@ impl FileCacheInner {
         concurrency: usize,
         pace: Option<&EditPreloadPermit>,
     ) -> Result<()> {
-        const DOWNLOAD_READER_CHUNK_SIZE: ReadableSize = ReadableSize::mb(8);
-
         let file_type = index_key.file_type;
         let timer = WRITE_CACHE_DOWNLOAD_ELAPSED
             .with_label_values(&[match file_type {
@@ -220,12 +218,9 @@ impl FileCacheInner {
             }])
             .start_timer();
 
-        // A paced read is charged at the same granularity it is read, so the transfer cannot
-        // read far ahead of the bandwidth the caller allows.
-        let chunk_size = match pace {
-            Some(_) => PACED_PRELOAD_CHUNK,
-            None => DOWNLOAD_READER_CHUNK_SIZE.as_bytes() as usize,
-        };
+        // Only a byte rate limit needs the small paced reads.
+        let paced = pace.is_some_and(|permit| permit.is_paced());
+        let (concurrency, chunk_size) = download_reader_settings(concurrency, paced);
 
         let reader = remote_store
             .reader_with(remote_path)
@@ -248,8 +243,10 @@ impl FileCacheInner {
         let region_id = index_key.region_id;
         let file_id = index_key.file_id;
         let downloaded = match pace {
-            Some(permit) => copy_paced(reader, &mut writer, permit).await,
-            None => futures::io::copy(reader, &mut writer).await,
+            Some(permit) if permit.is_paced() => {
+                copy_paced(reader, &mut writer, permit, file_size).await
+            }
+            _ => futures::io::copy(reader, &mut writer).await,
         };
         let bytes_written = downloaded.context(error::DownloadSnafu {
             region_id,
@@ -605,7 +602,15 @@ impl FileCache {
                 info!("Spawning background task for processing region load cache tasks");
                 tokio::spawn(async move {
                     while let Some(task) = receiver.recv().await {
-                        task.fill_cache(&moved_self).await;
+                        // An edit preload can wait for bandwidth, so it runs on its own task and
+                        // cannot hold back the region-open preloads queued behind it. Its edit
+                        // preload permit already bounds how many run at once.
+                        if matches!(task, RegionLoadCacheTask::NarthexEdit { .. }) {
+                            let file_cache = moved_self.clone();
+                            tokio::spawn(async move { task.fill_cache(&file_cache).await });
+                        } else {
+                            task.fill_cache(&moved_self).await;
+                        }
                     }
                     info!("Background task for processing region load cache tasks stopped");
                 });
@@ -792,7 +797,10 @@ impl FileCache {
             .await
     }
 
-    /// Downloads a file, pacing the transfer with an edit preload permit.
+    /// Downloads a file, charging the transfer to an edit preload permit.
+    ///
+    /// A permit with a bandwidth limit paces the transfer; one without keeps the reader settings
+    /// of a foreground download.
     ///
     /// Returns false if the file exceeds the cache budget.
     pub(crate) async fn download_paced(
@@ -809,7 +817,7 @@ impl FileCache {
                 remote_path,
                 remote_store,
                 file_size,
-                1, // A paced transfer reads one chunk at a time.
+                8,
                 Some(permit),
             )
             .await
@@ -864,11 +872,30 @@ impl FileCache {
     }
 }
 
-/// Copies `reader` into `writer`, charging every read to the bandwidth of `permit`.
+/// Reader settings for one download: concurrency and range size.
+///
+/// A byte rate limit reads one paced chunk at a time, so each reservation precedes the range
+/// read it pays for. Anything else keeps the caller's concurrency and large chunks, which is one
+/// range request per 8 MiB.
+fn download_reader_settings(concurrency: usize, paced: bool) -> (usize, usize) {
+    const UNPACED_READER_CHUNK_SIZE: ReadableSize = ReadableSize::mb(8);
+
+    match paced {
+        true => (1, PACED_PRELOAD_CHUNK),
+        false => (concurrency, UNPACED_READER_CHUNK_SIZE.as_bytes() as usize),
+    }
+}
+
+/// Copies `reader` into `writer`, reserving `permit`'s bandwidth before every read.
+///
+/// The reservation happens first so the remote read itself waits for its share. A read that
+/// returns less than it reserved, including the final read of a short object, hands the rest
+/// back.
 async fn copy_paced<R, W>(
     mut reader: R,
     writer: &mut W,
     permit: &EditPreloadPermit,
+    file_size: u64,
 ) -> std::io::Result<u64>
 where
     R: AsyncRead + Unpin,
@@ -876,16 +903,23 @@ where
 {
     let mut buffer = vec![0; PACED_PRELOAD_CHUNK];
     let mut copied = 0;
-    loop {
-        let read = reader.read(&mut buffer).await?;
+    while copied < file_size {
+        let want = (file_size - copied).min(PACED_PRELOAD_CHUNK as u64) as usize;
+        permit.pace(want as u64).await;
+
+        let read = reader.read(&mut buffer[..want]).await?;
+        if read < want {
+            permit.refund((want - read) as u64).await;
+        }
         if read == 0 {
-            return Ok(copied);
+            break;
         }
 
-        permit.pace(read as u64).await;
         writer.write_all(&buffer[..read]).await?;
         copied += read as u64;
     }
+
+    Ok(copied)
 }
 
 /// Key of file cache index.
@@ -1040,6 +1074,8 @@ fn parse_index_key(name: &str) -> Option<IndexKey> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use common_test_util::temp_dir::create_temp_dir;
     use object_store::services::Fs;
 
@@ -1321,6 +1357,76 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_secs(3));
         let cached = cache.reader(key).await.unwrap().read(..).await.unwrap();
         assert_eq!(data, cached.to_vec());
+    }
+
+    #[test]
+    fn test_only_paced_downloads_use_small_chunks() {
+        // An unthrottled preload keeps the range size of any other download.
+        assert_eq!(
+            (8, ReadableSize::mb(8).as_bytes() as usize),
+            download_reader_settings(8, false)
+        );
+        assert_eq!((1, PACED_PRELOAD_CHUNK), download_reader_settings(8, true));
+    }
+
+    /// A reader that records when each read starts, so a test can see the pacing.
+    struct ReadTimeline {
+        remaining: u64,
+        reads: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl AsyncRead for ReadTimeline {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.reads.lock().unwrap().push(tokio::time::Instant::now());
+            if self.remaining == 0 {
+                return std::task::Poll::Ready(Ok(0));
+            }
+
+            let read = self.remaining.min(buf.len() as u64) as usize;
+            self.remaining -= read as u64;
+            std::task::Poll::Ready(Ok(read))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_paced_copy_reserves_bandwidth_before_each_read() {
+        use crate::cache::preload::EditPreloadLimiter;
+
+        let limiter = EditPreloadLimiter::new(1, ReadableSize::mb(1)).unwrap();
+        let permit = limiter.acquire().await.unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let file_size = 3 * PACED_PRELOAD_CHUNK as u64;
+        let reader = ReadTimeline {
+            remaining: file_size,
+            reads: reads.clone(),
+        };
+
+        let start = tokio::time::Instant::now();
+        let copied = copy_paced(reader, &mut futures::io::sink(), &permit, file_size)
+            .await
+            .unwrap();
+
+        assert_eq!(file_size, copied);
+        // The first chunk is free; every later read starts only once its bandwidth is
+        // available, instead of transferring first and charging afterwards.
+        let started: Vec<_> = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| at.duration_since(start))
+            .collect();
+        assert_eq!(
+            vec![
+                Duration::ZERO,
+                Duration::from_secs(1),
+                Duration::from_secs(2)
+            ],
+            started
+        );
     }
 
     #[tokio::test]

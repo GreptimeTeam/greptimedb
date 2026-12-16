@@ -32,8 +32,8 @@ pub(crate) const DEFAULT_EDIT_PRELOAD_CONCURRENCY: usize = 16;
 
 /// Read size of a paced preload, which is also the smallest bandwidth bucket.
 ///
-/// Keeping the two equal bounds the data a throttled preload reads ahead of its share to one
-/// chunk per preloading file.
+/// A paced download reserves one chunk of bandwidth before it reads that chunk, so keeping the
+/// two equal bounds what a throttled preload pulls ahead of its share.
 pub(crate) const PACED_PRELOAD_CHUNK: usize = 1024 * 1024;
 
 /// Bounds the network I/O edit preloads spend.
@@ -48,22 +48,25 @@ pub(crate) struct EditPreloadLimiter {
 impl EditPreloadLimiter {
     /// Returns `None` when `concurrency` is zero, which disables edit preloads entirely.
     ///
-    /// A zero `bandwidth` leaves the read rate unlimited.
+    /// A zero `bandwidth` leaves the read rate unlimited. A concurrency above the permit limit
+    /// of [`Semaphore`] is clamped to it, since the semaphore panics above that.
     pub(crate) fn new(concurrency: usize, bandwidth: ReadableSize) -> Option<Self> {
         if concurrency == 0 {
             return None;
         }
 
         Some(Self {
-            slots: Arc::new(Semaphore::new(concurrency)),
+            slots: Arc::new(Semaphore::new(concurrency.min(Semaphore::MAX_PERMITS))),
             bandwidth: ByteBucket::new(bandwidth).map(Arc::new),
         })
     }
 
     /// Returns the limiter used when the operator configures nothing.
     pub(crate) fn with_defaults() -> Self {
-        Self::new(DEFAULT_EDIT_PRELOAD_CONCURRENCY, ReadableSize::mb(0))
-            .expect("the default edit preload concurrency is not zero")
+        Self {
+            slots: Arc::new(Semaphore::new(DEFAULT_EDIT_PRELOAD_CONCURRENCY)),
+            bandwidth: None,
+        }
     }
 
     /// Takes a slot without waiting, so a preload that finds every slot busy is dropped.
@@ -99,10 +102,28 @@ pub(crate) struct EditPreloadPermit {
 }
 
 impl EditPreloadPermit {
-    /// Waits until `bytes` of preload bandwidth are available.
+    /// Whether reads under this permit are charged to a byte rate.
+    ///
+    /// An unthrottled permit keeps the reader's normal prefetch and only bounds how many files
+    /// preload at once.
+    pub(crate) fn is_paced(&self) -> bool {
+        self.bandwidth.is_some()
+    }
+
+    /// Reserves `bytes` of preload bandwidth, waiting until the bucket holds them.
+    ///
+    /// A caller reserves before it reads, so the transfer itself waits for its share instead of
+    /// only the local write waiting afterwards.
     pub(crate) async fn pace(&self, bytes: u64) {
         if let Some(bucket) = &self.bandwidth {
             bucket.acquire(bytes).await;
+        }
+    }
+
+    /// Hands back bandwidth a read reserved but did not use.
+    pub(crate) async fn refund(&self, bytes: u64) {
+        if let Some(bucket) = &self.bandwidth {
+            bucket.refund(bytes).await;
         }
     }
 
@@ -159,10 +180,7 @@ impl ByteBucket {
         loop {
             let wait = {
                 let mut state = self.state.lock().await;
-                let now = Instant::now();
-                let refilled = now.duration_since(state.last).as_secs_f64() * self.rate;
-                state.last = now;
-                state.tokens = (state.tokens + refilled).min(self.burst);
+                self.refill(&mut state);
                 if state.tokens >= bytes {
                     state.tokens -= bytes;
                     return;
@@ -173,6 +191,25 @@ impl ByteBucket {
             // Sleep without the lock so other preloads keep refilling the bucket.
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// Hands back tokens a read reserved but did not use.
+    async fn refund(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+
+        let mut state = self.state.lock().await;
+        self.refill(&mut state);
+        state.tokens = (state.tokens + bytes as f64).min(self.burst);
+    }
+
+    /// Credits the tokens the bucket earned since it was last refilled.
+    fn refill(&self, state: &mut BucketState) {
+        let now = Instant::now();
+        let earned = now.duration_since(state.last).as_secs_f64() * self.rate;
+        state.last = now;
+        state.tokens = (state.tokens + earned).min(self.burst);
     }
 }
 
@@ -201,6 +238,21 @@ mod tests {
 
         drop(first);
         assert!(limiter.try_acquire().is_some());
+    }
+
+    #[test]
+    fn test_concurrency_above_the_permit_limit_is_clamped() {
+        let limiter = EditPreloadLimiter::new(usize::MAX, ReadableSize::mb(0)).unwrap();
+        assert!(limiter.try_acquire().is_some());
+    }
+
+    #[test]
+    fn test_only_a_bandwidth_limit_paces_reads() {
+        let unthrottled = limiter(1, ReadableSize::mb(0));
+        assert!(!unthrottled.try_acquire().unwrap().is_paced());
+
+        let throttled = limiter(1, ReadableSize::mb(1));
+        assert!(throttled.try_acquire().unwrap().is_paced());
     }
 
     #[tokio::test]
@@ -234,6 +286,18 @@ mod tests {
         for _ in 0..64 {
             permit.pace(PACED_PRELOAD_CHUNK as u64).await;
         }
+
+        assert_eq!(Duration::ZERO, start.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_refunded_bandwidth_is_spent_again() {
+        let start = Instant::now();
+        let permit = limiter(1, ReadableSize::mb(1)).acquire().await.unwrap();
+        // Spends the whole bucket, then a short read hands the reservation back.
+        permit.pace(PACED_PRELOAD_CHUNK as u64).await;
+        permit.refund(PACED_PRELOAD_CHUNK as u64).await;
+        permit.pace(PACED_PRELOAD_CHUNK as u64).await;
 
         assert_eq!(Duration::ZERO, start.elapsed());
     }

@@ -424,72 +424,91 @@ async fn test_edit_region_fill_cache(
 }
 
 #[tokio::test]
-async fn test_edit_region_skips_preload_when_disabled() {
-    struct NeverFilled(Mutex<Option<oneshot::Sender<FileId>>>);
+async fn test_edit_region_preloads_ingested_file_only_when_enabled() {
+    struct FillListener(Mutex<Option<oneshot::Sender<FileId>>>);
 
-    impl EventListener for NeverFilled {
+    impl EventListener for FillListener {
         fn on_file_cache_filled(&self, file_id: FileId) {
             let tx = self.0.lock().unwrap().take().expect("filled twice");
             let _ = tx.send(file_id);
         }
     }
 
-    let mut env = TestEnv::new().await;
-    let (tx, mut rx) = oneshot::channel();
-    let engine = env
-        .create_engine_with(
-            MitoConfig {
-                enable_write_cache: true,
-                // A zero concurrency disables edit preloads.
-                ingested_file_preload_concurrency: 0,
+    for concurrency in [1, 0] {
+        let mut env = TestEnv::new().await;
+        let (tx, rx) = oneshot::channel();
+        let engine = env
+            .create_engine_with(
+                MitoConfig {
+                    enable_write_cache: true,
+                    // A zero concurrency disables edit preloads.
+                    ingested_file_preload_concurrency: concurrency,
+                    ..Default::default()
+                },
+                None,
+                Some(Arc::new(FillListener(Mutex::new(Some(tx))))),
+                None,
+            )
+            .await;
+        let region_id = RegionId::new(1, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+
+        // Write the file where the preload reads it, so a preload that should not run fails
+        // this test instead of failing its download.
+        let file_id = FileId::random();
+        let payload = b"ingested sst".to_vec();
+        let sst_path = location::sst_file_path(
+            region.table_dir(),
+            crate::sst::file::RegionFileId::new(region_id, file_id),
+            region.access_layer.path_type(),
+        );
+        env.get_object_store()
+            .unwrap()
+            .write(&sst_path, payload.clone())
+            .await
+            .unwrap();
+
+        let edit = RegionEdit {
+            files_to_add: vec![FileMeta {
+                region_id,
+                file_id,
+                file_size: payload.len() as u64,
                 ..Default::default()
-            },
-            None,
-            Some(Arc::new(NeverFilled(Mutex::new(Some(tx))))),
-            None,
-        )
-        .await;
-    let region_id = RegionId::new(1, 1);
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(CreateRequestBuilder::new().build()),
-        )
-        .await
-        .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-
-    let file_id = FileId::random();
-    env.get_object_store()
-        .unwrap()
-        .write(
-            &format!("{}/{}.parquet", region.table_dir(), file_id),
-            b"x".as_slice(),
-        )
-        .await
-        .unwrap();
-    let edit = RegionEdit {
-        files_to_add: vec![FileMeta {
-            region_id,
-            file_id,
-            file_size: 1,
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
-    };
-    engine.edit_region(region.region_id, edit).await.unwrap();
+        };
+        engine.edit_region(region_id, edit).await.unwrap();
 
-    // The edit publishes the file but leaves it out of the write cache.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let cache_manager = engine.cache_manager();
-    let file_cache = cache_manager.write_cache().unwrap().file_cache();
-    let index_key = IndexKey::new(region_id, file_id, FileType::Parquet);
-    assert!(!file_cache.contains_key(&index_key));
-    assert!(matches!(
-        rx.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    engine.stop().await.unwrap();
+        let cache_manager = engine.cache_manager();
+        let file_cache = cache_manager.write_cache().unwrap().file_cache();
+        let index_key = IndexKey::new(region_id, file_id, FileType::Parquet);
+        if concurrency > 0 {
+            // The download of the ingested file at its region path is what reports a fill; a
+            // wrong path or a broken preload would time out here.
+            let filled = tokio::time::timeout(Duration::from_secs(9), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(file_id, filled);
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), rx)
+                    .await
+                    .is_err(),
+                "a disabled preload must not download the ingested file"
+            );
+            assert!(!file_cache.contains_key(&index_key));
+        }
+
+        engine.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]

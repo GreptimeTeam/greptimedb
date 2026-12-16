@@ -387,6 +387,17 @@ impl MitoConfig {
             self.index_cache_percent = DEFAULT_INDEX_CACHE_PERCENT;
         }
 
+        // A semaphore panics above its permit limit, which an edit preload of that many files
+        // would never need anyway.
+        let max_preload = tokio::sync::Semaphore::MAX_PERMITS;
+        if self.ingested_file_preload_concurrency > max_preload {
+            warn!(
+                "Sanitize ingested_file_preload_concurrency {} to {}",
+                self.ingested_file_preload_concurrency, max_preload
+            );
+            self.ingested_file_preload_concurrency = max_preload;
+        }
+
         self.index.sanitize(data_home, &self.inverted_index)?;
 
         Ok(())
@@ -478,6 +489,22 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_sanitize_ingested_file_preload_concurrency() {
+        let mut config: MitoConfig = toml::from_str(&format!(
+            "ingested_file_preload_concurrency = {}",
+            tokio::sync::Semaphore::MAX_PERMITS + 1
+        ))
+        .unwrap();
+
+        config.sanitize("/data").unwrap();
+
+        assert_eq!(
+            tokio::sync::Semaphore::MAX_PERMITS,
+            config.ingested_file_preload_concurrency
+        );
     }
 
     #[test]
