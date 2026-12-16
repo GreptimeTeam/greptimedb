@@ -28,7 +28,9 @@ use crate::error::{
     Result, SerdeJsonSnafu, Utf8Snafu,
 };
 use crate::manifest::storage::size_tracker::Tracker;
-use crate::manifest::storage::utils::{get_from_cache_decoded, write_and_put_cache};
+use crate::manifest::storage::utils::{
+    get_from_cache_decoded, read_manifest_object, write_and_put_cache,
+};
 use crate::manifest::storage::{
     FALL_BACK_COMPRESS_TYPE, LAST_CHECKPOINT_FILE, checkpoint_checksum, checkpoint_file, gen_path,
     verify_checksum,
@@ -113,7 +115,8 @@ impl<T: Tracker> CheckpointStorage<T> {
 
         // Due to backward compatibility, it is possible that the user's checkpoint not compressed,
         // so if we don't find file by compressed type. fall back to checkpoint not compressed find again.
-        let checkpoint_data = match self.object_store.read(&path).await {
+        let read = read_manifest_object(&self.object_store, &path, metadata.size).await;
+        let checkpoint_data = match read {
             Ok(checkpoint) => {
                 let checkpoint_size = checkpoint.len();
                 let decompress_data = self
@@ -160,7 +163,13 @@ impl<T: Tracker> CheckpointStorage<T> {
                             return Ok(Some((version, data)));
                         }
 
-                        match self.object_store.read(&fall_back_path).await {
+                        let read = read_manifest_object(
+                            &self.object_store,
+                            &fall_back_path,
+                            metadata.size,
+                        )
+                        .await;
+                        match read {
                             Ok(checkpoint) => {
                                 let checkpoint_size = checkpoint.len();
                                 let decompress_data = FALL_BACK_COMPRESS_TYPE

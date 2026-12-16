@@ -14,14 +14,59 @@
 
 use common_datasource::compression::CompressionType;
 use common_telemetry::debug;
-use object_store::{Entry, ObjectStore};
+use object_store::{Buffer, Entry, ObjectStore};
 use snafu::ResultExt;
 use store_api::ManifestVersion;
+use tokio::sync::Semaphore;
 
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{OpenDalSnafu, Result};
 
 const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64MB
+const TRANSFER_CONCURRENCY: usize = 4;
+
+/// Shares up to eight in-flight 64 MiB parts across large reads and writes.
+/// The caller still owns the full payload.
+static LARGE_TRANSFERS: Semaphore = Semaphore::const_new(2);
+
+/// Reads a checkpoint or staging blob. The checkpoint pointer records the
+/// uncompressed size, so it can skip a stat but cannot define the read range.
+pub(crate) async fn read_manifest_object(
+    store: &ObjectStore,
+    path: &str,
+    size_hint: usize,
+) -> object_store::Result<Buffer> {
+    let capability = store.info().capability();
+    if (size_hint != 0 && size_hint <= CHUNK_SIZE)
+        || !capability.stat()
+        || !capability.read_with_if_match()
+    {
+        return store.read(path).await;
+    }
+
+    let metadata = store.stat(path).await?;
+    let size = metadata.content_length();
+    // Staging keys can be overwritten on retry. Never combine ranges from
+    // different writes, even if the replacement has the same length.
+    let Some(etag) = metadata
+        .etag()
+        .filter(|tag| !tag.starts_with("W/") && *tag != "*")
+    else {
+        return store.read(path).await;
+    };
+    if size <= CHUNK_SIZE as u64 {
+        return store.read(path).await;
+    }
+
+    let _permit = LARGE_TRANSFERS.acquire().await;
+    store
+        .read_with(path)
+        .range(0..size)
+        .if_match(etag)
+        .chunk(CHUNK_SIZE)
+        .concurrent(TRANSFER_CONCURRENCY)
+        .await
+}
 
 /// Gets and decodes the object payload cached under `key`.
 ///
@@ -63,15 +108,20 @@ pub(crate) async fn write_and_put_cache(
     path: &str,
     data: Vec<u8>,
 ) -> Result<()> {
-    // Clone only when caching is enabled; retain the owner for the cache write.
+    let permit = if data.len() > CHUNK_SIZE && object_store.info().capability().write_can_multi() {
+        Some(LARGE_TRANSFERS.acquire().await)
+    } else {
+        None
+    };
     let cache_data = cache.map(|cache| (cache, data.clone()));
-
-    // Write to object store
-    object_store
-        .write_with(path, data)
-        .chunk(CHUNK_SIZE) // 64MB
-        .await
-        .context(OpenDalSnafu)?;
+    let write = object_store.write_with(path, data).chunk(CHUNK_SIZE);
+    let write = if permit.is_some() {
+        write.concurrent(TRANSFER_CONCURRENCY)
+    } else {
+        write
+    };
+    write.await.context(OpenDalSnafu)?;
+    drop(permit);
 
     // Put to cache if we cloned the data
     if let Some((cache, data)) = cache_data {
@@ -84,4 +134,49 @@ pub(crate) async fn write_and_put_cache(
 /// Sorts the manifest files.
 pub(crate) fn sort_manifests(entries: &mut [(ManifestVersion, Entry)]) {
     entries.sort_unstable_by_key(|(version, _)| *version);
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::ErrorKind;
+    use object_store::services::S3;
+    use object_store::test_util::{MockHttpServer, http_response};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_manifest_read_rejects_replaced_object() {
+        let server = MockHttpServer::start(|head| {
+            if head.starts_with("HEAD ") {
+                return format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"old\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    CHUNK_SIZE + 1
+                );
+            }
+            if head.to_ascii_lowercase().contains("if-match: \"old\"") {
+                return http_response("412 Precondition Failed", &[], "");
+            }
+            http_response("200 OK", &[], "replacement")
+        })
+        .await;
+        let store = ObjectStore::new(
+            S3::default()
+                .bucket("bucket")
+                .region("us-east-1")
+                .endpoint(&format!("http://127.0.0.1:{}", server.port))
+                .skip_signature(),
+        )
+        .unwrap();
+
+        let err = read_manifest_object(&store, "manifest", 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConditionNotMatch);
+        assert!(
+            server
+                .request_heads()
+                .iter()
+                .any(|head| { head.to_ascii_lowercase().contains("range: bytes=") })
+        );
+    }
 }
