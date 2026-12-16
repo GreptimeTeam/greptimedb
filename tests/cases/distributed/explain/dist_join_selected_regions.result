@@ -1,0 +1,162 @@
+-- One fact region is larger than the dimension but the average over four
+-- regions is smaller. Only the partition-only query can use the selected price.
+CREATE TABLE priced_fact (
+    shard INT NOT NULL, k INT NOT NULL, v BIGINT, ts TIMESTAMP TIME INDEX,
+    PRIMARY KEY (shard)
+) PARTITION ON COLUMNS (shard) (
+    shard < 1,
+    shard >= 1 AND shard < 2,
+    shard >= 2 AND shard < 3,
+    shard >= 3
+) ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+CREATE TABLE priced_dim (
+    k INT NOT NULL, w BIGINT, ts TIMESTAMP TIME INDEX,
+    PRIMARY KEY (k)
+) ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+INSERT INTO priced_fact
+SELECT 0, number AS k, (number::BIGINT * 15485863) % 100000007, number AS ts
+FROM numbers LIMIT 8192;
+
+Affected Rows: 8192
+
+INSERT INTO priced_fact VALUES (1, 0, 1, 1), (2, 0, 1, 2), (3, 0, 1, 3);
+
+Affected Rows: 3
+
+INSERT INTO priced_dim
+SELECT number AS k, (number::BIGINT * 32452843) % 100000007, number AS ts
+FROM numbers LIMIT 4096;
+
+Affected Rows: 4096
+
+ADMIN FLUSH_TABLE('priced_fact');
+
++----------------------------------+
+| ADMIN FLUSH_TABLE('priced_fact') |
++----------------------------------+
+| 0                                |
++----------------------------------+
+
+ADMIN FLUSH_TABLE('priced_dim');
+
++---------------------------------+
+| ADMIN FLUSH_TABLE('priced_dim') |
++---------------------------------+
+| 0                               |
++---------------------------------+
+
+-- Wait for the flushed sizes in the one-second test heartbeat.
+-- SQLNESS SLEEP 3s
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = true;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash\(.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (UnorderedScan:.*) UnorderedScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(f.v + d.w)@1 as sum(f.v + d.w)] REDACTED
+|_|_|_AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_ProjectionExec: expr=[v@1 as v, w@3 as w] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], projection=[k@2, v@3, k@0, w@1] REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan
+|_|_|_|
+| 1_| 0_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- The same region is selected, but the time window can discard most of it.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash\(.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (UnorderedScan:.*) UnorderedScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0 AND f.ts < 128;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(f.v + d.w)@1 as sum(f.v + d.w)] REDACTED
+|_|_|_AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
+|_|_|_HashJoinExec: mode=Partitioned, join_type=Inner, on=[(k@0, k@0)], projection=[v@1, w@3] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan
+|_|_|_|
+| 1_| 0_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0;
+
++----------+----------------+
+| count(*) | sum(f.v + d.w) |
++----------+----------------+
+| 4096     | 408906077127   |
++----------+----------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0 AND f.ts < 128;
+
++----------+----------------+
+| count(*) | sum(f.v + d.w) |
++----------+----------------+
+| 128      | 12745775985    |
++----------+----------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = false;
+
+affected_rows: 0
+
+DROP TABLE priced_fact;
+
+Affected Rows: 0
+
+DROP TABLE priced_dim;
+
+Affected Rows: 0
+

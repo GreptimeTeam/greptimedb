@@ -779,7 +779,8 @@ impl DatafusionQueryEngine {
     /// `region_stats` call of the information extension, so the result belongs to this query only
     /// and never reaches the shared engine state. The rewrite is an optimization, so a table
     /// whose statistics are unusable (missing, duplicate, zero-sized or overflowing) is left out
-    /// instead of failing the query.
+    /// instead of failing the query. A single partition-filtered inner join uses its selected
+    /// regions when both prices are complete. Other shapes keep whole-table prices.
     async fn dist_join_stats(
         &self,
         ctx: &QueryEngineContext,
@@ -833,14 +834,10 @@ impl DatafusionQueryEngine {
             };
             // A logical table resolves to the route of its physical table; pricing its regions
             // under the captured id would describe another table.
-            if physical_table_id != table_id {
+            if physical_table_id != table_id || route.region_routes.is_empty() {
                 continue;
             }
-            let Some(regions) = expected_region_ids(&route.region_routes) else {
-                continue;
-            };
-
-            routes.insert(table_id, regions);
+            routes.insert(table_id, route);
         }
         let has_usable_pair = candidates.iter().any(|candidate| {
             routes.contains_key(&candidate.left) && routes.contains_key(&candidate.right)
@@ -872,7 +869,31 @@ impl DatafusionQueryEngine {
         }
 
         let mut stats = DistJoinStats::default();
-        for (table_id, regions) in routes {
+        if candidates.len() == 1
+            && let Some(planner) = &self.state.dist_planner
+            && let Some(selected) = planner.broadcast_routes(logical_plan, &routes).await
+        {
+            // A missing or ambiguous leader report invalidates the pair. Never
+            // mix the selected price of one side with a fallback for the other.
+            let prices = routes
+                .keys()
+                .map(|&id| {
+                    let regions = selected.regions(id)?;
+                    let reports = reports_by_table.get(&id)?;
+                    Some((id, aggregate_region_stats(regions, reports)?))
+                })
+                .collect::<Option<BTreeMap<_, _>>>();
+            if let Some(tables) = prices {
+                return Some(DistJoinStats {
+                    tables,
+                    selected: Some(Arc::new(selected)),
+                });
+            }
+        }
+        for (table_id, route) in routes {
+            let Some(regions) = expected_region_ids(&route.region_routes) else {
+                continue;
+            };
             let table_reports = reports_by_table.remove(&table_id).unwrap_or_default();
             let Some(table_stats) = aggregate_region_stats(&regions, &table_reports) else {
                 continue;
@@ -1253,6 +1274,16 @@ impl DatafusionQueryEngine {
 
         let physical_plan = {
             let _timer = metrics::BUILD_PHYSICAL_ELAPSED.start_timer();
+            // Keep the priced routes local to this physical planning call, including
+            // when the same context is reused for a retry or a subsequent statement.
+            let mut scoped;
+            let state = if let Some(routes) = dist_join_stats.and_then(|stats| stats.selected) {
+                scoped = state.clone();
+                scoped.config_mut().set_extension(routes);
+                &scoped
+            } else {
+                state
+            };
             state
                 .query_planner()
                 .create_physical_plan(optimized_plan, state)
@@ -3354,6 +3385,170 @@ mod tests {
             dist_join_physical_route(PROBE_TABLE_ID, &[1, 2]),
             dist_join_physical_route(BUILD_TABLE_ID, &[1]),
         ]
+    }
+
+    /// The hot region alone outweighs the build, but the average region does not.
+    async fn skewed_join_engine(
+        reports: Vec<RegionStat>,
+        calls: Arc<AtomicUsize>,
+    ) -> QueryEngineRef {
+        use crate::region_query::tests::PlanningOnlyRegionQueryHandler;
+        use datatypes::value::Value;
+        use partition::expr::col as partition_col;
+
+        let routes = [
+            partition_col("host").lt(Value::String("m".into())),
+            partition_col("host").gt_eq(Value::String("m".into())),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, expr)| RegionRoute {
+            region: Region {
+                id: RegionId::new(PROBE_TABLE_ID, i as u32 + 1),
+                partition_expr: expr.as_json_str().unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+        let catalog = dist_join_catalog_manager(
+            vec![
+                (PROBE_TABLE_ID, TableRouteValue::physical(routes)),
+                dist_join_physical_route(BUILD_TABLE_ID, &[1]),
+            ],
+            reports,
+            calls,
+        )
+        .await;
+        QueryEngineFactory::new_with_plugins(
+            catalog.clone(),
+            Some(catalog.partition_manager()),
+            Some(Arc::new(PlanningOnlyRegionQueryHandler)),
+            None,
+            None,
+            None,
+            true,
+            Plugins::new(),
+            QueryOptions::default(),
+        )
+        .query_engine()
+    }
+
+    fn skewed_join_plan(predicate: datafusion_expr::Expr) -> LogicalPlan {
+        let mut info = test_table_info(
+            PROBE_TABLE_ID,
+            "probe",
+            DEFAULT_SCHEMA_NAME,
+            DEFAULT_CATALOG_NAME,
+            dist_join_test_schema(),
+        );
+        info.meta.partition_key_indices = vec![1];
+        let source = Arc::new(DefaultTableSource::new(Arc::new(
+            DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
+        )));
+        LogicalPlanBuilder::scan_with_filters("probe", source, None, vec![predicate])
+            .unwrap()
+            .join_on(
+                dist_join_test_scan("build", BUILD_TABLE_ID, "build"),
+                JoinType::Inner,
+                vec![col("probe.number").eq(col("build.number"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_dist_join_stats_partition_only_prices_selected_heartbeat() {
+        use crate::dist_plan::MergeScanExec;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut reports = dist_join_reports();
+        reports[2].approximate_bytes = 5_500;
+        let engine = skewed_join_engine(reports, calls.clone()).await;
+        let df = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let mut ctx = df.engine_context(dist_join_query_ctx(true)).unwrap();
+        let hot = col("probe.host").eq(lit("z"));
+        let plan = skewed_join_plan(hot.clone());
+        let analyzed = ctx
+            .state()
+            .analyzer()
+            .execute_and_check(plan.clone(), ctx.state().config_options(), |_, _| {})
+            .unwrap();
+        let stats = df.dist_join_stats(&ctx, &analyzed).await.unwrap();
+        let price = stats.tables[&PROBE_TABLE_ID];
+        assert_eq!(
+            (1, 6_000),
+            (price.region_count, price.total_bytes),
+            "{}",
+            analyzed.display_indent()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
+        assert!(MaterializeExec::is_in_plan(&physical));
+        let mut scans = Vec::new();
+        fn visit(plan: &Arc<dyn ExecutionPlan>, scans: &mut Vec<RegionId>) {
+            if let Some(scan) = plan.downcast_ref::<MergeScanExec>() {
+                scans.extend_from_slice(scan.regions());
+            }
+            for input in plan.children() {
+                visit(input, scans);
+            }
+        }
+        visit(&physical, &mut scans);
+        assert_eq!(
+            scans,
+            [
+                RegionId::new(PROBE_TABLE_ID, 2),
+                RegionId::new(BUILD_TABLE_ID, 1)
+            ]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Another column can narrow the selected region further. It must not
+        // inherit a selected price or the previous physical plan's routing.
+        for predicate in [
+            hot.and(col("probe.number").gt(lit(5u32))),
+            col("probe.host").lt(lit("z")),
+        ] {
+            let plan = skewed_join_plan(predicate);
+            let physical = df.create_physical_plan(&mut ctx, &plan).await.unwrap();
+            assert!(!MaterializeExec::is_in_plan(&physical));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn test_dist_join_stats_requires_complete_selected_reports() {
+        let mut reports = dist_join_reports();
+        reports.remove(0); // Region 1 is not selected.
+        let selected = reports[0].clone();
+        for (reports, usable) in [
+            (reports.clone(), true),
+            (vec![reports[1].clone()], false),
+            (vec![selected.clone(), selected, reports[1].clone()], false),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let engine = skewed_join_engine(reports, calls.clone()).await;
+            let df = engine
+                .as_any()
+                .downcast_ref::<DatafusionQueryEngine>()
+                .unwrap();
+            let ctx = df.engine_context(dist_join_query_ctx(true)).unwrap();
+            let plan = skewed_join_plan(col("probe.host").eq(lit("z")));
+            let plan = ctx
+                .state()
+                .analyzer()
+                .execute_and_check(plan, ctx.state().config_options(), |_, _| {})
+                .unwrap();
+            let stats = df.dist_join_stats(&ctx, &plan).await.unwrap();
+            assert_eq!(stats.selected.is_some(), usable);
+            assert_eq!(stats.tables.contains_key(&PROBE_TABLE_ID), usable);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// A catalog manager whose KV backend holds the given table routes. Its region statistics are
@@ -5826,6 +6021,7 @@ mod tests {
             ctx,
             DistJoinStats {
                 tables: dist_join_test_stats(),
+                ..Default::default()
             },
         )
     }

@@ -14,7 +14,7 @@
 
 //! [ExtensionPlanner] implementation for distributed planner
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ahash::HashMap;
@@ -22,6 +22,7 @@ use arrow_schema::SortOptions;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::debug;
 use datafusion::catalog::Session;
@@ -53,6 +54,7 @@ use table::table_name::TableName;
 
 use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::dist_join_planner::{partition_join_scans, side_base_table_id};
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
@@ -162,11 +164,34 @@ pub struct DistExtensionPlanner {
     enable_per_region_metrics: bool,
 }
 
+#[derive(Clone, Debug)]
 struct RegionReadPlan {
     regions: Vec<RegionId>,
     series_disjoint: bool,
     route_layout: RouteLayout,
     raw_identity: Option<SeriesIdentityEncoding>,
+}
+
+/// A single broadcast candidate, scoped to one physical planning pass. Only
+/// scans of two distinct physical tables can share a selection this way.
+#[derive(Debug)]
+pub(crate) struct BroadcastRoutes(HashMap<TableId, (LogicalPlan, RegionReadPlan)>);
+
+impl BroadcastRoutes {
+    pub(crate) fn regions(&self, table_id: TableId) -> Option<&[RegionId]> {
+        self.0
+            .get(&table_id)
+            .map(|(_, read)| read.regions.as_slice())
+    }
+
+    // MergeScanProjection can add a projection after routing. The input
+    // beneath it, including every filter, must still be the priced scan.
+    fn scan_input(mut input: &LogicalPlan) -> &LogicalPlan {
+        while let LogicalPlan::Projection(projection) = input {
+            input = &projection.input;
+        }
+        input
+    }
 }
 
 /// The partition layout captured by a scan's table metadata, including physical
@@ -327,7 +352,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
                     "a materialized broadcast join has no region route table".to_string(),
                 ));
             };
-            let route_plan = self.get_region_plan(&table_name, routing_plan).await?;
+            let route_plan = self.plan_scan(session, &table_name, routing_plan).await?;
             let regions = route_plan.regions;
             let series_disjoint = route_plan.series_disjoint;
 
@@ -408,7 +433,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
             return fallback(optimized_plan).await;
         };
 
-        let route_plan = match self.get_region_plan(&table_name, input_plan).await {
+        let route_plan = match self.plan_scan(session, &table_name, input_plan).await {
             Ok(route_plan) => route_plan,
             Err(error) if requires_regions || is_routes_changed_error(&error) => {
                 return Err(error);
@@ -511,6 +536,52 @@ impl DistExtensionPlanner {
         self.get_region_plan(table_name, logical_plan)
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
+    }
+
+    /// Retains the same layout guard for execution that ordinary routing uses.
+    async fn plan_scan(
+        &self,
+        session: &dyn Session,
+        name: &TableName,
+        input: &LogicalPlan,
+    ) -> Result<RegionReadPlan> {
+        if let Some(routes) = session.config().get_extension::<BroadcastRoutes>()
+            && let Some(id) = side_base_table_id(input)
+            && let Some((priced, read)) = routes.0.get(&id)
+            && priced == BroadcastRoutes::scan_input(input)
+        {
+            return Ok(read.clone());
+        }
+        self.get_region_plan(name, input).await
+    }
+
+    /// Resolves the pair using ordinary pruning. An unavailable or changed
+    /// layout leaves pricing to the whole-table path.
+    pub(crate) async fn broadcast_routes(
+        &self,
+        plan: &LogicalPlan,
+        routes: &BTreeMap<TableId, Arc<PhysicalTableRouteValue>>,
+    ) -> Option<BroadcastRoutes> {
+        let mut selected = HashMap::default();
+        let mut pruned = false;
+        for input in partition_join_scans(plan)? {
+            let name = Self::extract_full_table_name(input).ok()??;
+            let read = self.get_region_plan(&name, input).await.ok()?;
+            let id = read.route_layout.table_id();
+            let route = routes.get(&id)?;
+            if read.regions.is_empty()
+                || route
+                    .region_routes
+                    .iter()
+                    .any(|route| route.is_leader_staging())
+                || !read.route_layout.matches(id, &route.region_routes)
+            {
+                return None;
+            }
+            pruned |= read.regions.len() < route.region_routes.len();
+            selected.insert(id, (BroadcastRoutes::scan_input(input).clone(), read));
+        }
+        (pruned && selected.len() == 2).then_some(BroadcastRoutes(selected))
     }
 
     /// Selects the regions of the ordinary distributed plan and the route layout
