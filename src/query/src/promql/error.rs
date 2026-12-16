@@ -18,6 +18,7 @@ use std::time::SystemTime;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
+use common_time::timestamp::TimeUnit;
 use datafusion::error::DataFusionError;
 use promql::error::Error as PromqlError;
 use promql_parser::parser::token::TokenType;
@@ -213,6 +214,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Timestamp out of range: {} of {:?}", timestamp, unit))]
+    TimestampOutOfRange {
+        timestamp: i64,
+        unit: TimeUnit,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Time out of the representable millisecond range: {:?}", time))]
     SystemTimeOutOfRange {
         time: SystemTime,
@@ -269,6 +278,7 @@ impl ErrorExt for Error {
             | UnsupportedVectorMatch { .. }
             | UnexpectedPlanExpr { .. }
             | UnsupportedMatcherOp { .. }
+            | TimestampOutOfRange { .. }
             | SystemTimeOutOfRange { .. }
             | AtModifierTimestampOutOfRange { .. }
             | InvalidRegularExpression { .. }
