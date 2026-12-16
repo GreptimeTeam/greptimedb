@@ -24,6 +24,7 @@ use datatypes::series::histogram::{BucketSideView, HistogramView};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::histogram_eval::native;
+use crate::histogram_eval::{fraction_excludes_nans, quantile_nan_info};
 
 /// A [`NativeHistogram`] borrowed as a [`HistogramView`]. Span offsets and lengths are copied
 /// into parallel columns; everything else stays borrowed.
@@ -83,7 +84,7 @@ pub(crate) fn quantile_with_info(
 ) -> (f64, Option<NativeHistogramQuantileInfo>) {
     let view = LegacyView::new(histogram);
     match native::quantile(q, &view.view(), &mut Vec::new()) {
-        Ok(value) => (value, nan_observation_info(histogram, q)),
+        Ok(value) => (value, quantile_nan_info(&view.view(), q)),
         // A layout the kernel refuses (e.g. custom buckets with a zero count) is NaN with no
         // note, as the legacy estimator answered.
         Err(_) => (f64::NAN, None),
@@ -98,53 +99,9 @@ pub(crate) fn fraction_with_info(
 ) -> (f64, bool) {
     let view = LegacyView::new(histogram);
     match native::fraction(lower, upper, &view.view(), &mut Vec::new()) {
-        Ok(value) => {
-            // A degenerate fraction (empty histogram, NaN or non-increasing bounds) reports
-            // nothing, as the legacy estimator did.
-            let excluded_nans = histogram.count != 0.0
-                && !lower.is_nan()
-                && !upper.is_nan()
-                && lower < upper
-                && histogram.sum.is_nan()
-                && bucket_total(histogram) < histogram.count;
-            (value, excluded_nans)
-        }
+        Ok(value) => (value, fraction_excludes_nans(&view.view(), lower, upper)),
         Err(_) => (f64::NAN, false),
     }
-}
-
-/// The NaN-observation note the kernel does not report. A NaN observation leaves the sum NaN and
-/// the bucket total below the count: the estimate is NaN when the requested rank falls past the
-/// bucket total, and skewed otherwise.
-fn nan_observation_info(
-    histogram: &NativeHistogram,
-    q: f64,
-) -> Option<NativeHistogramQuantileInfo> {
-    if histogram.count == 0.0 || !(0.0..=1.0).contains(&q) {
-        return None;
-    }
-    let total = bucket_total(histogram);
-    if !(histogram.sum.is_nan() && total < histogram.count) {
-        return None;
-    }
-    Some(if total < q * histogram.count {
-        NativeHistogramQuantileInfo::NaNResult
-    } else {
-        NativeHistogramQuantileInfo::NaNSkew
-    })
-}
-
-/// The sum of all bucket counts, in the kernel's forward walk order so rounding matches.
-fn bucket_total(histogram: &NativeHistogram) -> f64 {
-    let mut total = 0.0;
-    for count in histogram.negative_buckets.iter().rev() {
-        total += count;
-    }
-    total += histogram.zero_count;
-    for count in &histogram.positive_buckets {
-        total += count;
-    }
-    total
 }
 
 /// The native kernel's owned form of `histogram`; errors on a span list that steps backwards.
