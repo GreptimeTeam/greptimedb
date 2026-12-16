@@ -150,6 +150,7 @@ datafusion-optimizer = "=55.1.0"
 datafusion-orc = "0.10.0"
 datafusion-pg-catalog = "0.19.0"
 datafusion-physical-expr = "=55.1.0"
+datafusion-physical-optimizer = "=55.1.0"
 datafusion-physical-plan = "=55.1.0"
 datafusion-proto = "=55.1.0"
 datafusion-sql = "=55.1.0"
@@ -413,6 +414,7 @@ datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/da
 datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-physical-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
