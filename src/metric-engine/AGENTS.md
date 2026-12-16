@@ -48,11 +48,13 @@ data region.
 is rewritten to add a `__table_id == <logical_id>` filter and forwarded to the
 Mito2 data region. Queries against a physical region pass straight through.
 
+Sketch queries support physical regions only and forward through
+`utils::to_data_region_id`; logical-region sketch reads are unsupported.
+
 ## Public surface
 
 - Entry: `MetricEngine` in `src/metric-engine/src/engine.rs`, built via `try_new(mito, config)`.
 - `MetricEngine::put_regions_batch` returns each physical group's outcome with its input indices; a failed group does not stop other groups.
-- `MetricEngine::index_snapshot` reads the physical data region. Logical regions return `Unsupported`.
 - Trait: `impl RegionEngine for MetricEngine` (name = `"metric"`).
 - Depends on `mito2`, `store-api`, and `mito-codec` (sparse primary key codec).
 
@@ -87,7 +89,10 @@ cargo nextest run -p metric-engine
 - Physical vs logical region confusion: physical regions reject direct user
   writes; operate on logical region ids.
 - TSID must be stable for the same tag set — it is a hash over sorted tag names
-  + values and may be stored in `__tsid` or encoded into `__primary_key`.
+  + values and may be stored in `__tsid` or encoded into `__primary_key`. The hash
+  follows the data region's SST format: Narthex hashes with XXH3-128, every other
+  format keeps FxHash, and every write path selects it through
+  `mito_codec::tsid::TsidHash::from_sst_format`.
 - Metadata reads use an LRU cache. Metadata writes take the per-region cache
   write lock and invalidate the cache after the Mito2 write succeeds; preserve
   that ordering when adding a metadata mutation path.

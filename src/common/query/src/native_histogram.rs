@@ -158,12 +158,15 @@ pub mod testing {
         let rows = values
             .iter()
             .map(|value_data| {
-                datatypes::value::Value::from(pb_value_to_value_ref(
-                    &Value {
-                        value_data: value_data.clone(),
-                    },
-                    schema.datatype_extension.as_ref(),
-                ))
+                datatypes::value::Value::from(
+                    pb_value_to_value_ref(
+                        &Value {
+                            value_data: value_data.clone(),
+                        },
+                        schema.datatype_extension.as_ref(),
+                    )
+                    .unwrap(),
+                )
             })
             .collect::<Vec<_>>();
         Helper::try_from_row_into_vector(&rows, native_histogram_value_type())

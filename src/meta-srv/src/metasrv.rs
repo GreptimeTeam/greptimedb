@@ -17,9 +17,10 @@ pub mod builder;
 use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::v1::meta::{HeartbeatConfig, Role};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use clap::ValueEnum;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
@@ -62,6 +63,8 @@ use serde::{Deserialize, Serialize};
 use servers::grpc::GrpcOptions;
 use servers::http::HttpOptions;
 use servers::tls::TlsOption;
+#[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+use snafu::ensure;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
 use tokio::sync::broadcast::error::RecvError;
@@ -69,6 +72,8 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::cluster::MetaPeerClientRef;
 use crate::discovery;
 use crate::discovery::node_info::NodeInfoAccessor;
+#[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+use crate::error::InvalidArgumentsSnafu;
 use crate::error::{
     self, InitMetadataSnafu, KvBackendSnafu, Result, StartProcedureManagerSnafu,
     StartTelemetryTaskSnafu, StopProcedureManagerSnafu,
@@ -207,6 +212,110 @@ impl Default for BackendClientOptions {
     }
 }
 
+/// Largest accepted value for [`MysqlPoolOptions::max_connections`] and
+/// [`PostgresPoolOptions::max_size`].
+///
+/// sqlx and deadpool allocate the storage for the maximum number of pool slots when the
+/// pool is created, so a larger value fails inside the library at startup instead of as a
+/// configuration error.
+#[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+pub const MAX_POOL_CONNECTIONS: u32 = 65_535;
+
+/// Connection pool options for the MySQL metadata backend.
+///
+/// Metasrv opens one pool for metadata and one for leader election, and both
+/// apply these options. The defaults are the sqlx pool defaults.
+#[cfg(feature = "mysql_kvbackend")]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct MysqlPoolOptions {
+    /// The maximum number of connections a pool maintains.
+    ///
+    /// It must not exceed [`MAX_POOL_CONNECTIONS`].
+    pub max_connections: u32,
+    /// The minimum number of connections a pool keeps open.
+    ///
+    /// It must not exceed `max_connections`.
+    pub min_connections: u32,
+    /// The maximum time to wait for a connection from the pool.
+    ///
+    /// `0s` is rejected: sqlx has no unlimited acquire, and a zero budget fails the first
+    /// connection at startup.
+    #[serde(with = "humantime_serde")]
+    pub acquire_timeout: Duration,
+    /// The maximum time an idle connection stays in the pool before it is closed.
+    ///
+    /// Set to `0s` to keep idle connections until `max_lifetime` retires them.
+    #[serde(with = "humantime_serde")]
+    pub idle_timeout: Duration,
+    /// The maximum lifetime of a connection. An expired connection is closed when
+    /// it returns to the pool.
+    ///
+    /// Set to `0s` to keep connections until `idle_timeout` closes them.
+    #[serde(with = "humantime_serde")]
+    pub max_lifetime: Duration,
+    /// Whether to ping a connection before the pool hands it out.
+    pub test_before_acquire: bool,
+}
+
+#[cfg(feature = "mysql_kvbackend")]
+impl Default for MysqlPoolOptions {
+    fn default() -> Self {
+        Self {
+            max_connections: 10,
+            min_connections: 0,
+            acquire_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(10 * 60),
+            max_lifetime: Duration::from_secs(30 * 60),
+            test_before_acquire: true,
+        }
+    }
+}
+
+/// Connection pool options for the PostgreSQL metadata backend.
+///
+/// Metasrv opens one pool for metadata and one for leader election, and both
+/// apply these options. The defaults are the deadpool-postgres pool defaults.
+#[cfg(feature = "pg_kvbackend")]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct PostgresPoolOptions {
+    /// The maximum number of connections a pool maintains.
+    ///
+    /// Defaults to the number of physical CPU cores × 4. It must not exceed
+    /// [`MAX_POOL_CONNECTIONS`].
+    pub max_size: usize,
+    /// The maximum time to wait for a free slot in the pool.
+    ///
+    /// Checking or creating the connection afterwards is bounded by `recycle_timeout` and
+    /// `create_timeout`. Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub wait_timeout: Duration,
+    /// The maximum time to create a new connection.
+    ///
+    /// Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub create_timeout: Duration,
+    /// The maximum time to check a connection before the pool hands it out.
+    ///
+    /// Set to `0s` for no timeout.
+    #[serde(with = "humantime_serde")]
+    pub recycle_timeout: Duration,
+}
+
+#[cfg(feature = "pg_kvbackend")]
+impl Default for PostgresPoolOptions {
+    fn default() -> Self {
+        Self {
+            // Follows deadpool's default so that existing deployments keep the same pool size.
+            max_size: deadpool_postgres::PoolConfig::default().max_size,
+            wait_timeout: Duration::ZERO,
+            create_timeout: Duration::ZERO,
+            recycle_timeout: Duration::ZERO,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetasrvOptions {
@@ -227,6 +336,18 @@ pub struct MetasrvOptions {
     /// Currently, only applicable when using etcd as the metadata store.
     #[serde(default)]
     pub backend_client: BackendClientOptions,
+    /// The connection pool options for the MySQL metadata backend.
+    ///
+    /// `None` uses the defaults. Configuring it with another `backend` is
+    /// rejected by [`MetasrvOptions::validate`].
+    #[cfg(feature = "mysql_kvbackend")]
+    pub mysql_pool: Option<MysqlPoolOptions>,
+    /// The connection pool options for the PostgreSQL metadata backend.
+    ///
+    /// `None` uses the defaults. Configuring it with another `backend` is
+    /// rejected by [`MetasrvOptions::validate`].
+    #[cfg(feature = "pg_kvbackend")]
+    pub postgres_pool: Option<PostgresPoolOptions>,
     /// The type of selector.
     pub selector: SelectorType,
     /// Whether to enable region failover.
@@ -345,6 +466,11 @@ impl fmt::Debug for MetasrvOptions {
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("backend_client", &self.backend_client);
 
+        #[cfg(feature = "mysql_kvbackend")]
+        debug_struct.field("mysql_pool", &self.mysql_pool);
+        #[cfg(feature = "pg_kvbackend")]
+        debug_struct.field("postgres_pool", &self.postgres_pool);
+
         #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
         debug_struct.field("meta_table_name", &self.meta_table_name);
 
@@ -360,6 +486,31 @@ impl fmt::Debug for MetasrvOptions {
 }
 
 const DEFAULT_METASRV_ADDR_PORT: &str = "3002";
+
+/// Retry delay for the background election loops after a failed attempt.
+const ELECTION_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
+const ELECTION_RETRY_MAX_DELAY: Duration =
+    Duration::from_secs(distributed_time_constants::META_LEASE_SECS);
+
+fn election_retry_backoff() -> ExponentialBuilder {
+    ExponentialBuilder::default()
+        .with_min_delay(ELECTION_RETRY_MIN_DELAY)
+        // backon adds jitter of up to one base delay after applying this cap.
+        .with_max_delay(ELECTION_RETRY_MAX_DELAY / 2)
+        .with_jitter()
+        .without_max_times()
+}
+
+/// An attempt lasting at least one lease starts a fresh retry sequence.
+fn next_election_retry_delay(
+    backoff: &mut ExponentialBackoff,
+    attempt_elapsed: Duration,
+) -> Duration {
+    if attempt_elapsed >= ELECTION_RETRY_MAX_DELAY {
+        *backoff = election_retry_backoff().build();
+    }
+    backoff.next().unwrap_or(ELECTION_RETRY_MAX_DELAY)
+}
 
 impl Default for MetasrvOptions {
     fn default() -> Self {
@@ -414,7 +565,34 @@ impl Default for MetasrvOptions {
             stats_persistence: StatsPersistenceOptions::default(),
             gc: GcSchedulerOptions::default(),
             backend_client: BackendClientOptions::default(),
+            #[cfg(feature = "mysql_kvbackend")]
+            mysql_pool: None,
+            #[cfg(feature = "pg_kvbackend")]
+            postgres_pool: None,
         }
+    }
+}
+
+impl MetasrvOptions {
+    /// Rejects backend-specific options that do not apply to the selected `backend`,
+    /// so a setting the operator expects to take effect is never silently ignored.
+    pub fn validate(&self) -> Result<()> {
+        #[cfg(feature = "mysql_kvbackend")]
+        ensure!(
+            self.mysql_pool.is_none() || matches!(self.backend, BackendImpl::MysqlStore),
+            InvalidArgumentsSnafu {
+                err_msg: "`mysql_pool` is only applicable when `backend` is `mysql_store`",
+            }
+        );
+        #[cfg(feature = "pg_kvbackend")]
+        ensure!(
+            self.postgres_pool.is_none() || matches!(self.backend, BackendImpl::PostgresStore),
+            InvalidArgumentsSnafu {
+                err_msg: "`postgres_pool` is only applicable when `backend` is `postgres_store`",
+            }
+        );
+
+        Ok(())
     }
 }
 
@@ -739,10 +917,16 @@ impl Metasrv {
                 let started = self.started.clone();
                 let node_info = self.node_info();
                 let _handle = common_runtime::spawn_global(async move {
+                    let mut backoff = election_retry_backoff().build();
                     while started.load(Ordering::Acquire) {
-                        let res = election.register_candidate(&node_info).await;
-                        if let Err(e) = res {
+                        let attempt_started = Instant::now();
+                        if let Err(e) = election.register_candidate(&node_info).await {
+                            let delay =
+                                next_election_retry_delay(&mut backoff, attempt_started.elapsed());
                             warn!(e; "Metasrv register candidate error");
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            backoff = election_retry_backoff().build();
                         }
                     }
                 });
@@ -753,12 +937,17 @@ impl Metasrv {
                 let election = election.clone();
                 let started = self.started.clone();
                 let _handle = common_runtime::spawn_global(async move {
+                    let mut backoff = election_retry_backoff().build();
                     while started.load(Ordering::Acquire) {
-                        let res = election.campaign().await;
-                        if let Err(e) = res {
+                        let attempt_started = Instant::now();
+                        let result = election.campaign().await;
+                        let delay =
+                            next_election_retry_delay(&mut backoff, attempt_started.elapsed());
+                        if let Err(e) = result {
                             warn!(e; "Metasrv election error");
                         }
                         election.reset_campaign().await;
+                        tokio::time::sleep(delay).await;
                         info!("Metasrv re-initiate election");
                     }
                     info!("Metasrv stopped");
@@ -1033,6 +1222,29 @@ mod tests {
     use crate::metasrv::MetasrvNodeInfo;
 
     #[test]
+    fn test_election_retry_delay() {
+        let mut backoff = election_retry_backoff().with_jitter_seed(42).build();
+        let first_retry = ELECTION_RETRY_MIN_DELAY..=ELECTION_RETRY_MIN_DELAY * 2;
+        assert!(first_retry.contains(&next_election_retry_delay(&mut backoff, Duration::ZERO)));
+        let second = next_election_retry_delay(&mut backoff, Duration::ZERO);
+        assert!((ELECTION_RETRY_MIN_DELAY * 2..=ELECTION_RETRY_MIN_DELAY * 4).contains(&second));
+
+        for _ in 0..8 {
+            let delay = next_election_retry_delay(&mut backoff, Duration::ZERO);
+            assert!(delay <= ELECTION_RETRY_MAX_DELAY);
+        }
+        let saturated = next_election_retry_delay(&mut backoff, Duration::ZERO);
+        assert!(saturated > ELECTION_RETRY_MAX_DELAY / 2 && saturated <= ELECTION_RETRY_MAX_DELAY);
+        assert_ne!(
+            saturated,
+            next_election_retry_delay(&mut backoff, Duration::ZERO)
+        );
+
+        let reset = next_election_retry_delay(&mut backoff, ELECTION_RETRY_MAX_DELAY);
+        assert!(first_retry.contains(&reset));
+    }
+
+    #[test]
     fn test_admin_provider_configuration_redaction() {
         use common_base::secrets::ExposeSecret;
         let opts: super::MetasrvOptions =
@@ -1059,6 +1271,132 @@ mod tests {
             assert!(!output.contains("store-secret"));
             assert!(!output.contains("query-secret"));
             assert!(output.contains("alice"));
+        }
+    }
+
+    #[cfg(feature = "mysql_kvbackend")]
+    #[test]
+    fn test_deserialize_mysql_pool_options() {
+        let defaults = MysqlPoolOptions::default();
+        let options: MetasrvOptions = toml::from_str(
+            r#"
+            [mysql_pool]
+            max_connections = 32
+            min_connections = 4
+            acquire_timeout = "5s"
+            idle_timeout = "0s"
+            max_lifetime = "1h"
+            test_before_acquire = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.mysql_pool,
+            Some(MysqlPoolOptions {
+                max_connections: 32,
+                min_connections: 4,
+                acquire_timeout: Duration::from_secs(5),
+                idle_timeout: Duration::ZERO,
+                max_lifetime: Duration::from_secs(3600),
+                test_before_acquire: false,
+            })
+        );
+
+        // Omitted fields fall back to the defaults.
+        let options: MetasrvOptions =
+            toml::from_str("[mysql_pool]\nmax_connections = 32\n").unwrap();
+        assert_eq!(
+            options.mysql_pool,
+            Some(MysqlPoolOptions {
+                max_connections: 32,
+                ..defaults
+            })
+        );
+
+        // The section is optional.
+        let options: MetasrvOptions = toml::from_str("").unwrap();
+        assert_eq!(options.mysql_pool, None);
+    }
+
+    #[cfg(feature = "pg_kvbackend")]
+    #[test]
+    fn test_deserialize_postgres_pool_options() {
+        let options: MetasrvOptions = toml::from_str(
+            r#"
+            [postgres_pool]
+            max_size = 32
+            wait_timeout = "5s"
+            create_timeout = "0s"
+            recycle_timeout = "1s"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            options.postgres_pool,
+            Some(PostgresPoolOptions {
+                max_size: 32,
+                wait_timeout: Duration::from_secs(5),
+                create_timeout: Duration::ZERO,
+                recycle_timeout: Duration::from_secs(1),
+            })
+        );
+
+        // Omitted fields fall back to the defaults.
+        let options: MetasrvOptions = toml::from_str("[postgres_pool]\nmax_size = 32\n").unwrap();
+        assert_eq!(
+            options.postgres_pool,
+            Some(PostgresPoolOptions {
+                max_size: 32,
+                ..Default::default()
+            })
+        );
+
+        // The section is optional.
+        let options: MetasrvOptions = toml::from_str("").unwrap();
+        assert_eq!(options.postgres_pool, None);
+    }
+
+    #[cfg(any(feature = "mysql_kvbackend", feature = "pg_kvbackend"))]
+    #[test]
+    fn test_validate_rejects_pool_options_for_other_backends() {
+        let rejects = |opts: &MetasrvOptions| {
+            let err = opts.validate().unwrap_err();
+            assert!(matches!(err, error::Error::InvalidArguments { .. }));
+            err.to_string()
+        };
+
+        #[cfg(feature = "mysql_kvbackend")]
+        {
+            let mut opts = MetasrvOptions {
+                backend: BackendImpl::EtcdStore,
+                mysql_pool: Some(MysqlPoolOptions::default()),
+                ..Default::default()
+            };
+            assert!(rejects(&opts).contains("mysql_pool"));
+
+            opts.backend = BackendImpl::MysqlStore;
+            opts.validate().unwrap();
+
+            opts.backend = BackendImpl::EtcdStore;
+            opts.mysql_pool = None;
+            opts.validate().unwrap();
+        }
+
+        #[cfg(feature = "pg_kvbackend")]
+        {
+            let mut opts = MetasrvOptions {
+                backend: BackendImpl::EtcdStore,
+                postgres_pool: Some(PostgresPoolOptions::default()),
+                ..Default::default()
+            };
+            assert!(rejects(&opts).contains("postgres_pool"));
+
+            opts.backend = BackendImpl::PostgresStore;
+            opts.validate().unwrap();
+
+            opts.backend = BackendImpl::EtcdStore;
+            opts.postgres_pool = None;
+            opts.validate().unwrap();
         }
     }
 

@@ -14,11 +14,12 @@
 
 //! Scanner-wide columnar candidates and independent, lazy sample reads.
 
+mod candidates;
 mod narthex;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -72,7 +73,7 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
-use crate::sst::file::{FileTimeRange, WindowSequence};
+use crate::sst::file::FileTimeRange;
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -249,6 +250,32 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
         .collect()
 }
 
+/// Whether the scan's own time range already implies every one of `conjuncts`, so
+/// treating them as satisfied cannot admit a row they reject.
+///
+/// `implied_time_range_from_exprs` returns a range `I` in which the conjunction `C` of the
+/// conjuncts holds at every timestamp (`t ∈ I ⇒ C(t)`), so a scan range `R ⊆ I` also satisfies
+/// `C` everywhere it can yield a row, and replaying `C` drops no row of `R`. Every row a sample
+/// source yields after [`filter_visibility`] lies inside `input.time_range`: a source that clips
+/// keeps the `ceil(start)..ceil(end)` slice of it in the sample time unit and returns a block
+/// whole only when the block crosses neither bound, and a source that does not clip is filtered
+/// against the range itself. A conjunct the extractor cannot fold into a range answers `None`,
+/// which is "unknown" rather than "no rows", so it keeps its replay.
+fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr]) -> bool {
+    let input = &context.input;
+    let Some(range) = input.time_range.as_ref() else {
+        return false;
+    };
+    let metadata = input.region_metadata();
+    let time_index = &metadata.time_index_column().column_schema;
+    implied_time_range_from_exprs(
+        &time_index.name,
+        metadata.time_index_type().unit(),
+        conjuncts,
+    )
+    .is_some_and(|implied| range.and(&implied) == *range)
+}
+
 struct Candidate {
     /// The canonical sparse key: the identity every comparison, sample attribution and output
     /// chunk uses. It must not be qualified by region: every region holding a fragment of one
@@ -257,6 +284,16 @@ struct Candidate {
     key: ExactSeriesKey,
     tags: HashMap<u32, Option<String>>,
     metric: Option<SeriesLabels>,
+}
+
+impl Candidate {
+    /// Bytes this candidate owns outside its slot in a candidate vector.
+    fn heap_bytes(&self) -> usize {
+        self.key.bytes().len()
+            + self.tags.values().flatten().map(String::len).sum::<usize>()
+            + self.tags.capacity() * (size_of::<(u32, Option<String>)>() + 16)
+            + 64
+    }
 }
 
 pub(crate) struct ColumnarPreparedSource {
@@ -282,16 +319,33 @@ pub(crate) struct PreparedSamplesSource {
     clips_time_range: bool,
 }
 
-/// Only Narthex index readers carry a coverage window. A failed index read can
+/// Only Narthex index readers carry index time bounds. A failed index read can
 /// schedule discovery from the corresponding pinned samples once per scan.
 #[derive(Default)]
 pub(crate) struct SeriesDiscovery {
-    readers: VecDeque<(Box<dyn FormatReader>, Option<WindowSequence>)>,
+    readers: VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>,
     covered_samples: Vec<(FileTimeRange, usize)>,
 }
 
 impl ColumnarPreparedSource {
     async fn prepare(
+        context: Arc<StreamContext>,
+        ranges: Vec<PartitionRange>,
+        labels: RawLabelSource,
+        raw: RawScanPreparation,
+        metrics: PartitionMetrics,
+        scan_pool: Arc<dyn MemoryPool>,
+    ) -> Result<Self> {
+        // Direct preparation can overflow a caller's default stack during catalog discovery,
+        // as exercised by the Narthex physical COPY test in debug builds.
+        let task = common_runtime::spawn_query(async move {
+            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
+        });
+        let _abort = crate::read::stream::AbortOnDrop(task.abort_handle());
+        task.await.context(crate::error::JoinSnafu)?
+    }
+
+    async fn prepare_inner(
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
         labels: RawLabelSource,
@@ -355,35 +409,52 @@ impl ColumnarPreparedSource {
             None => (None, None),
         };
         let mut retained_rows = 0_usize;
-        let mut candidates = BTreeMap::<ExactSeriesKey, Candidate>::new();
+        let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
+                              index_range: Option<FileTimeRange>,
                               discovered_keys: Option<Arc<[ExactSeriesKey]>>|
          -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
-            let mut tags = schema
-                .fields()
-                .iter()
-                .skip(3)
-                .map(|field| {
-                    let id = format::field_id(field)?;
-                    Ok((id, field.name().clone()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            tags.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.discovered_keys = discovered_keys;
+            // Every row of an index lies inside its time range, so an index the scan range
+            // covers cannot prune anything and its bounds are not read.
+            request.time_range = index_range.and_then(|(first, last)| {
+                input
+                    .time_range
+                    .filter(|range| !(range.contains(&first) && range.contains(&last)))
+            });
+            let positions = format::column_positions(&schema);
             let projection = request
                 .projection
                 .iter()
-                .map(|name| schema.index_of(name).map_err(|e| invalid(e.to_string())))
+                .map(|name| {
+                    positions
+                        .get(name.as_str())
+                        .copied()
+                        .ok_or_else(|| invalid(format!("unknown series projection {name}")))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let projected_schema = Arc::new(
                 schema
                     .project(&projection)
                     .map_err(|e| invalid(e.to_string()))?,
             );
+            let projected_positions = format::column_positions(&projected_schema);
+            let mut tag_fields = schema.fields().iter().skip(3).collect::<Vec<_>>();
+            tag_fields.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+            let tags = tag_fields
+                .into_iter()
+                .map(|field| {
+                    let index = projected_positions
+                        .get(field.name().as_str())
+                        .copied()
+                        .ok_or_else(|| invalid("missing series tag column"))?;
+                    Ok((format::field_id(field)?, index))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let mut filters = Vec::new();
             for (expr, accepted) in conjuncts.iter().zip(&accepted) {
                 // The reader already applied accepted conjuncts exactly.
@@ -414,13 +485,18 @@ impl ColumnarPreparedSource {
         let discovered_key_reservation = reservation.new_empty();
         let mut discovered_keys: Option<Arc<[ExactSeriesKey]>> = None;
         let mut first_sample_reader = true;
-        while let Some((reader, window)) = series.readers.pop_front() {
-            if window.is_none()
+        while let Some((reader, index_range)) = series.readers.pop_front() {
+            let started = Instant::now();
+            candidates.finish_run(&reservation)?;
+            preparation_metrics.add_elapsed("columnar_prepare_merge", started.elapsed());
+            if index_range.is_none()
                 && std::mem::take(&mut first_sample_reader)
                 && !candidates.is_empty()
             {
                 // Snapshot the selected keys when the index readers have finished. The
-                // snapshot shares key bytes with the candidates.
+                // snapshot shares key bytes with the candidates. Merge first so the merge
+                // buffer is released before the optional snapshot is charged.
+                candidates.collapse(&reservation)?;
                 let bytes = candidates
                     .len()
                     .saturating_mul(2 * std::mem::size_of::<ExactSeriesKey>());
@@ -428,26 +504,38 @@ impl ColumnarPreparedSource {
                     .try_grow(bytes.saturating_add(64))
                     .is_ok()
                 {
-                    discovered_keys = Some(candidates.keys().cloned().collect());
+                    discovered_keys = Some(candidates.keys());
                 }
             }
-            let ((tags, filters, mut batches, elapsed), mut head) = match prefetched.take() {
-                Some((prepared, task)) => (prepared?, task),
-                None => {
-                    let exclusions = discovered_keys
-                        .as_ref()
-                        .filter(|_| window.is_none())
-                        .cloned();
-                    let (tags, filters, stream, elapsed) =
-                        prepare_reader(reader.as_ref(), exclusions)?;
-                    ((tags, filters, Some(stream), elapsed), None)
+            let (prepared, mut head) = match prefetched.take() {
+                Some(prefetched) => prefetched,
+                None => (
+                    prepare_reader(
+                        reader.as_ref(),
+                        index_range,
+                        discovered_keys
+                            .as_ref()
+                            .filter(|_| index_range.is_none())
+                            .cloned(),
+                    )
+                    .map(|(tags, filters, stream, elapsed)| (tags, filters, Some(stream), elapsed)),
+                    None,
+                ),
+            };
+            let (tags, filters, mut batches, elapsed) = match (prepared, index_range) {
+                (Ok(prepared), _) => prepared,
+                (Err(error), Some(range)) => {
+                    common_telemetry::warn!(?error, ?range, "Failed to prepare series index");
+                    series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
+                    continue;
                 }
+                (Err(error), None) => return Err(error),
             };
             preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
-            if window.is_some()
-                && let Some((next, Some(_))) = series.readers.front()
+            if index_range.is_some()
+                && let Some((next, next_range @ Some(_))) = series.readers.front()
             {
-                let (prepared, task) = match prepare_reader(next.as_ref(), None) {
+                let (prepared, task) = match prepare_reader(next.as_ref(), *next_range, None) {
                     Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
                         // The worker reads the next index's first batch while this index is
                         // consumed. It retains only one prefetched batch.
@@ -468,9 +556,13 @@ impl ColumnarPreparedSource {
             loop {
                 let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
                 let batch = if let Some((task, _abort)) = head.take() {
-                    let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
-                    batches = Some(stream);
-                    batch
+                    match task.await.context(crate::error::JoinSnafu) {
+                        Ok((batch, stream)) => {
+                            batches = Some(stream);
+                            batch
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     batches
                         .as_mut()
@@ -479,16 +571,15 @@ impl ColumnarPreparedSource {
                         .await
                 };
                 drop(timer);
-                let batch = match (batch, window) {
+                let batch = match (batch, index_range) {
                     (Ok(batch), _) => batch,
-                    (Err(error), Some(window)) => {
+                    (Err(error), Some(range)) => {
                         common_telemetry::warn!(
                             ?error,
-                            ?window,
+                            ?range,
                             "Series index read failed, discovering keys from samples"
                         );
-                        prefetched = None;
-                        series.fallback_to_samples(window, &samples, metadata, &scan_pool)?;
+                        series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
                         break;
                     }
                     (Err(error), None) => return Err(error),
@@ -530,9 +621,10 @@ impl ColumnarPreparedSource {
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let tag_arrays = tags
                     .iter()
-                    .map(|(id, name)| {
+                    .map(|(id, index)| {
                         let strings = batch
-                            .column_by_name(name)
+                            .columns()
+                            .get(*index)
                             .ok_or_else(|| invalid("missing series tag column"))?
                             .as_any()
                             .downcast_ref::<StringArray>()
@@ -544,9 +636,7 @@ impl ColumnarPreparedSource {
                 // that differ only in labels are different series and must both survive.
                 // Re-encoding the stored tags reconstructs keys within the sparse key limit.
                 let codec = SparsePrimaryKeyCodec::schemaless();
-                let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
                 let mut identity = Vec::new();
-                let mut previous: Option<Vec<u8>> = None;
                 let mut fresh = Vec::<(ExactSeriesKey, usize)>::new();
                 let mut encoded_key_bytes = 0_u64;
                 for row in 0..batch.num_rows() {
@@ -570,15 +660,15 @@ impl ColumnarPreparedSource {
                         )
                         .map_err(|e| invalid(e.to_string()))?;
                     encoded_key_bytes += identity.len() as u64;
-                    // Adjacent duplicates are the common case and never allocate a key.
-                    if previous.as_deref() == Some(identity.as_slice())
-                        || candidates.contains_key(identity.as_slice())
-                    {
+                    // Duplicates are the common case and never allocate a key.
+                    if candidates.contains(&identity) {
                         duplicate_rows += 1;
                         continue;
                     }
-                    let key = ExactSeriesKey::from_sparse_key(&identity, &mut offsets)?;
-                    previous = Some(identity.clone());
+                    // `validate_series_schema` rejected duplicate and reserved tag IDs, so the
+                    // codec output is a well-formed sparse key.
+                    let key = ExactSeriesKey::from_prevalidated_sparse_key(&identity)
+                        .ok_or_else(|| invalid("re-encoded series key lacks its prefix"))?;
                     fresh.push((key, row));
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
@@ -601,17 +691,11 @@ impl ColumnarPreparedSource {
                     let columns = logical_tags
                         .iter()
                         .map(|tag| {
-                            let name = tags
+                            let (_, index) = tags
                                 .iter()
                                 .find(|(id, _)| *id == tag.column_id)
                                 .ok_or_else(|| invalid("missing bound tag"))?;
-                            Ok((
-                                tag.name.clone(),
-                                retained
-                                    .schema()
-                                    .index_of(&name.1)
-                                    .map_err(|e| invalid(e.to_string()))?,
-                            ))
+                            Ok((tag.name.clone(), *index))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let owner = Arc::new(
@@ -653,14 +737,6 @@ impl ColumnarPreparedSource {
                         }
                     }
                     tag_values += values.len() as u64;
-                    let bytes = exact.bytes().len()
-                        + values.values().flatten().map(String::len).sum::<usize>()
-                        + values.capacity() * (std::mem::size_of::<(u32, Option<String>)>() + 16)
-                        + std::mem::size_of::<Candidate>()
-                        + 64;
-                    reservation
-                        .try_grow(bytes)
-                        .context(crate::error::ScanMemoryExhaustedSnafu)?;
                     let metric = if let Some(label_batch) = &label_batch {
                         batch_series += 1;
                         let RawLabelSource::PrimaryKey { metric_name, .. } = &labels else {
@@ -677,14 +753,12 @@ impl ColumnarPreparedSource {
                     } else {
                         None
                     };
-                    candidates.insert(
-                        exact.clone(),
-                        Candidate {
-                            key: exact,
-                            tags: values,
-                            metric,
-                        },
-                    );
+                    let candidate = Candidate {
+                        key: exact,
+                        tags: values,
+                        metric,
+                    };
+                    candidates.push(candidate, &reservation)?;
                 }
                 *preparation_metrics
                     .bytes
@@ -705,17 +779,21 @@ impl ColumnarPreparedSource {
                 preparation_metrics.add_elapsed("columnar_prepare_candidates", started.elapsed());
             }
         }
+        // Every reader is done, so release the snapshot before the last merges are charged.
+        drop(discovered_keys);
+        drop(discovered_key_reservation);
         let started = Instant::now();
+        candidates.finish_run(&reservation)?;
+        preparation_metrics
+            .counts
+            .insert("prepare_unsorted_runs", candidates.unsorted_runs());
         preparation_metrics
             .counts
             .insert("prepare_unique_series", candidates.len() as u64);
         preparation_metrics
             .counts
             .insert("prepare_retained_rows", retained_rows as u64);
-        drop(discovered_keys);
-        drop(discovered_key_reservation);
-        let mut candidates: Vec<_> = candidates.into_values().collect();
-        candidates.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
         Ok(Self {
             context,
@@ -769,15 +847,10 @@ impl ColumnarPreparedSource {
     }
 
     fn scan_range_covers_residuals(&self) -> bool {
-        let input = &self.context.input;
-        let metadata = input.region_metadata();
-        let time_index = &metadata.time_index_column().column_schema;
-        let Some(range) = input.time_range.as_ref() else {
-            return false;
-        };
         // Discovery already applies the tag conjuncts. Every other conjunct must
         // follow from the bounds enforced by the sample visibility check.
-        let mut residuals = predicate_conjuncts(input.predicate_group().predicate());
+        let metadata = self.context.input.region_metadata();
+        let mut residuals = predicate_conjuncts(self.context.input.predicate_group().predicate());
         residuals.retain(|expr| {
             !expr.column_refs().iter().all(|column| {
                 metadata
@@ -785,12 +858,54 @@ impl ColumnarPreparedSource {
                     .is_some_and(|column| column.semantic_type == SemanticType::Tag)
             })
         });
-        implied_time_range_from_exprs(
-            &time_index.name,
-            metadata.time_index_type().unit(),
-            &residuals,
-        )
-        .is_some_and(|implied| range.and(&implied) == *range)
+        scan_range_implies_time_conjuncts(&self.context, &residuals)
+    }
+
+    /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
+    /// block before the merge, and the remaining conjuncts replayed after it.
+    ///
+    /// The first list is empty when the scan time range already implies those conjuncts
+    /// (see [`scan_range_implies_time_conjuncts`]), so replaying them cannot drop a row.
+    #[allow(clippy::type_complexity)]
+    fn compile_predicates(
+        &self,
+    ) -> Result<(
+        Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+        Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
+    )> {
+        let context = &self.context;
+        let mut filters = Vec::new();
+        let mut time_conjuncts = Vec::new();
+        let mut time_filters = Vec::new();
+        if !matches!(self.labels, RawLabelSource::Explicit) || context.input.compaction {
+            return Ok((time_filters, filters));
+        }
+        // Batch output keeps this schema before and after the merge.
+        let schema = context.input.mapper.input_arrow_schema(false);
+        let time_index = &context
+            .input
+            .region_metadata()
+            .time_index_column()
+            .column_schema
+            .name;
+        for expr in predicate_conjuncts(context.input.predicate_group().predicate()) {
+            let filter = Predicate::to_physical_expr(expr, &schema)
+                .map_err(|error| invalid(error.to_string()))?;
+            if expr
+                .column_refs()
+                .iter()
+                .all(|column| &column.name == time_index)
+            {
+                time_conjuncts.push(expr);
+                time_filters.push(filter);
+            } else {
+                filters.push(filter);
+            }
+        }
+        if scan_range_implies_time_conjuncts(context, &time_conjuncts) {
+            time_filters.clear();
+        }
+        Ok((time_filters, filters))
     }
 
     fn read_output(
@@ -812,35 +927,12 @@ impl ColumnarPreparedSource {
         let dedup_append_raw = self.dedup_append_raw;
         let sample_partition = self.sample_partition.clone();
         // Time-only conjuncts drop every version of a (series, time) key alike, so they
-        // commute with dedup and must run before the merge: a row selector inside the
-        // merge would otherwise pick a row they reject. Other conjuncts may depend on
-        // which version dedup keeps and stay after the merge. Volatile conjuncts never get
-        // here: DataFusion's `PushDownFilter` keeps them in the `Filter` above the scan.
-        let mut time_filters = Vec::new();
-        let mut filters = Vec::new();
-        if matches!(self.labels, RawLabelSource::Explicit) && !context.input.compaction {
-            // Batch output keeps this schema before and after the merge.
-            let schema = context.input.mapper.input_arrow_schema(false);
-            let time_index = &context
-                .input
-                .region_metadata()
-                .time_index_column()
-                .column_schema
-                .name;
-            for expr in predicate_conjuncts(context.input.predicate_group().predicate()) {
-                let filter = Predicate::to_physical_expr(expr, &schema)
-                    .map_err(|error| invalid(error.to_string()))?;
-                if expr
-                    .column_refs()
-                    .iter()
-                    .all(|column| &column.name == time_index)
-                {
-                    time_filters.push(filter);
-                } else {
-                    filters.push(filter);
-                }
-            }
-        }
+        // commute with dedup and, when they still need replaying, must run before the merge:
+        // a row selector inside the merge would otherwise pick a row they reject. Other
+        // conjuncts may depend on which version dedup keeps and stay after the merge.
+        // Volatile conjuncts never get here: DataFusion's `PushDownFilter` keeps them in the
+        // `Filter` above the scan.
+        let (time_filters, filters) = self.compile_predicates()?;
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
@@ -1203,6 +1295,31 @@ fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordB
     RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
 }
 
+/// Materializes a tag column that holds one value for the whole block: one dictionary value and an
+/// all-zero key array.
+///
+/// A missing value must be a null key, not a valid key pointing at a null entry, or the row would
+/// not report null.
+fn constant_tag_array(value: Option<&str>, rows: usize, data_type: &DataType) -> Result<ArrayRef> {
+    if let DataType::Dictionary(key, dictionary_value) = data_type
+        && matches!(key.as_ref(), DataType::UInt32)
+        && matches!(dictionary_value.as_ref(), DataType::Utf8)
+    {
+        let Some(value) = value else {
+            // A valid key 0 pointing at a null entry would not report `is_null`.
+            return Ok(datatypes::arrow::array::new_null_array(data_type, rows));
+        };
+        return Ok(Arc::new(
+            DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from_value(0, rows),
+                Arc::new(StringArray::from(vec![value])),
+            )
+            .context(ComputeArrowSnafu)?,
+        ));
+    }
+    Ok(Arc::new(StringArray::from(vec![value; rows])))
+}
+
 fn sample_to_flat(
     batch: RecordBatch,
     candidate: &Candidate,
@@ -1260,7 +1377,7 @@ fn sample_to_flat(
                             .tags
                             .get(&column.column_id)
                             .ok_or_else(|| invalid("missing series tag"))?;
-                        Arc::new(StringArray::from(vec![value.as_deref(); batch.num_rows()]))
+                        constant_tag_array(value.as_deref(), batch.num_rows(), field.data_type())?
                     }
                 } else {
                     match batch.column_by_name(name) {

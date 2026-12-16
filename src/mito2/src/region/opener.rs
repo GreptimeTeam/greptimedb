@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use api::v1::WalEntry;
+use api::helper::{ColumnDataTypeWrapper, pb_value_to_value_ref};
+use api::v1::value::ValueData;
+use api::v1::{Rows, WalEntry};
 use arrow_schema::extension::ExtensionType;
 use common_telemetry::{debug, error, info, warn};
 use common_wal::options::WalOptions;
@@ -30,12 +32,13 @@ use futures::future::BoxFuture;
 use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
+use mito_codec::key_values::decoded_columns;
 use object_store::ObjectStore;
 use object_store::manager::ObjectStoreManagerRef;
 use object_store::util::{is_object_storage, normalize_dir};
 use parquet::file::metadata::PageIndexPolicy;
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::codec::PrimaryKeyEncoding;
+use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::{
@@ -53,8 +56,9 @@ use crate::config::MitoConfig;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::error::{
-    DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu, InvalidRegionOptionsSnafu,
-    ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result, StaleLogEntrySnafu,
+    ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu,
+    InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result,
+    StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
 use crate::manifest::action::{RegionManifest, cap_wal_release};
@@ -838,7 +842,6 @@ pub(crate) fn version_builder_from_manifest_fields(
         .flushed_sequence(manifest.flushed_sequence)
         .truncated_entry_id(manifest.truncated_entry_id)
         .compaction_time_window(manifest.compaction_time_window)
-        .series_window_seconds(manifest.series_window_seconds)
         .options(region_options)
         .pending_tails(manifest.pending_tails.clone())
 }
@@ -1089,7 +1092,12 @@ pub(crate) async fn replay_entry(
         None,
         WriteSource::WalReplay,
     );
-    for mutation in entry.mutations {
+    let region_metadata = region_write_ctx.version().metadata.clone();
+    for mut mutation in entry.mutations {
+        if let Some(rows) = &mut mutation.rows {
+            let encoding = infer_primary_key_encoding_from_hint(mutation.write_hint.as_ref());
+            normalize_replayed_rows(region_id, &region_metadata, rows, encoding)?;
+        }
         rows_replayed += mutation
             .rows
             .as_ref()
@@ -1106,7 +1114,6 @@ pub(crate) async fn replay_entry(
         );
     }
 
-    let region_metadata = region_write_ctx.version().metadata.clone();
     for bulk_entry in entry.bulk_entries {
         let mut part = BulkPart::try_from(bulk_entry)?;
         // The entry may miss columns added by a concurrent alter if it was
@@ -1141,6 +1148,57 @@ pub(crate) async fn replay_entry(
     Ok(rows_replayed)
 }
 
+/// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the
+/// region column it is read as; the WAL column type is never converted. Columns that `KeyValues`
+/// doesn't decode are left as they are. A list or struct value that can't be decoded with the
+/// region type fails the replay with an error.
+fn normalize_replayed_rows(
+    region_id: RegionId,
+    metadata: &RegionMetadata,
+    rows: &mut Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
+) -> Result<()> {
+    let region_columns: Vec<_> = decoded_columns(metadata, rows, primary_key_encoding)
+        .into_iter()
+        .filter_map(|(index, region_column)| Some((index, region_column?)))
+        .collect();
+    for &(index, region_column) in &region_columns {
+        let region_type = &region_column.column_schema.data_type;
+        let (datatype, datatype_extension) = ColumnDataTypeWrapper::try_from(region_type.clone())
+            .with_context(|_| ConvertColumnDataTypeSnafu {
+                reason: format!(
+                    "no protobuf type for column {} ({region_type:?})",
+                    region_column.column_schema.name
+                ),
+            })?
+            .into_parts();
+        let column = &mut rows.schema[index];
+        column.datatype = datatype as i32;
+        column.datatype_extension = datatype_extension;
+    }
+
+    for row in &rows.rows {
+        for &(index, _) in &region_columns {
+            let value = &row.values[index];
+            if !matches!(
+                value.value_data,
+                Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+            ) {
+                continue;
+            }
+            let column = &rows.schema[index];
+            pb_value_to_value_ref(value, column.datatype_extension.as_ref()).map_err(|err| {
+                RegionCorruptedSnafu {
+                    region_id,
+                    reason: format!("invalid value in WAL column {}: {err}", column.column_name),
+                }
+                .build()
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// A task to load and fill the region file cache.
 pub(crate) enum RegionLoadCacheTask {
     Open(MitoRegionRef),
@@ -1168,22 +1226,14 @@ impl RegionLoadCacheTask {
                         IndexKey::narthex_objects(file, &layer.build_region_dir(file.region_id));
                     WRITE_CACHE_INFLIGHT_DOWNLOAD.inc();
                     let mut downloaded = false;
-                    for (key, object) in &inventory {
-                        if !file_cache.can_retain(*key, object.file_size) {
-                            continue;
-                        }
+                    for (key, path, size) in &inventory {
                         match file_cache
-                            .download_if_absent(
-                                *key,
-                                &object.path,
-                                layer.object_store(),
-                                object.file_size,
-                            )
+                            .download_if_absent(*key, path, layer.object_store(), *size)
                             .await
                         {
                             Ok(new) => downloaded |= new,
                             Err(error) => {
-                                warn!(error; "Failed to preload Narthex object {}", object.path);
+                                warn!(error; "Failed to preload Narthex object {}", path);
                                 downloaded = false;
                                 break;
                             }
@@ -1193,7 +1243,7 @@ impl RegionLoadCacheTask {
                     if downloaded
                         && inventory
                             .iter()
-                            .all(|(key, _)| file_cache.contains_key(key))
+                            .all(|(key, _, _)| file_cache.contains_key(key))
                     {
                         listener.on_file_cache_filled(file.file_id);
                     }
@@ -1246,15 +1296,15 @@ impl RegionLoadCacheTask {
             for handle in version.ssts.series_indexes().values() {
                 let meta = handle.meta_ref();
                 let dir = region.access_layer.build_region_dir(meta.region_id);
-                for (key, object) in IndexKey::narthex_objects(meta, &dir) {
+                for (key, path, size) in IndexKey::narthex_objects(meta, &dir) {
                     if file_cache.contains_key(&key) {
                         files_already_cached += 1;
                     } else {
                         files_to_download.push((
                             key,
-                            object.file_size,
+                            size,
                             meta.time_range.1,
-                            object.path,
+                            path,
                             Some(handle.clone()),
                         ));
                     }
@@ -1281,20 +1331,18 @@ impl RegionLoadCacheTask {
 
         let mut remaining = files_to_download.into_iter();
         while let Some((index_key, file_size, _max_timestamp, path, _pin)) = remaining.next() {
-            let current_size = file_cache.puffin_cache_size();
-            let capacity = file_cache.puffin_cache_capacity();
             let region_state = region.state();
             if !can_load_cache(region_state) {
                 info!(
-                    "Stopping index cache by state: {:?}, region: {}, current_size: {}, capacity: {}",
-                    region_state, region_id, current_size, capacity
+                    "Stopping index cache preload by state: {:?}, region: {}",
+                    region_state, region_id
                 );
                 CACHE_FILL_PENDING_FILES.sub((remaining.len() + 1) as i64);
                 break;
             }
 
             // Checks if adding this file would exceed capacity
-            if file_size > capacity.saturating_sub(current_size) {
+            if !file_cache.can_preload(index_key, file_size) {
                 files_skipped_for_capacity += 1;
                 CACHE_FILL_PENDING_FILES.dec();
                 continue;
@@ -1304,23 +1352,23 @@ impl RegionLoadCacheTask {
                 .download(index_key, &path, object_store, file_size)
                 .await
             {
-                Ok(_) => {
+                Ok(true) => {
                     debug!(
                         "Downloaded index file to write cache, region: {}, file_id: {}",
                         region_id, index_key.file_id
                     );
                     files_downloaded += 1;
                     CACHE_FILL_DOWNLOADED_FILES.inc_by(1);
-                    CACHE_FILL_PENDING_FILES.dec();
                 }
+                Ok(false) => files_skipped_for_capacity += 1,
                 Err(e) => {
                     warn!(
                         e; "Failed to download index file to write cache, region: {}, file_id: {}",
                         region_id, index_key.file_id
                     );
-                    CACHE_FILL_PENDING_FILES.dec();
                 }
             }
+            CACHE_FILL_PENDING_FILES.dec();
         }
 
         info!(
@@ -1739,7 +1787,6 @@ mod tests {
             append_mode: None,
             pending_tails: Default::default(),
             series_indexes: Default::default(),
-            series_window_seconds: None,
             handoff_floors: Default::default(),
         }
     }
@@ -1952,6 +1999,7 @@ mod tests {
     #[rstest::rstest]
     #[case::known_size(7, true)]
     #[case::unknown_size(0, false)]
+    #[case::exceeds_budget(1024 * 1024, false)]
     #[tokio::test]
     async fn test_preload_column_only_index(
         #[case] index_file_size: u64,

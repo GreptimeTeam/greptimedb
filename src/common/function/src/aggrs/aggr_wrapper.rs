@@ -44,6 +44,7 @@ use datafusion_expr::{
 };
 use datafusion_physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
 use datatypes::arrow::datatypes::{DataType, Field};
+use store_api::storage::StatAggrKind;
 
 use crate::aggrs::aggr_wrapper::fix_order::FixStateUdafOrderingAnalyzer;
 use crate::function_registry::{FUNCTION_REGISTRY, FunctionRegistry};
@@ -52,13 +53,28 @@ pub mod fix_order;
 #[cfg(test)]
 mod tests;
 
+/// Classifies a builtin `count`, `min`, or `max` UDAF, including inside its
+/// distributed [`StateWrapper`] (`__count_state`, `__min_state`, `__max_state`).
+pub fn classify_builtin_stat_aggr(function: &AggregateUDF) -> Option<StatAggrKind> {
+    let inner = function.inner();
+    let target = match inner.downcast_ref::<StateWrapper>() {
+        Some(state) => state.inner().inner(),
+        None => inner,
+    };
+    if target.is::<Count>() {
+        Some(StatAggrKind::Count)
+    } else if target.is::<Min>() {
+        Some(StatAggrKind::Min)
+    } else if target.is::<Max>() {
+        Some(StatAggrKind::Max)
+    } else {
+        None
+    }
+}
+
 /// Checks the builtin COUNT identity, including inside its distributed state wrapper.
 pub fn is_builtin_count_or_state(function: &AggregateUDF) -> bool {
-    let inner = function.inner();
-    inner.is::<Count>()
-        || inner
-            .downcast_ref::<StateWrapper>()
-            .is_some_and(|state| state.inner().inner().is::<Count>())
+    classify_builtin_stat_aggr(function) == Some(StatAggrKind::Count)
 }
 
 /// Returns the name of the state function for the given aggregate function name.

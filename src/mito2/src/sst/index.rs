@@ -26,6 +26,7 @@ pub mod kind;
 pub mod primary_key;
 pub mod puffin_manager;
 pub mod registry;
+pub mod sketch_reader;
 #[cfg(test)]
 mod sparse_test;
 mod statistics;
@@ -83,8 +84,8 @@ use crate::request::{
 };
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{
-    ColumnIndexMetadata, FileHandle, IndexType, IndexTypes, JsonPathIndexSkip, RegionFileId,
-    RegionIndexId,
+    ColumnIndexMetadata, FileHandle, FileMeta, IndexType, IndexTypes, JsonPathIndexSkip,
+    RegionFileId, RegionIndexId,
 };
 use crate::sst::file_purger::FilePurgerRef;
 #[cfg(feature = "testing")]
@@ -221,6 +222,15 @@ pub struct IndexOutput {
 }
 
 impl IndexOutput {
+    /// Records the immutable sidecar produced for a newly created file.
+    pub fn apply_to(&self, file: &mut FileMeta) -> Result<()> {
+        file.indexes = self.build_indexes()?;
+        file.available_indexes = self.build_available_indexes();
+        file.index_version = self.version;
+        file.index_file_size = self.file_size;
+        Ok(())
+    }
+
     pub fn build_available_indexes(&self) -> IndexTypes {
         let mut kinds = SmallVec::<[kind::IndexKind; 6]>::new();
         for entry in &self.entries {

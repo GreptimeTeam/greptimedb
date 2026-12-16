@@ -904,17 +904,9 @@ async fn cross_rollover_accounting(part_bytes: u64) -> ((u64, u64, u64, usize), 
         root_capacity: 1,
         ..Default::default()
     };
-    let generation = FileId::random();
-    let prefix = format!("{}/samples/{generation}/", meta.region_id.as_u64());
-    let mut writer = SamplesWriter::new(
-        format,
-        meta.clone(),
-        store,
-        &prefix,
-        FileId::random(),
-        generation,
-    )
-    .unwrap();
+    let file_id = FileId::random();
+    let prefix = format!("{}/samples/{file_id}/", meta.region_id.as_u64());
+    let mut writer = SamplesWriter::new(format, meta.clone(), store, &prefix, file_id).unwrap();
     // A row is buffered before the next one flushes its block, so three single-row batches flush
     // two blocks: the second one is the block that starts the new group.
     for (time, value) in [(10, None), (20, Some(0.0)), (30, Some(0.0))] {

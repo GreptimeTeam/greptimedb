@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use api::v1::value::ValueData;
 use api::v1::{
@@ -22,19 +22,26 @@ use api::v1::{
 };
 use async_trait::async_trait;
 use auth::{DASHBOARD_DELETE, DASHBOARD_QUERY, DASHBOARD_SAVE, PermissionReq};
-use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, default_engine};
-use common_error::ext::{BoxedError, ErrorExt};
+use catalog::kvbackend::KvBackendCatalogManager;
+use catalog::system_schema::stored_table::StoredTableReader;
+use common_catalog::consts::{
+    DASHBOARD_NAME_COLUMN, DASHBOARD_TABLE_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, default_engine,
+};
+use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
 use common_meta::rpc::ddl::TriggerReason;
 use common_query::OutputData;
+use common_recordbatch::SendableRecordBatchStream;
 use common_recordbatch::util as record_util;
 use common_telemetry::info;
 use common_time::FOREVER;
 use datafusion::common::TableReference;
-use datafusion::datasource::DefaultTableSource;
+use datafusion::datasource::{DefaultTableSource, provider_as_source};
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::col;
-use datafusion_expr::{DmlStatement, LogicalPlan, lit};
+use datafusion_expr::{DmlStatement, LogicalPlan, LogicalPlanBuilder, lit};
 use datatypes::arrow::array::{Array, AsArray};
+use query::QueryEngine;
 use servers::error::{
     CollectRecordbatchSnafu, DataFusionSnafu, ExecuteQuerySnafu, NotSupportedSnafu,
     TableNotFoundSnafu,
@@ -49,10 +56,53 @@ use table::table::adapter::DfTableProviderAdapter;
 
 use crate::instance::Instance;
 
-pub const DASHBOARD_TABLE_NAME: &str = "dashboard";
-pub const DASHBOARD_TABLE_NAME_COLUMN_NAME: &str = "name";
-pub const DASHBOARD_TABLE_DEFINITION_COLUMN_NAME: &str = "definition";
-pub const DASHBOARD_TABLE_CREATED_AT_COLUMN_NAME: &str = "created_at";
+const DASHBOARD_TABLE_DEFINITION_COLUMN_NAME: &str = "definition";
+const DASHBOARD_TABLE_CREATED_AT_COLUMN_NAME: &str = "created_at";
+
+pub(crate) struct StoredTableReaderImpl(pub(crate) Weak<dyn QueryEngine>);
+
+#[async_trait]
+impl StoredTableReader for StoredTableReaderImpl {
+    async fn read_storage(
+        &self,
+        storage: TableRef,
+        ctx: QueryContextRef,
+    ) -> Result<SendableRecordBatchStream, BoxedError> {
+        let engine = self.0.upgrade().ok_or_else(|| {
+            BoxedError::new(PlainError::new(
+                "Dashboard query engine is no longer available".into(),
+                StatusCode::Internal,
+            ))
+        })?;
+        let plan = storage_scan(storage)
+            .context(DataFusionSnafu)
+            .map_err(BoxedError::new)?;
+        match engine
+            .execute(plan, ctx)
+            .await
+            .map_err(BoxedError::new)?
+            .data
+        {
+            OutputData::Stream(rows) => Ok(rows),
+            OutputData::RecordBatches(rows) => Ok(rows.as_stream()),
+            OutputData::AffectedRows(_) => Err(BoxedError::new(PlainError::new(
+                "Dashboard scan did not produce rows".into(),
+                StatusCode::Internal,
+            ))),
+        }
+    }
+}
+
+fn storage_scan(storage: TableRef) -> Result<LogicalPlan, DataFusionError> {
+    let info = storage.table_info();
+    let name = TableReference::full(
+        info.catalog_name.as_str(),
+        info.schema_name.as_str(),
+        info.name.as_str(),
+    );
+    let source = provider_as_source(Arc::new(DfTableProviderAdapter::new(storage)));
+    LogicalPlanBuilder::scan(name, source, None)?.build()
+}
 
 impl Instance {
     /// Build a schema for dashboard table.
@@ -60,10 +110,10 @@ impl Instance {
     fn build_dashboard_schema() -> (String, Vec<String>, Vec<ColumnDef>) {
         (
             DASHBOARD_TABLE_CREATED_AT_COLUMN_NAME.to_string(),
-            vec![DASHBOARD_TABLE_NAME_COLUMN_NAME.to_string()],
+            vec![DASHBOARD_NAME_COLUMN.to_string()],
             vec![
                 ColumnDef {
-                    name: DASHBOARD_TABLE_NAME_COLUMN_NAME.to_string(),
+                    name: DASHBOARD_NAME_COLUMN.to_string(),
                     data_type: ColumnDataType::String as i32,
                     is_nullable: false,
                     default_constraint: vec![],
@@ -100,7 +150,7 @@ impl Instance {
     fn build_dashboard_insert_column_schemas() -> Vec<PbColumnSchema> {
         vec![
             PbColumnSchema {
-                column_name: DASHBOARD_TABLE_NAME_COLUMN_NAME.to_string(),
+                column_name: DASHBOARD_NAME_COLUMN.to_string(),
                 datatype: ColumnDataType::String.into(),
                 semantic_type: SemanticType::Tag.into(),
                 ..Default::default()
@@ -268,17 +318,15 @@ impl Instance {
             return Ok(vec![]);
         };
 
-        let table_info = table.table_info();
-
         let dataframe = self
             .query_engine
-            .read_table(table.clone())
+            .read_table(table)
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
 
         let dataframe = dataframe
             .select_columns(&[
-                DASHBOARD_TABLE_NAME_COLUMN_NAME,
+                DASHBOARD_NAME_COLUMN,
                 DASHBOARD_TABLE_DEFINITION_COLUMN_NAME,
             ])
             .context(DataFusionSnafu)?;
@@ -287,7 +335,7 @@ impl Instance {
 
         let output = self
             .query_engine
-            .execute(plan, Self::dashboard_query_ctx(&table_info))
+            .execute(plan, query_ctx)
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
@@ -335,15 +383,38 @@ impl Instance {
         Ok(dashboards)
     }
 
+    async fn dashboard_table_for_delete(
+        &self,
+        ctx: QueryContextRef,
+    ) -> servers::error::Result<TableRef> {
+        let table = self
+            .create_dashboard_table_if_not_exists(ctx.clone())
+            .await?;
+        if !table.requires_frontend_scan() {
+            return Ok(table);
+        }
+        let catalog = self
+            .catalog_manager
+            .as_any()
+            .downcast_ref::<KvBackendCatalogManager>()
+            .context(catalog::error::CastManagerSnafu)?;
+        catalog
+            .dashboard_storage_table(ctx.current_catalog())
+            .await?
+            .context(TableNotFoundSnafu {
+                catalog: ctx.current_catalog(),
+                schema: DEFAULT_PRIVATE_SCHEMA_NAME,
+                table: DASHBOARD_TABLE_NAME,
+            })
+    }
+
     /// Delete a dashboard by name.
     async fn delete_dashboard(
         &self,
         name: &str,
         query_ctx: QueryContextRef,
     ) -> servers::error::Result<()> {
-        let table = self
-            .create_dashboard_table_if_not_exists(query_ctx.clone())
-            .await?;
+        let table = self.dashboard_table_for_delete(query_ctx).await?;
         let table_info = table.table_info();
 
         let dataframe = self
@@ -352,7 +423,7 @@ impl Instance {
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
 
-        let name_condition = col(DASHBOARD_TABLE_NAME_COLUMN_NAME).eq(lit(name));
+        let name_condition = col(DASHBOARD_NAME_COLUMN).eq(lit(name));
 
         let dataframe = dataframe.filter(name_condition).context(DataFusionSnafu)?;
 

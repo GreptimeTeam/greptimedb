@@ -150,6 +150,15 @@ pub trait PrometheusHandler {
         self.do_query(query.query(), query_ctx).await
     }
 
+    /// Runs `PromQueryInterceptor::pre_execute` with no plan, for answers built without one.
+    async fn pre_execute_unplanned(
+        &self,
+        _query: &ParsedPromQuery,
+        _query_ctx: QueryContextRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Checks access to every table referenced by a batch of PromQL queries.
     ///
     /// An empty batch still checks the operation privilege.

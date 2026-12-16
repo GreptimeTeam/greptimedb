@@ -145,7 +145,7 @@ impl HeadStore {
 
     fn identity<'a>(&self, metadata: &'a Metadata) -> Result<ConditionIdentity<'a>> {
         let capability = self.operator.info().capability();
-        if capability.write_with_if_version_match
+        if capability.write_with_if_version_match()
             && let Some(version) = metadata.version()
         {
             if version.is_empty() {
@@ -156,7 +156,7 @@ impl HeadStore {
             }
             return Ok(ConditionIdentity::Version(version));
         }
-        if capability.write_with_if_match
+        if capability.write_with_if_match()
             && let Some(etag) = metadata.etag()
             && !etag.is_empty()
         {

@@ -72,6 +72,7 @@ use store_api::metric_engine_consts::{is_metric_engine, is_metric_engine_interna
 use table::TableRef;
 use table::metadata::TableInfoRef;
 use table::requests::{FILE_TABLE_LOCATION_KEY, FILE_TABLE_PATTERN_KEY};
+use table::table::adapter::DfTableProviderAdapter;
 
 use crate::QueryEngineRef;
 use crate::error::{self, Result, UnsupportedVariableSnafu};
@@ -322,7 +323,13 @@ async fn query_from_information_schema_dataframe(
             ),
         })?;
 
-    let dataframe = query_engine.read_table(table)?;
+    let session = SessionContext::new_with_state(
+        query_engine
+            .engine_context(query_ctx.clone())?
+            .state()
+            .clone(),
+    );
+    let dataframe = session.read_table(Arc::new(DfTableProviderAdapter::new(table)))?;
 
     // Apply filters
     let dataframe = filters.into_iter().try_fold(dataframe, |df, expr| {
@@ -377,13 +384,7 @@ async fn query_from_information_schema_dataframe(
             // Cast the results into VIEW for `where` clause,
             // which is evaluated against the column names displayed by the SHOW statement.
             let view = dataframe.into_view();
-            let dataframe = SessionContext::new_with_state(
-                query_engine
-                    .engine_context(query_ctx.clone())?
-                    .state()
-                    .clone(),
-            )
-            .read_table(view)?;
+            let dataframe = session.read_table(view)?;
 
             let planner = query_engine.planner();
             let planner = planner

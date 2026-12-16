@@ -28,12 +28,13 @@ use promql::extension_plan::{
     SeriesNormalize,
 };
 use promql::native::plan::{AggregateStage, NativeExpr, reads_across_series};
+use promql::native::segment::region_local_segment;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::{independent_scan_pair, pointwise_operand, same_table_scans};
+use crate::promql::planner::native::{independent_scan_pair, same_table_scans};
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -91,7 +92,7 @@ pub struct Categorizer {}
 impl Categorizer {
     pub fn check_plan(
         plan: &LogicalPlan,
-        partition_cols: Option<&AliasMapping>,
+        partition_cols: Option<AliasMapping>,
     ) -> DfResult<Commutativity> {
         // Subquery is treated separately in `inspect_plan_with_subquery`. To avoid rewrite the
         // "maybe rewritten" plan, stop the check here.
@@ -99,8 +100,7 @@ impl Categorizer {
             return Ok(Commutativity::Unimplemented);
         }
 
-        let empty_partition_cols = AliasMapping::new();
-        let partition_cols = partition_cols.unwrap_or(&empty_partition_cols);
+        let partition_cols = partition_cols.unwrap_or_default();
 
         let comm = match plan {
             LogicalPlan::Projection(proj) => {
@@ -131,7 +131,7 @@ impl Categorizer {
                     .any(|expr| matches!(expr, Expr::GroupingSet(_)));
                 let is_all_steppable =
                     !has_grouping_set && is_all_aggr_exprs_steppable(&aggr.aggr_expr);
-                let matches_partition = Self::check_partition(&aggr.group_expr, partition_cols);
+                let matches_partition = Self::check_partition(&aggr.group_expr, &partition_cols);
                 if !matches_partition && is_all_steppable {
                     debug!("Plan is steppable: {plan}");
                     return Ok(Commutativity::TransformedCommutative {
@@ -189,7 +189,7 @@ impl Categorizer {
                 }
             }
             LogicalPlan::Extension(extension) => {
-                Self::check_extension_plan(extension.node.as_ref() as _, partition_cols)
+                Self::check_extension_plan(extension.node.as_ref() as _, &partition_cols)
             }
             LogicalPlan::Distinct(_) => {
                 if partition_cols.is_empty() {
@@ -280,10 +280,9 @@ impl Categorizer {
                     NativeExpr::Aggregate { input, op }
                         if op.stage == AggregateStage::Partial && !reads_across_series(input)
                 );
-                let per_series = pointwise_operand(root) || independent_scan_pair(root);
                 // A gather of one raw scan does not establish region-global ownership. Cross-series
                 // consumers need their existing split or frontend placement.
-                if reads_across_series(root) && !per_series && !partial {
+                if !region_local_segment(root) && !partial {
                     return Commutativity::NonCommutative;
                 }
 
@@ -1465,7 +1464,7 @@ mod test {
             fetch: None,
         });
         assert!(matches!(
-            Categorizer::check_plan(&plan, Some(&AliasMapping::new())).unwrap(),
+            Categorizer::check_plan(&plan, Some(Default::default())).unwrap(),
             Commutativity::Commutative
         ));
     }

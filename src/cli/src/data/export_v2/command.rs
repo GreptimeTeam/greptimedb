@@ -15,8 +15,9 @@
 //! Export V2 CLI commands.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
@@ -482,8 +483,45 @@ impl Tool for ExportCreate {
     }
 }
 
+/// Wall time of each export phase, for one line at the end of the export.
+struct PhaseTimer {
+    started: Instant,
+    last: Instant,
+    phases: Vec<(String, Duration)>,
+}
+
+impl PhaseTimer {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last: now,
+            phases: Vec::new(),
+        }
+    }
+
+    /// Records the time since the previous phase ended as phase `name`.
+    fn record(&mut self, name: impl Into<String>) {
+        let now = Instant::now();
+        self.phases.push((name.into(), now - self.last));
+        self.last = now;
+    }
+}
+
+impl fmt::Display for PhaseTimer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.2?}", self.started.elapsed())?;
+        for (idx, (name, elapsed)) in self.phases.iter().enumerate() {
+            let separator = if idx == 0 { ": " } else { ", " };
+            write!(f, "{separator}{name} {elapsed:.2?}")?;
+        }
+        Ok(())
+    }
+}
+
 impl ExportCreate {
     async fn run(&self) -> Result<()> {
+        let mut timer = PhaseTimer::new();
         // 1. Check if snapshot exists
         let exists = self.storage.exists().await?;
 
@@ -528,6 +566,7 @@ impl ExportCreate {
             // A snapshot created before this check may already hold colliding
             // schemas; refuse to keep writing into their shared directories.
             ensure_distinct_export_paths(&manifest.schemas)?;
+            timer.record("resume checks");
 
             let progress = build_progress_reporter(self.config.progress);
             export_data(
@@ -544,6 +583,8 @@ impl ExportCreate {
                 progress.as_ref(),
             )
             .await?;
+            timer.record("data export");
+            info!("Export resume finished in {timer}");
             return Ok(());
         }
 
@@ -557,20 +598,28 @@ impl ExportCreate {
             .map(|schema| schema.name.clone())
             .collect();
         ensure_distinct_export_paths(&schema_names)?;
+        timer.record("schema extraction");
 
         if exists {
             info!("Deleting existing snapshot (--force)");
             self.storage.delete_snapshot().await?;
+            timer.record("existing snapshot deletion");
         }
 
-        self.create_snapshot(schema_snapshot).await
+        self.create_snapshot(schema_snapshot, &mut timer).await?;
+        info!("Export finished in {timer}");
+        Ok(())
     }
 
     /// Writes the snapshot artifacts for the extracted schemas.
     ///
     /// Path collisions are rejected before the first write, so a rejected export
     /// leaves no partial output behind.
-    async fn create_snapshot(&self, schema_snapshot: SchemaSnapshot) -> Result<()> {
+    async fn create_snapshot(
+        &self,
+        schema_snapshot: SchemaSnapshot,
+        timer: &mut PhaseTimer,
+    ) -> Result<()> {
         let schema_names: Vec<String> = schema_snapshot
             .schemas
             .iter()
@@ -599,6 +648,7 @@ impl ExportCreate {
                     .prepare_export_chunk(&schema_names, chunk.id, false, manifest.is_packed())
                     .await?;
             }
+            timer.record("chunk preparation");
         }
 
         // 4. Write schema files
@@ -614,6 +664,10 @@ impl ExportCreate {
             self.storage.write_text(&ddl_path, &ddl).await?;
             info!("Exported DDL for schema {} to {}", schema, ddl_path);
         }
+        timer.record(format!(
+            "schema and DDL export ({} schemas)",
+            schema_snapshot.schemas.len()
+        ));
 
         // 6. Write manifest after schema artifacts and before any data export.
         //
@@ -623,6 +677,7 @@ impl ExportCreate {
         // still need the manifest before data copy starts, because chunk resume is
         // tracked by updating this manifest in place.
         self.storage.write_manifest(&manifest).await?;
+        timer.record("manifest write");
         info!("Snapshot created: {}", manifest.snapshot_id);
 
         if !self.config.schema_only {
@@ -641,6 +696,7 @@ impl ExportCreate {
                 progress.as_ref(),
             )
             .await?;
+            timer.record("data export");
         }
 
         Ok(())
@@ -1196,7 +1252,7 @@ async fn verify_snapshot(storage: &OpenDalStorage) -> Result<VerifyReport> {
         }
         let mut first_data_file: Option<String> = None;
         storage
-            .for_each_file_recursive("data/", |path| {
+            .for_each_file_recursive("data/", |path, _| {
                 let should_update = match &first_data_file {
                     Some(current) => path.as_str() < current.as_str(),
                     None => true,
@@ -1382,7 +1438,7 @@ async fn scan_data_files(storage: &OpenDalStorage, plan: &VerifyPlan) -> Result<
     };
 
     storage
-        .for_each_file_recursive("data/", |path| {
+        .for_each_file_recursive("data/", |path, _| {
             if plan.claimed_data_files.contains(&path) {
                 scan.existing_claimed_data_files.insert(path);
             } else {
