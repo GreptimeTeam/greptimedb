@@ -2268,6 +2268,156 @@ mod tests {
         }
     }
 
+    /// A direct `histogram_count` or `histogram_sum` over a bare native histogram scan whose
+    /// routes prove every series stays in one region runs its map on the regions and publishes
+    /// rows from a frontend consumer: the producer is a `SeriesFrame` node bound to the scan's
+    /// metric over that scan, and the consumer reads its evaluated frame as its one input.
+    #[tokio::test]
+    async fn test_direct_histogram_on_whole_series_routes_pushes_the_evaluated_frame() {
+        use promql::extension_plan::FusedOutputFormat;
+        use promql::histogram_eval::NativeHistogramFunction;
+        use promql::native::plan::{InstantValue, MapOp, NativeExpr};
+
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options.clone()).await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let statement = |query: &str| {
+            QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "0".to_string(),
+                    end: "10".to_string(),
+                    step: "5s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap()
+        };
+        for (query, function) in [
+            (
+                "histogram_count(hist_metric)",
+                NativeHistogramFunction::Count,
+            ),
+            ("histogram_sum(hist_metric)", NativeHistogramFunction::Sum),
+        ] {
+            let stmt = statement(query);
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(2, fused.len(), "{query}: {display}");
+            let consumer = fused
+                .iter()
+                .find(|node| matches!(node.tree().root().expr, NativeExpr::Input(_)))
+                .unwrap_or_else(|| panic!("{query}: the rows consumer: {display}"));
+            let children = consumer.children();
+            assert_eq!(1, children.len(), "{query}: {display}");
+            let LogicalPlan::Extension(extension) = &children[0] else {
+                panic!("{query}: the producer is a FusedSeries node: {display}");
+            };
+            let producer = extension
+                .node
+                .as_any()
+                .downcast_ref::<promql::extension_plan::FusedSeries>()
+                .unwrap_or_else(|| panic!("{query}: the child is the producer: {display}"));
+            assert_eq!(
+                FusedOutputFormat::SeriesFrame,
+                producer.format(),
+                "{query}: {display}"
+            );
+            assert_eq!(
+                Some("hist_metric"),
+                producer.binding().metric_name.as_deref(),
+                "{query}: {display}"
+            );
+            assert_eq!(
+                vec!["tag_0", "tag_1"],
+                producer
+                    .binding()
+                    .tags
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                "{query}: the producer keeps the scan's tag binding: {display}"
+            );
+            assert_eq!(
+                producer.binding().tags,
+                consumer.binding().tags,
+                "{query}: the consumer labels are the root's: {display}"
+            );
+            assert!(
+                consumer.binding().metric_name.is_none(),
+                "{query}: the consumer does not reinject the metric name: {display}"
+            );
+            assert!(
+                matches!(
+                    &producer.tree().root().expr,
+                    NativeExpr::Map { input, op }
+                        if matches!(
+                            op.ops.as_ref(),
+                            [MapOp::Histogram(actual)] if *actual == function
+                        ) && matches!(
+                            &input.expr,
+                            NativeExpr::Instant { input, op }
+                                if op.value == InstantValue::Sample
+                                    && matches!(
+                                        &input.expr,
+                                        NativeExpr::Input(bound) if bound.source_index == 0
+                                    )
+                        )
+                ),
+                "{query}: the producer runs the histogram map over its raw input: {display}"
+            );
+            assert!(
+                matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                "{query}: the producer reads the bare scan: {display}"
+            );
+            let value = plan
+                .schema()
+                .field_with_name(None, query)
+                .unwrap_or_else(|error| panic!("{query}: no value column: {error}: {display}"));
+            assert_eq!(&DataType::Float64, value.data_type(), "{query}: {display}");
+
+            // The rows layout is the one the in-process engine publishes for the same statement.
+            let standalone = create_promql_test_engine_with(options.clone(), false);
+            let standalone_stmt = statement(query);
+            let standalone_plan = standalone
+                .planner()
+                .plan(&standalone_stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                standalone_plan.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{query}: the frontend consumer preserves the statement's rows layout"
+            );
+        }
+
+        // A histogram function outside Count and Sum keeps the raw reassembly.
+        let averaged = statement("histogram_avg(hist_metric)");
+        let plan = engine
+            .planner()
+            .plan(&averaged, query_ctx.clone())
+            .await
+            .unwrap();
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("RawSeriesSource"), "{display}");
+        assert_eq!(1, fused_series_nodes(&plan).len(), "{display}");
+    }
+
     /// The region evaluates the entire pointwise chain, leaving only frame-to-row conversion
     /// on the frontend. Adding a new label preserves the original series keys.
     #[tokio::test]
@@ -3175,6 +3325,114 @@ mod tests {
             attempts,
             "one native attempt per operator above the refused leaf"
         );
+    }
+
+    /// A direct regional `histogram_count`/`histogram_sum` is placed on the routes logical
+    /// planning read; if physical planning reads routes that split a series, or cannot read them,
+    /// planning fails instead of answering each region's share or planning the regional plan
+    /// locally.
+    #[tokio::test]
+    async fn test_native_regional_histogram_rechecks_routes_at_physical_planning() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let mut plans = Vec::new();
+        for query in ["histogram_count(hist_metric)", "histogram_sum(hist_metric)"] {
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "300".to_string(),
+                    end: "300".to_string(),
+                    step: "1s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            assert!(
+                !plan
+                    .display_indent()
+                    .to_string()
+                    .contains("RawSeriesSource"),
+                "{query}: {}",
+                plan.display_indent()
+            );
+            plans.push((query, plan));
+        }
+        let state = engine.engine_state().session_state();
+        for (query, plan) in &plans {
+            state
+                .create_physical_plan(plan)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+        }
+
+        let split_by_time = TableRouteValue::physical(vec![
+            test_region_route(1027, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
+            test_region_route(1027, 2, Some(col("timestamp").gt_eq(Value::Int64(150_000)))),
+        ]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1027).to_bytes())
+                    .with_value(split_by_time.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1027)])
+            .await
+            .unwrap();
+        for (query, plan) in &plans {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(
+                error.status_code(),
+                StatusCode::RequestOutdated,
+                "{query}: {error}"
+            );
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{query}: {error}");
+        }
+
+        backend
+            .delete(&TableRouteKey::new(1027).to_bytes(), false)
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1027)])
+            .await
+            .unwrap();
+        for (query, plan) in &plans {
+            let error = state.create_physical_plan(plan).await.unwrap_err();
+            assert!(
+                error.to_string().contains("Partition rule manager error"),
+                "{query}: {error}"
+            );
+        }
     }
 
     /// A query context that asks for the native route and states what a nameless selector may
