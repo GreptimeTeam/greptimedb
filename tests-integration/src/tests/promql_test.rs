@@ -11104,15 +11104,17 @@ async fn native_promql_discovery_names_each_metric_it_reads() {
     );
 }
 
-/// Reads `selected` of `metric_count` real logical metrics on one explicit Narthex physical table.
+/// Reads each case's selected metrics of `metric_count` real logical metrics on one explicit
+/// Narthex physical table.
 ///
-/// Every logical metric holds the same `job="api"` and `job="other"` rows at timestamp 0 with
-/// distinct values; `native_scale_control` shares the matching labels but is excluded by name.
+/// Each case is a `(label, selected, name regex)` tuple. Every logical metric holds the same
+/// `job="api"` and `job="other"` rows at timestamp 0 with distinct values, and
+/// `native_scale_control` shares the matching labels but is excluded by the case's regex.
 async fn native_promql_discovery_shared_scan_scale(
     instance: &Arc<Instance>,
     observer: &Arc<NativePlanObserver>,
     metric_count: usize,
-    selected: &[usize],
+    cases: &[(&str, &[usize], &str)],
 ) {
     const BATCH: usize = 128;
     let physical = "native_scale_phy";
@@ -11211,24 +11213,23 @@ async fn native_promql_discovery_shared_scan_scale(
             .unwrap();
     }
 
-    let selected_names = selected
+    let prepared = cases
         .iter()
-        .map(|index| name(*index))
-        .collect::<Vec<_>>();
-    let selector = format!(
-        r#"{{__name__=~"^({})$", job="api"}}"#,
-        selected_names.join("|")
-    );
-    let mut expected = selected
-        .iter()
-        .map(|index| {
-            let mut labels = BTreeMap::new();
-            labels.insert("__name__".to_string(), name(*index));
-            labels.insert("job".to_string(), "api".to_string());
-            (0, labels, *index as f64 + 1.0)
+        .map(|&(case, selected, pattern)| {
+            let selector = format!(r#"{{__name__=~"{pattern}", job="api"}}"#);
+            let mut expected = selected
+                .iter()
+                .map(|index| {
+                    let mut labels = BTreeMap::new();
+                    labels.insert("__name__".to_string(), name(*index));
+                    labels.insert("job".to_string(), "api".to_string());
+                    (0, labels, *index as f64 + 1.0)
+                })
+                .collect::<Vec<_>>();
+            expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+            (case, selector, selected, expected)
         })
         .collect::<Vec<_>>();
-    expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
 
     let assert_rows = |actual: &[(i64, BTreeMap<String, String>, f64)],
                        expected: &[(i64, BTreeMap<String, String>, f64)],
@@ -11253,59 +11254,81 @@ async fn native_promql_discovery_shared_scan_scale(
         }
     };
 
-    for (phase, flush) in [("before flush", false), ("after flush", true)] {
-        if flush {
-            execute_all(
-                instance,
-                &format!("ADMIN FLUSH_TABLE('{physical}')"),
-                QueryContext::arc(),
-            )
-            .await;
-        }
+    for (case, selector, selected, expected) in &prepared {
         observer.clear();
-        let (_, rows) = native_labelled_rows(discovery_query(instance, &selector).await).await;
+        let (_, rows) = native_labelled_rows(discovery_query(instance, selector).await).await;
         let scan_count = observed_series_scans(observer).len();
         assert_eq!(
             scan_count,
             1,
-            "{phase}: expected one SeriesScanExec for {} selected metrics",
+            "{case} before flush: expected one SeriesScanExec for {} selected metrics",
             selected.len()
         );
         assert!(
             observed_physical_nodes(observer)
                 .iter()
                 .any(|node| node.name() == "FusedSeriesExec"),
-            "{phase}: the discovered selector did not reach the fused node"
+            "{case} before flush: the discovered selector did not reach the fused node"
         );
-        assert_rows(&rows, &expected, phase);
+        assert_rows(&rows, expected, &format!("{case} before flush"));
     }
 
-    observer.clear();
-    let (_, groups) = native_labelled_rows(
-        discovery_query(instance, &format!("sum by (__name__) ({selector})")).await,
+    execute_all(
+        instance,
+        &format!("ADMIN FLUSH_TABLE('{physical}')"),
+        QueryContext::arc(),
     )
     .await;
-    let scan_count = observed_series_scans(observer).len();
-    assert_eq!(
-        scan_count, 1,
-        "sum by (__name__): expected one SeriesScanExec"
-    );
-    assert!(
-        observed_physical_nodes(observer)
+
+    for (case, selector, selected, expected) in &prepared {
+        observer.clear();
+        let (_, rows) = native_labelled_rows(discovery_query(instance, selector).await).await;
+        let scan_count = observed_series_scans(observer).len();
+        assert_eq!(
+            scan_count,
+            1,
+            "{case} after flush: expected one SeriesScanExec for {} selected metrics",
+            selected.len()
+        );
+        assert!(
+            observed_physical_nodes(observer)
+                .iter()
+                .any(|node| node.name() == "FusedSeriesExec"),
+            "{case} after flush: the discovered selector did not reach the fused node"
+        );
+        assert_rows(&rows, expected, &format!("{case} after flush"));
+
+        observer.clear();
+        let (_, groups) = native_labelled_rows(
+            discovery_query(instance, &format!("sum by (__name__) ({selector})")).await,
+        )
+        .await;
+        let scan_count = observed_series_scans(observer).len();
+        assert_eq!(
+            scan_count, 1,
+            "{case}: sum by (__name__): expected one SeriesScanExec"
+        );
+        assert!(
+            observed_physical_nodes(observer)
+                .iter()
+                .any(|node| node.name() == "FusedSeriesExec"),
+            "{case}: sum by (__name__): the discovered aggregate did not reach the fused node"
+        );
+        let mut expected_groups = selected
             .iter()
-            .any(|node| node.name() == "FusedSeriesExec"),
-        "sum by (__name__): the discovered aggregate did not reach the fused node"
-    );
-    let mut expected_groups = selected
-        .iter()
-        .map(|index| {
-            let mut labels = BTreeMap::new();
-            labels.insert("__name__".to_string(), name(*index));
-            (0, labels, *index as f64 + 1.0)
-        })
-        .collect::<Vec<_>>();
-    expected_groups.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
-    assert_rows(&groups, &expected_groups, "sum by (__name__) after flush");
+            .map(|index| {
+                let mut labels = BTreeMap::new();
+                labels.insert("__name__".to_string(), name(*index));
+                (0, labels, *index as f64 + 1.0)
+            })
+            .collect::<Vec<_>>();
+        expected_groups.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+        assert_rows(
+            &groups,
+            &expected_groups,
+            &format!("{case}: sum by (__name__) after flush"),
+        );
+    }
 }
 
 /// The regular scale case reads 129 logical metrics on one explicit Narthex physical table through
@@ -11319,11 +11342,17 @@ async fn native_promql_discovery_shared_scan_129_metrics() {
     .await;
     let instance = standalone.fe_instance().clone();
     let selected = (0..129).collect::<Vec<_>>();
-    native_promql_discovery_shared_scan_scale(&instance, &observer, 129, &selected).await;
+    let cases: &[(&str, &[usize], &str)] = &[(
+        "129 metrics",
+        selected.as_slice(),
+        r"^native_scale_[0-9]{4}$",
+    )];
+    native_promql_discovery_shared_scan_scale(&instance, &observer, 129, cases).await;
 }
 
-/// Opt-in large catalog: 10,000 real logical metrics on one explicit Narthex physical table, with
-/// a narrow name regex selecting three of them.
+/// Opt-in large catalog: 10,000 real logical metrics on one explicit Narthex physical table. A
+/// compact regex selects three metrics and a compact broad regex selects all 10,000 on the same
+/// fixture, while excluding `native_scale_control`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "opt-in: creates 10,000 logical metric tables and 20,000 rows"]
 async fn native_promql_discovery_shared_scan_10000_metrics_narrow_subset() {
@@ -11333,8 +11362,14 @@ async fn native_promql_discovery_shared_scan_10000_metrics_narrow_subset() {
     ))
     .await;
     let instance = standalone.fe_instance().clone();
-    let selected = [0, 5_000, 9_999];
-    native_promql_discovery_shared_scan_scale(&instance, &observer, 10_000, &selected).await;
+    let narrow_values = [0usize, 5_000, 9_999];
+    let narrow: &[usize] = &narrow_values;
+    let all = (0..10_000).collect::<Vec<_>>();
+    let cases: &[(&str, &[usize], &str)] = &[
+        ("narrow 3", narrow, r"^native_scale_(0000|5000|9999)$"),
+        ("all 10,000", all.as_slice(), r"^native_scale_[0-9]{4}$"),
+    ];
+    native_promql_discovery_shared_scan_scale(&instance, &observer, 10_000, cases).await;
 }
 
 /// A discovered selector over two logical metrics sharing one physical table, where only one
