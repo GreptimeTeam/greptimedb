@@ -156,12 +156,14 @@ pub(crate) fn chunk_bytes_beside_samples(series: &Series) -> usize {
         .saturating_sub(std::mem::size_of::<Series>())
 }
 
-/// [`raw_bytes`] without the key, timestamp and sample buffers and the histogram tables it
-/// references: the chunk, its labels and its field descriptors. For [`HeldInput`], which bills
-/// those allocations once.
+/// [`raw_bytes`] without the key, timestamp and sample buffers, the histogram tables it
+/// references and the chunk itself: its labels and its field descriptors. For [`HeldInput`], whose
+/// deque slot counts the struct and which bills those allocations once.
 fn raw_chunk_bytes_beside_allocations(chunk: &RawSeriesChunk) -> usize {
-    std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(chunk.metric.as_ref().map_or(0, metric_bytes))
+    chunk
+        .metric
+        .as_ref()
+        .map_or(0, metric_bytes)
         .saturating_add(fields_descriptor_bytes(&chunk.fields))
 }
 

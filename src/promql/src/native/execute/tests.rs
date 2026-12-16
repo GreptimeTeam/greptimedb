@@ -43,10 +43,11 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 }
 
 use super::{
-    BinaryRuntime, InputId, InputSlot, InstantRuntime, NativeChunk, NativeExecutionState,
-    NativeExecutor, NodeState, PairKernel, Reader, RetainedInput, RuntimeNode, RuntimeOp, Side,
-    SourceFacts, TreeBuilder, buffered_fields, buffered_time, evaluated_bytes, grid_chunk_bytes,
-    grid_end_ms, grid_position, map_chunk, map_workspace_bytes, raw_bytes, vector_series_with_k,
+    BinaryRuntime, HeldChunk, InputId, InputSlot, InstantRuntime, NativeChunk,
+    NativeExecutionState, NativeExecutor, NodeState, PairKernel, Reader, RetainedInput,
+    RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffer_bytes, buffered_fields,
+    buffered_time, evaluated_bytes, fields_descriptor_bytes, grid_chunk_bytes, grid_end_ms,
+    grid_position, map_chunk, map_workspace_bytes, metric_bytes, raw_bytes, vector_series_with_k,
     vector_workspace_bytes,
 };
 use crate::evaluated::EvaluatedChunk;
@@ -12074,6 +12075,137 @@ fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
     );
     drop(shared_output);
     drop(independent_output);
+}
+
+/// A window queues raw input while the `scalar()` parameter it folds with is pending. A queued
+/// chunk is billed its slot in the deque — the slot carries the `RawSeriesChunk` struct — its
+/// labels, its field descriptors and the key, timestamp and sample buffers it references once. A
+/// budget of exactly that admits the queue; billing the struct beside the slot as well would need
+/// `size_of::<RawSeriesChunk>()` more for each chunk.
+#[test]
+fn a_queued_raw_chunk_is_billed_its_slot_and_its_buffers_not_its_struct_again() {
+    const CHUNKS: usize = 64;
+    let grid = grid(0, 1, CHUNKS as u64);
+    let schema = raw_schema();
+    // One float sample per chunk, each chunk holding its key, its timestamps and its sample in
+    // buffers of its own.
+    let chunks: Vec<RawSeriesChunk> = (0..CHUNKS)
+        .map(|chunk| {
+            raw_chunk_of(
+                &schema,
+                format!("series-{chunk}").as_bytes(),
+                metric(),
+                &[chunk as i64],
+                &[chunk as f64],
+                chunk + 1 == CHUNKS,
+            )
+        })
+        .collect();
+    let tree = NativeTree::try_new(parameterized_window(
+        input(),
+        RangeFunction::QuantileOverTime(0.5),
+        1,
+        None,
+        scalar_of(evaluated_input_with_source_index(Arc::clone(&grid), 1)),
+        Arc::clone(&grid),
+    ))
+    .expect("the fixture is a legal tree");
+
+    // What the queue bills for the chunks it holds: a deque slot each, its labels, its field
+    // descriptors, the list of allocations it references, and each of those allocations with the
+    // identity slot it is remembered under.
+    let identity = std::mem::size_of::<usize>();
+    let slot = std::mem::size_of::<HeldChunk>();
+    let labels = metric_bytes(&metric());
+    let sample_buffer = |chunk: &RawSeriesChunk| -> usize {
+        chunk
+            .fields
+            .iter()
+            .flat_map(|field| field.segments())
+            .map(|segment| match segment.dense() {
+                Some(DenseSamplesRef::Float(values)) => buffer_bytes(values.values().inner()),
+                _ => panic!("the fixture holds float samples only"),
+            })
+            .sum()
+    };
+    let queue_charge: usize = chunks
+        .iter()
+        .map(|chunk| {
+            // `primary_key`, the timestamp buffer and the sample buffer.
+            const ALLOCATIONS: usize = 3;
+            slot + labels
+                + fields_descriptor_bytes(&chunk.fields)
+                + ALLOCATIONS * identity
+                + buffer_bytes(&chunk.primary_key)
+                + buffer_bytes(chunk.time.as_buffer().inner())
+                + sample_buffer(chunk)
+                + ALLOCATIONS * identity
+        })
+        .sum();
+
+    // A budget of exactly what the queue bills admits every chunk: the chunks wait at the source
+    // until the window takes them over, each source charge going back as its chunk is held.
+    let tight = bounded_pool(queue_charge);
+    let mut execution = executor(&tree, Arc::clone(&tight));
+    for chunk in &chunks {
+        execution
+            .push_raw(InputId::new(0), chunk.clone())
+            .expect("a chunk charged at the source fits the budget of the window that holds it");
+    }
+    assert!(
+        execution.next_chunk().unwrap().is_none(),
+        "the window answered before its parameter did"
+    );
+    let reserved = execution.state().reserved_bytes();
+    assert_eq!(
+        reserved, queue_charge,
+        "the queue bills {reserved} bytes for {CHUNKS} small raw chunks, not the {queue_charge} \
+         their slots, labels, descriptors and buffers hold"
+    );
+    assert_eq!(tight.reserved(), queue_charge);
+    drop(execution);
+    assert_eq!(tight.reserved(), 0, "the queue outlived its node");
+
+    // A budget one byte short refuses the queue and keeps nothing.
+    let short = bounded_pool(queue_charge - 1);
+    let mut execution = executor(&tree, Arc::clone(&short));
+    for chunk in &chunks {
+        execution
+            .push_raw(InputId::new(0), chunk.clone())
+            .expect("a chunk charged at the source fits the budget of the window that holds it");
+    }
+    let error = execution
+        .next_chunk()
+        .expect_err("a budget one byte short admitted the whole queue");
+    assert!(is_resources_exhausted(&error), "{error}");
+    assert_eq!(short.reserved(), 0, "the refused queue kept its chunks");
+    drop(execution);
+
+    // Once the parameter answers, the queue folds in arrival order and hands everything back.
+    let pool = pool();
+    let mut execution = executor(&tree, Arc::clone(&pool));
+    for chunk in &chunks {
+        execution.push_raw(InputId::new(0), chunk.clone()).unwrap();
+    }
+    execution
+        .push_evaluated(
+            InputId::new(1),
+            evaluated_chunk_of(
+                &evaluated_schema(Arc::clone(&grid)),
+                metric(),
+                0,
+                vec![Some(0.5); CHUNKS],
+                true,
+            ),
+        )
+        .unwrap();
+    let output = execution.finish().unwrap();
+    let expected: Vec<(usize, Option<f64>)> = (0..CHUNKS)
+        .map(|point| (point, Some(point as f64)))
+        .collect();
+    assert_eq!(decided(&output), expected);
+    drop(execution);
+    assert_eq!(pool.reserved(), 0, "a complete run kept its input");
 }
 
 /// A parameterized window over a map holds the complementary fragments of one label set while its
