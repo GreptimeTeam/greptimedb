@@ -16,7 +16,7 @@ use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, RowInsertRequests};
 use common_grpc::precision::Precision;
 use common_query::prelude::greptime_timestamp;
-use hyper::Request;
+use http::Request;
 use influxdb_line_protocol::{FieldValue, parse_lines};
 use snafu::ResultExt;
 

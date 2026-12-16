@@ -19,7 +19,7 @@ use common_plugins::GREPTIME_EXEC_PREFIX;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::MetricValue;
 use headers::{Header, HeaderName, HeaderValue};
-use hyper::HeaderMap;
+use http::HeaderMap;
 use serde_json::Value;
 
 pub mod constants {

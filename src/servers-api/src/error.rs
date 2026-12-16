@@ -358,7 +358,7 @@ pub enum Error {
     #[snafu(display("Invalid visibility ASCII chars"))]
     InvalidAuthHeaderInvisibleASCII {
         #[snafu(source)]
-        error: hyper::header::ToStrError,
+        error: http::header::ToStrError,
         #[snafu(implicit)]
         location: Location,
     },

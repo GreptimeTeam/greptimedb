@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-enterprise = ["sql/enterprise"]
+enterprise = ["operator/enterprise", "sql/enterprise"]
 mem-prof = ["dep:common-mem-prof"]
 pprof = ["dep:common-pprof"]
 testing = ["catalog/testing", "common-meta/testing", "dep:moka", "operator/testing", "table/testing"]
@@ -25,11 +25,10 @@ arrow-flight.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
 auth.workspace = true
-axum = { workspace = true, features = ["http2", "multipart"] }
+axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 catalog.workspace = true
-chrono.workspace = true
 common-base.workspace = true
 common-batcher.workspace = true
 common-catalog.workspace = true
@@ -58,7 +57,6 @@ headers.workspace = true
 hex.workspace = true
 http.workspace = true
 humantime-serde.workspace = true
-hyper = { workspace = true, features = ["full"] }
 influxdb_line_protocol.workspace = true
 itertools.workspace = true
 jsonb.workspace = true
@@ -100,7 +98,7 @@ tokio.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tonic.workspace = true
-tower = { workspace = true, features = ["full"] }
+tower.workspace = true
 tracing.workspace = true
 vrl.workspace = true
 zstd.workspace = true
@@ -111,13 +109,12 @@ tikv-jemalloc-ctl.workspace = true
 [dev-dependencies]
 auth = { workspace = true, features = ["testing"] }
 catalog = { workspace = true, features = ["testing"] }
-common-base.workspace = true
+chrono.workspace = true
 common-meta = { workspace = true, features = ["testing"] }
 common-query = { workspace = true, features = ["testing"] }
 moka.workspace = true
 operator = { workspace = true, features = ["testing"] }
 permutation.workspace = true
-serde_json.workspace = true
-table.workspace = true
 tempfile = "3.0.0"
 tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true, features = ["util"] }

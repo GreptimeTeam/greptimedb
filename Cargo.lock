@@ -14190,7 +14190,6 @@ dependencies = [
  "hex",
  "http 1.5.0",
  "humantime-serde",
- "hyper 1.6.0",
  "influxdb_line_protocol",
  "itertools 0.14.0",
  "jsonb",
