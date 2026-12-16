@@ -90,7 +90,6 @@ struct PhysicalMetricMember {
     table: TableRef,
     table_id: TableId,
     tag_names: Vec<String>,
-    matchers: Vec<Matcher>,
 }
 
 impl Instance {
@@ -403,6 +402,7 @@ impl Instance {
                                 self.scan_physical_metric_metadata(
                                     physical,
                                     &members,
+                                    &matchers,
                                     columns.clone(),
                                     start,
                                     end,
@@ -422,7 +422,7 @@ impl Instance {
                             let table_name = physical.table_info().full_table_name();
                             let values = self
                                 .scan_physical_metric_metadata(
-                                    physical, &members, columns, start, end, ctx,
+                                    physical, &members, &matchers, columns, start, end, ctx,
                                 )
                                 .await
                                 .and_then(|batches| {
@@ -722,6 +722,7 @@ impl Instance {
         &self,
         physical: TableRef,
         members: &[PhysicalMetricMember],
+        matchers: &[Matcher],
         mut columns: Vec<String>,
         start: Option<SystemTime>,
         end: Option<SystemTime>,
@@ -731,8 +732,12 @@ impl Instance {
             return Ok(Vec::new());
         }
         let scan_plan = self.table_scan_plan(&physical)?;
-        let conditions = physical_metric_conditions(members, scan_plan.schema())
-            .context(PrometheusLabelValuesQueryPlanSnafu)?;
+        let Some(conditions) =
+            physical_metric_conditions(members, matchers.to_vec(), scan_plan.schema())
+                .context(PrometheusLabelValuesQueryPlanSnafu)?
+        else {
+            return Ok(Vec::new());
+        };
         columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             physical, scan_plan, conditions, columns, start, end,
@@ -976,13 +981,11 @@ fn physical_metric_members(
     tables
         .iter()
         .filter_map(|table| {
-            let (tag_names, matchers) =
-                logical_metric_label_scan(table, label_name, matchers.to_vec())?;
+            let (tag_names, _) = logical_metric_label_scan(table, label_name, matchers.to_vec())?;
             Some(PhysicalMetricMember {
                 table: table.clone(),
                 table_id: table.table_info().table_id(),
                 tag_names,
-                matchers,
             })
         })
         .collect()
@@ -1014,26 +1017,31 @@ fn physical_metric_scan_supports(
                 datatypes::prelude::ConcreteDataType::UInt32(_)
             )
         });
+    let tag_column_supported = |name: &str| {
+        schema
+            .column_schema_by_name(name)
+            .is_some_and(|column| column.is_nullable() && column.data_type.is_string())
+    };
     has_table_id
         && schema.timestamp_column().is_some()
-        && columns
+        && columns.iter().all(|column| tag_column_supported(column))
+        && members
             .iter()
-            .all(|column| schema.column_schema_by_name(column).is_some())
-        && members.iter().all(|member| {
-            member
-                .tag_names
-                .iter()
-                .all(|tag| schema.column_schema_by_name(tag).is_some())
-        })
+            .all(|member| member.tag_names.iter().all(|tag| tag_column_supported(tag)))
 }
 
 fn physical_metric_conditions(
     members: &[PhysicalMetricMember],
+    matchers: Vec<Matcher>,
     schema: &DFSchemaRef,
-) -> query::promql::error::Result<Vec<Expr>> {
+) -> query::promql::error::Result<Option<Vec<Expr>>> {
     if members.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
+    let tag_names = physical_metric_required_tags(members);
+    let Some(matchers) = metric_tag_matchers(&tag_names, matchers) else {
+        return Ok(None);
+    };
     let table_id = || datafusion_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
     let mut conditions = vec![
         table_id().in_list(
@@ -1044,20 +1052,11 @@ fn physical_metric_conditions(
             false,
         ),
     ];
-    let mut branches = Vec::with_capacity(members.len());
-    for member in members {
-        let mut branch = table_id().eq(datafusion_expr::lit(member.table_id));
-        let matcher_exprs =
-            PromPlanner::matchers_to_expr(Matchers::new(member.matchers.clone()), schema)?;
-        if let Some(condition) = datafusion_expr::utils::conjunction(matcher_exprs) {
-            branch = branch.and(condition);
-        }
-        branches.push(branch);
+    let matcher_exprs = PromPlanner::matchers_to_expr(Matchers::new(matchers), schema)?;
+    if let Some(condition) = datafusion_expr::utils::conjunction(matcher_exprs) {
+        conditions.push(condition);
     }
-    if let Some(branch) = branches.into_iter().reduce(|left, right| left.or(right)) {
-        conditions.push(branch);
-    }
-    Ok(conditions)
+    Ok(Some(conditions))
 }
 
 fn physical_table_id_column<'a>(
@@ -1684,19 +1683,13 @@ mod tests {
             members[0].tag_names,
             vec!["host".to_string(), "zone".to_string()]
         );
-        assert_eq!(
-            members[0].matchers,
-            vec![Matcher::new(MatchOp::Equal, "zone", "east")]
-        );
 
         let members =
             physical_metric_members(&tables, None, &[Matcher::new(MatchOp::Equal, "zone", "")]);
         assert_eq!(members.len(), 2);
-        assert_eq!(
-            members[0].matchers,
-            vec![Matcher::new(MatchOp::Equal, "zone", "")]
-        );
-        assert!(members[1].matchers.is_empty());
+        assert_eq!(members[0].table_id, 2);
+        assert_eq!(members[1].table_id, 3);
+        assert_eq!(members[1].tag_names, vec!["host".to_string()]);
         assert_eq!(
             physical_metric_required_tags(&members),
             vec!["host".to_string(), "zone".to_string()]
@@ -1708,21 +1701,21 @@ mod tests {
     }
 
     #[test]
-    fn physical_conditions_restrict_ids_and_scope_tag_matchers() {
+    fn physical_conditions_restrict_eligible_ids_and_share_tag_matchers() {
         let physical = physical_metric_table(1, &["host", "zone"]);
         let requests = logical_metric_table("requests", 2, &["host", "zone"]);
         let errors = logical_metric_table("errors", 3, &["host"]);
-        let members = physical_metric_members(
-            &[requests, errors],
-            None,
-            &[
-                Matcher::new(MatchOp::Equal, "host", "api"),
-                Matcher::new(MatchOp::Equal, "zone", ""),
-            ],
-        );
+        let matchers = vec![
+            Matcher::new(MatchOp::Equal, "host", "api"),
+            Matcher::new(MatchOp::Equal, "zone", ""),
+        ];
+        let members = physical_metric_members(&[requests, errors], None, &matchers);
         assert_eq!(members.len(), 2);
         let plan = scan_plan(&physical);
-        let conditions = physical_metric_conditions(&members, plan.schema()).unwrap();
+        let conditions = physical_metric_conditions(&members, matchers, plan.schema()).unwrap();
+        let Some(conditions) = conditions else {
+            panic!("expected physical conditions");
+        };
         assert_eq!(conditions.len(), 2);
 
         let Expr::InList(in_list) = &conditions[0] else {
@@ -1743,29 +1736,184 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(ids, vec![2, 3]);
 
-        let branches = split_or_terms(&conditions[1]);
-        assert_eq!(branches.len(), 2);
-        assert_eq!(
-            branches
-                .iter()
-                .filter(|branch| branch.to_string().contains("zone"))
-                .count(),
-            1
+        let shared = &conditions[1];
+        assert!(
+            !shared
+                .to_string()
+                .contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+            "{shared}"
         );
-        for branch in branches {
-            let text = branch.to_string();
-            assert!(text.contains("host"), "{text}");
-        }
+        assert_eq!(datafusion_expr::utils::split_conjunction(shared).len(), 2);
+        assert_eq!(split_or_terms(shared).len(), 1);
     }
 
     #[test]
-    fn physical_scan_compatibility_requires_internal_and_tag_columns() {
+    fn physical_conditions_keep_large_member_set_in_one_id_list_and_shared_condition() {
         let physical = physical_metric_table(1, &["host", "zone"]);
-        let members = physical_metric_members(
-            &[logical_metric_table("requests", 2, &["host", "zone"])],
-            None,
-            &[],
+        let tables = (0..129u32)
+            .map(|index| {
+                logical_metric_table(&format!("metric_{index}"), index + 2, &["host", "zone"])
+            })
+            .collect::<Vec<_>>();
+        let matchers = vec![
+            Matcher::new(MatchOp::Equal, "host", "api"),
+            Matcher::new(MatchOp::Equal, "zone", "east"),
+        ];
+        let members = physical_metric_members(&tables, None, &matchers);
+        assert_eq!(members.len(), 129);
+
+        let plan = scan_plan(&physical);
+        let conditions = physical_metric_conditions(&members, matchers, plan.schema())
+            .unwrap()
+            .expect("expected physical conditions");
+        assert_eq!(conditions.len(), 2);
+
+        let Expr::InList(in_list) = &conditions[0] else {
+            panic!("expected table id IN list, got {:?}", conditions[0]);
+        };
+        assert!(!in_list.negated);
+        let ids = in_list
+            .list
+            .iter()
+            .map(|expr| match expr {
+                Expr::Literal(datafusion::common::ScalarValue::UInt32(Some(id)), _) => *id,
+                other => panic!("expected UInt32 literal, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, (2u32..=130).collect::<Vec<_>>());
+
+        let shared = &conditions[1];
+        assert!(
+            !shared
+                .to_string()
+                .contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+            "{shared}"
         );
+        assert_eq!(split_or_terms(shared).len(), 1);
+        let terms = datafusion_expr::utils::split_conjunction(shared);
+        assert_eq!(terms.len(), 2);
+        assert!(terms.iter().any(|term| term.to_string().contains("host")));
+        assert!(terms.iter().any(|term| term.to_string().contains("zone")));
+    }
+
+    #[test]
+    fn physical_shared_conditions_match_missing_negative_and_positive_tags() {
+        let physical = physical_metric_table(1, &["host", "zone"]);
+        let requests = logical_metric_table("requests", 2, &["host", "zone"]);
+        let errors = logical_metric_table("errors", 3, &["host"]);
+        let latency = logical_metric_table("latency", 4, &["host", "zone"]);
+        let matchers = vec![
+            Matcher::new(MatchOp::Equal, "host", "api"),
+            Matcher::new(MatchOp::NotEqual, "zone", "east"),
+        ];
+        let members =
+            physical_metric_members(&[requests, errors, latency], Some("host"), &matchers);
+        assert_eq!(
+            members
+                .iter()
+                .map(|member| member.table_id)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+
+        let plan = scan_plan(&physical);
+        let conditions = physical_metric_conditions(&members, matchers, plan.schema())
+            .unwrap()
+            .expect("expected physical conditions");
+        let terms = datafusion_expr::utils::split_conjunction(&conditions[1]);
+        assert_eq!(terms.len(), 2);
+
+        let host = terms
+            .iter()
+            .copied()
+            .find(|term| term.to_string().contains("host"))
+            .expect("host condition");
+        assert!(matches!(
+            host,
+            Expr::BinaryExpr(binary) if binary.op == datafusion_expr::Operator::Eq
+        ));
+        let zone = terms
+            .iter()
+            .copied()
+            .find(|term| term.to_string().contains("zone"))
+            .expect("zone condition");
+        let Expr::BinaryExpr(binary) = zone else {
+            panic!("expected missing-aware zone condition, got {zone:?}");
+        };
+        assert_eq!(binary.op, datafusion_expr::Operator::Or);
+        assert!(matches!(binary.left.as_ref(), Expr::IsNull(_)));
+        assert!(matches!(
+            binary.right.as_ref(),
+            Expr::BinaryExpr(inner) if inner.op == datafusion_expr::Operator::NotEq
+        ));
+    }
+
+    #[test]
+    fn physical_shared_conditions_ignore_non_tag_matchers_and_unauthorized_ids() {
+        let physical = physical_metric_table(1, &["host", "zone"]);
+        let requests = logical_metric_table("requests", 2, &["host", "zone"]);
+        let errors = logical_metric_table("errors", 3, &["host"]);
+        let unauthorized = logical_metric_table("secret", 5, &["host", "zone"]);
+        let tables = vec![requests, errors, physical.clone()];
+        let matchers = vec![
+            Matcher::new(MatchOp::Equal, FIELD_NAME_LABEL, "value"),
+            Matcher::new(MatchOp::Equal, "__database__", "public"),
+            Matcher::new(MatchOp::NotEqual, "value", "42"),
+            Matcher::new(MatchOp::NotEqual, "greptime_timestamp", "42"),
+            Matcher::new(MatchOp::NotEqual, DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "42"),
+        ];
+        let members = physical_metric_members(&tables, None, &matchers);
+        assert_eq!(
+            members
+                .iter()
+                .map(|member| member.table_id)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(
+            !members
+                .iter()
+                .any(|member| member.table_id == unauthorized.table_info().table_id())
+        );
+
+        let plan = scan_plan(&physical);
+        let conditions = physical_metric_conditions(&members, matchers, plan.schema())
+            .unwrap()
+            .expect("expected physical conditions");
+        assert_eq!(conditions.len(), 1);
+        let Expr::InList(in_list) = &conditions[0] else {
+            panic!("expected table id IN list, got {:?}", conditions[0]);
+        };
+        let ids = in_list
+            .list
+            .iter()
+            .map(|expr| match expr {
+                Expr::Literal(datafusion::common::ScalarValue::UInt32(Some(id)), _) => *id,
+                other => panic!("expected UInt32 literal, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![2, 3]);
+
+        let rejecting = vec![
+            Matcher::new(MatchOp::Equal, "value", "42"),
+            Matcher::new(MatchOp::Equal, METRIC_NAME, "cpu"),
+            Matcher::new(MatchOp::Equal, "greptime_timestamp", "42"),
+            Matcher::new(MatchOp::Equal, DATA_SCHEMA_TABLE_ID_COLUMN_NAME, "2"),
+        ];
+        let members = physical_metric_members(&tables, None, &rejecting);
+        assert!(members.is_empty());
+        assert!(
+            physical_metric_conditions(&members, rejecting, plan.schema())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn physical_scan_compatibility_requires_nullable_string_tag_columns() {
+        let physical = physical_metric_table(1, &["host", "zone"]);
+        let requests = logical_metric_table("requests", 2, &["host", "zone"]);
+        let members = physical_metric_members(&[requests.clone()], None, &[]);
         assert!(physical_metric_scan_supports(
             &physical,
             &members,
@@ -1775,6 +1923,24 @@ mod tests {
             &physical,
             &members,
             &["missing".to_string()]
+        ));
+
+        let nonnullable = metric_table_with_schema(true);
+        assert!(!physical_metric_scan_supports(
+            &nonnullable,
+            &members,
+            &["host".to_string(), "zone".to_string()]
+        ));
+
+        let wrong_type = vec![PhysicalMetricMember {
+            table: requests,
+            table_id: 2,
+            tag_names: vec!["value".to_string()],
+        }];
+        assert!(!physical_metric_scan_supports(
+            &physical,
+            &wrong_type,
+            &["value".to_string()]
         ));
     }
 
