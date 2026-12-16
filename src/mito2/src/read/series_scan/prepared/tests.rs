@@ -209,6 +209,15 @@ async fn write_primary_key(
         .unwrap();
 }
 
+fn verbose_metrics(scanner: &dyn RegionScanner) -> Vec<serde_json::Value> {
+    let display = std::fmt::from_fn(|f| {
+        scanner.fmt_as(datafusion::physical_plan::DisplayFormatType::Verbose, f)
+    });
+    let text = display.to_string();
+    let (_, metrics) = text.split_once("\"metrics_per_partition\": ").unwrap();
+    serde_json::from_str(metrics.strip_suffix('}').unwrap()).unwrap()
+}
+
 fn scanner(region: &MitoRegionRef) -> SeriesScan {
     SeriesScan::new(scan_input(
         region,
@@ -488,7 +497,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                         inner: source.reader.clone(),
                         requests: requests.clone(),
                     }),
-                    clips_time_range: source.clips_time_range,
+                    file_id: source.file_id,
                 })
                 .collect(),
         ),
@@ -1642,9 +1651,12 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
         partitions > 1,
         "several partitions are what makes repeated preflights observable"
     );
-    let ctx = QueryScanContext::default();
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
     let metrics = ExecutionPlanMetricsSet::new();
-
+    let mut streams = Vec::new();
     for partition in 0..partitions {
         assert!(scanner.raw_series_schema(&binding).unwrap().is_some());
         assert!(scanner.raw_series_has_explicit_labels(&binding).unwrap());
@@ -1652,13 +1664,31 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
             .scan_series_partition(&ctx, &metrics, partition, &binding)
             .unwrap()
             .expect("the fixture prepares its columnar sources");
-        stream.try_collect::<Vec<_>>().await.unwrap();
+        streams.push(stream.try_collect::<Vec<_>>());
         assert_eq!(
             1,
             scanner.preflight_runs(),
             "partition {partition} re-ran a preflight the execution already answered"
         );
     }
+    let output = futures::future::try_join_all(streams).await.unwrap();
+    let reported = verbose_metrics(&scanner);
+    assert_eq!(partitions, reported.len());
+    let mut preparations = 0;
+    for (partition, chunks) in output.iter().enumerate() {
+        let metrics = &reported[partition]["metrics"];
+        let rows: usize = chunks.iter().map(|chunk| chunk.time.len()).sum();
+        assert_eq!(metrics["num_rows"], rows);
+        assert_eq!(metrics["num_batches"], chunks.len());
+        assert_eq!(metrics["stream_eof"], true);
+        let counts = &metrics["narthex_metrics"]["counts"];
+        preparations += counts["prepare_executions"].as_u64().unwrap_or_default();
+        if rows > 0 {
+            assert!(metrics["num_sst_rows"].as_u64().unwrap() >= rows as u64);
+            assert!(metrics["top_file_metrics"].is_object());
+        }
+    }
+    assert_eq!(1, preparations);
     engine.stop().await.unwrap();
 }
 
@@ -1855,6 +1885,7 @@ async fn authoritative_narthex_preparation_without_sidecars(
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     let pool = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let ctx = QueryScanContext {
+        explain_verbose: true,
         memory_pool: pool.clone(),
         ..Default::default()
     };
@@ -1937,6 +1968,16 @@ async fn authoritative_narthex_preparation_without_sidecars(
             rows,
             "batch stage {stage}"
         );
+        let reported = verbose_metrics(scan.as_ref());
+        let sum = |key: &str| {
+            reported
+                .iter()
+                .map(|p| p["metrics"][key].as_u64().unwrap_or_default())
+                .sum::<u64>()
+        };
+        assert_eq!(rows as u64, sum("num_rows"));
+        assert_eq!(stage != 1, sum("num_mem_ranges") > 0);
+        assert_eq!(stage != 0, sum("num_sst_rows") > 0);
     }
     assert_eq!(pool.reserved(), 0);
     engine.stop().await.unwrap();
@@ -2051,9 +2092,16 @@ async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: 
         std::sync::atomic::Ordering::Relaxed,
     );
     *failed_path.lock().unwrap() = path;
-    let stream = engine
-        .scan_to_stream(id, ScanRequest::default())
+    let scanner = engine
+        .handle_query(id, ScanRequest::default())
         .await
+        .unwrap();
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let stream = scanner
+        .scan_partition(&ctx, &ExecutionPlanMetricsSet::new(), 0)
         .unwrap();
     let rows = common_recordbatch::RecordBatches::try_collect(stream)
         .await
@@ -2062,6 +2110,10 @@ async fn narthex_index_open_error_falls_back_to_samples(#[case] stream_failure: 
     let formatted = rows.pretty_print().unwrap();
     assert!(formatted.contains("east") && formatted.contains("west"));
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let reported = verbose_metrics(scanner.as_ref());
+    let counts = &reported[0]["metrics"]["narthex_metrics"]["counts"];
+    assert_eq!(counts["prepare_fallback_readers"], 2);
+    assert_eq!(counts["prepare_unique_series"], 2);
     engine.stop().await.unwrap();
 }
 

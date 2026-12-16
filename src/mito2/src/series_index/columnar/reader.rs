@@ -359,7 +359,7 @@ impl FormatReader for ColumnarReader {
         let request = Arc::new(request);
         let mut pages = self.leaf_pages(request.clone());
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut metrics = ColumnarReadMetrics::for_scan(request.metrics.as_ref());
             while let Some((area, page)) = pages.try_next().await? {
                 for block in page.blocks()? {
                     if !matches_range(block.first_id(), block.last_id(), &request)
@@ -537,7 +537,7 @@ impl ColumnarReader {
         let handle = self.handle.clone();
         let prefix = self.prefix.clone();
         Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut metrics = ColumnarReadMetrics::for_scan(request.metrics.as_ref());
             // Resolve this handle's location even when the descriptor was cached from another store.
             for part in &manifest.files {
                 if part.num_series == 0 || !matches_range(part.first, part.last, &request) { continue; }

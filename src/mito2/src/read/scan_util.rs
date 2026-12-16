@@ -14,7 +14,7 @@
 
 //! Utilities for scanners.
 
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -111,9 +111,35 @@ impl FileScanMetrics {
     }
 }
 
+/// Query-local totals. Unlike ColumnarReadMetrics these never publish to Prometheus.
+#[derive(Default)]
+struct NarthexMetrics {
+    counts: BTreeMap<&'static str, u64>,
+    bytes: BTreeMap<&'static str, u64>,
+    elapsed: BTreeMap<&'static str, Duration>,
+}
+
+impl fmt::Debug for NarthexMetrics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let elapsed = self
+            .elapsed
+            .iter()
+            .map(|(name, value)| (*name, format!("{value:?}")))
+            .collect::<BTreeMap<_, _>>();
+        write!(
+            f,
+            "{}",
+            serde_json::json!({
+                "counts": self.counts, "bytes": self.bytes, "elapsed": elapsed
+            })
+        )
+    }
+}
+
 /// Verbose scan metrics for a partition.
 #[derive(Default)]
 pub(crate) struct ScanMetricsSet {
+    narthex_metrics: Option<Box<NarthexMetrics>>,
     /// Duration to prepare the scan task.
     prepare_scan_cost: Duration,
     /// Duration to build the (merge) reader.
@@ -350,6 +376,7 @@ impl fmt::Debug for ScanMetricsSet {
             fetch_metrics,
             metadata_cache_metrics,
             per_file_metrics,
+            narthex_metrics,
             build_ranges_mem_size: _,
             build_ranges_peak_mem_size,
             num_range_builders: _,
@@ -538,6 +565,10 @@ impl fmt::Debug for ScanMetricsSet {
             && !metrics.is_empty()
         {
             write!(f, ", \"metadata_cache_metrics\":{:?}", metrics)?;
+        }
+
+        if let Some(metrics) = narthex_metrics {
+            write!(f, ", \"narthex_metrics\":{metrics:?}")?;
         }
 
         // Write merge metrics if not empty
@@ -1031,7 +1062,9 @@ impl PartitionMetrics {
 
     pub(crate) fn on_first_poll(&self) {
         let mut metrics = self.0.metrics.lock().unwrap();
-        metrics.first_poll = self.0.query_start.elapsed();
+        if metrics.first_poll.is_zero() {
+            metrics.first_poll = self.0.query_start.elapsed();
+        }
     }
 
     pub(crate) fn inc_num_mem_ranges(&self, num: usize) {
@@ -1062,6 +1095,52 @@ impl PartitionMetrics {
     pub(crate) fn inc_convert_batch_cost(&self, cost: Duration) {
         self.0.convert_cost.add_duration(cost);
         self.record_elapsed_compute(cost);
+    }
+
+    pub(crate) fn report_columnar(
+        &self,
+        counts: &BTreeMap<&'static str, u64>,
+        bytes: &BTreeMap<&'static str, u64>,
+        elapsed: &BTreeMap<&'static str, Duration>,
+    ) {
+        let mut set = self.0.metrics.lock().unwrap();
+        let totals = set.narthex_metrics.get_or_insert_default();
+        for (&key, &value) in counts {
+            *totals.counts.entry(key).or_default() += value;
+        }
+        for (&key, &value) in bytes {
+            *totals.bytes.entry(key).or_default() += value;
+        }
+        for (&key, &value) in elapsed {
+            *totals.elapsed.entry(key).or_default() += value;
+        }
+    }
+
+    pub(crate) fn report_narthex_file(
+        &self,
+        id: RegionFileId,
+        file: &FileScanMetrics,
+        batches: usize,
+        record_batches: usize,
+    ) {
+        let mut set = self.0.metrics.lock().unwrap();
+        set.num_file_ranges += file.num_ranges;
+        set.num_sst_rows += file.num_rows;
+        set.num_sst_batches += batches;
+        set.num_sst_record_batches += record_batches;
+        set.sst_scan_cost += file.scan_cost;
+        if self.explain_verbose() {
+            set.per_file_metrics
+                .get_or_insert_default()
+                .entry(id)
+                .or_default()
+                .merge_from(file);
+        }
+    }
+
+    pub(crate) fn inc_build_parts_cost(&self, cost: Duration) {
+        self.0.build_parts_cost.add_duration(cost);
+        self.0.metrics.lock().unwrap().build_parts_cost += cost;
     }
 
     /// Reports memtable scan metrics.

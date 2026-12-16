@@ -285,6 +285,16 @@ impl SamplesReader {
         region_dir: &str,
         cache: Option<MetadataCache>,
     ) -> Result<Self> {
+        Self::open_for_scan(store, handle, region_dir, cache, None).await
+    }
+
+    pub(crate) async fn open_for_scan(
+        store: ObjectStore,
+        handle: FileHandle,
+        region_dir: &str,
+        cache: Option<MetadataCache>,
+        reporter: Option<crate::read::scan_util::PartitionMetrics>,
+    ) -> Result<Self> {
         let file = handle.meta_ref();
         require(file.valid_inventory(), "invalid sample tail inventory")?;
         let samples = samples_meta(&handle)?;
@@ -332,6 +342,7 @@ impl SamplesReader {
                     loader_handle,
                     &loader_prefix,
                     loader_cache.as_ref(),
+                    reporter.as_ref(),
                 )
                 .await?;
                 let _ = loader_parts.set(readers);
@@ -376,6 +387,7 @@ impl SamplesReader {
         handle: FileHandle,
         prefix: &str,
         cache: Option<&MetadataCache>,
+        reporter: Option<&crate::read::scan_util::PartitionMetrics>,
     ) -> Result<(SamplesDescriptor, PartReaders)> {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
@@ -383,7 +395,7 @@ impl SamplesReader {
         let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
-        let mut metrics = ColumnarReadMetrics::default();
+        let mut metrics = ColumnarReadMetrics::for_scan(reporter);
         for (index, part) in samples.parts.iter().enumerate() {
             let tail_size = part.tail_size;
             let part_id = u32::try_from(index).map_err(|_| invalid("too many sample parts"))?;
@@ -511,11 +523,13 @@ impl SamplesFormatReader for SamplesReader {
         &self,
         table_id: Option<u32>,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+        metrics: Option<crate::read::scan_util::PartitionMetrics>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read_selected::<true>(
             SamplesReadRequest {
                 table_id,
                 memory_pool,
+                metrics,
                 ..Default::default()
             },
             false,
@@ -594,7 +608,7 @@ impl SamplesReader {
                 let consumer = |name| {
                     request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
                 };
-                let mut metrics = ColumnarReadMetrics::default();
+                let mut metrics = ColumnarReadMetrics::for_scan(request.metrics.as_ref());
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
                     if !matches(bounds, &request, ids) { continue; }
@@ -679,7 +693,7 @@ impl SamplesReader {
             }));
         }
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut metrics = ColumnarReadMetrics::for_scan(request.metrics.as_ref());
             if empty { return; }
             let ids = request.keys.as_deref().map(SampleKeySelection::ids);
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);

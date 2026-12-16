@@ -884,6 +884,7 @@ impl StagerNotifier for StagerMetrics {
 /// per stream/preparation, never labeled by query, file, column name, or series ID.
 #[derive(Default)]
 pub(crate) struct ColumnarReadMetrics {
+    reporter: Option<crate::read::scan_util::PartitionMetrics>,
     pub(crate) counts: std::collections::BTreeMap<&'static str, u64>,
     pub(crate) bytes: std::collections::BTreeMap<&'static str, u64>,
     elapsed: std::collections::BTreeMap<&'static str, Duration>,
@@ -903,6 +904,15 @@ impl Drop for ColumnarStageTimer<'_> {
 }
 
 impl ColumnarReadMetrics {
+    pub(crate) fn for_scan(metrics: Option<&crate::read::scan_util::PartitionMetrics>) -> Self {
+        Self {
+            reporter: metrics.filter(|m| m.explain_verbose()).cloned(),
+            counts: Default::default(),
+            bytes: Default::default(),
+            elapsed: Default::default(),
+        }
+    }
+
     pub(crate) fn timer(&mut self, stage: &'static str) -> ColumnarStageTimer<'_> {
         ColumnarStageTimer {
             elapsed: self.elapsed.entry(stage).or_default(),
@@ -917,6 +927,9 @@ impl ColumnarReadMetrics {
 
 impl Drop for ColumnarReadMetrics {
     fn drop(&mut self) {
+        if let Some(reporter) = &self.reporter {
+            reporter.report_columnar(&self.counts, &self.bytes, &self.elapsed);
+        }
         for (stage, elapsed) in &self.elapsed {
             READ_STAGE_ELAPSED
                 .with_label_values(&[stage])

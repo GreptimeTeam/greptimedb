@@ -102,6 +102,7 @@ impl SeriesDiscovery {
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
+    metrics: &crate::read::scan_util::PartitionMetrics,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
     let mut samples = Vec::new();
@@ -151,7 +152,7 @@ pub(crate) async fn open_sources(
     }
     for i in indices {
         let file = &context.input.files[i];
-        let reader = SamplesReader::open_cached(
+        let reader = SamplesReader::open_for_scan(
             context.input.access_layer.object_store().clone(),
             file.clone(),
             &context
@@ -159,6 +160,7 @@ pub(crate) async fn open_sources(
                 .access_layer
                 .build_region_dir(file.region_id()),
             context.input.cache_strategy.columnar_metadata(),
+            Some(metrics.clone()),
         )
         .await?;
         let sequence = reader.sequence_override(context.input.region_metadata().region_id);
@@ -183,7 +185,7 @@ pub(crate) async fn open_sources(
         }
         samples.push(PreparedSamplesSource {
             reader,
-            clips_time_range: true,
+            file_id: Some(file.file_id()),
         });
     }
     let mut seen = BTreeSet::new();
@@ -207,7 +209,7 @@ pub(crate) async fn open_sources(
                 ));
                 samples.push(PreparedSamplesSource {
                     reader,
-                    clips_time_range: false,
+                    file_id: None,
                 });
             }
         }
@@ -249,8 +251,9 @@ impl SamplesFormatReader for NarthexSamplesReader {
         &self,
         table_id: Option<u32>,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+        metrics: Option<crate::read::scan_util::PartitionMetrics>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        self.reader.read_series_keys(table_id, memory_pool)
+        self.reader.read_series_keys(table_id, memory_pool, metrics)
     }
 
     fn read_for_merge(
@@ -353,9 +356,11 @@ impl FormatReader for NarthexSeriesReader {
         let codec = SparsePrimaryKeyCodec::schemaless();
         let mut key_filter = (!key_filters.is_empty())
             .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
-        let mut stream = self
-            .samples
-            .read_series_keys(request.table_id, Some(self.pool.clone()))?;
+        let mut stream = self.samples.read_series_keys(
+            request.table_id,
+            Some(self.pool.clone()),
+            request.metrics.clone(),
+        )?;
         Ok(Box::pin(async_stream::try_stream! {
             let mut previous: Option<ExactSeriesKey> = None;
             let mut keys = Vec::with_capacity(1024);
@@ -381,9 +386,8 @@ impl FormatReader for NarthexSeriesReader {
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
             if duplicates != 0 {
-                crate::metrics::COLUMNAR_READ_COUNT
-                    .with_label_values(&["prepare_fallback_duplicate_keys"])
-                    .inc_by(duplicates);
+                crate::metrics::ColumnarReadMetrics::for_scan(request.metrics.as_ref())
+                    .counts.insert("prepare_fallback_duplicate_keys", duplicates);
             }
         }))
     }
@@ -459,6 +463,21 @@ struct NarthexMemtableReader {
     schema: SchemaRef,
 }
 
+struct MemReport(
+    Option<(
+        crate::read::scan_util::PartitionMetrics,
+        crate::memtable::MemScanMetrics,
+    )>,
+);
+
+impl Drop for MemReport {
+    fn drop(&mut self) {
+        if let Some((partition, metrics)) = &self.0 {
+            partition.report_mem_scan_metrics(&metrics.data());
+        }
+    }
+}
+
 impl SamplesFormatReader for NarthexMemtableReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
@@ -486,11 +505,18 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 }
             }));
         }
-        let iter = self.range.build_record_batch_iter(None, None)?;
+        let mem_metrics = request
+            .metrics
+            .as_ref()
+            .map(|_| crate::memtable::MemScanMetrics::default());
+        let iter = self
+            .range
+            .build_record_batch_iter(None, mem_metrics.clone())?;
         Ok(Box::pin(async_stream::try_stream! {
             use datatypes::arrow::array::{Array, BinaryArray};
             use crate::sst::parquet::format::PrimaryKeyArray;
             let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
+            let _report = MemReport(request.metrics.clone().zip(mem_metrics));
             for batch in iter {
                 let batch = batch?;
                 let keys = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)
