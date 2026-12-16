@@ -1956,12 +1956,6 @@ fn exact_metric_name(name_matchers: &[Matcher]) -> Result<Option<String>> {
         }
         exact = Some(matcher.value.clone());
     }
-    if exact.is_none() && name_matchers.len() > 1 {
-        return InvalidQuerySnafu {
-            reason: "multiple metric name matchers require an exact metric name".to_string(),
-        }
-        .fail();
-    }
     Ok(exact)
 }
 
@@ -3039,7 +3033,8 @@ mod tests {
                             );
                         }
                         if matches!(&purpose, MetadataPurpose::Series)
-                            && !selector.name_matchers.is_empty()
+                            && selector.name_matchers.len() == 1
+                            && selector.name_matchers[0].op != MatchOp::Equal
                             && !legacy_names.is_empty()
                         {
                             legacy_specs.push((selector.query, Some(legacy_names)));

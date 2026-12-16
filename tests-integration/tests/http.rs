@@ -10815,22 +10815,69 @@ async fn test_prometheus_series_regex_offset_expansion() {
         "{body}"
     );
 
-    // Without an exact target, multiple non-equality name matchers are rejected
-    // instead of returning an empty result or expanding as a legacy query.
-    let (status, body) = post_form(
-        &client,
+    // Plain multi-name discovery intersects every condition on authorized
+    // Narthex only: Flat-only, unmatched and denied-only selectors stay empty.
+    let endpoints = [
         "/v1/prometheus/api/v1/series",
-        &[
+        "/v1/prometheus/api/v1/labels",
+        "/v1/prometheus/api/v1/label/job/values",
+    ];
+    for selector in [
+        r#"{__name__=~"flat_.*", __name__=~"flat_metric"}"#,
+        r#"{__name__=~"flat_metric", __name__=~"nx_metric"}"#,
+        r#"{__name__=~"flat_denied", __name__=~"flat_.*"}"#,
+    ] {
+        for path in endpoints {
+            let (status, body) = get(
+                &client,
+                &format!("{path}?match[]={}&start=0&end=100", encode(selector)),
+            )
+            .await;
+            assert_eq!(StatusCode::OK, status, "{selector} {path}: {body}");
+            assert_eq!(
+                json!({"status": "success", "data": []}),
+                serde_json::from_str::<Value>(&body).unwrap(),
+                "{selector} {path}: {body}"
+            );
+        }
+    }
+
+    // A mixed match returns only the authorized Narthex target, even when the
+    // other name matcher also matches an authorized Flat target.
+    for selector in [
+        r#"{__name__=~".*metric", __name__=~"flat_metric|nx_metric"}"#,
+        r#"{__name__=~"flat_metric|nx_metric", __name__=~"nx_metric"}"#,
+    ] {
+        for (path, expected) in [
             (
-                "match[]",
-                r#"{__name__=~"flat_metric", __name__=~"flat_denied"}"#,
+                "/v1/prometheus/api/v1/series",
+                json!({
+                    "status": "success",
+                    "data": [{"__name__": "nx_metric", "job": "demo"}],
+                }),
             ),
-            ("start", "400"),
-            ("end", "410"),
-        ],
-    )
-    .await;
-    assert_eq!(StatusCode::BAD_REQUEST, status, "{body}");
+            (
+                "/v1/prometheus/api/v1/labels",
+                json!({"status": "success", "data": ["__name__", "job"]}),
+            ),
+            (
+                "/v1/prometheus/api/v1/label/job/values",
+                json!({"status": "success", "data": ["demo"]}),
+            ),
+        ] {
+            let (status, body) = get(
+                &client,
+                &format!("{path}?match[]={}&start=0&end=100", encode(selector)),
+            )
+            .await;
+            assert_eq!(StatusCode::OK, status, "{selector} {path}: {body}");
+            assert_eq!(
+                expected,
+                serde_json::from_str::<Value>(&body).unwrap(),
+                "{selector} {path}: {body}"
+            );
+        }
+    }
 
     // A single name regex with a field matcher stays on the legacy flat path:
     // the authorized metric is expanded while the field matcher and offset are
