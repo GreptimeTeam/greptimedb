@@ -1,12 +1,11 @@
 # SecureFs for OpenDAL
 
-This draft proposes a standalone filesystem service for
+This workspace crate provides a capability-rooted filesystem service for
 [GreptimeDB #8988](https://github.com/GreptimeTeam/greptimedb/issues/8988) and
 [OpenDAL #8200](https://github.com/apache/opendal/issues/8200). The code adapts
 GreptimeDB's existing Apache-licensed `SecureFsBackend` for OpenDAL's
-`Builder` and `Service` interfaces. It uses OpenDAL Core 0.59.4 to match the
-GreptimeDB version used as the reference. The permanent crate location is
-open for review.
+`Builder` and `Service` interfaces. The crate uses the workspace's OpenDAL Core
+version. GreptimeDB's object store continues to use its existing backend.
 
 ```rust
 use cap_std::fs::Dir;
@@ -41,7 +40,7 @@ name aliases. Listing skips names that cannot be represented in that namespace.
 The service implements directory creation, stat, reads and range reads, writes
 (including append, empty writes, and conditional creation), bounded-batch listing,
 and descendant deletion, including recursive deletion. Root deletion is refused.
-Copy, rename, compose, presign, and writer rollback are outside the draft API.
+Copy, rename, compose, presign, and writer rollback are outside this API.
 Writes go directly to the destination. A write error or cancellation can leave
 partial output.
 
@@ -51,15 +50,13 @@ the caller drops its future.
 
 ## Local validation
 
-Run these from this crate directory with Rust and a C toolchain if a dependency
-requires it. The first Cargo build may fetch dependencies and creates a local
-`Cargo.lock` and `target/`.
+Run these from the repository root.
 
-```powershell
-cargo fmt --all -- --check
-cargo test --all-targets
-cargo clippy --all-targets -- -D warnings
+```sh
+cargo fmt -p opendal-secure-fs -- --check
+cargo nextest run --locked -p opendal-secure-fs
+cargo clippy --locked -p opendal-secure-fs --all-targets -- -D warnings
 ```
 
-Run the tests on Windows and Linux before using this draft as a replacement
+Run the tests on Windows and Linux before using this crate as a replacement
 for GreptimeDB's backend.

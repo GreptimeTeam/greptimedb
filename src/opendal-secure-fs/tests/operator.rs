@@ -79,6 +79,28 @@ async fn writes_lists_and_reads_ranges() {
 }
 
 #[tokio::test]
+async fn limited_reads_distinguish_the_tail_from_an_offset_at_eof() {
+    let (_directory, operator) = setup();
+    operator.write("file", "abc").await.unwrap();
+
+    let tail = operator
+        .read_with("file")
+        .range(2..)
+        .limit(4)
+        .await
+        .unwrap();
+    assert_eq!(tail.to_bytes().as_ref(), b"c");
+
+    let error = operator
+        .read_with("file")
+        .range(3..)
+        .limit(4)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::RangeNotSatisfied);
+}
+
+#[tokio::test]
 async fn conditional_create_preserves_existing_data() {
     let (_directory, operator) = setup();
     operator
